@@ -128,7 +128,7 @@ steps:
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     # split the test to avoid interference
-    - pytest -v -s tests/v1/executor
+    - pytest -v -s -m 'not cpu_test' tests/v1/executor
     - pytest -v -s tests/v1/worker
     - pytest -v -s tests/v1/streaming_input
   mirror:
@@ -461,6 +461,7 @@ steps:
     - pytest -v -s tests/v1/structured_output
     - pytest -v -s tests/v1/test_serial_utils.py
     - pytest -v -s tests/v1/worker/test_cpu_worker_kv_budget.py
+    - pytest -v -s -m 'cpu_test' tests/v1/executor
     - pytest -v -s tests/v1/cudagraph/test_cudagraph_manager.py
     - pytest -v -s -m 'cpu_test' tests/v1/kv_connector/unit
     - pytest -v -s -m 'cpu_test' tests/v1/ec_connector/unit

@@ -100,6 +100,7 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
     executor.is_failed = False
     executor.output_rank = 1
     executor.futures_queue = deque()
+    executor._unread_reply_ids = {}
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda payload: None)
     executor.response_mqs = [None, SimpleNamespace(dequeue=dequeue)]
 
@@ -199,6 +200,9 @@ def test_collective_rpc_discards_stale_failure_and_timeout_replies():
         def enqueue(self, item: Any) -> None:
             worker_mqs[self.idx].append(item)
 
+        def readable(self) -> bool:
+            return bool(worker_mqs[self.idx])
+
         def dequeue(self, timeout: float | None = None) -> Any:
             if self.fail_next_timeout:
                 self.fail_next_timeout = False
@@ -234,6 +238,7 @@ def test_collective_rpc_discards_stale_failure_and_timeout_replies():
     )
     executor.is_failed = False
     executor.futures_queue = deque()
+    executor._unread_reply_ids = {}
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
     executor.response_mqs = response_mqs
 
@@ -326,6 +331,7 @@ def test_collective_rpc_poll_discards_stale_without_blocking():
     )
     executor.is_failed = False
     executor.futures_queue = deque()
+    executor._unread_reply_ids = {}
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
     executor.response_mqs = response_mqs
 
@@ -391,6 +397,7 @@ def test_collective_rpc_poll_preserves_pending_overflow_read():
     )
     executor.is_failed = False
     executor.futures_queue = deque()
+    executor._unread_reply_ids = {}
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda req: None)
     executor.response_mqs = [reader]
 
@@ -499,6 +506,7 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
     )
     executor.is_failed = False
     executor.futures_queue = deque()
+    executor._unread_reply_ids = {}
     executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
     executor.response_mqs = response_mqs
 
