@@ -14,7 +14,7 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE, is_cdna3
+from .utils import FLA_CHUNK_SIZE, is_cdna3, is_rdna
 
 _KKT_STOCK = [
     triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
@@ -22,17 +22,18 @@ _KKT_STOCK = [
     for num_warps in [2, 4, 8]
     for num_stages in [2, 3, 4]
 ]
-_KKT_CONFIGS = (
-    [
+if is_cdna3:
+    _KKT_CONFIGS = [
         triton.Config(
             {"BK": 128, "matrix_instr_nonkdim": 16, "waves_per_eu": 0},
             num_warps=4,
             num_stages=1,
         )
     ]
-    if is_cdna3
-    else _KKT_STOCK
-)
+elif is_rdna:
+    _KKT_CONFIGS = [triton.Config({"BK": 64}, num_warps=4, num_stages=2)]
+else:
+    _KKT_CONFIGS = _KKT_STOCK
 
 
 @triton.heuristics(
@@ -43,7 +44,7 @@ _KKT_CONFIGS = (
 )
 @triton.autotune(
     configs=_KKT_CONFIGS,
-    key=["H", "K", "BT", "IS_VARLEN"],
+    key=["H", "K", "BT", "IS_VARLEN", "HEAD_FIRST"],
 )
 @triton.jit(do_not_specialize=["T"])
 def chunk_scaled_dot_kkt_fwd_kernel(
@@ -61,8 +62,12 @@ def chunk_scaled_dot_kkt_fwd_kernel(
     BK: tl.constexpr,
     IS_VARLEN: tl.constexpr,
     USE_G: tl.constexpr,
+    HEAD_FIRST: tl.constexpr,
 ):
-    i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    if HEAD_FIRST:
+        i_bh, i_t = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+    else:
+        i_t, i_bh = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
     i_b, i_h = i_bh // H, i_bh % H
     if IS_VARLEN:
         i_n, i_t = (
@@ -151,7 +156,9 @@ def chunk_scaled_dot_kkt_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
+    # RDNA: co-schedule all heads of a chunk to keep it in the Infinity Cache.
+    grid = (B * H, NT) if is_rdna else (NT, B * H)
+    chunk_scaled_dot_kkt_fwd_kernel[grid](
         k=k,
         g=g,
         beta=beta,
@@ -163,5 +170,6 @@ def chunk_scaled_dot_kkt_fwd(
         Hg=Hg,
         K=K,
         BT=BT,
+        HEAD_FIRST=is_rdna,
     )
     return A

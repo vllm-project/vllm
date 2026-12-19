@@ -161,10 +161,12 @@ is_nvidia_hopper = is_nvidia and (
     or current_platform.get_device_capability(0).major >= 9
 )
 is_cdna3 = False
+is_rdna = False
 if is_amd:
-    from vllm.platforms.rocm import get_cdna_version
+    from vllm.platforms.rocm import get_cdna_version, on_gfx1x
 
     is_cdna3 = get_cdna_version() == 3
+    is_rdna = on_gfx1x()
 # The CDNA3 launchers pick configs by batch size.
 use_cdna3_launchers = is_cdna3 and not envs.VLLM_BATCH_INVARIANT
 use_cuda_graph = is_nvidia and os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
