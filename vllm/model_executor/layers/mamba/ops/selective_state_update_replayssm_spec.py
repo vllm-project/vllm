@@ -12,6 +12,7 @@ import torch
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import softplus
 from vllm.model_executor.layers.mamba.ops.replayssm_config import (
     MAMBA2_MATERIALIZE_PROGRAMS_PER_CU,
+    get_replayssm_config,
     replayssm_materialize_num_programs,
     replayssm_materialize_programs_per_cu,
 )
@@ -156,7 +157,7 @@ def _replayssm_spec_kernel(
     stride_out_dim,
     DT_SOFTPLUS: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
-    USE_MMA: tl.constexpr,
+    MMA_WIDTH: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
@@ -239,7 +240,7 @@ def _replayssm_spec_kernel(
     MAX_SEQLEN: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
     # Handle the remainder first, leaving a full final chunk with no carry.
     # For example, T=6 splits as 2 + 4 and T=7 as 1 + 2 + 4.
-    MMA_WIDTH: tl.constexpr = 4 if MAX_SEQLEN == 4 else 8
+    USE_MMA: tl.constexpr = MMA_WIDTH > 0
     WIDTHS: tl.constexpr = (MMA_WIDTH,) if USE_MMA else (1, 2, 4)
     REM: tl.constexpr = MAX_SEQLEN % 4
     BOUNDS: tl.constexpr = (
@@ -403,15 +404,17 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    # Project the full window in a single four- or eight-row MMA tile.
-    use_mma = (
-        torch.version.cuda is not None
-        and 4 <= max_seqlen <= 8
-        and B.dtype == C.dtype == torch.bfloat16
-        and dstate >= 16
+    mma_width, tile_m, num_warps = get_replayssm_config(
+        "mamba2_verify",
+        num_state_heads=batch * nheads,
+        query_len=max_seqlen,
+        state_fp32=state.dtype == torch.float32,
+        can_mma=(
+            torch.version.cuda is not None
+            and B.dtype == C.dtype == torch.bfloat16
+            and dstate >= 16
+        ),
     )
-    small_batch = batch * nheads <= 128
-    tile_m = 8 if small_batch and not use_mma else 16
     block_size_m = min(triton.next_power_of_2(dim), tile_m)
     # Schedule heads that share a request and its replay length together.
     grid = (triton.cdiv(dim, block_size_m), nheads, batch)
@@ -461,8 +464,8 @@ def selective_state_update_replayssm_spec(
             MAX_WINDOW=max_window,
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
-            USE_MMA=use_mma,
-            num_warps=2 if small_batch and use_mma else 1,
+            MMA_WIDTH=mma_width,
+            num_warps=num_warps,
         )
     return out
 
