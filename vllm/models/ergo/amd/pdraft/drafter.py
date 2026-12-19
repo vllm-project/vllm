@@ -162,30 +162,32 @@ class ErgoDraftLayers:
 
     def load_weights(self) -> None:
         """The weight table from the model's weights: again after a reload. The
-        launches read gate_up_proj / down_proj from shuffled copies; the stock
-        layers keep the originals."""
-        from aiter.ops.shuffle import shuffle_weight
+        launches read gate_up_proj / down_proj from shuffled copies, refilled in
+        place on a reload; the stock layers keep the originals."""
+        from vllm._aiter_ops import rocm_aiter_ops
 
         model = self.model
+        old = getattr(self, "weights", None)
 
         def f32(w):
             return w.detach().float().contiguous()
 
-        def shuffled(w):
-            return shuffle_weight(w.detach(), layout=(16, 16)).contiguous()
+        def shuffled(i, j, w):
+            s = rocm_aiter_ops.shuffle_weight(w.detach())
+            return s if old is None else old[1][i][j].copy_(s)
 
         norms = [f32(ly.input_layernorm.weight) for ly in model.layers]
         norms.append(f32(model.norm.weight))
         layers = []
-        for ly in model.layers:
+        for i, ly in enumerate(model.layers):
             at, mlp = ly.self_attn, ly.mlp
             layers.append(
                 (
                     at.qkv_proj.weight,
                     at.o_proj.weight,
                     f32(ly.post_attention_layernorm.weight),
-                    shuffled(mlp.gate_up_proj.weight),
-                    shuffled(mlp.down_proj.weight),
+                    shuffled(i, 3, mlp.gate_up_proj.weight),
+                    shuffled(i, 4, mlp.down_proj.weight),
                     f32(at.q_norm.weight),
                     f32(at.k_norm.weight),
                 )

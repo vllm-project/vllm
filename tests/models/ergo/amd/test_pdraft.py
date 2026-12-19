@@ -289,6 +289,22 @@ def draft_layers_match_the_stock_layers(env, world_size, root, routes):
                 kv = got_kv[name].clone()
                 kv[rows] = step.init[name][rows]
                 assert torch.equal(kv, step.init[name]), (tag, name)
+        # a reload: new MLP weights reach the launches' copies
+        g = torch.Generator(device=device).manual_seed(7)
+        for layer in lm.model.layers:
+            for p in (layer.mlp.gate_up_proj.weight, layer.mlp.down_proj.weight):
+                r = torch.randn(p.shape, generator=g, device=device)
+                p.copy_(r * p.shape[-1] ** -0.5)
+        lm.process_weights_after_loading()
+        step = _Step(vc, names, 1, device)
+        emb = lm.model.embed_input_ids(step.input_ids)
+        want, _, _, _ = run(step, stock, emb)
+        got, _, _, took_kv = run(step, type(lm).forward, emb)
+        up = torch.rand(emb.shape, generator=g, device=device) < 0.5
+        far = torch.where(up, torch.inf, -torch.inf).to(emb.dtype)
+        floor, _, _, _ = run(step, stock, torch.nextafter(emb, far))
+        assert not any(took_kv)
+        assert _rel(got, want) < 2 * _rel(floor, want), "after a reload"
         words = layers.epoch.cpu()
         assert all(int(words[i]) == 0 for i in guard.ERROR_WORDS), words
         peer = layers.peer.bytes

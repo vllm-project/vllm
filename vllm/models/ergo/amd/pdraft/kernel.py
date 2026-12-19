@@ -31,7 +31,7 @@ hidden state; the other C0 stream CTAs stream weights.
 
 The table's gate_up_proj and down_proj weights come in AITER's (16, 16)
 shuffle (`shuffle_weight`): each 16-row x 32-K block is one 1 KB run in MFMA
-lane order, the blocks of a 16-row block contiguous, so every weight load is
+lane order, the blocks of a 16-row block contiguous, so their loads are
 lane-linear.
 
 Hand-offs are tagged pairs (`sync.Mailbox`); peer regions are double-buffered
@@ -68,6 +68,7 @@ from vllm.models.ergo.amd.mono.common.ops import (
     sfresh64,
     sum_partials,
     uniform,
+    wait_vmem,
     xshfl,
 )
 from vllm.models.ergo.amd.mono.common.plan import (
@@ -108,9 +109,10 @@ OOB = 0x3FFFFFFF  # a dword index past `BOUND`: the access is dropped
 BOUND = 0x80000000
 # The weight table: TAB_WORDS int64 a row. Row l (0..5): T_BND = the norm weight
 # (fp32) of the boundary into layer l (row 5: the final norm). Row l (0..4):
-# T_LAYER + 0 qkv_proj, 1 o_proj, 2 post-attention norm (fp32), 3 gate_up_proj,
-# 4 down_proj, 5 q_norm (fp32), 6 k_norm (fp32). Row T_G: G_CS the RoPE cos / sin
-# cache (bf16 [pos][HD]: cos HD / 2 | sin HD / 2), then the W ranks' peer buffers.
+# T_LAYER + 0 qkv_proj, 1 o_proj, 2 post-attention norm (fp32), 3 gate_up_proj
+# (shuffled), 4 down_proj (shuffled), 5 q_norm (fp32), 6 k_norm (fp32). Row T_G:
+# G_CS the RoPE cos / sin cache (bf16 [pos][HD]: cos HD / 2 | sin HD / 2), then
+# the W ranks' peer buffers.
 TAB_WORDS = 16
 TAB_ROWS = LAYERS + 2
 T_BND = 0
@@ -769,7 +771,7 @@ def build(key: Build):
                 )
         # acknowledge the puts before the down_proj loads, which would delay
         # their visibility
-        rocdl.s_waitcnt(vmcnt=0)
+        wait_vmem()
         return dn_loads(w_dn, sfresh(bid), lane, wave)
 
     @traced
