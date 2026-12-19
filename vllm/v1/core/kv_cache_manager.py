@@ -840,6 +840,11 @@ class KVCacheManager:
             request_id, processed_computed_tokens, num_prompt_tokens
         )
 
+    def has_evicted_prefix_blocks(self, request_id: str, num_tokens: int) -> bool:
+        """Whether any group evicted blocks in `[0, num_tokens)` to `null_block`
+        that would become visible again if `num_prompt_tokens` grows."""
+        return self.coordinator.has_evicted_prefix_blocks(request_id, num_tokens)
+
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         """Detach the request's blocks without releasing their references.
 
