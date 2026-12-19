@@ -7,9 +7,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config.quantization import QuantizationConfigArgs
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
+from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.quantization import (
+    _CUSTOMIZED_METHOD_TO_QUANT_CONFIG,
+)
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_quant_config,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -50,13 +56,48 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
 
 def _copy(head: ParallelLMHead, quantization: str) -> ParallelLMHead:
     """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
-    spec = QuantizationConfigArgs(lm_head=quantization).lm_head
+    spec = QuantizationConfigArgs(draft_lm_head=quantization).draft_lm_head
     assert spec is not None
     return quantized_lm_head_copy(head, spec)
 
 
 def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     return dict(module.named_parameters()) | dict(module.named_buffers())
+
+
+def test_draft_int8_alias():
+    spec = QuantizationConfigArgs(draft_lm_head="int8").draft_lm_head
+    assert spec == QuantSpec(weight="int8_per_channel_static")
+    assert SpeculativeConfig._parse_draft_lm_head_quantization("int8") == spec
+
+
+def test_draft_fp8_fallback_respects_explicit_activation(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_fp8", lambda: False)
+    spec = QuantSpec(weight="fp8_per_channel_static")
+    config = OnlineQuantizationConfig.for_draft_lm_head(spec)
+    assert config.args.lm_head is not None
+    assert config.args.lm_head.activation is None
+    assert "activation" in config.args.lm_head.fields_set
+    assert "activation" not in spec.fields_set
+
+    explicit = QuantSpec(weight=spec.weight, activation="fp8_per_token")
+    config = OnlineQuantizationConfig.for_draft_lm_head(explicit)
+    assert config.args.lm_head == explicit
+
+
+def test_draft_head_uses_registered_online_config(monkeypatch):
+    class CustomOnlineConfig(OnlineQuantizationConfig):
+        pass
+
+    monkeypatch.setitem(
+        _CUSTOMIZED_METHOD_TO_QUANT_CONFIG, "online", CustomOnlineConfig
+    )
+    spec = QuantSpec(weight="mxfp8")
+    config = lm_head_quant_config(spec)
+    assert isinstance(config, CustomOnlineConfig)
+    assert config.args.lm_head == spec
+    assert lm_head_quant_config(spec) is not config
 
 
 @requires_cuda

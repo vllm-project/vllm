@@ -364,6 +364,12 @@ leave room for it with `--kv-cache-memory-bytes`. `draft_lm_head` sets
 `"fp8"` for `fp8_per_channel` and `"nvfp4"` for `nvfp4_weight_only`; set only
 one of them.
 
+For draft heads, `int8` is shorthand for `int8_per_channel_static`. The registered
+`online` configuration selects the implementation through `for_draft_lm_head`,
+independently of the target checkpoint format. On CUDA devices without FP8
+GEMMs, the default per-channel FP8 draft head uses weight-only W8A16.
+An explicit activation setting takes precedence.
+
 ### Separate Schemes for Dense and MoE Layers
 
 You can apply different quantization schemes to dense linear layers and MoE expert layers via the `linear` and `moe` fields. Each accepts either a full spec dict, or a bare string naming an online shorthand (e.g. `"fp8_per_block"`) or weight format (e.g. `"fp8_per_block_static"`); fields not set fall back to the shorthand defaults.

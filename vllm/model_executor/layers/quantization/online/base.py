@@ -246,6 +246,22 @@ class OnlineQuantizationConfig(QuantizationConfig):
         self.matched_target_patterns: set[str] = set()
         self.online_quantization_time = 0.0
 
+    @classmethod
+    def for_draft_lm_head(cls, spec: QuantSpec) -> "OnlineQuantizationConfig":
+        """Build a fresh config for a draft head, independent of the verifier."""
+        from vllm.platforms import current_platform
+
+        if (
+            spec.weight == kFp8StaticChannelSym
+            and "activation" not in spec.fields_set
+            and current_platform.is_cuda()
+            and not current_platform.supports_fp8()
+        ):
+            spec = QuantSpec(
+                weight=spec.weight, activation=None, hadamard_size=spec.hadamard_size
+            )
+        return cls(QuantizationConfigArgs(lm_head=spec))
+
     @property
     def unmatched_target_patterns(self) -> list[str]:
         """`quantization_config.targets` patterns that selected no layer, in
