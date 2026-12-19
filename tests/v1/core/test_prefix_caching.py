@@ -7994,18 +7994,22 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     pool.free_blocks(filler)
 
 
-def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
+def _sparse_swa_kv_cache_manager(
+    num_blocks: int = 200, *, handoff=None, alignment=16, conv_block_size=4
+) -> KVCacheManager:
     spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
+        hash_block_size=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            new_kv_cache_group(["full"], AttentionSpec(block_size=16, **spec)),
+            new_kv_cache_group(["full"], AttentionSpec(block_size=alignment, **spec)),
             new_kv_cache_group(
                 ["conv"],
                 SparseSlidingWindowManager.layer_config(
-                    AttentionSpec(block_size=4, **spec),
+                    AttentionSpec(block_size=conv_block_size, **spec),
                     sliding_window=4,
+                    nixl_handoff=handoff,
                     max_in_flight_steps=2,
                 ),
             ),
@@ -8013,7 +8017,7 @@ def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
     )
     return make_kv_cache_manager(
         kv_cache_config=kv_cache_config,
-        max_model_len=8192,
+        max_model_len=16384,
         enable_caching=True,
         hash_block_size=4,
         retention_interval=0,
@@ -8112,6 +8116,65 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     assert free_blocks - manager.block_pool.get_num_free_blocks() == (
         num_full_attention_blocks + len(backed)
     )
+
+
+def test_sparse_handoff_checks_unified_block_size():
+    with pytest.raises(ValueError, match="four-token"):
+        _sparse_swa_kv_cache_manager(handoff="producer", conv_block_size=8)
+
+
+@pytest.mark.parametrize(
+    "alignment, tokens",
+    [(16, 32), (16, 33), (16, 37), (128, 420), (256, 546), (256, 8192)],
+)
+def test_sparse_handoff_replays_prefix(alignment, tokens):
+    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+        NixlPullConnectorScheduler,
+    )
+    from vllm.v1.request import RequestStatus
+
+    p = _sparse_swa_kv_cache_manager(handoff="producer", alignment=alignment)
+    d = _sparse_swa_kv_cache_manager(handoff="consumer", alignment=alignment)
+    config = create_vllm_config(
+        kv_role="kv_producer", disable_hybrid_kv_cache_manager=False
+    )
+    scheduler = NixlPullConnectorScheduler(config, "p", p.kv_cache_config)
+    scheduler.bind_kv_cache_manager(p)
+    prompt = list(range(tokens))
+    req = make_request("p", prompt.copy(), 4, sha256)
+    req.kv_transfer_params = {"do_remote_decode": True}
+    scheduler.on_new_request(req)
+    end = tokens - 1
+    assert req.num_prompt_tokens == end
+    p.new_step_starts()
+    _prefill_sparse_swa_in_chunks(p, req, (end - 5, 5))
+    p.remove_skipped_blocks("p", end, end)
+    ids = p.get_block_ids_for_computed_tokens("p", end)
+    req.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    _, params = scheduler.request_finished(req, ids)
+    assert params is not None and params["remote_num_tokens"] == end
+    replay = end // alignment * alignment
+    expected = sorted({replay // 4 - 1, *range((end - 3) // 4, (end + 3) // 4)})
+    assert params["remote_block_ids"][1] == [ids[1][i] for i in expected]
+    assert all(params["remote_block_ids"][1])
+
+    req = make_request("d", prompt, 4, sha256)
+    d.new_step_starts()
+    assert d.allocate_slots(
+        req, 0, num_external_computed_tokens=end, delay_cache_blocks=True
+    )
+    blocks = d.get_blocks("d").blocks[1]
+    assert [i for i, b in enumerate(blocks) if not b.is_null] == expected
+    d.cache_blocks(req, end)
+    req.num_computed_tokens = end
+    assert d.allocate_slots(req, 8)
+    d.remove_skipped_blocks("d", end + 8, tokens)
+    assert d.get_blocks("d").blocks[1][expected[0]].is_null
+    d.free(req)
+    d.new_step_starts()
+    _, hit, _ = d.get_computed_blocks(make_request("next", prompt, 4, sha256))
+    assert hit == replay
 
 
 def test_kv_cache_manager_encapsulation_helpers():

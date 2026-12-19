@@ -1474,21 +1474,22 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "has_mamba,is_hma_required,bounded_replay,expected_count",
+    "has_mamba,is_hma_required,has_sliding_window,expected_count",
     [
         (True, True, False, 9),
         (False, False, False, 10),
-        (False, True, False, 10),
         (False, True, True, 9),
     ],
-    ids=["mamba", "fa_only", "swa_only", "swa_bounded_replay"],
+    ids=["mamba", "fa_only", "sliding_window"],
 )
-def test_mamba_n1_d_side(has_mamba, is_hma_required, bounded_replay, expected_count):
-    """D-side: Mamba and SWA bounded replay get N-1 matched tokens, others N."""
+def test_mamba_n1_d_side(
+    has_mamba, is_hma_required, has_sliding_window, expected_count
+):
+    """D-side: Mamba and sliding-window models get N-1 matched tokens, others N."""
     sched = make_nixl_scheduler(
         has_mamba=has_mamba,
         is_hma_required=is_hma_required,
-        bounded_replay=bounded_replay,
+        has_sliding_window=has_sliding_window,
     )
     req = create_request(num_tokens=10, do_remote_prefill=True)
 
@@ -1561,9 +1562,9 @@ def test_mamba_n1_p_side_truncation():
     fa_sched.on_new_request(fa_req)
     assert len(fa_req.prompt_token_ids) == fa_original
 
-    # SWA bounded replay: the window is not replayed after the load, so the
-    # prefiller stops short of the last token too.
-    swa_sched = make_nixl_scheduler(is_hma_required=True, bounded_replay=True)
+    # Sliding window: the decoder recomputes the last token, whose window
+    # reaches one token past the prefiller's, so the prefiller stops short too.
+    swa_sched = make_nixl_scheduler(is_hma_required=True, has_sliding_window=True)
     swa_req = create_request(num_tokens=10, do_remote_decode=True)
     swa_sched.on_new_request(swa_req)
     assert len(swa_req.prompt_token_ids) == 9

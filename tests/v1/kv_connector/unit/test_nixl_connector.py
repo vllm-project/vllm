@@ -4986,6 +4986,32 @@ def test_speculative_attention_backend_not_in_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_sparse_handoff_rejects_bidirectional_transfer():
+    from vllm.models.inkling.nvidia.sconv_swa_attn import inkling_nixl_handoff
+
+    config = create_vllm_config(
+        kv_connector_extra_config={
+            "inkling_sparse_handoff": True,
+            "bidirectional_kv_xfer": True,
+        }
+    )
+    with pytest.raises(ValueError, match="bidirectional"):
+        inkling_nixl_handoff(config)
+
+
+@pytest.mark.skip_global_cleanup
+def test_sparse_conv_compatibility_hash():
+    config = create_vllm_config()
+    hashes = {
+        compute_nixl_compatibility_hash(
+            config, "FLASH_ATTN", sparse_conv_alignment=alignment
+        )
+        for alignment in (None, 128, 256)
+    }
+    assert len(hashes) == 3
+
+
+@pytest.mark.skip_global_cleanup
 def test_transfer_mode_changes_compatibility_hash():
     # push (WRITE) and pull (READ) connectors use incompatible transfer
     # protocols, so their compatibility hashes must differ; identical modes
