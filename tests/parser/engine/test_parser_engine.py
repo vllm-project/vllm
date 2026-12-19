@@ -2376,3 +2376,144 @@ class TestThinkMarkupWithoutReasoningParser:
         assert tool_calls is not None and len(tool_calls) == 1
         assert tool_calls[0].name == "get_weather"
         assert content == think
+
+
+class TestDeferredReasoningWhitespace:
+    """Deferred trailing whitespace in ParserEngine._strip_trailing_reasoning
+    must match non-streaming parse() across chunk boundaries, reopened
+    thinking blocks, prompt-closed reasoning, and finish_streaming()."""
+
+    @staticmethod
+    def _make_engine(
+        *,
+        initial_state: ParserState = ParserState.CONTENT,
+        turn_boundary_tokens: tuple[str, ...] = (),
+        vocab: dict[str, int] | None = None,
+    ) -> ParserEngine:
+        cfg = dataclasses.replace(
+            _combined_config(),
+            initial_state=initial_state,
+            turn_boundary_tokens=turn_boundary_tokens,
+            strip_trailing_reasoning_whitespace=True,
+        )
+        return ParserEngine(
+            make_mock_tokenizer(vocab or _VOCAB), parser_engine_config=cfg
+        )
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("<think>plan   \n</think>ok", id="single_trailing_ws"),
+            pytest.param(
+                "<think>plan</think><think>if x < y</think>ok",
+                id="reopened_partial_lt",
+            ),
+            pytest.param(
+                "<think>a</think><think>line1\n<tag> and z </ w</think>ok",
+                id="reopened_newline_and_lt_slash",
+            ),
+            pytest.param(
+                "<think>first </think><think>second  </think>ok",
+                id="consecutive_blocks_ws",
+            ),
+            pytest.param(
+                "<think>first   </think>mid<think>second  </think>end",
+                id="interleaved_content_between_blocks",
+            ),
+            pytest.param("<think>check <", id="eof_partial_lt"),
+            pytest.param("<think>check </", id="eof_partial_close_tag"),
+            pytest.param("<think>check   ", id="eof_trailing_ws"),
+        ],
+    )
+    @pytest.mark.parametrize("chunk_size", [1, 2, 3, None])
+    def test_streaming_matches_non_streaming(self, mock_request, text, chunk_size):
+        expected_reasoning, expected_content, _ = self._make_engine().parse(
+            text, mock_request, enable_auto_tools=True
+        )
+
+        step = len(text) if chunk_size is None else chunk_size
+        chunks = [text[i : i + step] for i in range(0, len(text), step)]
+
+        engine = self._make_engine()
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            delta = engine.parse_delta(
+                chunk, [], mock_request, finished=(idx == len(chunks) - 1)
+            )
+            if delta is not None:
+                if delta.reasoning:
+                    reasoning_parts.append(delta.reasoning)
+                if delta.content:
+                    content_parts.append(delta.content)
+
+        streamed_reasoning = "".join(reasoning_parts) or None
+        streamed_content = "".join(content_parts) or None
+        assert streamed_reasoning == expected_reasoning
+        assert streamed_content == expected_content
+        assert engine._deferred_reasoning == ""
+
+    def test_prompt_closed_reopened_think_matches_non_streaming(self, mock_request):
+        vocab = {**_VOCAB, "<|im_start|>": 204}
+        text = "ok<think>if x < y</think>done"
+
+        ref = self._make_engine(
+            initial_state=ParserState.REASONING,
+            turn_boundary_tokens=("<|im_start|>",),
+            vocab=vocab,
+        )
+        ref.set_prompt_token_ids([204, 201])
+        expected_reasoning, expected_content, _ = ref.parse(
+            text, mock_request, enable_auto_tools=True
+        )
+
+        engine = self._make_engine(
+            initial_state=ParserState.REASONING,
+            turn_boundary_tokens=("<|im_start|>",),
+            vocab=vocab,
+        )
+        engine.set_prompt_token_ids([204, 201])
+        engine.initialize_streaming()
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        for idx, ch in enumerate(text):
+            delta = engine.parse_delta(
+                ch, [], mock_request, finished=(idx == len(text) - 1)
+            )
+            if delta is not None:
+                if delta.reasoning:
+                    reasoning_parts.append(delta.reasoning)
+                if delta.content:
+                    content_parts.append(delta.content)
+
+        assert "".join(reasoning_parts) == expected_reasoning == "if x < y"
+        assert "".join(content_parts) == expected_content == "okdone"
+
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            pytest.param(("<think>", "check ", "<"), id="eof_partial_lt"),
+            pytest.param(("<think>", "check ", "</"), id="eof_partial_close_tag"),
+            pytest.param(("<think>", "check", "   "), id="eof_trailing_ws"),
+        ],
+    )
+    def test_finish_streaming_matches_non_streaming(self, mock_request, chunks):
+        expected_reasoning, _, _ = self._make_engine().parse(
+            "".join(chunks), mock_request, enable_auto_tools=True
+        )
+
+        engine = self._make_engine()
+        parts: list[str] = []
+        prev = ""
+        for chunk in chunks:
+            curr = prev + chunk
+            delta = engine.extract_reasoning_streaming(prev, curr, chunk, [], [], [])
+            if delta is not None and delta.reasoning:
+                parts.append(delta.reasoning)
+            prev = curr
+        tail = engine.finish_streaming()
+        if tail is not None and tail.reasoning:
+            parts.append(tail.reasoning)
+
+        assert ("".join(parts) or None) == expected_reasoning
+        assert engine._deferred_reasoning == ""

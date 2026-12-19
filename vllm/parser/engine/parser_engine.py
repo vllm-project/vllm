@@ -307,7 +307,10 @@ class ParserEngine(Parser):
     def finish_streaming(self) -> DeltaMessage | None:
         events = self._engine.finish()
         if events or self._deferred_content:
-            return self._events_to_delta(events, finished=True)
+            return self._strip_trailing_reasoning(
+                self._events_to_delta(events, finished=True), finished=True
+            )
+        self._deferred_reasoning = ""
         return None
 
     def _reset(self, initial_state: ParserState | None = None) -> None:
@@ -592,7 +595,7 @@ class ParserEngine(Parser):
         if finished:
             events.extend(self._engine.finish())
         result = self._events_to_delta(events, finished=finished)
-        result = self._strip_trailing_reasoning(result)
+        result = self._strip_trailing_reasoning(result, finished=finished)
 
         # Suppress reasoning deltas if not requested
         if result and not request.include_reasoning:
@@ -605,9 +608,11 @@ class ParserEngine(Parser):
     def _strip_trailing_reasoning(
         self,
         delta: DeltaMessage | None,
+        *,
+        finished: bool = False,
     ) -> DeltaMessage | None:
-        """Strip trailing whitespace from reasoning, deferring it until we
-        know whether more reasoning follows or reasoning has ended.
+        """Strip trailing whitespace from reasoning, deferring it until more
+        reasoning arrives or the stream finishes.
 
         Runs in `parse_delta` *after* `_events_to_delta` (and any
         subclass overrides) so that overrides see the raw reasoning text.
@@ -620,7 +625,7 @@ class ParserEngine(Parser):
         if delta is not None and delta.reasoning is not None:
             combined = self._deferred_reasoning + delta.reasoning
             trimmed = combined.rstrip()
-            self._deferred_reasoning = combined[len(trimmed) :]
+            self._deferred_reasoning = "" if finished else combined[len(trimmed) :]
             delta.reasoning = trimmed or None
             if (
                 delta.reasoning is None
@@ -628,7 +633,7 @@ class ParserEngine(Parser):
                 and not delta.tool_calls
             ):
                 return None
-        elif self._deferred_reasoning and self._reasoning_ended:
+        elif finished:
             self._deferred_reasoning = ""
         return delta
 
