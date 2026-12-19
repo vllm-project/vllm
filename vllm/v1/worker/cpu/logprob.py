@@ -193,17 +193,20 @@ def compute_prompt_logprobs_with_chunking(
         end_idx = start_idx + CHUNK_SIZE
         # NOTE(woosuk): logits_fn can be slow because it involves all-gather.
         prompt_logits = logits_fn(prompt_hidden_states[start_idx:end_idx])
-        requested_num = (
-            prompt_logits.shape[-1]
-            if num_prompt_logprobs == -1
-            else num_prompt_logprobs
-        )
+        vocab_size = prompt_logits.shape[-1]
+        requested_num = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+        targets = prompt_token_ids[start_idx:end_idx]
+        oov_mask = (targets < 0) | (targets >= vocab_size)
+        # Multimodal placeholders can be valid inputs without an output logit.
         result = compute_topk_scores(
             prompt_logits,
             requested_num,
-            prompt_token_ids[start_idx:end_idx],
+            targets.clamp(0, vocab_size - 1),
             logits_mode=logits_mode,
         )
+        result.logprob_token_ids[:, 0] = targets
+        result.logprobs[:, 0].masked_fill_(oov_mask, float("-inf"))
+        result.selected_token_ranks.masked_fill_(oov_mask, vocab_size + 1)
         token_ids.append(result.logprob_token_ids)
         scores.append(result.logprobs)
         ranks.append(result.selected_token_ranks)
