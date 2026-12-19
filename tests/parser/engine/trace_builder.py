@@ -34,6 +34,7 @@ from vllm.parser.engine.registered_adapters import (
     DeepSeekV4Parser,
     DeepSeekV32Parser,
     DeepSeekV41Parser,
+    ErgoParser,
     Gemma4Parser,
     Glm47MoeParser,
     GraniteParser,
@@ -1462,12 +1463,48 @@ _GRANITE_SCENARIOS: list[Scenario] = [
 ]
 
 
+# ── Ergo (CONTROL-piece markers, JSON tool calls, starts in REASONING) ──
+
+_ERGO_VOCAB: dict[str, int] = {"<ctrl2>": 7, "<ctrl3>": 8, "<ctrl4>": 9}
+
+
+def _ergo_segments(scenario: Scenario) -> list[tuple[str, bool]]:
+    segs: list[tuple[str, bool]] = [(scenario.reasoning or "", False)]
+    if scenario.content is not None or scenario.tool_calls is not None:
+        segs.append(("<ctrl2>", True))
+    segs.append((scenario.content or "", False))
+    for tc in scenario.tool_calls or []:
+        body = json.dumps({"name": tc.name, "arguments": tc.arguments})
+        segs.extend([("<ctrl3>", True), (body, False), ("<ctrl4>", True)])
+    return segs
+
+
+def _build_ergo(scenario: Scenario, validate: bool = True) -> Sample | None:
+    if scenario.tool_calls is not None and not scenario.tool_calls:
+        # Ergo has no tool block wrapper, so an empty one cannot occur.
+        return None
+    sample = _make_sample(
+        sample_id=f"ergo-{scenario.id}",
+        description=scenario.description,
+        vocab=_ERGO_VOCAB,
+        segments=_ergo_segments(scenario),
+        expected_reasoning=scenario.reasoning or "",
+        expected_content=scenario.content,
+        expected_tool_calls=_expected_tc(scenario),
+        tools=_expected_tools(scenario),
+    )
+    if validate:
+        _validate_sample(sample, ErgoParser)
+    return sample
+
+
 # ── Registry and public API ──────────────────────────────────────────
 
 _BUILDERS: dict[str, Any] = {
     "deepseek_v32": _build_deepseek_v32,
     "deepseek_v4": _build_deepseek_v4,
     "deepseek_v41": functools.partial(_build_deepseek_v4, v41=True),
+    "ergo": _build_ergo,
     "gemma4": _build_gemma4,
     "granite": _build_granite,
     "minimax_m2": _build_minimax_m2,
