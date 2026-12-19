@@ -4,6 +4,7 @@
 import os
 from typing import TYPE_CHECKING
 
+import regex as re
 from huggingface_hub.utils import HfHubHTTPError, HFValidationError
 from torch import nn
 from transformers import PreTrainedConfig
@@ -312,7 +313,9 @@ def is_in_target_modules(
     """Check if a module passes the deployment-time target_modules filter.
 
     When target_modules is None (no restriction), all modules pass.
-    Otherwise, the module's suffix must be in the target_modules list.
+    Otherwise, the module's suffix or full name must be in the target_modules
+    list, or the full name must match an entry of the form `re:<pattern>`
+    (with `re.fullmatch`).
 
     Args:
         module_name: Full dot-separated module name.
@@ -327,6 +330,10 @@ def is_in_target_modules(
 
     """
     if target_modules is None:
+        return True
+    if any(
+        re.fullmatch(t[3:], module_name) for t in target_modules if t.startswith("re:")
+    ):
         return True
     target_module_set = set(target_modules)
     module_suffix = module_name.split(".")[-1]
