@@ -177,12 +177,19 @@ def hf_tokenizer(request) -> TokenizersBackend:
     return tokenizer
 
 
-def _request(prompt_token_ids: list[int], skip_special_tokens: bool):
+def _request(
+    prompt_token_ids: list[int],
+    skip_special_tokens: bool,
+    spaces_between_special_tokens: bool = True,
+):
     return EngineCoreRequest(
         request_id="",
         prompt_token_ids=prompt_token_ids,
         mm_features=None,
-        sampling_params=SamplingParams(skip_special_tokens=skip_special_tokens),
+        sampling_params=SamplingParams(
+            skip_special_tokens=skip_special_tokens,
+            spaces_between_special_tokens=spaces_between_special_tokens,
+        ),
         pooling_params=None,
         arrival_time=0.0,
         lora_request=None,
@@ -192,7 +199,12 @@ def _request(prompt_token_ids: list[int], skip_special_tokens: bool):
 
 
 def _assert_streams_like_full_prompt(
-    monkeypatch, hf_tokenizer, prompt: list[int], continuation: list[int], skip: bool
+    monkeypatch,
+    hf_tokenizer,
+    prompt: list[int],
+    continuation: list[int],
+    skip: bool,
+    spaces_between_special_tokens: bool = True,
 ) -> None:
     backend = hf_tokenizer.backend_tokenizer
     if not backend.decode(prompt, skip_special_tokens=skip).endswith("\ufffd"):
@@ -202,7 +214,9 @@ def _assert_streams_like_full_prompt(
             bool(backend.decode([t], skip_special_tokens=skip)) for t in seed
         )
         assert seed_tokens_with_text <= INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET + 3
-    request = _request(prompt, skip)
+        if prompt:
+            assert len(seed) <= len(prompt)
+    request = _request(prompt, skip, spaces_between_special_tokens)
     tail = FastIncrementalDetokenizer(hf_tokenizer, request)
     with monkeypatch.context() as m:
         m.setattr(detokenizer, "get_decode_stream_seed", lambda tok, ids, skip: ids)
@@ -263,14 +277,26 @@ def test_seed_length_is_independent_of_prompt_length(hf_tokenizer, skip_special_
     backend = hf_tokenizer.backend_tokenizer
     ids = hf_tokenizer.encode("the is ok. 我很 ", add_special_tokens=False)
     prompt = ids * (100_000 // len(ids))
-    for specials in (0, 40):
+    long_special_run = detokenizer._MAX_SEED_WINDOW + 44
+    for specials in (0, 40, long_special_run):
+        full_prompt = prompt + [hf_tokenizer.all_special_ids[0]] * specials
         seed = get_decode_stream_seed(
             backend,
-            prompt + [hf_tokenizer.all_special_ids[0]] * specials,
+            full_prompt,
             skip_special_tokens,
         )
         assert seed is not None
-        assert len(seed) <= specials + 2 * INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+        if specials <= detokenizer._MAX_SEED_WINDOW:
+            assert len(seed) <= specials + 2 * INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+        else:
+            # A long no-text tail must not seed DecodeStream with the prompt.
+            assert seed != full_prompt
+            assert len(seed) < len(full_prompt)
+            assert len(seed) <= (
+                detokenizer._MAX_SEED_WINDOW
+                + INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+                + 3
+            )
 
 
 def test_empty_and_missing_prompt(hf_tokenizer):
@@ -288,3 +314,99 @@ def test_prompt_ending_mid_character_keeps_full_prompt_seed():
     assert len(get_decode_stream_seed(backend, ids, True)) <= (
         INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET + 3
     )
+
+
+def _no_text_then_text_continuation(hf_tokenizer) -> list[int]:
+    special = hf_tokenizer.all_special_ids[0]
+    continuation = hf_tokenizer.encode(CONTINUATION, add_special_tokens=False)
+    partial_utf8 = hf_tokenizer.encode("🙂", add_special_tokens=False)
+    return [special] * 8 + partial_utf8[:1] + continuation + partial_utf8 + continuation
+
+
+@pytest.mark.parametrize("skip_special_tokens", [True, False])
+@pytest.mark.parametrize("spaces_between_special_tokens", [True, False])
+def test_long_special_run_streams_same_text_as_full_prompt(
+    monkeypatch,
+    hf_tokenizer,
+    skip_special_tokens,
+    spaces_between_special_tokens,
+):
+    """A prompt ending in more skipped specials than the seed window streams
+    the same text as full-prompt seeding, including no-text output tokens."""
+    ids = hf_tokenizer.encode(TEXT, add_special_tokens=False)
+    special = hf_tokenizer.all_special_ids[0]
+    continuation = _no_text_then_text_continuation(hf_tokenizer)
+    for num_specials in (
+        detokenizer._MAX_SEED_WINDOW + 1,
+        detokenizer._MAX_SEED_WINDOW + 44,
+    ):
+        prompt = ids + [special] * num_specials
+        seed = get_decode_stream_seed(
+            hf_tokenizer.backend_tokenizer, prompt, skip_special_tokens
+        )
+        assert seed is not None
+        if skip_special_tokens:
+            assert seed != prompt
+            assert len(seed) <= (
+                detokenizer._MAX_SEED_WINDOW
+                + INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+                + 3
+            )
+        _assert_streams_like_full_prompt(
+            monkeypatch,
+            hf_tokenizer,
+            prompt,
+            continuation,
+            skip_special_tokens,
+            spaces_between_special_tokens,
+        )
+
+
+@pytest.mark.parametrize("skip_special_tokens", [True, False])
+def test_all_special_and_mixed_prompts_stream_same_text_as_full_prompt(
+    monkeypatch, hf_tokenizer, skip_special_tokens
+):
+    """All-special, mixed, short, and empty prompts keep full-prompt streaming."""
+    ids = hf_tokenizer.encode(TEXT, add_special_tokens=False)
+    special = hf_tokenizer.all_special_ids[0]
+    continuation = _no_text_then_text_continuation(hf_tokenizer)
+    long_run = detokenizer._MAX_SEED_WINDOW + 44
+    prompts = [
+        [special] * long_run,
+        [special] * 8,
+        ids[:1],
+        ids[:3],
+        ids + [special, ids[-1], special] * 40,
+        ids[:-2] + [special] * long_run + ids[-2:],
+    ]
+    backend = hf_tokenizer.backend_tokenizer
+    for prompt in prompts:
+        seed = get_decode_stream_seed(backend, prompt, skip_special_tokens)
+        assert seed is not None
+        if (
+            skip_special_tokens
+            and len(prompt) > detokenizer._MAX_SEED_WINDOW
+            and not backend.decode(prompt, skip_special_tokens=True).endswith("\ufffd")
+        ):
+            assert len(seed) <= (
+                detokenizer._MAX_SEED_WINDOW
+                + INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET
+                + 3
+            )
+        _assert_streams_like_full_prompt(
+            monkeypatch, hf_tokenizer, prompt, continuation, skip_special_tokens
+        )
+
+
+def test_prompt_ending_mid_character_with_long_special_run_keeps_full_prompt_seed():
+    """U+FFFD at the prompt boundary still seeds with the full prompt."""
+    hf_tokenizer = TokenizersBackend(tokenizer_object=_byte_level(), eos_token=EOS)
+    ids = hf_tokenizer.encode("the is ok 𠜎", add_special_tokens=False)
+    backend = hf_tokenizer.backend_tokenizer
+    special = hf_tokenizer.all_special_ids[0]
+    incomplete = ids[:-1]
+    assert backend.decode(incomplete, skip_special_tokens=True).endswith("\ufffd")
+    assert get_decode_stream_seed(backend, incomplete, True) == incomplete
+    prompt = incomplete + [special] * (detokenizer._MAX_SEED_WINDOW + 44)
+    assert backend.decode(prompt, skip_special_tokens=True).endswith("\ufffd")
+    assert get_decode_stream_seed(backend, prompt, True) == prompt
