@@ -16,6 +16,7 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.clients import (
     HTTPVLLMWeightSyncClient,
+    LLMWeightSyncClient,
     RayVLLMWeightSyncClient,
 )
 from vllm.distributed.weight_transfer.factory import (
@@ -30,6 +31,7 @@ __all__ = [
     "WeightTransferTrainerFactory",
     "VLLMWeightSyncClient",
     "HTTPVLLMWeightSyncClient",
+    "LLMWeightSyncClient",
     "RayVLLMWeightSyncClient",
     "ParamMeta",
     "Replicate",

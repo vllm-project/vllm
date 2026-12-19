@@ -138,7 +138,7 @@ WRITE mode is used by default. READ mode can be configured by setting `--kv-tran
 
 ### Hybrid attention and recurrent state
 
-WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. Sliding-window WRITE and hybrid speculative methods other than DSpark remain unsupported.
+WRITE mode supports hybrid attention plus Mamba/KDA models, including DSpark. Use matching cache layouts on both instances, keep prefix caching enabled, and `read_mode: false` in each instance's `kv_connector_extra_config`. Both peers must support hybrid WRITE. WRITE also supports sliding-window groups, MLA or not (for example DeepSeek-V4, or a DSpark drafter with a sliding window), with or without speculative decoding; P writes only the window blocks D backs. Speculative methods other than DSpark on Mamba/KDA models remain unsupported in WRITE mode.
 
 For DSpark, configure the same draft model on both instances through `--speculative-config`. Target and draft attention groups retain their own block IDs and token spans; only the running recurrent state is transferred, not speculative scratch slots. The producer transfers the state after the first N-1 prompt tokens, and the consumer recomputes the last prompt token. Convolution and SSM transfers must both finish before the layer is complete.
 
@@ -189,6 +189,15 @@ Pipeline parallelism is supported only on a prefill instance (`kv_producer`) in 
 
 !!! note
     GLM-5 (`GlmMoeDsaForCausalLM`) layers reuse the sparse-attention top-k selection of the nearest earlier layer that runs the indexer, so a pipeline stage must start on a layer that runs its own indexer (for GLM-5.2: layers 0, 1, 2, 6, 10, ..., 74). vLLM's default split of the 78 layers at pipeline size 4 (19, 20, 20, 19) does not; set `VLLM_PP_LAYER_PARTITION=22,20,20,16`.
+
+### Decode context parallelism
+
+In WRITE mode a prefill instance without DCP can feed a decode instance with `--decode-context-parallel-size` (DCP) greater than 1, for MLA models, including hybrid models whose other layers keep a recurrent state. The decode instance deals the tokens of a request to the ranks of a DCP group in groups of `--cp-kv-cache-interleave-size` tokens, and each prefill rank writes a decode rank only the tokens that rank holds, so every token is written once per DCP group instead of once per decode rank. A recurrent state is not split by token: each decode rank receives the state of its TP heads, as without DCP.
+
+- `--cp-kv-cache-interleave-size` is optional on the decode instance and must divide the KV cache block size. Each group of interleaved tokens is one copy, so when it is not set the decode instance uses the block size, which gives the fewest copies. With speculative decoding it stays 1, which DCP on ROCm's MLA attention backend (`ROCM_AITER_MLA`) needs. When both instances use DCP, set it to the same value on both.
+- Instances with the same DCP size in WRITE or READ modes work as before with any interleave that is the same on both prefill and decode, if they also have the same tensor parallel size. Instances whose DCP sizes or interleaves differ in any other way refuse each other at the handshake.
+- A refused handshake logs the reason and fails the requests that need it: the decode instance returns an error for each, or recomputes it with `kv_load_failure_policy` set to `recompute`.
+- Both instances must run a vLLM version with this support: a prefill instance without it cannot detect a DCP decode instance and writes into the wrong blocks.
 
 ### Transport configuration
 
