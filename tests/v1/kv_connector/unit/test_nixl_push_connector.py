@@ -33,10 +33,14 @@ import msgspec
 import numpy as np
 import pytest
 
-from vllm.distributed.kv_transfer.kv_connector.utils import TransferTopology
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    KVOutputAggregator,
+    TransferTopology,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPushConnector
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
@@ -57,8 +61,10 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
+    create_model_runner_output,
     create_request,
     expand_strided_descs,
+    make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
     pair_locals,
@@ -267,6 +273,7 @@ class TestPushScheduler:
         scheduler_output.scheduled_cached_reqs = MagicMock(
             req_ids=[], resumed_req_ids=set()
         )
+        scheduler_output.kv_checksums_to_send = None
 
         # Patch parent build_connector_meta so we don't have to set up
         # all the base scheduler plumbing.
@@ -283,6 +290,7 @@ class TestPushScheduler:
         # Staging dicts cleared.
         assert sched._push_pending_registrations == {}
         assert sched._newly_finished_push_blocks == {}
+        assert meta.push_finished_kv_checksums == {}
         # Lease bookkeeping kept until the WRITE completes.
         assert "req-p-9" in sched._finished_request_blocks
 
@@ -342,6 +350,26 @@ class TestPushScheduler:
         )
         assert "req-p-x" not in sched._finished_request_blocks
         assert "req-d-x" not in sched._push_registration_deadlines
+
+    def test_kv_checksums_ship_with_finished_blocks(self):
+        """The KV checksums of requests finished since the last step ride the
+        same metadata as their finished blocks."""
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-p-1", is_d_side=False)
+        sched.request_finished(request, ([4, 5, 6],))
+
+        with patch.object(
+            sched.__class__.__mro__[1],
+            "build_connector_meta",
+            return_value=NixlConnectorMetadata(),
+        ):
+            meta = sched.build_connector_meta(
+                MagicMock(kv_checksums_to_send={"req-p-1": b"checksums"})
+            )
+
+        assert meta.push_finished_blocks.keys() == {"req-p-1"}
+        assert meta.push_finished_kv_checksums == {"req-p-1": b"checksums"}
 
     def test_registration_watchdog_expires(self, caplog):
         """Stale D registrations whose deadline has passed are dropped at
@@ -405,6 +433,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._send_failures = set()
         w._sending_transfers_lock = threading.Lock()
         w._push_finished_blocks = {}
+        w._push_kv_checksums = {}
+        w._received_kv_checksums = {}
         w._pending_d_registrations = {}
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
@@ -439,6 +469,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.pcp_rank = 0
         w.dcp_size = 1
         w.pcp_dcp_sharded = False
+        w._replicated_pcp_done_sending = set()
         w.world_size = 1
         w.pp_size = 1
         w.dcp_size = 1
@@ -762,6 +793,7 @@ class TestPushWriterStartLoadKv:
         meta.push_finished_blocks = {
             "req-E": (([5, 6, 7],), "xfer-E"),
         }
+        meta.push_finished_kv_checksums = {"req-E": b"checksums"}
 
         w.start_load_kv(meta)
 
@@ -771,6 +803,7 @@ class TestPushWriterStartLoadKv:
             "req-E",
             ([5, 6, 7],),
             "xfer-E",
+            b"checksums",
         )
         assert w._push_writer_wake.is_set()
         assert w.start_push_calls == []
@@ -797,6 +830,39 @@ class TestPushWriterStartLoadKv:
         assert w._push_writer_wake.is_set() is sharded
         assert isinstance(w._send_heartbeats, MagicMock)
         assert w._send_heartbeats.called is sharded
+        assert w._replicated_pcp_done_sending == (set() if sharded else {"req"})
+
+    @patch("vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper")
+    def test_replicated_pcp_producer_send_aggregation_completes(
+        self, _mock_nixl, default_vllm_config, dist_init
+    ):
+        """PCP=2 replicated producer: rank 0's WRITE to D completes and rank 1
+        reports a synthetic completion, so the world_size=2 aggregation frees
+        the request on P."""
+        req_id = "req"
+        connectors = [make_nixl_pcp_producer(NixlPushConnector, r) for r in (0, 1)]
+        for connector in connectors:
+            connector.connector_worker.transfer_topo = MagicMock()
+            meta = NixlConnectorMetadata()
+            meta.reqs_in_batch.add(req_id)
+            meta.reqs_to_send[req_id] = time.perf_counter() + 30
+            connector.connector_worker.start_load_kv(meta)
+        # Rank 0 pushes; it learns the push finished from its WRITE handle.
+        rank0 = connectors[0].connector_worker
+        rank0.xfer_stats = MagicMock()
+        rank0.nixl_wrapper.check_xfer_state.return_value = "DONE"
+        with rank0._sending_transfers_lock:
+            rank0._sending_transfers[req_id].append(101)
+
+        aggregator = KVOutputAggregator.from_connector(connectors[0], world_size=2)
+        outputs = [
+            create_model_runner_output(
+                [], finished_sending=c.get_transfer_results(set()).finished_sending
+            )
+            for c in connectors
+        ]
+        aggregated = aggregator.aggregate(outputs)
+        assert aggregated.kv_connector_output.finished_sending == {req_id}
 
 
 # The P→D handshake must run on the base worker's background executor, never
@@ -1085,6 +1151,40 @@ class TestPushWriterNotifs:
 
         assert request_id in w._recving_transfers
 
+    @pytest.mark.parametrize("with_checksums", [False, True])
+    def test_completion_notif_delivers_kv_checksums(
+        self, monkeypatch: pytest.MonkeyPatch, with_checksums: bool
+    ):
+        """P's WRITE completion notif carries the request's KV checksums when
+        the scheduler sent any; D reports them with the finished load."""
+        producer, _ = TestPushPrefixCaching._worker_driving_xfer(monkeypatch)
+        if with_checksums:
+            producer._push_kv_checksums["p-req"] = b"checksums"
+        _real_do_start_push_kv(
+            producer,
+            "p-req",
+            ([10],),
+            _registration_data("d:req", local_block_ids=([500],)),
+        )
+        notif = producer.nixl_wrapper.make_prepped_xfer.call_args.kwargs["notif_msg"]
+
+        consumer = _StubWriterWorker.fresh()
+        consumer._recving_metadata["d:req"] = MagicMock()
+        consumer._push_senders[_recv_engine_id(consumer, "d:req")] = {0: 1}
+        consumer._pending_completion_notifs.put(notif)
+        consumer._get_new_notifs()
+        assert "d:req" in consumer._recving_transfers
+
+        with patch.object(
+            NixlPushConnectorWorker.__mro__[1],
+            "get_transfer_results",
+            return_value=KVConnectorTransferResults(finished_recving={"d:req"}),
+        ):
+            results = consumer.get_transfer_results()
+        expected = {"d:req": b"checksums"} if with_checksums else {}
+        assert results.kv_checksums == expected
+        assert consumer._received_kv_checksums == {}
+
     def test_get_transfer_results_evicts_completed_state(self):
         """Transfer completion should enqueue evictions and wake the writer."""
         w = _StubWriterWorker.fresh()
@@ -1119,7 +1219,6 @@ class TestPushWriterNotifs:
         w._log_failure = MagicMock()  # type: ignore[method-assign]
         w._invalid_block_ids = queue.Queue()
         w._pending_recv_notifs = {}
-        w._replicated_pcp_done_sending = set()
         w._expired_send_reqs = set()
         w.use_host_buffer = False
         return w

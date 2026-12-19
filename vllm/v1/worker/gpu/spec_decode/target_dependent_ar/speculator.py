@@ -247,9 +247,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.on_prefill_end(
             num_reqs,
             num_speculative_tokens=num_speculative_tokens,
-            is_single_token_per_req=(
-                num_tokens == num_reqs and max_query_len == 1
-            ),
+            is_single_token_per_req=(num_tokens == num_reqs and max_query_len == 1),
         )
 
         if num_speculative_tokens <= 1:

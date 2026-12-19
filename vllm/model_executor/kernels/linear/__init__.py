@@ -52,6 +52,7 @@ from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferFp8DeepGemmDynamicBlockLinearKernel,
     FlashInferFp8LinearKernel,
+    FlashInferTrtllmFp8BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.humming import (
     HummingFp8LinearKernel,
@@ -64,6 +65,7 @@ from vllm.model_executor.kernels.linear.fp8.pytorch import (
     ChannelWiseTorchFp8LinearKernel,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
+    TorchW8A16Fp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.rocm import (
     ROCmFp8LinearKernel,
@@ -104,6 +106,9 @@ from vllm.model_executor.kernels.linear.mixed_precision import (
     MPLinearKernel,
     MPLinearLayerConfig,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.aiter_hipb_w4a16 import (
+    AiterHipbW4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.conch import (
     ConchLinearKernel,
 )
@@ -115,9 +120,6 @@ from vllm.model_executor.kernels.linear.mixed_precision.cutlass import (
 )
 from vllm.model_executor.kernels.linear.mixed_precision.dynamic_4bit import (
     Dynamic4bitLinearKernel,
-)
-from vllm.model_executor.kernels.linear.mixed_precision.exllama import (
-    ExllamaLinearKernel,
 )
 from vllm.model_executor.kernels.linear.mixed_precision.humming import (
     HummingLinearKernel,
@@ -178,8 +180,15 @@ from vllm.model_executor.kernels.linear.mxfp4.pytorch import (
 from vllm.model_executor.kernels.linear.mxfp4.rdna3_hip import (
     Rdna3W4A8MxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
+    Rdna4Mxfp4EmulationLinearKernel,
+    Rdna4Mxfp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
+    ZentorchMxFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp6 import (
     MxFp6LinearKernel,
@@ -349,6 +358,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         FlashInferCutedslMxfp8LinearKernel,
     },
     "flashinfer_trtllm": {
+        FlashInferTrtllmFp8BlockLinearKernel,
         FlashInferTrtllmMxfp8LinearKernel,
         FlashInferTrtllmNvFp4LinearKernel,
     },
@@ -388,6 +398,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         ChannelWiseTorchFp8LinearKernel,
         RowWiseTorchFp8LinearKernel,
         BlockWiseTorchFp8LinearKernel,
+        TorchW8A16Fp8LinearKernel,
         TorchMxFp4LinearKernel,
         TorchMxFp8LinearKernel,
         TorchNvFp4LinearKernel,
@@ -411,14 +422,15 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "conch": {
         ConchLinearKernel,
     },
-    "exllama": {
-        ExllamaLinearKernel,
+    "flydsl": {
+        Rdna4Mxfp4LinearKernel,
     },
     "emulation": {
         EmulationMxfp8LinearKernel,
         EmulationNvFp4LinearKernel,
         EmulationMxfp6LinearKernel,
         EmulationMxfp4LinearKernel,
+        Rdna4Mxfp4EmulationLinearKernel,
     },
     "xpu": {
         XPUW8A8Fp8LinearKernel,
@@ -527,6 +539,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         XPUW8A16Fp8LinearKernel,
         XPUW8A8Fp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
+        RowWiseTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
     ],
 }
@@ -539,6 +552,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
     PlatformEnum.CUDA: [
         FlashInferFp8DeepGemmDynamicBlockLinearKernel,
         DeepGemmFp8BlockLinearKernel,
+        FlashInferTrtllmFp8BlockLinearKernel,
         CutlassFp8BlockLinearKernel,
         B12xFp8BlockLinearKernel,
         MarlinFp8LinearKernel,
@@ -568,11 +582,12 @@ _POSSIBLE_WFP8A16_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         MarlinFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        # To be added
+        TorchW8A16Fp8LinearKernel,
     ],
     PlatformEnum.CPU: [
         CPUFp8W8A16BlockLinearKernel,
         CPUFp8ChannelWiseLinearKernel,
+        TorchW8A16Fp8LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW8A16Fp8LinearKernel,
@@ -586,21 +601,21 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
         MacheteLinearKernel,
         MarlinLinearKernel,
         ConchLinearKernel,
-        ExllamaLinearKernel,
-        TritonW4A16LinearKernel,
         HummingLinearKernel,
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        AiterHipbW4A16LinearKernel,
         RDNA3W4A16LinearKernel,
         RDNAHybridW4A16LinearKernel,
         RDNAW8A16LinearKernel,
         TritonW4A16LinearKernel,
         ConchLinearKernel,
-        ExllamaLinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
         Dynamic4bitLinearKernel,
@@ -679,11 +694,14 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        Rdna4Mxfp4LinearKernel,
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
+        Rdna4Mxfp4EmulationLinearKernel,
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.CPU: [
+        ZentorchMxFp4LinearKernel,
         CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
@@ -876,6 +894,7 @@ def init_fp8_linear_kernel(
     weight_shape: tuple[int, int],
     force_kernel: type[Fp8LinearKernel] | None = None,
     module_name: str | None = None,
+    activation_scale_ue8m0: bool = False,
 ) -> Fp8LinearKernel | Fp8BlockLinearKernel:
     # TODO: migrate to oracle base method.
     if LinearKernelOracle.maybe_skip_for_requantization_source():
@@ -887,6 +906,7 @@ def init_fp8_linear_kernel(
         input_dtype=input_dtype,
         out_dtype=out_dtype,
         weight_shape=weight_shape,
+        activation_scale_ue8m0=activation_scale_ue8m0,
     )
 
     if activation_quant_key.scale.group_shape.is_per_group():
@@ -1203,6 +1223,8 @@ def _resolve_linear_activation_key(
 
 def init_mxfp4_linear_kernel(
     activation_quant_key: QuantKey | None = None,
+    *,
+    has_static_input_scale: bool = False,
 ) -> MxFp4LinearKernel:
     """Select and instantiate the best MXFP4 linear kernel for the
     current platform.
@@ -1213,12 +1235,13 @@ def init_mxfp4_linear_kernel(
         return FakeMxFp4LinearKernel()
 
     activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
-    config = MxFp4LinearLayerConfig(
-        activation_quant_key=activation_quant_key,
-    )
-
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
+    if platform is PlatformEnum.ROCM:
+        from vllm.platforms.rocm import on_rdna4
+
+        rdna4_kernels = (Rdna4Mxfp4LinearKernel, Rdna4Mxfp4EmulationLinearKernel)
+        possible = [k for k in possible if k not in rdna4_kernels or on_rdna4()]
 
     if envs.VLLM_BATCH_INVARIANT and platform in (
         PlatformEnum.CUDA,
@@ -1233,6 +1256,11 @@ def init_mxfp4_linear_kernel(
         quantization="mxfp4",
     )
 
+    config = MxFp4LinearLayerConfig(
+        activation_quant_key=activation_quant_key,
+        has_static_input_scale=has_static_input_scale,
+        activation_override_is_set=_user_linear_activation_override_is_set(),
+    )
     kernel_cls, failure_reasons = _first_usable_kernel(
         possible,
         config,
@@ -1538,6 +1566,7 @@ __all__ = [
     "CutlassInt8LinearKernel",
     "FlashInferFp8LinearKernel",
     "ChannelWiseTorchFp8LinearKernel",
+    "TorchW8A16Fp8LinearKernel",
     "PerTensorTorchFp8LinearKernel",
     "RowWiseTorchFp8LinearKernel",
     "ROCmFp8LinearKernel",
@@ -1546,11 +1575,11 @@ __all__ = [
     "ZentorchWNA16LinearKernel",
     "MPLinearKernel",
     "MPLinearLayerConfig",
+    "AiterHipbW4A16LinearKernel",
     "ConchLinearKernel",
     "CPUWNA16LinearKernel",
     "CutlassW4A8LinearKernel",
     "Dynamic4bitLinearKernel",
-    "ExllamaLinearKernel",
     "RDNAHybridW4A16LinearKernel",
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
@@ -1599,6 +1628,7 @@ __all__ = [
     "_KernelT",
     "DeepGemmFp8BlockLinearKernel",
     "FlashInferFp8DeepGemmDynamicBlockLinearKernel",
+    "FlashInferTrtllmFp8BlockLinearKernel",
     "B12xFp8BlockLinearKernel",
     "B12xTensorFp8LinearKernel",
 ]

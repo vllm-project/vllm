@@ -30,15 +30,20 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
+from vllm.v1.hisparse import runtime as hisparse_runtime
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend
+from vllm.v1.hisparse.binding import allocate_hisparse_kv_caches
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheLayout,
     KVCacheTensor,
     MLAAttentionSpec,
     get_reusable_prefix_length,
 )
 
 from .utils import (
+    as_single_stage,
     create_request,
     create_vllm_config,
     make_kv_cache_config,
@@ -444,6 +449,73 @@ def test_region_pull_completion_zeros_only_own_padding(region_pull_worker):
     expected[1, 2] = 0
     assert torch.equal(backing, expected)
     assert result.finished_recving == {"request"}
+
+
+@pytest.mark.cpu_test
+def test_region_pull_completion_report_waits_for_post_processing(
+    region_pull_worker, monkeypatch
+):
+    """With a host-pinned KV cache, a receive whose completion queues GPU
+    post-processing is reported only once that work has completed: the report
+    frees an aborted request's blocks, which a zero-copy pull may reuse."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        RemoteMeta,
+        ReqMeta,
+    )
+
+    events: list[Any] = []
+
+    class FakeEvent:
+        def __init__(self):
+            self.done = False
+            events.append(self)
+
+        def record(self):
+            pass
+
+        def query(self):
+            return self.done
+
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    worker = region_pull_worker
+    worker._expired_send_reqs = set()
+    worker.deferred_recv_report = bw.DeferredBlockRelease()
+    backing = torch.full((4, 3, 8), 7, dtype=torch.uint8)
+    caches = {"host": backing[:, 1], "indexer": backing[:, 2]}
+    worker.device_kv_caches = caches
+    worker.region_members = [[name] for name in caches]
+    worker.kv_caches_base_addr = {"D": {0: [c.data_ptr() for c in caches.values()]}}
+    worker.region_num_blocks = [4, 4]
+    worker.block_len_per_layer = [8, 8]
+    worker.block_stride_per_layer = [24, 24]
+    worker._skip_dram_xfer = False
+    worker._recving_metadata = {
+        "request": ReqMeta(
+            local_block_ids=[[1, 2], [0, 1]],
+            local_physical_block_ids=[[1, 2], [0, 1]],
+            tp_size=1,
+            remote=RemoteMeta([[3]], "localhost", 1, "P", "request-P"),
+        )
+    }
+    worker._get_new_notifs = MagicMock(return_value=set())
+    worker._pop_done_transfers = MagicMock(return_value=({"request"}, set()))
+    worker._replicated_pcp_done_sending = set()
+    worker._failed_recv_reqs = queue.Queue()
+    worker._recv_failures = set()
+    worker._send_pending_recv_notifs = MagicMock()
+    worker._sync_device_after_direct_recv = MagicMock()
+    worker.use_host_buffer = False
+    worker._reqs_to_send = {}
+
+    # The zeroing is queued, so the receive is held back behind its event.
+    assert worker.get_transfer_results().finished_recving == set()
+    assert len(events) == 1
+
+    worker._pop_done_transfers = MagicMock(return_value=(set(), set()))
+    assert worker.get_transfer_results().finished_recving == set()
+    events[0].done = True
+    assert worker.get_transfer_results().finished_recving == {"request"}
+    assert worker.get_transfer_results().finished_recving == set()
 
 
 @pytest.mark.cpu_test
@@ -1706,12 +1778,23 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
     physical_per_logical = spec.block_size // kernel_block_size
     physical_page_bytes = spec.page_size_bytes // physical_per_logical
-    host_cache = torch.zeros(
-        host_num_blocks * physical_per_logical, physical_page_bytes, dtype=torch.uint8
-    )
-    device_cache = torch.zeros(
-        gpu_num_blocks * physical_per_logical, physical_page_bytes, dtype=torch.uint8
-    )
+    host_pool = hisparse_runtime.HiSparseHostPool(vllm_config, kv_cache_config)
+    # Only pinning the host pool needs a GPU; NIXL reads where it is.
+    with (
+        patch.object(
+            hisparse_runtime,
+            "get_hisparse_backend",
+            return_value=CUDAHiSparseBackend(),
+        ),
+        patch.object(hisparse_runtime, "pin_tensor"),
+    ):
+        caches = allocate_hisparse_kv_caches(
+            kv_cache_config,
+            torch.device("cpu"),
+            KVCacheLayout.LBNHC,
+            [kernel_block_size] * 2,
+            host_pool,
+        )
 
     with (
         patch.object(bw, "NixlWrapper"),
@@ -1721,21 +1804,37 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         patch.object(bw, "current_platform", fake_platform),
         set_current_vllm_config(vllm_config),
     ):
-        worker = NixlConnectorWorker(vllm_config, "test-engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "test-engine", as_single_stage(kv_cache_config)
+        )
         worker.use_mla = True
         worker.nixl_wrapper.get_agent_metadata.return_value = b"metadata"
-        worker.register_kv_caches({"mla.host": host_cache, "mla.device": device_cache})
+        worker.register_kv_caches(caches)
 
     assert worker.num_blocks == gpu_num_blocks * physical_per_logical
     assert dict(zip(worker.region_group_ids, worker.region_num_blocks)) == {
         0: host_num_blocks * physical_per_logical,
         1: gpu_num_blocks * physical_per_logical,
     }
-    caches = {"mla.host": host_cache, "mla.device": device_cache}
     assert worker.kv_caches_base_addr[worker.engine_id][0] == [
         caches[name].data_ptr() for (name,) in worker.region_members
     ]
     assert worker.block_stride_per_layer == [physical_page_bytes] * 2
+    # NIXL registers the device allocation and the host pool's whole pinned
+    # range, which extends past the host blocks to a page boundary.
+    device_base, _ = caches.memory.base_tensors
+    registered = host_pool.registered
+    assert registered is not None and registered.nbytes > host_pool.backing.nbytes
+    ((ranges, mem_type),) = (
+        call.args for call in worker.nixl_wrapper.get_reg_descs.call_args_list
+    )
+    assert mem_type == "DRAM"
+    assert sorted(ranges) == sorted(
+        [
+            (device_base.data_ptr(), device_base.nbytes, 0, ""),
+            (registered.data_ptr(), registered.nbytes, 0, ""),
+        ]
+    )
 
 
 def _make_host_buffer_worker(copy_op):
