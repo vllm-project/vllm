@@ -111,8 +111,10 @@ class ObservabilityConfig:
     Stat loggers also receive two workload summaries, which are not printed
     in the log; read them in a custom stat logger. Each iteration record has
     `scheduled_workload`, a summary of the KV context lengths of the requests
-    that iteration scheduled, and `SchedulerStats` has `queued_workload`, a
-    summary of the requests that are still waiting.
+    that iteration scheduled, and `start_ts`, the wall-clock Unix timestamp
+    when the iteration was scheduled (or started for dummy iterations).
+    `SchedulerStats` has `queued_workload`, a summary of the requests that are
+    still waiting.
 
     Stat loggers also get a `SchedulerStats` with `engine_idle` set to `True`
     when the engine has no work left and stops stepping, and one with `False`

@@ -53,11 +53,14 @@ def test_untimed_iteration_details_disabled_without_log_stats():
 def test_untimed_iteration_details_have_no_elapsed_time():
     engine = make_fake_engine()
 
-    iteration_details = EngineCore._untimed_iteration_details(engine, None)
+    iteration_details = EngineCore._untimed_iteration_details(
+        engine, None, start_ts=123.5
+    )
 
     assert iteration_details is not None
     assert iteration_details.elapsed_ms is None
     assert iteration_details.is_dummy
+    assert iteration_details.start_ts == 123.5
     assert engine._iteration_index == 1
 
 
@@ -66,7 +69,7 @@ def test_untimed_iteration_details_copy_the_scheduled_counts():
     workload = ScheduledWorkload(sum_decode_kv_tokens=7)
     scheduler_output = SimpleNamespace(
         total_num_scheduled_tokens=11,
-        iteration_details=IterationDetails(1, 8, 2, 3, 4, 5, workload),
+        iteration_details=IterationDetails(1, 8, 2, 3, 4, 5, workload, start_ts=456.25),
     )
 
     iteration_details = EngineCore._untimed_iteration_details(engine, scheduler_output)
@@ -80,6 +83,7 @@ def test_untimed_iteration_details_copy_the_scheduled_counts():
         num_encoder_inputs=4,
         num_encoder_output_tokens=5,
         scheduled_workload=workload,
+        start_ts=456.25,
     )
 
 

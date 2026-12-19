@@ -238,6 +238,7 @@ class IterationDetails:
     num_encoder_output_tokens: int = 0
     # Only with --enable-logging-iteration-details.
     scheduled_workload: ScheduledWorkload | None = None
+    start_ts: float | None = None
 
     # Temporary aliases for existing EngineCore and worker profiler consumers.
     @property
