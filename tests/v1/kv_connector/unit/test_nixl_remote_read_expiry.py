@@ -10,7 +10,9 @@ declines such reads (`failed_recving` -> kv_load_failure_policy) unless its
 own heartbeats kept the lease alive, which it models exactly.
 """
 
+import threading
 import time
+from concurrent.futures import Future
 from unittest.mock import patch
 
 import pytest
@@ -491,3 +493,208 @@ def test_decode_scheduler_ships_the_lease_with_heartbeats():
     scheduler._stop_heartbeat(req.request_id)
     assert info.req_ids == {"prefill-2"}
     assert info.leases == {}
+
+
+@_FAKE_WRAPPER
+def test_early_heartbeat_during_reqs_to_process_preserves_lease_soundness(
+    dist_init, monkeypatch
+):
+    """A heartbeat arriving while P still holds req_id in _reqs_to_process (before
+    reqs_to_send arrives) must extend the lease once reqs_to_send is consumed."""
+    now = {"t": 100.0}
+    monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+
+    p_conn, p_worker = _make_connector()
+    d_conn, d_worker = _make_connector()
+    sent_notifs: list[bytes] = []
+    monkeypatch.setattr(
+        d_worker.nixl_wrapper,
+        "send_notif",
+        lambda agent_name, notif_msg: sent_notifs.append(notif_msg),
+    )
+    monkeypatch.setattr(
+        p_worker.nixl_wrapper,
+        "get_new_notifs",
+        lambda: {"d-agent": sent_notifs.copy()} if sent_notifs else {},
+    )
+    ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+
+    # Stage r_live and r_abort on P (both in _reqs_to_process).
+    batch_meta = NixlConnectorMetadata()
+    batch_meta.reqs_in_batch = {_REMOTE_REQ, "aborted-req"}
+    p_conn.bind_connector_metadata(batch_meta)
+    p_conn.start_load_kv(ctx)
+    p_conn.clear_connector_metadata()
+
+    # At t=120 D sends heartbeats for both; P polls notifs before reqs_to_send arrives.
+    now["t"] = 120.0
+    leases = {
+        _REMOTE_REQ: (130.0, _EXTENSION),
+        "aborted-req": (130.0, _EXTENSION),
+    }
+    d_worker._send_heartbeats(_hb_meta(_REMOTE_REQ, "aborted-req", leases=leases))
+    assert sent_notifs
+    p_worker.get_transfer_results()
+    sent_notifs.clear()
+
+    # P scheduler ships reqs_to_send for r_live and reqs_not_processed for aborted-req.
+    now["t"] = 120.05
+    send_meta = NixlConnectorMetadata()
+    send_meta.scheduler_clock = 120.0
+    send_meta.reqs_to_send = {_REMOTE_REQ: 130.0}
+    send_meta.reqs_not_processed = {"aborted-req"}
+    p_conn.bind_connector_metadata(send_meta)
+    p_conn.start_load_kv(ctx)
+    p_conn.clear_connector_metadata()
+
+    assert p_worker._reqs_to_send[_REMOTE_REQ] >= d_worker._remote_leases[_KEY]
+    assert "aborted-req" not in p_worker._pending_heartbeat_expiries
+
+    # Past initial deadline (t=131): P keeps blocks leased while D still reads them.
+    now["t"] = 131.0
+    assert _REMOTE_REQ not in p_worker.get_transfer_results().finished_sending
+    assert p_worker.xfer_stats.data["num_kv_expired_reqs"] == []
+    result = _load(d_conn, _recv_meta(130.0 - 131.0))
+    _assert_declined(d_worker, result, False)
+
+
+@_FAKE_WRAPPER
+def test_pre_handshake_immediate_heartbeat_flushed_on_next_step(dist_init, monkeypatch):
+    """A new-request HB deferred during _ensure_handshake must flush once ready,
+    even while the scheduler throttles subsequent heartbeats."""
+    now = {"t": 100.0}
+    monkeypatch.setattr(time, "perf_counter", lambda: now["t"])
+
+    block_size = maybe_update_block_size(32)
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        max_num_seqs=1,
+        kv_connector_extra_config={"kv_lease_duration": _LEASE},
+    )
+    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=4)
+    d_sched = create_scheduler(vllm_config)
+
+    hs_started = threading.Event()
+    hs_release = threading.Event()
+    sent_hbs: list[str] = []
+
+    class _SlowHandshakeWorker(FakeNixlConnectorWorker):
+        def _nixl_handshake(self, *args, **kwargs):
+            hs_started.set()
+            assert hs_release.wait(timeout=5.0)
+            return super()._nixl_handshake(*args, **kwargs)
+
+    d_conn = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+    d_worker = _SlowHandshakeWorker(
+        vllm_config,
+        d_conn.engine_id,
+        hand_shake_latency=0,
+        kv_cache_config=kv_cache_config,
+    )
+    d_conn.connector_worker = d_worker
+    d_worker.kv_cache_layout = "LBHNC"
+    monkeypatch.setattr(
+        d_worker.nixl_wrapper,
+        "send_notif",
+        lambda agent_name, notif_msg: sent_hbs.append(notif_msg.decode()),
+    )
+
+    try:
+        # Occupy D's single concurrency slot so the incoming remote-prefill request
+        # waits while handshaking and heartbeating.
+        blocker = create_request(request_id=0, block_size=block_size, max_tokens=2)
+        d_sched.add_request(blocker)
+        d_sched.schedule()
+
+        # Request held outside D until only 7s remain on P's 30s lease.
+        req = create_request(
+            request_id=1,
+            block_size=block_size,
+            num_tokens=block_size,
+            do_remote_prefill=True,
+        )
+        assert req.kv_transfer_params is not None
+        req.kv_transfer_params["remote_block_ids"] = ([20],)
+        req.kv_transfer_params["remote_engine_id"] = _REMOTE
+        req.kv_transfer_params["remote_request_id"] = _REMOTE_REQ
+        req.kv_transfer_params["remote_host"] = "localhost"
+        req.kv_transfer_params["remote_port"] = 1234
+        req.kv_transfer_params["remote_blocks_expiry_time"] = 107.0
+        req.kv_transfer_params["remote_lease_extension"] = _EXTENSION
+        d_sched.add_request(req)
+
+        # Step 1: scheduler emits one-shot immediate HB; handshake is still pending.
+        ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+        sched_out_1 = d_sched.schedule()
+        d_conn.bind_connector_metadata(sched_out_1.kv_connector_metadata)
+        d_conn.start_load_kv(ctx)
+        d_conn.clear_connector_metadata()
+        assert sent_hbs == []
+        assert hs_started.wait(timeout=5.0)
+
+        # Complete background handshake and wait for done_callback to populate agent.
+        hs_release.set()
+        d_worker._handshake_initiation_executor.submit(lambda: None).result(timeout=5.0)
+
+        # Step 2 (50ms later): scheduler throttles HB, yet deferred HB flushes now.
+        now["t"] = 100.05
+        sched_out_2 = d_sched.schedule()
+        meta2 = sched_out_2.kv_connector_metadata
+        assert isinstance(meta2, NixlConnectorMetadata)
+        assert meta2.heartbeat_by_engine == {}
+        d_conn.bind_connector_metadata(meta2)
+        d_conn.start_load_kv(ctx)
+        d_conn.clear_connector_metadata()
+
+        assert sent_hbs == [f"HB:{_REMOTE_REQ}"]
+        assert d_worker._remote_leases[_KEY] == pytest.approx(120.05)
+
+        # Read at t=103.5 (within initial 5s safety margin, kept alive by flushed HB).
+        now["t"] = 103.5
+        result = _load(d_conn, _recv_meta(107.0 - 103.5))
+        _assert_declined(d_worker, result, False)
+    finally:
+        hs_release.set()
+        d_worker.shutdown()
+
+
+@_FAKE_WRAPPER
+def test_pre_handshake_failure_drops_pending_heartbeat(dist_init, monkeypatch):
+    """A failed or cancelled handshake must clear any deferred heartbeat."""
+    block_size = maybe_update_block_size(32)
+    vllm_config = create_vllm_config(
+        block_size=block_size,
+        kv_connector_extra_config={"kv_lease_duration": _LEASE},
+    )
+    kv_cache_config = make_kv_cache_config(block_size=block_size, num_blocks=2)
+
+    class _FailingHandshakeWorker(FakeNixlConnectorWorker):
+        def _nixl_handshake(self, *args, **kwargs):
+            raise RuntimeError("peer unreachable")
+
+    d_worker = _FailingHandshakeWorker(
+        vllm_config,
+        "d-fail-engine",
+        hand_shake_latency=0,
+        kv_cache_config=kv_cache_config,
+    )
+    try:
+        leases = {_REMOTE_REQ: (time.perf_counter() + _LEASE, _EXTENSION)}
+        d_worker._send_heartbeats(_hb_meta(_REMOTE_REQ, leases=leases))
+        d_worker._handshake_initiation_executor.submit(lambda: None).result(timeout=5.0)
+        assert _REMOTE not in d_worker._pending_heartbeats
+
+        # A cancelled handshake Future must not raise CancelledError or keep
+        # stale pending heartbeat state.
+        cancelled_fut: Future = Future()
+        cancelled_fut.cancel()
+        d_worker._pending_heartbeats[_REMOTE] = _hb_meta(
+            _REMOTE_REQ, leases=leases
+        ).heartbeat_by_engine[_REMOTE]
+        monkeypatch.setattr(
+            d_worker, "_ensure_handshake", lambda *args, **kwargs: cancelled_fut
+        )
+        d_worker._send_heartbeats(_hb_meta(_REMOTE_REQ, leases=leases))
+        assert _REMOTE not in d_worker._pending_heartbeats
+    finally:
+        d_worker.shutdown()
