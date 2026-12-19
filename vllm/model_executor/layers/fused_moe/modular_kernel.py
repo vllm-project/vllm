@@ -1299,6 +1299,33 @@ class FusedMoEKernelModularImpl:
         ):
             prepare_finalize.defer_globalize = True
 
+        # The naive DP dispatch may send MXFP4 rows quantized before its
+        # all-gather to AITER's fused MoE when it quantizes its input to MXFP4
+        # itself, for models that allow it; other experts and models get the
+        # BF16 rows.
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+            MoEPrepareAndFinalizeNaiveDPEPModular,
+        )
+
+        if current_platform.is_rocm() and isinstance(
+            prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPModular
+        ):
+            from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+                AiterExperts,
+                mxfp4_dispatch_token_window,
+            )
+
+            window = (
+                mxfp4_dispatch_token_window(
+                    fused_experts.quant_config, fused_experts.moe_config
+                )
+                if isinstance(fused_experts, AiterExperts)
+                and fused_experts.moe_config.allow_mxfp4_dispatch
+                else None
+            )
+            prepare_finalize.mxfp4_dispatch = window is not None
+            prepare_finalize.mxfp4_dispatch_tokens = window
+
         self.shared_experts: SharedExperts | None = None
         moe_parallel_config = fused_experts.moe_config.moe_parallel_config
         self.moe_parallel_config = moe_parallel_config
