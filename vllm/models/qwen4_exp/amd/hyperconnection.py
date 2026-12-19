@@ -35,6 +35,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.platforms import current_platform
 
 from ..common.hyperconnection import (
     GroupedGemmaRMSNorm,
@@ -49,6 +50,27 @@ from .ops.hc import (
 )
 
 logger = init_logger(__name__)
+
+
+def _hc_combine_and_mix_unfused(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    norm_weight: torch.Tensor,
+    w_down_inject: torch.Tensor,
+    w_up: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hc_lowrank: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    out, xn = hc_combine_norm(
+        residual, block_output, injection, norm_weight, eps, hc_count
+    )
+    down = rocm_unquantized_gemm_impl(xn, w_down_inject)
+    lowrank = hc_silu(down[:, :hc_lowrank], hc_count)
+    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
+    block_input = hc_gate_mix(xn, gate, hc_count)
+    return out, block_input, down[:, hc_lowrank : hc_lowrank + hc_count]
 
 
 def _hc_two_stage_combine_and_mix(
@@ -77,14 +99,84 @@ def _hc_two_stage_combine_and_mix(
             eps=eps,
         )
 
-    out, xn = hc_combine_norm(
-        residual, block_output, injection, norm_weight, eps, hc_count
+    return _hc_combine_and_mix_unfused(
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
+        eps,
+        hc_count,
+        hc_lowrank,
     )
-    down = rocm_unquantized_gemm_impl(xn, w_down_inject)
-    lowrank = hc_silu(down[:, :hc_lowrank], hc_count)
-    gate = rocm_unquantized_gemm_impl(lowrank, w_up)
-    block_input = hc_gate_mix(xn, gate, hc_count)
-    return out, block_input, down[:, hc_lowrank : hc_lowrank + hc_count]
+
+
+# (hc_count, hidden_size, hc_lowrank) built into csrc/rocm/qwen4_hc_rdna3.cu.
+_HC_RDNA3_SHAPES = ((4, 2560, 320), (4, 2048, 256))
+
+
+def _hc_rdna3_supported(hc_count: int, hidden_size: int, hc_lowrank: int) -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx1100
+
+    return (
+        on_gfx1100()
+        and hasattr(torch.ops._rocm_C, "qwen4_hc_combine_mix")
+        and (hc_count, hidden_size, hc_lowrank) in _HC_RDNA3_SHAPES
+    )
+
+
+def _hc_rdna3_combine_and_mix(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    norm_weight: torch.Tensor,
+    w_down_inject: torch.Tensor,
+    w_up: torch.Tensor,
+    eps: float,
+    hc_count: int,
+    hc_lowrank: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """fp16 combine_and_mix with the gfx1100 HIP kernels.
+
+    Up to 2 tokens run as two kernels (combine, RMSNorm and the down GEMM;
+    then SiLU, the up GEMM and the gate mix). Up to 32 tokens keep the
+    combine+RMSNorm and down GEMM and fuse the rest into one kernel. Larger
+    batches take the unfused chain. The injection is always contiguous.
+    """
+    num_tokens = residual.shape[0]
+    if 1 <= num_tokens <= 2:
+        out, block_input, injection = torch.ops._rocm_C.qwen4_hc_combine_mix(
+            residual.contiguous(),
+            block_output.contiguous(),
+            injection.contiguous(),
+            norm_weight,
+            w_down_inject,
+            w_up,
+            eps,
+        )
+        return out, block_input, injection
+    if 1 <= num_tokens <= 32:
+        out, xn = hc_combine_norm(
+            residual, block_output, injection, norm_weight, eps, hc_count
+        )
+        down = rocm_unquantized_gemm_impl(xn, w_down_inject)
+        block_input, injection = torch.ops._rocm_C.qwen4_hc_up_mix(down, xn, w_up)
+        return out, block_input, injection
+    out, block_input, injection = _hc_combine_and_mix_unfused(
+        residual,
+        block_output,
+        injection,
+        norm_weight,
+        w_down_inject,
+        w_up,
+        eps,
+        hc_count,
+        hc_lowrank,
+    )
+    return out, block_input, injection.contiguous()
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +301,14 @@ class GatedResidual(nn.Module):
                     self.hc_lowrank,
                 )
 
+        # gfx1100 fp16 kernels; batch invariance rules them out as above.
+        self.hc_rdna3 = (
+            use_combine
+            and not envs.VLLM_BATCH_INVARIANT
+            and config.params_dtype == act_dtype == torch.float16
+            and _hc_rdna3_supported(self.hc_count, self.hidden_size, self.hc_lowrank)
+        )
+
     # hc_norm.weight requires grad, so outside no_grad the fold would keep its
     # fp32 intermediates alive through the buffer's autograd graph.
     @torch.no_grad()
@@ -259,15 +359,16 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with `block_output` is fused with this
         module's input RMSNorm.
         """
-        if (
-            self.hc_two_stage_max_tokens
-            # LoRA wraps the projections after __init__, and the op reads their
-            # weights directly, which would skip the adapter's delta.
+        # LoRA wraps the projections after __init__, and the ops read their
+        # weights directly, which would skip the adapter's delta.
+        fused = (
+            (self.hc_two_stage_max_tokens or self.hc_rdna3)
             and isinstance(self.input_mix_weight_up, ReplicatedLinear)
             and isinstance(
                 self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
             )
-        ):
+        )
+        if fused and self.hc_two_stage_max_tokens:
             return _hc_two_stage_combine_and_mix(
                 hidden_states,
                 prev_block_output,
@@ -280,6 +381,18 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hc_lowrank,
                 self.hc_two_stage_max_tokens,
+            )
+        if fused:
+            return _hc_rdna3_combine_and_mix(
+                hidden_states,
+                prev_block_output,
+                prev_injection,
+                self.hc_norm.weight,
+                self.input_mix_weight_down_block_inject.weight,
+                self.input_mix_weight_up.weight,
+                self.config.rms_norm_eps,
+                self.hc_count,
+                self.hc_lowrank,
             )
 
         hidden_states, xn = hc_combine_norm(
