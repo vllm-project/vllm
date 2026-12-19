@@ -4,10 +4,15 @@
 import pytest
 import torch
 
-import vllm
 from tests.compile.backend import TestBackend
 from vllm.compilation.passes.utility.noop_elimination import NoOpEliminationPass
-from vllm.config import CompilationConfig, CompilationMode, PassConfig, VllmConfig
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    PassConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.platforms import current_platform
 
 DEVICE_TYPE = current_platform.device_type
@@ -59,7 +64,7 @@ def test_noop_elimination(dtype, num_tokens, hidden_size, buffer_size):
             pass_config=PassConfig(eliminate_noops=True),
         )
     )
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         noop_pass = NoOpEliminationPass(vllm_config)
 
         backend = TestBackend(noop_pass)
@@ -107,7 +112,7 @@ def test_non_noop_slice_preserved():
             pass_config=PassConfig(eliminate_noops=True),
         )
     )
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         noop_pass = NoOpEliminationPass(vllm_config)
         backend = TestBackend(noop_pass)
         model = SliceModel()
@@ -142,7 +147,7 @@ def test_view_chain_eliminated():
             pass_config=PassConfig(eliminate_noops=True),
         )
     )
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         NoOpEliminationPass(vllm_config)(gm.graph)
     gm.recompile()
 
@@ -178,7 +183,7 @@ def test_copying_reshape_not_bypassed():
             pass_config=PassConfig(eliminate_noops=True),
         )
     )
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         NoOpEliminationPass(vllm_config, graph_may_mutate=True)(gm.graph)
     gm.recompile()
 

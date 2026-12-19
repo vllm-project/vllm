@@ -6,10 +6,15 @@ import operator
 import pytest
 import torch
 
-import vllm
 from tests.compile.backend import TestBackend
 from vllm.compilation.passes.utility.split_coalescing import SplitCoalescingPass
-from vllm.config import CompilationConfig, CompilationMode, PassConfig, VllmConfig
+from vllm.config import (
+    CompilationConfig,
+    CompilationMode,
+    PassConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.platforms import current_platform
 
 DEVICE_TYPE = current_platform.device_type
@@ -67,7 +72,7 @@ def test_split_coalescing(dtype):
     q_size, kv_size = 2048, 512
 
     vllm_config = make_vllm_config()
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         coalesce_pass = SplitCoalescingPass(vllm_config)
         backend = TestBackend(coalesce_pass)
 
@@ -97,7 +102,7 @@ def test_slice_partition_canonicalization(dtype):
 
     q_size, kv_size = 2048, 512
     vllm_config = make_vllm_config()
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         coalesce_pass = SplitCoalescingPass(vllm_config)
         backend = TestBackend(coalesce_pass)
         model = SliceCoalescingModel(q_size, kv_size)
@@ -158,7 +163,7 @@ def make_slice_graph(
 def test_slice_partition_accepts_safe_group():
     graph = make_slice_graph([(0, 4, 1), (4, 8, 1)])
     vllm_config = make_vllm_config()
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         SplitCoalescingPass(vllm_config)(graph)
 
     graph.lint()
@@ -186,7 +191,7 @@ def test_slice_partition_accepts_safe_group():
 def test_slice_partition_rejects_unsafe_groups(ranges):
     graph = make_slice_graph(ranges)
     vllm_config = make_vllm_config()
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         SplitCoalescingPass(vllm_config)(graph)
 
     slice_count = sum(
@@ -224,7 +229,7 @@ def test_nested_slice_partitions_use_live_source():
     graph.output((inner_left, inner_right, outer_right))
 
     vllm_config = make_vllm_config()
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         SplitCoalescingPass(vllm_config)(graph)
 
     graph.lint()
@@ -260,7 +265,7 @@ def test_split_coalescing_preserves_different_dimensions():
     graph.output(tuple(outputs))
 
     vllm_config = make_vllm_config()
-    with vllm.config.set_current_vllm_config(vllm_config):
+    with set_current_vllm_config(vllm_config):
         SplitCoalescingPass(vllm_config)(graph)
 
     splits = [
