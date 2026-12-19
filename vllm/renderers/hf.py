@@ -54,6 +54,7 @@ from vllm.tokenizers.hf import (
     encode_with_special_tokens_mask,
     get_encoding_added_token_mask,
     get_encoding_offsets,
+    get_vllm_parallel_encode_ids_fn,
 )
 from vllm.tokenizers.protocol import TokenizerLike
 from vllm.transformers_utils.chat_templates import (
@@ -1094,6 +1095,17 @@ def tokenize_prompt(
     kwargs = params.get_encode_kwargs()
     if explicit:
         kwargs["return_offsets_mapping"] = True
+    if (
+        not want_special_tokens_mask
+        and not want_offsets
+        and (encode_ids := get_vllm_parallel_encode_ids_fn(tokenizer)) is not None
+    ):
+        return cast(
+            HfTokensPrompt,
+            BaseRenderer._build_tokens_prompt(
+                encode_ids(tokenizer, text, **kwargs), prompt, offset_mapping=None
+            ),
+        )
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
             tokenizer, text, allow_value_error=want_offsets and not explicit, **kwargs
