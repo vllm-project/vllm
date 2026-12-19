@@ -7,10 +7,10 @@ import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from functools import cached_property
-from threading import Lock
+from threading import Condition, Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
 
 from typing_extensions import TypeVar
@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
 from vllm.multimodal.cache import (
     BaseMultiModalProcessorCache,
+    ShmObjectStoreSenderCache,
     processor_cache_from_config,
     processor_only_cache_from_config,
 )
@@ -127,6 +128,47 @@ class _SwappableExecutor(Executor):
         self._inner = ThreadPoolExecutor(max_workers=self._max_workers)
 
 
+class _ReadWriteGate:
+    """Writer-preferring reader-writer gate for multimodal executor tasks."""
+
+    def __init__(self) -> None:
+        self._cond = Condition()
+        self._active_readers = 0
+        self._active_writers = 0
+        self._waiting_writers = 0
+
+    @contextmanager
+    def read(self):
+        with self._cond:
+            while self._active_writers > 0 or self._waiting_writers > 0:
+                self._cond.wait()
+            self._active_readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active_readers -= 1
+                if self._active_readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def write(self):
+        with self._cond:
+            self._waiting_writers += 1
+            try:
+                while self._active_readers > 0 or self._active_writers > 0:
+                    self._cond.wait()
+                self._active_writers += 1
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._active_writers -= 1
+                self._cond.notify_all()
+
+
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
 
@@ -151,18 +193,15 @@ class BaseRenderer(ABC, Generic[_T]):
         self.fingerprint_settings: RenderFingerprintSettings | None = None
 
         # Background multimodal warmup task (a future returned by
-        # _mm_executor) so it overlaps engine-core initialization while
-        # staying serialized with the serving path through the same
-        # single-worker executor. None when no background warmup has been
-        # launched (or it has already been joined). Routing the warmup through
-        # _mm_executor (max_workers=1) guarantees it can never run
-        # concurrently with a serving request inside the numba workqueue
-        # parallel region, which would otherwise hit numba's
-        # "Concurrent access has been detected" fatal abort (see
-        # vllm/utils/jit_monitor.py, which forces the workqueue layer).
-        # Joined by the first of reset_mm_cache / warmup / shutdown so the
-        # mm_processor_cache is also never touched concurrently by the warmup
-        # and the serving path.
+        # _mm_executor) so it overlaps engine-core initialization. None when no
+        # background warmup has been launched (or it has already been joined).
+        # `warmup_mm` takes `_mm_gate.write()`, so it never overlaps with
+        # `_process_multimodal` (`_mm_gate.read()`) even when `_mm_executor`
+        # has multiple workers (SHM sender cache), and
+        # `numba_workqueue_threading_layer()` serializes access to numba's
+        # non-threadsafe workqueue layer. Joined by the first of
+        # reset_mm_cache / warmup / shutdown so the warmup completes before
+        # reset or shutdown.
         self._mm_warmup_future: Future[None] | None = None
         # Whether warmup_mm has already run. Survives _join_mm_warmup (which
         # clears the thread pointer), so warmup() can tell that the background
@@ -179,11 +218,6 @@ class BaseRenderer(ABC, Generic[_T]):
         self._executor = _SwappableExecutor(max_workers=pool_workers)
         self._resources.callback(self._executor.shutdown, wait=False)
 
-        # Separate single-worker executor so tokenization never queues behind
-        # MM preprocessing; must stay single-worker per #38418 (P0/P1 order).
-        self._mm_executor = ThreadPoolExecutor(max_workers=1)
-        self._resources.callback(self._mm_executor.shutdown, wait=False)
-
         # Offload text tokenization, including the truncation probe of
         # `_tokenize_text_prompt`, to the thread pool in one call (mirrors
         # `_process_multimodal_async` below).
@@ -194,12 +228,6 @@ class BaseRenderer(ABC, Generic[_T]):
 
         self.mm_processor: BaseMultiModalProcessor | None = None
 
-        self._clear_mm_cache_async = make_async(
-            self.clear_mm_cache, executor=self._mm_executor
-        )
-        self._process_multimodal_async = make_async(
-            self._process_multimodal, executor=self._mm_executor
-        )
         self._safe_load_prompt_embeds_async = make_async(
             safe_load_prompt_embeds, executor=self._executor
         )
@@ -207,6 +235,8 @@ class BaseRenderer(ABC, Generic[_T]):
         self._mm_processor_cache: BaseMultiModalProcessorCache | None = None
         self._pending_mm_cache_invalidations: set[str] = set()
         self._mm_cache_invalidation_lock = Lock()
+        self._mm_cache_stats_lock = Lock()
+        self._mm_gate = _ReadWriteGate()
 
         # A second processor with its own processor-only cache.
         # Used by the tokenize endpoint so that tokenize-only
@@ -248,13 +278,31 @@ class BaseRenderer(ABC, Generic[_T]):
         if self._mm_processor_only_cache:
             self._resources.callback(self._mm_processor_only_cache.close)
 
+        # Separate executor so tokenization never queues behind MM
+        # preprocessing. Keep single-worker for LRU caches per #38418
+        # (mirrored P0/P1 eviction order), and scale with renderer_num_workers
+        # when using ShmObjectStoreSenderCache (explicit handle addressing).
+        mm_pool_workers = (
+            pool_workers
+            if isinstance(self._mm_processor_cache, ShmObjectStoreSenderCache)
+            else 1
+        )
+        self._mm_executor = ThreadPoolExecutor(max_workers=mm_pool_workers)
+        self._resources.callback(self._mm_executor.shutdown, wait=False)
+        self._clear_mm_cache_async = make_async(
+            self.clear_mm_cache, executor=self._mm_executor
+        )
+        self._process_multimodal_async = make_async(
+            self._process_multimodal, executor=self._mm_executor
+        )
+
         # HF fast tokenizers apply per-call truncation and padding by
         # mutating their shared Rust backend, so concurrent calls on the
         # render pool can silently use another request's `max_length`.
         # Pool last: multimodal processors may add tokens while they are
         # created, and the pooled copies only see tokens added before this.
         if isinstance(self.tokenizer, HfTokenizer):
-            maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
+            maybe_make_thread_pool(self.tokenizer, pool_workers + mm_pool_workers)
 
     def set_chat_template_config(self, config: ChatTemplateConfig | None) -> None:
         """Replace startup template defaults, or reset them with None."""
@@ -318,29 +366,32 @@ class BaseRenderer(ABC, Generic[_T]):
         return self._mm_processor_cache
 
     def stat_mm_cache(self) -> MultiModalCacheStats | None:
-        mm_cache_stats = self._mm_cache_stats
-        if mm_cache_stats is None:
-            return None
+        with self._mm_cache_stats_lock:
+            mm_cache_stats = self._mm_cache_stats
+            if mm_cache_stats is None:
+                return None
 
-        self._mm_cache_stats = MultiModalCacheStats()
+            self._mm_cache_stats = MultiModalCacheStats()
 
-        return mm_cache_stats
+            return mm_cache_stats
 
     def update_mm_cache_stats(self) -> None:
         mm_processor_cache = self._mm_processor_cache
-        mm_cache_stats = self._mm_cache_stats
-
-        if mm_processor_cache and mm_cache_stats:
-            delta = mm_processor_cache.make_stats(delta=True)
-            mm_cache_stats.record(delta.total, delta.hits)
+        with self._mm_cache_stats_lock:
+            mm_cache_stats = self._mm_cache_stats
+            if mm_processor_cache and mm_cache_stats:
+                delta = mm_processor_cache.make_stats(delta=True)
+                mm_cache_stats.record(delta.total, delta.hits)
 
     def clear_mm_cache(self) -> None:
-        mm_processor_cache = self._mm_processor_cache
-        if mm_processor_cache is not None:
-            mm_processor_cache.clear_cache()
+        with self._mm_gate.write():
+            mm_processor_cache = self._mm_processor_cache
+            if mm_processor_cache is not None:
+                mm_processor_cache.clear_cache()
 
-        if self._mm_cache_stats is not None:
-            self._mm_cache_stats.reset = True
+            with self._mm_cache_stats_lock:
+                if self._mm_cache_stats is not None:
+                    self._mm_cache_stats.reset = True
 
     def _warmup_mm_processor(
         self,
@@ -369,53 +420,37 @@ class BaseRenderer(ABC, Generic[_T]):
         # warmup() reaches this point — the _mm_warmup_done flag survives the
         # join (the future pointer does not), so warmup() can still tell it
         # already ran.
-        if self._mm_warmup_done:
-            return
-        try:
-            # prevent MM processor hangs
-            with set_default_torch_num_threads(1):
-                if self.mm_processor:
-                    mm_processor_only_cache = self._mm_processor_only_cache
+        with self._mm_gate.write():
+            if self._mm_warmup_done:
+                return
+            try:
+                # prevent MM processor hangs
+                with set_default_torch_num_threads(1):
+                    if self.mm_processor:
+                        mm_processor_only_cache = self._mm_processor_only_cache
 
-                    try:
-                        logger.debug("Warming up multi-modal processing...")
-                        self._warmup_mm_processor(
-                            self.mm_processor,
-                            mm_processor_only_cache,
-                            log_prefix="Multi-modal",
-                        )
-                    except Exception:
-                        logger.warning("Multi-modal warmup failed")
-                    finally:
-                        if mm_processor_only_cache:
-                            mm_processor_only_cache.clear_cache()
-        finally:
-            self._mm_warmup_done = True
+                        try:
+                            logger.debug("Warming up multi-modal processing...")
+                            self._warmup_mm_processor(
+                                self.mm_processor,
+                                mm_processor_only_cache,
+                                log_prefix="Multi-modal",
+                            )
+                        except Exception:
+                            logger.warning("Multi-modal warmup failed")
+                        finally:
+                            if mm_processor_only_cache:
+                                mm_processor_only_cache.clear_cache()
+            finally:
+                self._mm_warmup_done = True
 
     def start_mm_warmup_in_background(self) -> None:
-        # Launch the multimodal warmup as a task on the single-worker
-        # _mm_executor so it overlaps with engine-core initialization
-        # (model loading) while staying serialized with the serving path.
-        #
-        # Why the same executor as serving (not a separate Thread):
-        # _process_multimodal runs on _mm_executor (max_workers=1) and
-        # enters the numba workqueue parallel region (e.g. Kimi K2.5 vision
-        # preprocessing via kimi_k25_vision_fused). A separate warmup Thread
-        # would run concurrently with that single serving worker, so both
-        # threads would enter the numba workqueue parallel region at the same
-        # time and trip numba's "Concurrent access has been detected" ->
-        # "Fatal Python error: Aborted" (see vllm/utils/jit_monitor.py, which
-        # forces the non-threadsafe workqueue layer). Submitting the warmup to
-        # the same single-worker executor makes warmup and serving
-        # physically incapable of overlapping on the numba threading layer,
-        # while still overlapping at the process level with the (forked)
-        # engine-core init in the main thread.
-        #
-        # The warmup task is joined by the first of: reset_mm_cache, warmup, or
-        # shutdown. This also guarantees the frontend mm_processor_cache —
-        # which is not designed for concurrent access (its get_and_update must
-        # stay ordered with the engine-core cache) — is never touched
-        # concurrently by the warmup and the serving path.
+        # Launch multimodal warmup on _mm_executor so it overlaps with
+        # engine-core initialization (model loading). `warmup_mm` acquires
+        # `_mm_gate.write()`, preventing overlap with `_process_multimodal`
+        # (`_mm_gate.read()`) and `clear_mm_cache` even when `_mm_executor`
+        # has multiple workers. Joined by the first of: reset_mm_cache,
+        # warmup, or shutdown.
         if self.mm_processor is None:
             return  # text-only model: nothing to warm up
         if self._mm_warmup_future is not None:
@@ -1198,41 +1233,44 @@ class BaseRenderer(ABC, Generic[_T]):
         *,
         skip_mm_cache: bool = False,
     ) -> "MultiModalInput":
-        self._drain_mm_cache_invalidations()
-        mm_processor = self.get_mm_processor()
+        with self._mm_gate.read():
+            self._drain_mm_cache_invalidations()
+            mm_processor = self.get_mm_processor()
 
-        mm_req_id = f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"
+            mm_req_id = (
+                f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"
+            )
 
-        mm_data_items = mm_processor.info.parse_mm_data(mm_data)
-        mm_uuid_items = parse_mm_uuids(mm_uuids)
+            mm_data_items = mm_processor.info.parse_mm_data(mm_data)
+            mm_uuid_items = parse_mm_uuids(mm_uuids)
 
-        mm_uuid_items = self._process_mm_uuids(
-            mm_data, mm_data_items, mm_uuid_items, mm_req_id
-        )
+            mm_uuid_items = self._process_mm_uuids(
+                mm_data, mm_data_items, mm_uuid_items, mm_req_id
+            )
 
-        mm_processor_inputs = MMProcessorInputs(
-            prompt,
-            mm_data_items,
-            mm_uuid_items,
-            hf_processor_mm_kwargs=mm_processor_kwargs or {},
-            media_io_kwargs=media_io_kwargs or {},
-            cache=(
-                self._mm_processor_only_cache
-                if skip_mm_cache
-                else self._mm_processor_cache
-            ),
-        )
-        mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
+            mm_processor_inputs = MMProcessorInputs(
+                prompt,
+                mm_data_items,
+                mm_uuid_items,
+                hf_processor_mm_kwargs=mm_processor_kwargs or {},
+                media_io_kwargs=media_io_kwargs or {},
+                cache=(
+                    self._mm_processor_only_cache
+                    if skip_mm_cache
+                    else self._mm_processor_cache
+                ),
+            )
+            mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
 
-        with set_default_torch_num_threads():
-            mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+            with set_default_torch_num_threads():
+                mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 
-        if skip_mm_cache:
-            mm_inputs["skip_mm_cache"] = True
+            if skip_mm_cache:
+                mm_inputs["skip_mm_cache"] = True
 
-        self.update_mm_cache_stats()
+            self.update_mm_cache_stats()
 
-        return mm_inputs
+            return mm_inputs
 
     @staticmethod
     def _attach_prompt_metadata(

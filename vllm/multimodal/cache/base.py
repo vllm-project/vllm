@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import operator
 import sys
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar
@@ -329,6 +330,19 @@ class BaseMultiModalProcessorCache(
         """
         return [self.is_cached_item(mm_hash) for mm_hash in mm_hashes]
 
+    def pin_cached_item(self, mm_hash: str) -> bool:
+        """Check whether an item is cached and, when supported, pin it against
+        eviction until `release_sender_touches` is called by the same thread.
+
+        Defaults to `is_cached_item` for caches that do not support pinning
+        without altering eviction order.
+        """
+        return self.is_cached_item(mm_hash)
+
+    def pin_cached(self, mm_hashes: list[str]) -> list[bool]:
+        """Check and pin a sequence of cached items for the calling thread."""
+        return [self.pin_cached_item(mm_hash) for mm_hash in mm_hashes]
+
     def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
         """Return a locally stored payload without updating eviction order.
 
@@ -403,16 +417,35 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
             mm_config.mm_processor_cache_gb,
             MultiModalProcessorCacheItem,
         )
+        self._lock = threading.RLock()
+        self._pinned_by_thread: dict[int, dict[str, MultiModalProcessorCacheItem]] = {}
 
     @override
     def is_cached_item(self, mm_hash: str) -> bool:
-        return mm_hash in self._cache
+        with self._lock:
+            return mm_hash in self._cache
+
+    @override
+    def pin_cached_item(self, mm_hash: str) -> bool:
+        with self._lock:
+            if (cached_item := self._cache.peek(mm_hash)) is not None:
+                self._pinned_by_thread.setdefault(threading.get_ident(), {})[
+                    mm_hash
+                ] = cached_item
+                return True
+            return False
 
     @override
     def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
-        if (cached_item := self._cache.peek(mm_hash)) is not None:
-            return cached_item.item, cached_item.prompt_updates
-        return None
+        with self._lock:
+            cached_item = self._cache.peek(mm_hash)
+            if cached_item is None:
+                cached_item = self._pinned_by_thread.get(threading.get_ident(), {}).get(
+                    mm_hash
+                )
+            if cached_item is not None:
+                return cached_item.item, cached_item.prompt_updates
+            return None
 
     @override
     def get_and_update_item(
@@ -420,25 +453,43 @@ class MultiModalProcessorOnlyCache(BaseMultiModalProcessorCache):
         mm_item: MultiModalProcessorCacheInItem,
         mm_hash: str,
     ) -> MultiModalProcessorCacheOutItem:
-        if (cached_item := self._cache.get(mm_hash)) is not None:
-            return cached_item.item, cached_item.prompt_updates
+        with self._lock:
+            if (cached_item := self._cache.get(mm_hash)) is not None:
+                return cached_item.item, cached_item.prompt_updates
+            if mm_item is None:
+                pinned_item = self._pinned_by_thread.get(threading.get_ident(), {}).get(
+                    mm_hash
+                )
+                if pinned_item is not None:
+                    return pinned_item.item, pinned_item.prompt_updates
 
-        assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
+            assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
 
-        self.cache_if_fits(self._cache, mm_hash, MultiModalProcessorCacheItem(*mm_item))
-        return mm_item
+            self.cache_if_fits(
+                self._cache, mm_hash, MultiModalProcessorCacheItem(*mm_item)
+            )
+            return mm_item
 
     @override
     def touch_sender_cache_item(self, mm_hash: str) -> None:
-        self._cache.touch(mm_hash)
+        with self._lock:
+            self._cache.touch(mm_hash)
+
+    @override
+    def release_sender_touches(self) -> None:
+        with self._lock:
+            self._pinned_by_thread.pop(threading.get_ident(), None)
 
     @override
     def clear_cache(self) -> None:
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
+            self._pinned_by_thread.clear()
 
     @override
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
-        return self._cache.stat(delta=delta)
+        with self._lock:
+            return self._cache.stat(delta=delta)
 
 
 class BaseMultiModalReceiverCache(

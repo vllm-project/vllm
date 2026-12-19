@@ -3,6 +3,7 @@
 
 import multiprocessing
 import random
+import threading
 import time
 import traceback
 import unittest
@@ -402,6 +403,51 @@ class TestShmObjectStorageReferenceCounting(unittest.TestCase):
         self.writer.touch("image")
         self.assertFalse(self._is_evictable("image"))
         self.writer.release_touches()
+        self.assertTrue(self._is_evictable("image"))
+
+    def test_touch_refcounted_per_thread(self):
+        reference = self._reference("image")
+        for reader in self.readers:
+            reader.get(*reference)
+
+        both_touched = threading.Barrier(3, timeout=5)
+        a_released = threading.Event()
+        allow_b_release = threading.Event()
+        errors: list[BaseException] = []
+
+        def worker_a() -> None:
+            try:
+                self.writer.touch("image")
+                both_touched.wait()
+                self.writer.release_touches()
+                a_released.set()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def worker_b() -> None:
+            try:
+                self.writer.touch("image")
+                both_touched.wait()
+                assert allow_b_release.wait(timeout=5)
+                self.writer.release_touches()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t_a = threading.Thread(target=worker_a)
+        t_b = threading.Thread(target=worker_b)
+        t_a.start()
+        t_b.start()
+        try:
+            both_touched.wait()
+            self.assertTrue(a_released.wait(timeout=5))
+            # Worker A releasing its touches must not drop Worker B's pin.
+            self.assertFalse(self._is_evictable("image"))
+        finally:
+            allow_b_release.set()
+            t_a.join(timeout=5)
+            t_b.join(timeout=5)
+
+        self.assertEqual(errors, [])
         self.assertTrue(self._is_evictable("image"))
 
 

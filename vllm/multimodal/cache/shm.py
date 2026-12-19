@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Implementation of Shared Memory Cache (see docs/configuration/optimization.md)."""
 
+import threading
 from collections.abc import Sequence
 from dataclasses import replace
 from multiprocessing.synchronize import Lock as LockType
@@ -91,6 +92,7 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
         )
         # cache prompt_updates for P0 only
         self._p0_cache: dict[str, Sequence[ResolvedPromptUpdate]] = {}
+        self._lock = threading.RLock()
 
         self._hits = 0
         self._total = 0
@@ -108,7 +110,16 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
 
     @override
     def is_cached_item(self, mm_hash: str) -> bool:
-        return self._shm_cache.is_cached(mm_hash)
+        with self._lock:
+            return self._shm_cache.is_cached(mm_hash)
+
+    @override
+    def pin_cached_item(self, mm_hash: str) -> bool:
+        with self._lock:
+            if not self._shm_cache.is_cached(mm_hash):
+                return False
+            self._shm_cache.touch(mm_hash)
+            return True
 
     @override
     def get_and_update_item(
@@ -116,66 +127,69 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
         mm_item: MultiModalProcessorCacheInItem,
         mm_hash: str,
     ) -> MultiModalProcessorCacheOutItem:
-        if self._shm_cache.is_cached(mm_hash):
-            self._hits += 1
+        with self._lock:
+            if self._shm_cache.is_cached(mm_hash):
+                self._hits += 1
+                self._total += 1
+
+                address, monotonic_id = self._shm_cache.get_cached(mm_hash)
+                signature = self._shm_cache.get_signature(mm_hash)
+                prompt_updates = self._p0_cache[mm_hash]
+                return (
+                    self.address_as_item(address, monotonic_id, signature),
+                    prompt_updates,
+                )
+
+            assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
+            item, prompt_updates = mm_item
+
             self._total += 1
 
-            address, monotonic_id = self._shm_cache.get_cached(mm_hash)
-            signature = self._shm_cache.get_signature(mm_hash)
-            prompt_updates = self._p0_cache[mm_hash]
-            return (
-                self.address_as_item(address, monotonic_id, signature),
-                prompt_updates,
-            )
+            try:
+                address, monotonic_id = self._shm_cache.put(mm_hash, item)
+                signature = self._shm_cache.get_signature(mm_hash)
+                # Try to remove dangling items if p0 cache is too large.
+                if len(self._p0_cache) >= 2 * len(self._shm_cache.key_index):
+                    self.remove_dangling_items()
 
-        assert mm_item is not None, f"Expected a cached item for {mm_hash=}"
-        item, prompt_updates = mm_item
-
-        self._total += 1
-
-        try:
-            address, monotonic_id = self._shm_cache.put(mm_hash, item)
-            signature = self._shm_cache.get_signature(mm_hash)
-            # Try to remove dangling items if p0 cache is too large.
-            if len(self._p0_cache) >= 2 * len(self._shm_cache.key_index):
-                self.remove_dangling_items()
-
-            self._p0_cache[mm_hash] = prompt_updates
-            return (
-                self.address_as_item(address, monotonic_id, signature),
-                prompt_updates,
-            )
-        except ValueError as e:
-            # `put` raises ValueError either for an oversize item or for a
-            # duplicate key (concurrent insert); the latter is benign so we
-            # only warn on the oversize case. Subsequent UUID-only requests
-            # for an oversize item will fail with a cache miss.
-            if "already exists" not in str(e):
-                logger.warning_once(
-                    "mm_input %s too large to cache; "
-                    "raise --mm-shm-cache-max-object-size-mb. (%s)",
+                self._p0_cache[mm_hash] = prompt_updates
+                return (
+                    self.address_as_item(address, monotonic_id, signature),
+                    prompt_updates,
+                )
+            except ValueError as e:
+                # `put` raises ValueError either for an oversize item or for a
+                # duplicate key (concurrent insert); the latter is benign so we
+                # only warn on the oversize case. Subsequent UUID-only requests
+                # for an oversize item will fail with a cache miss.
+                if "already exists" not in str(e):
+                    logger.warning_once(
+                        "mm_input %s too large to cache; "
+                        "raise --mm-shm-cache-max-object-size-mb. (%s)",
+                        mm_hash,
+                        str(e),
+                    )
+                return mm_item
+            except MemoryError as e:
+                # Cache full and protected items prevent eviction.
+                logger.debug(
+                    "mm_input %s not cached; shm cache full, "
+                    "consider raising --mm-processor-cache-gb. (%s)",
                     mm_hash,
                     str(e),
                 )
-            return mm_item
-        except MemoryError as e:
-            # Cache full and protected items prevent eviction.
-            logger.debug(
-                "mm_input %s not cached; shm cache full, "
-                "consider raising --mm-processor-cache-gb. (%s)",
-                mm_hash,
-                str(e),
-            )
-            return mm_item
+                return mm_item
 
     @override
     def touch_sender_cache_item(self, mm_hash: str) -> None:
         """Touch the item in shared memory cache to prevent eviction."""
-        self._shm_cache.touch(mm_hash)
+        with self._lock:
+            self._shm_cache.touch(mm_hash)
 
     @override
     def release_sender_touches(self) -> None:
-        self._shm_cache.release_touches()
+        with self._lock:
+            self._shm_cache.release_touches()
 
     @override
     def validate_input_item(
@@ -185,36 +199,41 @@ class ShmObjectStoreSenderCache(BaseMultiModalProcessorCache):
     ) -> None:
         if (handle := _get_shm_handle(mm_item)) is not None:
             address, monotonic_id, signature = handle
-            self._shm_cache.verify_signature(
-                mm_hash,
-                address,
-                monotonic_id,
-                signature,
-            )
+            with self._lock:
+                self._shm_cache.verify_signature(
+                    mm_hash,
+                    address,
+                    monotonic_id,
+                    signature,
+                )
 
     @override
     def clear_cache(self) -> None:
-        self._shm_cache.clear()
-        self._p0_cache.clear()
+        with self._lock:
+            self._shm_cache.clear()
+            self._p0_cache.clear()
 
-        self._hits = 0
-        self._total = 0
-        self._last_info = CacheInfo(hits=0, total=0)
+            self._hits = 0
+            self._total = 0
+            self._last_info = CacheInfo(hits=0, total=0)
 
     @override
     def make_stats(self, *, delta: bool = False) -> CacheInfo:
-        return self._stat(delta=delta)
+        with self._lock:
+            return self._stat(delta=delta)
 
     @override
     def close(self) -> None:
-        self._shm_cache.close()
+        with self._lock:
+            self._shm_cache.close()
 
     def remove_dangling_items(self) -> None:
         """Remove items that are no longer in the shared memory cache."""
-        cached_hashes = self._shm_cache.key_index.keys()
-        dangling_hashes = set(self._p0_cache.keys()) - cached_hashes
-        for mm_hash in dangling_hashes:
-            del self._p0_cache[mm_hash]
+        with self._lock:
+            cached_hashes = self._shm_cache.key_index.keys()
+            dangling_hashes = set(self._p0_cache.keys()) - cached_hashes
+            for mm_hash in dangling_hashes:
+                del self._p0_cache[mm_hash]
 
     def address_as_item(
         self,
