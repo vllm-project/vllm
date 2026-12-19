@@ -62,6 +62,7 @@ class WindowContext:
     fault_tolerant: bool
     elastic: bool
     policy_type: type["AbstractEplbPolicy"]
+    route_copies: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -99,6 +100,10 @@ class AbstractEplbPolicy(ABC):
     gates_itself: bool = False
     """The policy returns the old map when moving is not worth it, so no
     platform gate is applied on top."""
+
+    def preserves_single_replica_permutation(self, ctx: WindowContext) -> bool:
+        """Whether window plans for this context permute one copy of each expert."""
+        return False
 
     @abstractmethod
     def rebalance_experts(

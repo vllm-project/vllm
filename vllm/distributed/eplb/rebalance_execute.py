@@ -14,7 +14,6 @@ from torch.distributed import ProcessGroup, all_gather
 
 from vllm.distributed.eplb.eplb_communicator import (
     EplbCommunicator,
-    SymmMemEplbCommunicator,
     ce_copy_d2d,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent, device_stream
@@ -74,29 +73,6 @@ class PackedTransfer:
     logical_to_physical: torch.Tensor
     indices: torch.Tensor | None = None
     scatter: Sequence[Callable | None] = ()
-
-    def execute(
-        self,
-        expert_weights: Sequence[Sequence[torch.Tensor]],
-        communicator: SymmMemEplbCommunicator,
-    ) -> None:
-        if not self.packed_layers:
-            return
-        pointers = {}
-        rows = []
-        for item in self.packed_layers:
-            ptrs = [w.data_ptr() for w in expert_weights[item.layer_idx]]
-            item.pointers = pointers[item.layer_idx] = ptrs
-            if item.dst_rows and not item.contiguous:
-                rows.extend(item.dst_rows)
-                rows.extend(item.buf_rows)
-
-        # The worker cannot reuse this host slice until consumed_event completes.
-        if rows:
-            self.indices = communicator.packed_indices[: len(rows)]
-            self.indices.numpy()[:] = rows
-            self.scatter = communicator.scatter
-        communicator.push_packed(self.sends, pointers)
 
     def commit(
         self,

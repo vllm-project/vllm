@@ -52,19 +52,9 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
 from .async_worker import start_async_worker
-from .eplb_communicator import (
-    EplbCommunicator,
-    SymmMemEplbCommunicator,
-    create_eplb_communicator,
-)
+from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
-from .policy import (
-    EPLB_POLICIES,
-    AbstractEplbPolicy,
-    CovarianceEplbPolicy,
-    EplbStats,
-    PhasedEplbStats,
-)
+from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .policy.abstract import WindowContext
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
@@ -278,6 +268,7 @@ class EplbModelState:
     The communicator for expert weight transfers; None without rebalancing.
     """
     tile_m: int | None = None
+    route_copies: tuple[int, ...] = ()
     window_snapshot: torch.Tensor | None = None
     host_window: torch.Tensor | None = None
     pending_result: AsyncEplbLayerResult | None = None
@@ -389,20 +380,6 @@ class EplbModelState:
         if PIN_MEMORY:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
-
-    @property
-    def can_pack_layers(self) -> bool:
-        """Use the batch map commit only for native single-replica permutations."""
-        ctx = self.eplb_stats
-        return (
-            type(self) is EplbModelState
-            and isinstance(ctx, WindowContext)
-            and ctx.policy_type is CovarianceEplbPolicy
-            and ctx.num_nodes == 1
-            and ctx.num_replicas == ctx.num_logical
-            and not ctx.elastic
-            and not ctx.fault_tolerant
-        )
 
     def _move_to_workspace(
         self,
@@ -778,13 +755,6 @@ class EplbState:
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
             # Compile the copy-back kernels now rather than mid-serving.
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
-            if (
-                self.is_async
-                and policy_type == "covariance"
-                and logical_to_physical_map.shape[-1] == 1
-                and isinstance(communicator, SymmMemEplbCommunicator)
-            ):
-                communicator.prepare_packed(model.expert_weights)
         else:
             # A static placement: nothing is recorded and nothing moves.
             self._update_layer_should_record()
@@ -812,11 +782,43 @@ class EplbState:
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
-        if self.policy.window_planner is not None and eplb_config.rebalance:
-            layer = model.moe_layers[0] if model.moe_layers else None
-            if layer is not None:
-                model_state.tile_m = layer.eplb_tile_m_hint
+        if self.policy.window_planner is not None and communicator is not None:
+            if model.moe_layers:
+                model_state.tile_m = model.moe_layers[0].eplb_tile_m_hint
+                model_state.route_copies = tuple(
+                    layer.eplb_route_copies for layer in model.moe_layers
+                )
+            ctx = self._window_context(model_state)
+            if (
+                ctx.is_async
+                # A packed commit would bypass per-layer hooks on subclasses.
+                and type(model_state) is EplbModelState
+                and not ctx.fault_tolerant
+                and not ctx.elastic
+                and not eplb_config.migration_batching_enabled
+                and self.policy.preserves_single_replica_permutation(ctx)
+            ):
+                communicator.prepare_packed(
+                    model.expert_weights, num_nodes=ctx.num_nodes
+                )
         self.model_states[hash_config_cached(model_config)] = model_state
+
+    def _window_context(self, ms: EplbModelState) -> WindowContext:
+        assert ms.communicator is not None
+        return WindowContext(
+            num_replicas=ms.model.num_physical_experts,
+            num_groups=ms.model.num_expert_groups,
+            num_nodes=get_node_count(),
+            num_gpus=get_ep_group().device_group.size(),
+            num_logical=ms.model.num_logical_experts,
+            tile_m=ms.tile_m,
+            route_copies=ms.route_copies,
+            single_nvlink_domain=ms.communicator.single_nvlink_domain,
+            is_async=self.is_async,
+            fault_tolerant=self.parallel_config.enable_fault_tolerance,
+            elastic=self.parallel_config.enable_elastic_ep,
+            policy_type=type(self.policy),
+        )
 
     def prepare_forward(
         self,
@@ -990,16 +992,18 @@ class EplbState:
                     eplb_model_state
                 ):
                     pending = eplb_model_state.pending_result
-                    if (
-                        eplb_model_state.num_committed_layers == 0
-                        and pending is not None
-                        and isinstance(pending.transfer_metadata, PackedTransfer)
+                    assert pending is not None
+                    if eplb_model_state.num_committed_layers == 0 and (
+                        self._clear_window_at is not None
+                        or isinstance(pending.transfer_metadata, PackedTransfer)
                     ):
-                        self._clear_window_at = max(
-                            self._clear_window_at or 0,
-                            self.expert_rearrangement_step
-                            + eplb_model_state.model.num_moe_layers
-                            - 1,
+                        # The worker would commit one layer per step, models in series.
+                        first = max(
+                            self.expert_rearrangement_step,
+                            (self._clear_window_at or 0) + 1,
+                        )
+                        self._clear_window_at = (
+                            first + eplb_model_state.model.num_moe_layers - 1
                         )
                     eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
                     if (
@@ -1043,7 +1047,6 @@ class EplbState:
             for ms in self.model_states.values():
                 if isinstance(ms.eplb_stats, WindowContext):
                     ms.expert_load_window.zero_()
-            self.expert_load_window_step = 0
         self.expert_rearrangement_step = 0
         self._clear_window_at = None
 
@@ -1215,20 +1218,7 @@ class EplbState:
             and self.expert_load_window_size > 0
         ):
             for key, ms in self.model_states.items():
-                assert ms.communicator is not None
-                ctx = WindowContext(
-                    num_replicas=ms.model.num_physical_experts,
-                    num_groups=ms.model.num_expert_groups,
-                    num_nodes=get_node_count(),
-                    num_gpus=ep_group.size(),
-                    num_logical=ms.model.num_logical_experts,
-                    tile_m=ms.tile_m,
-                    single_nvlink_domain=ms.communicator.single_nvlink_domain,
-                    is_async=self.is_async,
-                    fault_tolerant=self.parallel_config.enable_fault_tolerance,
-                    elastic=self.parallel_config.enable_elastic_ep,
-                    policy_type=type(self.policy),
-                )
+                ctx = self._window_context(ms)
                 if planner.supports(ctx):
                     contexts[key] = ctx
 
@@ -1444,8 +1434,6 @@ class EplbState:
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
 
-        if contexts and not self.is_async:
-            self.expert_load_window_step = 0
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
             # Preserve the rearrangement epoch and group until the worker has

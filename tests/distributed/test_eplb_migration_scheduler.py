@@ -454,8 +454,12 @@ def test_packed_commit_cuda_matches_permutation(dist_init):
     expected = data[torch.arange(3)[:, None], new]
     weights = [[layer] for layer in data]
     comm = SymmMemEplbCommunicator(get_world_group(), weights[0])
-    comm.prepare_packed(weights)
+    # A shared NVLink domain can span nodes. Only single-node transfers pack.
+    comm.prepare_packed(weights, num_nodes=2)
+    assert not comm.supports_packed
+    comm.prepare_packed(weights, num_nodes=1)
+    assert comm.supports_packed
     plan = plan_packed_transfer(old, new, 0, 0, 24)
-    plan.execute(weights, comm)
+    comm.execute_packed(plan, weights)
     plan.commit(weights, comm.owned_expert_buffer)
     assert torch.equal(data, expected)

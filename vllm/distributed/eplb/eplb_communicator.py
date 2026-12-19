@@ -9,6 +9,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -39,6 +40,9 @@ from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 
+if TYPE_CHECKING:
+    from .rebalance_execute import PackedTransfer
+
 logger = init_logger(__name__)
 
 
@@ -49,6 +53,18 @@ def has_nixl() -> bool:
 
 class EplbCommunicator(ABC):
     """Abstract EPLB communicator for expert weight transfers."""
+
+    supports_packed: bool = False
+
+    def prepare_packed(  # noqa: B027
+        self, expert_weights: Sequence[Sequence[torch.Tensor]], *, num_nodes: int
+    ) -> None:
+        """Set supports_packed if this backend can transfer multiple layers."""
+
+    def execute_packed(
+        self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
+    ) -> None:
+        raise NotImplementedError
 
     @abstractmethod
     def add_send(
@@ -874,7 +890,6 @@ class SymmMemEplbCommunicator(EplbCommunicator):
             for rank in range(ep_group.size())
         ]
         self._buffer = as_layer(buffer)
-        self.supports_packed = False
 
         self._stream = None
         self._group_coordinator = group_coordinator
@@ -929,8 +944,14 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         self._sends.clear()
 
     @torch.inference_mode(False)
-    def prepare_packed(self, expert_weights: Sequence[Sequence[torch.Tensor]]) -> None:
+    def prepare_packed(
+        self, expert_weights: Sequence[Sequence[torch.Tensor]], *, num_nodes: int
+    ) -> None:
         """Enable packed transfers only if all ranks can use the same row layout."""
+        self.supports_packed = False
+        if num_nodes != 1:
+            return
+
         valid = all(
             len(layer) == len(self._buffer)
             and all(
@@ -945,8 +966,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         )
         invalid = torch.tensor([not valid], dtype=torch.int32, device="cpu")
         self._group_coordinator.cpu_all_reduce_(invalid)
-        self.supports_packed = not invalid.item()
-        if not self.supports_packed:
+        if invalid.item():
             return
 
         slots = self._buffer[0].shape[0]
@@ -964,17 +984,33 @@ class SymmMemEplbCommunicator(EplbCommunicator):
                     layer[i].data_ptr() % 16 == 0 for layer in expert_weights
                 ):
                     self.scatter[i] = compile_scatter(slots, width // 4)
+        self.supports_packed = True
 
-    def push_packed(
-        self,
-        sends: list[tuple[int, int, int, int]],
-        pointers: dict[int, list[int]],
+    def execute_packed(
+        self, plan: "PackedTransfer", expert_weights: Sequence[Sequence[torch.Tensor]]
     ) -> None:
         """Land local cycles and peer rows before any rank starts its commit."""
+        if not plan.packed_layers:
+            return
+        pointers = {}
+        rows = []
+        for item in plan.packed_layers:
+            ptrs = [w.data_ptr() for w in expert_weights[item.layer_idx]]
+            item.pointers = pointers[item.layer_idx] = ptrs
+            if item.dst_rows and not item.contiguous:
+                rows.extend(item.dst_rows)
+                rows.extend(item.buf_rows)
+
+        # The worker cannot reuse this host slice until consumed_event completes.
+        if rows:
+            plan.indices = self.packed_indices[: len(rows)]
+            plan.indices.numpy()[:] = rows
+            plan.scatter = self.scatter
+
         with device_stream(self._stream):
             self._barrier()
             stream = torch.cuda.current_stream().cuda_stream
-            for layer, src, peer, row in sends:
+            for layer, src, peer, row in plan.sends:
                 for d, s, n in zip(
                     self._peer_ptrs[peer], pointers[layer], self.row_bytes
                 ):

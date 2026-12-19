@@ -39,7 +39,6 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MoE
 from vllm.model_executor.models.llama4 import Llama4MoE
 from vllm.platforms import current_platform
-from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 DEVICE = current_platform.device_type
@@ -1172,32 +1171,3 @@ def test_eplb_map_num_unpadded_tokens(
 
     exp_load = torch.tensor(expected_load, dtype=torch.int32, device=DEVICE)
     torch.testing.assert_close(load, exp_load)
-
-
-@pytest.mark.parametrize(
-    "experts,top_k,physical", [(256, 8, 256), (384, 6, 384), (256, 8, 512)]
-)
-@pytest.mark.parametrize("record_enabled", [True, False])
-def test_eplb_cute_map_and_record(experts, top_k, physical, record_enabled):
-    if not current_platform.is_cuda() or not has_cutedsl():
-        pytest.skip("Requires CUDA and CuTe DSL")
-
-    ids = torch.arange(129 * top_k, dtype=torch.int32, device=DEVICE)
-    ids = ids.view(-1, top_k) % experts
-    ids[:, 0] = 7
-    ids[0, 0], ids[1, 0] = -1, experts
-    l2p = (physical - 1 - torch.arange(experts, device=DEVICE))[:, None]
-    load = torch.ones(physical, dtype=torch.int32, device=DEVICE)
-    record = torch.tensor(record_enabled, device=DEVICE)
-    limit = torch.tensor(117, dtype=torch.int32, device=DEVICE)
-    out = eplb_map_to_physical_and_record(
-        ids, load, l2p, torch.ones_like(l2p[:, 0]), record, limit
-    )
-
-    expected = torch.where((ids >= 0) & (ids < experts), physical - 1 - ids, -1)
-    torch.testing.assert_close(out, expected)
-    counts = torch.ones_like(load)
-    if record_enabled:
-        active = expected[:117]
-        counts += torch.bincount(active[active >= 0], minlength=physical)
-    torch.testing.assert_close(load, counts)

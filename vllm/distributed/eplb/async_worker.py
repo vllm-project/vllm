@@ -12,7 +12,6 @@ from torch.distributed import ProcessGroup
 from vllm.distributed.parallel_state import get_eplb_group
 from vllm.logger import init_logger
 
-from .eplb_communicator import SymmMemEplbCommunicator
 from .eplb_utils import CpuGpuEvent, device_stream
 from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
@@ -178,6 +177,7 @@ def _transfer_cycle(
         t_start = time.perf_counter()
         physical_to_logical_map_cpu = None
         policy_error = None
+        result = None
         new_physical_to_logical_map = None
         logical_load = None
         ready = (
@@ -238,16 +238,15 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
+        # Execute one EPLB transfer per model forward pass. Each iteration
         # of this loop will copy the new set of expert weights into
         # model_state.expert_buffer, which will be consumed by the main thread in
         # move_to_workspace.
         # We sync the rebalanced flag across ranks before each iteration so
         # all ranks make a coordinated decision to continue or stop.
         pack_layers = (
-            isinstance(communicator, SymmMemEplbCommunicator)
-            and communicator.supports_packed
-            and model_state.can_pack_layers
+            communicator.supports_packed
+            and isinstance(result, WindowPlan)
             and not is_profile
             and migration_batches_by_layer is None
         )
@@ -307,8 +306,8 @@ def _transfer_cycle(
                     ep_rank,
                     model_state.expert_buffer[0].shape[0],
                 )
-                transfer_metadata.execute(
-                    model_state.model.expert_weights, communicator
+                communicator.execute_packed(
+                    transfer_metadata, model_state.model.expert_weights
                 )
                 last_layer = layer_idx + len(transfer_metadata.physical_to_logical) - 1
             else:

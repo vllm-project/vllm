@@ -7,7 +7,7 @@ import socket
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from unittest.mock import MagicMock
@@ -254,7 +254,8 @@ class _State(EplbState):
 
 def _make_model_state(cpu_group, mapping):
     model = _ExpertModel()
-    logical, replicas = compute_logical_maps(mapping, 4)
+    model.num_logical_experts = int(mapping.max()) + 1
+    logical, replicas = compute_logical_maps(mapping, model.num_logical_experts)
     loads = torch.zeros(1, 4, dtype=torch.int64)
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
@@ -264,7 +265,7 @@ def _make_model_state(cpu_group, mapping):
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
         expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
-        last_expert_load=torch.ones(1, 4, dtype=torch.int64),
+        last_expert_load=torch.ones_like(replicas),
         model_name="expert-test",
         model=model,
         expert_buffer=[torch.empty_like(model.weight)],
@@ -357,18 +358,14 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
         assert result.consumed_event._recorded.is_set()
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_covariance_publishes_logical_load_without_moves(
-    monkeypatch, cpu_group, use_async
-):
+@contextmanager
+def _covariance_state(monkeypatch, use_async):
     # CPU has no device event implementation. Keep the real host handoff.
     monkeypatch.setattr(torch, "Event", MagicMock())
     state = _State(CovarianceEplbPolicy())
     state.is_async = use_async
     state.expert_load_window_size = 4
     state.expert_rearrangement_step_interval = 2
-    model = _make_model_state(cpu_group, torch.tensor([[2, 0, 3, 1]]))
-    state.model_states["draft"] = model
     if use_async:
         state.policy_process = EplbPolicyProcess(state.policy)
         state.async_worker = threading.Thread(
@@ -376,6 +373,18 @@ def test_covariance_publishes_logical_load_without_moves(
         )
         state.async_worker.start()
     try:
+        yield state
+    finally:
+        state.stop_async_loop()
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_covariance_publishes_logical_load_without_moves(
+    monkeypatch, cpu_group, use_async
+):
+    model = _make_model_state(cpu_group, torch.tensor([[2, 0, 3, 1]]))
+    with _covariance_state(monkeypatch, use_async) as state:
+        state.model_states["draft"] = model
         for hits in (3, 17):
             model.expert_load_window.fill_(0)
             model.expert_load_window[:, 0, 0] = hits
@@ -391,29 +400,64 @@ def test_covariance_publishes_logical_load_without_moves(
             torch.testing.assert_close(
                 model.last_expert_load, torch.tensor([[0, 0, 3 * hits, 0]])
             )
-    finally:
-        state.stop_async_loop()
 
 
-def test_packed_commit_preserves_window_cadence(cpu_group, monkeypatch):
+@pytest.mark.parametrize(
+    "use_async", [False, True], ids=["sync-mixed", "async-fallback"]
+)
+def test_covariance_preserves_fallback_window(
+    monkeypatch, cpu_group, model_state, use_async
+):
+    # The extra replica sends this model through the aggregate-load fallback.
+    fallback = _make_model_state(cpu_group, torch.tensor([[0, 1, 2, 0]]))
+    with _covariance_state(monkeypatch, use_async) as state:
+        state.model_states["draft"] = fallback
+        if not use_async:
+            state.model_states["target"] = model_state
+        for hits in range(1, 6 if use_async else 5):
+            fallback.expert_load_pass.fill_(hits)
+            state.step()
+            if use_async and hits == 2:
+                _wait_for(lambda: fallback.pending_result is not None)
+
+        expected = [5, 2, 3, 4] if use_async else [1, 2, 3, 4]
+        assert fallback.expert_load_window[:, 0, 0].tolist() == expected
+        total = sum(expected)
+        assert fallback.last_expert_load.tolist() == [[2 * total, total, total]]
+
+
+@pytest.mark.parametrize(
+    "layers, commits, restart",
+    [
+        ([3, 5], {1: (0, 3), 2: (1, 5)}, 8),
+        ([5], {1: (0, 2), 10: (0, 5)}, 10),
+    ],
+)
+def test_packed_commit_preserves_window_cadence(
+    cpu_group, monkeypatch, layers, commits, restart
+):
     monkeypatch.setattr(torch, "Event", torch.cpu.Event)
     state = _State(CovarianceEplbPolicy())
     state.is_async = True
     state.expert_load_window_size = state.expert_rearrangement_step_interval = 4
-    old = torch.arange(4).repeat(3, 1)
-    ms = _make_model_state(cpu_group, old.clone())
-    ms.model.num_moe_layers = 3
-    ms.rebalanced = True
-    state.model_states["target"] = ms
-    plan = plan_packed_transfer(old, old, 0, 0, 4)
-    ms.pending_result = AsyncEplbLayerResult(2, old, plan, CpuGpuEvent())
+    for i, count in enumerate(layers):
+        model = _make_model_state(cpu_group, torch.arange(4).repeat(count, 1))
+        model.model.num_moe_layers = count
+        model.rebalanced = True
+        state.model_states[str(i)] = model
 
-    state.step()
-    assert ms.num_committed_layers == 3 and not ms.rebalanced
-    state.step()
-    assert state.expert_rearrangement_step == 2
-    state.step()
-    assert state.expert_rearrangement_step == state.expert_load_window_step == 0
+    for step in range(1, restart + 1):
+        if step in commits:
+            i, end = commits[step]
+            model = state.model_states[str(i)]
+            old = model.physical_to_logical_map[:end]
+            plan = plan_packed_transfer(old, old, model.num_committed_layers, 0, 4)
+            model.pending_result = AsyncEplbLayerResult(
+                end - 1, old, plan, CpuGpuEvent()
+            )
+        state.step()
+        assert state.expert_rearrangement_step == (step if step < restart else 0)
+    assert state.expert_load_window_step == restart % 4
 
 
 def test_sync_commit_updates_maps_before_device_work(model_state):
