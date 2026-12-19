@@ -6663,6 +6663,25 @@ steps:
   - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
   - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
 
+- label: ":amd: (Strix Halo) MoE Kernels"
+  timeout_in_minutes: 60
+  mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
+  dind: false
+  agent_pool: gfx1151
+  optional: true
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - csrc/rocm/
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/platforms/rocm.py
+  - tests/kernels/moe/test_gfx115x_int4_moe.py
+  - tests/kernels/moe/test_rdna_hybrid_w4a16_moe.py
+  commands:
+  - >-
+    pytest -v -s
+    tests/kernels/moe/test_gfx115x_int4_moe.py
+    tests/kernels/moe/test_rdna_hybrid_w4a16_moe.py
+
 - label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS)"
   timeout_in_minutes: 60
   mirror_hardwares: [amdexperimental, amdproduction, amddevlab]
