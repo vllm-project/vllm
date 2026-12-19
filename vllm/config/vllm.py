@@ -3274,6 +3274,33 @@ class VllmConfig:
                         compile_range_end,
                     )
 
+        # Split the compile ranges at MXFP4_PRESHUFFLE_MAX_M for MXFP4 W4A4 models: the
+        # act+MXFP4 fusion pass applies only above it.
+        # The act MXFP4 pass registration gate in PostGradPassManager.configure,
+        # plus an MXFP4 model.
+        if compilation_config.pass_config.fuse_act_quant:
+            from vllm._aiter_ops import MXFP4_PRESHUFFLE_MAX_M, rocm_aiter_ops
+
+            if rocm_aiter_ops.is_enabled():
+                from vllm.platforms.rocm import get_cdna_version
+
+                if (
+                    get_cdna_version() == 4
+                    and self.model_config is not None
+                    and self.model_config.is_mxfp4_quantized()
+                ):
+                    if (
+                        compile_range_end is not None
+                        and compile_range_end > MXFP4_PRESHUFFLE_MAX_M
+                    ):
+                        computed_compile_ranges_endpoints.append(MXFP4_PRESHUFFLE_MAX_M)
+                    else:
+                        logger.debug(
+                            "Max num batched tokens not above %d, act+mxfp4 quant "
+                            "fusion applies to no compile range.",
+                            MXFP4_PRESHUFFLE_MAX_M,
+                        )
+
         if compilation_config.compile_ranges_endpoints is not None:
             for x in compilation_config.compile_ranges_endpoints:
                 assert isinstance(x, int)

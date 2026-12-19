@@ -11,9 +11,11 @@ from torch._inductor.pattern_matcher import PatternMatcherPass
 
 import vllm.ir.ops
 import vllm.model_executor.layers.quantization.utils.fp8_utils  # noqa: F401
-from vllm._aiter_ops import rocm_aiter_ops
+from vllm._aiter_ops import MXFP4_PRESHUFFLE_MAX_M, rocm_aiter_ops
 from vllm.config import VllmConfig, get_layers_from_vllm_config
+from vllm.config.utils import Range
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import GeluAndMul
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
@@ -34,6 +36,7 @@ from ..vllm_inductor_pass import (
     remove_noop_reshapes,
 )
 from .matcher_utils import (
+    MatcherGeluAndMul,
     MatcherQuantFP8,
     MatcherRMSNormGated,
     MatcherSiluAndMul,
@@ -901,6 +904,95 @@ class RocmAiterSiluMulFp8GroupQuantFusionPass(VllmFusionPatternMatcherPass):
         )
 
         self.dump_patterns(config, self.pm_pass)
+
+
+class AiterActMulMxfp4GemmPattern(VllmPatternReplacement):
+    """Folds act_and_mul into the AITER MXFP4 GEMM that consumes it.
+
+    The op receives the concatenated gate/up tensor and the activation name, and
+    runs aiter's act_mul_and_mxfp4_quant.
+    """
+
+    def __init__(
+        self,
+        act_matcher: MatcherGeluAndMul | MatcherSiluAndMul,
+        activation: str,
+        out_dtype: torch.dtype,
+    ) -> None:
+        # Resolved here: the op is registered only where AITER is usable.
+        self.gemm_op = torch.ops.vllm.rocm_aiter_mxfp4_gemm_dynamic_quant.default
+        self.act_matcher = act_matcher
+        self.activation = activation
+        self.out_dtype = out_dtype
+
+    def get_inputs(self) -> list[torch.Tensor]:
+        x = self.act_matcher.inputs()[0]
+        weight = self.empty(8, 1, dtype=torch.uint8)
+        weight_scale = self.empty(8, 1, dtype=torch.uint8)
+        return [x, weight, weight_scale]
+
+    @property
+    def pattern(self):
+        def _pattern(
+            x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+        ) -> torch.Tensor:
+            y = self.act_matcher(x)
+            return self.gemm_op(y, weight, weight_scale, True, self.out_dtype)
+
+        return _pattern
+
+    @property
+    def replacement(self):
+        def _replacement(
+            x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+        ) -> torch.Tensor:
+            # By keyword: the parameters after out_dtype are shared with
+            # other features.
+            return self.gemm_op(
+                x,
+                weight,
+                weight_scale,
+                True,
+                self.out_dtype,
+                activation=self.activation,
+            )
+
+        return _replacement
+
+
+class RocmAiterActMulMxfp4GemmFusionPass(VllmFusionPatternMatcherPass):
+    """Fuses SiLU/GELU-and-mul into the following AITER ASM MXFP4 GEMM."""
+
+    def __init__(self, config: VllmConfig) -> None:
+        super().__init__(config, "rocm_aiter_act_mul_mxfp4_gemm_fusion_pass")
+        out_dtype: torch.dtype = self.model_dtype or torch.bfloat16
+        matchers: dict[tuple[bool, str], MatcherGeluAndMul | MatcherSiluAndMul] = {}
+        silu = MatcherSiluAndMul()
+        matchers[(silu.enabled, "silu")] = silu
+        # With gelu_and_mul off, ROCm falls back to exact GELU, so tanh and
+        # "none" share a key.
+        approximations = ("none", "tanh") if GeluAndMul.enabled() else ("none",)
+        for approximate in approximations:
+            gelu = MatcherGeluAndMul(approximate)
+            matchers.setdefault((gelu.enabled, gelu.activation), gelu)
+        for (_, activation), matcher in matchers.items():
+            self.register(AiterActMulMxfp4GemmPattern(matcher, activation, out_dtype))
+
+        self.dump_patterns(config, self.pm_pass)
+
+    def is_applicable_for_range(self, compile_range: Range) -> bool:
+        # Ranges starting at MXFP4_PRESHUFFLE_MAX_M tokens or fewer compile the
+        # unfused graph.
+        return compile_range.start > MXFP4_PRESHUFFLE_MAX_M
+
+    def __call__(self, graph: torch.fx.Graph) -> None:
+        super().__call__(graph)
+        # Nothing matched: stay at DEBUG so a default start logs no line per piece.
+        log = logger.info if self.matched_count > 0 else logger.debug
+        log(
+            "AITER act-mul + MXFP4 GEMM fusion: replaced %s pattern(s)",
+            self.matched_count,
+        )
 
 
 class AddAiterRMSNormPadPattern:
