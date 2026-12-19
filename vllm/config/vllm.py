@@ -65,7 +65,7 @@ from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
-from .speculative import SpeculativeConfig
+from .speculative import SpeculativeConfig, build_dynamic_sd_schedule_lookup
 from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
@@ -140,9 +140,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
-        "MistralLarge5ForCausalLM",
-        "MistralLarge5ForConditionalGeneration",
-        "MistralLarge5MTP",
+        "Mistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "Mistral5MTP",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
         "Qwen4ExpForCausalLM",
@@ -852,8 +852,6 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
             vllm_max_batch_size=max_num_seqs,
