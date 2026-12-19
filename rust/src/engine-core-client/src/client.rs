@@ -813,8 +813,9 @@ impl EngineCoreClient {
         req.validate()?;
         if req.block_hashes.is_none()
             && let Some(hasher) = &self.prompt_block_hasher
+            && let Some(hash_request) = req.to_hash_request()
         {
-            req.block_hashes = hasher.hash_request(&req);
+            req.block_hashes = hasher.hash(hash_request);
         }
         trace!(
             request_id = %req.request_id,

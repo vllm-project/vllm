@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::prompt_block_hasher::PrefixHashConfig;
 use crate::protocol::dtype::ModelDtype;
-use crate::protocol::request::BlockHash;
 use crate::protocol::task::{EngineTask, PoolingTask};
 
 /// Decoded engine startup-handshake payload sent on the handshake socket.
@@ -40,25 +40,6 @@ pub struct KvEventsConfig {
     /// bound.
     #[serde(default, rename = "_frontend_endpoint")]
     pub frontend_endpoint: Option<String>,
-}
-
-/// What the frontend needs to compute prompt block hashes itself, reported
-/// only when the engine hashes request blocks.
-///
-/// Original Python definition (`PrefixHashConfig`):
-/// <https://github.com/vllm-project/vllm/blob/main/vllm/v1/engine/__init__.py>
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefixHashConfig {
-    /// The engine's `--prefix-caching-hash-algo`, e.g. `sha256`.
-    pub hash_algo: String,
-    /// Tokens per hashed block.
-    pub hash_block_size: u64,
-    /// Parent hash of the first block.
-    pub none_hash: BlockHash,
-    /// Tokens after each block that its hash also covers, so a block is
-    /// hashed only once they exist.
-    #[serde(default)]
-    pub num_lookahead_tokens: u64,
 }
 
 /// Post-initialization configuration sent from each engine on the input socket
