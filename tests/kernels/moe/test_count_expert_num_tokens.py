@@ -147,3 +147,59 @@ def test_compute_expert_num_tokens_from_numel(
         ep_size=ep_size,
         topk_ids_dtype=topk_ids_dtype,
     )
+
+
+@pytest.mark.parametrize("numel", [0, 512, 513, 4096, 4097, 32768, 131072])
+@pytest.mark.parametrize(
+    ("num_experts", "ep_size"), [(128, 1), (128, 4), (256, 1), (256, 4), (257, 1)]
+)
+@pytest.mark.parametrize("topk_ids_dtype", [torch.int32, torch.int64])
+def test_compute_expert_num_tokens_hist(
+    numel: int, num_experts: int, ep_size: int, topk_ids_dtype: torch.dtype
+):
+    shape = (numel // 8, 8) if numel % 8 == 0 else (numel,)
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    topk_ids = torch.randint(
+        -1, num_experts, shape, generator=gen, dtype=topk_ids_dtype
+    )
+    topk_ids[topk_ids % 17 == 0] = -1
+    num_local_experts = num_experts // ep_size
+    tt = TestTensors(topk_ids=topk_ids)
+    if ep_size > 1:
+        tt = tt.with_ep_rank(1, num_experts, num_local_experts, "cpu")
+    ref = torch.zeros((num_local_experts,), dtype=torch.int32)
+    ref_impl(tt, ref)
+    tt.to_device(DEVICE)
+    out = count_expert_num_tokens(tt.topk_ids, num_local_experts, tt.expert_map)
+    torch.testing.assert_close(out, ref.to(DEVICE), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA.")
+@pytest.mark.parametrize("num_tokens", [64, 4096])
+@pytest.mark.parametrize("use_expert_map", [False, True])
+def test_compute_expert_num_tokens_cudagraph(num_tokens: int, use_expert_map: bool):
+    num_experts = 256
+    num_local_experts = 64 if use_expert_map else num_experts
+    gen = torch.Generator(device=DEVICE).manual_seed(0)
+    static_ids = torch.empty((num_tokens, 8), device=DEVICE, dtype=torch.int32)
+    static_ids.random_(-1, num_experts, generator=gen)
+    expert_map = None
+    if use_expert_map:
+        expert_map = torch.full((num_experts,), -1, device=DEVICE, dtype=torch.int32)
+        expert_map[num_local_experts : 2 * num_local_experts] = torch.arange(
+            num_local_experts, device=DEVICE, dtype=torch.int32
+        )
+    count_expert_num_tokens(static_ids, num_local_experts, expert_map)
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = count_expert_num_tokens(static_ids, num_local_experts, expert_map)
+
+    for seed in (1, 2):
+        static_ids.random_(-1, num_experts, generator=gen.manual_seed(seed))
+        static_out.fill_(999)
+        graph.replay()
+        torch.accelerator.synchronize()
+        expected = count_expert_num_tokens(static_ids, num_local_experts, expert_map)
+        torch.testing.assert_close(static_out, expected, atol=0, rtol=0)
