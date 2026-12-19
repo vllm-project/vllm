@@ -35,6 +35,7 @@ import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.reasoning.muse_glimmer_reasoning_parser import MuseGlimmerReasoningParser
 from vllm.reasoning.muse_reasoning_parser import MuseReasoningParser
 from vllm.tool_parsers import schema_types
 from vllm.tool_parsers.muse_glimmer_tool_parser import MuseGlimmerToolParser
@@ -820,3 +821,53 @@ def test_count_reasoning_tokens(raw, expected):
     tok = _CharTokenizer()
     parser = MuseReasoningParser(tok)
     assert parser.count_reasoning_tokens(tok.encode(raw)) == expected
+
+
+# ------------------------------------- where a constrained answer may start
+
+# A prompt whose previous turn already answered the user, then a new question
+# that is still inside `to=self`. A closed answer must not start the grammar.
+_MUSE_PROMPT = (
+    "<|start|>user<|message|>Hi<|eot|>"
+    "<|start|>assistant to=self<|message|>old thought<|eom|>"
+    "<|start|>assistant to=user<|message|>old answer<|eot|>"
+    "<|start|>user<|message|>Now answer in JSON<|eot|>"
+    "<|start|>assistant to=self<|message|>thinking<|eom|>"
+)
+_MUSE_ANSWER = '<|start|>assistant to=user<|message|>{"ok": true}'
+_MUSE_TOOL = "<|start|>assistant to=get_weather<|message|><atem:function_calls>"
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "parser_cls", [MuseReasoningParser, MuseGlimmerReasoningParser]
+)
+def test_structured_output_starts_at_the_answer(parser_cls):
+    """The grammar starts at the `to=user` answer, not only at a tool channel.
+
+    `is_reasoning_end` stays tool-only because `DelegatingParser` reads it as
+    the hand-off to the tool parser. A json_schema on a no-tool turn used to be
+    skipped because the structured-output gate reused that same predicate.
+    """
+    tok = _CharTokenizer()
+    parser = parser_cls(tok)
+    prompt = tok.encode(_MUSE_PROMPT)
+
+    # Still reasoning, and the closed answer in the prompt does not count.
+    assert not parser.is_structured_output_start(prompt)
+    assert not parser.is_reasoning_end(prompt)
+
+    answer = tok.encode(_MUSE_ANSWER)
+    assert parser.is_structured_output_start(prompt + answer)
+    # The answer must stay out of the tool hand-off, or the tool parser would
+    # take over a plain answer.
+    assert not parser.is_reasoning_end(prompt + answer)
+
+    # A tool channel starts both.
+    tool = tok.encode(_MUSE_TOOL)
+    assert parser.is_structured_output_start(prompt + tool)
+    assert parser.is_reasoning_end(prompt + tool)
+
+    # A finished answer cannot start the grammar for the next turn.
+    closed = tok.encode("<|start|>assistant to=user<|message|>done<|eot|>")
+    assert not parser.is_structured_output_start(prompt + closed)
