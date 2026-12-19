@@ -21,6 +21,7 @@ from vllm.sampling_params import RequestOutputKind
 from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core_client import DPLBAsyncMPClient
+from vllm.v1.engine.exceptions import EngineSleepingError
 from vllm.v1.metrics.loggers import StatLoggerBase
 from vllm.v1.metrics.stats import IterationStats, MultiModalCacheStats, SchedulerStats
 
@@ -128,6 +129,33 @@ async def test_load(
             engine_args, stat_loggers=[SimpleStatsLogger]
         )
         after.callback(engine.shutdown)
+
+        # Dense ranks can pause independently. MoE DP pause requires all ranks.
+        if not engine.model_config.is_moe:
+            core_client = engine.engine_core
+            assert isinstance(core_client, DPLBAsyncMPClient)
+            paused_engine = core_client.core_engines[-1]
+            try:
+                await asyncio.wait_for(
+                    core_client._call_utility_async(
+                        "pause_scheduler", "abort", False, engine=paused_engine
+                    ),
+                    timeout=30,
+                )
+                with pytest.raises(EngineSleepingError) as exc_info:
+                    await engine.check_health_generate(30)
+                assert exc_info.value.details["engine_ranks"] == [
+                    int.from_bytes(paused_engine, "little")
+                ]
+                assert not await engine.check_health_gpu()
+            finally:
+                await asyncio.wait_for(
+                    core_client._call_utility_async(
+                        "resume_scheduler", engine=paused_engine
+                    ),
+                    timeout=30,
+                )
+            assert await engine.check_health_gpu()
 
         # The first request an engine serves pays a few hundred milliseconds of
         # one-off setup, and while it does the engine holds the requests already

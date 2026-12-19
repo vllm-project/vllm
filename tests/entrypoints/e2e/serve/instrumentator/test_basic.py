@@ -94,6 +94,14 @@ async def test_check_health(server: RemoteOpenAIServer):
     assert response.status_code == HTTPStatus.OK
 
 
+@pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("/ready is not implemented in the Rust frontend")
+async def test_check_ready(server: RemoteOpenAIServer):
+    response = requests.get(server.url_for("ready"), timeout=30)
+
+    assert response.status_code == HTTPStatus.OK
+
+
 @pytest.mark.parametrize(
     "server_args",
     [

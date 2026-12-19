@@ -93,6 +93,11 @@ For further details on speech to text, please refer to [this page](speech_to_tex
 - `/load` - Server load metrics
 - `/v1/models` - List available models
 - `/health` - Health check
+- `/ready` - Readiness check using the same engine probe as `/health_generate` (not served by the Rust frontend)
+    - Returns 503 if the engine is dead, sleeping or paused, or if the idle forward probe fails or times out. `VLLM_HEALTH_CHECK_GPU_TIMEOUT` sets the timeout in seconds (default 20).
+    - The DP supervisor serves a separate `/ready` endpoint for process readiness; it does not run the generation probe.
+    - An external engine client without either health probe falls back to the `/health` liveness check.
+    - As a Kubernetes readiness probe it removes a sleeping or paused pod from Service endpoints, so send `/wake_up` and `/resume` to the pod directly.
 - `/health_generate` - Generation readiness check, see [below](#generation-readiness-check)
 
 ### Generation readiness check
