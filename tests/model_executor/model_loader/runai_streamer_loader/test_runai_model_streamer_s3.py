@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import shutil
 from pathlib import Path
 
 import torch
@@ -16,6 +17,18 @@ load_format = "runai_streamer"
 test_model = "openai-community/gpt2"
 
 
+def _copy_gpt2_from_hub_cache(dest: Path) -> None:
+    """Fill the mock bucket from the Hub cache, so CI does not download it again."""
+    patterns = ["*.json", "*.txt", "model.safetensors"]
+    snapshot = Path(
+        hf_api().snapshot_download(repo_id=test_model, allow_patterns=patterns)
+    )
+    dest.mkdir()
+    for pattern in patterns:
+        for path in snapshot.glob(pattern):
+            shutil.copy(path, dest / path.name)
+
+
 def test_runai_model_loader_download_files_s3_mocked_with_patch(
     vllm_runner,
     tmp_path: Path,
@@ -25,9 +38,7 @@ def test_runai_model_loader_download_files_s3_mocked_with_patch(
 
     test_mock_s3_model = "s3://my-mock-bucket/gpt2/"
 
-    # Download model from HF
-    mock_model_dir = f"{tmp_path}/gpt2"
-    hf_api().snapshot_download(repo_id=test_model, local_dir=mock_model_dir)
+    _copy_gpt2_from_hub_cache(tmp_path / "gpt2")
 
     monkeypatch.setattr(
         "vllm.transformers_utils.runai_utils.runai_list_safetensors",
@@ -73,11 +84,7 @@ def test_runai_reload_weights_path_from_mocked_s3(tmp_path: Path, monkeypatch):
     )
 
     base_dir = tmp_path / "gpt2"
-    hf_api().snapshot_download(
-        repo_id=test_model,
-        local_dir=str(base_dir),
-        allow_patterns=["*.json", "*.txt", "model.safetensors"],
-    )
+    _copy_gpt2_from_hub_cache(base_dir)
     # Second checkpoint under another prefix: the final layer norm scaled, so a
     # reload that silently re-streams the original bucket is distinguishable.
     tensors = load_file(base_dir / "model.safetensors")
