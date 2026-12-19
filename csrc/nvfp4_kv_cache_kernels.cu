@@ -330,11 +330,14 @@ void reshape_and_cache_nvfp4_dispatch(
 
   int block_size = key_cache.size(1);
 
-  STD_TORCH_CHECK(head_size % 16 == 0,
-                  "head_size must be divisible by 16 for NVFP4 KV cache");
-  STD_TORCH_CHECK(block_size % 4 == 0,
-                  "block_size must be divisible by 4 for NVFP4 KV cache "
-                  "swizzle");
+  STD_TORCH_CHECK(head_size > 0 && head_size % 64 == 0,
+                  "head_size must be positive and divisible by 64 for NVFP4 "
+                  "KV cache 4x4 block scale swizzle, got ",
+                  head_size);
+  STD_TORCH_CHECK(block_size > 0 && block_size % 4 == 0,
+                  "block_size must be positive and divisible by 4 for NVFP4 "
+                  "KV cache swizzle, got ",
+                  block_size);
 
   // Detect physical layout from strides (based on full_dim).
   // HND: head stride > block_offset stride.
