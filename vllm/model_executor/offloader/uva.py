@@ -81,12 +81,17 @@ class UVAOffloader(BaseOffloader):
 
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
-        if (params := next(module.parameters(), None)) is None:
-            return module
-
-        device = params.device
-
-        if device == torch.device("cpu"):
+        # A module can mix host-resident parameters on CPU with accelerator
+        # parameters; the device is the first parameter the offloader owns.
+        device = next(
+            (
+                param.device
+                for param in module.parameters()
+                if param.device.type not in ("cpu", "meta")
+            ),
+            None,
+        )
+        if device is None:
             return module
 
         if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
@@ -95,6 +100,7 @@ class UVAOffloader(BaseOffloader):
         # offload parameters to CPU
         # use pin_memory if possible, which helps cudagraph capture speed
         offloaded_parameters = False
+        offloaded_param_names: list[str] = []
         for name, p in module.named_parameters():
             if self.cpu_offload_bytes >= self.cpu_offload_max_bytes:
                 # we use per-parameter offloading
@@ -130,20 +136,39 @@ class UVAOffloader(BaseOffloader):
 
             self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
             offloaded_parameters = True
+            offloaded_param_names.append(name)
 
         if offloaded_parameters and not self.uva_offloading:
             original_forward = module.forward
+            offloaded_names = set(offloaded_param_names)
 
             def forward(*args, **kwargs):
                 module.forward = original_forward
                 with nullcontext() if self.pin_memory else gpu_sync_allowed():
-                    device_state = {
-                        # here we blindly call `to(device)`
-                        # if the parameter is already on the device,
-                        # it will be a no-op
-                        k: v.to(device, non_blocking=True)
-                        for k, v in module.state_dict().items()
-                    }
+                    device_state: dict[str, torch.Tensor] = {}
+                    staged: dict[int, torch.Tensor] = {}
+                    param_names: set[str] = set()
+                    # Stage only parameters this offloader moved to CPU and
+                    # that are still on the host. Walk all names so aliases of
+                    # an offloaded parameter reuse the same device copy.
+                    for name, p in module.named_parameters(remove_duplicate=False):
+                        param_names.add(name)
+                        pid = id(p)
+                        if name in offloaded_names and p.device.type == "cpu":
+                            tensor = staged.get(pid)
+                            if tensor is None:
+                                tensor = p.to(device, non_blocking=True)
+                                staged[pid] = tensor
+                            device_state[name] = tensor
+                        elif pid in staged:
+                            device_state[name] = staged[pid]
+                    # Persistent CPU buffers were staged by the state_dict()
+                    # fallback before; non-persistent ones stay on the host.
+                    for name, buffer in module.state_dict(keep_vars=True).items():
+                        if name in param_names:
+                            continue
+                        if buffer.device.type == "cpu":
+                            device_state[name] = buffer.to(device, non_blocking=True)
 
                 # set `tie_weights=False` as tied weights in original model
                 # become untied when calling .to(device) individually
