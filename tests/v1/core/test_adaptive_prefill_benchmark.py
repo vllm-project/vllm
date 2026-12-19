@@ -43,7 +43,9 @@ class Handler(BaseHTTPRequestHandler):
                     {
                         "text": "x" * n,
                         "logprobs": {"tokens": ["x"] * n},
-                        "token_ids": [17] * n if payload.get("return_token_ids") else None,
+                        "token_ids": (
+                            [17] * n if payload.get("return_token_ids") else None
+                        ),
                         "finish_reason": None,
                     }
                 ]
@@ -124,8 +126,9 @@ class TestStreamingBenchmark(unittest.TestCase):
         changed_rows[1]["output_token_ids"] = [18, 17, 17]
         changed_rows[2].pop("output_token_ids")
         diagnostic = compare(result, {**result, "requests": changed_rows})
-        self.assertEqual(diagnostic["token_id_mismatch"]["short"]["mismatch_rate"], 1 / 3)
-        self.assertEqual(diagnostic["token_id_mismatch"]["short"]["unavailable_requests"], 1)
+        short_ids = diagnostic["token_id_mismatch"]["short"]
+        self.assertEqual(short_ids["mismatch_rate"], 1 / 3)
+        self.assertEqual(short_ids["unavailable_requests"], 1)
         changed_rows[0]["output_tokens"] -= 1
         with self.assertRaisesRegex(ValueError, "output token counts or finish reasons"):
             compare(result, {**result, "requests": changed_rows})

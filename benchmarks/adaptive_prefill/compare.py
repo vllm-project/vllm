@@ -74,15 +74,25 @@ def compare(baseline, adaptive):
 def token_id_mismatch(baseline, adaptive):
     baseline_rows = {row["request"]: row for row in baseline["requests"]}
     counts = {
-        kind: {"compared_tokens": 0, "mismatched_tokens": 0, "compared_requests": 0,
-               "mismatched_requests": 0, "unavailable_requests": 0}
+        kind: {
+            "compared_tokens": 0,
+            "mismatched_tokens": 0,
+            "compared_requests": 0,
+            "mismatched_requests": 0,
+            "unavailable_requests": 0,
+        }
         for kind in ("short", "long")
     }
     for row in adaptive["requests"]:
         stats = counts[row["kind"]]
         left = baseline_rows[row["request"]].get("output_token_ids")
         right = row.get("output_token_ids")
-        if left is None or right is None or len(left) != row["output_tokens"] or len(right) != len(left):
+        if (
+            left is None
+            or right is None
+            or len(left) != row["output_tokens"]
+            or len(right) != len(left)
+        ):
             stats["unavailable_requests"] += 1
             continue
         mismatches = sum(a != b for a, b in zip(left, right))

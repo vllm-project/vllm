@@ -144,7 +144,9 @@ async def run(args):
     token_gaps = [g for r in short for g in (r["token_gap_ms"] or [])]
     stream_gaps = [g for r in short for g in r["stream_gap_ms"]]
     long_stream_gaps = [
-        gap for row in rows if row["kind"] == "long" and not row["error"]
+        gap
+        for row in rows
+        if row["kind"] == "long" and not row["error"]
         for gap in row["stream_gap_ms"]
     ]
     completed = sum(r["error"] is None for r in rows)
