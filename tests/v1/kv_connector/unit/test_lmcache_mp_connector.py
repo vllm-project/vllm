@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Builtin LMCache MP ranges under lookahead block hashes."""
+"""Builtin LMCache MP connector tests."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -25,6 +26,46 @@ from vllm.v1.request import Request  # noqa: E402
 BLOCK_SIZE = 16
 TOKENS_PER_CHUNK = 2 * BLOCK_SIZE
 NUM_TOKENS = 4 * BLOCK_SIZE
+
+
+@pytest.mark.parametrize("lookup", [False, True])
+@pytest.mark.parametrize("params", [None, {}, {"cached_token_stats": True}])
+def test_request_finished_reports_stats_only_after_lookup(lookup, params):
+    """An abort before the first lookup has no tracker or cached-token stats."""
+    from vllm.distributed.kv_transfer.kv_connector.v1 import lmcache_mp_connector
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    from .utils import create_request, create_vllm_config
+
+    config = create_vllm_config(
+        kv_connector="LMCacheMPConnector",
+        kv_connector_extra_config={"lmcache.mp.use_vmm_api": False},
+    )
+    with patch.object(lmcache_mp_connector, "LMCacheMPSchedulerAdapter") as adapter:
+        adapter.return_value.lmcache_tokens_per_chunk = TOKENS_PER_CHUNK
+        adapter.return_value.check_lookup_result.return_value = TOKENS_PER_CHUNK
+        connector = lmcache_mp_connector.LMCacheMPConnectorUpstream(
+            config, KVConnectorRole.SCHEDULER
+        )
+    request = create_request(num_tokens=NUM_TOKENS)
+    request.kv_transfer_params = params
+    if lookup:
+        connector.get_num_new_matched_tokens(request, BLOCK_SIZE)
+
+    delay_free, result = connector.request_finished(request, [])
+
+    assert not delay_free
+    assert request.request_id not in connector.request_trackers
+    if lookup and params:
+        assert result == {
+            "cached_token_stats": {
+                "num_vllm_cached_tokens": BLOCK_SIZE,
+                "num_lmcache_cached_tokens": TOKENS_PER_CHUNK,
+                "num_lmcache_extra_cached_tokens": TOKENS_PER_CHUNK - BLOCK_SIZE,
+            }
+        }
+    else:
+        assert result is None
 
 
 def _tracker(lookahead: int) -> LMCacheMPRequestTracker:
