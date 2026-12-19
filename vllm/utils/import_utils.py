@@ -413,6 +413,20 @@ def _has_module(module_name: str) -> bool:
         if importlib.util.find_spec(module_name) is None:
             return False
         importlib.import_module(module_name)
+    except ModuleNotFoundError as e:
+        # A missing parent package (e.g. probing "torchcodec.decoders" without
+        # torchcodec installed) is the normal case for an optional dependency,
+        # not a broken install: stay quiet unless the module itself is present
+        # but one of *its* dependencies is missing.
+        missing = e.name or ""
+        if missing and (module_name == missing or module_name.startswith(missing + ".")):
+            logger.debug("Module %s is not installed: %s", module_name, e)
+            return False
+        logger.warning(
+            "Optional module %s is installed but failed to import: %s", module_name, e
+        )
+        logger.debug("Import failure for %s", module_name, exc_info=True)
+        return False
     except (ImportError, OSError) as e:
         logger.warning(
             "Optional module %s is installed but failed to import: %s", module_name, e
