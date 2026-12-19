@@ -617,13 +617,13 @@ For detailed information on available backends, their feature support, and how t
 ### Qwen4Exp QSA prefill
 
 On a single SM89 or SM90 node with TP4 or TP8, enable
-`--attention-config.qsa-prefill-token-sharding true` to shard BF16 Triton
+`--attention-config.qsa_prefill_token_sharding true` to shard BF16 Triton
 attention rows within the ranks that share each KV head. This path requires two
 KV heads. Each KV head is shared by two ranks at TP4 or four ranks at TP8.
 Mixed batches shard their prefill rows, and decode rows follow the standard
 decode path. HiSparse uses its own attention path.
 
-Enable `--attention-config.qsa-prefill-indexer-sharding true` to also shard BF16
+Enable `--attention-config.qsa_prefill_indexer_sharding true` to also shard BF16
 indexer scoring across the entire TP group. Both KV-head groups consume the
 gathered Top-K indices. This option requires single-node multiprocessing with
 PyNccl. The sharded indexer uses four 128-dimensional query heads, a
@@ -633,8 +633,8 @@ and configurations with disabled PyNccl or NCCL symmetric memory.
 
 By default, both options are off. Each enabled path requires at least 4,096
 prefill rows and a longest sequence of at least 65,536 tokens in the same
-scheduling step. On SM89, when both paths are enabled and eligible,
-both paths can start earlier. They still require at least 4,096 prefill
+scheduling step. On SM89 TP4/TP8 and SM90 TP8, when both paths are enabled
+and eligible, they can start earlier. They still require at least 4,096 prefill
 rows. They start together if the step has at least 12,288 prefill rows or
 if `prefill_rows * max_seq_len >= 12288**2`. The product estimates indexer
 work using the longest sequence in the batch. It can overestimate work
@@ -642,12 +642,12 @@ for mixed lengths. Steps that reuse Top-K keep the original thresholds.
 
 For example, with a 16,384-token budget and 576-token blocks, a single
 uncached 65,536-token prompt can run as four 16,128-token chunks followed
-by 1,024 tokens. The first four steps reach only 64,512 tokens. On SM89
-with both paths eligible, those four steps shard. On SM90 or with only one
-option enabled, none of the five steps shard. The final step has too few
-prefill rows on either architecture.
+by 1,024 tokens. The first four steps reach only 64,512 tokens. With both
+paths eligible, those four steps shard on SM89 TP4/TP8 and SM90 TP8.
+On SM90 TP4 or with only one option enabled, none of the five steps shard.
+The final step has too few prefill rows on either architecture.
 
 With an 8,192-token budget and the same block size, the same prompt can
-run as eight 8,064-token chunks and a 1,024-token tail. On eligible SM89
-runs, steps three through eight shard. The first two steps and the
-tail keep the original path.
+run as eight 8,064-token chunks and a 1,024-token tail. With both paths
+eligible, steps three through eight shard on SM89 TP4/TP8 and SM90 TP8.
+The first two steps and the tail keep the original path.
