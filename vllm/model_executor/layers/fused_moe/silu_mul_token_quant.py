@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SiLU-and-mul fused with dynamic per-token FP8 quantization.
+"""Gated activation fused with dynamic per-token FP8 quantization.
 
-Replaces `silu_and_mul` + `scaled_fp8_quant(use_per_token_if_dynamic=True)` in the
-Triton MoE experts when the second GEMM takes per-token-quantized activations (for
-example PTPC-FP8). Under expert parallelism the first GEMM only writes the rows whose
-expert is local. This kernel reads the same `expert_map[topk_ids]` mask and skips the
-other rows instead of activating and quantizing them. The second GEMM and the
-finalize never read those rows.
+Replaces `silu_and_mul` or `gelu_tanh_and_mul` followed by
+`scaled_fp8_quant(use_per_token_if_dynamic=True)` in the MoE experts when the second
+GEMM takes per-token-quantized activations (for example PTPC-FP8). Under expert
+parallelism the first GEMM only writes the rows whose expert is local. This kernel
+reads the same `expert_map[topk_ids]` mask and skips the other rows instead of
+activating and quantizing them. The second GEMM and the finalize never read those
+rows.
 """
 
 import torch
@@ -36,6 +37,7 @@ def _silu_mul_token_quant_kernel(
     min_scale,
     HAS_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
+    GELU_TANH: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if HAS_MASK:
@@ -57,8 +59,15 @@ def _silu_mul_token_quant_kernel(
     # `silu_and_mul` divides), and a product past the fp16 range saturates instead
     # of becoming inf.
     dt = x_ptr.dtype.element_ty
-    silu = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
-    act = (silu * up).to(dt).to(tl.float32)
+    if GELU_TANH:
+        # 0.5 * x * (1 + tanh(z)) == x * sigmoid(2 * z). `gelu_tanh_and_mul` calls
+        # tanhf, so the activation can differ from it in the last float32 bit and,
+        # rarely, by one step after rounding.
+        inner = 0.7978845608028654 * (gate + 0.044715 * (gate * gate * gate))
+        activated = (gate * tl.sigmoid(2.0 * inner)).to(dt).to(tl.float32)
+    else:
+        activated = (gate * tl.sigmoid(gate)).to(dt).to(tl.float32)
+    act = (activated * up).to(dt).to(tl.float32)
     amax = tl.max(tl.where(m, tl.abs(act), 0.0), axis=0)
     scale = tl.maximum(amax / fp8_max, min_scale)
     q = tl.clamp(act / scale, -fp8_max, fp8_max)
@@ -72,8 +81,11 @@ def silu_mul_token_quant(
     expert_map: torch.Tensor | None = None,
     num_experts: int | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    gelu_tanh: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SiLU-and-mul of `x` (`[rows, 2H]`, gate then up), quantized to FP8 per row.
+
+    `gelu_tanh` applies the tanh-approximated GELU to the gate instead of SiLU.
 
     Returns the FP8 activation `[rows, H]` and float32 scales `[rows, 1]`. With
     `topk_ids` (`[rows]` once flattened) and `expert_map`, rows routed to a remote
@@ -117,6 +129,7 @@ def silu_mul_token_quant(
         _FP8_MIN_SCALING_FACTOR,
         HAS_MASK=has_mask,
         BLOCK=triton.next_power_of_2(H),
+        GELU_TANH=gelu_tanh,
         num_warps=4 if H <= 1024 else 8,
     )
     return q, scale
