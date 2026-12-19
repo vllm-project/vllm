@@ -265,3 +265,132 @@ After the server receives SIGINT or SIGTERM, it accepts each new connection and 
 
 - [openai_realtime_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_client.py) - Upload and transcribe an audio file
 - [openai_realtime_microphone_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_microphone_client.py) - Gradio demo for live microphone transcription
+
+### Serving Voxtral realtime
+
+`Voxtral-Mini-4B-Realtime-2602` uses a sliding window in every attention layer,
+in the text decoder and in the audio encoder. The KV cache of a session stops
+growing once both windows are full.
+
+**Windows.** Both are set with `--hf-overrides`:
+
+```bash
+vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 --tokenizer-mode mistral \
+  --hf-overrides '{"text_config":{"sliding_window":1024},"audio_config":{"sliding_window":256}}'
+```
+
+| Window | Key | Unit | Default |
+| ------ | --- | ---- | ------- |
+| Text (decoder) | `text_config.sliding_window` | token (80 ms of audio) | 8192 (~11 min) |
+| Audio (encoder) | `audio_config.sliding_window` | frame (20 ms of audio) | 750 (15 s) |
+
+Smaller windows use less KV cache per session, so more sessions fit in the same
+memory. With `--block-size 16`, a session holds about 32 MiB + 0.125 MiB per text
+token + 0.25 MiB per audio frame: 224 MiB with 1024 and 256, 1.2 GiB with the
+defaults. The default block size of 64 rounds the windows up to larger blocks:
+320 MiB with 1024 and 256.
+
+!!! warning
+    Keep the text window at 1024 or more. On long read speech, with a 256 text window
+    the model sometimes output nothing over real speech for minutes
+    ([#47614](https://github.com/vllm-project/vllm/issues/47614)). A 90 min run going
+    from 2 to 8 streams lost 20 min of text this way. It did not happen at 1024.
+    Stretches without punctuation or capitals reached 3 min at 256, 77 s at 1024 with
+    or without shifts, and about 30 s from 2048 up. The audio window (256 or 750) made
+    no difference.
+
+**Session length.** By default, `--max-model-len` caps a session: one text token
+per 80 ms of audio, so about 2 h 55 at 131072 (the default) and 11 min at 8192. At
+the cap, the server ends the session with `transcription.done`. To go on, the client
+sends a new `input_audio_buffer.commit` or reconnects, and the model starts again
+without context.
+
+**Unbounded sessions.** `--enable-unbounded-streaming-input` (off by default)
+removes the cap. Before a session reaches `--max-model-len`, its positions are
+shifted down and its cached keys are re-rotated to match, so the attention scores
+stay the same apart from rounding. The KV cache of the session stays bounded by
+the windows, however long it runs. On the stock checkpoint:
+
+```bash
+vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 --tokenizer-mode mistral \
+  --hf-overrides '{"text_config":{"sliding_window":1024},"audio_config":{"sliding_window":256}}' \
+  --max-model-len 2048 --disable-prefix-caching --max-num-seqs 8 \
+  --enable-unbounded-streaming-input
+```
+
+`--max-num-seqs` is the number of sessions served at once; set it to what you need
+and what fits (see **16 GiB GPU** below). With the default of 256, the CUDA graphs
+alone leave too little memory on a 16 GiB GPU.
+
+With the flag, `--max-model-len` no longer limits the session. It only has to hold
+the text window plus 2 KV cache blocks: 2048 with a 1024 text window, 9216 with the
+default window of 8192, so `--max-model-len 2048` without the `--hf-overrides`
+above is refused. Keep it small: a larger value spaces the shifts out, but it raises
+the KV cache needed at startup (see **Memory** below) and the CPU cost, since every
+token resends the session since the last shift.
+
+- Requirements, checked at startup: every attention layer uses a sliding window
+  and RoPE (plain, Llama 3 or YaRN) over its whole key, the KV cache is not
+  quantized, prefix caching is off (`--disable-prefix-caching`), and the platform
+  is CUDA. KV connectors, KV offloading, encoder cache connectors, speculative
+  decoding, pipeline parallelism and prefill context parallelism are refused. Any
+  streaming-input session on such a model works the same way, except on models
+  served by the Transformers modeling backend, which are refused.
+- 2 KV cache blocks are 1024 tokens on Voxtral with the default block size, 256
+  with `--block-size 16`.
+- `--unbounded-streaming-input-margin-tokens` (default: half of
+  `max_model_len - text window`): the shift happens this many tokens before
+  `--max-model-len`. The rest of the room is roughly the distance between two
+  shifts: with 8192 and 1024, a shift every 3072 tokens, about 4 min (3456 tokens
+  with `--block-size 16`).
+- A shift only happens when a new input chunk arrives. A chunk can hold up to
+  `max_model_len - text window - 1 block` input tokens. If it generates more
+  tokens than the margin, the turn ends early with `finish_reason` `length` and
+  the session continues with the next chunk. Voxtral sends and generates one token
+  per chunk, so this only concerns other models.
+
+**Memory.** The KV cache a session holds depends only on the windows and the block
+size, with or without the flag. `--max-model-len` matters for the startup check,
+which needs room for one worst-case request: per KV cache group, the window plus the
+tokens in flight (`--max-num-batched-tokens` times the batches in flight, 2 with
+async scheduling), capped by `--max-model-len`. Without the flag, `--max-model-len`
+has to cover the longest session, so the cap does not apply and the check grows with
+`--max-num-batched-tokens`. With the flag, `--max-model-len` stays just above the
+text window and caps it. On Voxtral with windows of 1024 and 256 and the default
+block size, the startup check needs:
+
+| KV cache needed at startup | `--max-num-batched-tokens 2048` | `4096` |
+| -------------------------- | ------------------------------- | ------ |
+| Without the flag, `--max-model-len 45056` (1 h) | 4.8 GiB | 9.3 GiB |
+| With the flag, `--max-model-len 2048` | 2.4 GiB | 2.4 GiB |
+
+So with the flag the server starts with a lower `--gpu-memory-utilization`, whatever
+the session length and without lowering `--max-num-batched-tokens`, and the rest of
+the GPU stays free for another model. `Maximum concurrency` in the startup log comes
+from the same worst case: it does not limit sessions.
+
+**16 GiB GPU.** This command starts on an RTX 4090 Laptop (16 GiB):
+
+```bash
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+vllm serve mistralai/Voxtral-Mini-4B-Realtime-2602 --tokenizer-mode mistral \
+  --hf-overrides '{"text_config":{"sliding_window":1024},"audio_config":{"sliding_window":256}}' \
+  --max-model-len 8192 --max-num-batched-tokens 512 --max-num-seqs 12 \
+  --gpu-memory-utilization 0.82 --disable-prefix-caching --block-size 16 \
+  --compilation-config '{"cudagraph_mode":"PIECEWISE"}' \
+  --enable-unbounded-streaming-input
+```
+
+CUDA graphs are captured for batches of up to 2 x `--max-num-seqs` tokens, so keep
+`--max-num-seqs` close to the number of sessions you need. `expandable_segments`
+reduces memory fragmentation.
+
+`--max-num-seqs` must also stay under what fits in the KV cache: `Available KV cache
+memory` in the startup log divided by the KV cache of a session. On this card that
+line says 3.4 to 4.2 GiB, so 15 to 19 sessions fit with windows of 1024 and 256,
+and 10 to 13 without `--block-size 16`.
+Sessions above `--max-num-seqs` wait for a free slot. If more sessions run than fit,
+all of them stall ([#60137](https://github.com/vllm-project/vllm/issues/60137)).
+
+Each session needs 12.5 tokens/s (`Avg generation throughput` in the log). If the
+GPU does not deliver that, all sessions fall behind real time.

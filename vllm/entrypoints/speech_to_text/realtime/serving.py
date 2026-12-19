@@ -77,6 +77,14 @@ class OpenAIServingRealtime(GenerateBaseServing):
         model_config = self.model_config
         renderer = self.renderer
 
+        # Only when on: models outside this repo may not take the keyword.
+        scheduler_config = self.engine_client.vllm_config.scheduler_config
+        unbounded_kwargs = (
+            {"unbounded": True}
+            if scheduler_config.enable_unbounded_streaming_input
+            else {}
+        )
+
         # mypy is being stupid
         # TODO(Patrick) - fix this
         stream_input_iter = cast(
@@ -87,6 +95,7 @@ class OpenAIServingRealtime(GenerateBaseServing):
                 model_config,
                 language=language,
                 request_prompt=request_prompt,
+                **unbounded_kwargs,
             ),
         )
 
