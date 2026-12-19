@@ -841,14 +841,29 @@ class OutputProcessor:
             request_error = None
             if (
                 req_state.detokenizer is None
-                and engine_core_output.mm_cache_miss_hashes
-                and finish_reason == FinishReason.ERROR
+                and pooling_output is None
+                and finish_reason in (FinishReason.ABORT, FinishReason.ERROR)
             ):
-                request_error = RequestError(
-                    code="multimodal_cache_miss",
-                    message="Multi-modal processor cache miss.",
-                    retryable=True,
-                )
+                if engine_core_output.error is not None:
+                    request_error = engine_core_output.error
+                elif finish_reason == FinishReason.ABORT:
+                    request_error = RequestError(
+                        code="request_aborted",
+                        message="Engine aborted the pooling request.",
+                        retryable=True,
+                    )
+                elif engine_core_output.mm_cache_miss_hashes:
+                    request_error = RequestError(
+                        code="multimodal_cache_miss",
+                        message="Multi-modal processor cache miss.",
+                        retryable=True,
+                    )
+                else:
+                    request_error = RequestError(
+                        code="engine_error",
+                        message="Engine failed to process the pooling request.",
+                        retryable=True,
+                    )
                 pooling_output = EMPTY_CPU_TENSOR
 
             if pooling_output is None:
