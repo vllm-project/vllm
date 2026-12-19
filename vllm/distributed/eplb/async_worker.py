@@ -177,7 +177,7 @@ def _transfer_cycle(
         t_start = time.perf_counter()
         physical_to_logical_map_cpu = None
         policy_error = None
-        result = None
+        pack_layers = False
         new_physical_to_logical_map = None
         logical_load = None
         ready = (
@@ -207,6 +207,7 @@ def _transfer_cycle(
                     eplb_cpu_group,
                 )
                 if isinstance(result, WindowPlan):
+                    pack_layers = communicator.supports_packed and not is_profile
                     new_physical_to_logical_map = result.new_map
                     with device_stream(stream):
                         logical_load = result.logical_load.to(
@@ -238,18 +239,7 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB transfer per model forward pass. Each iteration
-        # of this loop will copy the new set of expert weights into
-        # model_state.expert_buffer, which will be consumed by the main thread in
-        # move_to_workspace.
-        # We sync the rebalanced flag across ranks before each iteration so
-        # all ranks make a coordinated decision to continue or stop.
-        pack_layers = (
-            communicator.supports_packed
-            and isinstance(result, WindowPlan)
-            and not is_profile
-            and migration_batches_by_layer is None
-        )
+        # Coordinate one buffer transfer per forward pass across all ranks.
         while layer_idx < num_layers:
             # Preserve the rearrangement epoch and group so stale work joins
             # cancellation on its old group only while that group is current.
@@ -298,7 +288,8 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            if pack_layers:
+            first_layer = layer_idx == 0
+            if pack_layers and migration_batches_by_layer is None:
                 transfer_metadata = plan_packed_transfer(
                     physical_to_logical_map_cpu,
                     new_physical_to_logical_map,
@@ -309,9 +300,8 @@ def _transfer_cycle(
                 communicator.execute_packed(
                     transfer_metadata, model_state.model.expert_weights
                 )
-                last_layer = layer_idx + len(transfer_metadata.physical_to_logical) - 1
+                layer_idx += len(transfer_metadata.physical_to_logical) - 1
             else:
-                last_layer = layer_idx
                 transfer_metadata = transfer_layer(
                     old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                     new_layer_indices=new_physical_to_logical_map[layer_idx],
@@ -322,12 +312,8 @@ def _transfer_cycle(
                     is_profile=is_profile,
                     stream=stream,
                     layer_idx=layer_idx,
-                    enable_migration_batching=(
-                        state.parallel_config.eplb_config.migration_batching_enabled
-                    ),
+                    enable_migration_batching=migration_batches_by_layer is not None,
                     migration_batches=(
-                        # This is only the current layer's schedule; it does not
-                        # combine transfers from different layers.
                         migration_batches_by_layer[layer_idx]
                         if migration_batches_by_layer is not None
                         else None
@@ -344,19 +330,19 @@ def _transfer_cycle(
             if state.async_worker_stop.is_set():
                 return
             if state.ft_reset_epoch == reset_epoch:
-                if layer_idx == 0 and logical_load is not None:
+                if first_layer and logical_load is not None:
                     model_state.last_expert_load = logical_load
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
                 consumed_event = CpuGpuEvent()
                 model_state.pending_result = AsyncEplbLayerResult(
-                    layer_idx=last_layer,
-                    new_physical_to_logical_map=new_physical_to_logical_map[last_layer],
+                    layer_idx=layer_idx,
+                    new_physical_to_logical_map=new_physical_to_logical_map[layer_idx],
                     transfer_metadata=transfer_metadata,
                     consumed_event=consumed_event,
                 )
-                model_state.worker_progress = 2 * last_layer + 1
+                model_state.worker_progress = 2 * layer_idx + 1
                 if state.ft_reset_epoch != reset_epoch:
                     model_state.pending_result = None
                 else:
@@ -368,7 +354,7 @@ def _transfer_cycle(
                     if stream is not None:
                         stream.synchronize()
                     assert model_state.pending_result is None
-            layer_idx = last_layer + 1
+            layer_idx += 1
         if (
             ep_rank == 0
             and state.ft_reset_epoch == reset_epoch

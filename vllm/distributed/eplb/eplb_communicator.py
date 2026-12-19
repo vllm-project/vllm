@@ -119,10 +119,7 @@ class EplbCommunicator(ABC):
         ranks this reconfiguration removed. Default is a no-op.
         """
 
-    @property
-    def single_nvlink_domain(self) -> bool:
-        """Whether all EP ranks share a verified NVLink domain."""
-        return False
+    single_nvlink_domain: bool = False
 
     @property
     def needs_recv_rows(self) -> bool:
@@ -905,9 +902,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
     def needs_recv_rows(self) -> bool:
         return True
 
-    @property
-    def single_nvlink_domain(self) -> bool:
-        return True
+    single_nvlink_domain = True
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor]:
@@ -955,8 +950,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         valid = all(
             len(layer) == len(self._buffer)
             and all(
-                w.is_cuda
-                and w.is_contiguous()
+                w.is_contiguous()
                 and w.device == b.device
                 and w.shape == b.shape
                 and w.dtype == b.dtype
@@ -992,11 +986,9 @@ class SymmMemEplbCommunicator(EplbCommunicator):
         """Land local cycles and peer rows before any rank starts its commit."""
         if not plan.packed_layers:
             return
-        pointers = {}
         rows = []
-        for item in plan.packed_layers:
-            ptrs = [w.data_ptr() for w in expert_weights[item.layer_idx]]
-            item.pointers = pointers[item.layer_idx] = ptrs
+        for layer, item in plan.packed_layers.items():
+            item.pointers = [w.data_ptr() for w in expert_weights[layer]]
             if item.dst_rows and not item.contiguous:
                 rows.extend(item.dst_rows)
                 rows.extend(item.buf_rows)
@@ -1011,9 +1003,8 @@ class SymmMemEplbCommunicator(EplbCommunicator):
             self._barrier()
             stream = torch.cuda.current_stream().cuda_stream
             for layer, src, peer, row in plan.sends:
-                for d, s, n in zip(
-                    self._peer_ptrs[peer], pointers[layer], self.row_bytes
-                ):
+                ptrs = plan.packed_layers[layer].pointers
+                for d, s, n in zip(self._peer_ptrs[peer], ptrs, self.row_bytes):
                     ce_copy_d2d(d + row * n, s + src * n, n, stream)
             self._barrier()
 

@@ -477,8 +477,8 @@ class EplbState:
         """
         self._should_record_value: bool | None = None
         """Last value written to `should_record_tensor`."""
-        self._clear_window_at: int | None = None
-        """Earliest step for a fresh window after an asynchronous commit."""
+        self._clear_window_at = 0
+        """Earliest restart step after a packed commit, or zero if none."""
         self.step_has_prefill: bool = False
         """Whether the coming step schedules prefill tokens on this rank."""
         self.expert_load_window_has_prefill = torch.zeros(
@@ -983,39 +983,37 @@ class EplbState:
         self.expert_rearrangement_step += 1
 
         if self.is_async:
-            # Run _move_to_workspace if all ranks have finished transferring the
-            # new weights to the intermediate buffer
-            for eplb_model_state in self.model_states.values():
-                # rebalanced must remain consistent amongst all ranks otherwise the
-                # all_reduce in _all_ranks_result_ready will hang
-                if eplb_model_state.rebalanced and self._all_ranks_result_ready(
-                    eplb_model_state
+            committed = False
+            for ms in self.model_states.values():
+                # All ranks must enter the readiness collective together.
+                if not ms.rebalanced or not self._all_ranks_result_ready(ms):
+                    continue
+                pending = ms.pending_result
+                assert pending is not None
+                if ms.num_committed_layers == 0 and (
+                    self._clear_window_at
+                    or isinstance(pending.transfer_metadata, PackedTransfer)
                 ):
-                    pending = eplb_model_state.pending_result
-                    assert pending is not None
-                    if eplb_model_state.num_committed_layers == 0 and (
-                        self._clear_window_at is not None
-                        or isinstance(pending.transfer_metadata, PackedTransfer)
-                    ):
-                        # The worker would commit one layer per step, models in series.
-                        first = max(
-                            self.expert_rearrangement_step,
-                            (self._clear_window_at or 0) + 1,
-                        )
-                        self._clear_window_at = (
-                            first + eplb_model_state.model.num_moe_layers - 1
-                        )
-                    eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
-                    if (
-                        self._clear_window_at is None
-                        and not self._async_rearrangement_in_progress()
-                    ):
-                        self._clear_window_at = self.expert_rearrangement_step
-            self._maybe_restart_window()
+                    # Preserve one step per layer, serving models in series.
+                    first = max(
+                        self.expert_rearrangement_step, self._clear_window_at + 1
+                    )
+                    self._clear_window_at = first + ms.model.num_moe_layers - 1
+                ms._move_to_workspace(ep_rank=ep_group.rank())
+                committed = True
+            if (
+                (committed or self._clear_window_at)
+                and self.expert_rearrangement_step >= self._clear_window_at
+                and not self._async_rearrangement_in_progress()
+            ):
+                for ms in self.model_states.values():
+                    if isinstance(ms.eplb_stats, WindowContext):
+                        ms.expert_load_window.zero_()
+                self.expert_rearrangement_step = self._clear_window_at = 0
 
         if (
             rebalance
-            and self._clear_window_at is None
+            and not self._clear_window_at
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
@@ -1035,20 +1033,6 @@ class EplbState:
             self.rearrange()
 
         self._update_layer_should_record(log_stats=log_stats)
-
-    def _maybe_restart_window(self) -> None:
-        if (
-            self._clear_window_at is None
-            or self.expert_rearrangement_step < self._clear_window_at
-            or self._async_rearrangement_in_progress()
-        ):
-            return
-        if self.policy.window_planner is not None:
-            for ms in self.model_states.values():
-                if isinstance(ms.eplb_stats, WindowContext):
-                    ms.expert_load_window.zero_()
-        self.expert_rearrangement_step = 0
-        self._clear_window_at = None
 
     def _async_rearrangement_in_progress(self) -> bool:
         return self.is_async and any(
@@ -1215,7 +1199,6 @@ class EplbState:
             and not is_profile
             and rank_mapping is None
             and not use_last_expert_load
-            and self.expert_load_window_size > 0
         ):
             for key, ms in self.model_states.items():
                 ctx = self._window_context(ms)
@@ -1496,7 +1479,7 @@ class EplbState:
         """
         if not self.is_async:
             return
-        self._clear_window_at = None
+        self._clear_window_at = 0
         for model_key, ms in self.model_states.items():
             needs_drain = ms.rebalanced
             if needs_drain:

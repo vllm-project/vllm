@@ -51,7 +51,6 @@ class TransferMetadata:
 class PackedLayerCommit:
     """Local workspace rows for a globally changed layer."""
 
-    layer_idx: int
     dst_rows: list[int]
     buf_rows: list[int]
     pointers: Sequence[int] = ()
@@ -66,7 +65,7 @@ class PackedLayerCommit:
 class PackedTransfer:
     """One single-replica batch sharing the original one-layer buffer."""
 
-    packed_layers: list[PackedLayerCommit]
+    packed_layers: dict[int, PackedLayerCommit]
     sends: list[tuple[int, int, int, int]]
     """(layer, local source row, destination rank, buffer row)."""
     physical_to_logical: torch.Tensor
@@ -80,10 +79,8 @@ class PackedTransfer:
         buffer: Sequence[torch.Tensor],
     ) -> None:
         if not buffer[0].is_cuda:
-            for item in self.packed_layers:
-                copy_rows(
-                    expert_weights[item.layer_idx], item.dst_rows, buffer, item.buf_rows
-                )
+            for layer, item in self.packed_layers.items():
+                copy_rows(expert_weights[layer], item.dst_rows, buffer, item.buf_rows)
             return
 
         rows = (
@@ -93,7 +90,7 @@ class PackedTransfer:
         )
         offset = 0
         stream = torch.cuda.current_stream().cuda_stream
-        for item in self.packed_layers:
+        for layer, item in self.packed_layers.items():
             n = len(item.dst_rows)
             if not n:
                 continue
@@ -110,9 +107,7 @@ class PackedTransfer:
                 assert rows is not None
                 indices = rows[offset : offset + 2 * n]
                 offset += 2 * n
-                for d, s, kernel in zip(
-                    expert_weights[item.layer_idx], buffer, self.scatter
-                ):
+                for d, s, kernel in zip(expert_weights[layer], buffer, self.scatter):
                     if n <= 8 and kernel is not None:
                         kernel(_as_words(d), _as_words(s), indices)
                     else:
@@ -129,7 +124,7 @@ def plan_packed_transfer(
     """Pack consecutive permutations until any rank would exhaust its buffer."""
     old, new = old_map.numpy(), new_map.numpy()
     slots = [0] * (old.shape[1] // num_local)
-    layers = []
+    layers = {}
     sends = []
     end = start
     while end < len(old):
@@ -150,7 +145,7 @@ def plan_packed_transfer(
                 if peer == rank:
                     rows.append(row)
                 slots[peer] += 1
-            layers.append(PackedLayerCommit(end, rows, list(range(first, slots[rank]))))
+            layers[end] = PackedLayerCommit(rows, list(range(first, slots[rank])))
         end += 1
     physical = new_map[start:end]
     logical = physical.argsort(dim=1)

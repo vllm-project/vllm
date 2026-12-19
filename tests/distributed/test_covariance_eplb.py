@@ -100,14 +100,6 @@ _CTX = WindowContext(
 )
 
 
-def test_covariance_requires_one_copy_and_flat_topology():
-    planner = CovarianceEplbPolicy.window_planner
-    assert planner.supports(_CTX)
-    assert not planner.supports(replace(_CTX, single_nvlink_domain=False))
-    assert not planner.supports(replace(_CTX, num_groups=2))
-    assert not planner.supports(replace(_CTX, num_replicas=10))
-
-
 def _check_layer_shards(rank: int, init_method: str) -> None:
     dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
     try:

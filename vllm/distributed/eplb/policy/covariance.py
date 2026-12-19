@@ -202,10 +202,7 @@ def _solve_layer(
     from .covariance_swap import swap_experts
 
     best = swap_experts(off_diag, cost, rank.copy(), num_experts // 2, threshold)
-    if np.array_equal(best, rank):
-        return old
     moved = best != rank
-
     # Leave stationary experts in their slots and fill vacancies in logical ID order.
     incoming = np.flatnonzero(moved)
     order = np.argsort(best[incoming], kind="stable")
