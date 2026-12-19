@@ -43,16 +43,20 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# The largest step the boundary routes serve: the fused kernel takes up to
-# 32768 rows; its measured row tables (the entry's blockers) end at 16384.
-MAX_ROWS = 16384
+# The largest step the boundary routes serve: the fused kernel's limit (32768
+# rows), so prefill chunks up to `max_num_batched_tokens` 32768 stay on the
+# route instead of RCCL all-reduces of each partial + the separate boundary.
+# The entry's blocker (`_ROWS`) still declines rows its amd_kernels release
+# has not measured (releases up to v20261215.01 stop at 16384 rows).
+MAX_ROWS = 32768
 
 
 # Rows where the fused call without a shared expert term (post-attention,
 # dense FFN) beats AITER's custom all-reduce + the Triton boundary, measured in
 # vLLM on 8 x MI355X (graph replay, max over ranks): 1.03-1.18x up to 112
-# rows, 0.91-0.97x from 144 to 2048 rows, 1.02-1.15x from 4096 rows. Narrower
-# than `allreduce_residual_norm_blocker`'s table (4-144, 2048-16384 rows).
+# rows, 0.91-0.97x from 144 to 2048 rows, 1.02-1.15x from 4096 rows.
+# Narrower than `allreduce_residual_norm_blocker`'s table (4-144, 2048-32768
+# rows).
 BRANCH_ONLY_ROWS = ((4, 112), (4096, MAX_ROWS))
 
 
