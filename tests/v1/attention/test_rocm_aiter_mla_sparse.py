@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +37,45 @@ def test_rocm_fp8_mqa_logits_disables_clean_logits(monkeypatch):
         "mqa_logits_module",
         lambda: SimpleNamespace(fp8_mqa_logits=fake_fp8_mqa_logits),
     )
+
+    q = torch.empty((1, 1, 1))
+    k_fp8 = torch.empty((1, 1))
+    scale = torch.empty((1,))
+    weights = torch.empty((1, 1))
+    cu_seqlen_ks = torch.zeros((1,), dtype=torch.int32)
+    cu_seqlen_ke = torch.ones((1,), dtype=torch.int32)
+
+    result = sparse_mod.rocm_fp8_mqa_logits(
+        q,
+        (k_fp8, scale),
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+    )
+
+    assert result is expected
+    assert captured["clean_logits"] is False
+
+
+def test_rocm_fp8_mqa_logits_gfx942_disables_clean_logits(monkeypatch):
+    captured = {}
+    expected = torch.empty((1, 1))
+
+    def fake_flydsl_fp8_mqa_logits(*args, clean_logits=True):
+        captured["clean_logits"] = clean_logits
+        return expected
+
+    fake_flydsl = types.ModuleType("aiter.ops.flydsl")
+    monkeypatch.setattr(
+        fake_flydsl,
+        "flydsl_fp8_mqa_logits",
+        fake_flydsl_fp8_mqa_logits,
+        raising=False,
+    )
+
+    monkeypatch.setattr(sparse_mod, "_ON_GFX942", True)
+    monkeypatch.setattr(rocm_aiter_ops, "is_enabled", lambda: True)
+    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl", fake_flydsl)
 
     q = torch.empty((1, 1, 1))
     k_fp8 = torch.empty((1, 1))
