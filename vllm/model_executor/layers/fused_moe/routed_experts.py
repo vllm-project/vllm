@@ -48,7 +48,7 @@ def _uses_global_input_scale(
     )
 
 
-def _index_expert_mapping(
+def index_expert_mapping(
     mapping: list[tuple[str, str, int, str]],
 ) -> dict[str, list[tuple[str, str, int, str]]]:
     """Index by logical checkpoint ID, preserving entry order and EPLB replicas.
@@ -68,6 +68,22 @@ def _index_expert_mapping(
         if expert_key.isdecimal():
             mapping_by_expert.setdefault(expert_key, []).append(entry)
     return mapping_by_expert
+
+
+def expert_mapping_candidates(
+    name: str,
+    mapping: list[tuple[str, str, int, str]],
+    mapping_by_expert: dict[str, list[tuple[str, str, int, str]]],
+) -> list[tuple[str, str, int, str]]:
+    """The entries of `mapping` that can match checkpoint weight `name`, in order.
+
+    A name with a single `experts.<id>.` component can only match the entries
+    of that expert; any other name keeps the full mapping.
+    """
+    if name.count("experts.") != 1:
+        return mapping
+    expert_key = name.partition("experts.")[2].partition(".")[0]
+    return mapping_by_expert.get(expert_key) or mapping
 
 
 class FusedMoeWeightScaleSupported(Enum):
@@ -1035,7 +1051,7 @@ class RoutedExperts(PluggableLayer):
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
         expert_mapping = self.get_expert_mapping(include_fused=True)
-        mapping_by_expert = _index_expert_mapping(expert_mapping)
+        mapping_by_expert = index_expert_mapping(expert_mapping)
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
 

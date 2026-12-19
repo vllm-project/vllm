@@ -374,6 +374,7 @@ steps:
   source_file_dependencies:
   - vllm/models/kimi_k3/
   - vllm/model_executor/layers/mamba/gdn/kimi_gdn_linear_attn.py
+  - vllm/model_executor/layers/fused_moe/routed_experts.py
   - csrc/kimi_k3/
   - tests/models/kimi_k3/
   - tests/kernels/attention/test_kimi_k3_mla_fused_epilogue.py
@@ -404,6 +405,7 @@ steps:
       - vllm/models/kimi_k3/
       - vllm/model_executor/layers/mamba/gdn/kimi_gdn_linear_attn.py
       - vllm/model_executor/layers/mamba/ops/gather_initial_states.py
+      - vllm/model_executor/layers/fused_moe/routed_experts.py
       - tests/models/kimi_k3/
       - vllm/platforms/rocm.py
       commands:
