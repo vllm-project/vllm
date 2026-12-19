@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -16,8 +16,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
+from .akr_attention import ErgoAttentionKernels, decode_only
 
 
 class ErgoAttention(nn.Module):
@@ -84,9 +86,45 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
+        # `--monokernel`: the launch of the MoE layer before this one writes
+        # this layer's k / v to the cache and runs attention with key=None
+        # (`mono.runtime`), where the backend supports a model-written cache.
+        if get_current_vllm_config().kernel_config.monokernel:
+            from .mono.runtime import launch_writes_kv
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        qkv, _ = self.wqkv(x)
+            backend = self.attn.attn_backend
+            self.attn.kv_cache_update_bypass = (
+                launch_writes_kv(config, layer_id)
+                and backend.supports_kv_cache_update_bypass
+                and not backend.forward_includes_kv_cache_update
+            )
+        self.akr = ErgoAttentionKernels(self, is_local)
+
+    def process_weights_after_loading(self) -> None:
+        self.akr.load(self)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        if sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        output = self.akr.wo_proj(self, self.core(positions, x))
+        return sp_reduce_scatter(output) if sequence_parallel else output
+
+    def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """The attention output before `wo` (its input)."""
+        qkv, kv_inserted = self.akr.qkv_proj(self, positions, x)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if kv_inserted and decode_only(self.attn.layer_name):
+            k = v = None
+        return self.attn(q, k, v)
+
+    def qk_norm_rope(self, qkv: torch.Tensor, positions: torch.Tensor) -> None:
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
             qkv,
@@ -101,6 +139,3 @@ class ErgoAttention(nn.Module):
             False,
             None if rope is None else positions,
         )
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        output, _ = self.wo(self.attn(q, k, v))
-        return output
