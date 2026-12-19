@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mistral Large 4 on a compressed-tensors checkpoint without a KV-cache scheme.
+"""Mistral Large 4 on a compressed-tensors checkpoint without a KV-cache scheme
+and with a quantized DSpark draft.
 
 The checkpoint is a scaled-down Mistral-format Mistral Large 4 with random
 weights, laid out like RedHatAI/Mistral-Large-4-1T-A52B-MXFP4xFP8: block-FP8
@@ -253,3 +254,36 @@ def test_compressed_tensors_without_kv_cache_scheme_loads(
             ),
         )
     assert len(outputs[0].outputs[0].token_ids) == 4
+
+
+def test_compressed_tensors_quantized_dspark_draft_loads(
+    vllm_runner, ml4_compressed_tensors_checkpoint
+):
+    """The checkpoint's compressed-tensors config quantizes the in-checkpoint
+    DSpark draft (`wo`, `joint_proj`, `target_projection`). A BF16 draft
+    rejects their `weight_scale` tensors at load, so loading is the check;
+    the random weights leave acceptance meaningless, so only drafting is."""
+    with vllm_runner(
+        str(ml4_compressed_tensors_checkpoint),
+        config_format="mistral",
+        load_format="mistral",
+        skip_tokenizer_init=True,
+        block_size=64,
+        max_model_len=512,
+        enforce_eager=True,
+        speculative_config={"method": "dspark", "num_speculative_tokens": 3},
+        disable_log_stats=False,
+    ) as llm:
+        outputs = llm.llm.generate(
+            [{"prompt_token_ids": list(range(1, 65))}],
+            SamplingParams(
+                temperature=0, max_tokens=4, ignore_eos=True, detokenize=False
+            ),
+        )
+        num_drafts = sum(
+            metric.value
+            for metric in llm.llm.get_metrics()
+            if metric.name == "vllm:spec_decode_num_drafts"
+        )
+    assert len(outputs[0].outputs[0].token_ids) == 4
+    assert num_drafts > 0
