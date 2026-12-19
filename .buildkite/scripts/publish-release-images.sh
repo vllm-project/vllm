@@ -10,9 +10,9 @@ set -euo pipefail
 
 TARGET="${1:-all}"
 case "${TARGET}" in
-  cuda-13-0 | cuda-13-0-efa | rocm | xpu | cpu | all) ;;
+  cuda-13-0 | cuda-13-0-efa | rocm | xpu | cpu | rust-frontend | all) ;;
   *)
-    echo "Usage: $0 {cuda-13-0|cuda-13-0-efa|rocm|xpu|cpu|all}"
+    echo "Usage: $0 {cuda-13-0|cuda-13-0-efa|rocm|xpu|cpu|rust-frontend|all}"
     exit 2
     ;;
 esac
@@ -236,6 +236,14 @@ if target_enabled cpu; then
     echo "       Re-run the missing CPU build and retry, or manually publish if a single-arch release is intended."
     exit 1
   fi
+fi
+
+if target_enabled rust-frontend; then
+  hub=vllm/vllm-rust-frontend
+  tag="v${RELEASE_VERSION}"
+  docker buildx imagetools create -t "$hub:$tag" -t "$hub:latest" \
+    -t "vllm/vllm:$tag-rust-frontend" -t vllm/vllm:latest-rust-frontend \
+    "public.ecr.aws/q9t5s3a7/vllm-release-repo:$COMMIT-rust-frontend"
 fi
 
 echo ""

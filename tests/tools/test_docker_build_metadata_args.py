@@ -98,18 +98,21 @@ def test_nightly_metadata_args_fall_back_to_pipeline_slug() -> None:
     [
         ("efa", "vllm/vllm-openai:efa-nightly-def456"),
         ("cu135-efa", "vllm/vllm-openai:cu135-nightly-def456-efa"),
+        ("rust-frontend", "vllm/vllm-rust-frontend:nightly-def456"),
     ],
 )
 def test_nightly_variant_tags_match_published_nightly_tags(
     variant: str, expected_image_tag: str
 ) -> None:
-    """push-nightly-builds.sh <variant> publishes as <variant>-nightly-<commit>."""
+    """Staging keeps the variant suffix even when the public tag differs."""
     args = run_helper(
         variant,
         env={"BUILDKITE": "1", "BUILDKITE_COMMIT": "def456", "NIGHTLY": "1"},
     )
 
     assert build_args(args)["VLLM_IMAGE_TAG"] == expected_image_tag
+    staging_tag = option_values(args, "--tag")[0]
+    assert staging_tag.endswith(f"-{variant}")
 
 
 def test_local_metadata_args_use_local_overrides() -> None:
