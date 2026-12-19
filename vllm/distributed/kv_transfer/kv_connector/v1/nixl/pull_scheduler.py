@@ -13,7 +13,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     kv_lease_extension,
 )
 from vllm.logger import init_logger
-from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -240,25 +239,27 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_need_save.pop(request.request_id, None)
             return False, None
 
-        # With async scheduling and spec decode, D's num_computed_tokens also
-        # counts the step still in flight (last token and drafts), whose KV
-        # isn't final: only the tokens before the last one are.
-        num_final_tokens = request.num_tokens - 1
-        in_flight = is_d_node and request.num_computed_tokens > num_final_tokens
-        if in_flight and self._has_mamba:
-            # That step also moved the recurrent state past them: offer nothing,
-            # so P prefills the next turn locally.
-            return False, None
-        offered_tokens = num_final_tokens if in_flight else None
-        if is_d_node and self._has_mamba and request.num_last_step_tokens > 1:
-            # The exported state slot holds the state before the last step's
-            # tokens (verified states sit in the scratch slots): offer up to it.
-            offered_tokens = request.num_tokens - request.num_last_step_tokens
-            bs = self.block_size
-            if (offered_tokens - 1) // bs != num_final_tokens // bs:
-                # The step reached a block boundary, where align mode moves the
-                # state to another slot: offer nothing.
+        # On a hybrid D, the recurrent state NIXL exports can cover fewer tokens
+        # than the KV: check it before offering the blocks.
+        hybrid_offer = None
+        if is_d_node and self._has_mamba:
+            num_final_tokens = request.num_tokens - 1
+            if (
+                request.num_in_flight_tokens
+                or request.num_computed_tokens > num_final_tokens
+            ):
+                # A step in flight already moved the state past the final tokens
+                # and can't be rewound: offer nothing, so P prefills locally.
                 return False, None
+            if request.num_last_step_tokens > 1:
+                # Verify keeps each position's state in its own slot and NIXL
+                # exports the first: the state before the last step's tokens.
+                hybrid_offer = request.num_tokens - request.num_last_step_tokens
+                bs = self.block_size
+                if (hybrid_offer - 1) // bs != num_final_tokens // bs:
+                    # The step reached a block boundary, where align mode moves
+                    # the state to another slot: offer nothing.
+                    return False, None
 
         # TODO: check whether block_ids actually ever be 0. If not we could
         # remove the conditional below
@@ -266,12 +267,29 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         remote_num_tokens = 0
         blocks_expiry_time = None
         if delay_free_blocks:
+            remote_num_tokens = request.num_computed_tokens
             # Prefill request on remote. It will be read from D upon completion
             request_kv_blocks_ttl = self._kv_lease_duration
             if is_d_node:
                 # For blocks pinned on D, use a simpler timeout for now instead of a
                 # lease mechanism as turn2 request is client-driven.
                 request_kv_blocks_ttl = self.decoder_kv_blocks_ttl
+                if request.num_in_flight_tokens and not request.resumable:
+                    # Exclude pending decode steps before selecting the SWA tail.
+                    remote_num_tokens = min(
+                        remote_num_tokens - request.num_in_flight_tokens,
+                        request.num_tokens - 1,
+                    )
+                    manager = self._kv_cache_manager
+                    block_ids = manager.get_block_ids_for_computed_tokens(
+                        request.request_id, remote_num_tokens
+                    )
+                elif hybrid_offer is not None:
+                    remote_num_tokens = hybrid_offer
+                    manager = self._kv_cache_manager
+                    block_ids = manager.get_block_ids_for_computed_tokens(
+                        request.request_id, remote_num_tokens
+                    )
             logger.debug(
                 "NIXLConnector request_finished(%s) waiting for %d seconds "
                 "before releasing blocks",
@@ -282,16 +300,6 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # initial lease, extended by heartbeats; D blocks: the turn-2 TTL.
             blocks_expiry_time = time.perf_counter() + request_kv_blocks_ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
-            remote_num_tokens = request.num_computed_tokens
-            if offered_tokens is not None:
-                # P aligns D's blocks from the end: drop those past the offered
-                # KV while the lists still start at token 0 (SSM ones don't).
-                remote_num_tokens = offered_tokens
-                keep = cdiv(remote_num_tokens, self.block_size)
-                block_ids = tuple(
-                    group if self._is_ssm_cache_group[i] else group[:keep]
-                    for i, group in enumerate(block_ids)
-                )
             # NOTE HMA will "mark" empty/null blocks in groups with 0s (eg SWA ones),
             # trimming down after allocating for the whole sequence length. Empty
             # blocks are always at the start of the list.
