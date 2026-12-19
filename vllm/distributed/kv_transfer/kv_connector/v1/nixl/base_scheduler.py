@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -355,6 +356,13 @@ class NixlBaseConnectorScheduler:
         for i, blocks in enumerate(block_ids):
             if n_sw := self.blocks_per_sw[i]:
                 blocks = blocks[-n_sw:]
+                first_valid = 0
+                while (
+                    first_valid < len(blocks) and blocks[first_valid] == NULL_BLOCK_ID
+                ):
+                    first_valid += 1
+                if first_valid:
+                    blocks = blocks[first_valid:]
             elif (
                 clip_ssm
                 and blocks
