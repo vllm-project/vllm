@@ -140,3 +140,16 @@ def test_kernel_map_bakes_once_and_uploads_only_if_present(tmp_path, cached, emp
     bake, *uploads = calls
     assert ("test-ci" in bake.split()) is not cached
     assert uploads == ([] if empty else ["upload kernel_symbol_map.json.gz"])
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_kernel_map_skipped_for_arm64_image(tmp_path, cached):
+    status, calls = run_image_build(
+        tmp_path,
+        "R/repo:c1-arm64",
+        MANIFEST_STATUS="0" if cached else "1",
+        VLLM_KERNEL_SYMBOL_MAP="1",
+    )
+    assert status == 0
+    assert not any("kernel-symbol-map" in call for call in calls)
+    assert not any(call.startswith("upload") for call in calls)

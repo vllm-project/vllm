@@ -367,6 +367,12 @@ BAKE_FILES=(-f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" -f "${ZSTD_HCL_PATH}
 if [[ "${TAG_SUFFIX}" == *-arm64 ]]; then
     TARGET="test-ci-arm64"
     BAKE_FILES+=(-f .buildkite/image_build/arm64.hcl)
+    # ci.hcl's kernel-symbol-map target builds from the x86 base image, which
+    # has no arm64 manifest. The map comes from the x86 image only.
+    if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
+        echo "kernel symbol map: skipped for the arm64 image"
+        VLLM_KERNEL_SYMBOL_MAP=0
+    fi
 fi
 
 prepare_cache_tags
