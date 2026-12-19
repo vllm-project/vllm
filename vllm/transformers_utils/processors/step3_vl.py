@@ -167,8 +167,8 @@ class ImagePatcher:
     ) -> tuple[int, int]:
         if max(img_height, img_width) > MAX_IMAGE_SIZE:
             scale_factor = MAX_IMAGE_SIZE / max(img_height, img_width)
-            img_width = int(img_width * scale_factor)
-            img_height = int(img_height * scale_factor)
+            img_width = max(1, int(img_width * scale_factor))
+            img_height = max(1, int(img_height * scale_factor))
         return img_width, img_height
 
     def get_image_size_for_crop(
@@ -195,20 +195,19 @@ class ImagePatcher:
         target = img.crop((j, i, j + tw, i + th))
         return target
 
+    def _get_resize_and_pad_sizes(
+        self, width: int, height: int
+    ) -> tuple[tuple[int, int], tuple[int, int]]:
+        resized = self.get_image_size_for_preprocess(width, height)
+        return resized, self.get_image_size_for_padding(*resized)
+
     def get_num_patches(self, img_width: int, img_height: int) -> tuple[int, int]:
-        img_width, img_height = self.get_image_size_for_padding(img_width, img_height)
-        img_width, img_height = self.get_image_size_for_preprocess(
-            img_width, img_height
-        )
-        window_size = self.determine_window_size(
-            max(img_height, img_width), min(img_height, img_width)
-        )
+        _, padded = self._get_resize_and_pad_sizes(img_width, img_height)
+        window_size = self.determine_window_size(max(padded), min(padded))
         if window_size == 0 or not self.enable_patch:
             return 0, 0
         else:
-            img_width, img_height = self.get_image_size_for_crop(
-                img_width, img_height, window_size
-            )
+            img_width, img_height = self.get_image_size_for_crop(*padded, window_size)
             center_list, (x_num, y_num) = self.slide_window(
                 img_width,
                 img_height,
@@ -223,29 +222,21 @@ class ImagePatcher:
     def __call__(
         self, img: Image.Image
     ) -> tuple[Image.Image, list[Image.Image], list[bool]]:
-        img_width, img_height = img.size
-        new_img_width, new_img_height = self.get_image_size_for_padding(
-            img_width, img_height
-        )
-        if new_img_width != img_width or new_img_height != img_height:
+        resized, padded = self._get_resize_and_pad_sizes(*img.size)
+        if resized != img.size:
+            img = img.resize(resized, Image.Resampling.BILINEAR)
+        if padded != resized:
             img = self.square_pad(img)
-            img_width, img_height = img.size
 
-        new_img_width, new_img_height = self.get_image_size_for_preprocess(
-            img_width, img_height
-        )
-        img = img.resize((new_img_width, new_img_height), Image.Resampling.BILINEAR)
-        window_size = self.determine_window_size(
-            max(new_img_height, new_img_width), min(new_img_height, new_img_width)
-        )
+        window_size = self.determine_window_size(max(padded), min(padded))
 
         if window_size == 0 or not self.enable_patch:
             return img, [], []
         else:
             new_img_width, new_img_height = self.get_image_size_for_crop(
-                new_img_width, new_img_height, window_size
+                *padded, window_size
             )
-            if (new_img_width, new_img_height) != (img_width, img_height):
+            if (new_img_width, new_img_height) != padded:
                 img_for_crop = img.resize(
                     (new_img_width, new_img_height), Image.Resampling.BILINEAR
                 )
