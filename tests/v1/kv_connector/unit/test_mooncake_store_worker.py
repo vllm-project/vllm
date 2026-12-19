@@ -1426,11 +1426,17 @@ def test_partial_tail_offload_writes_each_local_store_shard(chunk_size):
         end = min(start + chunk_size, 12)
         for shard in range(2):
             heads = tensor[1, shard * 2 : (shard + 1) * 2]
+            if chunk_size == tensor.shape[2]:
+                expected_addrs = [heads[0][start].data_ptr()]
+                expected_sizes = [2 * chunk_size * 4 * tensor.element_size()]
+            else:
+                expected_addrs = [head[start].data_ptr() for head in heads]
+                expected_sizes = [chunk_size * 4 * tensor.element_size()] * 2
             expected.append(
                 (
                     db.store_layout.key_for(shard, [b"a0", b"a1", b"a2"][end // 4 - 1]),
-                    [head[start].data_ptr() for head in heads],
-                    [chunk_size * 4 * tensor.element_size()] * 2,
+                    expected_addrs,
+                    expected_sizes,
                 )
             )
     assert attention_puts == expected

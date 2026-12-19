@@ -382,7 +382,7 @@ class TPShardedStoreLayout(StoreLayout):
         # slot when slots differ in segment count (`_segment_counts` is set).
         self._chunk_addr_bases = np.empty((0, 0, 0), dtype=np.uint64)
         self._chunk_block_strides = self._chunk_addr_bases
-        self._chunk_sizes = self._chunk_addr_bases
+        self._chunk_size_lists: tuple[tuple[list[int], ...], ...] = ()
         self._segment_counts: np.ndarray | None = None
 
     @property
@@ -426,10 +426,16 @@ class TPShardedStoreLayout(StoreLayout):
             dtype=np.int64,
         )
         width = int(counts.max())
-        segments = np.zeros((3, *counts.shape, width), dtype=np.uint64)
+        segments = np.zeros((2, *counts.shape, width), dtype=np.uint64)
         for (chunk, slot), count in np.ndenumerate(counts):
-            segments[:, chunk, slot, :count] = templates[chunk][slot]
-        self._chunk_addr_bases, self._chunk_block_strides, self._chunk_sizes = segments
+            bases, block_strides, _ = templates[chunk][slot]
+            segments[0, chunk, slot, :count] = bases
+            segments[1, chunk, slot, :count] = block_strides
+        self._chunk_addr_bases, self._chunk_block_strides = segments
+        self._chunk_size_lists = tuple(
+            tuple([int(size) for size in sizes] for _, _, sizes in chunk)
+            for chunk in templates
+        )
         self._segment_counts = None if np.all(counts == width) else counts
 
     def prepare_values(
@@ -464,11 +470,16 @@ class TPShardedStoreLayout(StoreLayout):
             bases = self._chunk_addr_bases[chunk_indices, slots]
             strides = self._chunk_block_strides[chunk_indices, slots]
             batch_addrs = (bases + selected_blocks[:, None] * strides).tolist()
-            batch_sizes = self._chunk_sizes[chunk_indices, slots].tolist()
+            size_lists = self._chunk_size_lists
+            batch_sizes = [
+                list(size_lists[chunk_index][slot])
+                for chunk_index, slot in zip(
+                    chunk_indices.tolist(), slots.tolist(), strict=True
+                )
+            ]
             if self._segment_counts is not None:
                 counts = self._segment_counts[chunk_indices, slots].tolist()
                 batch_addrs = [a[:n] for a, n in zip(batch_addrs, counts, strict=True)]
-                batch_sizes = [s[:n] for s, n in zip(batch_sizes, counts, strict=True)]
             return batch_addrs, batch_sizes, selected_blocks.tolist()
 
         addrs: list[list[int]] = []
@@ -496,7 +507,7 @@ class TPShardedStoreLayout(StoreLayout):
             bases = self._chunk_addr_bases[chunk_index, slot, :count]
             strides = self._chunk_block_strides[chunk_index, slot, :count]
             addrs.append((bases + block_id * strides).tolist())
-            sizes.append(self._chunk_sizes[chunk_index, slot, :count].tolist())
+            sizes.append(list(self._chunk_size_lists[chunk_index][slot]))
             selected_block_ids.append(block_id)
         return addrs, sizes, selected_block_ids
 
@@ -679,27 +690,44 @@ class AttentionStoreLayout(TPShardedStoreLayout):
             [([], [], []) for _ in self.store_shard_ids]
             for _ in range(self.chunks_per_block)
         ]
+        last_storage_ptrs: list[list[int]] = [
+            [-1] * len(self.store_shard_ids) for _ in range(self.chunks_per_block)
+        ]
         for cache_index, range_index in order:
             cache, spec = kv_caches[cache_index], self.layer_specs[cache_index]
             first_slot = range_index * self.shards_per_rank
             strides = self._cache_strides(cache, spec, num_blocks)
+            base_ptr = cache.data_ptr()
+            storage_ptr = cache.untyped_storage().data_ptr()
+            block_stride = strides.block_stride
             for chunk_index, chunk_templates in enumerate(templates):
                 state_start, state_end = self._state_range(
                     spec, self.store_chunk_size, chunk_index
                 )
                 if state_end > strides.kernel_blocks * strides.num_states:
                     raise ValueError("Store chunk exceeds the local attention block")
+                chunk_storage_ptrs = last_storage_ptrs[chunk_index]
                 for local_shard in range(self.shards_per_rank):
-                    addr_bases, block_strides, sizes = chunk_templates[
-                        first_slot + local_shard
-                    ]
+                    slot = first_slot + local_shard
+                    addr_bases, block_strides, sizes = chunk_templates[slot]
                     head_start = local_shard * self.heads_per_store_shard
                     for offset, size in self._shard_segments(
                         strides, head_start, state_start, state_end
                     ):
-                        addr_bases.append(cache.data_ptr() + offset)
-                        block_strides.append(strides.block_stride)
-                        sizes.append(size)
+                        addr = base_ptr + offset
+                        if (
+                            sizes
+                            and chunk_storage_ptrs[slot] == storage_ptr
+                            and block_strides[-1] == block_stride
+                            and addr_bases[-1] + sizes[-1] == addr
+                            and sizes[-1] + size <= block_stride
+                        ):
+                            sizes[-1] += size
+                        else:
+                            addr_bases.append(addr)
+                            block_strides.append(block_stride)
+                            sizes.append(size)
+                            chunk_storage_ptrs[slot] = storage_ptr
 
         self._set_segment_templates(templates)
 
@@ -762,6 +790,18 @@ class TokenMajorStoreLayout(AttentionStoreLayout):
             raise ValueError(
                 "TP-shared Mooncake store requires a packed token-major layout"
             )
+        if head_start == 0 and self.heads_per_store_shard == cache.num_heads:
+            state_index = state_start
+            while state_index < state_end:
+                kernel_index, state_in_kernel = divmod(state_index, cache.num_states)
+                count = min(state_end - state_index, cache.num_states - state_in_kernel)
+                yield (
+                    kernel_index * cache.kernel_stride
+                    + state_in_kernel * cache.state_stride,
+                    count * cache.state_stride,
+                )
+                state_index += count
+            return
         for state_index in range(state_start, state_end):
             kernel_index, state_in_kernel = divmod(state_index, cache.num_states)
             yield (
