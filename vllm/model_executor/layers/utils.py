@@ -428,7 +428,9 @@ def _skinny_gemm_max_weight_bytes() -> int | None:
     derives the cap from the hardware L3 (memory-side) cache size,
     falling back to _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES where that cannot
     be read. Hardware without a memory-side cache has no cache-derived
-    cap. lmhead_skinny_guard_permits runs per decode step, so this is
+    cap, and neither has gfx115x (on gfx1151, wvSplitK stays faster than
+    the generic GEMM on weights larger than its 32 MiB cache).
+    lmhead_skinny_guard_permits runs per decode step, so this is
     computed on the first call only (env access in hot paths: #17067).
     Tests that change the env var or mock the hardware read must call
     cache_clear().
@@ -436,6 +438,10 @@ def _skinny_gemm_max_weight_bytes() -> int | None:
     env_bytes = envs.VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES
     if env_bytes > 0:
         return env_bytes
+    from vllm.platforms.rocm import on_gfx115x
+
+    if on_gfx115x():
+        return None
     cache_bytes = _amd_l3_cache_bytes()
     if cache_bytes == 0:
         return None
@@ -453,7 +459,8 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     size, read from the hardware once at first use, 256 MiB on MI355X;
     see envs.py for what the cap controls and how to tune it) therefore
     skip the skinny path at 1 < n <= 5 and fall through to the generic
-    GEMM. Hardware without a memory-side cache has no cache-derived cap.
+    GEMM. Hardware without a memory-side cache, and gfx115x, have no
+    cache-derived cap.
 
     n == 1 always keeps wvSplitK: the n=1 kernel variant shows no
     pathology on large weights, and its fall-through would be a numerics
