@@ -160,15 +160,23 @@ In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] 
 
 ## Prefix caching
 
+### Prefix snapshots
+
+On supported hybrid models, `KVCacheCoordinator` indexes reusable prefixes by hash in `SnapshotCache`. A snapshot records the blocks each KV cache group needs to resume at the same token boundary. For example, a Mamba state at token 64 is useful only if the attention groups also have the blocks they need at token 64.
+
+Snapshots share blocks with their parents. Evicting a snapshot releases its references while preserving the blocks that other snapshots or active requests still need.
+
+### Block-based APC [deprecated]
+
+For the opt-out settings, see [Automatic Prefix Caching](../features/automatic_prefix_caching.md#enabling-apc-in-vllm).
+
 For simplicity, we assume `block_size=1` in this section.
 
-### High level idea
+The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. That means the same tokens of different groups are cached and evicted independently.
 
-The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. Each group can cache a different set of positions for the same request.
+When a new request comes in, we check the cache hit prefix of each group, and return the intersection of these groups as the cached prefix of the request. See below for the detailed algorithm for checking the cache hit of one group & performing the intersection.
 
-A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The coordinator indexes these positions in `SnapshotCache`. It can publish a prompt snapshot during scheduling so requests in the same batch can share the prefill. Decode snapshots cover only tokens the model has computed and accepted.
-
-### Case 0: full attention only models
+#### Case 0: full attention only models
 
 For full attention layers, blocks are allocated for all tokens in the request. For details on the underlying design, see [Prefix Caching](prefix_caching.md)
 
@@ -176,7 +184,7 @@ To find the longest cache hit prefix of a request, we enumerate from left (the f
 
 ![Prefix Caching of Full Attention](../assets/design/hybrid_kv_cache_manager/full_attn.png)
 
-### Case 1: sliding window attention only models
+#### Case 1: sliding window attention only models
 
 For sliding window attention layers, a naive implementation for memory allocation is to allocate `sliding_window_size` blocks and fill in the blocks in a round-robin way. But this naive implementation is not compatible with prefix caching so we didn't pick this design. In vLLM,  we allocate different blocks for different tokens and free blocks that are outside the sliding window.
 
@@ -191,37 +199,26 @@ There are 3 possible cache hit prefixes:
 - cache hit length 6, compute prefill with [3, 4, 5] → [6, 7, …, 14]
 - cache hit length 14, compute prefill with [11, 12, 13] → [14] (most efficient)
 
-A sliding-window lookup can search from right to left and stop at the first complete window.
+We can check the cache hit from right to left, and early exit when we find a match.This is opposite from full attention, where we check from left to right and early exit when the match fails. One potential cons (compared to full attention) is that we end up iterating over the entire list of tokens when there's no match, which is often a common case. This could potentially cause non-negligible overheads, but fine with full + swa, as discussed below.
 
-### Hybrid models
+#### Case 2: sliding window attention + full attention models
 
-A `SnapshotNode` records a token position, its parent and children, and the blocks added since the parent for each KV cache group. The group's `first_block` index tells lookup how far back to follow the parent links.
+The first problem is how to find the cache hit prefix. We need to "intersect" the cache hits of global and sliding window attention layers by:
 
-For example, with 16-token blocks and a two-block window, a snapshot at 48 needs full attention from 0, window blocks from 16, and the Mamba state at 48. If the parent is at 32, the child adds just one block per group. A partial tail belongs to the child because it cannot inherit a complete block at that position.
+1. Get the longest cache hit for full attention (scanning from left to right)
+2. Get the longest cache hit for sliding window attention that is within that length. Implemented by checking cache hits from right to left starting from the cache hit length of full attention.
 
-Lookup starts at the longest matching snapshot. With sparse retention, two prompts can diverge inside a saved window. If full attention matches farther, vLLM checks that one shared boundary. It can resume there if existing snapshots still hold all the required blocks. Otherwise, the match guides where to save a snapshot during prefill.
+It can be ensured that the resulting cache hit of sliding window attention layers is also a cache hit of full attention layers. This is more efficient than finding all possible prefixes of each group and doing the intersection, because our approach can exit early if there is no cache hit.
 
-A connector that can supply missing state can also ask how far each group matches independently.
+With more than two attention types, the coordinator repeats the lookup until all groups agree on a prefix length.
 
-Single-group full attention and sliding windows use direct block lookup, as do long overlapping windows under dense retention. A single full-attention target can also use direct lookup with a DFlash drafter. Only draft blocks that fall inside the window at the end of the new prompt can constrain the hit.
+The second question is the cache eviction policy. All KV cache groups share a single `FreeKVCacheBlockQueue` organized into three eviction tiers: uncached blocks at the front, a middle deprioritized tier (FIFO, inserted before `_cached_head`), and normal LRU-cached blocks at the tail. Blocks normally enter the LRU tail when freed, either because the request is finished or the block is out of the sliding window.
 
-For example, suppose two prompts share 48 tokens and the first request saved Mamba states at 32 and 64. The node at 64 covers the attention block ending at 48, but its state includes tokens where the prompts differ. The second request resumes at 32. The scheduler can use the match at 48 to save state there for a later request.
+#### Case 3: mamba models
 
-![A missing sliding window block at token 48 makes token 32 the longest common hit, even with Mamba state at 64.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-lookup.png)
+Models with mamba layers + full attention layers support prefix caching via the full attention + X algorithm in case 2, with the Mamba state cached at block boundaries.
 
-### Eviction of completed prefixes
-
-Live requests and transfers hold active references. Snapshots hold separate cache references. An idle block can be recycled only once no snapshot needs it.
-
-The block pool reuses empty blocks first, then idle cached blocks that no snapshot needs. Those cached blocks can still serve hits until the pool reuses them.
-
-If the free queue runs out, the pool asks the snapshot cache to evict prefixes in order. Each surviving child inherits references to the full-attention history and overlapping window blocks it still needs. The pool reclaims idle blocks that lose their last cache reference.
-
-Suppose snapshot A ends at token 64 and its child B ends at 80. With 16-token blocks and a two-block window, B needs the window blocks ending at 64 and 80. Evicting A frees the window block ending at 48 and the Mamba state at 64 if neither has another reader. If the allocation needs only one block, the other keeps its hash in the free queue. Connectors can still find it until the pool reuses it.
-
-![Evicting A passes four full-attention blocks and one sliding-window block to B and frees two blocks.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
-
-See [Automatic Prefix Caching](../features/automatic_prefix_caching.md) for the eviction order.
+Because recurrent checkpoints from older turns accumulate across every Mamba KV cache group, vLLM enables superseded-state deprioritization by default whenever prefix caching is active for Mamba groups. When a finished request caches a deeper Mamba tip past an earlier tip, the immediate predecessor (`t-1`) remains in normal LRU as a one-turn rollback fallback (and shared-prefix junctions or multi-branch fork points stay in normal LRU), while states two or more turns behind (`t-2` and older) are moved to the middle deprioritized tier. Deprioritized blocks keep their hashes until reused, so they are evicted after uncached blocks and before normal LRU-cached blocks (such as active full-attention KV blocks). See [Automatic Prefix Caching](../features/automatic_prefix_caching.md).
 
 ## Implementation
 

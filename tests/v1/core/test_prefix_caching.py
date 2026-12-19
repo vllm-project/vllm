@@ -547,7 +547,8 @@ def test_hisparse_readmitted_request_resends_its_full_residency():
     )
 
 
-def test_hisparse_host_prefix_can_be_completed_by_indexer_offload():
+@pytest.mark.parametrize("imported_tokens", [1, HISPARSE_BLOCK_SIZE])
+def test_hisparse_host_prefix_can_be_completed_by_indexer_offload(imported_tokens):
     """Restore the final host page when completing an indexer-only import."""
     manager = make_hisparse_kv_cache_manager(
         32,
@@ -562,28 +563,32 @@ def test_hisparse_host_prefix_can_be_completed_by_indexer_offload():
     transfers = _build_transfer_command(manager).page_transfers
     transfer_counts = {transfer.transfer_id: 1 for transfer in transfers}
     get_hisparse_coordinator(manager).update_transfers(transfer_counts, transfer_counts)
-    _, indexer_blocks, _, _ = manager.get_blocks(original.request_id).blocks
+    host_blocks, indexer_blocks, _, _ = manager.get_blocks(original.request_id).blocks
+    retained_page = host_blocks[2]
     evicted_indexer_id = indexer_blocks[2].block_id
     manager.free(original)
     manager.block_pool.evict_blocks({evicted_indexer_id})
 
     resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
-    blocks, num_local, _ = manager.get_computed_blocks(resumed)
-    max_completion = HISPARSE_BLOCK_SIZE
+    # A limit on local reuse must not discard pages needed by an indexer load.
+    blocks, num_local, _ = manager.get_computed_blocks(
+        resumed, max_cache_hit_length=3 * HISPARSE_BLOCK_SIZE - 1
+    )
     assert num_local == 2 * HISPARSE_BLOCK_SIZE
     assert [len(group_blocks) for group_blocks in blocks.blocks] == [3, 2, 0, 0]
 
     allocated = _allocate_scheduled(
         manager,
         resumed,
-        num_new_tokens=1,
+        num_new_tokens=HISPARSE_BLOCK_SIZE - imported_tokens + 1,
         num_new_computed_tokens=num_local,
         new_computed_blocks=blocks,
-        num_external_computed_tokens=max_completion,
+        num_external_computed_tokens=imported_tokens,
     )
 
     assert allocated is not None
     host, indexer, device_blocks, hot = manager.get_blocks(resumed.request_id).blocks
+    assert host[2] is retained_page
     assert len(host) == len(indexer) == len(device_blocks) == 4
     assert len(hot) == 2
     assert 0 not in _device_block_ids(manager, resumed.request_id)

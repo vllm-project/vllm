@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
     trim_null_head,
 )
+from vllm.v1.core.prefix_cache_lookup import extend_full_context_hit
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
@@ -466,6 +467,23 @@ class KVCacheManager:
         shared_prefix_boundary = (
             num_new_computed_tokens + num_uncached if num_uncached else 0
         )
+
+        # The scheduler's local hit limit doesn't bound a connector load.
+        # Keep the extra blocks until allocation without extending the local hit.
+        if self.retained_hit_group_ids and self.uses_snapshots:
+            for group in self.coordinator.full_context_groups:
+                if not group.manager_cls.retains_longer_hit:
+                    continue
+                manager = self.coordinator.single_type_managers[group.group_ids[0]]
+                extend_full_context_hit(
+                    group,
+                    manager.block_pool,
+                    request.block_hashes,
+                    num_new_computed_tokens,
+                    request.get_max_cache_hit_length(),
+                    group.block_size,
+                    computed_blocks,
+                )
 
         blocks = self.create_kv_cache_blocks(computed_blocks)
         return blocks, num_new_computed_tokens, shared_prefix_boundary

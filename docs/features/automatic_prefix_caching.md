@@ -12,7 +12,9 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
-When APC is enabled, vLLM uses snapshots by default to track which cache blocks a hybrid model needs to resume a prefix. To keep APC enabled and use the previous block-based lookup and eviction policy, pass `--no-enable-snapshot-cache` to `vllm serve` or set `enable_snapshot_cache=False` in Python. To disable APC entirely, use `--no-enable-prefix-caching`.
+On supported models, APC uses [prefix snapshots](../design/hybrid_kv_cache_manager.md#prefix-snapshots) by default. Each snapshot identifies a prefix that all required KV cache groups can reuse.
+
+To use the previous block-based implementation while keeping APC enabled, pass `--no-enable-snapshot-cache` to `vllm serve` or set `enable_snapshot_cache=False` in Python.
 
 ## Hybrid Mamba models
 
@@ -33,31 +35,19 @@ vllm serve <hybrid-model> \
 
 Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
 
-### Decode snapshot alignment
+### Block-based APC [deprecated]
 
-Under sparse retention, vLLM saves the last complete decode snapshot before releasing a request's blocks. It excludes in-flight tokens and aligns the snapshot to a block boundary shared by all cacheable groups. With DCP, for example, an attention block can span several Mamba blocks.
+#### Decode checkpoint alignment
 
-A follow-up turn can resume there only if every group has the state it needs, including the full sliding window. If any required block has already been recycled, lookup falls back to an earlier complete prefix.
+Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
 
-### Snapshot eviction
+#### Superseded Mamba state eviction
 
-vLLM takes free blocks first, then evicts from a FIFO queue, then from the least recently used (LRU) queue. New prompt snapshots enter LRU. An admitted hit moves only the matched snapshot to the back of LRU, even if it was in the FIFO.
+With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads with no extra configuration:
 
-The retention interval controls which snapshots vLLM saves. The target model's context requirements determine their eviction order.
-
-- **Tail first** applies when every target group needs the entire prefix. Evict the oldest leaf, then its parent if it has no other children.
-- **Prefer recent prompts** applies when a target group needs only part of the prefix. New decode snapshots enter the FIFO. If three adjacent snapshots A → B → C mark the ends of completed prompts, finishing C also moves A to the FIFO unless A has more than two children. An intermediate prefill chunk or decode snapshot breaks this chain.
-
-Suppose X is an older, unrelated snapshot. A new prompt P generates two decode snapshots C and D. The table shows the eviction order with no further hits or active readers.
-
-| Policy | Evict first → last |
-| --- | --- |
-| Tail first | X → D → C → P |
-| Prefer recent prompts | C → D → X → P |
-
-During sparse decode, vLLM refreshes the shared prefix when available, otherwise the snapshot for replaying the prompt.
-
-Under pressure, hybrid caches skip snapshots whose blocks all have readers. A branch point in LRU gets one more pass through the queue per allocation. Evicting a snapshot may release no blocks if its children still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
+- **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
+- **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
+- **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
 
 ### FlashInfer ReplaySSM
 

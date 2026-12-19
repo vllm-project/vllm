@@ -13,8 +13,9 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.prefix_cache_lookup import (
     extend_full_context_hit,
-    extend_group_hit,
+    find_shared_prefix,
     lookup_cached_blocks,
+    lookup_limited_context,
     split_lookup_groups,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -821,73 +822,81 @@ class KVCacheCoordinator:
         at most the request length: an underestimate only asks for more blocks,
         while an overestimate could skip blocks a draft reads.
         """
-        alignment = self._cache_hit_alignment_tokens
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
-        cache = self.snapshot_cache
-        if cache is not None:
-            end = round_down(
-                min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
-                alignment,
+        if self.snapshot_cache is not None:
+            return self._find_snapshot_hit(
+                block_hashes, max_cache_hit_length, num_request_tokens
             )
-            blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
-            limit = end
-            if cache.optional_context_groups and cache.nodes:
-                # Shortening a hit only shrinks the required context, so each
-                # group can narrow the search without revisiting earlier ones.
-                limit = min(end, cache.max_tokens)
-                for group in cache.optional_context_groups:
-                    limit = extend_group_hit(
-                        group,
-                        self.block_pool,
-                        block_hashes,
-                        0,
-                        limit,
-                        alignment,
-                        num_request_tokens,
-                        blocks,
-                    )
-            key = cache.find_snapshot(block_hashes, limit, alignment)
-            node = cache.nodes[key] if key is not None else None
-            hit = shared = node.num_tokens if node else 0
-            full = self.full_context_groups
-            group = full[0] if full else None
-            if (
-                hit < end
-                and group
-                and self.limited_context_groups
-                and not group.manager_cls.retains_longer_hit
-            ):
-                shared = extend_full_context_hit(
-                    group, self.block_pool, block_hashes, hit, end, alignment
-                )
-                boundary = min(shared, limit)
-                if boundary > hit and self.retention_interval is not None:
-                    # A sibling can branch inside a retained window. Validate
-                    # just that boundary without indexing every shorter prefix.
-                    node = self._build_snapshot(block_hashes, boundary, key) or node
-            hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
-            for _, size, gids in cache.optional_context_groups:
-                for gid in gids:
-                    del blocks[gid][hit // size :]
-            # A connector may supply missing indexer blocks beyond the joint hit.
-            if hit < end and group and group.manager_cls.retains_longer_hit:
-                pool = self.single_type_managers[group.group_ids[0]].block_pool
-                extend_full_context_hit(
-                    group, pool, block_hashes, hit, end, alignment, blocks
-                )
-            return tuple(blocks), hit, shared - hit
 
+        # External stores and layouts without a snapshot index use block hashes.
         return lookup_cached_blocks(
             self.full_context_groups,
             self.limited_context_groups,
             block_hashes,
             max_cache_hit_length,
-            alignment,
+            self._cache_hit_alignment_tokens,
             num_request_tokens,
             [manager.block_pool for manager in self.single_type_managers],
             local=True,
         )
+
+    def _find_snapshot_hit(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        cache = self.snapshot_cache
+        assert cache is not None
+        alignment = self._cache_hit_alignment_tokens
+        end = round_down(
+            min(max_cache_hit_length, len(block_hashes) * self.hash_block_size),
+            alignment,
+        )
+        blocks: list[list[KVCacheBlock]] = [[] for _ in self.single_type_managers]
+        limit = end
+        if cache.optional_context_groups and cache.nodes:
+            # Shortening a hit only shrinks the required context, so each
+            # group can narrow the search without revisiting earlier ones.
+            limit = min(end, cache.max_tokens)
+            for group in cache.optional_context_groups:
+                limit = lookup_limited_context(
+                    group,
+                    self.block_pool,
+                    block_hashes,
+                    0,
+                    limit,
+                    alignment,
+                    num_request_tokens,
+                    blocks,
+                )
+        key = cache.find_snapshot(block_hashes, limit, alignment)
+        node = cache.nodes[key] if key is not None else None
+        hit = shared = node.num_tokens if node else 0
+        full = self.full_context_groups
+        group = full[0] if full else None
+        if (
+            hit < end
+            and group
+            and self.limited_context_groups
+            and not group.manager_cls.retains_longer_hit
+        ):
+            # Marconi admission discovers where to save state during prefill,
+            # independently of the snapshot we can reuse now.
+            shared = find_shared_prefix(
+                group, self.block_pool, block_hashes, hit, end, alignment
+            )
+            boundary = min(shared, limit)
+            if boundary > hit and self.retention_interval is not None:
+                # A sibling can branch inside a retained window. Validate
+                # just that boundary without indexing every shorter prefix.
+                node = self._build_snapshot(block_hashes, boundary, key) or node
+        hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
+        for _, size, gids in cache.optional_context_groups:
+            for gid in gids:
+                del blocks[gid][hit // size :]
+        return tuple(blocks), hit, shared - hit
 
     def has_unmaterialized_hit(
         self,
@@ -1021,11 +1030,17 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     cache.nodes[key], blocks, self.block_pool.null_block
                 )
         hit_lengths = [0] * len(managers)
-        for group in self.attention_groups:
+        for group in self.full_context_groups:
             pool = managers[group.group_ids[0]].block_pool
-            hit = extend_group_hit(
+            hit = extend_full_context_hit(
+                group, pool, block_hashes, start, end, alignment, blocks
+            )
+            for gid in group.group_ids:
+                hit_lengths[gid] = hit
+        for group in self.limited_context_groups:
+            hit = lookup_limited_context(
                 group,
-                pool,
+                managers[group.group_ids[0]].block_pool,
                 block_hashes,
                 0 if group.manager_cls.can_refill_context else start,
                 end,

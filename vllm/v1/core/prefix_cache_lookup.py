@@ -28,6 +28,46 @@ def split_lookup_groups(
     return full_context, limited_context
 
 
+def _find_partial_block(
+    group: PrefixLookupGroup,
+    pool: BlockPool,
+    block_hashes: Sequence[BlockHash],
+    start: int,
+    end: int,
+) -> tuple[int, list[KVCacheBlock]]:
+    """Check only the first incomplete block. Partial hashes can have gaps."""
+    _, size, group_ids = group
+    hash_size = pool.hash_block_size
+    next_block = (start // size + 1) * size
+    last = min(end // hash_size, next_block // hash_size - 1, len(block_hashes))
+    for i in range(last, start // hash_size, -1):
+        if blocks := pool.get_cached_block(block_hashes[i - 1], group_ids):
+            return i * hash_size, blocks
+    return start, []
+
+
+def find_shared_prefix(
+    group: PrefixLookupGroup,
+    pool: BlockPool,
+    block_hashes: Sequence[BlockHash],
+    start: int,
+    end: int,
+    alignment: int,
+) -> int:
+    """Find where to save state during prefill, probing only aligned boundaries."""
+    _, size, group_ids = group
+    hash_size = pool.hash_block_size
+    step = max(alignment, size)
+    hit = start
+    for pos in range(round_down(start, step) + step, end + 1, step):
+        if not pool.get_cached_block(block_hashes[pos // hash_size - 1], group_ids):
+            break
+        hit = pos
+    if alignment < size:
+        hit, _ = _find_partial_block(group, pool, block_hashes, hit, end)
+    return hit
+
+
 def extend_full_context_hit(
     group: PrefixLookupGroup,
     pool: BlockPool,
@@ -35,54 +75,32 @@ def extend_full_context_hit(
     start: int,
     end: int,
     alignment: int,
-    blocks_by_group: list[list[KVCacheBlock]] | None = None,
+    blocks_by_group: Sequence[list[KVCacheBlock]],
 ) -> int:
-    """Extend the known prefix at `start` through matching full-context blocks.
-
-    A connector needs every block in the extension. When placing a snapshot
-    at a shared prefix, we only need its length, so we can probe at the hit
-    alignment and skip the intervening blocks.
-    """
+    """Extend the full-context blocks in place and return the aligned hit."""
     _, size, group_ids = group
     hash_size = pool.hash_block_size
-    step = size if blocks_by_group is not None else max(size, alignment)
-    stride = step // hash_size
-    num_hashes = end // hash_size
-    matched = start // step * stride
+    stride = size // hash_size
+    num_hashes = min(end // hash_size, len(block_hashes))
+    matched = start // size * stride
+    matches: list[KVCacheBlock] = []
     for i in range(matched + stride, num_hashes + 1, stride):
-        blocks = pool.get_cached_block(block_hashes[i - 1], group_ids)
-        if not blocks:
+        if not (blocks := pool.get_cached_block(block_hashes[i - 1], group_ids)):
             break
-        if blocks_by_group is not None:
-            if len(group_ids) == 1:
-                blocks_by_group[group_ids[0]].append(blocks[0])
-            else:
-                for gid, block in zip(group_ids, blocks):
-                    blocks_by_group[gid].append(block)
+        matches.extend(blocks)
         matched = i
-
-    # With fine-grained hashes, the first missing full block can still
-    # contain a cached prefix. Probe its interior from longest to shortest.
-    if alignment < size:
-        assert alignment == hash_size
-        last = min(num_hashes, matched + stride - 1)
-        for i in range(last, max(start // hash_size, matched), -1):
-            blocks = pool.get_cached_block(block_hashes[i - 1], group_ids)
-            if blocks:
-                if blocks_by_group is not None:
-                    for gid, block in zip(group_ids, blocks):
-                        blocks_by_group[gid].append(block)
-                matched = i
-                break
-
     hit = max(start, round_down(matched * hash_size, alignment))
-    if blocks_by_group is not None and (start % size or alignment > size):
-        for gid in group_ids:
-            blocks = blocks_by_group[gid]
-            if start % size and hit > start:
-                # The extension replaces the snapshot's partial block.
-                del blocks[start // size]
-            del blocks[cdiv(hit, size) :]
+    if alignment < size:
+        hit, tail = _find_partial_block(group, pool, block_hashes, hit, end)
+        matches.extend(tail)
+
+    if hit > start:
+        # Replace any partial tail and keep only blocks through the aligned hit.
+        first = start // size
+        width = len(group_ids)
+        stop = (cdiv(hit, size) - first) * width
+        for j, gid in enumerate(group_ids):
+            blocks_by_group[gid][first:] = matches[j:stop:width]
     return hit
 
 
@@ -135,7 +153,7 @@ def lookup_cached_blocks(
     while group_idx < len(limited):
         group = limited[group_idx]
         previous = hit
-        hit = extend_group_hit(
+        hit = lookup_limited_context(
             group,
             pools[group.group_ids[0]],
             block_hashes,
@@ -178,7 +196,7 @@ def lookup_cached_blocks(
     return tuple(blocks_by_group), hit, extra
 
 
-def extend_group_hit(
+def lookup_limited_context(
     group: PrefixLookupGroup,
     pool: BlockPool,
     block_hashes: Sequence[BlockHash],
@@ -188,53 +206,45 @@ def extend_group_hit(
     num_request_tokens: int,
     blocks_by_group: list[list[KVCacheBlock]],
 ) -> int:
-    """Extend one group's hit beyond the blocks supplied by a snapshot."""
+    """Find the longest hit whose required window is cached beyond `start`."""
     config, size, group_ids = group
-    if config.manager_cls.requires_full_context:
-        return extend_full_context_hit(
-            group, pool, block_hashes, start, end, alignment, blocks_by_group
-        )
-
     hash_size = pool.hash_block_size
     if not config.manager_cls.supports_fine_grained_hash_lookup:
         alignment = max(alignment, size)
     hit = round_down(end, alignment)
+    checked_from = hit // size
+    last_block_tokens = min(alignment, size)
 
-    # A single state needs one hash probe per boundary, even on a long miss.
     while hit > start:
         context = config.manager_cls.get_num_required_context_tokens(
             config.params, hit, num_request_tokens
         )
-        if context != 1:
-            break
-        blocks = pool.get_cached_block(block_hashes[hit // hash_size - 1], group_ids)
-        if blocks:
+        # If the window fits in the last block, just probe the boundary hash.
+        if 0 < context <= last_block_tokens:
+            key = block_hashes[hit // hash_size - 1]
+            blocks = pool.get_cached_block(key, group_ids)
+            if not blocks:
+                hit -= alignment
+                continue
             index = (hit - 1) // size
             for gid, block in zip(group_ids, blocks):
                 blocks_by_group[gid] = [pool.null_block] * index
                 blocks_by_group[gid].append(block)
             return hit
-        hit -= alignment
 
-    # Check the oldest required block first. A miss rules out every
-    # shorter prefix whose window includes that block.
-    checked_from = cdiv(hit, size)
-    while hit > start:
-        first, count = group.get_required_context_block_range(hit, num_request_tokens)
-        # Skip the overlap unless partial blocks can have different hashes.
-        end_block = count if alignment < size else min(count, checked_from)
+        # Window lookups are block-aligned. Only check blocks between the
+        # snapshot and the part already matched in a longer window.
+        assert alignment % size == 0
+        first = max(0, hit - context) // size
+        count = hit // size
+        stop = min(count, checked_from)
         checked_from = first
-        for i in range(max(first, start // size), end_block):
-            block_end = min(hit, (i + 1) * size)
-            blocks = pool.get_cached_block(
-                block_hashes[block_end // hash_size - 1], group_ids
-            )
+        for i in range(max(first, start // size), stop):
+            key = block_hashes[(i + 1) * size // hash_size - 1]
+            blocks = pool.get_cached_block(key, group_ids)
             if blocks is None:
-                hit = (
-                    hit - alignment
-                    if alignment < size
-                    else round_down(i * size, alignment)
-                )
+                # Every shorter window containing this block also misses.
+                hit = round_down(i * size, alignment)
                 break
             for gid, block in zip(group_ids, blocks):
                 group_blocks = blocks_by_group[gid]
