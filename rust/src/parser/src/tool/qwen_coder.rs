@@ -191,7 +191,7 @@ impl Qwen3CoderToolParser {
     fn apply_event(&mut self, event: QwenCoderEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             QwenCoderEvent::Text { len: consumed_len } => {
-                output.push_text(&self.buffer.text[..consumed_len]);
+                output.push_text_prefix(&self.buffer, consumed_len);
             }
             QwenCoderEvent::ToolCallStart => {
                 self.mode = QwenCoderMode::ToolCall {
@@ -217,10 +217,10 @@ impl Qwen3CoderToolParser {
         Ok(())
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = QwenCoderMode::Text;
         self.emitted_tool_count = 0;
-        std::mem::take(&mut self.buffer).text
+        std::mem::take(&mut self.buffer)
     }
 
     pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
@@ -265,7 +265,7 @@ impl ToolParser for Qwen3CoderToolParser {
             })?
         {
             self.apply_event(event, output)?;
-            let _ = self.buffer.drain_prefix(consumed_len);
+            self.buffer.discard_prefix(consumed_len);
         }
 
         Ok(())
@@ -281,13 +281,13 @@ impl ToolParser for Qwen3CoderToolParser {
                     parser: self.config.parser_name,
                 });
             }
-            output.push_text(&self.buffer.text);
+            output.push_text(self.buffer.take());
         }
         let _ = self.reset();
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         Qwen3CoderToolParser::reset(self)
     }
 }

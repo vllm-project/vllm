@@ -39,6 +39,10 @@ impl InklingChatRenderer {
             assistant_prefix = Some(text.as_str());
             messages = rest;
         }
+        // A message that only declares tools writes no block: its tools are
+        // declared up front.
+        let messages: Vec<&ChatMessage> =
+            messages.iter().filter(|message| !message.only_declares_tools()).collect();
 
         let mut out = Vec::new();
         let tools = inkling2_declared_tools(request);
