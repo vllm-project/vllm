@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Launch-config selection for the ReplaySSM decode kernels (Mamba2
-output_only and GDN).
+output_only/verify and GDN).
 
 A hard-coded heuristic per kernel. Hardware is auto-detected (Blackwell vs
 not) so call sites need not thread it through.
@@ -31,6 +31,22 @@ def _mamba2_output_only(dstate, L, is_blackwell):
     if is_blackwell:
         return 64, 1, _dstate_tile(dstate, 32), _dstate_tile(dstate, 64), 2
     return 16, 1, _dstate_tile(dstate, 64), _dstate_tile(dstate, 128), 2
+
+
+# H200, 16-bit checkpoints: short windows favor vector reductions once
+# the grid fills. Limits are inclusive and count requests x local heads.
+_MAMBA2_MMA_MAX_HEADS = {3: 256, 4: 1536}
+
+
+def _mamba2_verify(num_state_heads, query_len, state_fp32, can_mma):
+    use_mma = can_mma and 3 <= query_len <= 8
+    if use_mma and not state_fp32 and query_len in _MAMBA2_MMA_MAX_HEADS:
+        use_mma = num_state_heads <= _MAMBA2_MMA_MAX_HEADS[query_len]
+
+    small = num_state_heads <= 128
+    if use_mma:
+        return (4 if query_len <= 4 else 8), 16, (2 if small else 1)
+    return 0, (8 if small else 16), 1
 
 
 # Longer GDN rings spill registers and replay more than the skipped state
@@ -120,14 +136,23 @@ def _gdn_verify(
 def get_replayssm_config(kernel: str, **shape) -> tuple:
     """Return the tuned launch config for `kernel`.
 
-    kernel: "mamba2_output_only", "gdn_decode" or "gdn_verify". `shape`
+    kernel: "mamba2_output_only", "mamba2_verify", "gdn_decode" or "gdn_verify". `shape`
     carries the keying dims (dstate; `L` for the buffer length, default 16; for
     "gdn_decode", `fp32_rings` and `num_state_heads` = decode rows x value
-    heads; for "gdn_verify", `num_state_heads` = verify rows x value heads,
+    heads; for "mamba2_verify", num_state_heads, query_len, state_fp32 and
+    can_mma, returning (MMA width or zero for vector, block_m, num_warps);
+    for "gdn_verify", `num_state_heads` = verify rows x value heads,
     `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
     returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
     `("tile", block_v)`); hardware is auto-detected.
     """
+    if kernel == "mamba2_verify":
+        return _mamba2_verify(
+            shape["num_state_heads"],
+            shape["query_len"],
+            shape["state_fp32"],
+            shape["can_mma"],
+        )
     bw = _is_blackwell()
     if kernel == "mamba2_output_only":
         return _mamba2_output_only(shape["dstate"], shape.get("L", 16), bw)
