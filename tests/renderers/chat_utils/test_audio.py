@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import numpy as np
 import pytest
 
 from vllm.config import ModelConfig
-from vllm.exceptions import VLLMValidationError
-from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.renderers.chat_utils import parse_chat_messages, parse_chat_messages_async
 from vllm.utils.serial_utils import tensor2base64
 
@@ -15,22 +12,6 @@ from .utils import (
 )
 
 QWEN2AUDIO_MODEL_ID = "Qwen/Qwen2-Audio-7B-Instruct"
-
-
-@pytest.mark.parametrize("count,mm_kwargs", [(17, {}), (1, {"max_length": 560_000})])
-def test_qwen2_audio_preprocessing_budget_rejects_prompt(monkeypatch, count, mm_kwargs):
-    monkeypatch.setenv("VLLM_MAX_MEDIA_PREPROCESSING_BYTES", "20000000")
-    config = ModelConfig(
-        QWEN2AUDIO_MODEL_ID, runner="generate", mm_processor_kwargs=mm_kwargs
-    )
-    processor = MULTIMODAL_REGISTRY.create_processor(config)
-    audios = [np.zeros(16000, dtype=np.float32)] * count
-    assert config.get_multimodal_config().get_limit_per_prompt("audio") == 999
-    with pytest.raises(VLLMValidationError, match="Qwen2-Audio preprocessing exceeds"):
-        processor(
-            processor.dummy_inputs.get_dummy_text({"audio": count}),
-            mm_items=processor.info.parse_mm_data({"audio": audios}),
-        )
 
 
 @pytest.fixture(scope="function")

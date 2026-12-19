@@ -347,19 +347,23 @@ async def client(server):
 
 
 @pytest.mark.parametrize(
-    "model,error_text",
+    "model,budget,error_text",
     [
-        ("Qwen/Qwen3-ASR-0.6B", "Qwen3-ASR audio preprocessing exceeds"),
-        ("Qwen/Qwen2-Audio-7B-Instruct", "Qwen2-Audio preprocessing exceeds"),
+        ("Qwen/Qwen3-ASR-0.6B", 1_000_000, "Qwen3-ASR audio preprocessing exceeds"),
+        (
+            "Qwen/Qwen2-Audio-7B-Instruct",
+            20_000_000,
+            "Qwen2-Audio preprocessing exceeds",
+        ),
     ],
 )
-def test_chat_render_rejects_audio_preprocessing_over_budget(model, error_text):
+def test_chat_render_rejects_audio_preprocessing_over_budget(model, budget, error_text):
     audio_url = encode_audio_url(np.zeros(16000, dtype=np.float32), 16000)
 
     with RemoteLaunchRenderServer(
         model,
         [],
-        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": "20000000"},
+        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": str(budget)},
     ) as srv:
         for count, expected_status in [(1, 200), (4, 400)]:
             response = httpx.post(

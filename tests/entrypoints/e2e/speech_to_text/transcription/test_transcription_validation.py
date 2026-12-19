@@ -307,7 +307,7 @@ def test_chat_rejects_audio_preprocessing_over_budget():
     with RemoteOpenAIServer(
         model_name,
         ["--enforce-eager", "--load-format", "dummy", *ROCM_EXTRA_ARGS],
-        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": "20000000"},
+        env_dict={"VLLM_MAX_MEDIA_PREPROCESSING_BYTES": "1000000"},
     ) as remote_server:
         response = httpx.post(
             remote_server.url_for("v1/chat/completions"),

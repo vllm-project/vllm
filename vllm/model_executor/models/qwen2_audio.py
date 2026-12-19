@@ -84,6 +84,12 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
+from .qwen_audio_utils import (
+    audio_lengths,
+    audio_padding,
+    audio_prompt_update,
+    prepare_audio_budget_inputs,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -621,44 +627,41 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
     def apply(
         self, inputs: ProcessorInputs, timing_ctx: TimingContext
     ) -> MultiModalInput:
-        items = inputs.mm_data_items.get("audio")
-        if isinstance(items, AudioProcessorItems):
-            audios = [items.get(i) for i in range(len(items))]
+        inputs, lengths = prepare_audio_budget_inputs(self.info, inputs, timing_ctx)
+        if lengths:
             self._validate_audio_preprocessing_budget(
-                audios, inputs.hf_processor_mm_kwargs
+                lengths,
+                dict(inputs.hf_processor_mm_kwargs, truncation=True),
             )
         return super().apply(inputs, timing_ctx)
 
     def _validate_audio_preprocessing_budget(
-        self, audios: list[Any], hf_kwargs: Mapping[str, object]
+        self, lengths: list[int], hf_kwargs: Mapping[str, object]
     ) -> None:
         limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
         if limit <= 0 or is_profiling_media():
             return
 
-        extractor = self.info.get_feature_extractor(**hf_kwargs)
-        options = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
-        audio_kwargs = options.get("audio_kwargs")
-        if isinstance(audio_kwargs, Mapping):
-            options.update(audio_kwargs)
-        max_length = options.get("max_length")
-        max_length = max_length if isinstance(max_length, int) and max_length > 0 else 0
-        pad_multiple = options.get("pad_to_multiple_of")
-        pad_multiple = (
-            pad_multiple if isinstance(pad_multiple, int) and pad_multiple > 0 else 0
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        extractor = processor.feature_extractor
+        options = self.info.ctx.get_hf_processor_kwargs(
+            processor, hf_kwargs, scope="audio_kwargs"
         )
-        padded_samples = max(extractor.n_samples, max_length)
-        if pad_multiple:
-            padded_samples = (
-                (padded_samples + pad_multiple - 1) // pad_multiple * pad_multiple
-            )
-        frames = (padded_samples + extractor.hop_length - 1) // extractor.hop_length
+        # Qwen2-Audio always pads the batch to max_length.
+        padded_samples, _ = audio_padding(options, extractor.n_samples)
+        if not options.get("truncation", True):
+            padded_samples = max(padded_samples, max(lengths, default=0))
+        frames = padded_samples // extractor.hop_length
+        bins = extractor.n_fft // 2 + 1
+        fixed_bytes = (extractor.n_fft + bins * extractor.feature_size) * 4
         feature_bytes = frames * extractor.feature_size * 4
-        spectrum_bytes = (frames + 1) * (extractor.n_fft // 2 + 1) * 16
+        spectrum_bytes = (frames + 1) * bins * 16
         # The HF extractor computes the spectrogram for the full batch.
-        estimated_bytes = sum(
-            (len(audio) if audio is not None else 0) * 4 for audio in audios
-        ) + len(audios) * (padded_samples * 8 + spectrum_bytes + 3 * feature_bytes)
+        estimated_bytes = (
+            fixed_bytes
+            + sum(lengths) * 4
+            + len(lengths) * (padded_samples * 8 + spectrum_bytes + 3 * feature_bytes)
+        )
         if estimated_bytes > limit:
             raise VLLMValidationError(
                 "Qwen2-Audio preprocessing exceeds "
@@ -674,7 +677,7 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
         audios = hf_data.get("audio")
         if audios:
             assert isinstance(audios, list)
-            self._validate_audio_preprocessing_budget(audios, hf_kwargs)
+            self._validate_audio_preprocessing_budget(audio_lengths(audios), hf_kwargs)
 
         return super()._call_hf_processor(hf_data, hf_kwargs)
 
@@ -747,7 +750,9 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
                     "to be represented inside the model"
                 )
 
-            return [audio_token_id] * num_features
+            return audio_prompt_update(
+                mm_items, item_idx, [audio_token_id] * num_features
+            )
 
         return [
             PromptReplacement(
