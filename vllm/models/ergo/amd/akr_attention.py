@@ -53,7 +53,7 @@ WO_MAX_ROWS = 288
 # Without a row-major copy: the skinny wo kernel up to this many rows, AITER's
 # preshuffled-weight GEMM above (the faster of the two on the packed weight).
 WO_PACKED_MAX_ROWS = 768
-PREFILL_MAX_QUERY_LEN = 4096
+PREFILL_MAX_QUERY_LEN = 8192
 
 _scratch: dict[tuple, torch.Tensor] = {}
 
