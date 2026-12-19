@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import sys
 import threading
 from collections.abc import Iterator
 from unittest.mock import MagicMock
@@ -7,14 +8,42 @@ from unittest.mock import MagicMock
 import pytest
 
 from vllm import LLM
-from vllm.config import KVTransferConfig
+from vllm.config import DeviceConfig, KVTransferConfig, SchedulerConfig, VllmConfig
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorMetadata,
+    KVConnectorRole,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.lmcache_connector import (
     LMCacheConnectorV1,
     LMCacheKVEvents,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
+
+
+def test_missing_lmcache_v1_adapter_recommends_mp_connector(monkeypatch):
+    adapter_module = "lmcache.integration.vllm.vllm_v1_adapter"
+    monkeypatch.setitem(sys.modules, adapter_module, None)
+    config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        scheduler_config=SchedulerConfig.default_factory(
+            disable_hybrid_kv_cache_manager=True
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="LMCacheConnectorV1", kv_role="kv_both"
+        ),
+    )
+    cache_config = KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[])
+
+    with pytest.raises(ImportError, match="Use LMCacheMPConnector instead") as exc:
+        KVConnectorFactory.create_connector(
+            config, KVConnectorRole.SCHEDULER, cache_config
+        )
+
+    assert isinstance(exc.value.__cause__, ModuleNotFoundError)
+    assert exc.value.__cause__.name == adapter_module
 
 
 @pytest.fixture
