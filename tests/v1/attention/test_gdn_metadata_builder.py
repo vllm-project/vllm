@@ -292,6 +292,25 @@ def test_update_block_table_matches_build(
             assert actual.data_ptr() == getattr(dst, field).data_ptr()
 
 
+@pytest.mark.parametrize(
+    "seq_lens, query_lens, drafts, expected",
+    [
+        ([40, 50], [1, 50], None, False),
+        ([40, 100], [1, 50], None, True),
+        ([80, 50, 16], [3, 50, 0], [2, -1, -1], False),
+        ([80, 100, 16], [3, 50, 0], [2, -1, -1], True),
+        ([80, 65], [3, 1], [2, -1], True),
+        ([80, 96], [3, 3], [2, 2], None),
+    ],
+)
+def test_prefill_has_any_initial_state(seq_lens, query_lens, drafts, expected):
+    """Ignore decode and padding rows, but include reclassified one-token rows."""
+    builder = _create_gdn_builder(2 if drafts else 0)
+    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+    meta = _build(builder, batch, drafts)
+    assert meta.prefill_has_any_initial_state is expected
+
+
 def test_has_initial_state_after_reclassification():
     """After reclassification, num_prefills > 0 so the prefill kernel path
     should compute has_initial_state. For the reclassified request with
