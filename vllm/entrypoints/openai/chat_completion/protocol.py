@@ -654,6 +654,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
     _grammar_from_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by the parser-engine adapter's adjust_request."""
 
+    _tool_choice_none_requested: bool = PrivateAttr(default=False)
+    """Whether the client itself sent tool_choice="none" (not the API default)."""
+
     def resolve_reasoning_ended(
         self, parser: "Parser | None", prompt_token_ids: list[int]
     ) -> bool | None:
@@ -690,8 +693,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
             # model-visible tool-choice instruction only for requests with a
-            # tools block.
-            tool_choice=self.tool_choice if self.tools else None,
+            # tools block. Keep a "none" the client sent itself: the K3
+            # encoder renders it even without a tools block.
+            tool_choice=(
+                self.tool_choice
+                if self.tools or self._tool_choice_none_requested
+                else None
+            ),
             parallel_tool_calls=self.parallel_tool_calls is not False,
             response_format=self.response_format,
         )
@@ -1053,6 +1061,20 @@ class ChatCompletionRequest(OpenAIBaseModel):
             " match any of the specified `tools`",
             parameter="tool_choice",
         )
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def remember_tool_choice_none(cls, data, handler):
+        # check_tool_usage (which runs inside the handler: before/wrap
+        # validators run in reverse definition order) turns an omitted or
+        # "auto" tool_choice into "none" when there are no tools. Record
+        # what the client actually sent first, so build_chat_params can
+        # tell a requested "none" from that default.
+        requested = isinstance(data, dict) and data.get("tool_choice") == "none"
+        request = handler(data)
+        if isinstance(request, cls):
+            request._tool_choice_none_requested = requested
+        return request
 
     @model_validator(mode="before")
     @classmethod
