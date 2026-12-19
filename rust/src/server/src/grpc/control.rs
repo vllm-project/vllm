@@ -183,6 +183,7 @@ fn load_lora_status(error: LoadLoraError) -> Status {
 fn unload_lora_status(error: UnloadLoraError) -> Status {
     let code = match &error {
         UnloadLoraError::Disabled(_) => Code::FailedPrecondition,
+        UnloadLoraError::StaticDataParallel => Code::InvalidArgument,
         UnloadLoraError::NotFound { .. } => Code::NotFound,
         UnloadLoraError::IntIdMismatch { .. } | UnloadLoraError::Engine { .. } => Code::Internal,
     };
