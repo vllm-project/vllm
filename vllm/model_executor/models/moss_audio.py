@@ -6,7 +6,7 @@ import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import numpy as np
 import regex as re
@@ -58,6 +58,7 @@ from vllm.multimodal.processing import (
     cached_encode,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.tokenizers import TokenizerLike
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -970,7 +971,7 @@ class MossAudioProcessor:
 
     def __init__(
         self,
-        tokenizer: object,
+        tokenizer: TokenizerLike,
         *,
         audio_token_id: int = MOSS_AUDIO_TOKEN_ID,
         audio_start_id: int = MOSS_AUDIO_BOS_TOKEN_ID,
@@ -1104,7 +1105,9 @@ class MossAudioProcessor:
         elif text is None:
             prompt_text = ""
         else:
-            prompt_text = text
+            # `text` is a single string here; list/tuple and None are
+            # handled above.
+            prompt_text = cast(str, text)
 
         # Step 2. Accept either `audios` or `audio` and normalize to a list.
         audio_list = audios if audios is not None else audio
@@ -1198,11 +1201,13 @@ class MossAudioProcessor:
             data["audio_data_seqlens"] = audio_data_seqlens
         return BatchFeature(data=data, tensor_type=return_tensors)
 
-    def decode(self, *args: object, **kwargs: object) -> str:
+    def decode(self, *args: Any, **kwargs: Any) -> str:
         return self.tokenizer.decode(*args, **kwargs)
 
-    def batch_decode(self, *args: object, **kwargs: object) -> list[str]:
-        return self.tokenizer.batch_decode(*args, **kwargs)
+    def batch_decode(self, *args: Any, **kwargs: Any) -> list[str]:
+        # `TokenizerLike` does not declare `batch_decode`, but the concrete
+        # tokenizers it covers implement it.
+        return cast(Any, self.tokenizer).batch_decode(*args, **kwargs)
 
 
 class MossAudioProcessingInfo(BaseProcessingInfo):

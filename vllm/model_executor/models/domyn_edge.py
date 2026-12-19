@@ -33,7 +33,7 @@ class DomynEdgeAttention(nn.Module):
         hidden_size: int,
         num_heads: int,
         num_kv_heads: int,
-        rope_parameters: dict,
+        rope_parameters: dict | None,
         head_dim: int,
         max_position: int = 4096 * 32,
         rms_norm_eps: float = 1e-06,

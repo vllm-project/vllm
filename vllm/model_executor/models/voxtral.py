@@ -4,7 +4,7 @@
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
-from typing import cast
+from typing import Any, Protocol, cast, runtime_checkable
 
 import numpy as np
 import regex as re
@@ -289,6 +289,16 @@ class VoxtralMultiModalProcessor(BaseMultiModalProcessor[VoxtralProcessingInfo])
                 replacement=get_replacement,
             ),
         ]
+
+
+@runtime_checkable
+class _QuantConfigWithIgnore(Protocol):
+    ignore: list[str]
+
+
+@runtime_checkable
+class _QuantConfigWithConfigGroups(Protocol):
+    config_groups: dict[str, dict[str, Any]]
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -618,7 +628,7 @@ class VoxtralForConditionalGeneration(
         ]
 
         # Update ignore list
-        if hasattr(quant_config, "ignore"):
+        if isinstance(quant_config, _QuantConfigWithIgnore):
             mistral_ignore = []
             for name in quant_config.ignore:
                 mistral_name = name
@@ -629,7 +639,7 @@ class VoxtralForConditionalGeneration(
             quant_config.ignore = mistral_ignore
 
         # Update target list
-        if hasattr(quant_config, "config_groups"):
+        if isinstance(quant_config, _QuantConfigWithConfigGroups):
             config_groups = quant_config.config_groups
             for group_name in config_groups:
                 if "targets" in config_groups[group_name]:

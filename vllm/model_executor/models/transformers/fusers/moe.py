@@ -453,7 +453,11 @@ class MoEBlockFuser:
             scaled.replace_all_uses_with(operand)
         if combine is not None:
             combine.replace_all_uses_with(combine.args[routed_idx])
-        moved = {gate_name, shared_name, shared_gate_name} - {None}
+        moved = {
+            name
+            for name in (gate_name, shared_name, shared_gate_name)
+            if name is not None
+        }
         _erase_unused(graph, moved | {experts_name})
         # Fail closed if the experts, router or shared expert are used elsewhere.
         for node in graph.nodes:

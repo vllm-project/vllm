@@ -319,9 +319,9 @@ class Exaone4_5_ProcessingInfo(Qwen2VLProcessingInfo):
     dummy_inputs=Exaone4_5_DummyInputsBuilder,
 )
 class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
-    hf_to_vllm_mapper = Qwen2_5_VLForConditionalGeneration.hf_to_vllm_mapper | (
-        WeightsMapper(orig_to_new_prefix={"mtp.": None})
-    )
+    hf_to_vllm_mapper = (
+        Qwen2_5_VLForConditionalGeneration.hf_to_vllm_mapper or WeightsMapper()
+    ) | WeightsMapper(orig_to_new_prefix={"mtp.": None})
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
