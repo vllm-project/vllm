@@ -23,6 +23,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
+    register_batch_invariant_matmul_warmup,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import resolve_quant_method
@@ -222,6 +223,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
         elif self._gemm_impl is cuda_unquantized_gemm:
             maybe_use_skinny_gemm(layer)
+        register_batch_invariant_matmul_warmup(layer)
 
     def apply(
         self,
