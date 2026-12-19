@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Wide residual streams for ML5: fused write + read + RMSNorm (+ MXFP8 quant)."""
+"""Wide residual streams for Mistral 5: fused write + read + RMSNorm (+ MXFP8 quant)."""
 
 from typing import NamedTuple
 
@@ -389,7 +389,7 @@ def _fused_wide_write_read_rms_norm(
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_fused_wide_write_read_rms_norm",
+    op_name="mistral5_fused_wide_write_read_rms_norm",
     op_func=_fused_wide_write_read_rms_norm,
     fake_impl=_fused_wide_write_read_rms_norm_fake,
 )
@@ -507,11 +507,11 @@ def wide_reads(
     ]
     if connection is not None and reduce_update:
         # Ensure the fused AR+wide-residual custom op is registered.
-        import vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual  # noqa: F401, E501
+        import vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual  # noqa: F401, E501
 
-        op = torch.ops.vllm.mistral_large5_fused_allreduce_wide_write_read_rms_norm
+        op = torch.ops.vllm.mistral5_fused_allreduce_wide_write_read_rms_norm
     else:
-        op = torch.ops.vllm.mistral_large5_fused_wide_write_read_rms_norm
+        op = torch.ops.vllm.mistral5_fused_wide_write_read_rms_norm
     new_streams, *outputs = op(
         streams,
         update,
