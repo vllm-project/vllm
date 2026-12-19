@@ -499,7 +499,7 @@ def ep_gather(
     hidden_size = input_tensor.shape[1]
     BLOCK_D = math.gcd(hidden_size, 1024)
     assert hidden_size % BLOCK_D == 0
-    grid = (triton.cdiv(hidden_size, BLOCK_D), min(num_tokens, 1024))
+    grid = (triton.cdiv(hidden_size, BLOCK_D), min(num_tokens, 65535))
 
     _fwd_kernel_ep_gather[grid](
         num_tokens,
