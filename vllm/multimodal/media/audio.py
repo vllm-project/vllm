@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, nullcontext
 from io import BytesIO
+from os import PathLike
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import numpy.typing as npt
@@ -13,7 +16,8 @@ import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal.audio import resample_audio_pyav
-from vllm.utils.import_utils import PlaceholderModule
+from vllm.multimodal.media_utils import MediaSource, validate_media_source
+from vllm.utils.import_utils import PlaceholderModule, check_torchcodec_available
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import MiB_bytes
 from vllm.utils.serial_utils import tensor2base64
@@ -38,11 +42,9 @@ except ImportError:
     soundfile = PlaceholderModule("soundfile")  # type: ignore[assignment]
 
 try:
+    check_torchcodec_available()
     from torchcodec.decoders import AudioDecoder
 except (ImportError, RuntimeError, OSError) as exc:
-    # torchcodec may fail to import when it is not installed (ImportError),
-    # the system ffmpeg is missing (RuntimeError), or its native library
-    # cannot be loaded (OSError).
     AudioDecoder = None  # type: ignore[assignment]
     _torchcodec_import_exc: BaseException | None = exc
 else:
@@ -70,7 +72,7 @@ AUDIO_BACKENDS = ("auto", "soundfile", "pyav", "torchcodec")
 # `load_audio(backend="auto")` falls back to the soundfile → PyAV chain.
 _TORCHCODEC_UNAVAILABLE_MSG = (
     "torchcodec audio backend is unavailable (requires the torchcodec "
-    "package and a system ffmpeg installation)"
+    "package >= 0.17 and a system ffmpeg installation)"
 )
 
 # Slack on the torchcodec decode window when enforcing `max_duration_s`, so an
@@ -107,8 +109,24 @@ def _normalize_decode_limits(
     return max_duration_s, max_decode_bytes
 
 
+def _deny_audio_resource_open(
+    _url: str, _flags: int, _options: dict[str, str]
+) -> BinaryIO:
+    raise ValueError("Audio must be self-contained.")
+
+
+@contextmanager
+def _open_audio(path: MediaSource) -> Generator[BinaryIO, None, None]:
+    with (
+        open(path, "rb") if isinstance(path, (str, PathLike)) else nullcontext(path)
+    ) as source:
+        source.seek(0)
+        validate_media_source(source)
+        yield source
+
+
 def load_audio_pyav(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -122,8 +140,7 @@ def load_audio_pyav(
     model-specific rate is left to the downstream `AudioResampler`.
 
     Args:
-        path: A `BytesIO` buffer, a filesystem
-            `Path`, or a string path.
+        path: A seekable binary stream or a filesystem path.
         sr: Target sample rate, or None to keep the native rate.
         mono: Whether to average the channels down to mono.
         max_decode_bytes: If set, abort decoding once this many bytes have
@@ -142,15 +159,20 @@ def load_audio_pyav(
         max_duration_s, max_decode_bytes
     )
 
-    try:
-        container = av.open(path)
-    except av.error.FFmpegError as e:
-        raise ValueError(
-            "Invalid or corrupted audio data. Ensure the input is a valid "
-            "audio or video file (e.g. a complete WAV, MP3, or MP4)."
-        ) from e
+    with _open_audio(path) as source, ExitStack() as stack:
+        try:
+            # The primary input uses custom I/O. FFmpeg must not open any
+            # further protocols or files on behalf of the demuxer.
+            container = stack.enter_context(
+                av.open(
+                    source,
+                    container_options={"protocol_whitelist": ""},
+                    io_open=_deny_audio_resource_open,
+                )
+            )
+        except av.error.FFmpegError as e:
+            raise ValueError(_CORRUPT_AUDIO_MSG) from e
 
-    with container:
         if not container.streams.audio:
             raise ValueError("No audio stream found.")
         stream = container.streams.audio[0]
@@ -243,7 +265,7 @@ def load_audio_pyav(
 
 
 def load_audio_soundfile(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -251,6 +273,9 @@ def load_audio_soundfile(
     max_decode_bytes: int | None = None,
 ) -> tuple[np.ndarray, int]:
     """Load audio via soundfile."""
+    validate_media_source(path)
+    if not isinstance(path, (str, PathLike)):
+        path.seek(0)
     max_duration_s, max_decode_bytes = _normalize_decode_limits(
         max_duration_s, max_decode_bytes
     )
@@ -289,7 +314,7 @@ def load_audio_soundfile(
 
 
 def load_audio_torchcodec(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -304,8 +329,7 @@ def load_audio_torchcodec(
     backend never falls back to PyAV or libsndfile.
 
     Args:
-        path: A `BytesIO` buffer, a filesystem
-            `Path`, or a string path.
+        path: A seekable binary stream or a filesystem path.
         sr: Output sample rate; `None` keeps the native rate. Must be an
             integer when set.
         mono: Average channels down to a single channel.
@@ -325,18 +349,30 @@ def load_audio_torchcodec(
         max_duration_s, max_decode_bytes
     )
 
-    if AudioDecoder is None:
-        # Unify "torchcodec not installed" and "system ffmpeg missing" into
-        # ImportError so `load_audio(backend="auto")` falls back cleanly.
-        raise ImportError(_TORCHCODEC_UNAVAILABLE_MSG) from _torchcodec_import_exc
     if sr is not None and sr != int(sr):
         raise ValueError(f"torchcodec requires an integer sample rate, got {sr}")
     sample_rate = int(sr) if sr is not None else None
 
+    with _open_audio(path) as source:
+        if AudioDecoder is None:
+            raise ImportError(_TORCHCODEC_UNAVAILABLE_MSG) from _torchcodec_import_exc
+        return _decode_audio_torchcodec(
+            source, sample_rate, mono, max_duration_s, max_decode_bytes
+        )
+
+
+def _decode_audio_torchcodec(
+    source: BinaryIO,
+    sample_rate: int | None,
+    mono: bool,
+    max_duration_s: float | None,
+    max_decode_bytes: int | None,
+) -> tuple[npt.NDArray, float]:
+    assert AudioDecoder is not None
     # Opening the source and reading container metadata both touch untrusted
-    # input; torchcodec signals corrupt/unsupported data with RuntimeError.
+    # input. TorchCodec 0.17+ blocks nested protocols on its file-like path.
     try:
-        decoder = AudioDecoder(path, sample_rate=sample_rate)
+        decoder = AudioDecoder(source, sample_rate=sample_rate)
         metadata = decoder.metadata
     except RuntimeError as e:
         # torchcodec loads its ffmpeg-backed core lazily at construction, so
@@ -354,7 +390,9 @@ def load_audio_torchcodec(
         est_duration_s = metadata.duration_seconds
         # Estimate at the *output* rate: when `sr` is set torchcodec
         # resamples to it during decode.
-        est_sample_rate = sr if sr is not None else metadata.sample_rate
+        est_sample_rate = (
+            sample_rate if sample_rate is not None else metadata.sample_rate
+        )
         est_num_channels = metadata.num_channels
         if (
             est_duration_s is not None
@@ -456,7 +494,7 @@ _AUDIO_LOADERS: dict[str, Callable[..., tuple[npt.NDArray, float]]] = {
 
 
 def load_audio(
-    path: BytesIO | Path | str,
+    path: MediaSource,
     *,
     sr: float | None = 22050,
     mono: bool = True,
@@ -467,7 +505,7 @@ def load_audio(
     """Load audio using the selected decoding backend.
 
     Args:
-        path: Audio file path or in-memory buffer.
+        path: A seekable binary stream or a filesystem path.
         sr: Target sample rate, or None to keep the native rate.
         mono: Whether to downmix to a single channel.
         max_duration_s: Reject audio longer than this many seconds.
@@ -500,8 +538,6 @@ def load_audio(
     # monkeypatched tests take effect. ImportError (or, for soundfile, an
     # unsupported-format error) defers to the next backend, and a torchcodec
     # decode failure defers to soundfile only; anything else raises.
-    if isinstance(path, BytesIO):
-        path.seek(0)
     torchcodec_error: _CorruptAudioError | None = None
     try:
         return load_audio_torchcodec(
@@ -520,8 +556,6 @@ def load_audio(
         # FFmpeg-based PyAV would fail the same way and is skipped below.
         torchcodec_error = exc
 
-    if isinstance(path, BytesIO):
-        path.seek(0)
     try:
         return load_audio_soundfile(
             path,
@@ -550,8 +584,6 @@ def load_audio(
     # PyAV is terminal: nothing left to fall back to. Normalize an FFmpeg
     # failure to ValueError; let a missing soundfile/PyAV surface its
     # "install vllm[audio]" ImportError.
-    if isinstance(path, BytesIO):
-        path.seek(0)
     try:
         return load_audio_pyav(
             path,

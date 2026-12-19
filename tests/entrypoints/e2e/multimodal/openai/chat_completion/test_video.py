@@ -4,6 +4,7 @@
 import json
 
 import openai
+import pybase64
 import pytest
 import pytest_asyncio
 
@@ -154,6 +155,23 @@ def dummy_messages_from_video_url(
             ],
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_video_reference_script_returns_bad_request(client: openai.AsyncOpenAI):
+    """The media validator maps a rejected video format to HTTP 400."""
+    header = pybase64.b64encode(b"#EXTM3U\n").decode()
+    data_url = f"data:video/mp4;base64,{header}"
+
+    with pytest.raises(
+        openai.BadRequestError, match="playlists and stream descriptions"
+    ):
+        await client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=dummy_messages_from_video_url(data_url),
+            max_completion_tokens=1,
+            temperature=0.0,
+        )
 
 
 @pytest.mark.asyncio

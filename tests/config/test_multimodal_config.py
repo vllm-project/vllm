@@ -825,6 +825,20 @@ def test_auto_video_decode_skipped_without_torchcodec():
     )
 
 
+@pytest.mark.parametrize("version", ["0.16.0", "unknown"])
+@pytest.mark.parametrize(
+    "media_io_kwargs",
+    [{"video": {"backend": "torchcodec"}}, {"audio": {"audio_backend": "torchcodec"}}],
+)
+def test_unsupported_torchcodec_rejected_at_startup(
+    monkeypatch, version, media_io_kwargs
+):
+    torchcodec = pytest.importorskip("torchcodec")
+    monkeypatch.setattr(torchcodec, "__version__", version)
+    with pytest.raises(ImportError, match="torchcodec >= 0.17"):
+        MultiModalConfig(media_io_kwargs=media_io_kwargs)
+
+
 def test_video_pruning_requires_model_support():
     with pytest.raises(ValueError, match="text-only"):
         ModelConfig("Qwen/Qwen2-0.5B-Instruct", video_pruning_rate=0.5)

@@ -20,7 +20,7 @@ from .base import (
 
 try:
     from torchcodec.decoders import VideoDecoder
-except (ImportError, RuntimeError):
+except (ImportError, RuntimeError, OSError):
     VideoDecoder = PlaceholderModule("torchcodec").placeholder_attr(  # type: ignore[assignment]
         "decoders.VideoDecoder"
     )
@@ -38,7 +38,6 @@ def decode_torchcodec(
     seek_mode: Literal["exact", "approximate"] = "exact",
     device: str = "cpu",
 ) -> tuple[npt.NDArray | torch.Tensor, VideoSourceMetadata, list[int], list[int]]:
-    check_torchcodec_available()
     decoder = TorchCodecVideoBackendMixin.make_torchcodec_decoder(
         data,
         num_ffmpeg_threads=num_ffmpeg_threads,
@@ -77,6 +76,7 @@ class TorchCodecVideoBackendMixin:
         seek_mode: Literal["exact", "approximate"] = "exact",
         device: str = "cpu",
     ) -> "VideoDecoder":
+        check_torchcodec_available()
         torch_device = torch.device(device)
         if torch_device.type == "cuda" and not current_platform.is_cuda():
             raise ValueError(
@@ -88,8 +88,8 @@ class TorchCodecVideoBackendMixin:
                 f"torchcodec video decoding only supports 'cpu' and 'cuda' "
                 f"devices, got {device!r}."
             )
-        # NHWC matches the (num_frames, H, W, 3) uint8 RGB layout the rest
-        # of the pipeline expects, avoiding a transpose.
+        # TorchCodec 0.17+ blocks nested protocols on custom I/O (bytes).
+        # NHWC matches the (num_frames, H, W, 3) layout the pipeline expects.
         return VideoDecoder(
             data,
             dimension_order="NHWC",
