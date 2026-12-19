@@ -8185,3 +8185,48 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.parametrize("enable_kv_cache_events", [False, True])
+def test_get_new_blocks_evicts_single_dup_and_secondary_hashes(
+    enable_kv_cache_events: bool,
+):
+    """get_new_blocks evicts every entry of a reused cached block, whether it
+    holds one primary hash, shares its key with another block, or also holds
+    a secondary (partial-prefix) hash."""
+    pool = BlockPool(
+        num_gpu_blocks=5,
+        enable_caching=True,
+        hash_block_size=4,
+        enable_kv_cache_events=enable_kv_cache_events,
+    )
+    b1, b2, b3, b4 = pool.get_new_blocks(4)
+    key = lambda s: make_block_hash_with_group_id(BlockHash(s), 0)  # noqa: E731
+    pool._insert_block_hash(key(b"single"), b1, num_tokens=4)
+    pool._insert_block_hash(key(b"dup"), b2, num_tokens=4)
+    pool._insert_block_hash(key(b"dup"), b3, num_tokens=4)
+    pool._insert_block_hash(key(b"primary"), b4, num_tokens=8)
+    pool._insert_block_hash(key(b"secondary"), b4, num_tokens=4)
+    pool.take_events()
+    pool.free_blocks([b1, b2, b3, b4])
+
+    # Reuse b1 (single) and b2 (one of two holders of a dup key).
+    assert pool.get_new_blocks(2) == [b1, b2]
+    cache = pool.cached_block_hash_to_block
+    assert b1.block_hash is None and b2.block_hash is None
+    assert cache.get_one_block(key(b"single")) is None
+    assert cache.get_one_block(key(b"dup")) is b3
+    assert not cache._dup_ids
+    # Reuse b3 (now the sole holder) and b4 (primary + secondary).
+    assert pool.get_new_blocks(2) == [b3, b4]
+    assert len(cache) == 0 and not pool.cached_block_hashes_by_block
+    assert all(b.block_hash is None and b.ref_cnt == 1 for b in (b1, b2, b3, b4))
+    events = pool.take_events()
+    if enable_kv_cache_events:
+        removed = [e.block_hashes[0] for e in events]
+        from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
+
+        expected = [b"single", b"dup", b"dup", b"primary", b"secondary"]
+        assert removed == [maybe_convert_block_hash(BlockHash(h)) for h in expected]
+    else:
+        assert events == []
