@@ -41,6 +41,8 @@ EEP_NOTIFICATION_CALL_ID = -1
 
 FT_STATUS_CALL_ID = -2
 
+SHM_FANOUT_RELEASE_CALL_ID = -3
+
 
 class CheckpointState(enum.StrEnum):
     """Process checkpoint lifecycle of an engine. It serves only while
@@ -279,6 +281,9 @@ class EngineCoreRequest(
     # Prompt block hashes computed by the frontend with the engine's
     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
     block_hashes: list[bytes] | None = None
+
+    # A Python fanout handout that can be returned before dispatch.
+    pending_shm_fanout: bool = False
 
     @property
     def params(self) -> SamplingParams | PoolingParams:

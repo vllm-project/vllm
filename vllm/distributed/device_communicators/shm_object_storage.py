@@ -6,13 +6,14 @@ import hmac
 import pickle
 import secrets
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from itertools import chain
 from multiprocessing import shared_memory
 from multiprocessing.synchronize import Lock as LockType
-from typing import Any
+from threading import Lock
+from typing import Any, TypeAlias
 from unittest.mock import patch
 
 import torch
@@ -20,6 +21,8 @@ import torch
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+ShmObjectReference: TypeAlias = tuple[int, int, list[int], str]
 
 
 class SingleWriterShmRingBuffer:
@@ -492,7 +495,8 @@ class SingleWriterShmObjectStorage:
     `[4-byte reference_count][metadata_size][serialized_object_data]`
 
     Thread Safety:
-    - Writer operations (put, clear) are single-threaded by design
+    - Put and clear run on the writer thread. Reference accounting also
+      accepts fanout reservations from the request submission thread.
     - Reader operations (get) are thread-safe with lock-based reference
       counting
     - Memory reclamation is handled exclusively by the writer process
@@ -529,6 +533,7 @@ class SingleWriterShmObjectStorage:
         self.flag_bytes = 4  # for in-use flag
 
         if self.is_writer:
+            self._writer_lock = Lock()
             # Key-value mapping: key -> (address, monotonic_id)
             self.key_index: dict[str, tuple[int, int]] = {}
             # Reverse mapping: monotonic_id -> key
@@ -547,11 +552,12 @@ class SingleWriterShmObjectStorage:
     def clear(self) -> None:
         """Clear the object storage."""
         if self.is_writer:
-            self.ring_buffer.clear()
-            self.key_index.clear()
-            self.id_index.clear()
-            self.writer_flag.clear()
-            self._touched.clear()
+            with self._writer_lock:
+                self.ring_buffer.clear()
+                self.key_index.clear()
+                self.id_index.clear()
+                self.writer_flag.clear()
+                self._touched.clear()
             logger.debug("Object storage cleared and reinitialized.")
 
     def copy_to_buffer(
@@ -644,9 +650,24 @@ class SingleWriterShmObjectStorage:
             hashlib.sha256,
         ).digest()
 
-    def increment_writer_flag(self, id: int) -> None:
-        """Set the in-use flag for the writer."""
-        self.writer_flag[id] = self.writer_flag.get(id, 0) + 1
+    def retain_references(
+        self, references: Sequence[ShmObjectReference], count: int
+    ) -> None:
+        """Reserve more reads for each occurrence of an issued handle."""
+        with self._writer_lock:
+            for address, monotonic_id, signature, key in references:
+                self.verify_signature(key, address, monotonic_id, signature)
+            for _, monotonic_id, _, _ in references:
+                self.writer_flag[monotonic_id] += count
+
+    def release_references(
+        self, references: Sequence[ShmObjectReference], count: int
+    ) -> None:
+        """Release references that can no longer reach a reader."""
+        with self._writer_lock:
+            for address, monotonic_id, _, key in references:
+                if self.key_index.get(key) == (address, monotonic_id):
+                    self.writer_flag[monotonic_id] -= count
 
     def increment_reader_flag(self, data_view: memoryview) -> None:
         """Set the in-use flag for the reader."""
@@ -656,17 +677,15 @@ class SingleWriterShmObjectStorage:
 
     def free_unused(self) -> None:
         """Free unused buffers in the ring buffer."""
-        # try to free up 2*max_object_size bytes of space in the ring buffer,
-        # since the buffer might be fragmented
-        freed_ids = self.ring_buffer.free_buf(
-            self.default_is_free_check, 2 * self.max_object_size
-        )
-        # update the metadata after freeing up space
-        for freed_id in freed_ids:
-            key_to_free = self.id_index[freed_id]
-            del self.key_index[key_to_free]
-            del self.id_index[freed_id]
-            del self.writer_flag[freed_id]
+        with self._writer_lock:
+            # Try to free twice the maximum object size to allow for fragmentation.
+            freed_ids = self.ring_buffer.free_buf(
+                self.default_is_free_check, 2 * self.max_object_size
+            )
+            for freed_id in freed_ids:
+                key_to_free = self.id_index.pop(freed_id)
+                del self.key_index[key_to_free]
+                del self.writer_flag[freed_id]
 
     def is_cached(self, key: str) -> bool:
         """Check if the object with the given key is cached."""
@@ -674,9 +693,10 @@ class SingleWriterShmObjectStorage:
 
     def get_cached(self, key: str) -> tuple[int, int]:
         """Get the cached object by key if it exists."""
-        address, monotonic_id = self.key_index[key]
-        self.increment_writer_flag(monotonic_id)
-        self._touched.discard(monotonic_id)
+        with self._writer_lock:
+            address, monotonic_id = self.key_index[key]
+            self.writer_flag[monotonic_id] += 1
+            self._touched.discard(monotonic_id)
         return address, monotonic_id
 
     def release_touches(self) -> None:
@@ -731,11 +751,10 @@ class SingleWriterShmObjectStorage:
             self.copy_to_buffer(
                 object_data, data_bytes, object_metadata, md_bytes, data_view
             )
-        self.increment_writer_flag(monotonic_id)
-
-        # Update key index
-        self.key_index[key] = (address, monotonic_id)
-        self.id_index[monotonic_id] = key
+        with self._writer_lock:
+            self.writer_flag[monotonic_id] = 1
+            self.key_index[key] = (address, monotonic_id)
+            self.id_index[monotonic_id] = key
         return address, monotonic_id
 
     def get(
