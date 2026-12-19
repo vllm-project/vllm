@@ -729,7 +729,9 @@ def _worker_with_failed_and_pending_read(has_mamba, pending_b, monkeypatch):
         "a": ("127.0.0.1", ("7000",), "tx-a"),
         "b": ("127.0.0.1", ("7000",), "tx-b"),
     }
-    worker._recving_transfers_start = {}
+    worker._recving_transfers_start = dict.fromkeys(
+        worker._recving_transfers, time.monotonic()
+    )
     worker._recving_local_blocks = {"a": [1, 2], "b": [3, 4]}
     worker._invalid_block_ids = set()
     worker._failed_sync_recving = set()
