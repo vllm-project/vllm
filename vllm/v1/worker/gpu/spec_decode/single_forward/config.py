@@ -150,6 +150,7 @@ class SingleForwardSpeculatorConfig(SpeculatorConfig):
     speculator_class = (
         "vllm.models.zaya.nvidia.single_forward_speculator.SingleForwardSpeculator"
     )
+    supports_probabilistic_drafting = True
     OPTIONS: ClassVar[frozenset[str]] = frozenset(_SCALE_KEYS)
     # Drafts per step unless num_speculative_tokens is set
     NUM_SPECULATIVE_TOKENS: ClassVar[int] = 7
@@ -183,9 +184,9 @@ class SingleForwardSpeculatorConfig(SpeculatorConfig):
             spec.draft_lm_head_quantization = QuantSpec(weight=kFp8StaticChannelSym)
         # Greedy drafts verified against sampled targets accept far less;
         # greedy requests (temperature 0) still verify greedily
-        if spec.draft_sample_method == "greedy":
+        if spec.draft_sample_method in (None, "greedy"):
             spec.draft_sample_method = "probabilistic"
-        if spec.rejection_sample_method == "standard":
+        if spec.rejection_sample_method in (None, "standard"):
             spec.rejection_sample_method = "block"
 
     @classmethod
