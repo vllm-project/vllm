@@ -22,10 +22,7 @@ import torch
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed import nixl_utils
-from vllm.distributed.weight_transfer.sharded_common import (
-    DEFAULT_STALL_TIMEOUT_S,
-    WireBucket,
-)
+from vllm.distributed.weight_transfer.sharded_common import WireBucket
 from vllm.distributed.weight_transfer.sharded_engine import (
     ConsumerAPI,
     ShardedWeightTransferEngine,
@@ -33,6 +30,7 @@ from vllm.distributed.weight_transfer.sharded_engine import (
     ShardedWeightTransferUpdateInfo,
     _Bucket,
 )
+from vllm.distributed.weight_transfer.stall import DEFAULT_STALL_TIMEOUT_S
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:

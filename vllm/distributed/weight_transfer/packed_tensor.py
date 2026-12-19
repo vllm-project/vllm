@@ -12,6 +12,10 @@ from typing import Any, NamedTuple
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
+from vllm.distributed.weight_transfer.stall import (
+    DEFAULT_STALL_TIMEOUT_S,
+    StallTracker,
+)
 from vllm.utils.math_utils import round_down, round_up
 
 # Default values for packed tensor transfer.
@@ -261,6 +265,7 @@ def packed_nccl_broadcast_producer(
     post_iter_func: Callable[[tuple[str, torch.Tensor]], torch.Tensor],
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    stall: StallTracker | None = None,
 ) -> None:
     """Broadcast tensors in a packed manner from trainer to workers. A tensor
     is copied before the next is pulled, so the iterator may reuse one tensor
@@ -275,8 +280,15 @@ def packed_nccl_broadcast_producer(
         buffer_size_bytes: Chunk size in bytes; the consumer must use the same.
         num_buffers: Number of chunks in flight; may differ from the
                      consumer's.
+        stall: Bounds the slot-reuse and final waits by the time since the
+               last slot completed (default: `DEFAULT_STALL_TIMEOUT_S`).
+
+    Raises:
+        WeightTransferStallError: No slot completed for the stall timeout.
 
     """
+    if stall is None:
+        stall = StallTracker(DEFAULT_STALL_TIMEOUT_S)
     tensors: dict[int, torch.Tensor] = {}  # each tensor, until all is copied
 
     def specs() -> Iterator[tuple[Sequence[int], torch.dtype]]:
@@ -303,7 +315,7 @@ def packed_nccl_broadcast_producer(
         slot = k % num_buffers
         prev = done[slot]
         if prev is not None:
-            prev.synchronize()
+            stall.wait(prev, f"send slot {slot} to be reused")
             done[slot] = None
         # On the caller stream, so the source's next writes wait for the copies.
         with torch.accelerator.device_index(device.index), caller_stream:
@@ -326,8 +338,8 @@ def packed_nccl_broadcast_producer(
                 event.record(streams[slot])
             done[slot] = event
         k, filled = k + 1, 0
-    for stream in streams:
-        stream.synchronize()
+    for slot, stream in enumerate(streams):
+        stall.wait(stream, f"send slot {slot} to drain")
 
 
 def packed_nccl_broadcast_consumer(
@@ -338,6 +350,7 @@ def packed_nccl_broadcast_consumer(
     buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
     device: torch.device | str = "cuda",
+    stall: StallTracker | None = None,
 ) -> None:
     """Consume packed tensors and unpack them into a list of tensors.
 
@@ -351,8 +364,15 @@ def packed_nccl_broadcast_consumer(
         num_buffers: Number of chunks in flight; may differ from the
                      producer's.
         device: Device of the NCCL communicator (the worker's device).
+        stall: Bounds the slot-reuse and final waits by the time since the
+               last slot completed (default: `DEFAULT_STALL_TIMEOUT_S`).
+
+    Raises:
+        WeightTransferStallError: No slot completed for the stall timeout.
 
     """
+    if stall is None:
+        stall = StallTracker(DEFAULT_STALL_TIMEOUT_S)
     unpacker = _Unpacker(buffer_size_bytes, views=True)
     for name, spec in iterator:
         unpacker.feed([name], [spec])
@@ -376,11 +396,11 @@ def packed_nccl_broadcast_consumer(
 
     for k, chunk in enumerate(unpacker.layout):
         slot = k % num_buffers
-        # Wait for this slot's previous chunk. Not a stream synchronize(): on
+        # Wait for this slot's previous chunk. An event, not the stream: on
         # ROCm, streams can share a hardware queue.
         done = unpacked[slot]
         if done is not None:
-            done.synchronize()
+            stall.wait(done, f"receive slot {slot} to be reused")
         with torch.cuda.stream(recv_streams[slot]):
             packed = torch.empty(chunk.nbytes, dtype=torch.uint8, device=device)
             if chunk.sent:
@@ -397,7 +417,7 @@ def packed_nccl_broadcast_consumer(
             event.record()
             unpacked[slot] = event
 
-    unpack_stream.synchronize()
+    stall.wait(unpack_stream, "the last received chunk to load")
 
 
 # ── IPC packed transfer ────────────────────────────────────────────────

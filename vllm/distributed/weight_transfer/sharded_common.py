@@ -26,9 +26,6 @@ if TYPE_CHECKING:
 
 DEFAULT_BUFFER_BYTES = 1 << 30
 DEFAULT_NUM_BUFFERS = 2
-# Seconds without progress before a sync fails: a peer that dies mid-sync
-# never answers or frees its buckets, which would wedge the other side.
-DEFAULT_STALL_TIMEOUT_S = 300.0
 
 Box = tuple[tuple[int, int], ...]
 # One bucket on the wire: (name, box) per piece.

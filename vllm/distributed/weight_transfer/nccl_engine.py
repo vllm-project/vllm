@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NCCL-based (dense) weight transfer engine."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -46,6 +46,14 @@ from vllm.distributed.weight_transfer.packed_tensor import (
     packed_nccl_broadcast_consumer,
     packed_nccl_broadcast_producer,
 )
+from vllm.distributed.weight_transfer.stall import (
+    DEFAULT_STALL_TIMEOUT_S,
+    StallTracker,
+    validate_stall_timeout,
+)
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 # NCCLWeightTransferInitInfo is re-exported here for convenience; its canonical
 # home is nccl_common, shared with the sparse backend.
@@ -101,6 +109,16 @@ class NCCLTrainerInitInfo(TrainerInitInfo):
     `load_weights`. The inference server
     must reload directly (the default with weight updates) and run without
     EPLB; the workers refuse otherwise at init."""
+    stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
+    """Seconds without transfer progress before either side raises
+    `WeightTransferStallError`. Progress is a packed buffer slot completing, so
+    the limit bounds one slot (its trainer-side gather, its broadcast and its
+    worker-side load), not one whole update, and does not grow with model
+    size. Shipped to the workers at `trainer_init`. A failed `update_weights`
+    call unblocks the sender at once, without waiting out the limit."""
+
+    def __post_init__(self) -> None:
+        validate_stall_timeout(self.stall_timeout_s)
 
 
 @dataclass
@@ -161,6 +179,7 @@ class NCCLWeightTransferEngine(
         self.packed = False
         self.packed_buffer_size_bytes = DEFAULT_PACKED_BUFFER_SIZE_BYTES
         self.packed_num_buffers = DEFAULT_PACKED_NUM_BUFFERS
+        self.stall_timeout_s = DEFAULT_STALL_TIMEOUT_S
         # Metadata of the last update per (model, src), reused by empty update info.
         self._last_update_info: dict[
             tuple[torch.nn.Module, int], NCCLWeightTransferUpdateInfo
@@ -194,6 +213,7 @@ class NCCLWeightTransferEngine(
         self.packed = init_info.packed
         self.packed_buffer_size_bytes = init_info.packed_buffer_size_bytes
         self.packed_num_buffers = init_info.packed_num_buffers
+        self.stall_timeout_s = init_info.stall_timeout_s
         self._last_update_info.clear()
         self._plan = self._plan_metadata = self._plan_manifest = None
         self.model_update_group = worker_init_process_group(
@@ -269,6 +289,10 @@ class NCCLWeightTransferEngine(
             update_info: Parameter names, dtypes, shapes and `src`; empty lists
                         reuse the previous call's from the same `src`
 
+        Raises:
+            WeightTransferStallError: No progress for `stall_timeout_s`, so the
+                caller's device synchronize never waits on a stalled transfer.
+
         """
         if self.model_update_group is None:
             raise RuntimeError(
@@ -314,6 +338,7 @@ class NCCLWeightTransferEngine(
                     dtype = getattr(torch, dtype_name)
                     yield (name, (shape, dtype))
 
+            stall = StallTracker(self.stall_timeout_s)
             packed_nccl_broadcast_consumer(
                 iterator=state_dict_info_iterator(),
                 group=self.model_update_group,
@@ -322,6 +347,13 @@ class NCCLWeightTransferEngine(
                 buffer_size_bytes=self.packed_buffer_size_bytes,
                 num_buffers=self.packed_num_buffers,
                 device=self.device,
+                stall=stall,
+            )
+            logger.debug(
+                "NCCL weight transfer: longest wait between received slots "
+                "%.2fs (stall_timeout_s=%s)",
+                stall.longest_gap_s,
+                self.stall_timeout_s,
             )
         else:
             # Use simple one-by-one broadcasting
@@ -335,11 +367,22 @@ class NCCLWeightTransferEngine(
                 )
                 load_weights([(name, weight)])
                 del weight
+        _drain_current_stream(self.stall_timeout_s, "the received weights to load")
 
     def shutdown(self) -> None:
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+
+
+def _drain_current_stream(stall_timeout_s: float, what: str) -> None:
+    """Wait for the current stream, giving its tail one stall window: the
+    unpacked paths only enqueue their broadcasts on it, and the packed paths
+    have already drained their own streams."""
+    if torch.accelerator.is_available():
+        drained = torch.Event()  # not every backend can query a stream
+        drained.record()
+        StallTracker(stall_timeout_s).wait(drained, what)
 
 
 class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerInitInfo]):
@@ -368,11 +411,13 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         packed: bool = True,
         packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
         packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+        stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S,
     ) -> None:
         super().__init__(client=client, source=source, is_sender=is_sender, rank=rank)
         self.packed = packed
         self.packed_buffer_size_bytes = packed_buffer_size_bytes
         self.packed_num_buffers = packed_num_buffers
+        self.stall_timeout_s = stall_timeout_s
         self.model_update_group: PyNcclCommunicator | None = None
         # This rank's rank in the transfer group, set by trainer_init.
         self._group_rank = 0
@@ -397,6 +442,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             packed_num_buffers=init_info.packed_num_buffers,
             use_load_plan=init_info.use_load_plan,
             metadata=None if metadata is None else metadata_payload(metadata),
+            stall_timeout_s=init_info.stall_timeout_s,
         )
 
     def _open_trainer_endpoint(self, init_info: NCCLTrainerInitInfo) -> None:
@@ -471,6 +517,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             packed=init_info.packed,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
+            stall_timeout_s=init_info.stall_timeout_s,
         )
         engine._apply_pause_config(init_info)
         plan_meta = source.metadata if init_info.use_load_plan else None
@@ -573,7 +620,11 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             # hanging in broadcast waiting for a peer that will never arrive.
             if future.done():
                 future.result()
-            self._broadcast(meta, src)
+            self._broadcast(
+                meta,
+                src,
+                peer_failed=lambda: future.exception() if future.done() else None,
+            )
             future.result()  # surface inference-side errors
         finally:
             # Never wait for the RPC thread here. If the broadcast raised, the
@@ -585,9 +636,16 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             # to exit cleanly after such a failure must not wait on it.)
             exe.shutdown(wait=False)
 
-    def _broadcast(self, meta: list[ParamMeta], src: int) -> None:
+    def _broadcast(
+        self,
+        meta: list[ParamMeta],
+        src: int,
+        peer_failed: Callable[[], BaseException | None] | None = None,
+    ) -> None:
         """Broadcast `meta` from group rank `src`: that rank sends from
-        `iter_full()`, every other group member receives and discards."""
+        `iter_full()`, every other group member receives and discards.
+        `peer_failed` returns the workers' error once their `update_weights`
+        call has failed, which ends the packed send's waits early."""
         assert self.model_update_group is not None, (
             "trainer_init() must be called before _broadcast()."
         )
@@ -597,6 +655,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         assert self.source is not None
         pairs = self._checked_iter(self.source, meta)
         if self.packed:
+            stall = StallTracker(self.stall_timeout_s, peer_failed)
             packed_nccl_broadcast_producer(
                 iterator=pairs,
                 group=self.model_update_group,
@@ -604,6 +663,13 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
                 post_iter_func=lambda item: item[1],
                 buffer_size_bytes=self.packed_buffer_size_bytes,
                 num_buffers=self.packed_num_buffers,
+                stall=stall,
+            )
+            logger.debug(
+                "NCCL weight transfer: longest wait between sent slots %.2fs "
+                "(stall_timeout_s=%s)",
+                stall.longest_gap_s,
+                self.stall_timeout_s,
             )
         else:
             stream = torch.accelerator.current_stream()
@@ -628,6 +694,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
                 buffer_size_bytes=self.packed_buffer_size_bytes,
                 num_buffers=self.packed_num_buffers,
                 device=device,
+                stall=StallTracker(self.stall_timeout_s),
             )
         else:
             stream = torch.accelerator.current_stream()
@@ -693,9 +760,11 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         buffers alive until every consumer has opened them), so a barrier would
         only add a dependency on the default process group that this backend
         otherwise does not have.
+
+        The wait is bounded by `stall_timeout_s`, so a broadcast enqueued on
+        this stream that never completes raises `WeightTransferStallError`.
         """
-        if torch.accelerator.is_available():
-            torch.accelerator.current_stream().synchronize()
+        _drain_current_stream(self.stall_timeout_s, "the sent weights to land")
 
     def shutdown(self) -> None:
         if self.model_update_group is not None:

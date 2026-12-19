@@ -6,6 +6,8 @@ Unit tests for packed_nccl_broadcast_producer and packed_nccl_broadcast_consumer
 These utilities enable efficient batched tensor transfer over NCCL.
 """
 
+import time
+
 import pytest
 import torch
 
@@ -20,6 +22,10 @@ from vllm.distributed.weight_transfer.packed_tensor import (
     packed_ipc_producer,
     packed_nccl_broadcast_consumer,
     packed_nccl_broadcast_producer,
+)
+from vllm.distributed.weight_transfer.stall import (
+    StallTracker,
+    WeightTransferStallError,
 )
 from vllm.utils.math_utils import round_down, round_up
 
@@ -981,3 +987,141 @@ class TestConsumerStreamOrdering:
             torch.accelerator.synchronize()
             assert torch.equal(param, weight)
         assert zero_pending == [True], "the caller's work ended before the load"
+
+
+# --- Stall detection ---
+
+
+class _Work:
+    """A pollable that completes `after` seconds from now, or never."""
+
+    def __init__(self, after: float | None):
+        self._at = None if after is None else time.monotonic() + after
+
+    def query(self) -> bool:
+        return self._at is not None and time.monotonic() >= self._at
+
+
+class TestStallTracker:
+    def test_stalled_wait_raises_after_the_timeout(self):
+        stall = StallTracker(0.2)
+        started = time.monotonic()
+        with pytest.raises(WeightTransferStallError, match="send slot 0"):
+            stall.wait(_Work(None), "send slot 0")
+        assert 0.2 <= time.monotonic() - started < 2.0
+
+    def test_slow_but_progressing_transfer_outlives_the_timeout(self):
+        stall = StallTracker(0.3)
+        started = time.monotonic()
+        for slot in range(6):
+            stall.wait(_Work(0.1), f"slot {slot}")
+        # Every slot lands within the limit; the whole transfer does not.
+        assert time.monotonic() - started > 0.3
+        assert 0.1 <= stall.longest_gap_s < 0.3
+
+    def test_finished_work_passes_after_time_spent_elsewhere(self):
+        """Time outside a wait (e.g. the trainer gathering the next buffer)
+        only counts while the awaited work is unfinished."""
+        stall = StallTracker(0.1)
+        time.sleep(0.2)
+        stall.wait(_Work(0.0), "slot 0")
+
+    def test_peer_failure_ends_the_wait_before_the_timeout(self):
+        error = RuntimeError("update_weights failed on the worker")
+        failed_at = time.monotonic() + 0.1
+        stall = StallTracker(
+            30.0, peer_failed=lambda: error if time.monotonic() >= failed_at else None
+        )
+        started = time.monotonic()
+        with pytest.raises(RuntimeError) as exc_info:
+            stall.wait(_Work(None), "send slot 0")
+        assert exc_info.value is error
+        assert time.monotonic() - started < 5.0
+
+
+def _sleep_cycles(seconds: float) -> int:
+    """`torch.cuda._sleep` cycles that take about `seconds` on this GPU."""
+    probe = 10_000_000
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    start.record()
+    torch.cuda._sleep(probe)
+    end.record()
+    end.synchronize()
+    return int(probe * seconds * 1000 / start.elapsed_time(end))
+
+
+class PacedGroup:
+    """Each broadcast first sleeps `cycles` on its stream, as if the peer sent
+    every chunk that late (with a large `cycles`, as if it stopped); a
+    receive is then filled with the next of `chunks`."""
+
+    def __init__(self, cycles: int, chunks: list[torch.Tensor] | None = None):
+        self.cycles, self.chunks, self.calls = cycles, chunks, 0
+        self.device = torch.device("cuda:0")
+
+    def broadcast(self, tensor, src):
+        torch.cuda._sleep(self.cycles)
+        if self.chunks is not None:
+            tensor.copy_(self.chunks[self.calls])
+        self.calls += 1
+
+
+def _paced_params() -> list[tuple[str, torch.Tensor]]:
+    # 16 chunks of one tensor each at a 4 KiB buffer
+    return [(f"w{i}", torch.randn(1000, device="cuda")) for i in range(16)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+class TestPackedBroadcastStall:
+    BUFFER = 4096
+
+    def _produce(self, group, stall_timeout_s: float) -> None:
+        packed_nccl_broadcast_producer(
+            iterator=iter(_paced_params()),
+            group=group,
+            src=0,
+            post_iter_func=lambda x: x[1],
+            buffer_size_bytes=self.BUFFER,
+            stall=StallTracker(stall_timeout_s),
+        )
+
+    def _consume(self, group, stall_timeout_s: float) -> None:
+        params = _paced_params()
+        packed_nccl_broadcast_consumer(
+            iterator=iter(create_state_dict_info(params).items()),
+            group=group,
+            src=0,
+            post_unpack_func=lambda tensors: None,
+            buffer_size_bytes=self.BUFFER,
+            stall=StallTracker(stall_timeout_s),
+        )
+
+    def _sent_chunks(self) -> list[torch.Tensor]:
+        group = MockCommunicationGroup()
+        self._produce(group, 60.0)
+        return group.broadcasted_tensors
+
+    @pytest.mark.parametrize("side", ["producer", "consumer"])
+    def test_stalled_peer_raises_within_the_timeout(self, side):
+        chunks = self._sent_chunks() if side == "consumer" else None
+        group = PacedGroup(_sleep_cycles(5.0), chunks)
+        run = self._produce if side == "producer" else self._consume
+        started = time.monotonic()
+        try:
+            with pytest.raises(WeightTransferStallError):
+                run(group, 0.3)
+            assert time.monotonic() - started < 3.0
+        finally:
+            torch.accelerator.synchronize()
+
+    @pytest.mark.parametrize("side", ["producer", "consumer"])
+    def test_slow_but_progressing_peer_completes(self, side):
+        chunks = self._sent_chunks() if side == "consumer" else None
+        group = PacedGroup(_sleep_cycles(0.1), chunks)
+        run = self._produce if side == "producer" else self._consume
+        started = time.monotonic()
+        run(group, 0.5)
+        assert group.calls == 16
+        # The transfer as a whole takes longer than the limit.
+        assert time.monotonic() - started > 0.5
