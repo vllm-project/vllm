@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -70,6 +70,9 @@ def supersede_tip(
     return None
 
 
+PrefixContext = Literal["prefix", "window", "checkpoint", "tail"]
+
+
 class SingleTypeKVCacheManager(ABC):
     """An abstract base class for a manager that handle the kv cache management
     logic of one specific type of attention layer.
@@ -80,6 +83,10 @@ class SingleTypeKVCacheManager(ABC):
         """The manager's allocation parameters; managers without any inherit
         this empty set. Subclasses must stay frozen dataclasses so configs
         hash and compare by value."""
+
+    # What the group reads when resuming. Subclasses must opt in explicitly.
+    prefix_context: ClassVar[PrefixContext | None] = None
+    on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
 
     # Whether the worker computes a per-token slot mapping for the group. Groups
     # that address their pages themselves (raw storage, ring buffers) take none.
@@ -924,6 +931,8 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
+    prefix_context = "prefix"
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @classmethod
@@ -1117,6 +1126,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    prefix_context = "window"
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1721,6 +1732,8 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     token, and everything from `h` on is recomputed.
     """
 
+    prefix_context = "tail"
+
     @classmethod
     def get_num_required_context_tokens(
         cls,
@@ -1953,6 +1966,8 @@ class CircularBufferManager(SingleTypeKVCacheManager):
 
 
 class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
+    prefix_context = "window"
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         attention_chunk_size: int
@@ -2139,6 +2154,8 @@ class MambaManager(SingleTypeKVCacheManager):
         `req_to_blocks` so `req_to_blocks[i]` never aliases another block's state.
     """
 
+    prefix_context = "checkpoint"
+
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
@@ -2245,7 +2262,6 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval == 0
         )
-        self.on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2285,6 +2301,7 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if (
             self.enable_caching
+            and self.on_checkpoint is None
             and new_computed_blocks
             and new_computed_blocks[-1].block_hash is not None
         ):
@@ -3008,11 +3025,15 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.on_checkpoint(
                     request.request_id, self.kv_cache_group_id, end, table[i]
                 )
-        if self.enable_caching:
+        elif self.enable_caching:
             self._deprioritize_superseded_state(request)
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
-        if block.block_hash is None or block.block_hash_num_tokens is None:
+        if (
+            self.on_checkpoint is not None
+            or block.block_hash is None
+            or block.block_hash_num_tokens is None
+        ):
             return
         prev = self._req_tip.get(request_id)
         if prev is None or block.block_hash_num_tokens > prev[0]:

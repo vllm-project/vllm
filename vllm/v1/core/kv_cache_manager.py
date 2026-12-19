@@ -169,13 +169,14 @@ class KVCacheBlocks:
 class SnapshotHit(KVCacheBlocks):
     """A local hit is a borrowed snapshot until allocation accepts it.
 
-    Slicing or combining block tables produces plain KVCacheBlocks. The
-    resulting prefix no longer identifies the snapshot we matched.
+    num_tokens is the accepted length. A connector may shorten it while
+    retaining the original snapshot as the source of the borrowed prefix.
     """
 
     snapshot: "SnapshotNode | None"
     num_tokens: int
     extra: int = 0
+    composed: bool = False
 
 
 class KVCacheManager:
@@ -800,14 +801,16 @@ class KVCacheManager:
             cache = self.snapshot_cache
             if cache is not None and num_new_computed_tokens:
                 hit = new_computed_blocks
-                if (
-                    not isinstance(hit, SnapshotHit)
-                    or hit.num_tokens != num_local_computed_tokens
-                ):
-                    # A connector shortened the hit. Preserve the borrowed
-                    # length for rollback without pinning the original prefix.
+                if not isinstance(hit, SnapshotHit):
                     hit = SnapshotHit(
                         new_computed_block_list, None, num_local_computed_tokens
+                    )
+                elif hit.num_tokens != num_local_computed_tokens:
+                    hit = SnapshotHit(
+                        hit.blocks,
+                        hit.snapshot,
+                        num_local_computed_tokens,
+                        composed=hit.composed,
                     )
                 cache.acquire(request.request_id, hit)
             self.coordinator.allocate_new_computed_blocks(
@@ -1128,6 +1131,13 @@ class KVCacheManager:
             else:
                 assert num_blocks <= len(group_blocks)
             truncated.append(list(group_blocks[:num_blocks]))
+        if isinstance(blocks, SnapshotHit):
+            return SnapshotHit(
+                tuple(truncated),
+                blocks.snapshot,
+                num_computed_tokens,
+                composed=blocks.composed,
+            )
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:

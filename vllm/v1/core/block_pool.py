@@ -43,19 +43,15 @@ Released = list[list[KVCacheBlock]]
 
 
 class EvictionSource(Protocol):
-    """A prefix cache that holds blocks of a `BlockPool` beyond the requests
-    using them (`KVCacheBlock.cache_ref_cnt`) and decides which to give back. Each
-    call updates snapshot references and returns the affected blocks. The pool
-    applies them (`release_cache_held`) after the call returns."""
+    """Allocation asks only for the shortfall in reusable blocks."""
+
+    def evict(self, num_blocks: int) -> Released: ...
+
+
+class BlockHashListener(Protocol):
+    """Keep borrowed keys valid across invalidation, copying and reset."""
 
     sub_block: bool
-    """Whether a released block may stay held for some of its keys (hits
-    inside a block); only then does the pool ask `kept_keys`."""
-
-    def evict(self, num_blocks: int) -> Released:
-        """Drop holds until `num_blocks` idle blocks lost their last one, or
-        nothing more can be dropped."""
-        ...
 
     def on_uncached(self, block: KVCacheBlock, key: BlockHashWithGroupId) -> Released:
         """`block` lost its keys (`key`: its primary key before)."""
@@ -229,19 +225,22 @@ class BlockPool:
         # A cache holding cached blocks beyond their requests (snapshot mode);
         # None in block mode.
         self.eviction_source: EvictionSource | None = None
+        self._hash_listener: BlockHashListener | None = None
         # Idle blocks the eviction source holds, in the order they went idle:
-        # out of the free queue, counted as free.
-        self._cached_idle_blocks: dict[int, KVCacheBlock] = {}
+        # out of the free queue, counted as free. Linked through the same
+        # `prev_free_block`/`next_free_block` slots, so a block is in at most
+        # one of the two queues.
+        self.cached_idle_queue = FreeKVCacheBlockQueue([])
         # Per key, the `BlockRemoved` events of copies uncached while another
         # copy stays cached, emitted with the last copy's.
         self._deferred_removals: Counter[BlockHashWithGroupId] = Counter()
 
-    def set_eviction_source(self, source: EvictionSource) -> None:
-        """Let `source` hold cached blocks. The free queue then holds only
-        blocks nothing holds, uncached: a block it holds stays out of the queue
-        while idle, and a cached block it does not hold is uncached when it
-        goes idle. When the queue runs short, `get_new_blocks` has it evict."""
+    def set_eviction_source(
+        self, source: EvictionSource, *, hashes: BlockHashListener
+    ) -> None:
+        """Separate capacity reclamation from changes to cached block keys."""
         self.eviction_source = source
+        self._hash_listener = hashes
 
     def block_keys(self, block: KVCacheBlock) -> list[BlockHashWithGroupId]:
         """Every prefix-cache key of `block`."""
@@ -730,10 +729,10 @@ class BlockPool:
         (`kept_keys`); then no holder loses one and the source is not
         called, so a key the source itself adds (`cache_partial_block`) never
         calls back into it."""
-        source = self.eviction_source
-        assert source is not None and block.block_hash is not None
+        listener = self._hash_listener
+        assert listener is not None and block.block_hash is not None
         primary = block.block_hash
-        keep = set(source.kept_keys(block, rekey=True)) if rekey else set()
+        keep = set(listener.kept_keys(block, rekey=True)) if rekey else set()
         keys = [primary, *self.cached_block_hashes_by_block.pop(block.block_id, ())]
         removed = [
             key
@@ -745,7 +744,7 @@ class BlockPool:
         if kept := keep.intersection(keys):
             self.cached_block_hashes_by_block[block.block_id] = kept
         else:
-            self.release_cache_held(source.on_uncached(block, primary))
+            self.release_cache_held(listener.on_uncached(block, primary))
         return removed
 
     def retain_block_hashes(
@@ -830,8 +829,8 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         if src_block.cache_ref_cnt:
-            assert self.eviction_source is not None
-            self.release_cache_held(self.eviction_source.rehome(src_block, dst_block))
+            assert self._hash_listener is not None
+            self.release_cache_held(self._hash_listener.rehome(src_block, dst_block))
         num_tokens = src_block.block_hash_num_tokens
         moved_hashes = self._remove_cached_block_hashes(src_block)
         for block_hash in moved_hashes:
@@ -908,28 +907,28 @@ class BlockPool:
         its blocks that lost their last hold no longer held, the idle ones
         uncached at the free queue head. A block it still holds keeps the
         keys its holders need (`kept_keys`)."""
-        source = self.eviction_source
-        assert source is not None
-        sub_block = source.sub_block
+        listener = self._hash_listener
+        assert listener is not None
+        sub_block = listener.sub_block
         for group in released:
             recycled = []
             for block in group:
                 if block.cache_ref_cnt:
                     if sub_block:
-                        self.retain_block_hashes(block, source.kept_keys(block))
+                        self.retain_block_hashes(block, listener.kept_keys(block))
                     continue
                 if block.ref_cnt:
                     continue
                 if block.block_hash is not None:
                     self._maybe_evict_cached_block(block)
-                del self._cached_idle_blocks[block.block_id]
+                self.cached_idle_queue.remove(block)
                 recycled.append(block)
             self.free_block_queue.prepend_n(recycled)
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
         """The idle blocks the eviction source holds, in the order they went
         idle."""
-        return iter(self._cached_idle_blocks.values())
+        return self.cached_idle_queue.iter_blocks_after(None)
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -968,7 +967,11 @@ class BlockPool:
         """
         moved: list[KVCacheBlock] = []
         for block in blocks:
-            if block.ref_cnt == 0 and block.prev_free_block is not None:
+            if (
+                block.ref_cnt == 0
+                and not block.cache_ref_cnt
+                and block.prev_free_block is not None
+            ):
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -1005,29 +1008,12 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
-        if self.eviction_source is not None:
-            self._touch_with_source(blocks)
-            return
-        for block in blocks:
-            if block.is_null:
-                continue
-            # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
-            if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
-            block.ref_cnt += 1
-            if self.metrics_collector:
-                self.metrics_collector.on_block_accessed(block)
-
-    def _touch_with_source(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """`touch` with an eviction source: an idle block it holds is out of
-        the free queue, in the idle held blocks."""
         for block in blocks:
             if block.is_null:
                 continue
             if block.ref_cnt == 0:
                 if block.cache_ref_cnt:
-                    del self._cached_idle_blocks[block.block_id]
+                    self.cached_idle_queue.remove(block)
                 else:
                     self.free_block_queue.remove(block)
             block.ref_cnt += 1
@@ -1047,9 +1033,6 @@ class BlockPool:
                 priority.
 
         """
-        if self.eviction_source is not None:
-            self._free_blocks_with_source(ordered_blocks)
-            return
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
@@ -1064,6 +1047,13 @@ class BlockPool:
                 continue
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
+                if block.cache_ref_cnt:
+                    self.cached_idle_queue.append(block)
+                    continue
+                # A snapshot owns every reusable hash. A block with no
+                # remaining cache owner can be reused immediately.
+                if self.eviction_source is not None and block.block_hash is not None:
+                    self._maybe_evict_cached_block(block)
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
                     blocks_to_evict_first.append(block)
@@ -1075,33 +1065,6 @@ class BlockPool:
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
         self.free_block_queue.append_n(blocks_to_evict_last)
-        for pool, blocks in other_pools.items():
-            pool.free_blocks(blocks)
-
-    def _free_blocks_with_source(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
-        """`free_blocks` with an eviction source: an idle block it holds stays
-        cached; any other block resumes nothing, so it is uncached and reused
-        first."""
-        recycled = []
-        other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
-        for block in ordered_blocks:
-            if block.is_null:
-                continue
-            if block.pool is not None and block.pool is not self._weak_self:
-                pool = block.pool()
-                if pool is not None:
-                    other_pools.setdefault(pool, []).append(block)
-                continue
-            block.ref_cnt -= 1
-            if block.ref_cnt:
-                continue
-            if block.cache_ref_cnt:
-                self._cached_idle_blocks[block.block_id] = block
-                continue
-            if block.block_hash is not None:
-                self._maybe_evict_cached_block(block)
-            recycled.append(block)
-        self.free_block_queue.prepend_n(recycled)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 
@@ -1159,10 +1122,10 @@ class BlockPool:
             block.reset_hash()
             block.cache_ref_cnt = 0
         self.free_block_queue.reset_cached_head()
-        if self.eviction_source is not None:
-            self.eviction_source.clear()
+        if self._hash_listener is not None:
+            self._hash_listener.clear()
             self._deferred_removals.clear()
-            self.release_cache_held([list(self._cached_idle_blocks.values())])
+            self.release_cache_held([self.cached_idle_queue.get_all_free_blocks()])
 
         if self.metrics_collector:
             self.metrics_collector.reset()
@@ -1182,7 +1145,10 @@ class BlockPool:
             included.
 
         """
-        return self.free_block_queue.num_free_blocks + len(self._cached_idle_blocks)
+        return (
+            self.free_block_queue.num_free_blocks
+            + self.cached_idle_queue.num_free_blocks
+        )
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

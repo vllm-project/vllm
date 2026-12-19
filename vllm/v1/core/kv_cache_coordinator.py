@@ -348,15 +348,10 @@ class KVCacheCoordinator(ABC):
         return num_computed_tokens
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        """Cache the blocks for the request.
+        self._cache_group_blocks(request, num_computed_tokens)
 
-        Args:
-            request: The request.
-            num_computed_tokens: The total number of tokens
-                that need to be cached
-                (including tokens that are already cached).
-
-        """
+    def _cache_group_blocks(self, request: Request, num_computed_tokens: int) -> None:
+        """Publish group hashes and report newly computed checkpoints."""
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
@@ -940,15 +935,15 @@ def get_kv_cache_coordinator(
     if enable_caching and prefix_caching_mode == "snapshot":
         from vllm.v1.core.snapshot_prefix_cache import (
             SnapshotKVCacheCoordinator,
-            snapshot_group_kind,
+            prefix_context,
         )
 
         kinds = [
-            snapshot_group_kind(group)
+            prefix_context(group)
             for group in kv_cache_config.kv_cache_groups
             if group.prefix_cacheable
         ]
-        if kinds != ["kv"]:
+        if kinds != ["prefix"]:
             return SnapshotKVCacheCoordinator(
                 kv_cache_config,
                 max_model_len,

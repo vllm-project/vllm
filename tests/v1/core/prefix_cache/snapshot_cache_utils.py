@@ -82,20 +82,23 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     pool = cache.pool
     assert hasattr(pool, "blocks") and isinstance(pool.blocks, list)
     blocks = pool.blocks
+    # Held idle blocks may be linked in a queue of their own.
+    idle_ids = [b.block_id for b in pool.iter_cached_idle_blocks()]
+    held_idle = set(idle_ids)
     idle = set()
     for block in blocks:
         assert block.cache_ref_cnt == holds[block.block_id]
         if block.ref_cnt or block.is_null:
             continue
         # An idle block is queued (uncached) or held, never both.
-        queued = block.prev_free_block is not None
+        queued = block.prev_free_block is not None and block.block_id not in held_idle
         assert queued != bool(block.cache_ref_cnt), f"lost block: {block}"
         assert not queued or block.block_hash is None, f"queued cached: {block}"
         if not queued:
             idle.add(block.block_id)
-    assert idle == {block.block_id for block in pool.iter_cached_idle_blocks()}
+    assert idle == set(idle_ids) and len(idle) == len(idle_ids)
     assert cache.layout.pending_group_ids or not (
-        cache.eviction.deprioritized or cache.tips
+        cache.eviction.deprioritized or cache.eviction.tips
     )
     assert all(
         node.alive for node in (*cache.eviction.lru, *cache.eviction.deprioritized)
