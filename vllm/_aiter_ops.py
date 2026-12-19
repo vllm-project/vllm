@@ -19,6 +19,7 @@ from torch._ops import OpOverload
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, direct_register_custom_op
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_aiter_sparse_attn_indexer,
@@ -3037,6 +3038,70 @@ class rocm_aiter_ops:
             and get_cdna_version() >= 4
             and cls._kda_gluon_prefill_importable()
         )
+
+    @staticmethod
+    @functools.cache
+    def _kda_flashkda_prefill_params() -> frozenset[str]:
+        import inspect
+
+        try:
+            from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+        except ImportError:
+            return frozenset()
+        return frozenset(inspect.signature(chunk_kimi_delta_attn).parameters)
+
+    @classmethod
+    def _kda_flashkda_paged_prefill_importable(cls) -> bool:
+        # AITER v0.1.31 is the first release whose FlashKDA prefill takes
+        # host sequence bounds (cu_seqlens_cpu) and, on gfx950, exports
+        # prefill checkpoints (checkpoint_offsets).
+        return "cu_seqlens_cpu" in cls._kda_flashkda_prefill_params()
+
+    @classmethod
+    @if_aiter_supported
+    def is_kda_flashkda_prefill_available(cls) -> bool:
+        """Whether AITER's FlashKDA prefill with paged state can run here:
+        Gluon kernels on gfx950, Triton kernels on gfx942."""
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
+
+        return (
+            cls._AITER_ENABLED
+            and (on_gfx950() or on_gfx942())
+            and cls._kda_flashkda_paged_prefill_importable()
+        )
+
+    @staticmethod
+    @functools.cache
+    def _causal_conv1d_prefill_importable() -> bool:
+        try:
+            from aiter.ops.causal_conv1d_fwd_split_qkv import (  # noqa: F401
+                causal_conv1d_split_qkv_hip_fn,
+            )
+        except ImportError:
+            return False
+        return True
+
+    @classmethod
+    @if_aiter_supported
+    def is_causal_conv1d_prefill_available(cls) -> bool:
+        """Whether AITER's HIP prefill causal conv1d with split q/k/v can run here.
+
+        Limited to gfx950, the only arch it has been checked on.
+        """
+        from vllm.platforms.rocm import on_gfx950
+
+        return (
+            cls._AITER_ENABLED
+            and on_gfx950()
+            and cls._causal_conv1d_prefill_importable()
+        )
+
+    @classmethod
+    def kda_flashkda_prefill_writes_checkpoints(cls) -> bool:
+        """AITER FlashKDA exports prefill checkpoints only on its Gluon pass C."""
+        from vllm.platforms.rocm import on_gfx950
+
+        return on_gfx950()
 
     @classmethod
     def get_aiter_allreduce(cls):
@@ -6647,6 +6712,118 @@ class rocm_aiter_ops:
             state_cache=state_cache,
             state_indices=state_indices,
             has_initial_state=has_initial_state,
+        )
+
+    @staticmethod
+    def kda_flashkda_prefill(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        lower_bound: float,
+        cu_seqlens: torch.Tensor,
+        state_cache: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        out: torch.Tensor,
+        query_lens_cpu: list[int] | None = None,
+    ) -> torch.Tensor:
+        """Run AITER FlashKDA chunked prefill over a paged recurrent state.
+
+        `q`, `k` and `v` are `[1, T, H, 128]` bf16, `g` is the raw
+        gate of the same shape and `beta` the raw `[1, T, H]` logits; the
+        gate activation and the sigmoid run in the kernel. `A_log` is
+        `[H]` and `dt_bias` `[H * 128]`, both fp32. `state_cache` is the
+        fp32 V-first `[slots, H, V, K]` pool: sequence `n` reads and writes
+        row `state_indices[n]` in place. `out` must be contiguous with
+        `v`'s shape. Returns `out`.
+        """
+        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+        logger.info_once("Dispatching AITER FlashKDA KDA prefill.")
+        extra = {}
+        if query_lens_cpu is not None and len(query_lens_cpu) + 1 == cu_seqlens.numel():
+            # Host bounds: AITER plans from them and never reads cu_seqlens back.
+            extra["cu_seqlens_cpu"] = torch.tensor(
+                [0, *itertools.accumulate(query_lens_cpu)], dtype=torch.int32
+            )
+        # Otherwise AITER reads cu_seqlens on the host to plan its chunks.
+        with gpu_sync_allowed():
+            chunk_kimi_delta_attn(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True,
+                safe_gate=True,
+                lower_bound=lower_bound,
+                state_v_first=True,
+                # 32 selects the FlashKDA kernels, the only ones that take
+                # state_cache and out.
+                chunk_size=32,
+                cu_seqlens=cu_seqlens,
+                out=out,
+                state_cache=state_cache,
+                state_indices=state_indices,
+                has_initial_state=has_initial_state,
+                **extra,
+            )
+        return out
+
+    @staticmethod
+    def causal_conv1d_prefill_split_qkv(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        conv_states: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        k_dim: int,
+        v_dim: int,
+        cache_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        metadata,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run AITER's HIP prefill causal conv1d (width 4, SiLU) on q|k|v.
+
+        Takes what `causal_conv1d_fn` takes, with bf16 weights: `x` is bf16
+        `[dim, tokens]` with the channels contiguous and ordered q|k|v,
+        `weight` bf16 `[dim, 4]`, and `conv_states` the bf16
+        `[lines, dim, 3]` cache, updated in place. `metadata` is the step's
+        GDN attention metadata, whose `nums_dict[32]` holds the 32-token
+        chunk schedule that the metadata builder prebuilds
+        (`build_conv1d_chunk_schedule`). Returns contiguous `q`, `k` and `v`,
+        `[tokens, k_dim]`, `[tokens, k_dim]` and `[tokens, v_dim]`.
+        """
+        from aiter.ops.causal_conv1d_fwd_split_qkv import (
+            causal_conv1d_split_qkv_hip_fn,
+        )
+
+        block_m = 32
+        # AITER reads the flags as uint8. A bool tensor's bytes already are, so a
+        # view saves its cast, one kernel per layer.
+        if has_initial_state.dtype == torch.bool:
+            has_initial_state = has_initial_state.view(torch.uint8)
+        return causal_conv1d_split_qkv_hip_fn(
+            x,
+            weight,
+            bias,
+            conv_states,
+            query_start_loc,
+            k_dim,
+            v_dim,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation="silu",
+            block_m=block_m,
+            metadata=metadata,
         )
 
 

@@ -1207,6 +1207,33 @@ def compute_causal_conv1d_metadata(
     return nums_dict, batch_ptr, token_chunk_offset_ptr
 
 
+def build_conv1d_chunk_schedule(
+    query_start_loc_cpu: torch.Tensor, block_m: int, device: torch.device
+) -> dict[str, int | torch.Tensor]:
+    """Host-built AITER conv1d chunk schedule: no D2H sync, own buffers."""
+    assert query_start_loc_cpu.device.type == "cpu"
+    nums = (-(-query_start_loc_cpu.diff() // block_m)).to(torch.int64)
+    tot = int(nums.sum())
+    batch_ptr = torch.repeat_interleave(
+        torch.arange(nums.numel(), dtype=torch.int32), nums
+    )
+    starts = torch.repeat_interleave(nums.cumsum(0) - nums, nums)
+    token_chunk_offset_ptr = (torch.arange(tot, dtype=torch.int64) - starts).to(
+        torch.int32
+    )
+
+    def to_device(t: torch.Tensor) -> torch.Tensor:
+        if PIN_MEMORY:
+            t = t.pin_memory()
+        return t.to(device, non_blocking=True)
+
+    return {
+        "tot": tot,
+        "batch_ptr": to_device(batch_ptr),
+        "token_chunk_offset_ptr": to_device(token_chunk_offset_ptr),
+    }
+
+
 def get_dcp_local_seq_lens(
     seq_lens: torch.Tensor,
     dcp_size: int = 1,

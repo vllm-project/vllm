@@ -2,10 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with separate convolutions and a bounded safe gate."""
 
+import itertools
+from dataclasses import dataclass
+
 import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
@@ -15,6 +19,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
@@ -66,6 +71,9 @@ from vllm.utils.flashinfer import (
     has_flashinfer_packed_fused_kda_decode,
     has_flashinfer_recurrent_kda,
 )
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -82,6 +90,13 @@ else:
         chunk_kda_with_fused_gate,
         fused_recurrent_kda,
     )
+
+# AITER's HIP prefill conv (`kda_prefill_conv` "aiter") takes only steps of at
+# least this many tokens; shorter steps keep vLLM's kernel. It reads the
+# AITER_CONV1D_BLOCK_M-token chunk schedule that the metadata builder
+# prebuilds for such steps (`Glm5NextROCmKDAMetadataBuilder`).
+AITER_CONV1D_MIN_TOKENS = 4096
+AITER_CONV1D_BLOCK_M = 32
 
 
 class _Glm5NextMergedColumnParallelLinear(MergedColumnParallelLinear):
@@ -169,7 +184,11 @@ def _resolve_kda_prefill_backend(
     CuTe DSL kernel (opt-in; updates the state pool in place) or the Triton
     `chunk_kda_with_fused_gate` path. `backend` comes from
     `additional_config.kda_prefill_backend` (auto / triton / flashkda /
-    flashinfer)."""
+    flashinfer).
+
+    On ROCm, `flashkda` runs AITER's FlashKDA kernels and resolves to
+    `aiter_flashkda`, which reserves no prefix-cache checkpoint blocks on
+    gfx950 (on gfx942 it splits checkpointed prefills); `auto` keeps Triton there."""
     if backend not in ("auto", "triton", "flashkda", "flashinfer"):
         raise ValueError(f"Unsupported KDA prefill backend: {backend}")
     if backend == "flashinfer":
@@ -183,6 +202,29 @@ def _resolve_kda_prefill_backend(
             )
         logger.info_once("Using FlashInfer KDA prefill.")
         return "flashinfer"
+    if backend == "flashkda" and current_platform.is_rocm():
+        reasons = []
+        if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+            reasons.append(
+                "AITER FlashKDA with paged state is unavailable (needs "
+                "VLLM_ROCM_USE_AITER=1, gfx942 or gfx950, and AITER >= v0.1.31)"
+            )
+        if head_dim != 128:
+            reasons.append(f"head_dim is {head_dim}, not 128")
+        if dtype != torch.bfloat16:
+            reasons.append(f"model dtype is {dtype}, not bfloat16")
+        if lower_bound is None or not -5 <= lower_bound < 0:
+            reasons.append(f"KDA lower_bound {lower_bound} is outside [-5, 0)")
+        if state_dtype != torch.float32:
+            reasons.append(
+                f"recurrent state dtype is {state_dtype}, not float32 "
+                "(see --mamba-ssm-cache-dtype)"
+            )
+        if reasons:
+            raise RuntimeError(
+                "KDA prefill backend 'flashkda' on ROCm: " + "; ".join(reasons)
+            )
+        return "aiter_flashkda"
     capability = current_platform.get_device_capability()
     supported = (
         current_platform.is_cuda()
@@ -200,6 +242,106 @@ def _resolve_kda_prefill_backend(
     return "flashkda" if supported and backend != "triton" else "triton"
 
 
+def _kda_checkpoint_backend(backend: str) -> str:
+    """The backend whose checkpoint alignment applies: where AITER FlashKDA
+    cannot snapshot mid-sequence (gfx942), Triton's, and its prefill is split."""
+    if (
+        backend == "aiter_flashkda"
+        and not rocm_aiter_ops.kda_flashkda_prefill_writes_checkpoints()
+    ):
+        return "triton"
+    return backend
+
+
+def _aiter_flashkda_runs_prefill(backend: str, metadata: GDNAttentionMetadata) -> bool:
+    """Whether AITER FlashKDA runs this step's chunked prefill. It runs every
+    prefill of its backend; decode and spec-decode tokens keep their kernels."""
+    return backend == "aiter_flashkda" and metadata.num_prefills > 0
+
+
+@dataclass(frozen=True)
+class _AiterFlashKDASplit:
+    """A prefill with each row cut at its checkpoint: heads, then tails."""
+
+    head_lens: list[int]
+    head_cu_seqlens: torch.Tensor
+    # A slice when the token range is contiguous, else each token's index.
+    head_index: torch.Tensor | slice
+    tail_lens: list[int]
+    tail_cu_seqlens: torch.Tensor
+    tail_index: torch.Tensor | slice
+    tail_rows: torch.Tensor
+    tail_has_initial_state: torch.Tensor
+
+
+def _packed_segments(
+    starts: list[int], lens: list[int], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`cu_seqlens` of the segments `[start, start + len)` packed in order,
+    and each packed token's source index."""
+    total = sum(lens)
+    cu = [0, *itertools.accumulate(lens)]
+    shifts = async_tensor_h2d([s - c for s, c in zip(starts, cu)], device, torch.int64)
+    index = torch.arange(total, device=device) + torch.repeat_interleave(
+        shifts, async_tensor_h2d(lens, device, torch.int64), output_size=total
+    )
+    return async_tensor_h2d(cu, device, torch.int32), index
+
+
+_aiter_flashkda_splits: dict[
+    int, tuple[MambaPrefillCheckpointMetadata, _AiterFlashKDASplit | None]
+] = {}
+
+
+def _aiter_flashkda_split(
+    checkpoint: MambaPrefillCheckpointMetadata, device: torch.device
+) -> _AiterFlashKDASplit | None:
+    """The split of a step whose checkpoints AITER can't snapshot, or None if
+    every checkpoint ends its row. Built once per step and checkpoint group."""
+    cached = _aiter_flashkda_splits.get(id(checkpoint))
+    if cached is not None and cached[0] is checkpoint:
+        return cached[1]
+    offsets, lens = checkpoint.offsets, checkpoint.query_lens
+    assert offsets is not None and lens is not None
+    heads = [off if 0 < off < n else n for off, n in zip(offsets, lens)]
+    tail_rows = [row for row, (h, n) in enumerate(zip(heads, lens)) if h < n]
+    split = None
+    if tail_rows:
+        starts = [0, *itertools.accumulate(lens)]
+        tail_lens = [lens[row] - heads[row] for row in tail_rows]
+        if tail_rows == [len(lens) - 1]:
+            head_total = sum(heads)
+            head = (
+                async_tensor_h2d(
+                    [0, *itertools.accumulate(heads)], device, torch.int32
+                ),
+                slice(0, head_total),
+            )
+            tail = (
+                async_tensor_h2d([0, tail_lens[0]], device, torch.int32),
+                slice(head_total, starts[-1]),
+            )
+        else:
+            head = _packed_segments(starts[:-1], heads, device)
+            tail = _packed_segments(
+                [starts[row] + heads[row] for row in tail_rows], tail_lens, device
+            )
+        split = _AiterFlashKDASplit(
+            heads,
+            *head,
+            tail_lens,
+            *tail,
+            tail_rows=async_tensor_h2d(tail_rows, device, torch.int64),
+            tail_has_initial_state=torch.ones(
+                len(tail_rows), dtype=torch.bool, device=device
+            ),
+        )
+    if len(_aiter_flashkda_splits) >= 8:
+        _aiter_flashkda_splits.clear()
+    _aiter_flashkda_splits[id(checkpoint)] = (checkpoint, split)
+    return split
+
+
 def _resolve_kda_prefill_conv(
     conv: str,
     conv_size: int,
@@ -208,22 +350,26 @@ def _resolve_kda_prefill_conv(
     weight_dtype: torch.dtype = torch.float32,
 ) -> str:
     """The kernel of the q|k|v short conv in chunked prefill: "causal_conv1d"
-    (`causal_conv1d_fn`) or "planar" (`causal_conv1d_planar`: dense
+    (`causal_conv1d_fn`), "planar" (`causal_conv1d_planar`: dense
     q/k/v planes, width 4, CUDA only, bf16 activations with conv states in
     bf16 or, under fp32 conv weights (`weight_dtype`, the layer's), in fp32:
     the two pairings whose conv states match `causal_conv1d_fn` exactly and
     whose outputs are within one bf16 ulp of it, see there;
     the stock kernel casts its input to the conv-state dtype before
     multiplying and the planar kernel does not, so other pairings can round
-    differently). "auto" (the
+    differently) or "aiter" (AITER's HIP conv, gfx950 only, width 4, bf16
+    activations and conv states). "auto" (the
     default) takes the planar kernel on SM10x devices, where its dispatch
-    guard was calibrated, when that pairing holds, and `causal_conv1d_fn`
-    otherwise; "planar" forces it on any CUDA device and raises if it cannot
-    run. `conv` comes from `additional_config.kda_prefill_conv`."""
-    if conv not in ("auto", "causal_conv1d", "planar"):
+    guard was calibrated, when that pairing holds, AITER's conv on ROCm
+    where it can run, and `causal_conv1d_fn` otherwise; "planar" and "aiter"
+    force their kernel and raise if it cannot run. Both run only where they
+    pay off (`planar_conv_pays_off`, `AITER_CONV1D_MIN_TOKENS`) and, for
+    "aiter", while the bf16 weight copy is exact; `causal_conv1d_fn` takes the
+    other steps. `conv` comes from `additional_config.kda_prefill_conv`."""
+    if conv not in ("auto", "causal_conv1d", "planar", "aiter"):
         raise ValueError(
             f"Unsupported KDA prefill conv {conv!r}: "
-            "'auto', 'causal_conv1d' or 'planar'"
+            "'auto', 'causal_conv1d', 'planar' or 'aiter'"
         )
     if conv == "causal_conv1d":
         return conv
@@ -233,6 +379,12 @@ def _resolve_kda_prefill_conv(
         conv_state_dtype == dtype
         or (conv_state_dtype == torch.float32 and weight_dtype == torch.float32)
     )
+    aiter_ok = (
+        conv_size == 4
+        and dtype == torch.bfloat16
+        and conv_state_dtype == torch.bfloat16
+        and bool(rocm_aiter_ops.is_causal_conv1d_prefill_available())
+    )
     if conv == "auto":
         if (
             current_platform.is_cuda()
@@ -241,7 +393,15 @@ def _resolve_kda_prefill_conv(
             and pairing_ok
         ):
             return "planar"
-        return "causal_conv1d"
+        return "aiter" if aiter_ok else "causal_conv1d"
+    if conv == "aiter":
+        if not aiter_ok:
+            raise ValueError(
+                "kda_prefill_conv=aiter needs AITER's HIP causal conv1d (gfx950), "
+                f"width 4 and bfloat16 activations and conv states; got width "
+                f"{conv_size}, {dtype} activations, {conv_state_dtype} states"
+            )
+        return conv
     if not current_platform.is_cuda():
         raise ValueError("kda_prefill_conv=planar is only available on CUDA")
     if conv_size != 4:
@@ -415,7 +575,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     kda_prefill_conv: str
 
     def get_cache_checkpoint_alignment(self) -> int | None:
-        return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
+        return kda_prefill_checkpoint_alignment(
+            _kda_checkpoint_backend(self.kda_prefill_backend)
+        )
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        if self.kda_prefill_conv == "aiter":
+            # Its metadata builder prebuilds the conv's chunk schedule.
+            from vllm.models.glm5next.amd.kda_metadata import (
+                Glm5NextROCmKDABackend,
+            )
+
+            return Glm5NextROCmKDABackend
+        return super().get_attn_backend()
 
     def get_state_dtype(
         self,
@@ -509,6 +681,34 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.tp_rank,
             prefix=f"{prefix}.conv1d",
         )
+        additional_config = vllm_config.additional_config
+        decode_backend = (
+            additional_config.get("kda_decode_backend", "auto")
+            if isinstance(additional_config, dict)
+            else "auto"
+        )
+        if decode_backend not in ("auto", "native", "flashinfer", "triton"):
+            raise ValueError(f"Unsupported KDA decode backend: {decode_backend}")
+        # AITER's single-launch decode is chosen in the configuration AITER tests:
+        # bf16 activations and conv state, an fp32 recurrent state, head_dim 128
+        # and a width-4 conv. Without a lower bound the stock kernel falls back to
+        # -5.0 while AITER switches to the unbounded gate, so that config keeps the
+        # stock chain, as do spec decode and any explicit --kda-decode-backend.
+        conv_state_dtype, _ = self.get_state_dtype()
+        self._use_aiter_decode = (
+            decode_backend == "auto"
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and conv_state_dtype == torch.bfloat16
+            and recurrent_state_dtype == torch.float32
+            and self.head_dim == 128
+            and self.conv_size == 4
+            and config.linear_lower_bound is not None
+            and self.num_spec == 0
+            and bool(rocm_aiter_ops.is_kda_gluon_decode_available())
+        )
+        if self._use_aiter_decode:
+            logger.info_once("GLM-5.3-Flash KDA decode: AITER single-launch kernel.")
+        self._register_decode_conv1d_weight()
 
         self.A_log = nn.Parameter(
             torch.empty(1, 1, self.local_num_heads, 1, dtype=torch.float32)
@@ -522,6 +722,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.g_b_proj",
         )
+        # On gfx950 with AITER's GEMM, forward runs f_b and g_b as one batched GEMM
+        # over their [2, N, K] weights, stacked in process_weights_after_loading.
+        # LoRA wraps f_b_proj and g_b_proj, so it keeps the two calls.
+        self._batch_gate_b = (
+            rocm_aiter_ops.is_tgemm_enabled()
+            and vllm_config.lora_config is None
+            and all(
+                isinstance(proj.quant_method, UnquantizedLinearMethod)
+                for proj in (self.f_b_proj, self.g_b_proj)
+            )
+        )
+        self._gate_b_weight: torch.Tensor | None = None
         self.o_norm = FusedRMSNormGated(
             self.head_dim,
             activation="sigmoid",
@@ -556,7 +768,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # every _forward call (it reads an env-derived flag each time).
         self._conv_state_dim_first = is_conv_state_dim_first()
 
-        additional_config = vllm_config.additional_config
         conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
         self.kda_prefill_backend = _resolve_kda_prefill_backend(
             additional_config.get("kda_prefill_backend", "auto")
@@ -567,7 +778,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.kda_lower_bound,
             recurrent_state_dtype,
         )
-        if self.kda_prefill_backend == "triton":
+        if self.kda_prefill_backend in ("triton", "aiter_flashkda"):
             l2norm_fwd_block.register_warmup(
                 dtype=vllm_config.model_config.dtype,
                 dim=self.head_dim,
@@ -603,6 +814,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self.get_state_dtype()[0],
             self.conv1d.weight.dtype,
         )
+        # AITER's conv takes a bf16 copy of the conv weight (no bias).
+        self._use_aiter_conv1d = self.kda_prefill_conv == "aiter"
+        self._register_aiter_conv1d_weight()
         if self.kda_prefill_conv == "planar":
             # Startup JIT warmup of the stencil kernel this shard's rows select,
             # the fixup and the state update (docs/contributing/jit_kernel_warmup.md).
@@ -631,7 +845,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._flashinfer_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
-        if kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None:
+        checkpoint_backend = _kda_checkpoint_backend(self.kda_prefill_backend)
+        if kda_prefill_checkpoint_alignment(checkpoint_backend) is not None:
             self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
                 state_len=self.conv_size - 1
             )
@@ -684,6 +899,106 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     vllm_config.model_config.dtype,
                 ),
             )
+
+    def _register_decode_conv1d_weight(self) -> None:
+        """Register `decode_conv1d_weight`, the q|k|v conv weight in the
+        `[3, conv_size, dim]` layout AITER's decode kernel reads (None when
+        that kernel is not used).
+
+        It is allocated once, so cudagraphs keep its address, and refreshed
+        from `conv1d.weight` by `process_weights_after_loading` (after a load,
+        a layerwise reload or a kernel-format in-place reload) and after every
+        `conv1d.weight` shard load, which covers refits through `load_weights`
+        outside the reload lifecycle.
+        """
+        decode_conv1d_weight = None
+        if self._use_aiter_decode:
+            weight = self.conv1d.weight
+            decode_conv1d_weight = torch.empty(
+                3,
+                self.conv_size,
+                self.local_projection_size,
+                dtype=weight.dtype,
+                device=weight.device,
+            )
+            load_shard = weight.weight_loader
+
+            def weight_loader(
+                param: torch.Tensor,
+                loaded_weight: torch.Tensor,
+                loaded_shard_id: int,
+            ) -> None:
+                load_shard(param, loaded_weight, loaded_shard_id)
+                self._copy_decode_conv1d_weight()
+
+            delattr(weight, "weight_loader")
+            set_weight_attrs(weight, {"weight_loader": weight_loader})
+        self.register_buffer(
+            "decode_conv1d_weight", decode_conv1d_weight, persistent=False
+        )
+
+    @torch.no_grad()
+    def _copy_decode_conv1d_weight(self) -> None:
+        decode_weight, weight = self.decode_conv1d_weight, self.conv1d.weight
+        # Meta while a layerwise reload counts and buffers the loads (a copy
+        # here would be counted as loaded elements); its finalize calls
+        # process_weights_after_loading.
+        if decode_weight is None or decode_weight.is_meta or weight.is_meta:
+            return
+        decode_weight.copy_(
+            weight.view(3, self.local_projection_size, self.conv_size).transpose(1, 2)
+        )
+
+    def _register_aiter_conv1d_weight(self) -> None:
+        """Register `aiter_conv1d_weight`, a bf16 copy of the q|k|v conv weight
+        for AITER's HIP prefill conv (None when that conv is not used).
+
+        Like `decode_conv1d_weight`, it is allocated once and refreshed by
+        `process_weights_after_loading` and after every `conv1d.weight` shard
+        load. The conv
+        parameter is fp32, so the layer takes AITER's conv only while the copy
+        is exact, as it is when the checkpoint stores bf16.
+        """
+        aiter_conv1d_weight = None
+        self._aiter_conv1d_exact = False
+        if self._use_aiter_conv1d:
+            weight = self.conv1d.weight
+            aiter_conv1d_weight = torch.empty(
+                weight.size(0),
+                weight.size(-1),
+                dtype=torch.bfloat16,
+                device=weight.device,
+            )
+            load_shard = weight.weight_loader
+
+            def weight_loader(
+                param: torch.Tensor,
+                loaded_weight: torch.Tensor,
+                loaded_shard_id: int,
+            ) -> None:
+                load_shard(param, loaded_weight, loaded_shard_id)
+                self._copy_aiter_conv1d_weight()
+
+            delattr(weight, "weight_loader")
+            set_weight_attrs(weight, {"weight_loader": weight_loader})
+        self.register_buffer(
+            "aiter_conv1d_weight", aiter_conv1d_weight, persistent=False
+        )
+
+    @torch.no_grad()
+    def _copy_aiter_conv1d_weight(self) -> None:
+        """Refresh `aiter_conv1d_weight` and whether it holds the conv weight
+        exactly."""
+        aiter_weight, weight = self.aiter_conv1d_weight, self.conv1d.weight
+        # Meta during a layerwise reload, as in _copy_decode_conv1d_weight.
+        if aiter_weight is None or aiter_weight.is_meta or weight.is_meta:
+            return
+        weight = weight.view(weight.size(0), weight.size(-1))
+        aiter_weight.copy_(weight)
+        with gpu_sync_allowed():
+            self._aiter_conv1d_exact = torch.equal(aiter_weight.float(), weight)
+        if self._aiter_conv1d_exact:
+            logger.info_once("GLM-5.3-Flash KDA prefill conv: AITER HIP.")
 
     def _flashkda_prefill(
         self,
@@ -756,6 +1071,90 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
         return out, final_state
 
+    def _aiter_flashkda_prefill(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        state_indices: torch.Tensor,
+        has_initial_state: torch.Tensor,
+        out: torch.Tensor,
+        query_lens_cpu: list[int] | None,
+        checkpoint: MambaPrefillCheckpointMetadata | None,
+        raw_qkv: torch.Tensor,
+        conv_state: torch.Tensor,
+        recurrent_state: torch.Tensor,
+    ) -> torch.Tensor:
+        """AITER FlashKDA prefill in place on the state pool and `out`. Without
+        native checkpoints, each row runs to its checkpoint, the pool row is
+        exported, then the rest of the row runs."""
+
+        def run(index, cu, lens, rows, has_initial):
+            parts = (q, k, v, g, beta)
+            part_out = out
+            if isinstance(index, slice):
+                parts = tuple(t[:, index] for t in parts)
+                part_out = out[:, index]
+            elif index is not None:
+                parts = tuple(t.index_select(1, index) for t in parts)
+                part_out = torch.empty_like(parts[2])
+            rocm_aiter_ops.kda_flashkda_prefill(
+                q=parts[0],
+                k=parts[1],
+                v=parts[2],
+                g=parts[3],
+                beta=parts[4],
+                A_log=self.A_log.view(-1),
+                dt_bias=self.dt_bias,
+                lower_bound=self.kda_lower_bound,
+                cu_seqlens=cu,
+                state_cache=recurrent_state,
+                state_indices=rows,
+                has_initial_state=has_initial,
+                out=part_out,
+                query_lens_cpu=lens,
+            )
+            if isinstance(index, torch.Tensor):
+                out.index_copy_(1, index, part_out)
+
+        split = (
+            None if checkpoint is None else _aiter_flashkda_split(checkpoint, q.device)
+        )
+        if split is None:
+            run(None, cu_seqlens, query_lens_cpu, state_indices, has_initial_state)
+        else:
+            run(
+                split.head_index,
+                split.head_cu_seqlens,
+                split.head_lens,
+                state_indices,
+                has_initial_state,
+            )
+        if checkpoint is not None:
+            assert self._checkpoint_exporter is not None
+            self._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=raw_qkv,
+                conv_state=conv_state,
+                recurrent_checkpoint=recurrent_state,
+                recurrent_state=recurrent_state,
+                recurrent_rows=state_indices,
+                cu_seqlens=cu_seqlens,
+            )
+        if split is not None:
+            run(
+                split.tail_index,
+                split.tail_cu_seqlens,
+                split.tail_lens,
+                state_indices.index_select(0, split.tail_rows),
+                split.tail_has_initial_state,
+            )
+        return out
+
     def _prefill_conv(
         self,
         qkv: torch.Tensor,
@@ -782,14 +1181,33 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         inputs (the Triton chunk path) copies nothing.
 
         The planar kernel runs only where it pays off (`planar_conv_pays_off`:
-        enough prefill tokens for the decode rows that share the step); the
-        stock kernel is the fallback. In steps with speculative rows the
-        metadata builder folds plain decode rows into the prefill counts, so
-        they weigh as one prefill token each here instead of six; such steps
-        carry few of them.
+        enough prefill tokens for the decode rows that share the step) and
+        AITER's only on steps of `AITER_CONV1D_MIN_TOKENS` tokens (with an
+        exact bf16 weight copy); the stock kernel is the fallback. In steps
+        with speculative rows the metadata builder folds plain decode rows
+        into the prefill counts, so they weigh as one prefill token each here
+        instead of six; such steps carry few of them.
         """
         assert attn_metadata.non_spec_query_start_loc is not None
         assert attn_metadata.has_initial_state is not None
+        if (
+            self._aiter_conv1d_exact
+            and qkv.shape[0] >= AITER_CONV1D_MIN_TOKENS
+            and qkv.dtype == torch.bfloat16
+            and AITER_CONV1D_BLOCK_M in (attn_metadata.nums_dict or {})
+        ):
+            return rocm_aiter_ops.causal_conv1d_prefill_split_qkv(
+                qkv.transpose(0, 1),
+                self.aiter_conv1d_weight,
+                None,
+                conv_state,
+                attn_metadata.non_spec_query_start_loc,
+                self.local_projection_size,
+                self.local_projection_size,
+                cache_indices=cache_indices,
+                has_initial_state=attn_metadata.has_initial_state,
+                metadata=attn_metadata,
+            )
         if self.kda_prefill_conv == "planar" and planar_conv_pays_off(
             attn_metadata.num_prefill_tokens,
             attn_metadata.num_decodes,
@@ -844,10 +1262,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
+        if self._gate_b_weight is None:
+            g1 = self.f_b_proj(f_a)[0]
+            g_proj_states = self.g_b_proj(g_a)[0]
+        else:
+            gate_a = projected[:, -2 * self.head_dim :].unflatten(1, (2, self.head_dim))
+            g1, g_proj_states = torch.bmm(
+                gate_a.transpose(0, 1), self._gate_b_weight.transpose(1, 2)
+            )
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
 
-        g_proj_states = self.g_b_proj(g_a)[0]
         # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
         g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
@@ -872,16 +1296,27 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     @property
     def _norm_in_forward(self) -> bool:
-        """FlashInfer's fused decode applies o_norm itself, so with it
-        `_forward` returns normed output for every step type: a breakable CUDA
-        graph replays the code after `_forward` as captured, whatever the live
-        step."""
-        return self.kda_decode_backend == "flashinfer"
+        """FlashInfer's and AITER's fused decode apply o_norm themselves, so with
+        either `_forward` returns normed output for every step type: a breakable
+        CUDA graph replays the code after `_forward` as captured, whatever the
+        live step."""
+        return self.kda_decode_backend == "flashinfer" or self._use_aiter_decode
 
     def process_weights_after_loading(self) -> None:
-        """Build FlashInfer's conv and norm weights from the loaded weights;
-        reloads refill them in place."""
-        if not self._norm_in_forward:
+        """Refill AITER's decode and prefill conv weights, stack the f_b and g_b
+        weights and build FlashInfer's conv and norm weights from the loaded
+        weights; reloads refill them in place."""
+        # Copy even where the weights are already processed: a kernel-format
+        # in-place reload writes the parameters directly and runs this hook.
+        self._copy_decode_conv1d_weight()
+        self._copy_aiter_conv1d_weight()
+        if self._batch_gate_b:
+            refill_derived(
+                self,
+                "_gate_b_weight",
+                torch.stack((self.f_b_proj.weight, self.g_b_proj.weight)),
+            )
+        if self.kda_decode_backend != "flashinfer":
             return
         conv_weight = self.conv1d.weight.view(
             3, self.local_projection_size, self.conv_size
@@ -1103,16 +1538,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         core_attn_out: torch.Tensor,
         g2: torch.Tensor,
     ) -> None:
+        """With `_norm_in_forward`, also applies the gated RMSNorm `forward` skips."""
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
-        if attn_metadata_raw is None:
-            return
-
-        assert isinstance(attn_metadata_raw, dict)
-        attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
+        attn_metadata_narrowed = None
+        if attn_metadata_raw is not None:
+            assert isinstance(attn_metadata_raw, dict)
+            attn_metadata_narrowed = attn_metadata_raw.get(self.prefix)
         if attn_metadata_narrowed is None:
-            # Profile/warmup dummy runs may omit mamba-family metadata.
+            # Profile/warmup dummy runs may omit mamba-family metadata. They
+            # still norm, as forward does for other layers, so the profiled
+            # memory matches a real step.
+            if self._use_aiter_decode:
+                core_attn_out.copy_(self.o_norm(core_attn_out, g2))
             return
         assert isinstance(attn_metadata_narrowed, GDNAttentionMetadata)
         has_initial_state = attn_metadata_narrowed.has_initial_state
@@ -1166,6 +1605,36 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             recurrent_state,
         )
         if num_fused_decodes and attn_metadata_narrowed.num_prefills == 0:
+            return
+
+        num_decodes = attn_metadata_narrowed.num_decodes
+        if (
+            self._use_aiter_decode
+            and attn_metadata_narrowed.num_prefills == 0
+            and num_decodes > 0
+        ):
+            # One launch for the conv update, recurrence and gated RMSNorm
+            # (_use_aiter_decode implies no spec decode). The [N, 1] indices: the
+            # block-table column can be strided, which the flat form rejects.
+            assert non_spec_state_indices_tensor is not None
+            assert self.decode_conv1d_weight is not None
+            state_indices = non_spec_state_indices_tensor[:num_decodes].unsqueeze(1)
+            rocm_aiter_ops.kda_fused_recurrent_packed_decode(
+                mixed_qkv=qkv_proj_states[:num_decodes],
+                g=g1[0, :num_decodes],
+                beta=beta[0, :num_decodes],
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                lower_bound=lower_bound,
+                initial_state=recurrent_state,
+                ssm_state_indices=state_indices,
+                conv_state=conv_state,
+                conv_weight=self.decode_conv1d_weight,
+                out_gate=g2[:num_decodes],
+                norm_weight=self.o_norm.weight,
+                norm_eps=self.o_norm.eps,
+                out=core_attn_out[0, :num_decodes],
+            )
             return
 
         # Split projections / gating into spec (draft-verify) and non-spec token
@@ -1302,9 +1771,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         # --- core attention: non-spec path (prefill or plain decode) ---
         core_attn_out_non_spec = None
-        # Only the plain-decode recurrent kernel can write straight into the
-        # layer output buffer; the chunked prefill kernel cannot, so this
-        # stays None there and the merge copy below runs as before.
+        # The plain-decode recurrent kernel and the FlashKDA prefill kernels (steps
+        # without spec tokens) write straight into the layer output buffer; the
+        # Triton chunk path cannot, so this stays None there and the merge copy
+        # below runs as before.
         ns_out = None
         if attn_metadata_narrowed.num_prefills > 0:
             assert q_ns is not None and k_ns is not None and v_ns is not None
@@ -1322,7 +1792,84 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 # layer output (dense token order, no merge copy); a step with
                 # spec-decode tokens gets its own buffer, scattered below.
                 ns_out = core_attn_out[:, num_fused_decodes:num_actual_tokens]
-            if self.kda_prefill_backend == "flashinfer":
+            if _aiter_flashkda_runs_prefill(
+                self.kda_prefill_backend, attn_metadata_narrowed
+            ):
+                # AITER reads and updates the paged recurrent state in place, so
+                # there is no gather or scatter. It writes straight into the
+                # layer output (ns_out above), or into its own buffer in a step
+                # with spec tokens.
+                aiter_cu_seqlens = prefill_query_start_loc
+                aiter_state_indices = prefill_state_indices
+                aiter_has_initial_state = prefill_has_initial_state
+                aiter_query_lens = attn_metadata_narrowed.non_spec_query_lens_cpu
+                nd_tok = 0
+                if (
+                    attn_metadata_narrowed.num_decodes > 0
+                    and num_fused_decodes == 0
+                    and attn_metadata_narrowed.checkpoint is None
+                ):
+                    # Decodes lead the batch. FlashKDA counts each one as a
+                    # sequence when it sizes its segments, so they take the
+                    # recurrent kernel and only the prefill rows go to AITER. A
+                    # checkpoint's rows cover every request, so a step with one
+                    # keeps its decodes in the prefill.
+                    num_decodes = attn_metadata_narrowed.num_decodes
+                    nd_tok = attn_metadata_narrowed.num_decode_tokens
+                    assert ns_out is not None
+                    assert non_spec_query_start_loc is not None
+                    assert non_spec_state_indices_tensor is not None
+                    aiter_cu_seqlens = attn_metadata_narrowed.prefill_query_start_loc
+                    aiter_state_indices = attn_metadata_narrowed.prefill_state_indices
+                    aiter_has_initial_state = (
+                        attn_metadata_narrowed.prefill_has_initial_state
+                    )
+                    assert aiter_cu_seqlens is not None
+                    assert aiter_state_indices is not None
+                    assert aiter_has_initial_state is not None
+                    if aiter_query_lens is not None:
+                        # One entry per row of aiter_cu_seqlens.
+                        aiter_query_lens = aiter_query_lens[num_decodes:]
+                    fused_recurrent_kda(
+                        q=q_p[:, :nd_tok],
+                        k=k_p[:, :nd_tok],
+                        v=v_p[:, :nd_tok],
+                        g=g1_ns[:, :nd_tok],
+                        beta=beta_ns[:, :nd_tok],
+                        initial_state=recurrent_state,
+                        use_qk_l2norm_in_kernel=True,
+                        cu_seqlens=non_spec_query_start_loc[: num_decodes + 1],
+                        ssm_state_indices=non_spec_state_indices_tensor[:num_decodes],
+                        out=ns_out[:, :nd_tok],
+                        sigmoid_beta=True,
+                        a_log=self.A_log,
+                        g_bias=self.dt_bias,
+                        compute_gate=True,
+                        lower_bound=lower_bound,
+                    )
+                aiter_out = self._aiter_flashkda_prefill(
+                    q=q_p[:, nd_tok:],
+                    k=k_p[:, nd_tok:],
+                    v=v_p[:, nd_tok:],
+                    g=g1_ns[:, nd_tok:],
+                    beta=beta_ns[:, nd_tok:],
+                    cu_seqlens=aiter_cu_seqlens,
+                    state_indices=aiter_state_indices,
+                    has_initial_state=aiter_has_initial_state,
+                    out=(
+                        ns_out[:, nd_tok:]
+                        if ns_out is not None
+                        else v_p.new_empty(v_p.shape)
+                    ),
+                    query_lens_cpu=aiter_query_lens,
+                    checkpoint=attn_metadata_narrowed.checkpoint,
+                    raw_qkv=raw_qkv_ns,
+                    conv_state=conv_state,
+                    recurrent_state=recurrent_state,
+                )
+                # With the decodes, ns_out holds the whole non-spec output.
+                core_attn_out_non_spec = aiter_out if ns_out is None else ns_out
+            elif self.kda_prefill_backend == "flashinfer":
                 # In place on the state pool: no gather / scatter.
                 core_attn_out_non_spec = self._flashinfer_prefill(
                     q=q_p,
