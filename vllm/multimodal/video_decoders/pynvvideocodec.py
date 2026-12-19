@@ -592,6 +592,9 @@ class PyNvVideoCodecVideoBackendMixin:
                         start : start + PYNVVIDEOCODEC_DECODE_BATCH_SIZE
                     ]
                     invalid_video = False
+                    # A failed decode sets `decoder = None` but always raises
+                    # below, so it is never None at the top of an iteration.
+                    assert decoder is not None
                     try:
                         decoded_frames = decoder.get_batch_frames_by_index(
                             chunk_indices

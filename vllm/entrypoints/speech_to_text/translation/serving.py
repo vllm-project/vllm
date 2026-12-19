@@ -17,7 +17,6 @@ from .protocol import (
     TranslationResponse,
     TranslationResponseStreamChoice,
     TranslationResponseVerbose,
-    TranslationStreamResponse,
 )
 
 
@@ -87,7 +86,6 @@ class OpenAIServingTranslation(SpeechToTextBaseServing):
             audio_duration_s=audio_duration_s,
             chunk_object_type="translation.chunk",
             response_stream_choice_class=TranslationResponseStreamChoice,
-            stream_response_class=TranslationStreamResponse,
             separator=separator,
         )
         async for chunk in generator:

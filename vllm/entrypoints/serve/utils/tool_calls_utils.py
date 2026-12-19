@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TypeVar
+from typing import TypeVar, cast
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, FunctionCall
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -28,7 +28,7 @@ def maybe_filter_parallel_tool_calls(
         return item
 
     if isinstance(item, list):
-        return item[:1]
+        return cast(_ToolCallsContainerT, item[:1])
 
     delta = item.delta if isinstance(item, ChatCompletionResponseStreamChoice) else item
     if delta.tool_calls:

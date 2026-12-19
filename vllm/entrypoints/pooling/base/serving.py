@@ -16,7 +16,7 @@ from vllm.config import VllmConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.serving import BaseServing
-from vllm.entrypoints.serve.engine.types import AnyRequest
+from vllm.entrypoints.serve.engine.types import ModelRequest
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError
 from vllm.lora.request import LoRARequest
@@ -263,7 +263,7 @@ class PoolingBaseServing(ABC, BaseServing):
 
     async def _check_model(
         self,
-        request: AnyRequest | AnyPoolingRequest,
+        request: ModelRequest,
     ) -> ErrorResponse | None:
         if self._is_model_supported(request.model):
             return None

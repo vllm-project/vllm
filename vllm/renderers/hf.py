@@ -644,10 +644,10 @@ def _convert_developer_to_system(
     converted: list[ConversationMessage] = []
     for msg in conversation:
         if msg["role"] == "developer":
-            new_msg = dict(msg)
+            new_msg = cast(ConversationMessage, dict(msg))
             new_msg["role"] = "system"
             new_msg.pop("tools", None)
-            converted.append(new_msg)  # type: ignore[arg-type]
+            converted.append(new_msg)
         else:
             converted.append(msg)
     return converted

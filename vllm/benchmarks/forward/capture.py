@@ -77,6 +77,9 @@ class ForwardBench:
     lazy init. The second ("capture") captures, validates and times the graph.
     """
 
+    # Set by the `prepare_inputs` wrapper in `run()` before `_forward` runs.
+    _input_batch: InputBatch
+
     def __init__(
         self,
         runner: Any,

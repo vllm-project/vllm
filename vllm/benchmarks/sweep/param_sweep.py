@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
+from collections.abc import Mapping
 
 
 class ParameterSweep(list["ParameterSweepItem"]):
@@ -61,8 +62,8 @@ class ParameterSweepItem(dict[str, object]):
 
         return cls(record)
 
-    def __or__(self, other: dict[str, object], /) -> "ParameterSweepItem":  # type: ignore[override]
-        return ParameterSweepItem(super().__or__(other))
+    def __or__(self, other: Mapping[str, object], /) -> "ParameterSweepItem":
+        return ParameterSweepItem({**self, **other})
 
     @property
     def name(self) -> str:

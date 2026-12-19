@@ -120,7 +120,7 @@ def summarize(events: list[dict], replays: int, skip: int) -> dict[str, Any]:
             k["calls"] += 1
             k["example"] = k["example"] or e["name"][:300]
     total = sum(k["total_us"] for k in kernels.values())
-    rows = [
+    rows: list[dict[str, Any]] = [
         {
             "name": name,
             "us": round(k["total_us"] / replays, 2),

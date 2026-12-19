@@ -265,7 +265,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                     "all tools cannot be deferred."
                 )
             if listed:
-                system = next(
+                system: dict[str, Any] | None = next(
                     (
                         m
                         for m in conversation
