@@ -66,7 +66,8 @@ class OutlinesBackend(StructuredOutputBackend):
         elif request_type == StructuredOutputOptions.REGEX:
             regex = grammar_spec
         elif request_type == StructuredOutputOptions.CHOICE:
-            choices = json.loads(grammar_spec)
+            # Longest first: outlines_core drops a choice listed after its own prefix.
+            choices = sorted(json.loads(grammar_spec), key=len, reverse=True)
             choices = [regex_escape(c) for c in choices]
             regex = "(" + "|".join(choices) + ")"
         else:
