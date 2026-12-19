@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
+
 import pytest
 import torch
 from torch import nn
@@ -111,10 +113,14 @@ def _layer(quant_method=None, **shapes) -> nn.Module:
     return layer
 
 
-def _track(model: nn.Module, loaded: set[str], quantized: bool) -> str:
+def _track(
+    model: nn.Module, loaded: set[str], quantized: bool, strict: bool = True
+) -> str:
     loader = DefaultModelLoader(LoadConfig())
     try:
-        loader.track_weights_loading(model, set(loaded), quantized=quantized)
+        loader.track_weights_loading(
+            model, set(loaded), quantized=quantized, strict=strict
+        )
     except ValueError as e:
         return str(e)
     return ""
@@ -138,8 +144,25 @@ def test_weights_track_reports_missing_quantized_weights():
     assert not any(n in error for n in ("gptq", "fbgemm", "attn", "online"))
 
 
-def test_weights_track_keeps_unquantized_models_unchanged():
-    # The check is on by default here, so unquantized layers stay exempt.
+def test_weights_track_reports_missing_unquantized_linear_weight():
+    model = nn.Module()
+    model.proj = _layer(UnquantizedLinearMethod(), weight=(2, 4), bias=(4,))
+    error = _track(model, {"proj.bias"}, quantized=False, strict=True)
+    assert "proj.weight" in error
+    assert "proj.bias" not in error
+
+
+def test_weights_track_warns_for_missing_unquantized_weight(caplog):
+    caplog.set_level(logging.WARNING)
+    model = nn.Module()
+    model.proj = _layer(UnquantizedLinearMethod(), weight=(2, 4), bias=(4,))
+    assert _track(model, {"proj.bias"}, quantized=False, strict=False) == ""
+    assert "proj.weight" in caplog.text
+    assert "enable_weights_track=True" in caplog.text
+
+
+def test_weights_track_keeps_postprocess_params_exempt():
+    # Methods that cannot map every parameter to a checkpoint remain exempt.
     model = nn.Module()
     model.score = _layer(_QuantMethod(), weight=(2, 4))
     model.norm = _layer(weight=(4,))
