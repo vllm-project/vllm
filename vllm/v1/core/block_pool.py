@@ -37,6 +37,15 @@ logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
 
 
+class CachedPrefix:
+    """Snapshot of one dense prefix, independent of both mutable input lists."""
+
+    def __init__(self, hashes: list[BlockHash], blocks: list[KVCacheBlock]):
+        self.hashes = hashes[: len(blocks)]
+        self.blocks = blocks.copy()
+        self.block_ids = {b.block_id for b in blocks}
+
+
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
     one or more cached blocks of the pool.
@@ -64,6 +73,8 @@ class BlockHashToBlockMap:
         # All block ids, in insertion order, of keys cached by several blocks.
         # Kept apart so that `_cache` holds no containers.
         self._dup_ids: dict[BlockHashWithGroupId, dict[int, None]] = {}
+        # Inserts preserve the first block per key. A removal may change it.
+        self.last_prefix: CachedPrefix | None = None
 
     def get_one_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """Gets any block with the given block hash key."""
@@ -85,6 +96,8 @@ class BlockHashToBlockMap:
 
     def pop(self, key: BlockHashWithGroupId, block_id: int) -> KVCacheBlock | None:
         """Pops block_id from the blocks cached under key, if it is there."""
+        if self.last_prefix is not None and block_id in self.last_prefix.block_ids:
+            self.last_prefix = None
         dup_ids = self._dup_ids.get(key)
         if dup_ids is None:
             if self._cache.get(key) != block_id:
@@ -103,6 +116,7 @@ class BlockHashToBlockMap:
 
     def clear(self) -> None:
         self._cache.clear()
+        self.last_prefix = None
         self._dup_ids.clear()
 
 

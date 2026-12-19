@@ -4358,6 +4358,34 @@ def test_prefill_not_enough_free_blocks_with_computed_blocks():
     assert {block.ref_cnt for block in block_part1[3:]} == {0}
 
 
+def test_shared_prefix_lookup_tracks_growth_and_eviction():
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 10), max_model_len=128, hash_block_size=16
+    )
+    common = list(range(48))
+    seed = make_request("seed", common, 16, sha256)
+    assert manager.allocate_slots(seed, 48) is not None
+    manager.free(seed)
+
+    first = make_request("first", common + [1] * 17, 16, sha256)
+    sibling = make_request("sibling", common + [2] * 17, 16, sha256)
+    assert manager.get_num_cached_tokens(first) == 48
+    assert manager.get_num_cached_tokens(sibling) == 48
+    blocks, hit, _ = manager.get_computed_blocks(sibling)
+    assert hit == 48 and blocks.get_block_ids() == ([1, 2, 3],)
+    assert manager.allocate_slots(sibling, 17, hit, blocks) is not None
+    manager.free(sibling)
+
+    # A previous miss can become a hit, even when the prefix hasn't changed.
+    assert manager.get_num_cached_tokens(first) == 48
+    assert manager.get_num_cached_tokens(sibling) == 64
+    manager.evict_blocks({2})
+    assert manager.get_num_cached_tokens(sibling) == 16
+    assert manager.get_num_cached_tokens(first) == 16
+    assert manager.reset_prefix_cache()
+    assert manager.get_num_cached_tokens(sibling) == 0
+
+
 def test_reset_prefix_cache():
     block_size = 16
     manager = make_kv_cache_manager(
