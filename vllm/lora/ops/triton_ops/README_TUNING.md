@@ -58,3 +58,12 @@ The `gpu_name` can be automatically detected by calling `torch.cuda.get_device_n
 
 Optimal kernel configuration files are saved as JSON files with the structure `config_data[max_loras][num_slices][m][k][n][i]`,
 where `i` is an optional dimension in the `fused_moe_lora` configuration, representing the intermediate size of the MoE layer.
+
+### Default Configs
+
+Without tuned files, the dense shrink / expand kernels use a built-in
+default. For a max LoRA rank <= 16 (`--max-lora-rank`, 16 by default) on
+SM90, SM100 and SM103 that default is a formula fitted to tuned H100 tables
+and checked on H100 and B200 (`get_lora_op_configs` in `utils.py`);
+larger ranks and other GPUs use fixed tiles. Files in
+`VLLM_TUNED_CONFIG_FOLDER` replace this default for the ops they cover.

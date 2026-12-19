@@ -280,6 +280,11 @@ def _lora_expand_fp8(
     BLOCK_M = kernel_config["block_m"]
     BLOCK_N = kernel_config["block_n"]
     BLOCK_K = kernel_config["block_k"]
+    if use_fp8_w8a8:
+        # FP8 tl.dot needs K >= 32. This also covers entries of the BF16 expand
+        # tuned file, which this op shares; with a smaller K they cannot compile.
+        assert BLOCK_K is not None
+        BLOCK_K = max(32, BLOCK_K)
     NUM_WARPS = kernel_config["num_warps"]
     NUM_CTAS = kernel_config.get("num_ctas", 1)
     NUM_STAGES = kernel_config["num_stages"]
