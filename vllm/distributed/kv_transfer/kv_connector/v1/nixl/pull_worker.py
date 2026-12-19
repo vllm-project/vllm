@@ -390,8 +390,11 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Read every stage of the remote rank; each holds a slice of the
             # layers when the remote is pipeline-parallel.
             for stage in stages.values():
+                tail_bucket = self._select_attention_tail(
+                    stage, rank, meta, local_ids, remote_ids, remote_group_ids
+                )
                 local_block_descs_ids, remote_block_descs_ids = self._compute_desc_ids(
-                    stage, rank, local_ids, remote_ids
+                    stage, rank, local_ids, remote_ids, tail_bucket
                 )
                 # Once a read routes the request to failure reporting, the
                 # scheduler may free and reuse its blocks, so no sibling READs
@@ -435,6 +438,45 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_agent_name=agent,
                 )
                 self.xfer_stats.record_failed_notification()
+
+    def _select_attention_tail(
+        self,
+        stage: _RemoteStage,
+        rank: int,
+        meta: ReqMeta,
+        local_ids: BlockIds,
+        remote_ids: BlockIds,
+        remote_groups: list[int],
+    ) -> int:
+        """Select prepared short ranges for a completely uncached single page."""
+        buckets = stage.tail_desc_starts.get(rank)
+        if not buckets or not meta.awaiting_kvs or meta.remote is None:
+            return 0
+        tokens = meta.remote.num_tokens
+        if not isinstance(tokens, int) or not 0 < tokens < self.block_size:
+            return 0
+        bucket = next((size for size in sorted(buckets) if size >= tokens), 0)
+        if not bucket:
+            return 0
+        tails = []
+        for group, layers in stage.tail_layers.get(rank, {}).items():
+            full_group = self.kv_cache_config.transfer_group_ids[group]
+            if (
+                full_group >= len(meta.local_num_computed_blocks)
+                or meta.local_num_computed_blocks[full_group] != 0
+                or not local_ids
+                or len(local_ids[group]) != 1
+                or len(remote_ids[group]) != 1
+                or local_ids[group][0] <= 0
+                or remote_ids[group][0] <= 0
+                or remote_ids[group] != meta.remote.block_ids[remote_groups[group]]
+            ):
+                return 0
+            tails.extend((layer, local_ids[group][0], tokens) for layer in layers)
+        if not tails:
+            return 0
+        meta.attention_tails_to_zero.extend(tails)
+        return bucket
 
     def _read_blocks(
         self,
