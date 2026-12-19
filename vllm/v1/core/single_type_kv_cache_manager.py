@@ -299,10 +299,6 @@ class SingleTypeKVCacheManager(ABC):
             new_computed_blocks, num_local_computed_tokens
         ) and self.block_pool.is_block_unmaterialized(new_computed_blocks[-1])
 
-    def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int | None:
-        """Return a reservation, or None to use the allocation-based admission check."""
-        return None
-
     def num_exclusive_suffix_blocks_shared(
         self, request_id: str, shared_block_ids: set[int]
     ) -> int:
