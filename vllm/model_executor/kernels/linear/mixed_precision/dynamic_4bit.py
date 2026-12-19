@@ -107,10 +107,16 @@ class Dynamic4bitLinearKernel(MPLinearKernel):
             scales = scales.to(torch.bfloat16)
 
         # Repack weights as per kernel requirement
+        # The KleidiAI pack op reads bias as float32 for both channel-wise and
+        # group-wise weights; a bf16 bias would be reinterpreted as garbage.
+        bias = getattr(layer, "bias", None)
+        if bias is not None:
+            bias = bias.to(torch.float32)
+
         w = torch.ops.aten._dyn_quant_pack_4bit_weight(
             uint8_packed,
             scales,
-            layer.bias,
+            bias,
             block_size,
             c.partition_weight_shape[0],
             c.partition_weight_shape[1],
