@@ -7,6 +7,8 @@ triggered through the dev `/collective_rpc` endpoint, which only forwards
 strings.
 """
 
+from pathlib import Path
+from threading import Event
 from typing import Any
 
 import torch
@@ -62,6 +64,15 @@ class FaultInjectionWorkerExtension:
             _launch_illegal_memory_access()
 
         handle = self.model_runner.get_model().register_forward_hook(hook)
+
+    def fault_block_next_forward(self, entered_path: str) -> None:
+        """Block a forward pass until the test tears down the server."""
+
+        def hook(*_):
+            Path(entered_path).touch()
+            Event().wait()
+
+        self.model_runner.get_model().register_forward_pre_hook(hook)
 
     def fault_raise_on_next_forward_on_worker(self, worker_rank: str) -> None:
         """Raise a Python error after the next forward pass on one worker.
