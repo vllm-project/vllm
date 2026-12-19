@@ -2,12 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+from bisect import bisect_right
+from typing import NamedTuple
 
 DynamicSDSchedule = list[tuple[int, int, int]]
 DynamicKVSchedule = list[tuple[float, float, int]]
 
-# 0.1% occupancy granularity (indices 0..1000) for O(1) scheduler lookups.
-KV_USAGE_LOOKUP_RESOLUTION = 1000
+
+class DynamicKVScheduleLookup(NamedTuple):
+    """Exact KV-usage transition points and their active K caps."""
+
+    starts: tuple[float, ...]
+    caps: tuple[int, ...]
 
 
 def validate_and_normalize_dynamic_sd_schedule(
@@ -237,44 +243,36 @@ def validate_and_normalize_dynamic_kv_schedule(
 def build_dynamic_kv_schedule_lookup(
     num_speculative_tokens_per_kv_usage: object,
     vllm_num_speculative_tokens: int,
-    *,
-    resolution: int = KV_USAGE_LOOKUP_RESOLUTION,
-) -> list[int]:
-    """Expand a KV-usage schedule into a dense O(1) lookup table.
+) -> DynamicKVScheduleLookup:
+    """Compile a KV-usage schedule into exact sorted boundaries for lookup.
 
-    The returned list has `resolution + 1` entries covering `[0.0, 1.0]` at
-    `1 / resolution` granularity (0.1% by default). Gaps and any tail past the
-    final configured `usage_end` carry forward the preceding K value.
+    Each configured cap remains active across gaps and past the final
+    `usage_end` until the next range starts. At a shared start boundary, the
+    later entry takes effect.
     """
     if vllm_num_speculative_tokens <= 0:
         raise ValueError("vllm_num_speculative_tokens must be > 0.")
-    if resolution <= 0:
-        raise ValueError("resolution must be > 0.")
 
     parsed_schedule = validate_and_normalize_dynamic_kv_schedule(
         num_speculative_tokens_per_kv_usage
     )
 
-    # Each cap applies until the next range starts, including any gap.
-    end = resolution + 1
-    dense_schedule = [0] * end
-    for usage_start, _, k in reversed(parsed_schedule):
-        start = round(usage_start * resolution)
+    starts: list[float] = []
+    caps: list[int] = []
+    for usage_start, _, k in parsed_schedule:
         cap = min(vllm_num_speculative_tokens, k)
-        dense_schedule[start:end] = [cap] * (end - start)
-        end = start
-    return dense_schedule
+        if starts and usage_start == starts[-1]:
+            caps[-1] = cap
+        else:
+            starts.append(usage_start)
+            caps.append(cap)
+    return DynamicKVScheduleLookup(starts=tuple(starts), caps=tuple(caps))
 
 
-def lookup_dynamic_kv_k(kv_lookup: list[int], kv_usage: float) -> int:
-    """Look up the dynamic K cap for `kv_usage` in `[0.0, 1.0]` in O(1)."""
-    max_idx = len(kv_lookup) - 1
-    idx = int(kv_usage * max_idx + 1e-9)
-    if idx < 0:
-        idx = 0
-    elif idx > max_idx:
-        idx = max_idx
-    return kv_lookup[idx]
+def lookup_dynamic_kv_k(kv_lookup: DynamicKVScheduleLookup, kv_usage: float) -> int:
+    """Look up the dynamic K cap for `kv_usage` using exact boundaries."""
+    idx = max(0, bisect_right(kv_lookup.starts, kv_usage) - 1)
+    return kv_lookup.caps[idx]
 
 
 def get_dynamic_sd_k_to_max_batch_size(
@@ -305,7 +303,7 @@ def get_dynamic_sd_k_to_max_batch_size(
             build_dynamic_kv_schedule_lookup(
                 num_speculative_tokens_per_kv_usage,
                 vllm_num_speculative_tokens=vllm_num_speculative_tokens,
-            )
+            ).caps
         )
     else:
         kv_caps = {vllm_num_speculative_tokens}

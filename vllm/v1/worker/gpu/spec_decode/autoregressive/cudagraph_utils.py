@@ -79,7 +79,7 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                     build_dynamic_kv_schedule_lookup(
                         speculative_config.num_speculative_tokens_per_kv_usage,
                         vllm_num_speculative_tokens=max_k,
-                    )
+                    ).caps
                 )
             else:
                 kv_caps = {max_k}

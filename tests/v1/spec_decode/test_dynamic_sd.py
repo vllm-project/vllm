@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Regression tests for Dynamic SD batch-size and KV-cache schedules."""
 
+import math
+
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
@@ -288,6 +290,35 @@ def test_dynamic_kv_schedule_lookup_boundaries_and_carry_forward():
 
 
 @pytest.mark.parametrize(
+    "boundary,usage,expected_k",
+    [
+        (0.6875, math.nextafter(11 / 16, 0.0), 4),
+        (0.6875, 11 / 16, 0),
+        (0.3125, 0.312, 4),
+        (0.3125, math.nextafter(0.3125, 0.0), 4),
+        (0.3125, 0.3125, 0),
+    ],
+)
+def test_dynamic_kv_schedule_preserves_exact_off_grid_boundaries(
+    boundary, usage, expected_k
+):
+    kv_lookup = build_dynamic_kv_schedule_lookup(
+        [(0.0, boundary, 4), (boundary, 1.0, 0)],
+        vllm_num_speculative_tokens=4,
+    )
+    assert lookup_dynamic_kv_k(kv_lookup, usage) == expected_k
+
+
+def test_dynamic_kv_schedule_excludes_shadowed_caps():
+    kv_lookup = build_dynamic_kv_schedule_lookup(
+        [(0.0, 0.5, 4), (0.5, 0.5, 2), (0.5, 1.0, 0)],
+        vllm_num_speculative_tokens=4,
+    )
+    assert lookup_dynamic_kv_k(kv_lookup, 0.5) == 0
+    assert kv_lookup.caps == (4, 0)
+
+
+@pytest.mark.parametrize(
     "schedule,error",
     [
         (None, "is required"),
@@ -352,6 +383,23 @@ def test_scheduler_scales_k_by_live_kv_cache_usage():
         output = _add_requests_and_schedule(scheduler, num_requests, num_tokens=32)
         assert len(output.num_scheduled_tokens) == num_requests
         assert output.num_spec_tokens_to_schedule == expected_k
+
+
+@pytest.mark.parametrize("num_requests,expected_k", [(10, 4), (11, 0)])
+def test_scheduler_switches_at_exact_eleven_sixteenths_kv_usage(
+    num_requests, expected_k
+):
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=1024,
+        num_blocks=17,
+        block_size=16,
+        num_speculative_tokens=4,
+        num_speculative_tokens_per_kv_usage=[(0.0, 0.6875, 4), (0.6875, 1.0, 0)],
+    )
+    output = _add_requests_and_schedule(scheduler, num_requests, num_tokens=16)
+    assert scheduler.kv_cache_manager.usage == num_requests / 16
+    assert output.num_spec_tokens_to_schedule == expected_k
 
 
 @pytest.mark.parametrize(

@@ -94,6 +94,7 @@ from vllm.v1.metrics.stats import (
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import (
+    DynamicKVScheduleLookup,
     build_dynamic_kv_schedule_lookup,
     build_dynamic_sd_schedule_lookup,
     lookup_dynamic_kv_k,
@@ -386,7 +387,7 @@ class Scheduler(SchedulerInterface):
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
             )
-        self.dynamic_sd_kv_lookup: list[int] | None = None
+        self.dynamic_sd_kv_lookup: DynamicKVScheduleLookup | None = None
         if (
             speculative_config is not None
             and speculative_config.num_speculative_tokens_per_kv_usage is not None
