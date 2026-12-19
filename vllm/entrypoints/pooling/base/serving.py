@@ -168,9 +168,7 @@ class PoolingBaseServing(ABC, BaseServing):
                 raise
             return
 
-        ctx.engine_inputs = await asyncio.gather(
-            *(io_processor.render_async(request, budgets) for request in requests)
-        )
+        ctx.engine_inputs = await io_processor.render_online(requests, budgets)
 
     @torch.inference_mode()
     def _postprocessing(
