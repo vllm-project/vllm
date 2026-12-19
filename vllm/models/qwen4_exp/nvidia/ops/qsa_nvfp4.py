@@ -284,6 +284,7 @@ def build_qsa_nvfp4_primts_metadata(
     workspace_buffer: torch.Tensor,
     num_tokens: int | None = None,
     cache_group: tuple[str, ...] = (),
+    device_ragged: bool = False,
 ) -> QSAPrimTSMetadata:
     from flashinfer.attention.prims_ts import (
         decode as primts_decode,
@@ -328,7 +329,9 @@ def build_qsa_nvfp4_primts_metadata(
                 kv_block_size=compress_ratio,
             )
     # Empty requests and padded rows do not have request-aligned query groups.
-    if rows != query_offsets[-1] or not lengths or min(lengths) == 0:
+    # Neither do device-trimmed rows (adaptive verification): the host offsets
+    # are only upper bounds, so route each row by its own token_to_req.
+    if device_ragged or rows != query_offsets[-1] or not lengths or min(lengths) == 0:
         group = 1
     offsets = (
         tuple(

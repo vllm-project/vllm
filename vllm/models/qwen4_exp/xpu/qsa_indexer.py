@@ -295,7 +295,7 @@ class QSAIndexer(nn.Module):
             raise ValueError("QSA selection output has an invalid shape")
 
         num_decode_tokens = compressed_metadata.num_decode_tokens
-        decode_query_len = compressed_metadata.decode_query_len
+        decode_query_len = compressed_metadata.max_decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
         block_indices = out
         # Decode requests occupy the leading rows and share one query length.

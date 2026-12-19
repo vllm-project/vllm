@@ -53,6 +53,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -60,6 +61,7 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
+    KVCacheSpec,
     SparseCacheRole,
     get_kv_quant_mode,
 )
@@ -196,6 +198,14 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
     supports_update_block_table = True
     supports_draft_decode_metadata_update = True
 
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> int | None:
+        # Decode rows find their request through the indexer's token_to_req.
+        del kv_cache_spec
+        return max_decode_query_len(vllm_config)
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -230,6 +240,10 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self.num_heads = num_heads
         self.block_topk = block_topk
         self.max_decode_query_len = 1 + vllm_config.num_speculative_tokens
+        spec_config = vllm_config.speculative_config
+        self.device_ragged = bool(
+            spec_config is not None and spec_config.enable_adaptive_verification
+        )
         if self.is_nvfp4:
             if not current_platform.is_device_capability_family(100):
                 return
@@ -321,6 +335,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
                 self.prefill_plan_limit,
                 num_tokens=cm.num_actual_tokens,
                 cache_group=tuple(self.layer_names),
+                device_ragged=self.device_ragged,
                 workspace_buffer=current_workspace_manager().get_persistent(
                     "qsa_nvfp4_primts_workspace",
                     (self._primts_ws_bytes,),
