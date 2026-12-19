@@ -3,6 +3,7 @@
 """Integration tests for shutdown behavior, timeout, and signal handling."""
 
 import asyncio
+import os
 import signal
 import subprocess
 import sys
@@ -14,9 +15,12 @@ import httpx
 import openai
 import psutil
 import pytest
+from fastapi import Request
 from prometheus_client.parser import text_string_to_metric_families
 
-from tests.utils import RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer, find_server_process
+from vllm import envs
+from vllm.entrypoints.serve.instrumentator.health import health
 from vllm.utils.network_utils import get_open_port
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -258,6 +262,64 @@ async def test_shutdown_on_engine_failure(tmp_path: Path):
     assert return_code is not None
 
 
+class HealthThenTerminate:
+    """Keep the probe in flight until it has written the 503 and sent SIGTERM."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != "/health-and-terminate":
+            await self.app(scope, receive, send)
+            return
+        title = f"{envs.VLLM_PROCESS_NAME_PREFIX}::EngineCore"
+        (engine,) = [
+            p for p in psutil.Process().children() if p.cmdline()[:1] == [title]
+        ]
+        engine.kill()
+        request = Request(scope, receive)
+        async with asyncio.timeout(_SHUTDOWN_DETECTION_TIMEOUT):
+            while (response := await health(request)).status_code != 503:
+                await asyncio.sleep(0.01)
+        await response(scope, receive, send)
+        print("Health returned 503; sending SIGTERM", flush=True)
+        signal.raise_signal(signal.SIGTERM)
+
+
+@pytest.mark.skip_rust_frontend("requires Python ASGI middleware")
+def test_shutdown_on_engine_failure_after_health_check():
+    """SIGTERM after a failed health check preserves the EngineCore failure."""
+    args = [
+        "--dtype=float16",
+        "--max-model-len=128",
+        "--enforce-eager",
+        "--gpu-memory-utilization=0.1",
+        "--max-num-seqs=2",
+        "--middleware",
+        f"{__name__}.HealthThenTerminate",
+    ]
+    repo_root = str(Path(__file__).resolve().parents[4])
+    pythonpath = os.pathsep.join(filter(None, (repo_root, os.getenv("PYTHONPATH"))))
+    with (
+        RemoteOpenAIServer(
+            MODEL_NAME,
+            args,
+            env_dict={
+                "PYTHONPATH": pythonpath,
+                "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": "0",
+            },
+        ) as server,
+        httpx.Client(
+            timeout=_SHUTDOWN_DETECTION_TIMEOUT + 2, trust_env=False
+        ) as client,
+    ):
+        process = server.proc
+        assert client.get(server.url_for("health-and-terminate")).status_code == 503
+        status = process.wait(timeout=_PROCESS_EXIT_TIMEOUT)
+        print(f"EngineCore SIGKILL -> /health 503 -> API SIGTERM -> exit {status}")
+        assert status == 1
+
+
 @pytest.mark.asyncio
 async def test_wait_timeout_completes_requests():
     """Verify wait timeout: new requests rejected, in-flight requests complete."""
@@ -438,6 +500,73 @@ async def test_wait_timeout_with_short_duration():
         await _assert_children_cleaned_up(child_pids)
 
 
+@pytest.mark.skip_rust_frontend(
+    "closes in-flight connections at the drain deadline instead of returning aborts"
+)
+@pytest.mark.asyncio
+async def test_wait_timeout_aborts_requests_past_deadline():
+    """Verify a request still running at the drain deadline ends with
+    finish_reason='abort' and the server exits within the budget."""
+    wait_timeout = 2
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        str(wait_timeout),
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        # The request outlives the drain, so the client must not give up first.
+        client = remote_server.get_async_client(timeout=60)
+        proc = remote_server.proc
+        child_pids = _get_child_pids(proc.pid)
+
+        # Warm up, so the long request below is running by the time we check.
+        await client.completions.create(model=MODEL_NAME, prompt="Hello", max_tokens=5)
+
+        # Long enough to still be running when the drain deadline passes.
+        request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=8000,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        await _wait_for_running_request(remote_server.url_for("metrics"))
+
+        start_time = time.time()
+        proc.send_signal(signal.SIGTERM)
+
+        response = await asyncio.wait_for(
+            request, timeout=wait_timeout + _SHUTDOWN_DETECTION_TIMEOUT
+        )
+        assert response.choices[0].finish_reason == "abort", (
+            f"Expected the request to be aborted at the drain deadline, got "
+            f"finish_reason={response.choices[0].finish_reason!r}"
+        )
+
+        # The drain timeout plus EngineCore teardown, with room for slow CI.
+        max_wait = wait_timeout + 15
+        while proc.poll() is None and time.time() - start_time < max_wait:
+            await asyncio.sleep(0.1)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            pytest.fail(f"Process did not exit within {max_wait}s after SIGTERM")
+
+        assert proc.returncode in (0, -15, None), f"Unexpected: {proc.returncode}"
+
+        await _assert_children_cleaned_up(child_pids)
+
+
 @pytest.mark.asyncio
 async def test_abort_timeout_fails_inflight_requests():
     """Verify abort timeout (0) immediately aborts in-flight requests."""
@@ -562,6 +691,54 @@ async def test_request_rejection_during_shutdown():
 
         _wait_for_server_exit(proc, shutdown_timeout)
         await _assert_children_cleaned_up(child_pids)
+
+
+@pytest.mark.asyncio
+async def test_request_reaching_draining_engine_is_retryable():
+    """A request that the frontend accepts but that reaches an already draining
+    engine fails with a 503, not a successful response that was aborted."""
+    server_args = [
+        "--dtype",
+        "bfloat16",
+        "--max-model-len",
+        "8192",
+        "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.05",
+        "--max-num-seqs",
+        "4",
+        "--shutdown-timeout",
+        "60",
+    ]
+
+    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+        client = remote_server.get_async_client(timeout=60)
+        engine_core = find_server_process(remote_server, "EngineCore")
+
+        # Keeps the drain open while the new request arrives.
+        inflight_request = asyncio.create_task(
+            client.completions.create(
+                model=MODEL_NAME,
+                prompt="Write a story: ",
+                max_tokens=8000,
+                extra_body={"ignore_eos": True},
+            )
+        )
+        try:
+            await _wait_for_running_request(remote_server.url_for("metrics"))
+
+            # Signal only the engine, so that the frontend still accepts requests.
+            engine_core.send_signal(signal.SIGTERM)
+            with pytest.raises(openai.InternalServerError) as exc_info:
+                await client.completions.create(
+                    model=MODEL_NAME, prompt="Hello", max_tokens=1
+                )
+            assert exc_info.value.status_code == 503
+            assert not inflight_request.done()
+        finally:
+            # Disconnect, so that the server does not drain this request on exit.
+            inflight_request.cancel()
+            await asyncio.gather(inflight_request, return_exceptions=True)
 
 
 @pytest.mark.asyncio
