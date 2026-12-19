@@ -84,6 +84,11 @@ const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// under `--shutdown-timeout 0`: they have already failed, and only their error
 /// responses are left to send.
 const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the servers keep draining after in-flight requests are aborted at
+/// the drain deadline, so those requests can send their final responses.
+/// Aborted requests finish within milliseconds; this only bounds a stuck
+/// engine. Matches the Python launcher's `_ENGINE_TEARDOWN_S`.
+const DEADLINE_ABORT_GRACE: Duration = Duration::from_secs(5);
 
 /// Hidden entry point for `benches/validate_media_uri.rs`.
 #[doc(hidden)]
@@ -545,6 +550,9 @@ async fn serve(
         let shutdown_deadline = shutdown_deadline.clone();
         let mut shutdown_timeout = config.shutdown_timeout;
         let health = state.llm().subscribe_health();
+        // Hold the state weakly: `AppState::shutdown` only shuts the engine
+        // client down cleanly once every strong reference is gone.
+        let weak_state = Arc::downgrade(&state);
 
         async move {
             shutdown.cancelled().await;
@@ -552,14 +560,25 @@ async fn serve(
                 shutdown_timeout = shutdown_timeout.max(UNHEALTHY_MIN_DRAIN_TIMEOUT);
             }
             let deadline = Instant::now() + shutdown_timeout;
-            let _ = shutdown_deadline.set(deadline);
+            // The servers keep draining while the aborted requests send their
+            // final responses, so the caller's cleanup waits for that too.
+            let abort_at = deadline + DEADLINE_ABORT_GRACE;
+            let _ = shutdown_deadline.set(abort_at);
 
-            if shutdown_timeout.is_zero() {
-                force_shutdown.cancel();
-            } else {
+            if !shutdown_timeout.is_zero() {
                 sleep_until(deadline).await;
-                force_shutdown.cancel();
             }
+            // Abort the requests still running so their clients get
+            // `finish_reason: "abort"`, as the Python frontend does. The
+            // strong reference is dropped at the end of this block.
+            if let Some(state) = weak_state.upgrade() {
+                info!("drain deadline elapsed; aborting in-flight requests");
+                if let Err(error) = state.chat.abort(&[]).await {
+                    warn!(%error, "failed to abort in-flight requests at the drain deadline");
+                }
+            }
+            sleep_until(abort_at).await;
+            force_shutdown.cancel();
         }
     });
 
