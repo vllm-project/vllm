@@ -2923,11 +2923,15 @@ class Scheduler(SchedulerInterface):
                     )
                     params = request.sampling_params
                     if params is not None and self.vllm_config.watermark_config:
-                        # Report the flag after enforcement; the sampler skips
-                        # greedy and trace replay rows.
+                        # Report the flag after enforcement; greedy rows are
+                        # enforced only for algorithms that support them, and
+                        # trace replay rows are never sampled.
                         watermarking = bool(
                             params.watermarking
-                            and params.temperature != 0
+                            and (
+                                params.temperature != 0
+                                or self.vllm_config.watermark_config.supports_greedy
+                            )
                             and params.trace_decode_token_ids is None
                         )
 

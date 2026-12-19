@@ -343,9 +343,13 @@ at generation time:
 from vllm.v1.watermarking import SBWWatermarkDetector
 
 token_ids = tokenizer.encode(text, add_special_tokens=False)
-result = SBWWatermarkDetector(key=42, scheme="selfhash", gamma=0.25).detect(token_ids)
+result = SBWWatermarkDetector(key=42, scheme="selfhash", gamma=0.5).detect(token_ids)
 print(result.p_value, result.is_watermarked)
 ```
+
+The detector configuration must match generation exactly: `gamma` determines
+which tokens count as green, so a mismatched gamma scores the text against a
+different green list rather than merely rescaling the p-value.
 
 The detection configuration must match the generation configuration, including
 the tokenizer, PRF, watermarking algorithm, algorithm-specific watermarking
