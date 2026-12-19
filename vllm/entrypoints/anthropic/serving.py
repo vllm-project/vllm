@@ -65,7 +65,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import (
-    ChatParams,
+    RawChatParams,
     TokenizeParams,
     apply_max_tokenize_tokens,
     resolve_max_tokenize_tokens,
@@ -390,12 +390,18 @@ class AnthropicServingMessages(OpenAIServingChat):
             for role, marker in zip(("system", "user") * 2, markers)
         ]
         renderer = online_renderer.renderer
-        params = renderer.resolve_chat_params(
-            ChatParams(chat_template_kwargs={"add_generation_prompt": True}),
+        # Always probe a new assistant turn, regardless of template defaults.
+        probe_chat_params = renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template_kwargs={
+                    "add_generation_prompt": True,
+                    "continue_final_message": False,
+                }
+            ),
         )
 
         def render(msgs: list[Any]) -> str:
-            _, prompt = renderer.render_messages(msgs, params)
+            _, prompt = renderer.render_messages(msgs, probe_chat_params)
             text, token_ids, _ = extract_prompt_components(
                 renderer.model_config, parse_dec_only_prompt(prompt)
             )

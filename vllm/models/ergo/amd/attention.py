@@ -16,8 +16,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
 from ..configs import ErgoConfig
+from .akr_attention import ErgoAttentionKernels, decode_only
 
 
 class ErgoAttention(nn.Module):
@@ -96,14 +98,33 @@ class ErgoAttention(nn.Module):
                 and backend.supports_kv_cache_update_bypass
                 and not backend.forward_includes_kv_cache_update
             )
+        self.akr = ErgoAttentionKernels(self, is_local)
 
-    def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        output, _ = self.wo(self.core(positions, x))
-        return output
+    def process_weights_after_loading(self) -> None:
+        self.akr.load(self)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+        sequence_parallel: bool = False,
+    ) -> torch.Tensor:
+        """With `sequence_parallel`, `x` and the output hold the current rank's
+        `sp_shard` rows."""
+        if sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
+        output = self.akr.wo_proj(self, self.core(positions, x))
+        return sp_reduce_scatter(output) if sequence_parallel else output
 
     def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """The attention output before `wo` (its input)."""
-        qkv, _ = self.wqkv(x)
+        qkv, kv_inserted = self.akr.qkv_proj(self, positions, x)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+        if kv_inserted and decode_only(self.attn.layer_name):
+            k = v = None
+        return self.attn(q, k, v)
+
+    def qk_norm_rope(self, qkv: torch.Tensor, positions: torch.Tensor) -> None:
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
             qkv,
@@ -118,5 +139,3 @@ class ErgoAttention(nn.Module):
             False,
             None if rope is None else positions,
         )
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        return self.attn(q, k, v)
