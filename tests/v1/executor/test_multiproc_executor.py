@@ -86,12 +86,16 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
     execute_dummy_batch this is an idle DP rank stuck in a collective with a
     hung peer."""
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "7")
+    enqueue_timeouts: list[float | None] = []
 
     def dequeue(*, timeout=None):
         assert timeout is not None and 0 < timeout <= 7
         if stalled:
             raise TimeoutError
         return 1, WorkerProc.ResponseStatus.SUCCESS, result
+
+    def enqueue(_payload, *, timeout=None):
+        enqueue_timeouts.append(timeout)
 
     executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
     executor.vllm_config = SimpleNamespace(
@@ -100,7 +104,7 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
     executor.is_failed = False
     executor.output_rank = 1
     executor.futures_queue = deque()
-    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda payload: None)
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=enqueue)
     executor.response_mqs = [None, SimpleNamespace(dequeue=dequeue)]
 
     if stalled:
@@ -108,6 +112,75 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
             getattr(executor, method)()
     else:
         assert getattr(executor, method)() is result
+
+    assert len(enqueue_timeouts) == 1
+    assert enqueue_timeouts[0] is not None
+    assert 0 < enqueue_timeouts[0] <= 7
+
+
+def test_collective_rpc_without_timeout_does_not_limit_enqueue():
+    enqueue_timeouts: list[float | None] = []
+
+    def enqueue(_payload, *, timeout=None):
+        enqueue_timeouts.append(timeout)
+
+    def dequeue(*, timeout=None):
+        assert timeout is None
+        return 1, WorkerProc.ResponseStatus.SUCCESS, "result"
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=enqueue)
+    executor.response_mqs = [SimpleNamespace(dequeue=dequeue)]
+
+    assert executor.collective_rpc("test_rpc") == ["result"]
+    assert enqueue_timeouts == [None]
+
+
+def test_collective_rpc_passes_remaining_timeout_to_enqueue(monkeypatch):
+    import vllm.v1.executor.multiproc_executor as mp_executor
+
+    times = iter([100.0, 102.0, 103.0])
+    monkeypatch.setattr(
+        mp_executor, "time", SimpleNamespace(monotonic=lambda: next(times))
+    )
+    enqueue_timeouts: list[float | None] = []
+
+    def enqueue(_payload, *, timeout=None):
+        enqueue_timeouts.append(timeout)
+
+    def dequeue(*, timeout=None):
+        assert timeout == 4.0
+        return 1, WorkerProc.ResponseStatus.SUCCESS, "result"
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=enqueue)
+    executor.response_mqs = [SimpleNamespace(dequeue=dequeue)]
+
+    assert executor.collective_rpc("test_rpc", timeout=7) == ["result"]
+    assert enqueue_timeouts == [5.0]
+
+
+def test_collective_rpc_wraps_enqueue_timeout():
+    def enqueue(_payload, *, timeout=None):
+        raise TimeoutError
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.is_failed = False
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=enqueue)
+    executor.response_mqs = []
+
+    with pytest.raises(TimeoutError, match="RPC call to test_rpc timed out"):
+        executor.collective_rpc("test_rpc", timeout=7)
 
 
 @pytest.mark.parametrize(
@@ -224,7 +297,7 @@ def test_collective_rpc_discards_stale_failure_and_timeout_replies():
     workers = [_make_worker(0), _make_worker(1)]
     response_mqs = [_FakeMQ(0), _FakeMQ(1)]
 
-    def broadcast_enqueue(rpc_request: Any) -> None:
+    def broadcast_enqueue(rpc_request: Any, timeout: float | None = None) -> None:
         for wp in workers:
             wp._execute_worker_rpc(rpc_request)
 
@@ -313,7 +386,7 @@ def test_collective_rpc_poll_discards_stale_without_blocking():
     workers = [_make_worker(0), _make_worker(1)]
     response_mqs = [_PollFakeMQ(0), _PollFakeMQ(1)]
 
-    def broadcast_enqueue(rpc_request: Any) -> None:
+    def broadcast_enqueue(rpc_request: Any, timeout: float | None = None) -> None:
         workers[0]._execute_worker_rpc(rpc_request)
         if state["delay_rank1"]:
             deferred_rank1.append(rpc_request)
@@ -391,7 +464,7 @@ def test_collective_rpc_poll_preserves_pending_overflow_read():
     )
     executor.is_failed = False
     executor.futures_queue = deque()
-    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda req: None)
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda req, timeout=None: None)
     executor.response_mqs = [reader]
 
     # Issue a non-blocking RPC (call_id=1).
@@ -486,7 +559,7 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
     workers = [_make_worker(0), _make_worker(1)]
     response_mqs = [_PollFakeMQ(0), _PollFakeMQ(1)]
 
-    def broadcast_enqueue(rpc_request: Any) -> None:
+    def broadcast_enqueue(rpc_request: Any, timeout: float | None = None) -> None:
         workers[0]._execute_worker_rpc(rpc_request)
         if state["delay_rank1"]:
             deferred_rank1.append(rpc_request)
