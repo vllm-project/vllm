@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 import torch
+from PIL import Image, ImageDraw, ImageFont
 
 from vllm import SamplingParams
 from vllm.logprobs import Logprob, SampleLogprobs
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
 PIXTRAL_ID = "mistralai/Pixtral-12B-2409"
 MISTRAL_SMALL_3_1_ID = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
 MINISTRAL_3B_ID = "mistralai/Ministral-3-3B-Instruct-2512"
+LIGHTONOCR_2_ID = "lightonai/LightOnOCR-2-1B"
 
 MODELS = [PIXTRAL_ID, MISTRAL_SMALL_3_1_ID]
 
@@ -349,3 +351,29 @@ def test_chat_consolidated(vllm_runner, dtype: str, local_asset_server) -> None:
         name_0="h100_ref",
         name_1="output",
     )
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(current_platform.is_cpu(), reason="Requires a GPU")
+def test_lightonocr_float16(vllm_runner) -> None:
+    """The last vision block of LightOnOCR-2 goes past the float16 range."""
+    lines = ["INVOICE 2024-0042", "Total due: 1,234.56 EUR", "Thank you for your order"]
+    image = Image.new("RGB", (896, 448), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=40)
+    for i, line in enumerate(lines):
+        draw.text((40, 60 + 110 * i), line, fill="black", font=font)
+    messages = [
+        {"role": "user", "content": [{"type": "image_pil", "image_pil": image}]}
+    ]
+    with vllm_runner(
+        LIGHTONOCR_2_ID,
+        revision="be7c41313c30e940fe5571de59e5fabc779e00c8",
+        dtype="float16",
+        max_model_len=4096,
+        limit_mm_per_prompt={"image": 1},
+    ) as vllm_model:
+        outputs = vllm_model.llm.chat(
+            messages, sampling_params=SamplingParams(max_tokens=48, temperature=0.0)
+        )
+    assert lines[1] in outputs[0].outputs[0].text
