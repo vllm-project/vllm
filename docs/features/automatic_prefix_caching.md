@@ -119,6 +119,20 @@ The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt s
 
 With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
 
+### Prefill CUDA graph capture size
+
+With prefix caching enabled, hybrid Mamba models use block-aligned prefill scheduling (where group block sizes typically reach 576–1600 tokens) and may schedule prefill steps up to the configured step token budget (`--max-num-scheduled-tokens`, defaulting to `--max-num-batched-tokens`). On non-SM100 GPUs, `max_prefill_cudagraph_capture_tokens` defaults to up to 512 tokens (and can be smaller depending on `max_num_seqs`, decode query length, and batch limits), so larger steps fall outside captured prefill CUDA graphs and run without prefill CUDA graph replay. On models running breakable piecewise CUDA graphs (such as Qwen3.5), uncaptured steps also bypass `torch.compile` and fall back to eager Python, which can substantially increase time to first token (TTFT).
+
+To capture prefill CUDA graphs up to your prefill step budget, raise `max_prefill_cudagraph_capture_tokens` (or adjust/unset `prefill_cudagraph_capture_token_sizes` if an explicit capture list is configured) alongside `--max-num-batched-tokens`, or cap `--max-num-scheduled-tokens` at or below the capture limit:
+
+```bash
+vllm serve <hybrid-model> \
+    --max-num-batched-tokens 2048 \
+    --compilation-config '{"max_prefill_cudagraph_capture_tokens": 2048}'
+```
+
+Keep in mind the memory and startup trade-off: capturing wider prefill CUDA graphs increases graph-pool memory consumption (reducing the memory available for the KV cache) and lengthens startup warmup time. Read `scheduler_block_size` (logged as `kv lcm block sizes`) from the startup logs and size `max_prefill_cudagraph_capture_tokens` only as high as needed for your workload.
+
 ## Example workloads
 
 We describe two example workloads, where APC can provide huge performance benefit:

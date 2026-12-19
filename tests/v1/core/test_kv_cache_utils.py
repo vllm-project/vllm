@@ -30,6 +30,8 @@ from tests.v1.core.utils import (
 )
 from vllm.config import (
     CacheConfig,
+    CompilationConfig,
+    CUDAGraphMode,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
@@ -45,6 +47,7 @@ from vllm.distributed.kv_events import (
     BlockStored,
     KVEventBatch,
 )
+from vllm.logger import _print_warning_once
 from vllm.lora.request import LoRARequest
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -76,6 +79,7 @@ from vllm.v1.core.kv_cache_utils import (
     null_head_len,
     tensor_data,
     to_event_extra_keys,
+    warn_if_mamba_prefill_exceeds_cudagraph_capture,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -2632,3 +2636,201 @@ def test_null_head_len():
         assert null_head_len(table) == expected
     blocks = KVCacheBlocks(([null] * 4 + real, [null] + real[:1] + [null]))
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 2, 3], [1]]
+
+
+def _make_hybrid_vllm_config(
+    *,
+    enable_prefix_caching: bool = True,
+    enforce_eager: bool = False,
+    cudagraph_mode: CUDAGraphMode = CUDAGraphMode.FULL_AND_PIECEWISE,
+    max_prefill_cudagraph_capture_tokens: int | None = 512,
+    prefill_cudagraph_capture_token_sizes: list[int] | None = None,
+    max_cudagraph_capture_size: int | None = 512,
+    use_breakable_cudagraph: bool | None = True,
+    max_num_batched_tokens: int = 2048,
+    max_num_scheduled_tokens: int | None = None,
+    draft_slots: int = 0,
+) -> VllmConfig:
+    config = VllmConfig(
+        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
+        model_config=ModelConfig(
+            max_model_len=max(max_num_batched_tokens, 2048),
+            enforce_eager=enforce_eager,
+        ),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_num_scheduled_tokens=max_num_scheduled_tokens,
+            max_model_len=max(max_num_batched_tokens, 2048),
+            is_encoder_decoder=False,
+        ),
+        compilation_config=CompilationConfig(
+            use_breakable_cudagraph=use_breakable_cudagraph,
+        ),
+    )
+    config.cache_config.enable_prefix_caching = enable_prefix_caching
+    config.compilation_config.cudagraph_mode = cudagraph_mode
+    config.compilation_config.max_prefill_cudagraph_capture_tokens = (
+        max_prefill_cudagraph_capture_tokens
+    )
+    config.compilation_config.prefill_cudagraph_capture_token_sizes = (
+        prefill_cudagraph_capture_token_sizes
+    )
+    config.compilation_config.use_breakable_cudagraph = use_breakable_cudagraph
+    if max_cudagraph_capture_size is not None:
+        config.compilation_config.max_cudagraph_capture_size = (
+            max_cudagraph_capture_size
+        )
+    if draft_slots > 0:
+        config.speculative_config = SimpleNamespace(
+            max_num_new_slots_for_drafting=draft_slots
+        )
+    return config
+
+
+def _make_mamba_kv_cache_config(has_mamba: bool = True) -> KVCacheConfig:
+    groups = [new_kv_cache_group(["attn"], new_kv_cache_spec(block_size=16))]
+    if has_mamba:
+        mamba = MambaSpec(block_size=576, shapes=((4, 1),), dtypes=(torch.float32,))
+        groups.append(
+            new_kv_cache_group(
+                ["mamba"],
+                mamba,
+                MambaManager.config(enable_prefix_caching=True),
+            )
+        )
+    return KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
+
+
+@pytest.mark.parametrize(
+    ("cudagraph_mode", "use_breakable_cudagraph", "expect_eager_python_note"),
+    [
+        (CUDAGraphMode.FULL_AND_PIECEWISE, True, True),
+        (CUDAGraphMode.FULL_AND_PIECEWISE, False, False),
+        (CUDAGraphMode.FULL, True, False),
+    ],
+)
+def test_warn_if_mamba_prefill_exceeds_cudagraph_capture_block_size(
+    caplog_vllm: pytest.LogCaptureFixture,
+    cudagraph_mode: CUDAGraphMode,
+    use_breakable_cudagraph: bool,
+    expect_eager_python_note: bool,
+):
+    _print_warning_once.cache_clear()
+    # Even when max_cudagraph_capture_size is larger (e.g. spec decode),
+    # prefill replay is bounded by max_prefill_cudagraph_capture_tokens.
+    vllm_config = _make_hybrid_vllm_config(
+        cudagraph_mode=cudagraph_mode,
+        max_prefill_cudagraph_capture_tokens=512,
+        max_cudagraph_capture_size=2048,
+        use_breakable_cudagraph=use_breakable_cudagraph,
+        max_num_batched_tokens=2048,
+    )
+    kv_cache_config = _make_mamba_kv_cache_config(has_mamba=True)
+
+    warn_if_mamba_prefill_exceeds_cudagraph_capture(
+        vllm_config, kv_cache_config, scheduler_block_size=576
+    )
+
+    assert "scheduler_block_size=576 tokens" in caplog_vllm.text
+    assert "max_prefill_cudagraph_capture_tokens=512" in caplog_vllm.text
+    if expect_eager_python_note:
+        assert "eager Python" in caplog_vllm.text
+    else:
+        assert "eager Python" not in caplog_vllm.text
+
+
+def test_warn_if_mamba_prefill_exceeds_cudagraph_capture_batch_size(
+    caplog_vllm: pytest.LogCaptureFixture,
+):
+    _print_warning_once.cache_clear()
+    vllm_config = _make_hybrid_vllm_config(
+        max_prefill_cudagraph_capture_tokens=1024,
+        max_num_batched_tokens=2048,
+    )
+    kv_cache_config = _make_mamba_kv_cache_config(has_mamba=True)
+
+    warn_if_mamba_prefill_exceeds_cudagraph_capture(
+        vllm_config, kv_cache_config, scheduler_block_size=576
+    )
+
+    assert "schedule prefill steps up to 2048 tokens" in caplog_vllm.text
+    assert "max_prefill_cudagraph_capture_tokens=1024" in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_prefill_cudagraph_capture_tokens": 2048, "max_num_batched_tokens": 2048},
+        {"max_prefill_cudagraph_capture_tokens": 512, "max_num_batched_tokens": 512},
+        {
+            "max_prefill_cudagraph_capture_tokens": 512,
+            "max_num_batched_tokens": 2048,
+            "max_num_scheduled_tokens": 512,
+        },
+        {
+            "max_prefill_cudagraph_capture_tokens": 512,
+            "max_num_batched_tokens": 515,
+            "draft_slots": 3,
+        },
+        {"enable_prefix_caching": False},
+        {"enforce_eager": True},
+        {"cudagraph_mode": CUDAGraphMode.NONE},
+        {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
+        {
+            "max_prefill_cudagraph_capture_tokens": 0,
+            "prefill_cudagraph_capture_token_sizes": [],
+        },
+    ],
+)
+def test_warn_if_mamba_prefill_exceeds_cudagraph_capture_silent(
+    caplog_vllm: pytest.LogCaptureFixture, kwargs: dict[str, Any]
+):
+    _print_warning_once.cache_clear()
+    vllm_config = _make_hybrid_vllm_config(**kwargs)
+    kv_cache_config = _make_mamba_kv_cache_config(has_mamba=True)
+
+    warn_if_mamba_prefill_exceeds_cudagraph_capture(
+        vllm_config, kv_cache_config, scheduler_block_size=576
+    )
+
+    assert "Hybrid Mamba prefix caching" not in caplog_vllm.text
+
+
+def test_warn_if_mamba_prefill_exceeds_cudagraph_capture_no_mamba(
+    caplog_vllm: pytest.LogCaptureFixture,
+):
+    _print_warning_once.cache_clear()
+    vllm_config = _make_hybrid_vllm_config(
+        max_prefill_cudagraph_capture_tokens=512,
+        max_num_batched_tokens=2048,
+    )
+    kv_cache_config = _make_mamba_kv_cache_config(has_mamba=False)
+
+    warn_if_mamba_prefill_exceeds_cudagraph_capture(
+        vllm_config, kv_cache_config, scheduler_block_size=576
+    )
+
+    assert "Hybrid Mamba prefix caching" not in caplog_vllm.text
+
+
+def test_warn_if_mamba_prefill_exceeds_cudagraph_capture_dedup(
+    caplog_vllm: pytest.LogCaptureFixture,
+):
+    _print_warning_once.cache_clear()
+    vllm_config = _make_hybrid_vllm_config(
+        max_prefill_cudagraph_capture_tokens=512,
+        max_num_batched_tokens=2048,
+    )
+    kv_cache_config = _make_mamba_kv_cache_config(has_mamba=True)
+
+    warn_if_mamba_prefill_exceeds_cudagraph_capture(
+        vllm_config, kv_cache_config, scheduler_block_size=576
+    )
+    warn_if_mamba_prefill_exceeds_cudagraph_capture(
+        vllm_config, kv_cache_config, scheduler_block_size=576
+    )
+
+    matches = [
+        r for r in caplog_vllm.records if "Hybrid Mamba prefix caching" in r.message
+    ]
+    assert len(matches) == 1

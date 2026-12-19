@@ -10,11 +10,15 @@ import torch
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     DeviceConfig,
     KVTransferConfig,
+    ModelConfig,
     ParallelConfig,
+    SchedulerConfig,
     VllmConfig,
 )
+from vllm.logger import _print_warning_once
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.engine.core import EngineCore
@@ -150,3 +154,74 @@ def test_kv_cache_group_metadata_uses_effective_dcp_block_sizes() -> None:
     assert [item["block_size"] for item in metadata] == [
         manager.block_size for manager in managers
     ]
+
+
+def test_initialize_kv_caches_warns_when_mamba_prefill_exceeds_cudagraph(
+    caplog_vllm: pytest.LogCaptureFixture,
+) -> None:
+    _print_warning_once.cache_clear()
+    config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=16,
+            enable_prefix_caching=True,
+            enable_extensible_kv_cache=False,
+        ),
+        model_config=ModelConfig(max_model_len=4096, enforce_eager=False),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=2048,
+            max_model_len=4096,
+            is_encoder_decoder=False,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    config.cache_config.enable_prefix_caching = True
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    config.compilation_config.max_prefill_cudagraph_capture_tokens = 512
+    config.compilation_config.use_breakable_cudagraph = True
+
+    attn_spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    mamba_spec = MambaSpec(
+        block_size=576,
+        shapes=((4, 64),),
+        dtypes=(torch.float32,),
+    )
+    specs = [
+        {
+            "attn_0": FullAttentionManager.layer_config(attn_spec),
+            "mamba_0": MambaManager.layer_config(
+                mamba_spec, enable_prefix_caching=True
+            ),
+        }
+    ]
+
+    class WarmupStarted(Exception):
+        pass
+
+    class LocalExecutor:
+        set_kv_cache_layout = Executor.set_kv_cache_layout
+
+        def get_kv_cache_layer_configs(self):
+            return specs
+
+        def get_supported_kv_cache_layouts(self):
+            return [["NHD"]]
+
+        def collective_rpc(self, method, args=()):
+            del method, args
+
+        def determine_available_memory(self):
+            return [2**30]
+
+        def initialize_from_config(self, worker_configs):
+            del worker_configs
+            raise WarmupStarted
+
+    engine = object.__new__(EngineCore)
+    engine.model_executor = LocalExecutor()
+    with pytest.raises(WarmupStarted):
+        engine._initialize_kv_caches(config)
+
+    assert "scheduler_block_size=576 tokens" in caplog_vllm.text
+    assert "max_prefill_cudagraph_capture_tokens=512" in caplog_vllm.text
