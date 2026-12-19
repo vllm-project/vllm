@@ -166,28 +166,73 @@ class Hermes2ProToolParser(ToolParser):
         return results
 
     @staticmethod
-    def _extract_tool_name(tc_json: str) -> str | None:
-        """Extract tool name, or None if the name isn't complete yet."""
-        match = re.search(r'"name"\s*:\s*"([^"]+)"', tc_json)
-        return match.group(1) if match else None
+    def _top_level_value_start(tc_json: str, key: str) -> int | None:
+        """Return the index just past ``"key":`` at the top level.
 
-    @staticmethod
-    def _extract_tool_args(tc_json: str, is_complete: bool) -> str | None:
+        Nested keys (e.g. an argument literally named ``name``) and
+        key-like text inside string values are ignored, so field order
+        in the tool-call object does not matter. Returns None when the
+        top-level key has not (fully) arrived yet.
+        """
+        depth = 0
+        i = 0
+        decoder = json.JSONDecoder()
+        while i < len(tc_json):
+            char = tc_json[i]
+            if char == '"':
+                try:
+                    value, end = decoder.raw_decode(tc_json, i)
+                except json.JSONDecodeError:
+                    return None
+                if depth == 1 and value == key:
+                    rest = tc_json[end:]
+                    colon = re.match(r"\s*:\s*", rest)
+                    if colon:
+                        return end + colon.end()
+                i = end
+                continue
+            if char in "{[":
+                depth += 1
+            elif char in "}]":
+                depth -= 1
+            i += 1
+        return None
+
+    @classmethod
+    def _extract_tool_name(cls, tc_json: str) -> str | None:
+        """Extract tool name, or None if the name isn't complete yet."""
+        start = cls._top_level_value_start(tc_json, "name")
+        if start is None:
+            return None
+        try:
+            value, _ = json.JSONDecoder().raw_decode(tc_json, start)
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, str) and value else None
+
+    @classmethod
+    def _extract_tool_args(cls, tc_json: str, is_complete: bool) -> str | None:
         """Extract tool arguments from the tool call JSON.
 
         Given {"name": "f", "arguments": {"x": 1}}, returns '{"x": 1}'.
-        When is_complete, strips the trailing '}' that closes the outer
-        object (not the arguments). For partial JSON, returns as-is.
+        The arguments value may precede "name"; once the value itself
+        is complete, anything after it (such as a trailing top-level
+        "name" field) is excluded. For partial JSON whose arguments
+        value is still streaming, returns the raw text as-is.
         """
-        match = re.search(r'"arguments"\s*:\s*', tc_json)
-        if not match:
+        start = cls._top_level_value_start(tc_json, "arguments")
+        if start is None:
             return None
-        raw = tc_json[match.end() :]
-        if is_complete:
-            raw = raw.rstrip()
-            if raw.endswith("}"):
-                raw = raw[:-1].rstrip()
-        return raw
+        raw = tc_json[start:]
+        try:
+            _, end = json.JSONDecoder().raw_decode(raw)
+        except json.JSONDecodeError:
+            if is_complete:
+                raw = raw.rstrip()
+                if raw.endswith("}"):
+                    raw = raw[:-1].rstrip()
+            return raw
+        return raw[:end]
 
     def _compute_args_diff(
         self, index: int, tc_json: str, is_complete: bool
