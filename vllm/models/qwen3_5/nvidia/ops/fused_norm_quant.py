@@ -81,7 +81,10 @@ def _cvt_e2m1x2(lo, hi):
     )
 
 
-@triton.jit
+# num_rows only offsets the group-128 scale store. Specialized, each launch
+# config compiles again for num_rows == 1 and for num_rows % 16 == 0, and the
+# warmup steps do not reach every one of them.
+@triton.jit(do_not_specialize=["num_rows"])
 def _gemma_add_rms_norm_quant_kernel(
     x_ptr,
     res_ptr,
