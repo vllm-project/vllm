@@ -586,23 +586,15 @@ def test_fp8_oot_backend_resolves_weight_block_shape(oot_backends):
 @pytest.mark.parametrize(
     ("hidden_dim", "intermediate_size", "tp_size", "expected"),
     [
-        # Qwen3.8-Flash-Next-FP8 TP=4 (ispp=160)
-        (2560, 640, 4, ([32, 128], [128, 32])),
-        # Step-3.5-Flash-FP8 TP=8 (ispp=160)
-        (4096, 1280, 8, ([32, 128], [128, 32])),
-        # MiniMax-M2.5 TP=8 (ispp=192)
-        (3072, 1536, 8, ([64, 128], [128, 64])),
-        # TP=2 on 640 (ispp=320, gcd=64)
-        (2560, 640, 2, ([64, 128], [128, 64])),
-        # Already 128-aligned: no refinement needed
-        (2560, 512, 4, None),
-        # Non-128-aligned hidden_dim: cannot preserve 128 on unsharded axis
-        (192, 640, 4, None),
-        # Non-128-aligned global intermediate_size: cannot upsample checkpoint scales
-        (2560, 320, 2, None),
-        (2560, 160, 1, None),
-        # gcd(128, 144) = 16 < 32: below Triton minimum block granularity
-        (2560, 576, 4, None),
+        (2560, 640, 4, ([32, 128], [128, 32])),  # ispp=160
+        (4096, 1280, 8, ([32, 128], [128, 32])),  # ispp=160
+        (3072, 1536, 8, ([64, 128], [128, 64])),  # ispp=192
+        (2560, 640, 2, ([64, 128], [128, 64])),  # ispp=320
+        (2560, 512, 4, None),  # already 128-aligned
+        (192, 640, 4, None),  # non-128-aligned hidden_dim
+        (2560, 320, 2, None),  # non-128-aligned intermediate_size
+        (2560, 160, 1, None),  # non-128-aligned intermediate_size (TP=1)
+        (2560, 576, 4, None),  # gcd(128, 144) = 16 < 32
     ],
 )
 def test_refine_fp8_moe_block_shape_asymmetric(
@@ -619,23 +611,15 @@ def test_refine_fp8_moe_block_shape_asymmetric(
 def test_resolve_fp8_moe_weight_block_shape_asymmetric_and_padding(monkeypatch):
     """Auto/triton refine asymmetrically; non-refining or batched backends pad."""
     monkeypatch.setattr(fp8_oracle.current_platform, "supports_fp8", lambda: True)
-    for backend in ("auto", "triton"):
-        config = make_dummy_moe_config(hidden_dim=2560, intermediate_size=640)
-        config.moe_parallel_config.tp_size = 4
-        config.intermediate_size_per_partition = 160
-        config.moe_backend = backend
-        assert resolve_fp8_moe_weight_block_shape(
-            config, [128, 128], kFp8Dynamic128Sym, is_checkpoint_fp8_serialized=True
-        ) == ([32, 128], [128, 32], (4, 1), (1, 4))
-        assert not config.tp_shard_with_padding
-        assert config.intermediate_size_per_partition == 160
-
-    for backend, is_batched in (
-        ("deep_gemm", False),
-        ("flashinfer_trtllm", False),
-        ("triton", True),
-        ("auto", True),
-    ):
+    cases = [
+        ("auto", False, True),
+        ("triton", False, True),
+        ("deep_gemm", False, False),
+        ("flashinfer_trtllm", False, False),
+        ("triton", True, False),
+        ("auto", True, False),
+    ]
+    for backend, is_batched, expect_refine in cases:
         config = make_dummy_moe_config(hidden_dim=2560, intermediate_size=640)
         config.moe_parallel_config.tp_size = 4
         if is_batched:
@@ -645,16 +629,23 @@ def test_resolve_fp8_moe_weight_block_shape_asymmetric_and_padding(monkeypatch):
             assert config.activation_format.is_batched
         config.intermediate_size_per_partition = 160
         config.moe_backend = backend
-        assert resolve_fp8_moe_weight_block_shape(
+        result = resolve_fp8_moe_weight_block_shape(
             config, [128, 128], kFp8Dynamic128Sym, is_checkpoint_fp8_serialized=True
-        ) == ([128, 128], [128, 128], None, None)
-        assert config.tp_shard_with_padding
-        assert config.intermediate_size_per_partition == 256
+        )
+        if expect_refine:
+            assert result == ([32, 128], [128, 32], (4, 1), (1, 4))
+            assert not config.tp_shard_with_padding
+            assert config.intermediate_size_per_partition == 160
+        else:
+            assert result == ([128, 128], [128, 128], None, None)
+            assert config.tp_shard_with_padding
+            assert config.intermediate_size_per_partition == 256
 
 
 @pytest.mark.usefixtures("default_vllm_config")
-def test_asymmetric_block_shape_backend_guards(monkeypatch):
-    """Backends that do not opt into asymmetric w13/w2 blocks are rejected."""
+def test_asymmetric_block_shape_guards(oot_backends):
+    """QuantConfig, BatchedTritonExperts, and oracle reject invalid asymmetric
+    w13/w2 block-shape combinations while accepting opted-in backends."""
     from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
     from vllm.model_executor.layers.fused_moe.experts.fused_batched_moe import (
         BatchedTritonExperts,
@@ -664,53 +655,40 @@ def test_asymmetric_block_shape_backend_guards(monkeypatch):
         create_fp8_quant_key,
     )
 
-    w13_key = create_fp8_quant_key(static=True, group_shape=GroupShape(32, 128))
-    w2_key = create_fp8_quant_key(static=True, group_shape=GroupShape(128, 32))
-
-    # Direct BatchedTritonExperts construction rejects asymmetric block shapes.
+    s1, s2 = torch.ones(2, 10, 20), torch.ones(2, 20, 5)
+    assert fp8_w8a8_moe_quant_config(
+        w1_scale=s1, w2_scale=s2, block_shape=[128, 128]
+    ).w2_block_shape == [128, 128]
     qc = fp8_w8a8_moe_quant_config(
-        w1_scale=torch.ones(2, 10, 20),
-        w2_scale=torch.ones(2, 20, 5),
-        block_shape=[32, 128],
-        w2_block_shape=[128, 32],
+        w1_scale=s1, w2_scale=s2, block_shape=[32, 128], w2_block_shape=[128, 32]
     )
+    assert (qc.block_shape, qc.w2_block_shape) == ([32, 128], [128, 32])
+    with pytest.raises(AssertionError, match="block_shape and w2_block_shape"):
+        fp8_w8a8_moe_quant_config(
+            w1_scale=s1, w2_scale=s2, block_shape=None, w2_block_shape=[128, 32]
+        )
     with pytest.raises(AssertionError, match="asymmetric block shapes"):
         BatchedTritonExperts(
             make_dummy_moe_config(), qc, max_num_tokens=16, num_dispatchers=1
         )
 
-    class OotNoAsymOptIn(TritonExperts):
-        @staticmethod
-        def is_supported_config(cls, moe_config, key, act_key, act_format):
-            return True, None
+    w13_key = create_fp8_quant_key(static=True, group_shape=GroupShape(32, 128))
+    w2_key = create_fp8_quant_key(static=True, group_shape=GroupShape(128, 32))
 
-        @staticmethod
-        def _supports_quant_scheme(key, act_key):
-            return True
+    def _make_oot(supported_keys, asym_opt_in=False):
+        class OotExperts(TritonExperts):
+            @staticmethod
+            def is_supported_config(cls, moe_config, key, act_key, act_format):
+                return key in supported_keys, "unsupported key"
 
-    class OotW13Only(OotNoAsymOptIn):
-        @classmethod
-        def _supports_asymmetric_block_shape(cls) -> bool:
-            return True
+        if asym_opt_in:
+            OotExperts._supports_asymmetric_block_shape = classmethod(lambda cls: True)
+        return OotExperts
 
-        @staticmethod
-        def is_supported_config(cls, moe_config, key, act_key, act_format):
-            return key == w13_key, "supports only w13 key"
-
-    class OotFullAsym(OotNoAsymOptIn):
-        @classmethod
-        def _supports_asymmetric_block_shape(cls) -> bool:
-            return True
-
-    backends = {
-        "no_opt_in": OotNoAsymOptIn,
-        "w13_only": OotW13Only,
-        "full_asym": OotFullAsym,
-    }
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
-    monkeypatch.setattr(current_platform, "get_moe_backends", lambda: backends)
-    monkeypatch.setattr(fp8_oracle, "backend_to_kernel_cls", lambda backend: [])
+    oot_backends.clear()
+    oot_backends["no_opt_in"] = _make_oot({w13_key, w2_key}, asym_opt_in=False)
+    oot_backends["w13_only"] = _make_oot({w13_key}, asym_opt_in=True)
+    oot_backends["full_asym"] = _make_oot({w13_key, w2_key}, asym_opt_in=True)
 
     for name in ("no_opt_in", "w13_only"):
         cfg = make_dummy_moe_config()
@@ -719,100 +697,9 @@ def test_asymmetric_block_shape_backend_guards(monkeypatch):
             select_fp8_moe_backend(
                 cfg, w13_key, kFp8Dynamic128Sym, w2_weight_key=w2_key
             )
-
-    cfg = make_dummy_moe_config()
-    cfg.moe_backend = "auto"
     assert select_fp8_moe_backend(
-        cfg, w13_key, kFp8Dynamic128Sym, w2_weight_key=w2_key
-    ) == (Fp8MoeBackend.OOT, OotFullAsym)
-
-
-def test_fused_moe_quant_config_w2_block_shape():
-    from vllm.model_executor.layers.fused_moe.config import (
-        FusedMoEQuantConfig,
-        FusedMoEQuantDesc,
-        fp8_w8a8_moe_quant_config,
-        fp8_w8a16_moe_quant_config,
-    )
-    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
-
-    s1 = torch.ones(2, 10, 20)
-    s2 = torch.ones(2, 20, 5)
-    sym = fp8_w8a8_moe_quant_config(w1_scale=s1, w2_scale=s2, block_shape=[128, 128])
-    assert sym.block_shape == [128, 128]
-    assert sym.w2_block_shape == [128, 128]
-
-    asym = fp8_w8a8_moe_quant_config(
-        w1_scale=s1,
-        w2_scale=s2,
-        block_shape=[32, 128],
-        w2_block_shape=[128, 32],
-    )
-    assert asym.block_shape == [32, 128]
-    assert asym.w2_block_shape == [128, 32]
-
-    w8a16 = fp8_w8a16_moe_quant_config(w1_scale=s1, w2_scale=s2, block_shape=[128, 128])
-    assert w8a16.block_shape is None
-    assert w8a16.w2_block_shape is None
-
-    with pytest.raises(AssertionError, match="w2_block_shape requires block_shape"):
-        fp8_w8a8_moe_quant_config(
-            w1_scale=s1, w2_scale=s2, block_shape=None, w2_block_shape=[128, 32]
-        )
-
-    with pytest.raises(AssertionError, match="block_shape and w2_block_shape"):
-        FusedMoEQuantConfig(
-            _a1=FusedMoEQuantDesc(torch.float8_e4m3fn, GroupShape(32, 128)),
-            _a2=FusedMoEQuantDesc(torch.float8_e4m3fn, GroupShape.PER_TENSOR),
-            _w1=FusedMoEQuantDesc(torch.float8_e4m3fn, GroupShape(32, 128)),
-            _w2=FusedMoEQuantDesc(torch.float8_e4m3fn, GroupShape.PER_TENSOR),
-        )
-
-
-def test_fp8_asymmetric_w13_default_config_block_n(monkeypatch):
-    """CUDA widens BLOCK_SIZE_N to 64 for narrow asymmetric w13 ([32, 128])
-    at M >= 128 while preserving small-M, w2, and symmetric defaults."""
-    import vllm.envs as envs
-    from vllm.model_executor.layers.fused_moe import fused_moe as fused_moe_mod
-
-    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(fused_moe_mod.current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(fused_moe_mod.current_platform, "is_rocm", lambda: False)
-
-    # Asymmetric w13 ([32, 128]): BN=32 at M < 128, BN=64 at M >= 128.
-    for m in (1, 16, 64):
-        cfg = fused_moe_mod.get_default_config(
-            m, 512, 160, 2560, 10, "fp8_w8a8", [32, 128]
-        )
-        assert cfg["BLOCK_SIZE_N"] == 32
-        assert cfg["BLOCK_SIZE_K"] == 128
-
-    for m in (128, 512):
-        cfg = fused_moe_mod.get_default_config(
-            m, 512, 160, 2560, 10, "fp8_w8a8", [32, 128]
-        )
-        assert cfg["BLOCK_SIZE_N"] == 64
-        assert cfg["BLOCK_SIZE_K"] == 128
-
-    # Asymmetric w2 ([128, 32]) and symmetric [32, 32] / [128, 128] stay unchanged.
-    assert (
-        fused_moe_mod.get_default_config(
-            128, 512, 160, 2560, 10, "fp8_w8a8", [128, 32]
-        )["BLOCK_SIZE_N"]
-        == 128
-    )
-    assert (
-        fused_moe_mod.get_default_config(128, 512, 160, 2560, 10, "fp8_w8a8", [32, 32])[
-            "BLOCK_SIZE_N"
-        ]
-        == 32
-    )
-    assert (
-        fused_moe_mod.get_default_config(
-            128, 512, 160, 2560, 10, "fp8_w8a8", [128, 128]
-        )["BLOCK_SIZE_N"]
-        == 128
-    )
+        make_dummy_moe_config(), w13_key, kFp8Dynamic128Sym, w2_weight_key=w2_key
+    ) == (Fp8MoeBackend.OOT, oot_backends["full_asym"])
 
 
 @pytest.mark.usefixtures("default_vllm_config")

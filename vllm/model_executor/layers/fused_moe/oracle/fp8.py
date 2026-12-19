@@ -18,9 +18,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     fp8_w8a16_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.oracle.base import (
-    _UNSET,
     MoEKernelOracle,
-    Rejection,
     make_moe_kernel,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
@@ -513,51 +511,26 @@ class Fp8MoEKernelOracle(MoEKernelOracle[Fp8MoeBackend]):
     ) -> list[type[mk.FusedMoEExperts]]:
         return backend_to_kernel_cls(backend)
 
-    def try_backend(
+    def _is_kernel_supported(
         self,
-        backend: Fp8MoeBackend,
-        kernel_classes: list[type[mk.FusedMoEExperts]] | None = None,
-        activation_key: QuantKey | None = _UNSET,
-        *,
-        backend_name: str | None = None,
-    ) -> tuple[type[mk.FusedMoEExperts] | None, list[Rejection]]:
-        if self.w2_weight_key is None:
-            return super().try_backend(
-                backend, kernel_classes, activation_key, backend_name=backend_name
-            )
-        rejected: list[Rejection] = []
-        act_quant_key = (
-            self.activation_key if activation_key is _UNSET else activation_key
+        kernel_cls: type[mk.FusedMoEExperts],
+        act_quant_key: QuantKey | None,
+    ) -> tuple[bool, str | None]:
+        if (
+            self.w2_weight_key is not None
+            and not kernel_cls._supports_asymmetric_block_shape()
+        ):
+            return False, "kernel does not support asymmetric block shapes"
+        supported, reason = super()._is_kernel_supported(kernel_cls, act_quant_key)
+        if not supported or self.w2_weight_key is None:
+            return supported, reason
+        return kernel_cls.is_supported_config(
+            kernel_cls,
+            self.moe_config,
+            self.w2_weight_key,
+            act_quant_key,
+            self.moe_config.activation_format,
         )
-        if kernel_classes is None:
-            kernel_classes = self.backend_to_kernel_cls(backend)
-        for kernel_cls in kernel_classes:
-            if not kernel_cls._supports_asymmetric_block_shape():
-                supported = False
-                reason: str | None = "kernel does not support asymmetric block shapes"
-            else:
-                supported, reason = kernel_cls.is_supported_config(
-                    kernel_cls,
-                    self.moe_config,
-                    self.weight_key,
-                    act_quant_key,
-                    self.moe_config.activation_format,
-                )
-                if supported:
-                    supported, reason = kernel_cls.is_supported_config(
-                        kernel_cls,
-                        self.moe_config,
-                        self.w2_weight_key,
-                        act_quant_key,
-                        self.moe_config.activation_format,
-                    )
-            if supported:
-                return kernel_cls, rejected
-            logger.debug_once(
-                self.make_log_unsupported(backend, reason, backend_name=backend_name)
-            )
-            rejected.append((kernel_cls, reason))
-        return None, rejected
 
 
 def select_fp8_moe_backend(

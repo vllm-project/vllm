@@ -1646,15 +1646,12 @@ def get_default_config(
         # that benefits from L2 tile reuse.
         #
         # BLOCK_SIZE_N need not equal block_shape[0]: the kernel indexes block
-        # scales per N element (offs_bn // group_n), so any N tile dividing or
-        # spanning multiples of the quant block is valid. At decode a 128-wide N
-        # tile leaves the gate-up GEMM SM-bound; a 64-wide tile exposes ~2x the
-        # thread blocks, and the swap-AB kernel keeps it efficient on Hopper
-        # down to the smallest batches, so prefer N=64 through low batch sizes.
-        # Conversely, for asymmetric w13 blocks with narrow N (e.g. [32, 128]),
-        # widening to N=64 for M >= 128 halves N-tiles and activation reloads
-        # once batches saturate SMs. CUDA only (validated on NVIDIA); ROCm
-        # keeps its prior tile/pipeline sizes.
+        # scales per N element (offs_bn // group_n), so any N tile dividing the
+        # quant block is valid. At decode a 128-wide N tile leaves the gate-up
+        # GEMM SM-bound; a 64-wide tile exposes ~2x the thread blocks, and the
+        # swap-AB kernel keeps it efficient on Hopper down to the smallest
+        # batches, so prefer N=64 through low batch sizes. CUDA only (validated
+        # on NVIDIA); ROCm keeps its prior tile/pipeline sizes.
         if current_platform.is_rocm():
             block_n = block_shape[0]
             num_stages = num_stages_rocm
@@ -1664,15 +1661,6 @@ def get_default_config(
             # pipeline hides the weight loads; by M=8 it turns occupancy/SMEM
             # bound and the extra stages hurt.
             num_stages = 4 if M <= 4 else 3
-        elif (
-            current_platform.is_cuda()
-            and M >= 128
-            and block_shape[0] < 64 < block_shape[1]
-            and 64 % block_shape[0] == 0
-            and (2 * N) % 64 == 0
-        ):
-            block_n = 64
-            num_stages = 3
         else:
             block_n = block_shape[0]
             num_stages = 3

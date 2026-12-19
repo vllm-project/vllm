@@ -980,10 +980,6 @@ class RoutedExperts(PluggableLayer):
                     else "w13_weight_scale_refine"
                 )
                 scale_refine = getattr(base_quant_method, refine_attr, None)
-                if scale_refine is None:
-                    scale_refine = getattr(
-                        base_quant_method, "weight_scale_refine", None
-                    )
                 if (
                     quant_method == FusedMoeWeightScaleSupported.BLOCK.value
                     and scale_refine is not None

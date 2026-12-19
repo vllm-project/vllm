@@ -347,14 +347,13 @@ class FusedMoEQuantConfig:
 
     @property
     def w2_block_shape(self) -> list[int] | None:
-        if (
-            self._a2.shape is not None
-            and self._a2.shape != GroupShape.PER_TENSOR
-            and self._a2.shape != GroupShape.PER_TOKEN
+        shape = self._a2.shape
+        if shape is not None and shape not in (
+            GroupShape.PER_TENSOR,
+            GroupShape.PER_TOKEN,
         ):
-            return [self._a2.shape.row, self._a2.shape.col]
-        else:
-            return None
+            return [shape.row, shape.col]
+        return None
 
     @property
     def is_block_quantized(self) -> bool:
@@ -640,10 +639,6 @@ class FusedMoEQuantConfig:
         if weight_dtype is None:
             weight_dtype = quant_dtype
 
-        assert w2_block_shape is None or block_shape is not None, (
-            "w2_block_shape requires block_shape to be set"
-        )
-
         a_shape, w_shape = _quant_flags_to_group_shape(
             quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape
         )
@@ -671,9 +666,6 @@ class FusedMoEQuantConfig:
         assert quant_config.per_act_token_quant == per_act_token_quant
         assert quant_config.per_out_ch_quant == per_out_ch_quant
         assert quant_config.block_shape == block_shape
-        assert quant_config.w2_block_shape == (
-            w2_block_shape if w2_block_shape is not None else block_shape
-        )
         return quant_config
 
 

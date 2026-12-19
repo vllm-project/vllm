@@ -270,6 +270,19 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
             f"deployment configuration{since}."
         )
 
+    def _is_kernel_supported(
+        self,
+        kernel_cls: type[mk.FusedMoEExperts],
+        act_quant_key: "QuantKey | None",
+    ) -> tuple[bool, str | None]:
+        return kernel_cls.is_supported_config(
+            kernel_cls,
+            self.moe_config,
+            self.weight_key,
+            act_quant_key,
+            self.moe_config.activation_format,
+        )
+
     def try_backend(
         self,
         backend: BackendT,
@@ -298,13 +311,7 @@ class MoEKernelOracle(ABC, Generic[BackendT]):
         if kernel_classes is None:
             kernel_classes = self.backend_to_kernel_cls(backend)
         for kernel_cls in kernel_classes:
-            supported, reason = kernel_cls.is_supported_config(
-                kernel_cls,
-                self.moe_config,
-                self.weight_key,
-                act_quant_key,
-                self.moe_config.activation_format,
-            )
+            supported, reason = self._is_kernel_supported(kernel_cls, act_quant_key)
             if supported:
                 return kernel_cls, rejected
             logger.debug_once(
