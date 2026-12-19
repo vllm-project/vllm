@@ -979,6 +979,21 @@ steps:
   - pytest -v -s tests/reasoning
   - pytest -v -s tests/renderers
 
+- label: ":computer: (CPU) CMake Architecture Selection"
+  key: cpu-cmake-architecture-selection
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 10
+  source_file_dependencies:
+  - CMakeLists.txt
+  - cmake/
+  - tests/test_cmake_utils.py
+  device: cpu-small
+  working_dir: "/vllm-workspace/"
+  commands:
+  - uv pip install cmake==3.31.6
+  - pytest -v -s --noconftest tests/test_cmake_utils.py
+
 - label: ":computer: (CPU) Tool Parsers"
   key: cpu-tool-parsers
   automatic_shard: true

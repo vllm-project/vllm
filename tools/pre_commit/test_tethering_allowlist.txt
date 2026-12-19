@@ -129,7 +129,6 @@ tests/plugins_tests/gguf/test_gguf_plugin_multimodal.py  # CI jobs disabled pend
 tests/standalone_tests/test_precompiled_wheel.py  # CI jobs disabled pending locked cmake installation
 tests/test_attention_backend_registry.py  # CI jobs disabled pending locked cmake installation
 tests/test_audio_media_size_precheck.py  # CI jobs disabled pending locked cmake installation
-tests/test_cmake_utils.py  # CI jobs disabled pending locked cmake installation
 tests/test_connections.py  # CI jobs disabled pending locked cmake installation
 tests/test_embedded_commit.py  # CI jobs disabled pending locked cmake installation
 tests/test_envs.py  # CI jobs disabled pending locked cmake installation
