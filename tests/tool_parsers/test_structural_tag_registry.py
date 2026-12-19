@@ -1335,11 +1335,15 @@ def test_kimi_k3_forced_tool_choice_builds_single_mandatory_call():
         tools=_k3_tools_by_name(),
     )
 
-    ok = _k3_response() + _k3_tools(
-        _k3_call("get_weather", _k3_arg("city", "string", "Paris"))
+    one_call = _k3_call("get_weather", _k3_arg("city", "string", "Paris"))
+    ok = _k3_response() + _k3_tools(one_call)
+    two_calls = _k3_response() + _k3_tools(
+        one_call,
+        _k3_call("get_weather", _k3_arg("city", "string", "Paris"), 2),
     )
     response_only = _k3_response("no call here")
     assert _is_grammar_accept_string(grammar, ok)
+    assert not _is_grammar_accept_string(grammar, two_calls)
     assert not _is_grammar_accept_string(grammar, response_only)
 
 
