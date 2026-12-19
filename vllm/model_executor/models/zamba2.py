@@ -549,6 +549,11 @@ class Zamba2MambaDecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.mixer",
+            time_step_limit=(
+                config.time_step_limit
+                if getattr(config, "time_step_limit", None) is not None
+                else (getattr(config, "time_step_min", 0.0), float("inf"))
+            ),
         )
 
         # Input normalization
