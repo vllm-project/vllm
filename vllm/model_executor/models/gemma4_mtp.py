@@ -139,6 +139,7 @@ class Gemma4MTPAttention(nn.Module):
             logits_soft_cap=attn_logits_soft_cap,
             per_layer_sliding_window=sliding_window,
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            use_mm_prefix=self.is_sliding,
             prefix=f"{prefix}.attn",
         )
 
