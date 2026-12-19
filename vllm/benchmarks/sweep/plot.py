@@ -69,17 +69,27 @@ def _parse_filter_target(series, target: str) -> float | bool | str:
 @dataclass(slots=True)
 class PlotEqualTo(PlotFilterBase):
     @override
-    def apply(self, df: "pd.DataFrame") -> "pd.DataFrame":
-        target = _parse_filter_target(df[self.var], self.target)
+    def apply(
+        self, df: "pd.DataFrame", *, source: "pd.DataFrame | None" = None
+    ) -> "pd.DataFrame":
+        source = df if source is None else source
+        target = _parse_filter_target(source[self.var], self.target)
         return df[df[self.var] == target]
 
 
 @dataclass(slots=True)
 class PlotNotEqualTo(PlotFilterBase):
     @override
-    def apply(self, df: "pd.DataFrame") -> "pd.DataFrame":
-        target = _parse_filter_target(df[self.var], self.target)
-        return df[df[self.var] != target]
+    def apply(
+        self, df: "pd.DataFrame", *, source: "pd.DataFrame | None" = None
+    ) -> "pd.DataFrame":
+        source = df if source is None else source
+        series = df[self.var]
+        target = _parse_filter_target(source[self.var], self.target)
+        mask = series != target
+        if isinstance(target, bool):
+            mask &= series.notna()
+        return df[mask]
 
 
 @dataclass(slots=True)
@@ -130,8 +140,13 @@ class PlotFilters(list[PlotFilterBase]):
         return cls(PlotFilterBase.parse_str(e) for e in s.split(","))
 
     def apply(self, df: "pd.DataFrame") -> "pd.DataFrame":
+        source = df
         for item in self:
-            df = item.apply(df)
+            if isinstance(item, (PlotEqualTo, PlotNotEqualTo)):
+                # Earlier filters may have removed every non-null boolean.
+                df = item.apply(df, source=source)
+            else:
+                df = item.apply(df)
 
         return df
 
