@@ -17,6 +17,7 @@ from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.utils import StatelessProcessGroup
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.utils.flashinfer import (
     has_flashinfer_nvlink_one_sided,
     has_flashinfer_nvlink_two_sided,
@@ -27,6 +28,7 @@ from vllm.utils.import_utils import (
     has_deep_ep,
     has_deep_ep_v2,
     has_mori,
+    import_deep_ep,
 )
 from vllm.utils.math_utils import round_up
 
@@ -263,6 +265,14 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
     def _make_all2all_kwargs(self) -> dict[Any, Any]:
         # Defaults for internode and intranode are taken from DeepEP tests.
         num_nvl_bytes = envs.VLLM_DEEPEP_BUFFER_SIZE_MB * 1024 * 1024
+        if current_platform.is_xpu():
+            if self.internode:
+                raise RuntimeError("XPU DeepEP HT requires an intranode EP group")
+            return dict(
+                group=self.cpu_group,
+                num_pcie_bytes=num_nvl_bytes,
+                explicitly_destroy=True,
+            )
         num_rdma_bytes = None
         num_qps_per_rank = None
 
@@ -293,7 +303,7 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
             "args are computed in the Manager itself."
         )
 
-        import deep_ep  # type: ignore[import-not-found]
+        deep_ep = import_deep_ep()
 
         buffer_kwargs = self._make_all2all_kwargs()
         logger.debug("DeepEP all2all args %s", buffer_kwargs)
@@ -303,14 +313,17 @@ class DeepEPHTAll2AllManager(DeepEPAll2AllManagerBase):
         return handle
 
     def set_num_sms(self, num_sms: int):
-        import deep_ep  # type: ignore[import-not-found]
+        deep_ep = import_deep_ep()
 
         # Right now the buffers are sized for only what the kernels were
         # created with. So we can only reduce the number of SMS used
         # but not increase it.
         if num_sms > self.num_sms:
             num_sms = self.num_sms
-        deep_ep.Buffer.set_num_sms(num_sms)
+        if hasattr(deep_ep.Buffer, "set_num_sms"):
+            deep_ep.Buffer.set_num_sms(num_sms)
+        elif hasattr(deep_ep.Buffer, "set_num_eus"):
+            deep_ep.Buffer.set_num_eus(num_sms)
 
 
 class DeepEPLLAll2AllManager(DeepEPAll2AllManagerBase):
