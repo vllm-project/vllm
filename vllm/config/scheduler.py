@@ -243,6 +243,13 @@ class SchedulerConfig:
     of requests when GPU memory is scarce. Must be in the range [0.0, 1.0); 0.0
     (the default) disables the watermark."""
 
+    per_request_admission_headroom: bool = True
+    """Leave extra KV blocks free when admitting requests with sparse prefix
+    caching (retention interval 0). For each running request, count one block
+    per limited-context group in the target model. Groups with identical
+    lookup requirements count once. This adds to the watermark. Running
+    requests can use these blocks."""
+
     prefill_schedule_interval: int = Field(default=1, ge=1)
     """Only admit prefill once every N engine steps, leaving the steps in
     between to decode alone. 1 (the default) admits prefill on every step.
@@ -390,6 +397,7 @@ class SchedulerConfig:
             "disable_hybrid_kv_cache_manager",
             "scheduler_reserve_full_isl",
             "watermark",
+            "per_request_admission_headroom",
             "prefill_schedule_interval",
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",

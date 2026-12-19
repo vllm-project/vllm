@@ -6303,7 +6303,10 @@ def test_block_lookup_cache_multi_blocks_per_key():
         (partial(_dflash_layer, num_speculative_tokens=2), 44, False),
     ],
 )
-def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks, fits):
+@pytest.mark.parametrize("cached_tokens", [0, 256])
+def test_can_fit_full_sequence_swa_cap_admits_long_prompt(
+    make_layer, num_blocks, fits, cached_tokens
+):
     """Admission reserves the full request's peak holding, not one chunk's."""
     block_size = 16
     sliding_window = 4 * block_size  # 64 tokens
@@ -6351,8 +6354,76 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     prompt_len = 32 * block_size
     req = make_request("long", list(range(prompt_len)), block_size, sha256)
 
-    blocks = manager.allocate_slots(req, block_size, full_sequence_must_fit=True)
+    if cached_tokens:
+        prefix = make_request("prefix", list(range(cached_tokens)), block_size, sha256)
+        for _ in range(cached_tokens // max_num_batched_tokens):
+            assert manager.allocate_slots(prefix, max_num_batched_tokens) is not None
+            prefix.num_computed_tokens += max_num_batched_tokens
+            manager.new_step_starts()
+        manager.free(prefix)
+    cached, hit, _ = manager.get_computed_blocks(req)
+    assert hit == cached_tokens
+    blocks = manager.allocate_slots(
+        req, block_size, hit, cached, full_sequence_must_fit=True
+    )
     assert (blocks is not None) is fits
+
+
+@pytest.mark.parametrize(
+    ("chunk_size", "num_blocks", "fits"), [(32, 4, True), (16, 4, False), (16, 5, True)]
+)
+def test_full_sequence_admission_mamba(chunk_size, num_blocks, fits):
+    """The second chunk needs both the input and output Mamba states."""
+    manager = make_kv_cache_manager(
+        _make_hybrid_kv_cache_config(16, num_blocks, ["full", "mamba"]),
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=16,
+    )
+    request = make_request("chunk", list(range(32)), 16, sha256)
+    blocks = manager.allocate_slots(request, chunk_size, full_sequence_must_fit=True)
+    assert (blocks is not None) is fits
+    if fits and chunk_size < request.num_tokens:
+        request.num_computed_tokens = chunk_size
+        manager.new_step_starts()
+        assert manager.allocate_slots(request, request.num_tokens - chunk_size)
+
+
+@pytest.mark.parametrize(
+    "watermark,headroom,running,available,admit",
+    [
+        (0.0, False, 2, 2, True),
+        (0.0, True, 0, 2, True),
+        (0.0, True, 1, 2, False),
+        (0.0, True, 1, 3, True),
+        (0.0, True, 2, 3, False),
+        (0.0625, False, 2, 5, False),
+        (0.0625, False, 2, 6, True),
+        (0.0625, True, 2, 7, False),
+        (0.0625, True, 2, 8, True),
+    ],
+)
+def test_sparse_checkpoint_admission(watermark, headroom, running, available, admit):
+    # Admission needs two blocks, plus four for a 6.25% watermark and
+    # one per running request when the respective options are enabled.
+    config = _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        hash_block_size=16,
+        retention_interval=0,
+        watermark=watermark,
+        per_request_admission_headroom=headroom,
+    )
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - available)
+    req = make_request("waiting", [99] * 16, 16, sha256)
+    blocks = manager.allocate_slots(req, 16, num_running_reqs=running)
+    assert (blocks is not None) == admit
+    if admit:
+        manager.free(req)
+    pool.free_blocks(held)
+    assert pool.get_num_free_blocks() == config.num_blocks - 1
 
 
 @pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])

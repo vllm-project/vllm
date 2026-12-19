@@ -319,9 +319,8 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: Limit full-sequence admission to the peak
+                number of physical blocks for SWA and chunked local attention.
             prefill_end: The token index the request's prefill ends at, the
                 same value the scheduler splits chunks against. Mamba uses it
                 to exclude decode/spec-verify steps from prefill checkpoint
@@ -333,22 +332,12 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`max_admission_blocks`). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
-            )
-        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        req_blocks = self.req_to_blocks.get(request_id, ())
+        num_req_blocks = len(req_blocks)
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
-        if request_id in self.num_cached_block:
+        cap = self.max_admission_blocks_per_request if apply_admission_cap else None
+        if cap is None and request_id in self.num_cached_block:
             # Fast-path: a running request won't have any new prefix-cache hits.
             assert len(new_computed_blocks) == 0
             # NOTE: With speculative decoding, request's blocks may be allocated
@@ -358,11 +347,10 @@ class SingleTypeKVCacheManager(ABC):
                 num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
             )
 
-        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
+        num_skipped_blocks = (
+            self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+        )
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
-        # Number of whole blocks that are skipped by the attention window.
-        # If nothing is skipped, this is 0.
-        num_skipped_blocks = num_skipped_tokens // self.block_size
         # We need blocks for the non-skipped suffix. If there are still
         # local-computed blocks inside the window, they contribute to the
         # required capacity; otherwise, skipped blocks dominate.
@@ -377,17 +365,33 @@ class SingleTypeKVCacheManager(ABC):
         # `req_to_blocks`, so only skip the remainder from `new_computed_blocks`.
         num_skipped_new_computed_blocks = max(0, num_skipped_blocks - num_req_blocks)
 
-        # If a computed block is an eviction candidate (in the free queue and
-        # ref_cnt == 0), it will be removed from the free queue when touched by
-        # the allocated request, so we must count it in the free-capacity check.
-        num_evictable_blocks = self._get_num_evictable_blocks(
+        # Adopting an idle hit removes it from the pool's available capacity.
+        num_new_blocks += self._get_num_evictable_blocks(
             new_computed_blocks[num_skipped_new_computed_blocks:]
         )
         if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
             # Reserve the extra block that allocate_new_blocks pulls for the
             # partial-hit CoW redirect.
             num_new_blocks += 1
-        return num_new_blocks + num_evictable_blocks
+        if cap is not None:
+            # Match the peak used by max_admission_blocks at pool startup.
+            # Sliding windows and chunked local attention release skipped
+            # blocks before each chunk, so reserving the entire sequence
+            # could prevent even a single request from starting (#39734).
+            #
+            # The cap counts physical blocks. Only credit blocks that return
+            # to the pool as the window advances. A cached prefix can gain
+            # readers while an async load's reservation is parked.
+            if req_blocks:
+                loading = request_id in self.block_pool.kv_transfer_req_ids
+                cap -= sum(
+                    not block.is_null
+                    and block.ref_cnt == 1
+                    and (not loading or block.block_hash is None)
+                    for block in req_blocks[num_skipped_blocks:]
+                )
+            return min(num_new_blocks, max(cap, 0))
+        return num_new_blocks
 
     def add_local_computed_blocks(
         self,
@@ -2481,6 +2485,7 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         retention_interval: int | None = None,
+        is_chunked_prefill: bool = False,
     ) -> int:
         if not self.prefix_caching:
             # Allocate extra `num_speculative_blocks` blocks for
@@ -2531,6 +2536,9 @@ class MambaManager(SingleTypeKVCacheManager):
             num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
+                # The next chunk reads the previous state while writing its own.
+                if is_chunked_prefill:
+                    table_cap += 1
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
             has_partial_hit = (
