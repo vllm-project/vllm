@@ -8,15 +8,19 @@ wire format.
 """
 
 import gc
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
+from weakref import WeakKeyDictionary
 
 import torch
+from torch.utils import _pytree as pytree
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.config import SpeculativeConfig, VllmConfig, replace, set_current_vllm_config
+from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEagleBase
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
@@ -27,6 +31,8 @@ if TYPE_CHECKING:
     from vllm.preload.ipc_backends.base import StorageRecord, TensorKind
     from vllm.preload.protocol import WeightCacheKey
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -248,6 +254,171 @@ def collect_tensors(
     return tensors, kinds, aliases
 
 
+_StorageKey = tuple[torch.device, int]
+
+# Pure allocating ops that read only tensor metadata, not storage bytes
+# (explicit `.default` overloads so mutating `.out` variants are still tracked).
+_METADATA_OPS = frozenset(
+    {
+        torch.ops.aten.empty_like.default,
+        torch.ops.aten.zeros_like.default,
+        torch.ops.aten.ones_like.default,
+        torch.ops.aten.full_like.default,
+        torch.ops.aten.new_empty.default,
+        torch.ops.aten.new_empty_strided.default,
+        torch.ops.aten.new_zeros.default,
+        torch.ops.aten.new_ones.default,
+        torch.ops.aten.new_full.default,
+    }
+)
+
+_track_post_load_reads: ContextVar[bool] = ContextVar(
+    "track_post_load_reads", default=False
+)
+_POST_LOAD_ACCESSED_PARAMS: WeakKeyDictionary[torch.nn.Module, set[int]] = (
+    WeakKeyDictionary()
+)
+
+
+def _storage_key(tensor: torch.Tensor) -> _StorageKey | None:
+    if tensor.is_meta:
+        return None
+    try:
+        ptr = tensor.untyped_storage().data_ptr()
+    except (NotImplementedError, RuntimeError):
+        return None
+    return None if ptr == 0 else (tensor.device, ptr)
+
+
+class _StorageAccessMode(TorchDispatchMode):
+    """Invoke `on_access` when a non-view, non-metadata op touches a watched storage."""
+
+    def __init__(
+        self,
+        watched: set[_StorageKey],
+        on_access: Callable[[_StorageKey, Any], None],
+    ) -> None:
+        super().__init__()
+        self._watched = watched
+        self._on_access = on_access
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if (
+            self._watched
+            and not getattr(func, "is_view", False)
+            and func not in _METADATA_OPS
+        ):
+            for leaf in pytree.arg_tree_leaves(*args, **kwargs):
+                if isinstance(leaf, torch.Tensor):
+                    key = _storage_key(leaf)
+                    if key is not None and key in self._watched:
+                        self._on_access(key, func)
+                        if not self._watched:
+                            break
+        return func(*args, **kwargs)
+
+
+@contextmanager
+def track_post_load_param_access() -> Generator[None, None, None]:
+    """Enable post-load parameter access tracking for model-share exporters."""
+    token = _track_post_load_reads.set(True)
+    try:
+        yield
+    finally:
+        _track_post_load_reads.reset(token)
+
+
+@contextmanager
+def record_post_load_param_access(
+    model: torch.nn.Module,
+) -> Generator[None, None, None]:
+    """Record parameters read, written, or replaced during `finalize_model_weights`."""
+    _POST_LOAD_ACCESSED_PARAMS.pop(model, None)
+    if not _track_post_load_reads.get():
+        yield
+        return
+
+    initial_slots: dict[tuple[int, str], _StorageKey | None] = {}
+    watched: set[_StorageKey] = set()
+    for module in model.modules():
+        mod_id = id(module)
+        for name, param in module._parameters.items():
+            if param is None:
+                continue
+            key = _storage_key(param)
+            initial_slots[(mod_id, name)] = key
+            if key is not None:
+                watched.add(key)
+
+    accessed_storages: set[_StorageKey] = set()
+
+    def _mark(key: _StorageKey, _packet: Any) -> None:
+        accessed_storages.add(key)
+        watched.discard(key)
+
+    with _StorageAccessMode(watched, _mark):
+        yield
+
+    accessed_param_ids: set[int] = set()
+    for module in model.modules():
+        mod_id = id(module)
+        for name, param in module._parameters.items():
+            if param is None:
+                continue
+            slot = (mod_id, name)
+            cur_key = _storage_key(param)
+            if slot not in initial_slots:
+                accessed_param_ids.add(id(param))
+            else:
+                init_key = initial_slots[slot]
+                if init_key != cur_key or (
+                    init_key is not None and init_key in accessed_storages
+                ):
+                    accessed_param_ids.add(id(param))
+    _POST_LOAD_ACCESSED_PARAMS[model] = accessed_param_ids
+
+
+def deferred_storage_keys(
+    tensors: Mapping[str, torch.Tensor],
+    manifest: Mapping[str, Any],
+    async_indices: Iterable[int],
+) -> set[_StorageKey]:
+    """Storage keys of tensors backed by asynchronously filled storages."""
+    async_set = set(async_indices)
+    keys: set[_StorageKey] = set()
+    for name, tensor in tensors.items():
+        if manifest["tensors"][name]["storage"] in async_set:
+            key = _storage_key(tensor)
+            if key is not None:
+                keys.add(key)
+    return keys
+
+
+@contextmanager
+def guard_deferred_weight_access(
+    deferred_storages: Iterable[_StorageKey],
+    drain: Callable[[], None],
+) -> Generator[None, None, None]:
+    """Drain an in-flight async copy if a post-load op touches a deferred storage."""
+    watched = set(deferred_storages)
+    if not watched:
+        yield
+        return
+
+    def _on_access(_key: _StorageKey, packet: Any) -> None:
+        logger.warning(
+            "Post-load hook accessed a deferred weight via %s; draining "
+            "async model load synchronously.",
+            packet,
+        )
+        watched.clear()
+        drain()
+
+    with _StorageAccessMode(watched, _on_access):
+        yield
+
+
 def _deferrable_params(model: torch.nn.Module) -> set[int]:
     """Object ids of parameters safe to fill asynchronously after model init."""
     from vllm.model_executor.layers.attention import is_deferred_attention_layer
@@ -255,10 +426,17 @@ def _deferrable_params(model: torch.nn.Module) -> set[int]:
 
     eligible: set[int] = set()
     excluded: set[int] = set()
+    accessed = _POST_LOAD_ACCESSED_PARAMS.get(model)
+    if accessed is not None:
+        excluded.update(accessed)
     for module in model.modules():
-        if is_deferred_attention_layer(module):
+        if is_deferred_attention_layer(module) or (
+            accessed is None
+            and not isinstance(module, QuantizeMethodBase)
+            and callable(getattr(module, "process_weights_after_loading", None))
+        ):
             excluded.update(id(param) for param in module.parameters())
-        elif isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
+        if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             eligible.update(
                 id(param)
                 for param in module.parameters(recurse=False)

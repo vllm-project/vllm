@@ -5,7 +5,7 @@
 import inspect
 import time
 import warnings
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any, assert_never
 
 import torch
@@ -509,6 +509,8 @@ def build_model_from_processed_weights(
     aliases: dict[str, str],
     attrs: dict[str, Any],
     load_config: LoadConfig,
+    *,
+    post_load_context: AbstractContextManager[Any] | None = None,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
@@ -525,7 +527,10 @@ def build_model_from_processed_weights(
         # embed_tokens / lm_head); the source ran it, this process did not.
         for name, value in attrs.items():
             setattr(model, name, value)
-        with weights_already_processed():
+        with (
+            weights_already_processed(),
+            post_load_context if post_load_context is not None else nullcontext(),
+        ):
             process_weights_after_loading(model, model_config, target_device)
         _materialize_remaining_meta_tensors(
             model, torch.device(target_device.type, device_index)

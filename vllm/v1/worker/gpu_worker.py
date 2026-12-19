@@ -93,7 +93,7 @@ from vllm.preload.model_share import (
     abort_async_model_load,
     wait_for_async_model_load,
 )
-from vllm.preload.utils import ExternalWeightCharges
+from vllm.preload.utils import ExternalWeightCharges, track_post_load_param_access
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
     create_worker_profiler,
@@ -702,7 +702,15 @@ class Worker(WorkerBase):
             ):
                 yield
 
-        with set_current_vllm_config(self.vllm_config):
+        export_model = (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.export
+        )
+        with (
+            set_current_vllm_config(self.vllm_config),
+            track_post_load_param_access() if export_model else nullcontext(),
+        ):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
                 weights_allocation_context=weights_allocation_context(),
@@ -749,11 +757,7 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
+        if export_model:
             self.model_share_engine = ModelShareEngine.from_config(
                 self.vllm_config, export=True
             )

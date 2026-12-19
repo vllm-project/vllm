@@ -22,9 +22,15 @@ from vllm.preload.transport import Seedable, SeedConfig, SeedTransport
 from vllm.preload.utils import (
     build_weight_cache_key,
     collect_tensors,
+    deferred_storage_keys,
     export_model_attrs,
+    guard_deferred_weight_access,
 )
-from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
+from vllm.preload.weight_seed.core import (
+    acknowledge_lease,
+    get_mover,
+    partition_storages,
+)
 from vllm.preload.weight_seed.seed import WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
 from vllm.tracing import instrument
@@ -146,10 +152,25 @@ class ModelShareEngine:
             and not self.model_config.word_embeddings_untied_by_checkpoint
         )
         with ExitStack() as stack:
+            post_load_context = None
+            drained = False
             if can_overlap:
                 tensors, wait_copy = mover.fill_async(manifest, seed, device)
                 stack.callback(acknowledge_lease, self.transport)
                 stack.callback(wait_copy)
+                if mover.supports_async:
+                    _, async_idx = partition_storages(manifest, device)
+                    deferred = deferred_storage_keys(tensors, manifest, async_idx)
+                    if deferred:
+
+                        def _drain_async() -> None:
+                            nonlocal drained
+                            drained = True
+                            stack.close()
+
+                        post_load_context = guard_deferred_weight_access(
+                            deferred, _drain_async
+                        )
             else:
                 tensors = mover.fill(manifest, seed, device)
                 acknowledge_lease(self.transport)
@@ -163,8 +184,9 @@ class ModelShareEngine:
                 aliases=dict(payload["aliases"]),
                 attrs=dict(payload["attrs"]),
                 load_config=self.vllm_config.load_config,
+                post_load_context=post_load_context,
             )
-            if can_overlap:
+            if can_overlap and not drained:
                 _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
