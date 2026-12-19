@@ -42,7 +42,12 @@ async def show_server_info(
     config_format: Annotated[Literal["text", "json"], Query()] = "text",
 ):
     vllm_config: VllmConfig = raw_request.app.state.vllm_config
+    state = raw_request.app.state
     server_info = {
+        "constitution": {
+            "active": getattr(state, "constitution_sha256", None) is not None,
+            "sha256": getattr(state, "constitution_sha256", None),
+        },
         "vllm_config": (
             str(vllm_config)
             if config_format == "text"

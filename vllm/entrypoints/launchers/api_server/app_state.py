@@ -18,6 +18,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 from vllm.entrypoints.serve.utils.api_utils import process_lora_modules
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+from vllm.logger import init_logger
 from vllm.plugins.endpoint_plugins.interface import init_endpoint_plugins_state
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.fingerprint import raw_chat_template
@@ -25,6 +26,8 @@ from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.tasks import FALLBACK_SUPPORTED_TASKS, POOLING_TASKS, SupportedTask
+
+logger = init_logger(__name__)
 
 
 async def init_app_state(
@@ -102,16 +105,34 @@ async def init_app_state(
     # Entrypoints in this app share this renderer instance.
     # Set shared chat template defaults here once at startup.
     # If an entrypoint needs different defaults, override them separately.
-    engine_client.renderer.set_chat_template_config(
-        ChatTemplateConfig(
-            chat_template=resolved_chat_template,
-            raw_chat_template=raw_chat_template(args.chat_template),
-            chat_template_content_format=args.chat_template_content_format,
-            trust_request_chat_template=args.trust_request_chat_template,
-            default_chat_template_kwargs=default_chat_template_kwargs,
-            reasoning_effort_map=args.reasoning_effort_map,
-        )
+    chat_template_config = ChatTemplateConfig(
+        chat_template=resolved_chat_template,
+        raw_chat_template=raw_chat_template(args.chat_template),
+        chat_template_content_format=args.chat_template_content_format,
+        trust_request_chat_template=args.trust_request_chat_template,
+        default_chat_template_kwargs=default_chat_template_kwargs,
+        reasoning_effort_map=args.reasoning_effort_map,
+        constitution=args.constitution,
+        constitution_mode=args.constitution_mode,
     )
+    engine_client.renderer.set_chat_template_config(chat_template_config)
+    from vllm.renderers.constitution import constitution_sha256
+
+    if chat_template_config.constitution:
+        sha = constitution_sha256(chat_template_config.constitution)
+        approx = max(1, len(chat_template_config.constitution) // 4)
+        max_len = getattr(vllm_config.model_config, "max_model_len", None)
+        pct = f", ~{100 * approx / max_len:.1f}% of max_model_len" if max_len else ""
+        logger.info("Constitution active: sha256=%s (~%d tokens%s)", sha, approx, pct)
+        if max_len and approx > max_len * 0.10:
+            logger.warning(
+                "Constitution is large (~%d tokens, >10%% of max_model_len); "
+                "reduce it to leave context for requests.",
+                approx,
+            )
+        state.constitution_sha256 = sha
+    else:
+        state.constitution_sha256 = None
     engine_client.renderer.set_mm_request_policy(
         MultiModalRequestPolicy(trust_request_mm_kwargs=args.trust_request_mm_kwargs)
     )
