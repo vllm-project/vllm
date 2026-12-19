@@ -30,6 +30,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
     MoRIIOConstants,
+    MoRIIOError,
     MoRIIOMode,
     resolve_host_ip,
     set_role,
@@ -1389,8 +1390,12 @@ def test_pipeline_parallel_producer_runs_on_one_node():
         )
 
 
-def test_pipeline_stage_rejects_block_outermost_kv_cache_layout(mock_parallel_groups):
-    """A stage's packed block is smaller than the decode's: offsets would drift."""
+def test_pipeline_stage_with_block_outermost_layout_needs_peer_strides(
+    mock_parallel_groups,
+):
+    """A stage's packed block is smaller than the decode's, so it addresses the
+    decode's blocks by the stride the decode advertises, and refuses a peer
+    that does not advertise one."""
     vllm_config = _pp_producer_config(pp_size=2, kv_cache_layout="BLHNC")
     with (
         set_current_vllm_config(vllm_config),
@@ -1399,6 +1404,10 @@ def test_pipeline_stage_rejects_block_outermost_kv_cache_layout(mock_parallel_gr
             "get_pipeline_model_parallel_rank",
             return_value=1,
         ),
-        pytest.raises(NotImplementedError, match="layer-outermost"),
     ):
-        FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+    assert worker._block_stride_differs_from_peer
+    peer = SimpleNamespace(attention_block_strides={"layer": 4096})
+    assert worker._peer_block_stride("layer", peer) == 4096
+    with pytest.raises(MoRIIOError, match="needs the peer's block stride"):
+        worker._peer_block_stride("other", peer)
