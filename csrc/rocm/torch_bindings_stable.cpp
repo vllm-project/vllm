@@ -106,6 +106,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor qzeros, Tensor topk_weights, Tensor sorted_token_ids, "
       "Tensor expert_ids, Tensor num_tokens_post_padded, int a_div, "
       "int output_topk, int block_size_m, bool use_v2_format) -> ()");
+
+  // Qwen4Exp HyperConnection combine_and_mix for decode.
+  rocm_ops.def(
+      "qwen4_hc_combine_mix(Tensor h, Tensor block_out, Tensor inj, "
+      "Tensor norm_w, Tensor wd, Tensor wu, float eps) -> Tensor[]");
+  rocm_ops.def("qwen4_hc_up_mix(Tensor dl, Tensor xn, Tensor wu) -> Tensor[]");
 #endif
 
 #ifdef VLLM_ROCM_GFX11
@@ -165,6 +171,8 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("gptq_gemm_rdna3_wmma", TORCH_BOX(&gptq_gemm_rdna3_wmma));
   rocm_ops.impl("moe_gptq_gemm_rdna3", TORCH_BOX(&moe_gptq_gemm_rdna3));
   rocm_ops.impl("moe_q4_wmma_gemm_rdna3", TORCH_BOX(&moe_q4_wmma_gemm_rdna3));
+  rocm_ops.impl("qwen4_hc_combine_mix", TORCH_BOX(&qwen4_hc_combine_mix));
+  rocm_ops.impl("qwen4_hc_up_mix", TORCH_BOX(&qwen4_hc_up_mix));
 #endif
 #ifdef VLLM_ROCM_GFX11
   rocm_ops.impl("moe_w4a8_decode_rdna3", TORCH_BOX(&moe_w4a8_decode_rdna3));
