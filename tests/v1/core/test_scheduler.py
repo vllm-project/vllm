@@ -3237,12 +3237,12 @@ def test_redo_prompt_logprobs_keeps_prefix_hit_before_scoring_start():
     assert prompt_logprobs is not None
     assert len(prompt_logprobs) == scoring.num_prompt_tokens
     assert all(entry is None for entry in prompt_logprobs[:49])
-    assert [next(iter(entry)) for entry in prompt_logprobs[49:]] == token_ids[
-        :, 0
-    ].tolist()
-    assert all(
-        next(iter(entry.values())).logprob == -1.0 for entry in prompt_logprobs[49:]
-    )
+    scored_rows = prompt_logprobs[49:]
+    assert len(scored_rows) == rows
+    for index, entry in enumerate(scored_rows):
+        assert entry is not None
+        assert next(iter(entry)) == int(token_ids[index, 0])
+        assert next(iter(entry.values())).logprob == -1.0
 
 
 def test_reset_arms_redo_before_mid_prefill_output_returns():
