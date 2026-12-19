@@ -18,6 +18,11 @@ It'd be better to store the model in a local disk. Additionally, have a look at 
 !!! note
     To isolate the model downloading and loading issue, you can use the `--load-format dummy` argument to skip loading the model weights. This way, you can check if the model downloading and loading is the bottleneck.
 
+## Row-parallel checkpoint weight warning
+
+If vLLM warns that a row-parallel weight has more rows than expected, it loads only the expected rows and ignores the rest.
+Check that the checkpoint matches the model configuration and that the tensor was exported with the expected shape.
+
 ## Out of memory
 
 If the model is too large to fit in a single GPU, you will get an out-of-memory (OOM) error. Consider adopting [these options](../configuration/conserving_memory.md) to reduce the memory consumption.

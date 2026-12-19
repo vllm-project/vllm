@@ -1631,6 +1631,15 @@ def row_parallel_weight_loader(
 
     if shard_dim is not None:
         shard_size = param.data.shape[shard_dim]
+        expected_rows = shard_size * get_tensor_model_parallel_world_size()
+        checkpoint_rows = loaded_weight.size(shard_dim)
+        if checkpoint_rows > expected_rows:
+            logger.warning(
+                "Row-parallel checkpoint weight: expected %d rows, got %d; "
+                "ignoring the extra rows.",
+                expected_rows,
+                checkpoint_rows,
+            )
         start_idx = tp_rank * shard_size
         loaded_weight = loaded_weight.narrow(shard_dim, start_idx, shard_size)
 
