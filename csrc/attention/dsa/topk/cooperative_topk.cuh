@@ -605,6 +605,8 @@ __device__ void cooperative_topk_body(CooperativeTopKParams<TopK, InT> params) {
                     1);  // init 1 barrier per TMA stage -
                          // signal when async copies complete
     }
+    cuda::ptx::fence_mbarrier_init(cuda::ptx::sem_release,
+                                   cuda::ptx::scope_cluster);
     __syncthreads();
     uint32_t phases[kFusedStages] =
         {};  // tracks the parity for mbarrier wait/arrive protocol
@@ -618,6 +620,8 @@ __device__ void cooperative_topk_body(CooperativeTopKParams<TopK, InT> params) {
           &smem->barrier[tx / kStreamingStagesCS4][tx % kStreamingStagesCS4],
           1);  // init 2×2=4 barriers (2 passes × 2 stages)
     }
+    cuda::ptx::fence_mbarrier_init(cuda::ptx::sem_release,
+                                   cuda::ptx::scope_cluster);
     __syncthreads();
     uint32_t hp[kStreamingStagesCS4] = {0,
                                         0};  // histogram+scatter pass counters
