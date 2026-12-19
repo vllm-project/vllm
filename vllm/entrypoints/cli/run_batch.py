@@ -7,7 +7,10 @@ import importlib.metadata
 import typing
 
 from vllm.entrypoints.cli.types import CLISubcommand
-from vllm.entrypoints.common.startup import VLLM_SUBCMD_PARSER_EPILOG
+from vllm.entrypoints.common.startup import (
+    VLLM_SUBCMD_PARSER_EPILOG,
+    redact_sensitive_args,
+)
 from vllm.logger import init_logger
 
 if typing.TYPE_CHECKING:
@@ -30,7 +33,7 @@ class RunBatchSubcommand(CLISubcommand):
         logger.info(
             "vLLM batch processing API version %s", importlib.metadata.version("vllm")
         )
-        logger.info("args: %s", args)
+        logger.info("args: %s", redact_sensitive_args(vars(args)))
 
         # Start the Prometheus metrics server.
         # LLMEngine uses the Prometheus client

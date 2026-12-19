@@ -41,6 +41,7 @@ from vllm.connections import HTTPResponseSizeExceededError, global_http_connecti
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import BaseFrontendArgs
+from vllm.entrypoints.common.startup import redact_sensitive_args
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -1169,7 +1170,7 @@ if __name__ == "__main__":
     args = parse_args()
 
     logger.info("vLLM batch processing API version %s", VLLM_VERSION)
-    logger.info("args: %s", args)
+    logger.info("args: %s", redact_sensitive_args(vars(args)))
 
     # Start the Prometheus metrics server. LLMEngine uses the Prometheus client
     # to publish metrics at the /metrics endpoint.
