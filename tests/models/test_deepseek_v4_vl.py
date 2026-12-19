@@ -15,8 +15,16 @@ import vllm.utils.gpu_sync_debug as gpu_sync_debug
 from tests.models.registry import HF_EXAMPLE_MODELS
 from tests.models.utils import dummy_hf_overrides
 from vllm import SamplingParams
-from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
-from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.model_loader.weight_utils import (
+    filter_safetensors_files_by_weight_name,
+    finalize_model_weights,
+)
+from vllm.model_executor.models.utils import (
+    PPMissingLayer,
+    StageMissingLayer,
+    WeightsMapper,
+    _model_to_pp_missing_layer_names,
+)
 from vllm.models.deepseek_v4.common.ops.vision import (
     apply_rotary,
     vision_qk_rotary,
@@ -95,6 +103,93 @@ def test_vl_wrapper_runs_language_model_hook(module, cls_name) -> None:
     # A reload reruns the hook: no one-shot guard may skip it.
     finalize_model_weights(model)
     assert model.language_model.finalized_values == [(1.0, 3.0)] * 2
+
+
+_V41_VL_MODULES = pytest.mark.parametrize(
+    "module",
+    [
+        "vllm.models.deepseek_v41.nvidia.vl_model",
+        "vllm.models.deepseek_v41.amd.vl_model",
+    ],
+    ids=["nvidia", "amd"],
+)
+
+
+def _v41_middle_stage(module: str, first: bool, last: bool) -> nn.Module:
+    """A DeepSeek-V4.1 VL wrapper on a PP stage that holds decoder layer 1 of 3,
+    with the vision tower stubbed (image limit 0)."""
+    vl_model = importlib.import_module(module)
+    model = object.__new__(vl_model.DeepseekV41ForCausalLM)
+    nn.Module.__init__(model)
+    model.hf_to_vllm_mapper = vl_model._make_deepseek_v4_vl_weights_mapper(
+        "fp4", "weight_scale_inv"
+    )
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    model.language_model.model.layers = nn.ModuleList(
+        [PPMissingLayer(), nn.Linear(1, 1), PPMissingLayer()]
+    )
+    model.language_model.model.embed_tokens = (
+        nn.Linear(1, 1) if first else PPMissingLayer()
+    )
+    model.language_model.model.norm = nn.Linear(1, 1) if last else PPMissingLayer()
+    model.language_model.lm_head = nn.Linear(1, 1) if last else PPMissingLayer()
+    model.vision = StageMissingLayer("image_tower", nn.Linear(1, 1))
+    # The missing-layer names are cached by `id`, which a model freed by an
+    # earlier case may have had.
+    _model_to_pp_missing_layer_names.pop(id(model), None)
+    return model
+
+
+@_V41_VL_MODULES
+@pytest.mark.parametrize(
+    "name,first,last,unused",
+    [
+        ("layers.1.attn.wq_a.weight", False, False, False),
+        # Renamed by the same `embed.weight` suffix rule as the token embedding,
+        # which this stage does not hold.
+        ("layers.1.engram.embed.weight", False, False, False),
+        ("layers.0.attn.wq_a.weight", False, False, True),
+        ("embed.weight", True, False, False),
+        ("embed.weight", False, False, True),
+        ("head.weight", False, True, False),
+        ("head.weight", False, False, True),
+        ("vision.blocks.0.attn.qkv.weight", True, False, True),
+        ("mtp.0.attn.wq_a.weight", False, True, True),
+    ],
+)
+def test_v41_pp_stage_reports_weights_of_other_stages_unused(
+    module, name, first, last, unused
+) -> None:
+    model = _v41_middle_stage(module, first, last)
+    assert model.is_unused_checkpoint_weight(name) is unused
+
+
+@_V41_VL_MODULES
+def test_v41_pp_stage_skips_shards_of_other_stages(module, tmp_path) -> None:
+    """One decoder layer per shard, as in the original checkpoint: a stage
+    opens only the shards that hold its own layers."""
+    from safetensors.torch import save_file
+
+    shards = {
+        "a.safetensors": ["embed.weight"],
+        "b.safetensors": ["layers.0.attn.wq_a.weight", "vision.w"],
+        "c.safetensors": ["layers.1.attn.wq_a.weight", "vision.w"],
+        "d.safetensors": ["layers.2.attn.wq_a.weight"],
+        "e.safetensors": ["mtp.0.attn.wq_a.weight"],
+    }
+    files = []
+    for file_name, names in shards.items():
+        path = tmp_path / file_name
+        save_file({name: torch.zeros(1) for name in names}, str(path))
+        files.append(str(path))
+
+    model = _v41_middle_stage(module, first=False, last=False)
+    kept = filter_safetensors_files_by_weight_name(
+        files, model.is_unused_checkpoint_weight
+    )
+
+    assert [path.rsplit("/", 1)[-1] for path in kept] == ["c.safetensors"]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

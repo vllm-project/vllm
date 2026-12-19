@@ -33,6 +33,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     WeightsMapper,
+    is_pp_missing_parameter,
     maybe_prefix,
 )
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
@@ -336,6 +337,12 @@ class DeepseekV41ForCausalLM(
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
         """Pre-hc_head residual stream buffer for the MTP/DSpark draft model."""
         return self.language_model.get_mtp_target_hidden_states()
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Same rule as load_weights: names the mapper drops, and layers this
+        # pipeline stage does not hold (or a stubbed vision tower).
+        mapped = self.hf_to_vllm_mapper.map_name(name)
+        return mapped is None or is_pp_missing_parameter(mapped, self)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
