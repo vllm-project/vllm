@@ -2104,10 +2104,12 @@ def test_mhc_pre_delayed_rocm_aiter_declines_unsupported(monkeypatch):
     reason="AITER mHC required",
 )
 def test_deepseek_v41_rocm_first_layer_unfolded_entry(monkeypatch, default_vllm_config):
-    """gfx942 projects layer 0's expanded residual with the unfolded hc_attn_fn,
-    other platforms the embedding with the folded copy; both give the same seam.
+    """gfx942 and gfx1250 project layer 0's expanded residual with the unfolded
+    hc_attn_fn, other platforms the embedding with the folded copy; both give the
+    same seam.
 
-    `on_gfx942` is patched so both forms run on any ROCm GPU with AITER mHC.
+    `on_gfx942` and `on_gfx1250` are patched so both forms run on any ROCm GPU
+    with AITER mHC.
     """
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.layers.layernorm import RMSNorm
@@ -2161,8 +2163,9 @@ def test_deepseek_v41_rocm_first_layer_unfolded_entry(monkeypatch, default_vllm_
 
     decoder.mhc_pre_delayed = recorded_pre_delayed
 
-    def entry_seam(gfx942: bool):
-        monkeypatch.setattr(amd_model, "on_gfx942", lambda: gfx942)
+    def entry_seam(unfolded: bool):
+        monkeypatch.setattr(amd_model, "on_gfx942", lambda: unfolded)
+        monkeypatch.setattr(amd_model, "on_gfx1250", lambda: unfolded)
         seams.clear()
         with set_forward_context(None, default_vllm_config):
             decoder(x, positions, None)
