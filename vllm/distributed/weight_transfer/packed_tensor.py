@@ -4,11 +4,12 @@
 
 import itertools
 import math
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields
 from functools import cache
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 
+import pybase64 as base64
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
@@ -403,18 +404,248 @@ def packed_nccl_broadcast_consumer(
 # ── IPC packed transfer ────────────────────────────────────────────────
 
 
-def local_rebuild_args(
-    ipc_handle: dict[str, tuple], gpu_uuid: str, device_index: int
-) -> list:
-    """`rebuild_cuda_tensor` args of this GPU's entry, on `device_index`."""
+_CUDA_IPC_DTYPES = {
+    str(dtype).removeprefix("torch."): dtype
+    for dtype in (
+        torch.bool,
+        torch.uint8,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.float4_e2m1fn_x2,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+        torch.float8_e5m2fnuz,
+        torch.float8_e8m0fnu,
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+        torch.complex32,
+        torch.complex64,
+        torch.complex128,
+    )
+}
+
+
+def _validate_ipc_int(value: Any, field: str) -> None:
+    if type(value) is not int:
+        raise TypeError(f"{field} must contain integers")
+    if not 0 <= value < 2**63:
+        raise ValueError(f"{field} must contain nonnegative signed 64-bit integers")
+
+
+@dataclass(frozen=True, slots=True)
+class CudaIpcHandle:
+    """Data-only arguments for rebuilding a CUDA tensor in another process.
+
+    The tensor and storage classes are fixed by the decoder. Empty base64
+    strings represent the null storage and ref-counter handles of an empty
+    allocation.
+    """
+
+    tensor_size: list[int]
+    tensor_stride: list[int]
+    tensor_offset: int
+    dtype: str
+    storage_device: int
+    storage_handle: str
+    storage_size_bytes: int
+    storage_offset_bytes: int
+    requires_grad: bool
+    ref_counter_handle: str
+    ref_counter_offset: int
+    event_handle: str | None
+    event_sync_required: bool
+
+    @classmethod
+    def from_tensor(cls, tensor: torch.Tensor) -> Self:
+        rebuild, args = reduce_tensor(tensor)
+        if rebuild is not rebuild_cuda_tensor:
+            raise TypeError("Expected reduce_tensor to return rebuild_cuda_tensor")
+        return cls.from_reduce_args(args)
+
+    @classmethod
+    def from_reduce_args(cls, args: tuple) -> Self:
+        (
+            tensor_cls,
+            tensor_size,
+            tensor_stride,
+            tensor_offset,
+            storage_cls,
+            dtype,
+            storage_device,
+            storage_handle,
+            storage_size_bytes,
+            storage_offset_bytes,
+            requires_grad,
+            ref_counter_handle,
+            ref_counter_offset,
+            event_handle,
+            event_sync_required,
+        ) = args
+        if tensor_cls is not torch.Tensor:
+            raise TypeError("CUDA IPC tensor class must be torch.Tensor")
+        if storage_cls is not torch.storage.TypedStorage:
+            raise TypeError("CUDA IPC storage class must be torch.storage.TypedStorage")
+
+        dtype_name = str(dtype).removeprefix("torch.")
+        if (
+            dtype_name not in _CUDA_IPC_DTYPES
+            or _CUDA_IPC_DTYPES[dtype_name] is not dtype
+        ):
+            raise ValueError(f"Unsupported CUDA IPC dtype {dtype_name!r}")
+        if storage_size_bytes == 0 and storage_handle is None:
+            # PyTorch exports null handles and no event flag for empty storage.
+            storage_handle = b""
+            ref_counter_handle = b""
+            event_sync_required = False
+
+        return cls(
+            tensor_size=list(tensor_size),
+            tensor_stride=list(tensor_stride),
+            tensor_offset=tensor_offset,
+            dtype=dtype_name,
+            storage_device=storage_device,
+            storage_handle=base64.b64encode_as_string(storage_handle),
+            storage_size_bytes=storage_size_bytes,
+            storage_offset_bytes=storage_offset_bytes,
+            requires_grad=requires_grad,
+            ref_counter_handle=base64.b64encode_as_string(ref_counter_handle),
+            ref_counter_offset=ref_counter_offset,
+            event_handle=(
+                None
+                if event_handle is None
+                else base64.b64encode_as_string(event_handle)
+            ),
+            event_sync_required=event_sync_required,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> Self:
+        if not isinstance(data, Mapping):
+            raise TypeError("CUDA IPC handle must be a mapping")
+        expected = {field.name for field in fields(cls)}
+        if data.keys() != expected:
+            missing = expected - data.keys()
+            extra = data.keys() - expected
+            raise ValueError(
+                f"CUDA IPC handle fields: missing {missing}, extra {extra}"
+            )
+
+        for field in ("tensor_size", "tensor_stride"):
+            values = data[field]
+            if type(values) is not list:
+                raise TypeError(f"{field} must be a list of integers")
+            for value in values:
+                _validate_ipc_int(value, field)
+        if len(data["tensor_size"]) != len(data["tensor_stride"]):
+            raise ValueError("tensor_size and tensor_stride must have the same length")
+        for field in (
+            "tensor_offset",
+            "storage_device",
+            "storage_size_bytes",
+            "storage_offset_bytes",
+            "ref_counter_offset",
+        ):
+            _validate_ipc_int(data[field], field)
+        for field in ("requires_grad", "event_sync_required"):
+            if type(data[field]) is not bool:
+                raise TypeError(f"{field} must be a bool")
+        dtype_name = data["dtype"]
+        if type(dtype_name) is not str:
+            raise TypeError("dtype must be a string")
+        if dtype_name not in _CUDA_IPC_DTYPES:
+            raise ValueError(f"Unsupported CUDA IPC dtype {dtype_name!r}")
+
+        for field in ("storage_handle", "ref_counter_handle", "event_handle"):
+            encoded = data[field]
+            is_event = field == "event_handle"
+            required = (
+                data["event_sync_required"]
+                if is_event
+                else data["storage_size_bytes"] > 0
+            )
+            if is_event and encoded is None and not required:
+                continue
+            if type(encoded) is not str:
+                raise TypeError(f"{field} must be a base64 string")
+            try:
+                decoded = base64.b64decode(encoded, validate=True)
+            except ValueError as exc:
+                raise ValueError(f"{field} must be valid base64") from exc
+            if required and not decoded:
+                raise ValueError(f"{field} must not be empty")
+
+        size, stride = data["tensor_size"], data["tensor_stride"]
+        if 0 not in size:
+            elements = (
+                data["tensor_offset"]
+                + 1
+                + sum((dim - 1) * step for dim, step in zip(size, stride, strict=True))
+            )
+            if (
+                elements * _CUDA_IPC_DTYPES[dtype_name].itemsize
+                > data["storage_size_bytes"]
+            ):
+                raise ValueError(
+                    "tensor_size, tensor_stride and tensor_offset exceed "
+                    "storage_size_bytes"
+                )
+        return cls(**data)
+
+    def to_tensor(self, device_index: int) -> torch.Tensor:
+        return rebuild_cuda_tensor(
+            torch.Tensor,
+            tuple(self.tensor_size),
+            tuple(self.tensor_stride),
+            self.tensor_offset,
+            torch.storage.TypedStorage,
+            _CUDA_IPC_DTYPES[self.dtype],
+            device_index,
+            base64.b64decode(self.storage_handle) if self.storage_handle else None,
+            self.storage_size_bytes,
+            self.storage_offset_bytes,
+            self.requires_grad,
+            base64.b64decode(self.ref_counter_handle)
+            if self.ref_counter_handle
+            else None,
+            self.ref_counter_offset,
+            (
+                (None if self.storage_size_bytes == 0 else b"")
+                if self.event_handle is None
+                else base64.b64decode(self.event_handle)
+            ),
+            self.event_sync_required,
+        )
+
+
+IpcHandleMap = dict[str, dict[str, Any] | tuple]
+
+
+def rebuild_ipc_tensor(
+    ipc_handle: IpcHandleMap, gpu_uuid: str, device_index: int
+) -> torch.Tensor:
+    """Rebuild this GPU's entry with the receiver's local device index."""
     if gpu_uuid not in ipc_handle:
         raise ValueError(
             f"IPC handle not found for GPU UUID {gpu_uuid}. "
             f"Available UUIDs: {list(ipc_handle.keys())}"
         )
-    args = list(ipc_handle[gpu_uuid])
-    args[6] = device_index  # the exporter's device index
-    return args
+    handle = ipc_handle[gpu_uuid]
+    if isinstance(handle, tuple):
+        args = list(handle)
+        args[6] = device_index  # legacy reduce_tensor args
+        return rebuild_cuda_tensor(*args)
+    return CudaIpcHandle.from_dict(handle).to_tensor(device_index)
 
 
 @dataclass(slots=True)
@@ -426,7 +657,7 @@ class PackedIpcChunk:
     names: list[str]
     shapes: list[list[int]]
     dtype_names: list[str]
-    ipc_handle: dict[str, tuple] | None
+    ipc_handle: IpcHandleMap | None
     chunk_capacity: int | None
     last: bool
 
@@ -497,7 +728,7 @@ def packed_ipc_producer(
             last = ahead[0] is None
         handle = None
         if k == 0 and buf is not None:  # only the first chunk grows `buf`
-            handle = {gpu_uuid: reduce_tensor(buf)[1]}
+            handle = {gpu_uuid: CudaIpcHandle.from_tensor(buf).to_dict()}
         yield PackedIpcChunk(
             names=[name for name, _, _ in started],
             shapes=[shape for _, shape, _ in started],
@@ -525,7 +756,7 @@ class PackedIpcConsumer:
 
     def receive(
         self,
-        ipc_handle: dict[str, tuple] | None,
+        ipc_handle: IpcHandleMap | None,
         names: list[str],
         shapes: list[list[int]],
         dtype_names: list[str],
@@ -537,7 +768,7 @@ class PackedIpcConsumer:
         producer refills the buffer.
 
         Args:
-            ipc_handle: GPU UUID to `rebuild_cuda_tensor` args; set on the
+            ipc_handle: GPU UUID to CUDA IPC handle; set on the
                 first chunk of a transfer with bytes only.
             names: Names of the tensors that start in this chunk
             shapes: Their shapes
@@ -549,10 +780,9 @@ class PackedIpcConsumer:
         if self._unpacker is None:  # the first chunk of a transfer
             assert chunk_capacity is not None
             if ipc_handle:
-                args = local_rebuild_args(
+                self._buf = rebuild_ipc_tensor(
                     ipc_handle, self._gpu_uuid, self._device_index
                 )
-                self._buf = rebuild_cuda_tensor(*args)
             else:  # no bytes
                 self._buf = torch.empty(
                     0, dtype=torch.uint8, device=f"cuda:{self._device_index}"

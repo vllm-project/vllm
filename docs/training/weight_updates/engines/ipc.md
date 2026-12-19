@@ -9,7 +9,7 @@ The IPC weight transfer engine uses **CUDA IPC** (Inter-Process Communication) h
 ## How It Works
 
 1. The trainer creates CUDA tensors for each weight and generates IPC handles using `torch.multiprocessing.reductions.reduce_tensor`. In multi-GPU setups (e.g. FSDP), each trainer rank materializes the full tensor for each parameter onto its own GPU before generating the handle — which `ModuleSource` does for you. Each rank serves its colocated worker, so every rank must own every parameter; a partitioned source is rejected.
-2. Every trainer rank contributes its handles to an all-gather; the sender merges them so each payload maps every GPU UUID to its args, and ships the merged handles to the inference engine through the client. Each worker reads only the handle for its own GPU.
+2. Every trainer rank contributes its handles to an all-gather. The sender merges the handles by GPU UUID and sends them through the client. Each worker reads the handle for its own GPU.
 3. The inference worker reconstructs the tensors from the handles using `rebuild_cuda_tensor`, reading directly from the trainer's GPU memory.
 
 Unlike NCCL, IPC transfer is straight-line: `update_weights` *is* the transfer,
@@ -20,8 +20,10 @@ and it rides the client, so there is no concurrent broadcast to overlap with.
     assumes that group is exactly the set of colocated trainer ranks and that the
     sender is a member. It is a no-op when no distributed group exists.
 
-!!! warning
-    IPC handles involve sending serialized Python objects. When using HTTP transport, you must set `VLLM_ALLOW_INSECURE_SERIALIZATION=1` on both the server and client. This is because IPC handles are pickled and base64-encoded for HTTP transmission.
+The built-in HTTP and Ray clients carry CUDA IPC handles as structured metadata.
+For HTTP, the metadata is JSON with base64 strings for the binary handles. Use
+the HTTP weight-transfer endpoints with trusted trainers as described in the
+[security guide](../../../usage/security.md).
 
 ## Inference Side
 
@@ -33,7 +35,7 @@ llm = LLM(model="my-model", weight_transfer_config=WeightTransferConfig(backend=
 ```
 
 ```bash
-vllm serve my-model --weight-transfer-config '{"backend": "ipc"}'
+VLLM_SERVER_DEV_MODE=1 vllm serve my-model --weight-transfer-config '{"backend": "ipc"}'
 ```
 
 IPC needs no data-plane rendezvous, so `init_transfer_engine` opens no channel —
@@ -112,9 +114,8 @@ handled inside `send_weights()`.
 ## Trainer Without vLLM over HTTP
 
 A colocated trainer can speak the [HTTP endpoints](../README.md#api-endpoints)
-directly, with only PyTorch and an HTTP client. The server needs
-`VLLM_ALLOW_INSECURE_SERIALIZATION=1`; without it, init and start return 200 and
-the first `/update_weights` returns 500. Reference:
+directly, with only PyTorch and an HTTP client. Set `VLLM_SERVER_DEV_MODE=1` on
+the server to expose the endpoints. See
 [`rlhf_http_ipc_no_vllm.py`](../../../../examples/rl/rlhf_http_ipc_no_vllm.py).
 
 `POST /init_weight_transfer_engine` body: `{"init_info": {"packed": false}}`.
@@ -124,17 +125,28 @@ the first `/update_weights` returns 500. Reference:
 | Field | Meaning |
 | ----- | ------- |
 | `names`, `dtype_names`, `shapes` | Checkpoint names, `torch` dtype attribute names (`"bfloat16"`), full shapes. Packed: only the tensors whose first bytes are in this chunk |
-| `ipc_handles_pickled` | `base64(pickle.dumps(handles))`. Unpacked: a list with one dict per name. Packed: one dict for the shared buffer in the first chunk, `{}` in the rest |
+| `ipc_handles` | Unpacked: a list with one `{gpu_uuid: handle}` object per name. Packed: one `{gpu_uuid: handle}` object for the shared buffer in the first chunk, `{}` in later chunks |
 | `chunk_capacity` | Packed: the chunk size in bytes, a multiple of 16, on the first chunk only |
 | `last` | Packed: `true` on the chunk that ends the transfer, else `false` (the default) |
 
-- A handle dict is `{gpu_uuid: reduce_tensor(t)[1]}` with one entry per GPU the
-  server uses (`torch.multiprocessing.reductions.reduce_tensor`).
-  `gpu_uuid = str(torch.cuda.get_device_properties(i).uuid)`, **without** the
-  `GPU-` prefix that `nvidia-smi` prints. The worker overwrites `args[6]`
-  (device index) with its own.
-- `ipc_handles` (unpickled) is not JSON-serializable; over HTTP use
-  `ipc_handles_pickled`.
+Each handle object encodes the metadata from
+`torch.multiprocessing.reductions.reduce_tensor(t)[1]`. The tensor and storage
+classes are supplied by the receiver. The handle map has one entry per GPU the
+server uses. Use `str(torch.cuda.get_device_properties(i).uuid)` as the key,
+omitting the `GPU-` prefix printed by `nvidia-smi`.
+
+| Handle field | JSON type and meaning |
+| ------------ | --------------------- |
+| `tensor_size`, `tensor_stride` | Arrays of integer dimensions and strides |
+| `tensor_offset` | Integer offset into the storage, measured in elements |
+| `dtype` | PyTorch dtype name as a string, such as `"bfloat16"` |
+| `storage_device` | Integer CUDA device index on the trainer. The worker uses its own index for the matching GPU UUID |
+| `storage_handle`, `ref_counter_handle` | Base64 strings. For empty storage, use empty strings for absent handles |
+| `storage_size_bytes`, `storage_offset_bytes` | Integer storage size and offset in bytes |
+| `requires_grad`, `event_sync_required` | Booleans. Use `false` for the sync flag when the reducer returns `None` for empty storage |
+| `ref_counter_offset` | Integer reference counter offset |
+| `event_handle` | Base64 string, or `null` if absent |
+
 - Packed: export one `uint8` buffer once per transfer, large enough for its
   largest chunk; send
   its handle and `chunk_capacity` with the first chunk only, and reuse it for
@@ -149,7 +161,7 @@ the first `/update_weights` returns 500. Reference:
 - Keep every exported tensor alive until `/finish_weight_update` returns, then
   drop the references and call `torch.cuda.ipc_collect()`.
 - Multi-rank trainers: each rank exports handles for its own GPU, the ranks
-  gather the `{uuid: args}` dicts to rank 0 over their own `torch.distributed`
+  gather the `{uuid: handle}` dicts to rank 0 over their own `torch.distributed`
   group and merge them per index, and rank 0 sends all HTTP. In packed mode,
   barrier before and after each `/update_weights`.
 
@@ -176,5 +188,5 @@ worker to participate.
 ## Examples
 
 - [RLHF with IPC weight syncing (`vllm serve`, HTTP)](../../../../examples/rl/rlhf_http_ipc.py) - **Start here.** Server and training model share a single GPU; HTTP control plane, CUDA IPC data plane. Launches and tears down its own server
-- [IPC weight syncing from a trainer that does not import vLLM](../../../../examples/rl/rlhf_http_ipc_no_vllm.py) - `torch` + `requests` only, `ipc_handles_pickled` over HTTP; see [Trainer Without vLLM over HTTP](#trainer-without-vllm-over-http)
+- [IPC weight syncing from a trainer that does not import vLLM](../../../../examples/rl/rlhf_http_ipc_no_vllm.py) - sends JSON `ipc_handles` over HTTP. See [Trainer Without vLLM over HTTP](#trainer-without-vllm-over-http)
 - [RLHF with IPC + FSDP2 and expert parallelism](../../../../examples/rl/rlhf_ipc_fsdp_ep.py) - Multi-rank trainer colocated with a `--data-parallel-size 4` server on the same 4 GPUs: every FSDP rank builds an engine and joins the handle all-gather, with packed chunking and sleep/wake around the transfer

@@ -2,20 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CUDA IPC weight sync over HTTP from a trainer that never imports vLLM.
 
-The trainer uses only `torch`, `requests`, `safetensors`, `pybase64` and the
-stdlib, and speaks the wire protocol in
-`docs/training/weight_transfer/ipc.md` ("Trainer Without vLLM over HTTP"):
-it exports its tensors with `torch.multiprocessing.reductions.reduce_tensor`
-and sends the handles, pickled and base64-encoded, in `ipc_handles_pickled`.
+The trainer uses only `torch`, `requests`, `safetensors`, and the standard
+library. It exports tensors with `torch.multiprocessing.reductions.reduce_tensor`
+and sends their metadata as JSON in `ipc_handles`. See "Trainer Without vLLM over
+HTTP" in `docs/training/weight_updates/engines/ipc.md` for the wire format.
 
 IPC requires colocation: this process holds a full copy of the weights on every
 GPU the server uses, and keys each handle by that GPU's UUID. A multi-process
-trainer would instead gather the per-rank `{uuid: args}` dicts to one rank.
+trainer would gather the per-rank `{uuid: handle}` dicts to one rank.
 
-Start a server; IPC handles are pickled, so it needs
-`VLLM_ALLOW_INSECURE_SERIALIZATION=1` (the weights it starts with are discarded):
+Start a server with dummy weights:
 
-    VLLM_SERVER_DEV_MODE=1 VLLM_ALLOW_INSECURE_SERIALIZATION=1 \
+    VLLM_SERVER_DEV_MODE=1 \
         CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-0.6B \
         --load-format dummy --enforce-eager --gpu-memory-utilization 0.4 \
         --weight-transfer-config '{"backend": "ipc"}'
@@ -42,14 +40,16 @@ class _BlockVLLM:
 sys.meta_path.insert(0, _BlockVLLM())
 
 import argparse  # noqa: E402
+import base64  # noqa: E402
 import glob  # noqa: E402
-import pickle  # noqa: E402
 
-import pybase64 as base64  # noqa: E402
 import requests  # noqa: E402
 import torch  # noqa: E402
 from safetensors.torch import load_file  # noqa: E402
-from torch.multiprocessing.reductions import reduce_tensor  # noqa: E402
+from torch.multiprocessing.reductions import (  # noqa: E402
+    rebuild_cuda_tensor,
+    reduce_tensor,
+)
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--url", default="http://localhost:8000")
@@ -78,12 +78,61 @@ def generate(prompts: list[str]) -> list[str]:
 # Weights are {gpu_uuid: {name: tensor}}: one full copy per colocated GPU. The
 # UUID is str(torch.cuda.get_device_properties(i).uuid), with no "GPU-" prefix.
 Weights = dict[str, dict[str, torch.Tensor]]
+IPCHandle = dict[str, list[int] | int | str | bool | None]
+
+
+def export_ipc_handle(tensor: torch.Tensor) -> IPCHandle:
+    rebuild, ipc_args = reduce_tensor(tensor)
+    if rebuild is not rebuild_cuda_tensor:
+        raise ValueError("IPC weight transfer requires a dense CUDA tensor")
+    (
+        _tensor_cls,
+        tensor_size,
+        tensor_stride,
+        tensor_offset,
+        _storage_cls,
+        dtype,
+        storage_device,
+        storage_handle,
+        storage_size_bytes,
+        storage_offset_bytes,
+        requires_grad,
+        ref_counter_handle,
+        ref_counter_offset,
+        event_handle,
+        event_sync_required,
+    ) = ipc_args
+    if storage_size_bytes == 0 and storage_handle is None:
+        # PyTorch returns null handles and sync flag for empty CUDA storage.
+        storage_handle = b""
+        ref_counter_handle = b""
+        event_sync_required = False
+
+    return {
+        "tensor_size": list(tensor_size),
+        "tensor_stride": list(tensor_stride),
+        "tensor_offset": tensor_offset,
+        "dtype": str(dtype).removeprefix("torch."),
+        "storage_device": storage_device,
+        "storage_handle": base64.b64encode(storage_handle).decode("ascii"),
+        "storage_size_bytes": storage_size_bytes,
+        "storage_offset_bytes": storage_offset_bytes,
+        "requires_grad": requires_grad,
+        "ref_counter_handle": base64.b64encode(ref_counter_handle).decode("ascii"),
+        "ref_counter_offset": ref_counter_offset,
+        "event_handle": (
+            None
+            if event_handle is None
+            else base64.b64encode(event_handle).decode("ascii")
+        ),
+        "event_sync_required": event_sync_required,
+    }
 
 
 def update_weights(
     weights: Weights,
     names: list[str],
-    ipc_handles: list[dict[str, tuple]] | dict[str, tuple],
+    ipc_handles: list[dict[str, IPCHandle]] | dict[str, IPCHandle],
     chunk_capacity: int | None = None,
     last: bool = False,
 ) -> None:
@@ -92,7 +141,7 @@ def update_weights(
         "names": names,
         "dtype_names": [str(w[n].dtype).removeprefix("torch.") for n in names],
         "shapes": [list(w[n].shape) for n in names],
-        "ipc_handles_pickled": base64.b64encode(pickle.dumps(ipc_handles)).decode(),
+        "ipc_handles": ipc_handles,
         "chunk_capacity": chunk_capacity,
         "last": last,
     }
@@ -100,9 +149,9 @@ def update_weights(
 
 
 def send_unpacked(weights: Weights, names: list[str]) -> list[torch.Tensor]:
-    """One /update_weights call; one {uuid: args} dict per parameter."""
+    """Send one {uuid: handle} dict per parameter in an /update_weights call."""
     copies = {u: {n: w[n].contiguous() for n in names} for u, w in weights.items()}
-    handles = [{u: reduce_tensor(copies[u][n])[1] for u in copies} for n in names]
+    handles = [{u: export_ipc_handle(copies[u][n]) for u in copies} for n in names]
     update_weights(weights, names, handles)
     return [t for c in copies.values() for t in c.values()]
 
@@ -120,7 +169,7 @@ def send_packed(weights: Weights, names: list[str], cap: int) -> list[torch.Tens
         u: torch.empty(size, dtype=torch.uint8, device=w[names[0]].device)
         for u, w in weights.items()
     }
-    handle = {u: reduce_tensor(b)[1] for u, b in buffers.items()}  # export once
+    handle = {u: export_ipc_handle(b) for u, b in buffers.items()}
     first = [True]
     started: list[str] = []  # the tensors starting in the current chunk
     used = 0  # bytes of the current chunk taken
