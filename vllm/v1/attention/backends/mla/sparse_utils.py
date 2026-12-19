@@ -24,6 +24,30 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import AttentionSpec, get_block_table_width
+from vllm.v1.worker.ubatching import dbo_current_ubatch_context
+
+
+def dbo_ubatch_rows(buffer: torch.Tensor) -> torch.Tensor:
+    """The calling DBO microbatch's rows of a buffer indexed by step token."""
+    ubatch = dbo_current_ubatch_context()
+    return buffer if ubatch is None else buffer[ubatch.token_offset :]
+
+
+def dbo_ubatch_rows_property(name: str) -> property:
+    """A token-indexed buffer attribute that reads as the calling microbatch's
+    rows when its owner sets `ubatch_rows`. Only for eagerly run callers."""
+    attr = f"_{name}"
+
+    def get(self) -> torch.Tensor | None:
+        buffer = getattr(self, attr)
+        if buffer is None or not self.ubatch_rows:
+            return buffer
+        return dbo_ubatch_rows(buffer)
+
+    def set(self, buffer: torch.Tensor | None) -> None:
+        setattr(self, attr, buffer)
+
+    return property(get, set)
 
 
 class SparseMLAPrefillRoute(Enum):

@@ -61,6 +61,7 @@ from vllm.models.hy_v4.nvidia.indexer_fusion import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 from vllm.v1.attention.selector import get_attn_backend
 
 logger = init_logger(__name__)
@@ -108,6 +109,7 @@ class Indexer(nn.Module):
         cache_config: CacheConfig | None,
         topk_indices_buffer: torch.Tensor | None,
         prefix: str = "",
+        ubatch_rows: bool = False,
     ):
         super().__init__()
         self.vllm_config = vllm_config
@@ -160,6 +162,7 @@ class Indexer(nn.Module):
             self.max_model_len,
             self.max_total_seq_len,
             self.topk_indices_buffer,
+            ubatch_rows=ubatch_rows,
         )
 
     def process_weights_after_loading(self) -> None:
@@ -291,6 +294,7 @@ class HYV4MLAAttention(nn.Module):
         layer_idx: int = 0,
         reduce_results: bool = True,
         kv_sharing_target_layer_name: str | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -449,6 +453,8 @@ class HYV4MLAAttention(nn.Module):
                 cache_config,
                 topk_indices_buffer,
                 f"{prefix}.indexer",
+                ubatch_rows=index_group_builder is not None
+                and index_group_builder.ubatch_rows,
             )
         else:
             self.indexer_rope_emb = None
@@ -514,6 +520,7 @@ class HYV4MLAAttention(nn.Module):
             shardq_eligible=not is_mtp_layer,
             indexer=self.indexer,
             topk_indices_buffer=topk_indices_buffer,
+            index_group_builder=index_group_builder,
             attn_backend=sink_backend,
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
             writes_shared_kv_cache=True,

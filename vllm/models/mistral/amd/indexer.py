@@ -183,6 +183,7 @@ class MistralIndexer(nn.Module):
             topk_indices_buffer,
             skip_k_cache_insert=self.fuse_k_cache,
             skip_topk_buffer_clear=self.fuse_k_cache,
+            ubatch_rows=True,
         )
 
     def forward(
@@ -265,7 +266,9 @@ class MistralIndexer(nn.Module):
                 softmax_scale,
                 head_scale,
                 is_neox=False,
-                topk_indices=self.topk_indices_buffer if self.fuse_k_cache else None,
+                topk_indices=(
+                    self.indexer_op.topk_indices_buffer if self.fuse_k_cache else None
+                ),
             )
             return self.indexer_op(hidden_states, q_fp8, k, weights)
 

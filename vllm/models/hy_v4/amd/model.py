@@ -74,6 +74,10 @@ from vllm.models.hy_v4.weight_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.v1.attention.backends.mla.index_group import (
+    SparseMLAIndexGroupBuilder,
+    get_sparse_mla_index_group_max_rows,
+)
 
 from ..common.mrope import set_token_rope
 from ..common.sequence_parallel import ihc_sequence_parallel_enabled
@@ -121,6 +125,7 @@ class HYV4DecoderLayer(nn.Module):
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
         kv_sharing_target_layer_name: str | None = None,
+        index_group_builder: SparseMLAIndexGroupBuilder | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -149,6 +154,7 @@ class HYV4DecoderLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.defer_reduction,
             kv_sharing_target_layer_name=kv_sharing_target_layer_name,
+            index_group_builder=index_group_builder,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -304,8 +310,14 @@ class HYV4Model(nn.Module):
                 dtype=torch.int32,
                 device=self.device,
             )
+            index_group_builder = SparseMLAIndexGroupBuilder(
+                self.topk_indices_buffer,
+                get_sparse_mla_index_group_max_rows(vllm_config),
+                ubatch_rows=True,
+            )
         else:
             self.topk_indices_buffer = None
+            index_group_builder = None
         self.config = config
         self.quant_config = quant_config
         self.enable_ihc = getattr(config, "enable_ihc", False)
@@ -332,6 +344,7 @@ class HYV4Model(nn.Module):
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 ihc_sequence_parallel=self.ihc_sequence_parallel,
+                index_group_builder=index_group_builder,
             ),
             prefix=f"{prefix}.layers",
         )

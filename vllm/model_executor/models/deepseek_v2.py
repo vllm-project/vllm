@@ -692,6 +692,7 @@ class Indexer(nn.Module):
         topk_indices_buffer: torch.Tensor | None,
         prefix: str = "",
         is_inplace_rope: bool = False,
+        ubatch_rows: bool = False,
     ):
         super().__init__()
         self.vllm_config = vllm_config
@@ -743,6 +744,7 @@ class Indexer(nn.Module):
             self.max_model_len,
             self.max_total_seq_len,
             self.topk_indices_buffer,
+            ubatch_rows=ubatch_rows,
         )
 
         self.is_inplace_rope = is_inplace_rope
@@ -1126,6 +1128,8 @@ class DeepseekV2MLAAttention(nn.Module):
                 f"{prefix}.indexer",
                 is_inplace_rope=self.indexer_rope_emb.enabled()
                 and self.indexer_rope_emb.rope_is_inplace,
+                ubatch_rows=index_group_builder is not None
+                and index_group_builder.ubatch_rows,
             )
         else:
             self.indexer_rope_emb = None
