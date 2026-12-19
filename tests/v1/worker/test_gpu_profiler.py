@@ -142,6 +142,51 @@ def test_torch_profiler_records_each_profile_round(tmp_path):
         } == {f"run_{run}"}
 
 
+def test_delay_iterations_skips_exactly_the_configured_count(tmp_path):
+    """delay_iterations=N must skip the first N worker iterations entirely
+    and start collection on iteration N+1, not on iteration N."""
+    trace_path = tmp_path / "trace.json"
+
+    def export_trace(prof: torch.profiler.profile) -> None:
+        prof.export_chrome_trace(str(trace_path))
+
+    wrapper = TorchProfilerWrapper(
+        ProfilerConfig(
+            profiler="torch",
+            torch_profiler_dir=str(tmp_path),
+            torch_profiler_dump_cuda_time_total=False,
+            torch_profiler_with_stack=False,
+            delay_iterations=2,
+            max_iterations=2,
+        ),
+        worker_name="worker",
+        local_rank=0,
+        activities=["CPU"],
+        on_trace_ready=export_trace,
+    )
+
+    wrapper.start()
+    for step in range(5):
+        wrapper.step()
+        with torch.profiler.record_function(f"worker_step_{step}"):
+            pass
+    # max_iterations=2 auto-stops the profiler (and exports the trace) once
+    # the 4th worker_step above runs, so there is nothing left to stop here.
+    assert not wrapper.is_running
+
+    with open(trace_path, encoding="utf-8", errors="replace") as f:
+        events = json.load(f)["traceEvents"]
+    recorded = {
+        event["name"]
+        for event in events
+        if event.get("name", "").startswith("worker_step_")
+    }
+    # Iterations 0 and 1 are the skipped delay; 2 and 3 are the two
+    # max_iterations collected; 4 never runs because collection already
+    # stopped on iteration 3.
+    assert recorded == {"worker_step_2", "worker_step_3"}
+
+
 @pytest.mark.parametrize(
     "activities", [["CPU", "CUDA"], ["CUDA"], ["CPU", "XPU"], ["XPU"]]
 )
@@ -458,11 +503,15 @@ def test_delayed_start(default_profiler_config):
     assert profiler._running is False
     assert profiler.start_call_count == 0
 
-    # Step 1
+    # Step 1 (skipped)
     profiler.step()
     assert profiler._running is False
 
-    # Step 2 (Threshold reached)
+    # Step 2 (skipped)
+    profiler.step()
+    assert profiler._running is False
+
+    # Step 3 (delay elapsed, starts now)
     profiler.step()
     assert profiler._running is True
     assert profiler.start_call_count == 1
@@ -527,23 +576,28 @@ def test_delayed_start_and_max_iters(default_profiler_config):
     profiler = ConcreteWorkerProfiler(default_profiler_config)
     profiler.start()
 
-    # Step 1
+    # Step 1 (skipped)
     profiler.step()
     assert profiler._running is False
     assert profiler._active is True
 
-    # Step 2 (Starts now)
+    # Step 2 (skipped)
+    profiler.step()
+    assert profiler._running is False
+    assert profiler._active is True
+
+    # Step 3 (delay elapsed, starts now and is itself profiled)
     profiler.step()
     assert profiler._profiling_for_iters == 1
     assert profiler._running is True
     assert profiler._active is True
 
-    # Next iteration
+    # Step 4 (second profiled iteration)
     profiler.step()
     assert profiler._profiling_for_iters == 2
     assert profiler._running is True
 
-    # Iteration 2 (exceeds max)
+    # Step 5 (exceeds max)
     profiler.step()
 
     # Should have stopped now
@@ -1109,14 +1163,15 @@ class TestProtonProfilerWrapper:
         wrapper.start()
         wrapper.set_output_name("duplicate")
         wrapper.start()
-        for _ in range(delay):
+        # +1: the Nth delayed step is still skipped, the (N+1)th starts it.
+        for _ in range(delay + 1):
             wrapper.step()
         wrapper.stop()
         assert len(list(tmp_path.glob("proton_first_*.hatchet"))) == 1
         assert not list(tmp_path.glob("proton_duplicate_*"))
         wrapper.set_output_name("second")
         wrapper.start()
-        for _ in range(delay):
+        for _ in range(delay + 1):
             wrapper.step()
         wrapper.stop()
         assert len(list(tmp_path.glob("proton_second_*.hatchet"))) == 1
