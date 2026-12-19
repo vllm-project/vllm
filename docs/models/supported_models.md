@@ -828,6 +828,16 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     for NVFP4 layers 0–19).
 
 !!! note
+    On CPU, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
+    (`Inkling2LoopForConditionalGeneration`) run with PyTorch implementations of the
+    model's kernels, validated with `thinkingmachines/Inkling-2-Mini`. The released
+    NVFP4/MXFP8 routed experts are dequantized to BF16 at load (about 50 GiB of weights
+    for Inkling 2 Mini); checkpoints with BF16 experts load directly. Only
+    `--tensor-parallel-size 1` and text input are supported, so serve with
+    `--limit-mm-per-prompt '{"image": 0}'`. LoRA and DSpark speculative decoding are not
+    supported on CPU.
+
+!!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
 
 !!! note
