@@ -138,6 +138,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     ModelCudaGraphManager,
     has_compiled_submodule,
     make_cudagraph_stats,
+    prepare_capture_state,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
@@ -499,6 +500,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 eplb_models_added=eplb_models_added,
                 load_dummy_weights=load_dummy_weights,
             )
+            prepare_capture_state(self)
 
     def _init_runtime_state(
         self,

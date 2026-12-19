@@ -1188,6 +1188,22 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
     return first_capture + (total_graphs - 1) * per_graph
 
 
+def _runner_layers(runner: "GPUModelRunner") -> Iterable[Any]:
+    # Compiled models keep their layers in the static forward context.
+    layers: Iterable[Any] = runner.compilation_config.static_forward_context.values()
+    if (model := getattr(runner, "model", None)) is not None:
+        layers = itertools.chain(layers, model.modules())
+    return layers
+
+
+@torch.inference_mode()
+def prepare_capture_state(runner: "GPUModelRunner") -> None:
+    """Call `prepare_capture_state()` once on every layer that defines it."""
+    for layer in {id(layer): layer for layer in _runner_layers(runner)}.values():
+        if (prepare := getattr(layer, "prepare_capture_state", None)) is not None:
+            prepare()
+
+
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
@@ -1228,12 +1244,8 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     # capture_model() re-captures them.
     if runner.model_state.supports_mm_inputs:
         runner.model_state.encoder_runner.clear()
-    # Detach profiling KV tensors held by attention layers. The layers live
-    # in the static forward context for compiled models.
-    layers: Iterable[Any] = runner.compilation_config.static_forward_context.values()
-    if (model := getattr(runner, "model", None)) is not None:
-        layers = itertools.chain(layers, model.modules())
-    clear_layer_kv_caches(layers)
+    # Detach profiling KV tensors held by attention layers.
+    clear_layer_kv_caches(_runner_layers(runner))
     unbind_hisparse_caches(runner.compilation_config.static_forward_context)
     runner.cache_config.num_gpu_blocks = None
     runner.maybe_remove_all_loras(runner.lora_config)

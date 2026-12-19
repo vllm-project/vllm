@@ -914,6 +914,11 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
             self.need_to_return_lse_for_decode,
         )
 
+    def prepare_capture_state(self) -> None:
+        # Under DCP the metadata builder sizes the shared workspace.
+        if not self.use_prims_ts and self.dcp_world_size == 1:
+            _get_workspace_buffer(torch.device(current_platform.device_type))
+
     def reserve_workspace(self) -> None:
         if not self.use_prims_ts:
             return

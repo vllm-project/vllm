@@ -857,6 +857,12 @@ class AttentionImplBase(ABC, Generic[T]):
     def process_weights_after_loading(self, act_dtype: torch.dtype):
         pass
 
+    def prepare_capture_state(self) -> None:
+        """Build persistent state the forward would otherwise create lazily,
+        such as a workspace shared by all layers. Called after the model is
+        loaded, in the runtime allocation context, so sleep mode offloads it and
+        memory profiling counts it as persistent memory. Must be idempotent."""
+
     def get_impl_variants(self) -> tuple["AttentionImplBase", ...]:
         return (self,)
 
