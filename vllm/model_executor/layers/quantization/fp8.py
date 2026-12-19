@@ -760,7 +760,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_key=self.weight_quant_key,
             num_w13_shards=self.moe.w13_num_shards,
             weight_block_size=self.scale_block_size,
-            w2_weight_block_size=self.w2_scale_block_size,
+            w2_weight_block_size=getattr(self, "w2_scale_block_size", None),
             static_input_scales=self.quant_config.activation_scheme == "static",
             out_dtype=layer.orig_dtype,
         )

@@ -594,7 +594,7 @@ def test_fp8_oot_backend_resolves_weight_block_shape(oot_backends):
         (192, 640, 4, None),  # non-128-aligned hidden_dim
         (2560, 320, 2, None),  # non-128-aligned intermediate_size
         (2560, 160, 1, None),  # non-128-aligned intermediate_size (TP=1)
-        (2560, 576, 4, None),  # gcd(128, 144) = 16 < 32
+        (2560, 1152, 8, None),  # gcd(128, 144) = 16 < 32
     ],
 )
 def test_refine_fp8_moe_block_shape_asymmetric(
