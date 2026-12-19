@@ -36,6 +36,9 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
 )
+from vllm.model_executor.layers.fusion.silu_mul_fp8_quant import (
+    silu_and_mul_fp8_dynamic_token_quant,
+)
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -270,6 +273,39 @@ def _gelu_tanh_mul_fp8_per_token_supported(
     )
 
 
+def _uses_custom_silu_and_mul(act_fn: torch.nn.Module) -> bool:
+    if not isinstance(act_fn, SiluAndMul):
+        return False
+    forward = act_fn._forward_method
+    if type(forward) is FunctionType:
+        try:
+            # Dynamo handles this direct attribute access when unwrapping a
+            # compiled bound method; getattr(..., default) loses that handling.
+            forward = forward._torchdynamo_inline  # type: ignore[attr-defined]
+        except AttributeError:
+            return False
+    return type(forward) is MethodType and forward.__func__ in (
+        type(act_fn).forward_cuda,
+        type(act_fn).forward_hip,
+    )
+
+
+def _silu_and_mul_fp8_dynamic_token_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    return (
+        _uses_custom_silu_and_mul(act_fn)
+        and x.is_cuda
+        and x.ndim in (2, 3)
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and x.shape[-1] >= 2
+        and x.shape[-1] % 2 == 0
+        and getattr(linear, "input_scale_ub", None) is None
+    )
+
+
 if current_platform.is_rocm():
     from vllm.model_executor.layers.fusion.gelu_tanh_mul_fp8_quant import (
         gelu_tanh_mul_fp8_per_token_quant,
@@ -281,9 +317,15 @@ if current_platform.is_rocm():
         _gelu_tanh_mul_fp8_per_token_supported
     )
 
-# Add CUDA-specific entries for dynamic block quantization
+# Add CUDA/ROCm entries for dynamic block and per-token FP8 quantization
 if current_platform.is_cuda_alike():
     _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
+    _FUSED_ACT_QUANT[(SiluAndMul, kFp8DynamicTokenSym)] = (
+        silu_and_mul_fp8_dynamic_token_quant
+    )
+    _FUSED_ACT_QUANT_SUPPORT[(SiluAndMul, kFp8DynamicTokenSym)] = (
+        _silu_and_mul_fp8_dynamic_token_supported
+    )
 
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):
