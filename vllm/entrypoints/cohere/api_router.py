@@ -35,7 +35,7 @@ import json
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
 import vllm.envs as envs
@@ -49,6 +49,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
+from vllm.entrypoints.serve.utils.sse_keep_alive import sse_streaming_response
 from vllm.logger import init_logger
 
 _COHERE_PATH_PREFIX = "/cohere/"
@@ -151,7 +152,7 @@ if _SDK_AVAILABLE:
             case CohereChatV2Response():
                 return JSONResponse(content=result.model_dump(exclude_none=True))
             case _:
-                return StreamingResponse(content=result, media_type="text/event-stream")
+                return sse_streaming_response(result)
 
     @render_router.post(
         "/cohere/v2/chat/render",

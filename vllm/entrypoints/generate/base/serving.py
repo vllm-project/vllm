@@ -3,7 +3,7 @@
 import json
 from collections.abc import Awaitable
 from http import HTTPStatus
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
 from fastapi import Request
 
@@ -30,6 +30,9 @@ from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.v1.metrics.stats import RequestStateStats
+
+if TYPE_CHECKING:
+    from vllm.v1.engine.admission_control import AdmissionReservation
 
 logger = init_logger(__name__)
 
@@ -169,6 +172,12 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
         if self.engine_client.errored:
             raise self.engine_client.dead_error
         self.engine_client.check_admission(n)
+
+    def _preflight_reserve(self, n: int = 1) -> "AdmissionReservation | None":
+        """Run engine preflight checks and reserve `n` admission slots."""
+        if self.engine_client.errored:
+            raise self.engine_client.dead_error
+        return self.engine_client.reserve_admission(n)
 
     def create_streaming_error_response(
         self,

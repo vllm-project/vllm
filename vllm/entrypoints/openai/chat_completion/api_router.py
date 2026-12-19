@@ -5,7 +5,7 @@
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from vllm.entrypoints.openai.chat_completion.batch_serving import OpenAIServingChatBatch
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -23,7 +23,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     with_cancellation,
 )
 from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
-from vllm.entrypoints.serve.utils.sse_keep_alive import with_sse_keep_alive
+from vllm.entrypoints.serve.utils.sse_keep_alive import sse_streaming_response
 
 router = APIRouter()
 ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL = "endpoint-load-metrics-format"
@@ -76,10 +76,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
 
     args = getattr(raw_request.app.state, "args", None)
     keep_alive_interval = getattr(args, "sse_keep_alive_interval", 0)
-    return StreamingResponse(
-        content=with_sse_keep_alive(generator, float(keep_alive_interval)),
-        media_type="text/event-stream",
-    )
+    return sse_streaming_response(generator, float(keep_alive_interval))
 
 
 @router.post(

@@ -5,7 +5,7 @@
 from http import HTTPStatus
 
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -26,6 +26,7 @@ from vllm.entrypoints.serve.utils.api_utils import (
     validate_json_request,
     with_cancellation,
 )
+from vllm.entrypoints.serve.utils.sse_keep_alive import sse_streaming_response
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -84,7 +85,7 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
         logger.debug("Anthropic Messages Response: %s", resp)
         return JSONResponse(content=resp)
 
-    return StreamingResponse(content=generator, media_type="text/event-stream")
+    return sse_streaming_response(generator)
 
 
 @router.post(
