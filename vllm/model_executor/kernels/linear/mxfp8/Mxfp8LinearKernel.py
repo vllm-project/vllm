@@ -22,12 +22,16 @@ class Mxfp8LinearLayerConfig:
     Attributes:
         weight_shape: The layer's `(out_features, in_features)`, i.e. `(N, K)`.
         activation_quant_key: Requested activation format; None means weight-only.
+        scale_block_size: `(rows, cols)` of weight elements one checkpoint
+            scale covers; `(32, 32)` for DeepSeek V4/V4.1, whose loader
+            still hands kernels the scales expanded per row.
 
     """
 
     weight_shape: tuple[int, int]
     bmm_batch_size: int | None = None
     activation_quant_key: QuantKey | None = kMxfp8Dynamic
+    scale_block_size: tuple[int, int] = (1, 32)
 
 
 class Mxfp8LinearKernel(LinearKernel[Mxfp8LinearLayerConfig]):
