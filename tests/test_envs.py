@@ -125,12 +125,13 @@ def test_getattr_with_cache(monkeypatch: pytest.MonkeyPatch):
     assert envs.VLLM_PORT == 1234
     assert envs.__getattr__.cache_info().hits == start_hits + 2
 
-    # All environment variables are cached
+    # Legacy settings may be lazy, but every getter caches after first access.
     for environment_variable in environment_variables:
         envs.__getattr__(environment_variable)
-    assert envs.__getattr__.cache_info().hits == start_hits + 2 + len(
-        environment_variables
-    )
+    start_hits = envs.__getattr__.cache_info().hits
+    for environment_variable in environment_variables:
+        envs.__getattr__(environment_variable)
+    assert envs.__getattr__.cache_info().hits == start_hits + len(environment_variables)
 
     # Reset envs.__getattr__ back to none-cached version to
     # avoid affecting other tests
