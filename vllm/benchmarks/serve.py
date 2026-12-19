@@ -1520,10 +1520,19 @@ async def benchmark(
             print("{:<40} {:<10.2f}".format(f"P{p_word} {metric_name} (ms):", value))
             result[f"p{p_word}_{metric_attribute_name}_ms"] = value
 
-    if task_type == TaskType.GENERATION and tokenizer:
-        process_one_metric("ttft", "TTFT", "Time to First Token")
-        process_one_metric("tpot", "TPOT", "Time per Output Token (excl. 1st token)")
-        process_one_metric("itl", "ITL", "Inter-token Latency")
+    if isinstance(metrics, BenchmarkMetrics):
+        # TTFT and ITL come from the stream. TPOT also needs token counts.
+        if tokenizer or any(o.success and o.ttft > 0 for o in outputs):
+            process_one_metric("ttft", "TTFT", "Time to First Token")
+        if tokenizer or (
+            metrics.total_output > metrics.completed
+            and all(o.output_tokens for o in outputs if o.success)
+        ):
+            process_one_metric(
+                "tpot", "TPOT", "Time per Output Token (excl. 1st token)"
+            )
+        if tokenizer or any(o.success and o.itl for o in outputs):
+            process_one_metric("itl", "ITL", "Inter-token Latency")
     process_one_metric("e2el", "E2EL", "End-to-end Latency")
     if queue_times is not None:
         process_one_metric(
