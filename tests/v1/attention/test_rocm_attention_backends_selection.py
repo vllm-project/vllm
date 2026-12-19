@@ -590,6 +590,68 @@ def test_rdna_prefers_triton_attn(
     assert backend_path == expected_backend.get_path()
 
 
+@pytest.mark.parametrize("has_logits_soft_cap", [False, True])
+@pytest.mark.parametrize("sliding_window", [False, True])
+@pytest.mark.parametrize("head_size", [128, 256])
+def test_logits_soft_cap_backend_selection(
+    head_size,
+    sliding_window,
+    has_logits_soft_cap,
+    mock_get_cdna_version,
+    monkeypatch,
+):
+    """Gemma-2 layers set a soft cap; ROCM_ATTN cannot apply it."""
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.platforms.rocm import RocmPlatform
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx115x", lambda: False)
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: False)
+    monkeypatch.setattr("vllm._aiter_ops.is_aiter_found_and_supported", lambda: False)
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_mha_enabled", classmethod(lambda cls: False)
+    )
+    monkeypatch.setattr(
+        rocm_aiter_ops, "is_rdna_aiter_enabled", classmethod(lambda cls: False)
+    )
+    config = AttentionSelectorConfig(
+        head_size=head_size,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        has_sliding_window=sliding_window,
+        has_logits_soft_cap=has_logits_soft_cap,
+    )
+    backend_path = RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=config
+    )
+    expected = (
+        AttentionBackendEnum.TRITON_ATTN
+        if has_logits_soft_cap
+        else AttentionBackendEnum.ROCM_ATTN
+    )
+    assert backend_path == expected.get_path()
+
+
+def test_explicit_rocm_attn_rejects_logits_soft_cap(mock_get_cdna_version):
+    from vllm.platforms.rocm import RocmPlatform
+
+    config = AttentionSelectorConfig(
+        head_size=128,
+        dtype=torch.bfloat16,
+        kv_cache_dtype="auto",
+        block_size=16,
+        has_logits_soft_cap=True,
+    )
+    with pytest.raises(ValueError, match="logits_soft_cap not supported"):
+        RocmPlatform.get_attn_backend_cls(
+            selected_backend=AttentionBackendEnum.ROCM_ATTN,
+            attn_selector_config=config,
+        )
+
+
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "env_vars, selected_backend, block_size, expected_backend_path, should_raise",

@@ -110,6 +110,10 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_non_causal(cls) -> bool:
         return False
 

@@ -123,6 +123,10 @@ class XpuAttentionBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_sink(cls) -> bool:
         return True
 

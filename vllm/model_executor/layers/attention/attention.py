@@ -403,6 +403,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 use_per_head_quant_scales=use_per_head_quant_scales,
                 attn_type=attn_type,
                 has_sliding_window=sliding_window is not None,
+                has_logits_soft_cap=bool(logits_soft_cap),
             )
         else:
             self.attn_backend = attn_backend

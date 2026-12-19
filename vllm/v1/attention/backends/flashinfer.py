@@ -806,6 +806,10 @@ class FlashInferBackend(AttentionBackend):
         return True
 
     @classmethod
+    def supports_logits_soft_cap(cls) -> bool:
+        return True
+
+    @classmethod
     def supports_mm_prefix(cls) -> bool:
         return _native_mm_prefix(get_current_vllm_config_or_none())
 
