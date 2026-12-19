@@ -123,6 +123,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] DeepSeek V2-Lite Prefetch Offload Accuracy"
   key: deepseek-v2-lite-prefetch-offload-accuracy-h100
+  gpu_memory_gib: 26
   timeout_in_minutes: 20
   device: h100
   optional: true
