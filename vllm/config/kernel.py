@@ -562,7 +562,8 @@ class KernelConfig:
     - "rdna_hybrid": Use the hybrid W4A16 kernels, HIP skinny GEMM for decode
       and Triton for prefill (ROCm gfx115x only, symmetric int4 with
       group size 128)
-    - "hpc": Use HPC kernels (FP8 and Hopper only)
+    - "hpc": Use HPC-Ops kernels (FP8 on Hopper; MXFP8 and MXFP4 x MXFP8 on
+      SM120, with 128-block FP8 checkpoints converted at load time)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
     """
