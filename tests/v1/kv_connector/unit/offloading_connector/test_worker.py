@@ -381,22 +381,25 @@ def test_failed_load_fails_its_request():
     _, finished_recving = worker.get_finished(set())
 
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
     assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
+    assert worker.get_block_ids_with_load_errors() == set()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {12: 1}
     assert meta.failed_jobs == {12}
 
 
-def test_failed_sync_load_raises():
-    """A sync load's request already ran on the KV it was meant to load."""
+def test_failed_sync_load_reports_its_blocks():
+    """A sync load reports its failed blocks in the pass that detects them."""
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.start_kv_transfers(_load_metadata(13, sync=True))
     worker.worker.get_finished.return_value = _failed(13)
 
-    with pytest.raises(RuntimeError, match="sync load job 13 failed"):
-        worker.get_finished(set())
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
 
 
 def test_store_submit_rejected_marks_it_failed():
@@ -422,20 +425,31 @@ def test_async_load_submit_rejected_fails_its_request():
 
     _, finished_recving = worker.get_finished(set())
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
+    assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {15: 1}
     assert meta.failed_jobs == {15}
 
 
-def test_sync_load_submit_rejected_raises():
-    """A sync load's request runs this step, so a rejection must fail loudly."""
+def test_sync_load_submit_rejected_reports_its_blocks():
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.worker.submit_load.return_value = False
 
-    with pytest.raises(RuntimeError, match="sync load job 16 failed"):
-        worker.start_kv_transfers(_load_metadata(16, sync=True))
+    worker.start_kv_transfers(_load_metadata(16, sync=True))
+
+    assert worker.get_block_ids_with_load_errors() == {0}
+
+
+def test_sync_load_failure_with_multiple_groups_raises():
+    """Invalid block ids are only unambiguous for a single KV cache group."""
+    worker, _ = _make_worker(_kv_cache_config(2))
+    worker.start_kv_transfers(_load_metadata(19, sync=True))
+    worker.worker.get_finished.return_value = _failed(19)
+
+    with pytest.raises(RuntimeError, match="sync load job 19 failed"):
+        worker.get_finished(set())
 
 
 def test_fatal_store_is_reported_as_fatal():
@@ -463,6 +477,18 @@ def test_fatal_load_is_terminal():
 
     with pytest.raises(RuntimeError, match="load job 18 failed fatally"):
         worker.get_finished(set())
+
+
+def test_async_load_failure_with_multiple_groups_uses_failed_recving():
+    worker, _ = _make_worker(_kv_cache_config(2))
+    worker.start_kv_transfers(_load_metadata(20))
+    worker.worker.get_finished.return_value = _failed(20)
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == {"req"}
+    assert worker.get_block_ids_with_load_errors() == set()
 
 
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
@@ -1096,6 +1122,36 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+def test_block_error_recovery_requires_one_full_attention_group():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        _supports_block_error_recovery,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+        SlidingWindowManager,
+    )
+
+    def config(params, count: int = 1):
+        group = SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+        )
+        return SimpleNamespace(kv_cache_groups=[group] * count)
+
+    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
+    assert not _supports_block_error_recovery(
+        config(SlidingWindowManager.Params(sliding_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(SingleTypeKVCacheManager.Params(), count=2)
+    )
 
 
 def test_register_mamba_cache_block_stride_exceeds_page():
