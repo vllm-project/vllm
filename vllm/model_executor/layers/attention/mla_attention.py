@@ -198,7 +198,6 @@ for chunk_idx in range(cdiv(C, W)):
 return curr_o @ W_O
 """
 
-import functools
 import itertools
 import math
 from abc import abstractmethod
@@ -2325,18 +2324,38 @@ def get_mla_dims(model_config: ModelConfig) -> MLADims:
     )
 
 
-@functools.cache
-def backend_supports_prefill_query_quantization(
-    prefill_backend_name: str,
-) -> bool:
-    """Check FP8 query support for the layer's resolved prefill backend."""
+def prefill_query_quantization_blockers(prefill_backend_name: str) -> list[str]:
+    """Reasons the layer's resolved MLA prefill backend cannot take an FP8 query.
+
+    An empty list means FP8 prefill queries are supported.
+    """
+    # The FP8 prefill kernels currently only exist for the compute capability
+    # 10.x (Blackwell) family.
     if not current_platform.is_device_capability_family(100):
-        return False
-    return prefill_backend_name in (
-        "FLASHINFER",
-        "TRTLLM_RAGGED",
-        "TOKENSPEED_MLA",
+        capability = current_platform.get_device_capability()
+        detected = capability.as_version_str() if capability is not None else "unknown"
+        return [
+            (
+                "FP8 prefill queries require a compute capability 10.x device, "
+                f"detected {detected}"
+            )
+        ]
+
+    from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
+    from vllm.v1.attention.backends.mla.prefill.selector import (
+        _supports_query_quantization,
     )
+
+    try:
+        backend = MLAPrefillBackendEnum[prefill_backend_name]
+    except ValueError:
+        backend = None
+    if backend is None or not _supports_query_quantization(backend):
+        return [
+            f"MLA prefill backend {prefill_backend_name} cannot consume an FP8 query"
+        ]
+
+    return []
 
 
 def should_align_mla_indptr(vllm_config: VllmConfig, prefill_backend_name: str) -> bool:
@@ -2796,27 +2815,34 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         prefill_backend_name: str,
     ) -> torch.dtype:
         """Use the KV group and its prefill backend to select the query dtype."""
-        backend_supported = is_quantized_kv_cache(
-            kv_cache_dtype
-        ) and backend_supports_prefill_query_quantization(prefill_backend_name)
-        use_fp8 = (
-            backend_supported
-            and vllm_config.attention_config.use_prefill_query_quantization
-        )
+        cache_is_quantized = is_quantized_kv_cache(kv_cache_dtype)
+        requested = vllm_config.attention_config.use_prefill_query_quantization
 
-        if use_fp8:
-            fp8_dtype = current_platform.fp8_dtype()
-            logger.info_once("FP8 prefill attention enabled: query data type is FP8")
-            return fp8_dtype
-        elif vllm_config.attention_config.use_prefill_query_quantization:
-            logger.info_once(
-                "Unable to perform FP8 prefill attention when"
-                " use_prefill_query_quantization is enabled. Please"
-                " ensure that --kv-cache-dtype is set to fp8 and your prefill"
-                " backend is compatible with FP8 attention.",
+        if requested and not cache_is_quantized:
+            logger.warning_once(
+                "use_prefill_query_quantization is enabled but the KV cache is"
+                " not quantized. Please set --kv-cache-dtype to fp8 to enable"
+                " FP8 prefill attention.",
             )
             return model_dtype
-        elif backend_supported:
+        elif requested:
+            blockers = prefill_query_quantization_blockers(prefill_backend_name)
+            if not blockers:
+                logger.info_once(
+                    "FP8 prefill attention enabled: query data type is FP8"
+                )
+                return current_platform.fp8_dtype()
+            logger.warning_once(
+                "Unable to perform FP8 prefill attention even though"
+                " use_prefill_query_quantization is enabled: %s. Prefill"
+                " queries will use %s.",
+                "; ".join(blockers),
+                model_dtype,
+            )
+            return model_dtype
+        elif cache_is_quantized and not prefill_query_quantization_blockers(
+            prefill_backend_name
+        ):
             logger.warning_once(
                 "FP8 KV cache is enabled but prefill queries are not "
                 "quantized to FP8. For long-context workloads (ISL >= 4K), "
