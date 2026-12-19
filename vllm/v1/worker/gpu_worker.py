@@ -831,7 +831,7 @@ class Worker(WorkerBase):
             by adjusting the `gpu_memory_utilization` parameter.
 
         """
-        maybe_apply_startup_plan(self)
+        self._startup_plan_fingerprint = maybe_apply_startup_plan(self)
 
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             # still need a profile run which compiles the model for
@@ -1333,7 +1333,14 @@ class Worker(WorkerBase):
 
             logger.info(msg)
 
-            maybe_save_startup_plan(self, kv_cache_memory_bytes_to_requested_limit)
+            maybe_save_startup_plan(
+                self,
+                self._startup_plan_fingerprint,
+                kv_cache_memory_bytes_to_requested_limit,
+            )
+            # The plan records this boot's profiling; elastic EP warms up again
+            # after scaling and must not overwrite it.
+            self._startup_plan_fingerprint = None
 
         if not self.model_runner.is_pooling_model:
             # Every PP rank runs an attention-bearing forward here, so lazily

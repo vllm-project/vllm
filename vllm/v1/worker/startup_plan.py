@@ -143,15 +143,19 @@ def _applicable_kv_cache_memory_bytes(
     return kv_bytes
 
 
-def maybe_apply_startup_plan(worker: "Worker") -> None:
+def maybe_apply_startup_plan(worker: "Worker") -> str | None:
     """If enabled and `--kv-cache-memory` was not set explicitly, apply a
     persisted plan by setting `worker.cache_config.kv_cache_memory_bytes`.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`."""
+
+    Returns the fingerprint to save this boot's plan under, or None when
+    disabled or `--kv-cache-memory` is set. It is computed here, before
+    profiling and CUDA graph capture resolve parts of the config, because the
+    next boot looks the plan up at this same point."""
     if (
         not envs.VLLM_ENABLE_STARTUP_PLAN
         or worker.cache_config.kv_cache_memory_bytes is not None
     ):
-        return
+        return None
     fingerprint = compute_plan_fingerprint(
         worker.vllm_config,
         worker.rank,
@@ -160,11 +164,11 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
     )
     plan = _load_plan(fingerprint)
     if plan is None:
-        return
+        return fingerprint
     current_free_memory = worker.init_snapshot.free_memory
     kv_bytes = _applicable_kv_cache_memory_bytes(plan, current_free_memory)
     if kv_bytes is None:
-        return
+        return fingerprint
     logger.info(
         "Applying persisted startup plan (fingerprint %s): "
         "kv_cache_memory_bytes=%d (%.2f GiB), recorded free-memory "
@@ -177,20 +181,17 @@ def maybe_apply_startup_plan(worker: "Worker") -> None:
         current_free_memory / (1 << 30),
     )
     worker.cache_config.kv_cache_memory_bytes = kv_bytes
+    return fingerprint
 
 
-def maybe_save_startup_plan(worker: "Worker", kv_cache_memory_bytes: int) -> None:
-    """Atomically persist this boot's profiling result for future boots.
-    No-op unless `VLLM_ENABLE_STARTUP_PLAN=1`; failures are logged,
-    never raised."""
-    if not envs.VLLM_ENABLE_STARTUP_PLAN:
+def maybe_save_startup_plan(
+    worker: "Worker", fingerprint: str | None, kv_cache_memory_bytes: int
+) -> None:
+    """Atomically persist this boot's profiling result for future boots under
+    the fingerprint `maybe_apply_startup_plan` returned. No-op when that was
+    None; failures are logged, never raised."""
+    if fingerprint is None:
         return
-    fingerprint = compute_plan_fingerprint(
-        worker.vllm_config,
-        worker.rank,
-        worker.parallel_config.world_size,
-        _pp_transport_in_use(worker),
-    )
     path = _plan_path(fingerprint)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)

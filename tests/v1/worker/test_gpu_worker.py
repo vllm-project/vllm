@@ -14,6 +14,7 @@ from tests.utils import create_new_process_for_each_test
 from vllm import LLM
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.worker import gpu_worker, startup_plan
 from vllm.v1.worker.gpu_worker import maybe_rocm_profiling_fallback
@@ -546,9 +547,14 @@ def test_startup_plan_fingerprint_sensitivity(plan_env):
         assert base != fp(_plan_worker().vllm_config, 0, 1)
 
 
+def _record_plan(worker, kv_bytes):
+    """One profiling boot: look a plan up, then save this boot's result."""
+    maybe_save_startup_plan(worker, maybe_apply_startup_plan(worker), kv_bytes)
+
+
 def test_startup_plan_apply_gate(plan_env):
     """Only a fingerprint-matching, memory-safe plan is ever applied."""
-    maybe_save_startup_plan(_plan_worker(), 50 * GiB_bytes)
+    _record_plan(_plan_worker(), 50 * GiB_bytes)
 
     applied = _plan_worker()
     maybe_apply_startup_plan(applied)
@@ -569,7 +575,7 @@ def test_startup_plan_apply_gate(plan_env):
 def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):
     """Ignore an old-schema budget even when the fingerprint matches."""
     worker = _plan_worker()
-    maybe_save_startup_plan(worker, 1024)
+    _record_plan(worker, 1024)
     fingerprint = startup_plan.compute_plan_fingerprint(worker.vllm_config, 0, 1)
     path = startup_plan._plan_path(fingerprint)
     with open(path) as f:
@@ -581,6 +587,58 @@ def test_startup_plan_rejects_budget_recorded_before_aux_capture(plan_env):
     maybe_apply_startup_plan(worker)
 
     assert worker.cache_config.kv_cache_memory_bytes is None
+
+
+def test_startup_plan_saved_under_the_fingerprint_it_was_looked_up_by(plan_env):
+    """Profiling and CUDA graph capture resolve config fields that the
+    fingerprint hashes, such as the CUDA graph mode; the next boot must still
+    find the plan."""
+    first = _plan_worker()
+    fingerprint = maybe_apply_startup_plan(first)
+    first.vllm_config.compile_factors = lambda: {"id": "resolved during boot"}
+    maybe_save_startup_plan(first, fingerprint, 50 * GiB_bytes)
+
+    second = _plan_worker()
+    maybe_apply_startup_plan(second)
+    assert second.cache_config.kv_cache_memory_bytes == 50 * GiB_bytes
+
+
+def test_startup_plan_not_saved_when_disabled(plan_env, monkeypatch, tmp_path):
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    _record_plan(_plan_worker(), 50 * GiB_bytes)
+    assert not (tmp_path / "startup_plan").exists()
+
+
+def _startup_plan_state(worker):
+    return (
+        worker.cache_config.kv_cache_memory_bytes,
+        worker.vllm_config.compilation_config.cudagraph_mode.name,
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_flashinfer(), reason="Needs FlashInfer."
+)
+def test_startup_plan_applied_after_boot_rewrites_cudagraph_mode(
+    vllm_runner, enable_pickle, monkeypatch, tmp_path
+):
+    """FlashInfer cannot capture FULL graphs of mixed batches, so boot rewrites the
+    requested mode, which the fingerprint hashes. The second boot must still apply
+    the plan the first one saved."""
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+    states = []
+    for _ in range(2):
+        with vllm_runner(
+            "Qwen/Qwen3-0.6B",
+            attention_backend="FLASHINFER",
+            compilation_config={"cudagraph_mode": "FULL"},
+        ) as runner:
+            states += runner.llm.collective_rpc(_startup_plan_state)
+    (first_kv_bytes, first_mode), (second_kv_bytes, _) = states
+    assert first_mode != "FULL"
+    assert first_kv_bytes is None
+    assert second_kv_bytes is not None
 
 
 # Memory accounting of the profiling run (Worker.determine_available_memory).
