@@ -405,6 +405,15 @@ class AmdKernelsConfig:
     """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
     `amd_kernels` `fp8kv_prefill`."""
 
+    ergo_relu2_row_skip: bool = False
+    """Ergo `moe_experts` route: re-lay each routed expert's down projection
+    in place at load (no extra memory) so that a decode step reads only the
+    intermediate rows whose ReLU² activation is nonzero for some token of an
+    expert's row block. The route must serve every MoE call: it needs expert
+    parallelism, and EPLB, weight transfer, `ergo_fused_ep_prefill` and
+    `--monokernel` (which runs the smallest decode steps faster) are refused.
+    Off: AITER's layout."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:

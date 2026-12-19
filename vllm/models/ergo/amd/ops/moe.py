@@ -32,15 +32,16 @@ path. `amd_kernels` imports are lazy.
 
 import functools
 import importlib
+import inspect
 from collections.abc import Callable
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
 from vllm.distributed import get_ep_group
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.logger import init_logger
-from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
+from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, available, covered
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -60,6 +61,44 @@ ROUTES = AmdKernelsRoutes(
     ),
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
+
+
+def relu2_row_skip_refusals(vllm_config) -> list[str]:
+    """Why `AmdKernelsConfig.ergo_relu2_row_skip` cannot run in this deployment
+    (every reason; none when it is off). The re-laid w2 has one reader, the
+    `moe_experts` route, so every MoE call must take it."""
+    kc = vllm_config.kernel_config
+    akr = kc.amd_kernels
+    if not akr.ergo_relu2_row_skip:
+        return []
+    reasons = []
+    if "moe_experts" not in ROUTES.resolve(
+        akr.enabled, akr.disabled_routes, available()
+    ):
+        reasons.append(
+            "ergo_relu2_row_skip needs the amd_kernels moe_experts route (ROCm gfx950)"
+        )
+    if kc.monokernel:
+        reasons.append(
+            "ergo_relu2_row_skip and monokernel exclude each other: the monokernel "
+            "reads the routed w2 in AITER's layout"
+        )
+    if akr.ergo_fused_ep_prefill:
+        reasons.append(
+            "ergo_relu2_row_skip and ergo_fused_ep_prefill exclude each other: "
+            "fused EP reads the routed w2 in AITER's layout"
+        )
+    pc = vllm_config.parallel_config
+    if not pc.enable_expert_parallel:
+        reasons.append("ergo_relu2_row_skip needs expert parallelism")
+    if pc.enable_eplb:
+        # the route's fixed slot map would miss EPLB's rebalancing
+        reasons.append("ergo_relu2_row_skip: no EPLB")
+    if vllm_config.weight_transfer_config is not None:
+        # transferred weights arrive in AITER's layout
+        reasons.append("ergo_relu2_row_skip: no weight transfer")
+    return reasons
+
 
 # Smallest step the MoE routes serve.
 MIN_ROWS = 1
@@ -366,7 +405,7 @@ def _full_ring_tables(pool) -> torch.Tensor:
 class AkrExperts:
     """Routes `moe_experts` and `moe_router` of one Ergo MoE layer."""
 
-    _warmed = False
+    _warmed: ClassVar[set[bool]] = set()  # w2 layouts (`w2_rows`) warmed up
 
     def __init__(
         self,
@@ -426,6 +465,11 @@ class AkrExperts:
         self.ring, self.ring_layer = pool, layer
         self.ring_tables = _full_ring_tables(pool) if pool.static else pool.tables
 
+    @property
+    def w2_rows(self) -> bool:
+        """w2 in the row layout (`AmdKernelsConfig.ergo_relu2_row_skip`)."""
+        return getattr(self.weights, "w2_rows", False)
+
     @classmethod
     def prepare(cls, moe, experts, reason: str | None) -> "AkrExperts | None":
         from amd_kernels.moe import (
@@ -441,6 +485,13 @@ class AkrExperts:
             )
             if offset is None:
                 reason = "this rank's experts are not one contiguous block"
+        skip: dict[str, Any] = {}
+        if moe.relu2_row_skip:
+            # w2 is re-laid in place for the route's calls
+            skip = {"tokens": moe.max_step_rows, "w2_rows": True}
+            accepted = inspect.signature(prepare_relu2_norm_expert_weights).parameters
+            if reason is None and not skip.keys() <= accepted.keys():
+                reason = "the installed amd_kernels has no w2_rows"
         if reason is None:
             qc = experts.quant_config
             weights = prepare_relu2_norm_expert_weights(
@@ -450,6 +501,7 @@ class AkrExperts:
                 qc.w2_scale,
                 moe.top_k,
                 shuffled=True,
+                **skip,
             )
             if isinstance(weights, str):
                 reason = weights
@@ -476,9 +528,9 @@ class AkrExperts:
         """Compile every variant and allocate the kernels' per-device counters
         and workspaces before graph capture: one bf16-row decode and prefill
         call, and the same on the router's MXFP8 rows."""
-        if AkrExperts._warmed:
+        if self.w2_rows in AkrExperts._warmed:
             return
-        AkrExperts._warmed = True
+        AkrExperts._warmed.add(self.w2_rows)
         dev = self.norm_scale.device
         for n in (MIN_ROWS, 2048):
             x = torch.zeros(
