@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -417,6 +418,28 @@ def test_load_audio_unknown_backend_rejected(dummy_audio_bytes):
     """An unknown backend must fail loudly instead of silently degrading."""
     with pytest.raises(ValueError, match="Unknown audio backend"):
         load_audio(BytesIO(dummy_audio_bytes), sr=None, backend="not_a_backend")
+
+
+def _wav_without_decoder() -> bytes:
+    """A well-formed WAV whose format tag (0x1234) FFmpeg can demux but has
+    no decoder for."""
+    fmt = struct.pack("<HHIIHH", 0x1234, 1, 16000, 32000, 2, 16)
+    data = bytes(320)
+    body = (
+        b"WAVEfmt "
+        + struct.pack("<I", len(fmt))
+        + fmt
+        + b"data"
+        + struct.pack("<I", len(data))
+        + data
+    )
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def test_pyav_missing_decoder_raises_value_error():
+    """A stream PyAV can open but not decode is a client error, not a crash."""
+    with pytest.raises(ValueError, match="no decoder"):
+        AudioMediaIO(audio_backend="pyav").load_bytes(_wav_without_decoder())
 
 
 def test_load_audio_auto_falls_back_without_torchcodec(dummy_audio_bytes):
