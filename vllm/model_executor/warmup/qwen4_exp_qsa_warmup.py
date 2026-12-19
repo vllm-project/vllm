@@ -91,11 +91,10 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             prefill_width,
         )
 
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import hisparse_decode_paged_cache
+
     nvfp4_owner = owners.get(True)
-    if nvfp4_owner is not None and (
-        current_platform.has_device_capability(110)
-        or nvfp4_owner.index_group is not None
-    ):
+    if nvfp4_owner is not None and current_platform.has_device_capability(110):
         from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import (
             warmup_qsa_nvfp4_triton,
         )
@@ -111,12 +110,10 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         logger.info("Warmed up Qwen4Exp QSA NVFP4 kernels: %s.", nvfp4_profiles)
         if nvfp4_owner.index_group is not None:
             hot_profiles = warmup_qsa_nvfp4_triton(
-                nvfp4_owner.impl.kv_view(nvfp4_owner.index_group.physical_kv_cache(0)),
-                block_table_for(nvfp4_owner.layer_name),
+                *hisparse_decode_paged_cache(nvfp4_owner),
                 num_query_heads=nvfp4_owner.num_heads,
                 block_topk=indexer.block_topk,
                 compress_ratio=indexer.compress_ratio,
-                physical_indices=True,
             )
             logger.info(
                 "Warmed up Qwen4Exp QSA NVFP4 HiSparse decode kernels: %s.",
@@ -146,11 +143,9 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     )
     if owner.index_group is not None:
         hot_profiles = warmup_qsa_sparse_paged_attention(
-            owner.impl.kv_view(owner.index_group.physical_kv_cache(0)),
-            block_table_for(owner.layer_name),
+            *hisparse_decode_paged_cache(owner),
             num_query_heads=owner.num_heads,
             block_topk=indexer.block_topk,
             compress_ratio=indexer.compress_ratio,
-            physical_indices=True,
         )
         logger.info("Warmed up Qwen4Exp QSA HiSparse decode kernels: %s.", hot_profiles)
