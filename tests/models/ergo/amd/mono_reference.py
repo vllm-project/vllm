@@ -162,9 +162,10 @@ def _fill(name: str, t: torch.Tensor, rank: int) -> None:
     def randn(scale=1.0, shift=0.0):
         return torch.randn(t.shape, generator=g, device=t.device) * scale + shift
 
-    u8 = t.view(torch.uint8) if t.dtype in (torch.uint8, torch.float4_e2m1fn_x2) else t
-    if t.dtype == torch.uint8 and "scale" in name:
-        t.copy_(torch.randint(117, 122, t.shape, generator=g, device=t.device))
+    byte_types = (torch.uint8, torch.float4_e2m1fn_x2, torch.float8_e8m0fnu)
+    u8 = t.view(torch.uint8) if t.dtype in byte_types else t
+    if u8.dtype == torch.uint8 and "scale" in name:
+        u8.copy_(torch.randint(117, 122, t.shape, generator=g, device=t.device))
     elif u8.dtype == torch.uint8:
         u8.copy_(torch.randint(0, 256, u8.shape, generator=g, device=t.device))
     elif not torch.is_floating_point(t):
