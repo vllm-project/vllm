@@ -44,11 +44,15 @@ class PrefillBudget:
             return min(tokens, self.max_tokens, self.drain_grant_tokens)
         if (
             request_id in self.aged_prefill_ids
-            and not self._costs
+            and request_id not in self._costs
             and available < unit_ms
         ):
             # One aged token may exceed the soft time target; the controller
             # bounds the number of outstanding steps that can use this escape.
+            # Gate on this request's own charge, not on whether any request
+            # has been charged this step: a different request admitted
+            # earlier in the same step must not block this aged waiter's
+            # one-token escape.
             return min(tokens, self.max_tokens, 1)
         if self.request_limit_ms is not None:
             # A long running prompt must leave admission room for other prompts.
