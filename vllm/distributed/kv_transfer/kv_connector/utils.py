@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -122,6 +123,23 @@ def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
     if issubclass(group.manager_cls, SlidingWindowManager):
         return cdiv(group.sliding_window_reach, group.block_size) + 1
     return 0
+
+
+def would_split_unchunked_mm_input(
+    vllm_config: VllmConfig,
+    request: "Request",
+    backoff: int,
+) -> bool:
+    """Return True if truncating ``backoff`` trailing prompt tokens would cut
+    inside an unchunked multimodal placeholder and stall the prefiller."""
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    if getattr(scheduler_config, "disable_chunked_mm_input", False) is not True:
+        return False
+    remaining = request.num_prompt_tokens - backoff
+    return any(
+        f.mm_position.offset + f.mm_position.length > remaining
+        for f in (getattr(request, "mm_features", None) or ())
+    )
 
 
 def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):

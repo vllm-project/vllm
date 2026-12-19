@@ -854,6 +854,7 @@ def make_nixl_scheduler(
     has_mamba: bool = False,
     is_hma_required: bool = False,
     bounded_replay: bool = False,
+    has_sliding_window: bool = False,
     heartbeat: bool = False,
     kv_lease_duration: int = 30,
 ):
@@ -870,6 +871,7 @@ def make_nixl_scheduler(
 
     sched = object.__new__(NixlConnectorScheduler)
     sched._has_mamba = has_mamba
+    sched._has_sliding_window = has_sliding_window
     sched._bounded_replay = bounded_replay
     sched._mamba_checkpoint_backoff = False
     sched._kv_cache_manager = SimpleNamespace(
@@ -878,6 +880,7 @@ def make_nixl_scheduler(
     sched._is_hma_required = is_hma_required
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
+        swa_enabled=has_sliding_window,
         mamba_enabled=has_mamba,
     )
     sched.kv_cache_config.hash_block_size = 16
@@ -886,6 +889,7 @@ def make_nixl_scheduler(
         num_reprefillable_tokens=0,
         num_hash_lookahead_tokens=0,
         cache_config=CacheConfig(block_size=16),
+        scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         kv_transfer_config=None,
     )
@@ -951,6 +955,7 @@ def make_nixl_push_scheduler(
     sched.side_channel_port = 5600
     sched.is_bidirectional_kv_xfer_enabled = is_bidirectional_kv_xfer_enabled
     sched._has_mamba = has_mamba
+    sched._has_sliding_window = False
     sched._bounded_replay = False
     sched._mamba_checkpoint_backoff = False
     sched._kv_cache_manager = SimpleNamespace(
@@ -968,6 +973,7 @@ def make_nixl_push_scheduler(
     vllm_config.parallel_config.tensor_parallel_size = 1
     vllm_config.parallel_config.decode_context_parallel_size = 1
     vllm_config.cache_config = CacheConfig(block_size=16)
+    vllm_config.scheduler_config.disable_chunked_mm_input = False
     vllm_config.num_prefill_lookahead_tokens = 0
     vllm_config.num_reprefillable_tokens = 0
     vllm_config.num_hash_lookahead_tokens = 0

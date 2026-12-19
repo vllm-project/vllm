@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
     clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
+    would_split_unchunked_mm_input,
     yield_req_data,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -39,6 +40,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 
 if TYPE_CHECKING:
@@ -105,6 +107,10 @@ class NixlBaseConnectorScheduler:
             )
         )
         self._has_mamba = kv_cache_config.has_mamba_layers
+        self._has_sliding_window = any(
+            issubclass(g.manager_cls, SlidingWindowManager)
+            for g in kv_cache_config.kv_cache_groups
+        )
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
@@ -464,16 +470,20 @@ class NixlBaseConnectorScheduler:
         """Trailing prompt tokens the prefiller must not compute; the decoder
         recomputes them locally.
 
-        Mamba needs h(N-1) so the decoder can derive h(N) itself. DSV41's sliding
-        window under bounded replay is not replayed after a P/D load, so it must
-        be laid out for the token the decoder recomputes. Multi-module
+        Mamba needs h(N-1) so the decoder can derive h(N) itself. Sliding-window
+        groups drop the trailing retained block if P advances through the last
+        token (and DSV41's bounded-replay sequence-parallel conv mix leaves an
+        earlier row stale on non-owner TP ranks), so P must stop one token short
+        to keep P and D block lists and boundary states aligned. Multi-module
         MTP needs to keep its whole lookahead window off of the prefiller, which
         would otherwise embed the unverified drafts in the MTP layer's KV cache. The
         decoder would never rebuild them, because the update is sized by the rejection
         count, which is zero for the first decode.
         """
         return max(
-            1 if self._has_mamba or self._bounded_replay else 0,
+            1
+            if self._has_mamba or self._has_sliding_window or self._bounded_replay
+            else 0,
             self.vllm_config.num_reprefillable_tokens,
         )
 
@@ -529,7 +539,9 @@ class NixlBaseConnectorScheduler:
         remote_num_tokens = params.get("remote_num_tokens")
         if not remote_num_tokens or remote_num_tokens == expected:
             return expected
-        if remote_num_tokens <= max_tokens or not self._has_mamba:
+        if remote_num_tokens <= max_tokens or not (
+            self._has_mamba or self._has_sliding_window
+        ):
             # Attention KV is valid for any prefix of what P computed, and a
             # recurrent state is valid exactly at P's count.
             logger.warning_once(
@@ -574,6 +586,9 @@ class NixlBaseConnectorScheduler:
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
+            # With disable_chunked_mm_input, cutting into a trailing MM
+            # placeholder leaves P permanently unable to schedule its tail.
+            and not would_split_unchunked_mm_input(self.vllm_config, request, backoff)
         ):
             if request.prompt_token_ids is not None:
                 del request.prompt_token_ids[-backoff:]
