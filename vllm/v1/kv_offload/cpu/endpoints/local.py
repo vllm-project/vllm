@@ -52,6 +52,22 @@ def _canonical_block_sizes(
     return canonical_bytes_per_block
 
 
+def _copy_sizes(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]], canonical_layout: bool
+) -> list[int]:
+    """Payload sizes of the copy descriptors: the device page of each ref, or
+    each mapped fragment under the canonical layout."""
+    sizes: list[int] = []
+    for layer_refs in layer_refs_per_group:
+        for ref in layer_refs:
+            if canonical_layout:
+                assert ref.mapping is not None
+                sizes.extend(run.fragment_size for run in ref.mapping.runs)
+            else:
+                sizes.append(ref.page_size_bytes)
+    return sizes
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -231,6 +247,7 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._page_sizes = [
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
             ]
+            self._copy_sizes = _copy_sizes(kv_caches.group_data_refs, canonical_layout)
         except Exception:
             self.abort_startup_cleanup()
             raise
@@ -256,6 +273,7 @@ class LocalCPUEndpoint(CPUEndpoint):
             device_to_cpu=device_to_cpu,
             host_memory_is_pinned=self._host_memory_is_pinned,
             page_sizes=self._page_sizes,
+            copy_sizes=self._copy_sizes,
         )
 
     def start(self) -> None:
