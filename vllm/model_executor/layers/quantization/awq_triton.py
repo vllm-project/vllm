@@ -3,9 +3,11 @@
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 AWQ_TRITON_SUPPORTED_GROUP_SIZES = [-1, 32, 64, 128]
+_GFX11_STREAMING_STORE_THRESHOLD_BYTES = 96 * 1024 * 1024
 
 
 @triton.jit
@@ -19,6 +21,7 @@ def awq_dequantize_kernel(
     num_rows,  # input num rows in qweight
     BLOCK_SIZE_X: tl.constexpr,
     BLOCK_SIZE_Y: tl.constexpr,
+    USE_STREAMING_STORE: tl.constexpr = False,
 ):
     # Set up the pids.
     pid_x = tl.program_id(axis=0)
@@ -102,7 +105,15 @@ def awq_dequantize_kernel(
     iweights = iweights.to(result_ptr.type.element_ty)
 
     # Finally, store.
-    tl.store(result_ptr + result_offsets, iweights, result_masks)
+    if USE_STREAMING_STORE:
+        tl.store(
+            result_ptr + result_offsets,
+            iweights,
+            result_masks,
+            cache_modifier=".cs",
+        )
+    else:
+        tl.store(result_ptr + result_offsets, iweights, result_masks)
 
 
 @triton.jit
@@ -260,6 +271,25 @@ def awq_dequantize_triton(
     Y = qweight.shape[0]  # num rows
     X = qweight.shape[1]  # num cols
 
+    use_streaming_store = False
+    launch_kwargs: dict[str, int] = {}
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx11
+
+        # W7900 (gfx1100) has 96 MiB Infinity Cache (L3). Outputs larger than
+        # 96 MiB thrash L3, so bypass L3 with streaming (.cs) stores.
+        if (
+            on_gfx11()
+            and result.numel() * result.element_size()
+            > _GFX11_STREAMING_STORE_THRESHOLD_BYTES
+        ):
+            use_streaming_store = True
+            launch_kwargs = {
+                "num_warps": 1,
+                "num_stages": 1,
+                "waves_per_eu": 0,
+            }
+
     grid = lambda META: (
         triton.cdiv(X, META["BLOCK_SIZE_X"]),
         triton.cdiv(Y, META["BLOCK_SIZE_Y"]),
@@ -274,6 +304,8 @@ def awq_dequantize_triton(
         Y,
         BLOCK_SIZE_X=block_size_x,
         BLOCK_SIZE_Y=block_size_y,
+        USE_STREAMING_STORE=use_streaming_store,
+        **launch_kwargs,
     )
 
     return result
