@@ -4,7 +4,10 @@
 import pytest
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from tests.reasoning.utils import run_reasoning_extraction
+from tests.reasoning.utils import (
+    run_reasoning_extraction,
+    run_reasoning_extraction_streaming,
+)
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
 
 parser_name = "deepseek_r1"
@@ -286,3 +289,33 @@ def test_reasoning(
     else:
         content_ids = parser.extract_content_ids(output)
         assert content_ids == []
+
+
+MULTI_TOKEN_DELTA_CASES = [
+    pytest.param(
+        ["<think>Step", " 1: 2+2=4.</think>", "The answer is 4."],
+        "Step 1: 2+2=4.",
+        "The answer is 4.",
+        id="start_token_grouped_with_text",
+    ),
+    pytest.param(
+        ["<think>reasoning</think>"],
+        "reasoning",
+        None,
+        id="start_and_end_in_one_delta_no_content",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "deltas, expected_reasoning, expected_content", MULTI_TOKEN_DELTA_CASES
+)
+def test_reasoning_streaming_multi_token_deltas(
+    deltas, expected_reasoning, expected_content, deepseek_r1_qwen_tokenizer
+):
+    parser = ReasoningParserManager.get_reasoning_parser(parser_name)(
+        deepseek_r1_qwen_tokenizer
+    )
+    reconstructor = run_reasoning_extraction_streaming(parser, deltas)
+    assert reconstructor.reasoning == expected_reasoning
+    assert (reconstructor.other_content or None) == expected_content
