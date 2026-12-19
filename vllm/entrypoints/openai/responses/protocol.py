@@ -770,6 +770,8 @@ class ResponsesRequest(OpenAIBaseModel):
             truncate_prompt_tokens=-1 if self.truncation != "disabled" else None,
             max_total_tokens_param="max_model_len",
             max_output_tokens_param="max_output_tokens",
+            # The chat template adds the special tokens itself.
+            add_special_tokens=False,
         )
 
     _grammar_from_parser: bool = PrivateAttr(default=False)
