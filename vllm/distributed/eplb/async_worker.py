@@ -280,7 +280,7 @@ class AsyncEplbRunner:
         assert active is not None
         model_state, layer_idx, _ = active.layers_pending[0]
         ep_group = get_ep_group()
-        busy = torch.zeros(ep_group.world_size, dtype=torch.int32)
+        busy = torch.zeros(ep_group.world_size, dtype=torch.int32, device="cpu")
         busy[ep_group.rank_in_group] = int(not active.job.done())
         ep_group.cpu_all_reduce_(busy)
         return model_state, layer_idx, busy.nonzero().flatten().tolist()
@@ -371,22 +371,25 @@ class AsyncEplbRunner:
         done = active.job.done()
         error = active.job.exception() if done else None
         ep_group = get_ep_group()
-        # One row per rank, because cpu_all_reduce_ only sums.
-        flags = torch.zeros(ep_group.world_size, 2, dtype=torch.int32, device="cpu")
-        if isinstance(error, AsyncEplbError):
-            # The ranks whose error made this job fail.
-            flags[error.ranks, 0] = 1
-        elif error is not None:
-            flags[ep_group.rank_in_group, 0] = 1
-        flags[ep_group.rank_in_group, 1] = int(not done)
-        ep_group.cpu_all_reduce_(flags)
-        failed, busy = flags.T
-        if failed.any():
+        counts = torch.tensor(
+            [error is not None, not done], dtype=torch.int32, device="cpu"
+        )
+        ep_group.cpu_all_reduce_(counts)
+        num_failed, num_busy = counts.tolist()
+        if num_failed:
+            # One row per rank names the failed ranks; cpu_all_reduce_ only sums.
+            failed = torch.zeros(ep_group.world_size, dtype=torch.int32, device="cpu")
+            if isinstance(error, AsyncEplbError):
+                # The ranks whose error made this job fail.
+                failed[error.ranks] = 1
+            elif error is not None:
+                failed[ep_group.rank_in_group] = 1
+            ep_group.cpu_all_reduce_(failed)
             if not isinstance(error, AsyncEplbError):
                 cause, error = error, AsyncEplbError(failed)
                 error.__cause__ = cause
             self._fail(error)
-        return not busy.any()
+        return not num_busy
 
     def _fail(self, cause: BaseException) -> NoReturn:
         self._state = FailedRebalanceState(cause)
