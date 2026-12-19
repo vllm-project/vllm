@@ -13,6 +13,7 @@ from transformers import AutoTokenizer
 from vllm.config import (
     DeviceConfig,
     KVTransferConfig,
+    ParallelConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
     VllmConfig,
@@ -23,6 +24,7 @@ from vllm.config.structured_outputs import StructuredOutputsBackend
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.reasoning import ReasoningParser
+from vllm.reasoning.k2_horizon_reasoning_parser import K2HorizonReasoningParser
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.request import Request
@@ -131,8 +133,8 @@ def test_kimi_reopened_draft_keeps_first_constraint(tokenizer, mode, close_tail)
         "xgrammar",
         reasoning_ended=False,
         num_spec_tokens=len(draft) if mode == "mask" else 0,
+        reasoner_cls=KimiK3ReasoningParser,
     )
-    manager.reasoner_cls = KimiK3ReasoningParser
     assert request.structured_output_request is not None
     request.append_output_token_ids(tokenizer.encode("Plan") + prefix[:split])
     if mode == "committed":
@@ -316,6 +318,7 @@ def _create_manager(
     num_spec_tokens: int = NUM_SPEC_TOKENS,
     skip_verification: bool = False,
     use_reasoner: bool = True,
+    reasoner_cls: type[ReasoningParser] = MockReasoner,
 ) -> StructuredOutputManager:
     vllm_config = VllmConfig(
         model_config=ModelConfig(tokenizer=TOKENIZER),
@@ -341,7 +344,7 @@ def _create_manager(
     )
     manager = StructuredOutputManager(vllm_config)
     if use_reasoner:
-        manager.reasoner_cls = MockReasoner
+        manager.reasoner_cls = reasoner_cls
     return manager
 
 
@@ -399,6 +402,7 @@ def _build_harness(
     reasoning_parser_kwargs: dict | None = None,
     structured_outputs: StructuredOutputsParams | None = None,
     num_spec_tokens: int = NUM_SPEC_TOKENS,
+    reasoner_cls: type[ReasoningParser] = MockReasoner,
     skip_verification: bool = False,
 ) -> tuple[StructuredOutputManager, Request]:
     manager = _create_manager(
@@ -406,6 +410,7 @@ def _build_harness(
         num_spec_tokens=num_spec_tokens,
         skip_verification=skip_verification,
         use_reasoner=use_reasoner,
+        reasoner_cls=reasoner_cls,
     )
     request = _build_request(
         manager,
@@ -418,6 +423,76 @@ def _build_harness(
         structured_outputs=structured_outputs,
     )
     return manager, request
+
+
+@pytest.mark.parametrize("executor_backend", ["uni", "external_launcher"])
+def test_invalid_reasoning_effort_fails_before_scheduling(
+    executor_backend, monkeypatch
+):
+    """Parser construction errors fail the request and leave valid requests usable."""
+    # External launcher updates this environment variable during configuration.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    manager = StructuredOutputManager(
+        VllmConfig(
+            model_config=ModelConfig(
+                model="IFM/K2-Horizon-0.9B",
+                trust_remote_code=True,
+                enforce_eager=True,
+                max_model_len=128,
+            ),
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=ParallelConfig(
+                distributed_executor_backend=executor_backend,
+            ),
+            structured_outputs_config=StructuredOutputsConfig(
+                backend="xgrammar", reasoning_parser="k2_horizon"
+            ),
+        )
+    )
+
+    def make_request(effort: object) -> Request:
+        params = StructuredOutputsParams(json='{"type": "boolean"}')
+        params._backend = "xgrammar"
+        return Request(
+            request_id=f"effort-{effort!r}",
+            prompt_token_ids=manager.tokenizer.encode("Hello"),
+            sampling_params=SamplingParams(max_tokens=4, structured_outputs=params),
+            pooling_params=None,
+            reasoning_parser_kwargs={
+                "chat_template_kwargs": {"reasoning_effort": effort}
+            },
+        )
+
+    try:
+        invalid_efforts: tuple[object, ...] = ("123", None, {}, 123)
+        for effort in invalid_efforts:
+            request = make_request(effort)
+            manager.grammar_init(request)
+            _wait_for_grammar(request)
+            structured_req = request.structured_output_request
+            assert structured_req is not None
+            error = structured_req.grammar
+            assert isinstance(error, ValueError)
+            assert str(error) == (
+                f"Unsupported reasoning_effort {effort!r}. "
+                "Supported values: high, medium, low."
+            )
+            assert structured_req.reasoner is None
+
+        valid = make_request("high")
+        manager.grammar_init(valid)
+        _wait_for_grammar(valid)
+        structured_req = valid.structured_output_request
+        assert structured_req is not None
+        assert structured_req.grammar is not None
+        assert not isinstance(structured_req.grammar, Exception)
+        reasoner = structured_req.reasoner
+        assert isinstance(reasoner, K2HorizonReasoningParser)
+        assert reasoner.start_token == "<ifm|think>"
+        manager.grammar_bitmask({valid.request_id: valid}, [valid.request_id], {})
+        assert structured_req.reasoner is reasoner
+    finally:
+        manager.clear_backend()
 
 
 @pytest.mark.parametrize("skip_verification", [False, True])
@@ -709,9 +784,8 @@ def test_real_flow(
         prefix=case.prefix,
         reasoning_ended=case.reasoning_ended,
         reasoning_parser_kwargs=reasoner_kwargs,
+        reasoner_cls=MockEngineReasoner if case.engine_reasoner else MockReasoner,
     )
-    if case.engine_reasoner:
-        manager.reasoner_cls = MockEngineReasoner
 
     raw_drafts = _to_token_ids(tokenizer, case.raw_drafts)
     expected_texts = (
@@ -767,8 +841,8 @@ def test_reasoning_rows_mask_grammar_invalid_implicit_end(
             "end_marker": _single_token(tokenizer, THINK_END),
         },
         structured_outputs=structured_outputs,
+        reasoner_cls=MockEngineReasoner,
     )
-    manager.reasoner_cls = MockEngineReasoner
     drafts = _to_token_ids(tokenizer, raw_drafts)
 
     bitmask = manager.grammar_bitmask(
@@ -791,8 +865,8 @@ def test_parallel_fill_masks_grammar_invalid_implicit_end(
         reasoning_ended=False,
         reasoning_parser_kwargs={"marker": marker, "end_marker": end},
         num_spec_tokens=0,
+        reasoner_cls=MockEngineReasoner,
     )
-    manager.reasoner_cls = MockEngineReasoner
 
     def row_pattern() -> str:
         bitmask = manager.grammar_bitmask(
