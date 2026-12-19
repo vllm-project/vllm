@@ -110,6 +110,15 @@ completion = client.chat.completions.create(
 )
 ```
 
+### KV cache hints on the Rust frontend
+
+On `/v1/completions` and `/v1/chat/completions`, pass `extra_body={"kv_hints": envelope}` to forward KV cache hints to the engine.
+The envelope contains `protocol_version`, `message_id`, and an `actions` list.
+Each action supplies `action_id`, `action_type`, `action_version`, and a `payload` object.
+Omit `kv_hints` or set it to `null` to send no hints (the default).
+The same envelope applies to every prompt and sample in the request.
+The engine decides whether to act on a hint.
+
 ## Extra HTTP Headers
 
 The `X-Request-Id` HTTP request header can be enabled with

@@ -7,6 +7,7 @@ use indexmap::IndexMap;
 use llm_multimodal::ImageDetail;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 pub use vllm_parser::tool::Tool as ChatTool;
 use vllm_text::TextDecodeOptions;
@@ -823,6 +824,9 @@ pub struct ChatRequest {
     /// Stable session identity shared by related requests.
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Optional KV cache hints forwarded to the engine.
+    #[serde(default)]
+    pub kv_hints: Option<KvHintsEnvelope>,
     /// LoRA adapter selected for this request.
     #[serde(default)]
     pub lora_request: Option<LoraRequest>,
@@ -856,6 +860,7 @@ impl ChatRequest {
             add_special_tokens: false,
             data_parallel_rank: None,
             session_id: None,
+            kv_hints: None,
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,

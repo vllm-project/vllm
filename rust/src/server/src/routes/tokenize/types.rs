@@ -158,6 +158,7 @@ impl TokenizeChatRequest {
             add_special_tokens: self.add_special_tokens,
             data_parallel_rank: None,
             session_id: None,
+            kv_hints: None,
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,

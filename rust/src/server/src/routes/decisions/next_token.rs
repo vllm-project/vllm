@@ -276,6 +276,7 @@ fn chat_request(
         data_parallel_rank: options.data_parallel_rank,
         // Like Python, reads run outside any session.
         session_id: None,
+        kv_hints: None,
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,
