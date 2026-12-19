@@ -629,3 +629,88 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+@pytest.mark.parametrize(
+    "attention_blocks, state_blocks, expected",
+    [
+        ([0, 1, 2, 3], [], (64,)),
+        ([0, 1, 2, 3], [3], ()),
+        ([0, 2, 3], [], (16,)),
+        ([], [], ()),
+    ],
+)
+def test_checkpoint_target_requires_dense_attention_not_a_restorable_state(
+    attention_blocks, state_blocks, expected
+):
+    """A missing recurrent state must not hide a proven shared prefix."""
+    coord = _make_coord(
+        [_group(["fa"], _full(16)), _group(["ssm"], _mamba_align(16))],
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    hashes = _hashes(5)
+    pool = ExternalCachedBlockPool(
+        16,
+        {
+            *((0, bytes(hashes[i])) for i in attention_blocks),
+            *((1, bytes(hashes[i])) for i in state_blocks),
+        },
+    )
+    _, hit = coord.find_longest_cache_hit(hashes, 80, pool)
+    assert coord.find_checkpoint_targets(hashes, 81, pool, hit) == expected
+    assert hit == (64 if state_blocks else 0)
+
+
+def test_checkpoint_target_obeys_all_attention_groups_and_prompt_proof_margin():
+    coord = _make_coord(
+        [
+            _group(["fa0"], _full(16)),
+            _group(["fa1"], _full(32)),
+            _group(["ssm"], _mamba_align(16)),
+        ],
+        hash_block_size=16,
+        num_hash_lookahead_tokens=17,
+    )
+    hashes = _hashes(8)
+    pool = ExternalCachedBlockPool(
+        16,
+        {
+            *((0, bytes(h)) for h in hashes),
+            (1, bytes(hashes[1])),
+            (1, bytes(hashes[3])),
+        },
+    )
+    assert coord.find_checkpoint_targets(hashes, 128, pool, 0) == (64,)
+    assert coord.find_checkpoint_targets(hashes, 64, pool, 0) == (32,)
+    assert coord.find_checkpoint_targets(hashes, 32, pool, 0) == ()
+
+
+def test_checkpoint_target_rounds_partial_attention_hits_to_committable_blocks():
+    coord = _make_coord(
+        [
+            _group(["fa"], _full(32)),
+            _group(["ssm"], _mamba_align(16)),
+        ],
+        hash_block_size=8,
+        enable_partial_hash_hits=True,
+    )
+    hashes = _hashes(8)
+    pool = ExternalCachedBlockPool(
+        8,
+        {
+            (0, bytes(hashes[3])),
+            (0, bytes(hashes[6])),
+        },
+    )
+    assert coord.find_checkpoint_targets(hashes, 65, pool, 0) == (32,)
+    assert coord.find_checkpoint_targets(hashes, 65, pool, 32) == ()
+
+
+@pytest.mark.parametrize("mamba", [False, True])
+def test_checkpoint_target_does_not_change_single_policy_models(mamba):
+    layer = _mamba_align(16) if mamba else _full(16)
+    coord = _make_coord([_group(["layer"], layer)], hash_block_size=16)
+    hashes = _hashes(4)
+    pool = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hashes})
+    assert coord.find_checkpoint_targets(hashes, 65, pool, 0) == ()
