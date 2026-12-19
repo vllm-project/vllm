@@ -71,28 +71,47 @@ def _make_layer(gqa_interleaved_layout: bool):
     layer.use_replayssm = False
 
     layer.calls = []
-    layer._forward_core_decode_aiter = lambda **kw: layer.calls.append("aiter")
+    layer.inputs = {}  # the (qkvz, ba) the taken path received
+
+    def decode(path):
+        def run(**kw):
+            layer.calls.append(path)
+            layer.inputs = {"qkvz": kw["qkvz"], "ba": kw["ba"]}
+
+        return run
+
+    def prepare(qkvz, ba, n):
+        layer.inputs = {"qkvz": qkvz, "ba": ba}
+        return (
+            torch.zeros(n, H * K * 2 + HV * V),
+            torch.zeros(n, HV, V),
+            torch.zeros(n, HV),
+            torch.zeros(n, HV),
+        )
+
+    layer._forward_core_decode_aiter = decode("aiter")
+    layer._forward_core_decode_aiter_fused = decode("fused")
     layer._forward_core = lambda **kw: layer.calls.append("generic")
-    layer.prepare_gdn_attention_core_inputs = lambda qkvz, ba, n: (
-        torch.zeros(n, H * K * 2 + HV * V),
-        torch.zeros(n, HV, V),
-        torch.zeros(n, HV),
-        torch.zeros(n, HV),
-    )
+    layer._rms_norm_gated_cuda = lambda *args: None
+    layer.prepare_gdn_attention_core_inputs = prepare
     layer._forward_core_rocm = types.MethodType(
         QwenGatedDeltaNetAttention._forward_core_rocm, layer
     )
     return layer
 
 
-def _run(layer, meta) -> str:
+def _run(layer, meta, qkvz=None, ba=None) -> str:
     num_tokens = max(meta.num_actual_tokens, 1)
     ctx = types.SimpleNamespace(attn_metadata={PREFIX: meta})
     with patch.object(qwen_gdn_linear_attn, "get_forward_context", return_value=ctx):
         layer._forward_core_rocm(
-            qkvz=torch.zeros(num_tokens, 2 * H * K + 2 * HV * V),
-            ba=torch.zeros(num_tokens, 2 * HV),
-            z_out=torch.zeros(num_tokens, HV, V),
+            qkvz=torch.zeros(num_tokens, 2 * H * K + 2 * HV * V)
+            if qkvz is None
+            else qkvz,
+            ba=torch.zeros(num_tokens, 2 * HV) if ba is None else ba,
+            z_out=None
+            if layer.use_aiter_fused_gdn_decode
+            else torch.zeros(num_tokens, HV, V),
             core_attn_out=torch.zeros(num_tokens, HV, V),
         )
     assert len(layer.calls) == 1
@@ -146,6 +165,33 @@ def test_ds_conv_state_uses_the_generic_path(gqa_interleaved_layout: bool) -> No
         qwen_gdn_linear_attn, "is_conv_state_dim_first", return_value=True
     ):
         assert _run(layer, _make_metadata()) == "generic"
+
+
+@pytest.mark.parametrize("decode_only", [True, False], ids=["decode", "has_prefill"])
+def test_ba_split_k_partials_handoff(decode_only: bool) -> None:
+    """The fused in_proj hands over fp32 split-K ba partials and a row-strided
+    qkvz: the fused decode takes both as is, the generic path gets the bf16 sum
+    and a contiguous qkvz."""
+    layer = _make_layer(gqa_interleaved_layout=False)
+    layer.use_aiter_fused_gdn_decode = True
+    meta = _make_metadata() if decode_only else _make_metadata(num_prefills=1)
+    qkvz_size = 2 * H * K + 2 * HV * V
+    qkvzba = torch.randn(
+        meta.num_actual_tokens, qkvz_size + 2 * HV, dtype=torch.bfloat16
+    )
+    qkvz = qkvzba[:, :qkvz_size]
+    ba = torch.randn(10, meta.num_actual_tokens, 2 * HV)
+    path = _run(layer, meta, qkvz=qkvz, ba=ba)
+    if decode_only:
+        assert path == "fused"
+        assert layer.inputs["qkvz"] is qkvz and layer.inputs["ba"] is ba
+    else:
+        assert path == "generic"
+        assert layer.inputs["qkvz"].is_contiguous()
+        torch.testing.assert_close(layer.inputs["qkvz"], qkvz, atol=0, rtol=0)
+        torch.testing.assert_close(
+            layer.inputs["ba"], ba.sum(0).to(torch.bfloat16), atol=0, rtol=0
+        )
 
 
 def _prefill_reference(q, k, v, g, beta, initial_state, lengths):
@@ -368,12 +414,15 @@ def test_hip_prefill_backend_without_kernel():
 # K = V = 128 only.
 @pytest.mark.parametrize("heads", [2, 4, 8, 16])
 @pytest.mark.parametrize("decodes", [1, 6, 33, 64])
+@pytest.mark.parametrize("ba_form", ["dense", "splitk_partials"])
 @torch.inference_mode()
 def test_fused_decode_matches_unfused(
-    ratio, qkvz_layout, state_dtype, heads, decodes, default_vllm_config
+    ratio, qkvz_layout, state_dtype, heads, decodes, ba_form, default_vllm_config
 ):
     """The fused AITER decode (conv1d + recurrence + gated RMSNorm) matches the
-    unfused AITER decode followed by `RMSNormGated`, output and both states."""
+    unfused AITER decode followed by `RMSNormGated`, output and both states.
+    With `splitk_partials` the fused arm gets what the fused in_proj produces:
+    fp32 split-K ba partials and qkvz as a column view of the qkvzba buffer."""
     from vllm.model_executor.layers.layernorm import RMSNormGated
     from vllm.model_executor.layers.mamba.mamba_utils import (
         MambaStateShapeCalculator,
@@ -437,6 +486,11 @@ def test_fused_decode_matches_unfused(
         + 1,
     )
     ctx = types.SimpleNamespace(attn_metadata={PREFIX: meta})
+    fused_qkvz, fused_ba = qkvz, ba
+    if ba_form == "splitk_partials":
+        fused_qkvz = torch.cat([qkvz, ba], dim=-1)[:, : qkvz.shape[1]]
+        fused_ba = 0.01 * torch.randn(10, *ba.shape, device="cuda")
+        fused_ba[-1] += ba.float() - fused_ba.sum(0)
 
     results = []
     for fused in (True, False):
@@ -447,7 +501,12 @@ def test_fused_decode_matches_unfused(
         with patch.object(
             qwen_gdn_linear_attn, "get_forward_context", return_value=ctx
         ):
-            layer._forward_core_rocm(qkvz=qkvz, ba=ba, z_out=z, core_attn_out=out)
+            layer._forward_core_rocm(
+                qkvz=fused_qkvz if fused else qkvz,
+                ba=fused_ba if fused else ba,
+                z_out=z,
+                core_attn_out=out,
+            )
         # forward_cuda: the Triton kernel ROCm enables for unquantized models.
         results.append((out if fused else norm.forward_cuda(out, z), *layer.kv_cache))
 
