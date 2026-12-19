@@ -237,15 +237,24 @@ class SpPrefill:
             True,
             float(moe.routed_scaling_factor),
         )
-        fp4, sc = per_1x32_mx_quant_hip(
-            normed, scale=None, quant_dtype=dtypes.fp4x2, shuffle=False
-        )
-        small = torch.cat(
-            [sc.view(torch.uint8), ids.view(torch.uint8), w.view(torch.uint8)], dim=1
-        )
-        fp4_all = self._all_gather(fp4.view(torch.uint8))  # [S_pad, H / 2]
-        small_all = self._all_gather(small)  # [S_pad, H / 32 + 8 topk]
-        g = h // 32
+        # NVFP4 routed experts take the normed bf16 rows (W4A16)
+        bf16_rows = getattr(aiter_moe, "sp_input", None) == "bf16"
+        if bf16_rows:
+            x_all = self._all_gather(normed.contiguous().view(torch.uint8))
+            x_all = x_all.view(torch.bfloat16)[:s]
+            small = torch.cat([ids.view(torch.uint8), w.view(torch.uint8)], dim=1)
+            g = 0
+        else:
+            fp4, sc = per_1x32_mx_quant_hip(
+                normed, scale=None, quant_dtype=dtypes.fp4x2, shuffle=False
+            )
+            small = torch.cat(
+                [sc.view(torch.uint8), ids.view(torch.uint8), w.view(torch.uint8)],
+                dim=1,
+            )
+            fp4_all = self._all_gather(fp4.view(torch.uint8))  # [S_pad, H / 2]
+            g = h // 32
+        small_all = self._all_gather(small)  # [S_pad, g + 8 topk]
         sc_all = small_all[:s, :g].contiguous()
         ids_all = small_all[:s, g : g + 4 * topk].contiguous().view(torch.int32)
         w_all = small_all[:s, g + 4 * topk :].contiguous().view(torch.float32)
@@ -263,7 +272,12 @@ class SpPrefill:
             defer = {}
         # routed partial, x routed scale (not written when `defer` comes back
         # filled)
-        out = aiter_moe.run_prequant(fp4_all[:s], sc_all, ids_all, w_all, scatter=defer)
+        if bf16_rows:
+            out = aiter_moe.run(x_all, ids_all, w_all)
+        else:
+            out = aiter_moe.run_prequant(
+                fp4_all[:s], sc_all, ids_all, w_all, scatter=defer
+            )
         if nxt_norm is not None:
             return self._post_moe(out, s, rows, res_new, sh, nxt_norm, defer)
         if n:

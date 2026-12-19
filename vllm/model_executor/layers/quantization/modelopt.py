@@ -825,6 +825,12 @@ class ModelOptNvFp4Config(ModelOptQuantConfigBase):
         self.moe_activation_override: QuantKey | None = (
             moe_spec.activation if moe_spec is not None else None
         )
+        # An explicit `moe.activation: null`: unquantized (W4A16) activations.
+        self.moe_activation_unquantized = (
+            moe_spec is not None
+            and "activation" in moe_spec.fields_set
+            and moe_spec.activation is None
+        )
         if weight_scale_encoding is not None and (
             weight_scale_encoding not in CSF_SCALE_ENCODINGS
         ):
@@ -963,7 +969,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         self.uses_input_scales = True
         activation_key = None if self.use_a16 else kNvfp4Dynamic
 
-        if quant_config.moe_activation_override is not None:
+        if quant_config.moe_activation_unquantized:
+            activation_key = None
+        elif quant_config.moe_activation_override is not None:
             if self.use_a16:
                 raise ValueError(
                     "NVFP4 activation overrides require a W4A4 checkpoint."
@@ -1446,16 +1454,25 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
             and isinstance(layer, RoutedExperts)
             and not self.is_layer_excluded(prefix)
         ):
+            from vllm.model_executor.layers.fused_moe.oracle.base import (
+                resolve_moe_activation_key,
+            )
             from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
                 CompressedTensorsW4A4Nvfp4MoEMethod,
             )
 
             # Nothing in the checkpoint says how its FC1 input was
-            # quantized during QAT, so the model declares it.
+            # quantized during QAT, so the model declares it;
+            # `--quantization-config.moe.activation` overrides it.
+            activation_key = resolve_moe_activation_key(
+                layer.moe_config.qat_activation_key or kNvfp4Dynamic
+            )
+            if activation_key is None:
+                return CompressedTensorsW4A4Nvfp4MoEMethod(
+                    layer.moe_config, layer_name=prefix, use_a16=True
+                )
             return CompressedTensorsW4A4Nvfp4MoEMethod(
-                layer.moe_config,
-                layer_name=prefix,
-                activation_key=(layer.moe_config.qat_activation_key or kNvfp4Dynamic),
+                layer.moe_config, layer_name=prefix, activation_key=activation_key
             )
         return super().get_quant_method(layer, prefix)
 

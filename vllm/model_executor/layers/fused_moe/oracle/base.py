@@ -26,6 +26,65 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def moe_activation_override() -> tuple["QuantKey | None", bool]:
+    """The user's MoE activation override, and whether it was set.
+
+    An explicit `null` (BF16) counts as set, so callers can tell an omitted
+    activation from a request for unquantized ones. Reads the layer's
+    `quantization_config.targets` spec when there is one, else
+    `quantization_config.moe`.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.config.quantization import user_activation_override
+
+    return user_activation_override("moe", get_current_vllm_config_or_none())
+
+
+def resolve_moe_activation_key(
+    checkpoint_key: "QuantKey | None",
+) -> "QuantKey | None":
+    """Apply `--quantization-config.moe.activation` to `checkpoint_key`.
+
+    An explicit override wins, `null` (BF16) included, it may replace:
+
+    1. the activation a checkpoint declares,
+    2. vLLM modeling declares by default (e.g. `qat_activation_key`).
+
+    A requested key override must be dynamic.
+
+    This is the single place MoE selections read the override from, online
+    quantized and pre-quantized alike, so they all apply the same rules.
+    """
+    user_key, user_set = moe_activation_override()
+    if not user_set:
+        return checkpoint_key
+
+    # Only a checkpoint can have static activation scales.
+    if user_key is not None and user_key.scale.static:
+        raise NotImplementedError(
+            f"quantization_config.moe.activation={user_key} is not supported: "
+            "static activation scales are not supported, as they are calibrated "
+            "per checkpoint. Use a dynamic activation key, or 'activation: null'."
+        )
+
+    if checkpoint_key is not None and checkpoint_key.scale.static:
+        raise NotImplementedError(
+            "Activation override from a checkpoint using static activation "
+            f"quantization is not yet supported, got {checkpoint_key=}. Please "
+            "open an issue."
+        )
+
+    if checkpoint_key is not None and checkpoint_key != user_key:
+        logger.warning_once(
+            "Overriding the MoE activation=%s, declared by the checkpoint or "
+            "defaulted by the model, with quantization_config.moe.activation=%s.",
+            checkpoint_key,
+            user_key,
+        )
+    return user_key
+
+
 # Sentinel for the per-call `activation_key` override: `None` is a legitimate
 # key (BF16 activations), so absence needs its own value. Same idiom as
 # `vllm.config.quantization._UNSET`.

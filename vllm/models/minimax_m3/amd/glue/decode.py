@@ -26,6 +26,11 @@ from typing import Any
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp4Static,
+    kNvfp4Static,
+)
 
 from . import kernel as K
 from .carry import Mxfp8Carry
@@ -101,8 +106,12 @@ class DecodeGlue:
         group,
         device: torch.device,
         shared_inter: int = 0,
+        routed_weight_key: QuantKey = kMxfp4Static,
     ) -> None:
         self.widths = tuple(widths)
+        # NVFP4 routed experts: moe_nvfp4 sorts and zeroes its own output, so the
+        # fused op skips moe_buf zeroing.
+        self.nvfp4 = routed_weight_key == kNvfp4Static
         # > 0: the shared expert runs fused in the MoE kernels
         self.shared_inter = shared_inter
         self.group = group
@@ -238,6 +247,7 @@ class DecodeGlue:
             gemma=True,
             quant=True,
             block_size=K.SORT_BLOCK,
+            zero_moe_buf=not self.nvfp4,
             out=b.out,
         )
 
@@ -439,14 +449,17 @@ class DecodeGlue:
         else:
             sh = shared_decode(sw, mlp, b.xq, b.xsc)
         # routed scale x2.0 is in the kernel's top-k weights: no output scaling
-        routed = aiter_moe.run_sorted(
-            md,
-            q_dtype_a,
-            b.xn,
-            (b.sids, b.sw, b.seids, b.nv, b.moe_buf, None, None),
-            b.ids,
-            b.w,
-        )
+        if self.nvfp4:  # aiter_moe: the glue's _Nvfp4Moe
+            routed = aiter_moe.run(b.xn, b.ids, b.w, b.moe_buf)
+        else:
+            routed = aiter_moe.run_sorted(
+                md,
+                q_dtype_a,
+                b.xn,
+                (b.sids, b.sw, b.seids, b.nv, b.moe_buf, None, None),
+                b.ids,
+                b.w,
+            )
         if side:
             self.ev_join.wait(main)
         return self._post_moe(routed + sh, b, nxt_norm)
