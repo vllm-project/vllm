@@ -4,7 +4,7 @@
 import asyncio
 import copy
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -65,13 +65,21 @@ class RequestOutputCollector:
         self.request_id = request_id
         self.output: RequestOutput | PoolingRequestOutput | Exception | None = None
         self.ready = asyncio.Event()
+        self._pending_work: list[Callable[[], Awaitable[None]]] | None = None
 
         self._input_stream_task: asyncio.Task | None = None
 
-    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+    def put(
+        self,
+        output: RequestOutput | PoolingRequestOutput | Exception,
+        pending: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         """Non-blocking put operation."""
         if self.output is None or isinstance(output, Exception):
             self.output = output
+            self._pending_work = (
+                None if pending is None or isinstance(output, Exception) else [pending]
+            )
             self.ready.set()
         elif isinstance(self.output, RequestOutput) and isinstance(
             output, RequestOutput
@@ -79,27 +87,52 @@ class RequestOutputCollector:
             # This ensures that request outputs with different request indexes
             # (if n > 1) do not override each other.
             self.output.add(output, aggregate=self.aggregate)
+            if (
+                pending is not None
+                and output.prompt_logprobs is self.output.prompt_logprobs
+            ):
+                if self._pending_work is None:
+                    self._pending_work = [pending]
+                else:
+                    self._pending_work.append(pending)
         elif isinstance(self.output, PoolingRequestOutput) and isinstance(
             output, PoolingRequestOutput
         ):
             self.output = output
+            self._pending_work = None
+
+    def _pop_output(
+        self,
+    ) -> tuple[
+        RequestOutput | PoolingRequestOutput | Exception | None,
+        list[Callable[[], Awaitable[None]]] | None,
+    ]:
+        output = self.output
+        pending = self._pending_work
+        if output is not None:
+            self.output = None
+            self._pending_work = None
+            self.ready.clear()
+        return output, pending
 
     async def get(self) -> RequestOutput | PoolingRequestOutput:
         """Get operation blocks on put event."""
-        while (output := self.output) is None:
+        while self.output is None:
             await self.ready.wait()
-        self.output = None
-        self.ready.clear()
+        output, pending = self._pop_output()
+        assert output is not None
         if isinstance(output, Exception):
             raise output
+        if pending:
+            for work in pending:
+                await work()
         return output
 
     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
         """Non-blocking get operation."""
-        output = self.output
-        if output is not None:
-            self.output = None
-            self.ready.clear()
+        if self._pending_work:
+            return None
+        output, _ = self._pop_output()
         if isinstance(output, Exception):
             raise output
         return output
@@ -134,32 +167,47 @@ class StreamingInputOutputCollector(RequestOutputCollector):
     def __init__(self, output_kind: RequestOutputKind, request_id: str):
         super().__init__(output_kind, request_id)
         self._backlog: deque[RequestOutput] = deque()
+        self._backlog_work: deque[list[Callable[[], Awaitable[None]]] | None] = deque()
 
-    def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+    def put(
+        self,
+        output: RequestOutput | PoolingRequestOutput | Exception,
+        pending: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         if isinstance(output, Exception):
             self._backlog.clear()
+            self._backlog_work.clear()
         elif self._backlog or _is_chunk_boundary(self.output):
             assert isinstance(output, RequestOutput)
             if self._backlog and not _is_chunk_boundary(self._backlog[-1]):
-                self._backlog[-1].add(output, aggregate=self.aggregate)
+                target = self._backlog[-1]
+                target.add(output, aggregate=self.aggregate)
+                if (
+                    pending is not None
+                    and output.prompt_logprobs is target.prompt_logprobs
+                ):
+                    if self._backlog_work[-1] is None:
+                        self._backlog_work[-1] = [pending]
+                    else:
+                        self._backlog_work[-1].append(pending)
             else:
                 self._backlog.append(output)
+                self._backlog_work.append(None if pending is None else [pending])
             return
-        super().put(output)
+        super().put(output, pending=pending)
 
-    async def get(self) -> RequestOutput | PoolingRequestOutput:
-        output = await super().get()
-        if self._backlog:
+    def _pop_output(
+        self,
+    ) -> tuple[
+        RequestOutput | PoolingRequestOutput | Exception | None,
+        list[Callable[[], Awaitable[None]]] | None,
+    ]:
+        output, pending = super()._pop_output()
+        if output is not None and self._backlog:
             self.output = self._backlog.popleft()
+            self._pending_work = self._backlog_work.popleft()
             self.ready.set()
-        return output
-
-    def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
-        output = super().get_nowait()
-        if self._backlog:
-            self.output = self._backlog.popleft()
-            self.ready.set()
-        return output
+        return output, pending
 
 
 @dataclass(slots=True)
@@ -482,16 +530,15 @@ class RequestState:
                 finished=finished,
                 error=error,
             )
-        assert self.logprobs_processor is not None
+        prompt_lp = self.prompt_logprobs_processor
+        assert prompt_lp is not None
         if self.output_kind == RequestOutputKind.DELTA:
             # Side effect: logprobs processor forgets prompt logprobs
-            prompt_logprobs = self.logprobs_processor.pop_prompt_logprobs()
-            prompt_token_id_logprobs = (
-                self.logprobs_processor.pop_prompt_token_id_logprobs()
-            )
+            prompt_logprobs = prompt_lp.pop_prompt_logprobs()
+            prompt_token_id_logprobs = prompt_lp.pop_prompt_token_id_logprobs()
         else:
-            prompt_logprobs = self.logprobs_processor.prompt_logprobs
-            prompt_token_id_logprobs = self.logprobs_processor.prompt_token_id_logprobs
+            prompt_logprobs = prompt_lp.prompt_logprobs
+            prompt_token_id_logprobs = prompt_lp.prompt_token_id_logprobs
 
         return RequestOutput(
             request_id=external_req_id,  # request_id is what was provided externally
@@ -508,6 +555,27 @@ class RequestState:
             num_cache_creation_tokens=num_cache_creation_tokens,
             metrics=copy.copy(self.stats),
         )
+
+    @property
+    def prompt_logprobs_processor(self) -> LogprobsProcessor | None:
+        if (
+            self.parent_req is not None
+            and self.parent_req.prompt_logprobs_processor is not None
+        ):
+            return self.parent_req.prompt_logprobs_processor
+        return self.logprobs_processor
+
+    def _put_request_output(
+        self, request_output: RequestOutput | PoolingRequestOutput
+    ) -> None:
+        assert self.queue is not None
+        pending = (
+            prompt_lp.take_pending_prompt_logprobs(request_output.prompt_logprobs)
+            if isinstance(request_output, RequestOutput)
+            and (prompt_lp := self.prompt_logprobs_processor) is not None
+            else None
+        )
+        self.queue.put(request_output, pending=pending)
 
     def _new_completion_output(
         self,
@@ -687,7 +755,7 @@ class OutputProcessor:
                         ec_transfer_params=None,
                     )
                 ):
-                    req_state.queue.put(request_output)
+                    req_state._put_request_output(request_output)
             elif parent := self.parent_requests.get(request_id):
                 # Abort children prior to removing the parent.
                 if parent.child_requests:
@@ -725,6 +793,9 @@ class OutputProcessor:
         self.request_states[request_id] = req_state
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
+            parent_req.init_prompt_logprobs_processor(
+                req_state.logprobs_processor, req_state.output_kind
+            )
 
         # Track the external_req_id -> [internal_req_id, ...] mapping
         self.external_req_ids[req_state.external_req_id].append(request_id)
@@ -875,9 +946,24 @@ class OutputProcessor:
 
                 # 3) Compute sample and prompt logprobs for request,
                 # if required.
-                req_state.logprobs_processor.update_from_output(
-                    engine_core_output, packed_logprobs, output_idx
-                )
+                defer_plp = req_state.queue is not None
+                if (
+                    req_state.parent_req is not None
+                    and req_state.parent_req.prompt_logprobs_processor is not None
+                ):
+                    req_state.logprobs_processor.update_sample_from_output(
+                        engine_core_output, packed_logprobs, output_idx
+                    )
+                    req_state.parent_req.update_prompt_logprobs(
+                        req_id, engine_core_output, defer_prompt_logprobs=defer_plp
+                    )
+                else:
+                    req_state.logprobs_processor.update_from_output(
+                        engine_core_output,
+                        packed_logprobs,
+                        output_idx,
+                        defer_prompt_logprobs=defer_plp,
+                    )
 
             streaming_chunk_boundary = req_state.streaming_input and (
                 finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
@@ -898,7 +984,7 @@ class OutputProcessor:
 
                 if req_state.queue is not None:
                     # AsyncLLM: put into queue for handling by generate().
-                    req_state.queue.put(request_output)
+                    req_state._put_request_output(request_output)
                 else:
                     # LLMEngine: return list of RequestOutputs.
                     request_outputs.append(request_output)

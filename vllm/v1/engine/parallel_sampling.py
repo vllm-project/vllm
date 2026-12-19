@@ -2,12 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import copy
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from vllm.outputs import CompletionOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest
 from vllm.v1.metrics.stats import IterationStats
+from vllm.v1.outputs import LogprobsTensors
+
+if TYPE_CHECKING:
+    from vllm.v1.engine.logprobs import LogprobsProcessor
 
 
 class ParentRequest:
@@ -39,6 +43,12 @@ class ParentRequest:
     num_cached_tokens: int | None
     num_cache_creation_tokens: int
 
+    # Shared prompt_logprobs processor across n > 1 non-DELTA children so
+    # identical prompt logprobs are decoded and materialized once per prompt.
+    prompt_logprobs_processor: "LogprobsProcessor | None"
+    _prompt_logprobs_rows: int
+    _child_prompt_rows: dict[str, int] | None
+
     def __init__(self, request: EngineCoreRequest) -> None:
         assert request.external_req_id is not None
         sampling_params = request.params
@@ -56,6 +66,57 @@ class ParentRequest:
         self.cached_child_sampling_params = None
         self.num_cached_tokens = None
         self.num_cache_creation_tokens = 0
+        self.prompt_logprobs_processor = None
+        self._prompt_logprobs_rows = 0
+        self._child_prompt_rows = None
+
+    def init_prompt_logprobs_processor(
+        self,
+        logprobs_processor: "LogprobsProcessor | None",
+        output_kind: RequestOutputKind,
+    ) -> None:
+        if (
+            self.prompt_logprobs_processor is None
+            and logprobs_processor is not None
+            and logprobs_processor.num_prompt_logprobs is not None
+            and output_kind != RequestOutputKind.DELTA
+        ):
+            self.prompt_logprobs_processor = logprobs_processor
+
+    def update_prompt_logprobs(
+        self,
+        child_req_id: str,
+        output: EngineCoreOutput,
+        *,
+        defer_prompt_logprobs: bool = False,
+    ) -> None:
+        """Accept unseen prompt_logprobs rows across siblings by row offset."""
+        lp = self.prompt_logprobs_processor
+        assert lp is not None
+        if (tensors := output.new_prompt_logprobs_tensors) is not None:
+            if self._child_prompt_rows is None:
+                self._child_prompt_rows = {}
+            prev = self._child_prompt_rows.get(child_req_id, 0)
+            nrows = tensors.logprob_token_ids.shape[0]
+            end = prev + nrows
+            self._child_prompt_rows[child_req_id] = end
+            skip = self._prompt_logprobs_rows - prev
+            if skip < nrows:
+                if skip > 0:
+                    tensors = LogprobsTensors(
+                        tensors.logprob_token_ids[skip:],
+                        tensors.logprobs[skip:],
+                        tensors.selected_token_ranks[skip:],
+                    )
+                lp.update_prompt_logprobs(
+                    tensors, defer_prompt_logprobs=defer_prompt_logprobs
+                )
+                self._prompt_logprobs_rows = end
+        if (
+            output.prompt_token_id_logprobs is not None
+            and lp.prompt_token_id_logprobs is None
+        ):
+            lp.prompt_token_id_logprobs = output.prompt_token_id_logprobs.numpy()
 
     def _get_child_sampling_params(
         self,
