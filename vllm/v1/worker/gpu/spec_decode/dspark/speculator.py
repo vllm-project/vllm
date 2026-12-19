@@ -39,6 +39,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
+from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
@@ -183,7 +184,7 @@ class DSparkSpeculator(DFlashSpeculator):
             # The acceptance estimator is not needed when a trained confidence head
             # is available.
             self.use_acceptance_estimator = False
-        if self.speculative_config.dspark_fused_topk_walk:
+        if self._draft_topk is not None:
             self._init_topk_walk(model)
         return model
 
@@ -196,7 +197,9 @@ class DSparkSpeculator(DFlashSpeculator):
     def _init_topk_walk(self, model: torch.nn.Module) -> None:
         assert self._draft_topk is not None
         markov_head = getattr(model.model, "markov_head", None)
-        if model.draft_id_to_target_id is not None:
+        if not current_platform.is_cuda():
+            reason = "this platform"
+        elif model.draft_id_to_target_id is not None:
             reason = "a reduced draft vocabulary"
         elif self.draft_watermarker is not None:
             reason = "draft watermarking"
@@ -224,9 +227,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 self.device,
             )
             return
-        logger.warning(
-            "dspark_fused_topk_walk does not support %s; using the per-step "
-            "Markov loop.",
+        logger.debug(
+            "The fused DSpark top-k walk does not support %s; using the "
+            "per-step Markov loop.",
             reason,
         )
 

@@ -33,7 +33,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     )
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
-        "dspark_fused_topk_walk",
         "use_confidence_head",
         "draft_lm_head_quantization",
         "target_lm_head_quantization",
@@ -177,8 +176,6 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "Qwen3DSparkModel and Qwen3OmniDSparkModel"
                 )
             hf_config.dspark_draft_topk = dspark_draft_topk
-        elif spec.dspark_fused_topk_walk:
-            raise ValueError("dspark_fused_topk_walk requires dspark_draft_topk")
 
         if spec.use_confidence_head is False:
             hf_config.enable_confidence_head = False
