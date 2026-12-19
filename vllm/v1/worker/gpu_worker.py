@@ -761,8 +761,11 @@ class Worker(WorkerBase):
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
-        # valid when requests arrive.
-        set_torch_threads_for_runtime()
+        # valid when requests arrive. The CPU backend sizes and binds its OpenMP
+        # threads per worker before launch and needs all of them to compute, so
+        # it keeps that count.
+        if not current_platform.is_cpu():
+            set_torch_threads_for_runtime()
 
     def update_config(self, overrides: dict[str, Any]) -> None:
         """Apply config overrides to the worker, its model runner and the
