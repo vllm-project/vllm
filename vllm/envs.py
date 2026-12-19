@@ -356,6 +356,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_ENABLE_CUDA_COMPATIBILITY: bool = False
     VLLM_CUDA_COMPATIBILITY_PATH: str | None = None
+    VLLM_XPU_TOKEN_PARALLEL_ATTN: bool = False
     VLLM_SKIP_MODEL_NAME_VALIDATION: bool = False
     """If set, vLLM will skip model name validation in API requests.
     This allows any model name to be accepted in the 'model' field of requests,
@@ -2461,6 +2462,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
+    ),
+    # Enable Token-Parallel Attention (TPA) for XPU prefill on TP > 1.
+    # Replicates attention heads across TP ranks and shards prefill tokens
+    # across ranks to eliminate per-layer attention all-reduce on prefill.
+    "VLLM_XPU_TOKEN_PARALLEL_ATTN": lambda: bool(
+        int(os.getenv("VLLM_XPU_TOKEN_PARALLEL_ATTN", "0"))
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.
