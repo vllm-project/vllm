@@ -14,6 +14,7 @@ from vllm.utils.import_utils import PlaceholderModule
 
 from .param_sweep import ParameterSweep, ParameterSweepItem
 from .serve import (
+    RunsByPath,
     SweepServeArgs,
     _get_comb_base_path,
     run_comb,
@@ -66,6 +67,7 @@ def run_comb_workload(
     continue_on_error: bool,
     workload_var: WorkloadVariable,
     workload_value: int,
+    runs_by_path: RunsByPath | None = None,
 ) -> list[dict[str, object]] | None:
     bench_comb_workload = bench_comb | {workload_var: workload_value}
 
@@ -85,6 +87,7 @@ def run_comb_workload(
         dry_run=dry_run,
         warmup_num_prompts=warmup_num_prompts,
         continue_on_error=continue_on_error,
+        runs_by_path=runs_by_path,
     )
 
 
@@ -125,6 +128,10 @@ def explore_comb_workloads(
 
     print(f"Dataset size: {dataset_size}")
 
+    # Run the batch endpoint before interpolation, but report it last.
+    runs: RunsByPath | None = {} if workload_var == "max_concurrency" else None
+    batch_runs: RunsByPath | None = {} if workload_var == "max_concurrency" else None
+
     serial_workload_data = run_comb_workload(
         server,
         bench_cmd,
@@ -138,6 +145,7 @@ def explore_comb_workloads(
         continue_on_error=continue_on_error,
         workload_var=workload_var,
         workload_value=1,
+        runs_by_path=runs,
     )
     batch_workload_data = run_comb_workload(
         server,
@@ -152,6 +160,7 @@ def explore_comb_workloads(
         continue_on_error=continue_on_error,
         workload_var=workload_var,
         workload_value=dataset_size,
+        runs_by_path=batch_runs,
     )
 
     if not serial_workload_data or not batch_workload_data:
@@ -198,11 +207,18 @@ def explore_comb_workloads(
             continue_on_error=continue_on_error,
             workload_var=workload_var,
             workload_value=inter_workload_value,
+            runs_by_path=runs,
         )
-        if inter_workload_data is not None:
+        if runs is None and inter_workload_data is not None:
             inter_workloads_data.extend(inter_workload_data)
 
     print("[WL END]")
+
+    if runs is not None and batch_runs is not None:
+        # Revisiting a directory may recover missing runs. Keep each success once.
+        for path, rows in batch_runs.items():
+            runs.setdefault(path, {}).update(rows)
+        return [rows[i] for rows in runs.values() for i in sorted(rows)]
 
     return serial_workload_data + inter_workloads_data + batch_workload_data
 
