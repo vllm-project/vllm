@@ -615,6 +615,7 @@ class SnapshotCache:
         self.nodes: dict[BlockHash, Snapshot] = {}
         # Eviction can leave this upper bound loose, never too small.
         self._max_position = 0
+        self.window_version = 0
         self.eviction = eviction if eviction is not None else SnapshotLRU()
         self.reqs: dict[str, _ReqState] = {}
         # A partial prefix published this step is not ready for copy-on-write.
@@ -787,6 +788,7 @@ class SnapshotCache:
             if existing is not None:
                 if existing.state is None:
                     existing.attach_state(node.state)
+                    self.window_version += 1
                 node = existing
             else:
                 self._insert_snapshot(node)
@@ -873,6 +875,8 @@ class SnapshotCache:
         elif not kv_only:
             if state_blocks is not None and node.state is None:
                 node.attach_state(state_blocks)
+                if self.layout.composable:
+                    self.window_version += 1
             node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
             self._move_pin(request_state, node)
@@ -884,6 +888,8 @@ class SnapshotCache:
     def _insert_snapshot(self, node: Snapshot) -> None:
         node.retain(self.layout)
         self.nodes[node.key] = node
+        if self.layout.composable:
+            self.window_version += 1
         if node.position > self._max_position:
             self._max_position = node.position
         if node.parent is not None:
@@ -1182,6 +1188,8 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             tail_groups=tail_groups,
         )
         self.snapshot_cache = SnapshotCache(self.layout)
+        # Previously checked window positions, valid until a sibling adds a window.
+        self._checked_windows: dict[str, tuple[int, int]] = {}
         self.block_pool.set_eviction_source(
             self.snapshot_cache, hashes=self.snapshot_cache
         )
@@ -1246,6 +1254,15 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 * self.group_block_sizes[gid]
                 for gid in layout.kv_group_ids
             )
+            if layout.composable:
+                previous = self._checked_windows.pop(rid, None)
+                # On free, retained windows can appear behind the cursor.
+                if final_length is None:
+                    if previous is not None and previous[0] == cache.window_version:
+                        start = max(
+                            start, round_down(min(previous[1], end), layout.alignment)
+                        )
+                    self._checked_windows[rid] = (cache.window_version, end)
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
         # A later pass can use newly loaded blocks or a sibling's window.
