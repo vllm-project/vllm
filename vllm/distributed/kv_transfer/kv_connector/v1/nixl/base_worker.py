@@ -61,6 +61,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     compute_nixl_compatibility_hash,
     get_nixl_compatibility_factors,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.split_kv import (
+    SplitKVReceiver,
+    split_kv_region_pairs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
     NixlKVConnectorStats,
 )
@@ -814,6 +818,8 @@ class NixlBaseConnectorWorker:
                 "is not supported."
             )
         self.device_kv_caches: dict[str, torch.Tensor] = {}
+        # Pulls from prefill peers that register K and V apart (split_kv.py).
+        self._split_kv: SplitKVReceiver | None = None
 
         # cpu kv buffer for xfer
         # used when device memory can not be registered under nixl
@@ -1691,6 +1697,8 @@ class NixlBaseConnectorWorker:
 
         self.device_kv_caches = kv_caches
         self.dst_num_blocks[self.engine_id] = self.num_blocks
+        if self._has_agent:
+            self._split_kv = self._make_split_kv_receiver()
 
         if self._has_mamba:
             logger.info(
@@ -2094,6 +2102,23 @@ class NixlBaseConnectorWorker:
 
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
+        split_pairs = (
+            split_kv_region_pairs(
+                nixl_agent_meta,
+                {layer: [region] for layer, region in self._region_by_layer.items()},
+            )
+            if self._split_kv is not None
+            else None
+        )
+        if split_pairs is not None:
+            return self._add_split_kv_remote_agent(
+                nixl_agent_meta,
+                split_pairs,
+                remote_tp_rank,
+                remote_tp_size,
+                remote_dcp_size,
+                remote_pp_size,
+            )
         if (
             self._supports_pp_hma
             and self.pp_size > 1
@@ -2202,6 +2227,120 @@ class NixlBaseConnectorWorker:
             remote_agent_name,
             block_size_ratio,
             stage,
+        )
+        return remote_agent_name
+
+    def _make_split_kv_receiver(self) -> SplitKVReceiver | None:
+        """A receiver for split-K/V peers when this worker pulls into packed
+        LBHNC attention caches; None for layouts it can't serve."""
+        if (
+            self._TRANSFER_MODE != "pull"
+            or self.use_mla
+            or self._has_mamba
+            or self._is_hma_required
+            or self.use_host_buffer
+            or self._mixed_mem_types
+            or self.pp_size > 1
+            or self.dcp_size > 1
+            or self._physical_blocks_per_logical_kv_block != 1
+            or self.kv_cache_layout != "LBHNC"
+            or len(set(self.block_len_per_layer)) != 1
+            or any(len(layers) != 1 for layers in self.region_members)
+        ):
+            return None
+        block_len = self.block_len_per_layer[0]
+        bases = self.kv_caches_base_addr[self.engine_id][self.tp_rank]
+        caches = []
+        for region, (name,) in enumerate(self.region_members):
+            cache = self.device_kv_caches[name]
+            head_dim = self._layer_specs[name].head_size
+            heads, rem = divmod(
+                block_len, cache.element_size() * self.block_size * 2 * head_dim
+            )
+            if rem:
+                return None
+            storage = cache.untyped_storage()
+            view = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
+                storage,
+                bases[region] - storage.data_ptr(),
+                (self.region_num_blocks[region], block_len),
+                (self.block_stride_per_layer[region], 1),
+            )
+            caches.append(
+                view.view(cache.dtype).view(-1, heads, self.block_size, 2 * head_dim)
+            )
+        return SplitKVReceiver(
+            self.nixl_wrapper,
+            self.nixl_memory_type,
+            caches,
+            block_len,
+            self.kv_transfer_config.get_from_extra_config(
+                "split_kv_staging_blocks", 2048
+            ),
+        )
+
+    def _add_split_kv_remote_agent(
+        self,
+        nixl_agent_meta: NixlAgentMetadata,
+        pairs: list[tuple[int, int]],
+        remote_tp_rank: int,
+        remote_tp_size: int,
+        remote_dcp_size: int,
+        remote_pp_size: int,
+    ) -> str:
+        """Register a prefill peer that holds K and V in separate regions."""
+        assert self._split_kv is not None and self.transfer_topo is not None
+        engine_id = nixl_agent_meta.engine_id
+        problems = [
+            f"{name} {remote} (local {local})"
+            for name, remote, local in (
+                ("TP size", remote_tp_size, self.world_size),
+                ("PP size", remote_pp_size, 1),
+                ("DCP size", remote_dcp_size, 1),
+                ("block size", nixl_agent_meta.block_size, self.block_size),
+                (
+                    "physical blocks per logical block",
+                    max(nixl_agent_meta.physical_blocks_per_group, default=1),
+                    1,
+                ),
+            )
+            if remote != local
+        ]
+        if problems:
+            raise NotImplementedError(
+                f"Split-K/V prefill peer {engine_id} is not supported: "
+                + ", ".join(problems)
+            )
+        self.transfer_topo.register_remote_engine(
+            engine_id,
+            EngineTransferInfo(
+                remote_tp_size=remote_tp_size,
+                remote_block_size=nixl_agent_meta.block_size,
+                remote_block_len=self.block_len_per_layer[0],
+                remote_physical_blocks_per_logical=1,
+                remote_dcp_size=remote_dcp_size,
+            ),
+        )
+        # Same TP on both sides: each rank reads the remote rank of its index.
+        num_groups = len(self._group_spec_types)
+        self.source_ranks[engine_id] = [(self.tp_rank,)] * num_groups
+        self.remote_group_ids[engine_id] = list(range(num_groups))
+        self._remote_physical_blocks_per_group[engine_id] = [1] * num_groups
+        remote_agent_name = self.nixl_wrapper.add_remote_agent(
+            nixl_agent_meta.agent_metadata
+        )
+        self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
+        self.kv_caches_base_addr[engine_id][remote_tp_rank] = (
+            nixl_agent_meta.kv_caches_base_addr
+        )
+        self._split_kv.add_peer(
+            nixl_agent_meta, remote_tp_rank, remote_agent_name, pairs
+        )
+        logger.info(
+            "Prefill peer %s (%s) registers K and V apart; pulling through "
+            "device staging.",
+            engine_id,
+            nixl_agent_meta.attn_backend_name,
         )
         return remote_agent_name
 
@@ -2525,6 +2664,8 @@ class NixlBaseConnectorWorker:
             # Skip KV sync and post-processing for failed requests
             if req_id in failed_recv_reqs:
                 self._pending_recv_notifs.pop(req_id, None)
+                if self._split_kv is not None:
+                    self._split_kv.discard(req_id)
                 if self._report_invalid_block_ids:
                     self._invalid_block_ids.put(set(meta.local_block_ids[0]))
                 logger.warning(
@@ -2539,6 +2680,9 @@ class NixlBaseConnectorWorker:
                 self.sync_recved_kv_to_device(req_id, meta)
 
             direct_device_recving.add(req_id)
+
+            if self._split_kv is not None and self._split_kv.finish(req_id):
+                continue
 
             # Post processing for heteroblocksize/layout, and for blocks the
             # transfer clipped. _pair_blocks records the covered
@@ -2593,6 +2737,9 @@ class NixlBaseConnectorWorker:
 
         for block_ids in block_ids_for_heterogeneous_attn_post_process:
             self.post_process_device_kv_on_receive_heterogeneous_attn(block_ids)
+
+        if self._split_kv is not None:
+            self._split_kv.release_finished()
 
         self._sync_device_after_direct_recv(direct_device_recving)
 
@@ -3314,6 +3461,8 @@ class NixlBaseConnectorWorker:
 
         self.kv_caches_base_addr.pop(engine_id, None)
         self.dst_num_blocks.pop(engine_id, None)
+        if self._split_kv is not None:
+            self._split_kv.drop_peer(engine_id)
         self.source_ranks.pop(engine_id, None)
         self.remote_group_ids.pop(engine_id, None)
         self._remote_physical_blocks_per_group.pop(engine_id, None)

@@ -219,6 +219,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Seed the entry so this rank still reports completion.
             self._recving_transfers.setdefault(req_id, [])
 
+        if self._split_kv is not None and self._split_kv.is_peer(engine_id):
+            self._read_split_kv_blocks(req_id, meta)
+            return
+
         source_ranks = self.source_ranks[engine_id]
         all_source_ranks = sorted(set().union(*source_ranks))
         remote_info = self.transfer_topo.get_engine_info(engine_id)
@@ -435,6 +439,67 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     remote_agent_name=agent,
                 )
                 self.xfer_stats.record_failed_notification()
+
+    def _read_split_kv_blocks(self, req_id: str, meta: ReqMeta) -> None:
+        """Pull a request from a peer that registers K and V apart: read into
+        device staging, interleaved into the cache on completion."""
+        assert self._split_kv is not None and meta.remote is not None
+        assert self.transfer_topo is not None
+        engine_id = meta.remote.engine_id
+        remote_info = self.transfer_topo.get_engine_info(engine_id)
+        remote_rank = self.tp_rank  # same TP on both sides
+        num_consumers = self.transfer_topo.dcp_consumer_count(
+            remote_info.remote_tp_size, remote_info.remote_dcp_size
+        )
+        agent = self._remote_agents[engine_id][(0, remote_rank)]
+        notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
+        local_ids: list[int] = []
+        remote_ids: list[int] = []
+        if meta.local_physical_block_ids:
+            (local_ids,), (remote_ids,) = self._apply_prefix_caching(
+                decode_block_ids=meta.local_physical_block_ids,
+                prefill_block_ids=meta.remote.block_ids,
+                decode_physical_per_logical=1,
+                prefill_physical_per_logical=1,
+            )
+        if not local_ids:
+            # Nothing to read (full prefix cache hit, or aborted before it was
+            # scheduled): only tell P that it can free its blocks.
+            try:
+                self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="notification_failed",
+                    msg="P worker blocks will be freed after timeout.",
+                    req_id=req_id,
+                    error=e,
+                    dst_engine_id=engine_id,
+                    remote_rank=remote_rank,
+                    remote_agent_name=agent,
+                )
+                self.xfer_stats.record_failed_notification()
+            if meta.awaiting_kvs:
+                self._recving_transfers.setdefault(req_id, [])
+            return
+        try:
+            handle = self._split_kv.read(
+                engine_id, remote_rank, req_id, local_ids, remote_ids, notif_id
+            )
+        except Exception as e:
+            self._log_failure(
+                failure_type="transfer_setup_failed",
+                req_id=req_id,
+                error=e,
+                dst_engine_id=engine_id,
+                remote_rank=remote_rank,
+            )
+            self._split_kv.discard(req_id)
+            self._handle_failed_transfer(req_id, None, self._recv_failures, error=e)
+            return
+        if handle is None:
+            self._handle_failed_transfer(req_id, None, self._recv_failures)
+            return
+        self._recving_transfers[req_id].append(handle)
 
     def _read_blocks(
         self,
