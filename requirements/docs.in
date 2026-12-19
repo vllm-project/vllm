@@ -6,6 +6,7 @@ mkdocs-material
 mkdocstrings-python
 mkdocs-gen-files
 mkdocs-awesome-nav
+wcmatch>=11.2 # Security floor for mkdocs-awesome-nav.
 mkdocs-glightbox
 mkdocs-git-revision-date-localized-plugin
 mkdocs-redirects
