@@ -298,7 +298,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         for req_id, filename in metadata.new_req_filenames.items():
             if req_id in self._lock_fds:
                 continue
-            os.makedirs(os.path.dirname(filename), exist_ok=True)
+            os.makedirs(os.path.dirname(filename) or ".", exist_ok=True)
             self._lock_fds[req_id] = self._open_lock_file(filename)
 
     def _on_write_done(self, req_id: str, future: Future) -> None:
@@ -434,7 +434,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         prior = self._req_futures.get(pending.req_id)
         assert prior is None, "Found another KV transfer request with same req_id!"
 
-        os.makedirs(os.path.dirname(pending.filename), exist_ok=True)
+        os.makedirs(os.path.dirname(pending.filename) or ".", exist_ok=True)
 
         # Use the pre-created lock fd from wait_for_save (already holds
         # LOCK_EX). Falls back to creating one here if use_lock is True
