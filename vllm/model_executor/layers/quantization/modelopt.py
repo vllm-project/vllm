@@ -2692,8 +2692,17 @@ class KNvfp4Static(QuantKeyScheme):
         if role is not WEIGHT:
             self.reject(role)
         if shapes.input_size_per_partition % 16 != 0:
+            n = shapes.input_size_per_partition
+            name = getattr(layer, "prefix", "") or "<unnamed layer>"
+            full = getattr(layer, "input_size", n)
+            split = (
+                f" ({full} split across {layer.tp_size} tensor-parallel ranks)"
+                if full != n
+                else ""
+            )
             raise ValueError(
-                "Unsupported model when in features size is not multiple of 16"
+                "NVFP4 weights need in_features per rank divisible by 16, but "
+                f"{name} has {n}{split}."
             )
         # Packed NVFP4 weight: 2 fp4 items per byte along the input dim.
         self.register_params(

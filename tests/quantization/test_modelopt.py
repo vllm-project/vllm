@@ -32,7 +32,11 @@ from vllm.model_executor.kernels.linear import (
 )
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
+    RowParallelLinear,
+    UnquantizedLinearMethod,
+)
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
     WEIGHT,
@@ -1983,6 +1987,59 @@ def test_modelopt_fp8_pb_wo_rejects_non_128_input():
         scheme.create_weights(
             torch.nn.Module(), mo.WEIGHT, mo.CkptCtx(), shapes, Mock()
         )
+
+
+class _TPGroup(SingleRankGroup):
+    """Rank 0 of a `world_size`-way TP group; enough to build a sharded layer."""
+
+    def __init__(self, world_size: int):
+        self.world_size = world_size
+
+    def size(self) -> int:
+        return self.world_size
+
+
+@pytest.mark.parametrize(
+    ("layer_cls", "tp_size", "in_features", "prefix", "expected"),
+    [
+        # A vision MLP at TP=4: 4304 -> 1076 per rank.
+        (
+            RowParallelLinear,
+            4,
+            4304,
+            "visual.blocks.0.mlp.linear_fc2",
+            (
+                "visual.blocks.0.mlp.linear_fc2 has 1076 (4304 split across 4 "
+                "tensor-parallel ranks)."
+            ),
+        ),
+        # Column-parallel layers keep their full input dim.
+        (
+            ColumnParallelLinear,
+            4,
+            1076,
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.gate_proj has 1076.",
+        ),
+        (ColumnParallelLinear, 1, 1076, "", "<unnamed layer> has 1076."),
+    ],
+)
+def test_modelopt_nvfp4_misaligned_input_error(
+    layer_cls, tp_size, in_features, prefix, expected
+):
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=[],
+    )
+    with (
+        override_parallel_groups(_TPGroup(tp_size)),
+        pytest.raises(ValueError) as exc,
+    ):
+        layer_cls(in_features, 1024, bias=False, quant_config=config, prefix=prefix)
+    assert str(exc.value) == (
+        "NVFP4 weights need in_features per rank divisible by 16, but " + expected
+    )
 
 
 def _iq2_xs_moe_config(tp_size=1, tp_rank=0):
