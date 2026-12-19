@@ -1054,7 +1054,13 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
 
 @config_utils.config
 class BasilDiffusionOptions(DiffusionModelOptions):
-    """Basil `DiffusionConfig.model_options`: none yet."""
+    """Basil `DiffusionConfig.model_options`."""
+
+    mode: Literal["stepwise", "lossless"] = "stepwise"
+    """Decoding mode, named as in the reference's `--mode`. `stepwise` freezes
+    one position per denoising pass. `lossless` also guesses the next four and
+    checks them in the same pass on seven more canvases, keeping the guesses
+    the pass confirms; it runs on TRITON_ATTN."""
 
     def validate_request(self, params: "SamplingParams") -> None:
         unsupported = {
@@ -1087,12 +1093,40 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.scheduler import SchedulerConfig
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
             raise ValueError("Basil does not support pipeline parallelism.")
+        block_size = vllm_config.model_config.hf_config.block_size
+        if vllm_config.diffusion_config is None:
+            vllm_config.diffusion_config = DiffusionConfig()
+        diffusion_config = vllm_config.diffusion_config
+        options = _parse_diffusion_model_options(vllm_config, BasilDiffusionOptions)
+        lossless = options.mode == "lossless"
+        # Lossless runs the denoised canvas, four chained guesses and three
+        # swapped ones side by side.
+        width = block_size * (8 if lossless else 1)
+        if diffusion_config.canvas_length not in (None, width) or (
+            diffusion_config.max_denoising_steps not in (None, block_size)
+        ):
+            raise ValueError(
+                f"Basil decodes {block_size}-token blocks in {block_size} steps; "
+                "leave canvas_length and max_denoising_steps unset."
+            )
+        diffusion_config.canvas_length = width
+
         attention_config = vllm_config.attention_config
-        if attention_config.backend is None:
+        if lossless:
+            backend = attention_config.backend
+            if backend not in (None, AttentionBackendEnum.TRITON_ATTN):
+                logger.warning(
+                    "Basil's lossless mode runs on TRITON_ATTN, not %s: only "
+                    "Triton masks its canvases from each other.",
+                    backend.name,
+                )
+            attention_config.backend = AttentionBackendEnum.TRITON_ATTN
+        elif attention_config.backend is None:
             from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
 
             # FA4 is Basil's fastest backend, most of all on long prompts.
@@ -1114,20 +1148,26 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
             )
         _prefill_prompts_whole(vllm_config)
 
-        block_size = vllm_config.model_config.hf_config.block_size
-        if vllm_config.diffusion_config is None:
-            vllm_config.diffusion_config = DiffusionConfig(canvas_length=block_size)
-        diffusion_config = vllm_config.diffusion_config
-        if diffusion_config.canvas_length is None:
-            diffusion_config.canvas_length = block_size
-        if diffusion_config.canvas_length != block_size or (
-            diffusion_config.max_denoising_steps not in (None, block_size)
-        ):
-            raise ValueError(
-                f"Basil decodes {block_size}-token blocks in {block_size} steps; "
-                "leave canvas_length and max_denoising_steps unset."
+        # A step that cut a running request's canvas short would break it.
+        sc = vllm_config.scheduler_config
+        budget = sc.max_num_scheduled_tokens or sc.max_num_batched_tokens
+        max_num_seqs = max(1, budget // width)
+        if sc.max_num_seqs > max_num_seqs:
+            # As for DiffusionGemma, a value at least the default was not chosen.
+            if sc.max_num_seqs < SchedulerConfig.DEFAULT_MAX_NUM_SEQS:
+                raise ValueError(
+                    f"Basil schedules {width} tokens for each running request: "
+                    f"--max-num-seqs {sc.max_num_seqs} needs "
+                    f"--max-num-batched-tokens {sc.max_num_seqs * width}."
+                )
+            logger.info(
+                "Basil: lowering max_num_seqs from %d to %d, the requests whose "
+                "%d-token canvases fit in one step.",
+                sc.max_num_seqs,
+                max_num_seqs,
+                width,
             )
-        _parse_diffusion_model_options(vllm_config, BasilDiffusionOptions)
+            sc.max_num_seqs = max_num_seqs
 
 
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):

@@ -4,7 +4,8 @@
 
 A DiT backbone conditioned on the noise level, whose middle layers loop from a
 fresh noise state. Each 32-token block starts as uniform noise and is decoded
-one token per denoising pass, every pass feeding its latent into the next.
+over denoising passes that each freeze one token or more, every pass feeding
+its latent into the next.
 """
 
 import math
@@ -236,9 +237,18 @@ class BasilBackbone(nn.Module):
             )
             for i in range(len(self.schedule))
         )
+        assert vllm_config.diffusion_config is not None
+        width = vllm_config.diffusion_config.canvas_length
+        canvas = torch.arange(width) // config.block_size
+        # A pass's canvases each attend to the context and themselves only.
+        qq_bias = torch.zeros(width, width, dtype=torch.float32).masked_fill(
+            canvas[:, None] != canvas, float("-inf")
+        )
         for attn in self.attn:
             # Prompts attend block-causally; see BasilModelState.prepare_attn.
             attn.doc_range_segments = True
+            if width > config.block_size:
+                attn.qq_bias = qq_bias
         self.loop_write = BasilDiagonalWrite(config.dim)
         self.loophole_norm = nn.LayerNorm(config.dim, bias=False)
         self.norm = BasilFinalNorm(config.dim, config.cond_dim)
@@ -327,18 +337,40 @@ class BasilForBlockDiffusion(nn.Module):
 
 
 class BasilDecodeStates:
-    """Per-slot state of the block being decoded."""
+    """Per-slot state of the block being decoded.
+
+    A pass runs `num_canvases` copies of the block side by side, each with
+    some of the slot's guesses at its next frozen positions filled in: canvas
+    j fills the first j, and canvas guesses + 1 + j fills the first j and
+    guess j + 1 in place of guess j. Stepwise decoding guesses nothing and
+    runs one canvas.
+    """
 
     def __init__(
-        self, max_num_reqs: int, config: Any, dtype: torch.dtype, device: torch.device
+        self,
+        max_num_reqs: int,
+        config: Any,
+        num_canvases: int,
+        dtype: torch.dtype,
+        device: torch.device,
     ) -> None:
         cl = config.block_size
+        k = num_canvases // 2
+        assert num_canvases in (1, 2 * k) and k < cl
         self.canvas_length = cl
         self.vocab_size = config.vocab_size
+        self.num_canvases = num_canvases
+        self.num_guesses = k
         self.canvas = torch.zeros(max_num_reqs, cl, dtype=torch.int64, device=device)
         self.frozen = torch.zeros(max_num_reqs, cl, dtype=torch.bool, device=device)
-        self.step = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
         self.is_commit = torch.zeros(max_num_reqs, dtype=torch.bool, device=device)
+        self.guess_pos = torch.zeros(max_num_reqs, k, dtype=torch.int64, device=device)
+        self.guess_token = torch.zeros_like(self.guess_pos)
+        self.num_guessed = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
+        # Noise level of each canvas in the slot's next pass.
+        self.canvas_sigma = torch.zeros(
+            max_num_reqs, num_canvases, dtype=torch.float32, device=device
+        )
         # The last denoising pass's normed latent, added to the next one's input.
         self.loophole = torch.zeros(
             max_num_reqs, cl, config.dim, dtype=dtype, device=device
@@ -347,29 +379,53 @@ class BasilDecodeStates:
         t = torch.linspace(1.0, 0.0, cl + 1, dtype=torch.float32, device=device)
         alpha = config.noise_eps + (1 - config.noise_eps) * (1 - t)
         self.sigma_table = (-alpha.log()).to(torch.bfloat16).float()
+        guess = torch.arange(k, device=device)
+        chain = torch.arange(k + 1, device=device)[:, None]
+        swap = chain[: max(k - 1, 0)]
+        # Which guesses each canvas fills.
+        self.fills = torch.cat([guess < chain, (guess < swap) | (guess == swap + 1)])
 
-    def sigma(self, slots: torch.Tensor) -> torch.Tensor:
-        """Noise level of each slot's next pass; a commit pass is clean."""
-        return torch.where(
-            self.is_commit[slots], 0.0, self.sigma_table[self.step[slots]]
+    def canvases(self, slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The slots' canvases and the positions their guesses fill."""
+        k = self.num_guesses
+        made = torch.arange(k, device=slots.device) < self.num_guessed[slots, None]
+        fills = self.fills & made[:, None]
+        at = F.one_hot(self.guess_pos[slots], self.canvas_length).bool()
+        at = fills[..., None] & at[:, None]
+        token = (at * self.guess_token[slots, None, :, None]).sum(2)
+        filled = at.any(2)
+        return torch.where(filled, token, self.canvas[slots, None]), filled
+
+    def publish(self, slots: torch.Tensor, draft_tokens: torch.Tensor) -> None:
+        """Set the slots' next pass: its canvases, as draft tokens, and their
+        noise levels, from how many positions each has fixed."""
+        canvases, filled = self.canvases(slots)
+        draft_tokens[slots, : self.num_canvases * self.canvas_length] = (
+            canvases.flatten(1)
+        )
+        num_fixed = (self.frozen[slots, None] | filled).sum(-1)
+        self.canvas_sigma[slots] = torch.where(
+            self.is_commit[slots, None], 0.0, self.sigma_table[num_fixed]
         )
 
     def reset(self, slots: torch.Tensor) -> None:
         """Start a new block of uniform noise with no position frozen."""
         self.canvas[slots] = torch.randint_like(self.canvas[slots], self.vocab_size)
         self.frozen[slots] = False
-        self.step[slots] = 0
         self.is_commit[slots] = False
+        self.num_guessed[slots] = 0
         self.loophole[slots] = 0
 
 
 class BasilModelState(ModelState):
-    """Stepwise block decoding of Basil.
+    """Block decoding of Basil.
 
     The prefill writes the prompt's KV and seeds a canvas of uniform noise.
     Each denoising pass reruns the canvas at its noise level and freezes its
-    most confident open position to the argmax token; once every position is
-    frozen, a clean pass writes the block's KV and emits it.
+    most confident open position to the argmax token, and in lossless mode
+    checks guesses at the next ones on more canvases (BasilDecodeStates);
+    once every position is frozen, a clean pass writes the block's KV and
+    emits it.
     """
 
     num_new_sampled_tokens_per_step: int = 0
@@ -385,13 +441,20 @@ class BasilModelState(ModelState):
         config = self.model_config.hf_config
         self.canvas_length = config.block_size
         self.noise_std = config.dim**-0.5
-        self.states = BasilDecodeStates(self.max_num_reqs, config, self.dtype, device)
+        assert vllm_config.diffusion_config is not None
+        num_canvases = vllm_config.diffusion_config.canvas_length // config.block_size
+        self.states = BasilDecodeStates(
+            self.max_num_reqs, config, num_canvases, self.dtype, device
+        )
         # Persistent so that CUDA graphs read each step's values.
         shape = (self.max_num_tokens, config.dim)
         self.inputs_embeds = torch.zeros(shape, dtype=self.dtype, device=device)
         self.loop_noise = torch.zeros(shape, dtype=self.dtype, device=device)
         self.sigma = torch.zeros(
             self.max_num_tokens, dtype=torch.float32, device=device
+        )
+        self.positions = torch.zeros(
+            self.max_num_tokens, dtype=torch.int64, device=device
         )
         # FlashInfer runs bidirectional canvases on its TRTLLM-Gen kernel only
         # when given per-request causal flags.
@@ -407,7 +470,7 @@ class BasilModelState(ModelState):
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         model = cast(BasilForBlockDiffusion, self.model)
-        return BasilStepwiseSampler(
+        return BasilSampler(
             model.compute_logits,
             model.backbone.loophole_norm,
             self.states,
@@ -442,6 +505,8 @@ class BasilModelState(ModelState):
             input_batch.input_ids[:num_tokens]
         )
         sigma.zero_()
+        positions = inputs["positions"]
+        positions.copy_(input_batch.positions)
         # The loop starts from fresh N(0, 1/dim) noise on every pass.
         inputs["loop_noise"].normal_(std=self.noise_std)
         if input_batch.num_draft_tokens:
@@ -449,10 +514,13 @@ class BasilModelState(ModelState):
             n = int(input_batch.cu_num_logits_np[input_batch.num_reqs])
             rows = input_batch.logits_indices[:n]
             slots = input_batch.expanded_idx_mapping[:n]
-            embeds[rows] += self.states.loophole[
-                slots, input_batch.expanded_local_pos[:n]
-            ]
-            sigma[rows] = self.states.sigma(slots)
+            local_pos = input_batch.expanded_local_pos[:n]
+            canvas = local_pos // self.canvas_length
+            embeds[rows] += self.states.loophole[slots, local_pos % self.canvas_length]
+            sigma[rows] = self.states.canvas_sigma[slots, canvas]
+            # Every canvas holds the block at the block's positions; only its
+            # KV slots differ.
+            positions[rows] -= canvas * self.canvas_length
         return inputs
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
@@ -460,6 +528,7 @@ class BasilModelState(ModelState):
             "inputs_embeds": self.inputs_embeds[:num_tokens],
             "sigma": self.sigma[:num_tokens],
             "loop_noise": self.loop_noise[:num_tokens],
+            "positions": self.positions[:num_tokens],
         }
 
     def prepare_attn(
@@ -539,9 +608,11 @@ def _top_logprobs(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 _NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
 
 
-class BasilStepwiseSampler:
-    """Freezes one canvas position per denoising pass, as Basil's reference
-    stepwise sampler does, and emits the block after its clean pass."""
+class BasilSampler:
+    """Freezes the most likely open canvas position each denoising pass, as
+    Basil's reference stepwise sampler does, and in lossless mode also keeps
+    the guesses at the next ones that the pass confirms, as its self-speculative
+    sampler does. Emits the block after its clean pass."""
 
     def __init__(
         self,
@@ -610,7 +681,8 @@ class BasilStepwiseSampler:
         each request emits and how many.
         """
         states = self.states
-        cl = states.canvas_length
+        cl, k = states.canvas_length, states.num_guesses
+        width = states.num_canvases * cl
         device = latents.device
         sampled = self._sampled[: len(slots_np)]
         num_sampled = self._num_sampled[: len(slots_np)]
@@ -621,34 +693,70 @@ class BasilStepwiseSampler:
         if prefill_np.size:
             slots = async_tensor_h2d(prefill_np.astype(np.int64), device=device)
             states.reset(slots)
-            self.draft_tokens[slots, :cl] = states.canvas[slots]
+            states.publish(slots, self.draft_tokens)
         rows_np = np.flatnonzero(num_logits_np)
         if not rows_np.size:
             return sampled, num_sampled
 
         rows = async_tensor_h2d(rows_np.astype(np.int64), device=device)
         slots = async_tensor_h2d(slots_np[rows_np].astype(np.int64), device=device)
-        valid_np = num_logits_np[rows_np]
-        valid_len = async_tensor_h2d(valid_np.astype(np.int64), device=device)
+        num_logits_np = num_logits_np[rows_np]
+        num_logits = async_tensor_h2d(num_logits_np.astype(np.int64), device=device)
+        valid_len = num_logits.clamp_max(cl)
         pos = torch.arange(cl, device=device)
         valid = pos < valid_len[:, None]
-        if valid_np.min() < cl:
-            # A canvas cut short by max_model_len: pad its rows to the canvas.
-            starts = valid_len.cumsum(0) - valid_len
-            index = (starts[:, None] + pos).clamp_max(latents.shape[0] - 1)
-            latents = latents[index.flatten()]
-        latents = latents.view(len(rows_np), cl, -1)
+        if num_logits_np.min() < width:
+            # A pass cut short by max_model_len: pad its rows to the full width.
+            starts = num_logits.cumsum(0) - num_logits
+            index = starts[:, None] + torch.arange(width, device=device)
+            latents = latents[index.clamp_max(latents.shape[0] - 1).flatten()]
+        latents = latents.view(len(rows_np), states.num_canvases, cl, -1)
 
         is_commit = states.is_commit[slots]
-        sigma = states.sigma(slots).repeat_interleave(cl)
-        token, score = _top_logprobs(self.compute_logits(latents.flatten(0, 1), sigma))
-        token, score = token.view(-1, cl), score.view(-1, cl)
-        canvas = states.canvas[slots]
-        frozen = states.frozen[slots]
-        pick = score.masked_fill(frozen | ~valid, float("-inf")).argmax(dim=-1)
-        picked = (pos == pick[:, None]) & ~is_commit[:, None]
-        frozen = frozen | picked
-        converged = ~is_commit & ~(valid & ~frozen).any(dim=-1)
+        sigma = states.canvas_sigma[slots].repeat_interleave(cl, dim=1)
+        token, score = _top_logprobs(
+            self.compute_logits(latents.flatten(0, 2), sigma.flatten())
+        )
+        token = token.view(-1, states.num_canvases, cl)
+        canvases, filled = states.canvases(slots)
+        frozen = states.frozen[slots, None] | filled
+        is_open = valid[:, None] & ~frozen
+        score = score.view_as(token).masked_fill(~is_open, float("-inf"))
+        # Each canvas picks its most likely open position and that token.
+        pick = score.argmax(dim=-1)
+        pick_token = token.gather(2, pick[..., None]).squeeze(2)
+        # Keep each guess the canvas before it picks, in order, and one more
+        # when a swap canvas shows the next two picks came out swapped.
+        guess_pos, guess_token = states.guess_pos[slots], states.guess_token[slots]
+        num_guessed = states.num_guessed[slots]
+        hit = (pick[:, :k] == guess_pos) & (pick_token[:, :k] == guess_token)
+        hit &= torch.arange(k, device=device) < num_guessed[:, None]
+        kept = hit.long().cumprod(dim=1).sum(dim=1)
+        cont = kept
+        if k > 1:
+            at, then = kept[:, None], (kept + 1).clamp_max(k - 1)[:, None]
+            swapped = (
+                (kept + 1 < num_guessed)
+                & (pick.gather(1, at) == guess_pos.gather(1, then)).squeeze(1)
+                & (pick_token.gather(1, at) == guess_token.gather(1, then)).squeeze(1)
+            )
+            cont = torch.where(swapped, kept + k + 1, kept)
+
+        # Go on from the canvas that holds exactly the kept guesses: freeze its
+        # most likely open position and guess the next ones in order.
+        r = torch.arange(len(rows_np), device=device)
+        canvas, frozen, is_open = canvases[r, cont], frozen[r, cont], is_open[r, cont]
+        token, latents = token[r, cont], latents[r, cont]
+        order = score[r, cont].argsort(dim=-1, descending=True, stable=True)
+        num_open = is_open.sum(dim=-1)
+        picked = (pos == order[:, :1]) & is_open
+        canvas = torch.where(picked, token, canvas)
+        frozen |= picked
+        converged = ~is_commit & (num_open <= 1)
+        states.guess_pos[slots] = order[:, 1 : k + 1]
+        states.guess_token[slots] = token.gather(1, order[:, 1 : k + 1])
+        # Near max_model_len a pass has room for one canvas only.
+        states.num_guessed[slots] = (num_open - 1).clamp(0, k) * (num_logits == width)
 
         # A commit pass emits the canvas it just wrote to the KV cache.
         sampled[rows] = (canvas * is_commit[:, None]).to(sampled.dtype)
@@ -657,22 +765,20 @@ class BasilStepwiseSampler:
         # A committed slot starts its next block (BasilDecodeStates.reset).
         commit = is_commit[:, None]
         fresh = torch.randint_like(canvas, states.vocab_size)
-        states.canvas[slots] = torch.where(
-            commit, fresh, torch.where(picked, token, canvas)
-        )
+        states.canvas[slots] = torch.where(commit, fresh, canvas)
         states.frozen[slots] = frozen & ~commit
-        states.step[slots] = torch.where(is_commit, 0, states.step[slots] + 1)
         states.is_commit[slots] = converged
         # The next pass reads this latent only if it denoises the same block.
         keep_latent = ~is_commit & ~converged
         states.loophole[slots] = (
             self.loophole_norm(latents) * keep_latent[:, None, None]
         )
-        self.draft_tokens[slots, :cl] = states.canvas[slots]
+        states.publish(slots, self.draft_tokens)
         return sampled, num_sampled
 
     def profile_run(self, hidden_states: torch.Tensor) -> None:
         """Run a denoising pass over every slot to profile its peak memory."""
-        max_num_reqs, cl = self.states.canvas.shape
-        latents = hidden_states.new_zeros(max_num_reqs * cl, hidden_states.shape[-1])
-        self.step(latents, np.arange(max_num_reqs), np.full(max_num_reqs, cl))
+        max_num_reqs = self.states.canvas.shape[0]
+        width = self.states.num_canvases * self.states.canvas_length
+        latents = hidden_states.new_zeros(max_num_reqs * width, hidden_states.shape[-1])
+        self.step(latents, np.arange(max_num_reqs), np.full(max_num_reqs, width))

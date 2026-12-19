@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Basil block diffusion: block-causal prompts, the stepwise sampler, and
-generation with the released weights."""
+"""Basil block diffusion: block-causal prompts, the stepwise and lossless
+samplers, and generation with the released weights."""
 
 import numpy as np
 import pytest
@@ -12,9 +12,10 @@ from vllm import SamplingParams
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.basil import (
     BasilDecodeStates,
-    BasilStepwiseSampler,
+    BasilSampler,
     block_ranges,
 )
+from vllm.model_executor.models.config import BasilDiffusionOptions
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs import BasilConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
@@ -68,7 +69,7 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     the clean pass then emits the block and the next block starts as noise."""
     cl, dim = 4, 8
     config = BasilConfig(vocab_size=16, dim=dim, block_size=cl)
-    states = BasilDecodeStates(2, config, torch.float32, torch.device("cpu"))
+    states = BasilDecodeStates(2, config, 1, torch.float32, torch.device("cpu"))
     draft_tokens = torch.zeros(2, cl, dtype=torch.int64)
     sigmas = []
 
@@ -81,7 +82,7 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
         return logits
 
     norm = nn.LayerNorm(dim, bias=False)
-    sampler = BasilStepwiseSampler(compute_logits, norm, states, draft_tokens)
+    sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
     # The request in slot 1 is prefilled alone, then decodes in row 0 while
     # slot 0 is prefilled in row 1.
     sampler.step(torch.empty(0, dim), np.array([1]), np.array([0]))
@@ -102,9 +103,111 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     assert num_sampled.tolist() == [valid]
     assert sampled[0, :valid].tolist() == list(range(10, 10 + valid))
     assert sigmas == [*states.sigma_table[:valid].tolist(), 0.0]
-    assert not states.frozen[1].any() and states.step[1] == 0
+    assert not states.frozen[1].any()
     assert not states.loophole[1].any()
     assert torch.equal(draft_tokens[1], states.canvas[1])
+
+
+@pytest.mark.parametrize(
+    "num_logits", [64, 8, 5], ids=["full", "one_canvas", "cut_canvas"]
+)
+def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
+    """Lossless decoding keeps a guess only when the canvas holding the
+    guesses before it picks it, so with a model that reads only each canvas
+    and its noise level it emits the stepwise blocks in fewer passes. Near
+    max_model_len, where a pass fits one canvas or less, it guesses nothing."""
+    cl, vocab, num_reqs = 8, 16, 3
+    gen = torch.Generator().manual_seed(0)
+    base = 3 * torch.randn(cl, vocab, generator=gen)
+    sigma_bias = torch.randn(vocab, generator=gen)
+
+    def model(canvas):
+        noise = torch.Generator().manual_seed(hash(tuple(canvas.tolist())))
+        return base + torch.randn(cl, vocab, generator=noise)
+
+    def compute_logits(latents, sigma):
+        return latents + sigma[:, None] * sigma_bias
+
+    def decode(num_canvases, num_logits):
+        config = BasilConfig(vocab_size=vocab, dim=vocab, block_size=cl)
+        cpu = torch.device("cpu")
+        states = BasilDecodeStates(num_reqs, config, num_canvases, torch.float32, cpu)
+        width = num_canvases * cl
+        draft_tokens = torch.zeros(num_reqs, width, dtype=torch.int64)
+        norm = nn.LayerNorm(vocab, bias=False)
+        sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
+        torch.manual_seed(0)
+        sampler.step(torch.empty(0, vocab), np.arange(num_reqs), np.zeros(num_reqs))
+        blocks: dict[int, list[int]] = {}
+        num_passes = 0
+        while len(blocks) < num_reqs:
+            slots = np.array([s for s in range(num_reqs) if s not in blocks])
+            canvases = draft_tokens[slots].view(len(slots), num_canvases, cl)
+            latents = torch.cat(
+                [torch.cat([model(c) for c in cs])[:num_logits] for cs in canvases]
+            )
+            sampled, num_sampled = sampler.step(
+                latents, slots, np.full(len(slots), num_logits)
+            )
+            num_passes += 1
+            for i, slot in enumerate(slots.tolist()):
+                if num_sampled[i]:
+                    blocks[slot] = sampled[i, : num_sampled[i]].tolist()
+        return blocks, num_passes
+
+    stepwise, stepwise_passes = decode(1, min(num_logits, cl))
+    lossless, lossless_passes = decode(8, num_logits)
+    assert lossless == stepwise
+    assert all(len(block) == min(num_logits, cl) for block in stepwise.values())
+    if num_logits == 8 * cl:
+        assert lossless_passes < stepwise_passes
+    else:
+        assert lossless_passes == stepwise_passes
+
+
+@pytest.mark.parametrize(
+    "mode,backend,max_num_seqs",
+    [
+        ("stepwise", "TRITON_ATTN", None),
+        ("lossless", None, None),
+        ("lossless", "FLASH_ATTN", 8),
+        ("lossless", "FLASHINFER", 16),
+    ],
+)
+def test_lossless_mode_config(mode, backend, max_num_seqs):
+    """Lossless runs eight 32-token canvases per pass on TRITON_ATTN, whatever
+    backend was asked for, and runs at most the requests whose canvases fit in
+    one step: fewer by default, an error if more were asked for."""
+    from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
+    from vllm.config.attention import AttentionConfig
+    from vllm.config.diffusion import DiffusionConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    scheduler_kwargs = {"max_num_batched_tokens": 2048}
+    if max_num_seqs is not None:
+        scheduler_kwargs["max_num_seqs"] = max_num_seqs
+
+    def make() -> VllmConfig:
+        return VllmConfig(
+            model_config=ModelConfig(MODEL, max_model_len=1024),
+            attention_config=AttentionConfig(
+                backend=backend and AttentionBackendEnum[backend]
+            ),
+            diffusion_config=DiffusionConfig(model_options={"mode": mode}),
+            scheduler_config=SchedulerConfig.default_factory(**scheduler_kwargs),
+        )
+
+    width = 32 * (8 if mode == "lossless" else 1)
+    if max_num_seqs is not None and max_num_seqs > 2048 // width:
+        with pytest.raises(ValueError, match="needs --max-num-batched-tokens 4096"):
+            make()
+        return
+    config = make()
+    assert config.diffusion_config.canvas_length == width
+    options = config.diffusion_config.model_options
+    assert isinstance(options, BasilDiffusionOptions) and options.mode == mode
+    assert config.attention_config.backend == AttentionBackendEnum.TRITON_ATTN
+    assert config.scheduler_config.max_num_seqs == (max_num_seqs or 2048 // width)
 
 
 @pytest.mark.parametrize(
@@ -164,11 +267,19 @@ def test_attention_backend_choice(backend, fa_version):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Basil runs on CUDA")
-@pytest.mark.parametrize("backend", ["TRITON_ATTN", "FLASH_ATTN", "FLASHINFER"])
-def test_generation(vllm_runner, monkeypatch, backend):
-    """Answers come through the diffusion runtime on each attention backend,
-    from a prompt within one block and one spanning several, and logprob
-    requests are rejected."""
+@pytest.mark.parametrize(
+    "backend,mode",
+    [
+        ("TRITON_ATTN", "stepwise"),
+        ("FLASH_ATTN", "stepwise"),
+        ("FLASHINFER", "stepwise"),
+        ("TRITON_ATTN", "lossless"),
+    ],
+)
+def test_generation(vllm_runner, monkeypatch, backend, mode):
+    """Answers come through the diffusion runtime on each attention backend
+    and in lossless mode, from a prompt within one block and one spanning
+    several, and logprob requests are rejected."""
     from vllm.utils.flashinfer import has_flashinfer, supports_trtllm_attention
     from vllm.v1.attention.backends.fa_utils import is_fa_version_supported
 
@@ -187,7 +298,11 @@ def test_generation(vllm_runner, monkeypatch, backend):
         "letter c? Answer with one word.": "cherry",
     }
     with vllm_runner(
-        MODEL, max_model_len=1024, max_num_seqs=4, attention_backend=backend
+        MODEL,
+        max_model_len=1024,
+        max_num_seqs=4,
+        attention_backend=backend,
+        diffusion_config={"model_options": {"mode": mode}},
     ) as vllm_model:
         llm = vllm_model.llm
         outputs = llm.chat(
