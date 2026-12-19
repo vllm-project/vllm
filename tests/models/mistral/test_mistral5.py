@@ -665,6 +665,29 @@ def test_mistral5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
         assert calls[0]["decay_lower_bound"] == decay_lower_bound
 
 
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [(90, True), (100, True), (103, True), (120, True), (121, True), (89, False)],
+)
+def test_mistral5_decay_beta_ll_bf16_gate(
+    monkeypatch: pytest.MonkeyPatch, capability: int, expected: bool
+):
+    from vllm.models.mistral.mistral5.nvidia import gdp
+
+    monkeypatch.setattr(
+        gdp,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: True,
+            is_device_capability=lambda cap: cap == divmod(capability, 10),
+            is_device_capability_family=lambda cap: cap // 10 == capability // 10,
+        ),
+    )
+    monkeypatch.setattr(gdp, "is_ll_bf16_gemm_available", lambda: True)
+    assert gdp._use_ll_bf16_decay_beta(torch.bfloat16, 3072) is expected
+    assert not gdp._use_ll_bf16_decay_beta(torch.float32, 3072)
+
+
 def test_mistral5_sparse_mqa_sm100_kernel_selection():
     """Selects vLLM's FlashMLA sparse-MQA kernels when this build has them, else
     None (the Triton kernels)."""

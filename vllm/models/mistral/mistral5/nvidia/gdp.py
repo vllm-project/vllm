@@ -705,18 +705,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.w_decay_beta",
         )
         # Small batches take ll_bf16_gemm through a custom op, as the
-        # MoE router does, with GateLinear's platform and batch-invariance gates.
-        self.ll_bf16_decay_beta = (
-            LL_BF16_DISPATCH_MAX_TOKENS > 0
-            and not envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_cuda()
-            and (
-                current_platform.is_device_capability((9, 0))
-                or current_platform.is_device_capability_family(100)
-            )
-            and is_ll_bf16_gemm_available()
-            and self.w_decay_beta.weight.dtype == torch.bfloat16
-            and hidden_size % 8 == 0
+        # MoE router does.
+        self.ll_bf16_decay_beta = _use_ll_bf16_decay_beta(
+            self.w_decay_beta.weight.dtype, hidden_size
         )
         self.o_proj = RowParallelLinear(
             self.output_dim,
@@ -1554,6 +1545,22 @@ direct_register_custom_op(
     op_func=mistral5_gdp_attention,
     mutates_args=["output"],
 )
+
+
+def _use_ll_bf16_decay_beta(weight_dtype: torch.dtype, hidden_size: int) -> bool:
+    return (
+        LL_BF16_DISPATCH_MAX_TOKENS > 0
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability((9, 0))
+            or current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(120)
+        )
+        and is_ll_bf16_gemm_available()
+        and weight_dtype == torch.bfloat16
+        and hidden_size % 8 == 0
+    )
 
 
 def _ll_bf16_linear(
