@@ -27,6 +27,43 @@ _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 512
 # overhead outweighs the saving.
 _SCALED_MM_OUT_MIN_ELEMENTS = 1 << 22
 
+_SYS_PIDFD_GETFD = 438
+
+
+@lru_cache
+def _can_import_peer_memory() -> bool:
+    """XPU symmetric memory imports peer allocations with `pidfd_getfd`, which
+    container seccomp profiles block without CAP_SYS_PTRACE.
+
+    TODO: remove once torch-xpu-ops falls back to fd passing over a Unix socket,
+    see https://github.com/intel/torch-xpu-ops/issues/6763.
+    """
+    import ctypes
+    import os
+
+    try:
+        pidfd = os.pidfd_open(os.getpid())
+    except (AttributeError, OSError) as e:
+        reason = e.strerror or str(e) if isinstance(e, OSError) else str(e)
+    else:
+        fd = ctypes.CDLL(None, use_errno=True).syscall(
+            _SYS_PIDFD_GETFD, pidfd, pidfd, 0
+        )
+        os.close(pidfd)
+        if fd >= 0:
+            os.close(fd)
+            return True
+        reason = os.strerror(ctypes.get_errno())
+
+    logger.warning_once(
+        "pidfd_getfd is unavailable (%s); falling back to unfused all-gather "
+        "GEMMs for sequence parallelism, which may degrade performance. "
+        "To enable the fused path in a container, start it with "
+        "--cap-add=SYS_PTRACE (or --security-opt seccomp=unconfined).",
+        reason,
+    )
+    return False
+
 
 @lru_cache
 def _has_fused_all_gather_matmul() -> bool:
@@ -34,7 +71,10 @@ def _has_fused_all_gather_matmul() -> bool:
         import torch.distributed._symmetric_memory  # noqa: F401
     except ImportError:
         return False
-    return hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
+    return (
+        hasattr(torch.ops.symm_mem, "fused_all_gather_matmul")
+        and _can_import_peer_memory()
+    )
 
 
 @lru_cache
@@ -45,7 +85,7 @@ def _has_pipelined_all_gather() -> bool:
         )
     except ImportError:
         return False
-    return True
+    return _can_import_peer_memory()
 
 
 class AgGemm:
