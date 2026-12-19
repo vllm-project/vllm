@@ -891,6 +891,13 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     for these checkpoints. Audio inputs need the Python frontend.
 
 !!! note
+    On NVIDIA A100 (SM80), Step-5-Preview (`Step5ForConditionalGeneration`)
+    sparse attention requires BF16 activations and KV cache. Use `--tensor-parallel-size 8 --dtype bfloat16`
+    with the default KV cache dtype. The SM80 path uses software E4M3
+    conversion for the indexer and BF16 paged attention. For the NVFP4
+    checkpoint, use `--moe-backend marlin`.
+
+!!! note
     On ROCm, `Step5ForConditionalGeneration` requires CDNA3 or newer (MI300 series
     or later) and runs its MoE layers on Triton. With
     `VLLM_ROCM_USE_AITER=1`, also pass `--moe-backend triton`: AITER's MoE does not
