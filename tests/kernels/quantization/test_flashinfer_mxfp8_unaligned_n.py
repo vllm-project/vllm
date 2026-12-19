@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+import vllm.utils.flashinfer as vllm_flashinfer
 from vllm.model_executor.kernels.linear import (
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
@@ -92,3 +93,96 @@ def test_flashinfer_mxfp8_linear_numerics(
 @torch.inference_mode()
 def test_selected_mxfp8_linear_numerics(m: int, n: int) -> None:
     _check_linear_numerics(init_mxfp8_linear_kernel(weight_shape=(n, 256)), m)
+
+
+@pytest.fixture
+def autotuner(tmp_path):
+    """FlashInfer's autotuner, emptied; its configs are reloaded after the test."""
+    from flashinfer.autotuner import AutoTuner
+
+    tuner = AutoTuner.get()
+    tuner.save_configs(str(tmp_path / "saved.json"))
+    tuner.clear_cache()
+    vllm_flashinfer._mxfp8_low_latency_entries.clear()
+    yield tuner
+    tuner.clear_cache()
+    vllm_flashinfer._mxfp8_low_latency_entries.clear()
+    tuner.load_configs(str(tmp_path / "saved.json"))
+
+
+def _mxfp8_operands(m: int, n: int, k: int):
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+    w = torch.randn((n, k), dtype=torch.bfloat16, device="cuda", generator=generator)
+    w = w * 0.05
+    a, a_scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=True)
+    b, b_scale = mxfp8_e4m3_quantize(w, is_sf_swizzled_layout=True)
+    a_ref, a_ref_scale = mxfp8_e4m3_quantize(x, is_sf_swizzled_layout=False)
+    b_ref, b_ref_scale = mxfp8_e4m3_quantize(w, is_sf_swizzled_layout=False)
+    reference = (
+        dequant_mxfp8_to_bf16(a_ref, a_ref_scale.view(m, k // MXFP8_BLOCK_SIZE)).float()
+        @ dequant_mxfp8_to_bf16(b_ref, b_ref_scale.view(n, k // MXFP8_BLOCK_SIZE))
+        .float()
+        .t()
+    )
+    return (a, b.t(), a_scale, b_scale), reference
+
+
+def _mm_mxfp8_op(operands, low_latency_small_m=True):
+    return torch.ops.vllm.mm_mxfp8(
+        *operands,
+        torch.bfloat16,
+        backend="cute-dsl",
+        low_latency_small_m=low_latency_small_m,
+    )
+
+
+def _warmup_tune(k: int) -> None:
+    """Autotune the op at M = 16, as vLLM's warm-up does."""
+    with vllm_flashinfer.autotune(True, tuning_buckets=(16,)):
+        _mm_mxfp8_op(_mxfp8_operands(16, 1024, k)[0])
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@pytest.mark.parametrize("m,k", [(1, 2048), (8, 4096)])
+@torch.inference_mode()
+def test_mm_mxfp8_low_latency_small_m(m: int, k: int, autotuner) -> None:
+    """M <= 8 keeps cute-dsl until warm-up has tuned the low-latency GEMM."""
+    import flashinfer
+
+    operands, reference = _mxfp8_operands(m, 1024, k)
+    torch.testing.assert_close(
+        _mm_mxfp8_op(operands), _mm_mxfp8_op(operands, False), rtol=0, atol=0
+    )
+    _warmup_tune(k)
+    assert vllm_flashinfer._mxfp8_low_latency_tuned(*operands, torch.bfloat16)
+    output = _mm_mxfp8_op(operands)
+    direct = flashinfer.mm_mxfp8(
+        *operands, out_dtype=torch.bfloat16, backend="cutedsl_low_latency"
+    )
+    torch.testing.assert_close(output, direct, rtol=0, atol=0)
+    error = (output.float() - reference).pow(2).mean().sqrt()
+    assert error / reference.pow(2).mean().sqrt() < 1e-2
+
+
+@pytest.mark.skipif(not has_flashinfer_cutedsl(), reason="requires FlashInfer CuTe-DSL")
+@torch.inference_mode()
+def test_mm_mxfp8_low_latency_lookup(tmp_path, autotuner) -> None:
+    """Warm-up tunes M = 1, 2, 4, 8, and a reloaded cache file has the entries."""
+
+    def tuned() -> list[bool]:
+        return [
+            vllm_flashinfer._mxfp8_low_latency_query(
+                *_mxfp8_operands(m, 1024, 2048)[0], torch.bfloat16
+            )
+            for m in (1, 2, 4, 8)
+        ]
+
+    assert tuned() == [False] * 4
+    _warmup_tune(2048)
+    assert tuned() == [True] * 4
+    autotuner.save_configs(str(tmp_path / "cache.json"))
+    autotuner.clear_cache()
+    assert tuned() == [False] * 4
+    assert autotuner.load_configs(str(tmp_path / "cache.json"))
+    assert tuned() == [True] * 4
