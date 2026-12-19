@@ -50,11 +50,15 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
         )
         # NVFP4 rows are packed E2M1 bytes plus a separate plane of block scales.
         self._nvfp4 = isinstance(embedding_method, Qwen4ExpPLENvFp4EmbeddingMethod)
-        device = torch.get_default_device()
+        self._allocate_staging(
+            torch.get_default_device(), (max_total_tokens, num_ngram_heads)
+        )
+
+    def _allocate_staging(self, device: torch.device, rows: tuple[int, int]) -> None:
+        """Allocate the host and `device` buffers that stage `rows` ids' rows."""
         self._pin_memory = (
             device.type == "cuda" and current_platform.is_pin_memory_available()
         )
-        rows = (max_total_tokens, num_ngram_heads)
         self._host_ids = torch.empty(
             rows, dtype=torch.long, device="cpu", pin_memory=self._pin_memory
         )
@@ -72,7 +76,7 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
             )
         if self._nvfp4:
             self._output = torch.zeros(
-                (*rows, embedding_dim), dtype=params_dtype, device=device
+                (*rows, self.embedding_dim), dtype=self.params_dtype, device=device
             )
             self._row_ids = torch.arange(rows[0] * rows[1], device=device)
 
