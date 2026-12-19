@@ -421,6 +421,37 @@ class FreeKVCacheBlockQueue:
         block.prev_free_block = block.next_free_block = None
         self.num_free_blocks -= 1
 
+    def remove_range(
+        self,
+        first_block: KVCacheBlock,
+        last_block: KVCacheBlock,
+        num_blocks: int,
+    ) -> None:
+        """Remove a contiguous range of blocks from the free list."""
+        prev_block = first_block.prev_free_block
+        next_block = last_block.next_free_block
+
+        if prev_block is None or next_block is None:
+            raise RuntimeError("remove_range() called on an invalid block range")
+
+        curr_block = first_block
+        for _ in range(num_blocks):
+            next_range_block = curr_block.next_free_block
+            curr_block.prev_free_block = None
+            curr_block.next_free_block = None
+            curr_block = next_range_block
+            assert curr_block is not None
+
+        prev_block.next_free_block = next_block
+        next_block.prev_free_block = prev_block
+
+        if self._cached_head is not None and self._cached_head.prev_free_block is None:
+            self._cached_head = (
+                next_block if next_block is not self.fake_free_list_tail else None
+            )
+
+        self.num_free_blocks -= num_blocks
+
     def append(self, block: KVCacheBlock) -> None:
         """Put a block back into the free list and increase
         num_free_blocks by 1.
