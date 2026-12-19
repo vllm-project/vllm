@@ -627,7 +627,7 @@ __global__ __launch_bounds__(256, 1) void fused_a_gemm_kernel(
 
   int warp_idx = __shfl_sync(0xffffffff, threadIdx.x / 32, 0);
 
-  if (warp_idx == 4) {
+  if (warp_idx == 4 && threadIdx.x % 32 == 0) {
     for (int i = 0; i < stage_cnt; i++) {
       initialize_barrier(smem_barrier + i * 2 + 0,
                          load_thread_cnt);  // producer
