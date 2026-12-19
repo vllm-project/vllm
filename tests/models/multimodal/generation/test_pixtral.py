@@ -375,6 +375,8 @@ def _encode_images_on_rank(worker):
     hook = tower.register_forward_pre_hook(lambda _, args: encoded.extend(args[0]))
     with torch.inference_mode():
         eager = model.embed_multimodal(**{key: images})
+        num_encoded = len(encoded)
+        single = model.embed_multimodal(**{key: images[1:2]})
         hook.remove()
         stats = manager.get_cumulative_stats()
         hit = manager.execute({key: images[1:2]})
@@ -382,11 +384,17 @@ def _encode_images_on_rank(worker):
         fallback = manager.execute({key: images})
     return {
         "eager": [e.float().cpu() for e in eager],
+        "single": [e.float().cpu() for e in single],
         "hit": [e.float().cpu() for e in hit],
         "fallback": [e.float().cpu() for e in fallback],
-        "num_encoded": len(encoded),
+        "num_encoded": num_encoded,
+        "num_encoded_single": len(encoded) - num_encoded,
         "graph_hits": stats_after_hit["graph_hits"] - stats["graph_hits"],
     }
+
+
+def _equal(outputs_0, outputs_1) -> bool:
+    return all(torch.equal(a, b) for a, b in zip(outputs_0, outputs_1, strict=True))
 
 
 @multi_gpu_test(num_gpus=2)
@@ -394,8 +402,6 @@ def _encode_images_on_rank(worker):
 def test_encoder_data_parallel_matches_weights(
     vllm_runner, enable_pickle, model
 ) -> None:
-    """Data mode splits images across ranks and matches weights mode on every
-    rank, through the eager path, an encoder graph replay and a graph miss."""
     results = {}
     for mode in ("weights", "data"):
         with vllm_runner(
@@ -419,26 +425,21 @@ def test_encoder_data_parallel_matches_weights(
     assert [r["num_encoded"] for r in results["weights"]] == [num_images] * 2
     data_encoded = [r["num_encoded"] for r in results["data"]]
     assert sum(data_encoded) == num_images and max(data_encoded) < num_images
+    assert [r["num_encoded_single"] for r in results["weights"]] == [1, 1]
+    assert sorted(r["num_encoded_single"] for r in results["data"]) == [0, 1]
     assert [r["graph_hits"] for r in results["weights"]] == [1, 1]
     assert sorted(r["graph_hits"] for r in results["data"]) == [0, 1]
 
-    for mode, ranks in results.items():
-        for rank, result in enumerate(ranks):
-            for path in ("hit", "fallback"):
-                expected = result["eager"][1:2] if path == "hit" else result["eager"]
-                for output, reference in zip(result[path], expected, strict=True):
-                    bound = 2 * reference.abs().max().item() * 2**-7
-                    torch.testing.assert_close(output, reference, rtol=0, atol=bound)
-            check_embeddings_close(
-                embeddings_0_lst=[e.flatten().tolist() for e in ranks[0]["eager"]],
-                embeddings_1_lst=[e.flatten().tolist() for e in result["eager"]],
-                name_0=f"{mode}_rank0",
-                name_1=f"{mode}_rank{rank}",
-            )
-    for weights_rank, data_rank in zip(results["weights"], results["data"]):
+    for mode, (rank0, rank1) in results.items():
+        for path in ("eager", "single", "hit", "fallback"):
+            assert _equal(rank0[path], rank1[path]), (mode, path)
+        assert _equal(rank0["fallback"], rank0["eager"]), mode
+        assert _equal(rank0["hit"], rank0["single"]), mode
+    weights, data = results["weights"][0], results["data"][0]
+    for path in ("eager", "single"):
         check_embeddings_close(
-            embeddings_0_lst=[e.flatten().tolist() for e in weights_rank["eager"]],
-            embeddings_1_lst=[e.flatten().tolist() for e in data_rank["eager"]],
-            name_0="weights",
-            name_1="data",
+            embeddings_0_lst=[e.flatten().tolist() for e in weights[path]],
+            embeddings_1_lst=[e.flatten().tolist() for e in data[path]],
+            name_0=f"weights_{path}",
+            name_1=f"data_{path}",
         )
