@@ -3623,6 +3623,27 @@ def test_spec_decode_stats_keep_batch_after_empty_draft():
     assert stats.num_accepted_tokens == 1
 
 
+def test_spec_decode_stats_count_an_accepted_filled_slot_as_a_draft():
+    # A lookup speculator fills the slots it cannot match with the last sampled
+    # token. Such a slot can still pass verification and emit a token.
+    scheduler = create_scheduler(
+        num_speculative_tokens=3, per_request_spec_decode_metrics="summary"
+    )
+    # One real draft, but the first two slots match the sampled tokens.
+    req = _run_spec_verify_steps(
+        scheduler,
+        [([1, 2, 3], [1, 2, 4])],
+        num_drafted_per_round=[1],
+        num_verified_per_round=[1],
+    )
+    spec_decode_metrics = scheduler.requests[req.request_id].spec_decode_metrics
+    assert spec_decode_metrics is not None
+    counts = spec_decode_metrics.to_dict()
+    assert counts["num_draft_tokens"] == 2
+    assert counts["num_verified_draft_tokens"] == 2
+    assert counts["num_accepted_draft_tokens"] == 2
+
+
 def test_per_request_spec_decode_acceptance_disabled_by_default():
     scheduler = create_scheduler(num_speculative_tokens=3)
     assert scheduler.spec_decode_metrics_level == "none"
