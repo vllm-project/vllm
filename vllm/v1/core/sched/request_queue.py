@@ -4,7 +4,7 @@
 import heapq
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from enum import Enum
 
 from vllm.v1.metrics.iteration_workload import QueuedWorkloadTally
@@ -56,6 +56,12 @@ class RequestQueue(ABC):
     def remove_requests(self, requests: Iterable[Request]) -> None:
         """Remove multiple specific requests from the queue."""
         pass
+
+    def reorder_head(self, requests: Sequence[Request]) -> None:
+        """Replace the leading `len(requests)` items with the same requests
+        in a new order."""
+        self.remove_requests(requests)
+        self.prepend_requests(reversed(requests))
 
     @abstractmethod
     def __bool__(self) -> bool:
@@ -115,6 +121,13 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
         # and extend
         self.clear()
         self.extend(filtered_requests)
+
+    def reorder_head(self, requests: Sequence[Request]) -> None:
+        """Replace the leading `len(requests)` items in O(len(requests)) time."""
+        reordered = reversed(requests)
+        for _ in range(len(requests)):
+            self.popleft()
+        self.extendleft(reordered)
 
     def __bool__(self) -> bool:
         """Check if queue has any requests."""
@@ -236,6 +249,10 @@ class TalliedRequestQueue(RequestQueue):
         self._queue.remove_requests(requests)
         for request in requests:
             self._tally.discard(self, request)
+
+    def reorder_head(self, requests: Sequence[Request]) -> None:
+        # The same requests stay queued, so the tally does not change.
+        self._queue.reorder_head(requests)
 
     def __bool__(self) -> bool:
         return bool(self._queue)
