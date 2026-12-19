@@ -263,6 +263,7 @@ def fc2(
     *,
     direct_write_home_rank: tuple[int, tuple[int, ...], int] | None = None,
     evict_first_b: bool = False,
+    b_runs: bool = False,
 ) -> None:
     """FC2: grouped NVFP4 GEMM with fused finalize into token rows.
 
@@ -294,6 +295,9 @@ def fc2(
             + (r % rows_per_src) * n * 2` (e.g. a peer's combine slot)
             instead of being reduced into `out`; 8 bases.
         evict_first_b: Load B and its scales with an L2 evict-first hint.
+        b_runs: Each cluster takes a contiguous range of M tiles for each N
+            tile pair in turn and keeps the B tile in smem over consecutive M
+            tiles of one expert.
 
     """
     permuted_m = a.shape[0]
@@ -305,6 +309,8 @@ def fc2(
     # Whole 128 x 4 B-scale atoms over N and K.
     if n % 128 or k % 128:
         raise ValueError(f"FC2 needs n and k divisible by 128, got n={n}, k={k}")
+    if b_runs and n % (_MMA_TILER_MN[1] * _FC2_CLUSTER_MN[1]):
+        raise ValueError(f"b_runs needs whole N tile pairs, got n={n}")
     if token_final_scales.dtype != torch.float32:
         raise TypeError("token_final_scales must be float32")
     if out.shape != (num_tokens, n):
@@ -339,7 +345,8 @@ def fc2(
     dims = (permuted_m, n, k, num_experts, num_tokens, topk, *direct_args)
     stream = current_cu_stream()
 
-    key = (topk, mac, direct_write_home_rank is not None, evict_first_b)
+    b_runs_k_tiles = k // 128 if b_runs else 0
+    key = (topk, mac, direct_write_home_rank is not None, evict_first_b, b_runs_k_tiles)
     compiled = _fc2_cache.get(key)
     if compiled is None:
         _check_sm100(a.device)
@@ -349,6 +356,7 @@ def fc2(
             cluster_shape_mn=_FC2_CLUSTER_MN,
             direct_write_home_rank=direct_write_home_rank is not None,
             evict_first_b=evict_first_b,
+            b_runs_k_tiles=b_runs_k_tiles,
         )
         compiled = _fc2_cache[key] = cute.compile(
             gemm.wrapper,

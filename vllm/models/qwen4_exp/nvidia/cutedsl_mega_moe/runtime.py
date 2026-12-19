@@ -291,7 +291,7 @@ class Qwen4MegaMoEWorkspace:
             prefetch_tables=prefetch_tables,
         )
 
-    def _fc2(self, w: Qwen4MegaMoEWeights, direct: bool, evict_first: bool) -> None:
+    def _fc2(self, w: Qwen4MegaMoEWeights, v: Variants) -> None:
         """FC2's CTAs L2-prefetch the weights of their first tile while FC1
         finishes."""
         gemm_api.fc2(
@@ -308,10 +308,11 @@ class Qwen4MegaMoEWorkspace:
             out=self.acc,
             direct_write_home_rank=(
                 (self.lws.data_ptr() + self.ll.rlocal, self._direct_bases, self.cap)
-                if direct
+                if v.direct
                 else None
             ),
-            evict_first_b=evict_first,
+            evict_first_b=v.evict_first,
+            b_runs=v.fc2_b_runs,
         )
 
     def _tc(
@@ -418,7 +419,7 @@ class Qwen4MegaMoEWorkspace:
             self._tc(w, v.evict_first, v.tc_own_hint, v.lamport_rows > 0)
         else:
             self._fc1(w, v.stream, v.evict_first, v.pair, v.sfa_warp, v.early_trigger)
-            self._fc2(w, v.direct, v.evict_first)
+            self._fc2(w, v)
         comb(
             Int64(output.data_ptr()),
             Int64(topk_ids.data_ptr()),

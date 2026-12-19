@@ -66,6 +66,9 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # One FC1 warp loads the A scales with 16 B loads instead of 4 B LDGSTS
     # per scale atom, for experts with many rows.
     "FC1_SFA_WARP_MIN": {n: 7168 // n for n in EP_SIZES},
+    # FC2's clusters take contiguous M ranges for one N tile pair at a time
+    # and keep an expert's B tile in smem over its consecutive M tiles.
+    "FC2_B_RUNS_MIN": {2: 3584, 4: 3072, 8: OFF},
 }
 
 # TcGemm's own tables are built for up to these many tokens per source.
@@ -109,6 +112,7 @@ class Tuning:
     reduce_split_max: int
     few_ctas_max: int
     fc1_sfa_warp_min: int
+    fc2_b_runs_min: int
     lamport_max: int
     # CTAs of the small DispatchSort and Combine (few_ctas up to few_ctas_max)
     small_ctas: int = 48
@@ -167,6 +171,7 @@ class Variants:
     early_trigger: bool
     evict_first: bool
     sfa_warp: bool
+    fc2_b_runs: bool
     chunked: bool
     dyn: bool
     reduce_split: bool
@@ -204,6 +209,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         early_trigger=not tc and small_dispatch and hint <= t.early_trigger_max,
         evict_first=hint <= t.evict_first_max,
         sfa_warp=not tc and hint >= t.fc1_sfa_warp_min,
+        fc2_b_runs=not tc and hint >= t.fc2_b_runs_min,
         chunked=chunked,
         dyn=dyn,
         reduce_split=not chunked and hint <= t.reduce_split_max,
