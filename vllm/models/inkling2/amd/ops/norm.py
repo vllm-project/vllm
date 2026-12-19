@@ -20,11 +20,16 @@ def _rms_norm_kernel(
     N: tl.constexpr,
     eps,
     BLOCK: tl.constexpr,
+    Residual=None,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < N
     x = tl.load(X + row * stride_x + cols, mask, other=0).to(tl.float32)
+    if Residual is not None:
+        dest = Residual + row * N + cols
+        x = x + tl.load(dest, mask, other=0).to(tl.float32)
+        tl.store(dest, x.to(Residual.dtype.element_ty), mask)
     rstd = tl.rsqrt(tl.div_rn(tl.sum(x * x), N) + eps)
     y = x * rstd
     y = y * tl.load(W + cols, mask, other=0).to(tl.float32)
@@ -38,10 +43,15 @@ def rms_norm(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """RMSNorm over the last dim of a row-major (possibly row-strided) tensor."""
+    out = torch.empty(x.shape, dtype=out_dtype or x.dtype, device=x.device)
+    _launch_rms_norm(x, weight, eps, out)
+    return out
+
+
+def _launch_rms_norm(x, weight, eps, out, residual=None):
     n = x.shape[-1]
     assert x.stride(-1) == 1
     x2d = x if x.dim() == 2 else x.reshape(-1, n)
-    out = torch.empty(x.shape, dtype=out_dtype or x.dtype, device=x.device)
     if x2d.shape[0]:
         block = triton.next_power_of_2(n)
         _rms_norm_kernel[(x2d.shape[0],)](
@@ -52,9 +62,9 @@ def rms_norm(
             n,
             eps,
             BLOCK=block,
+            Residual=residual,
             num_warps=min(max(block // 512, 1), 16),
         )
-    return out
 
 
 def fused_add_rms_norm(
@@ -62,6 +72,14 @@ def fused_add_rms_norm(
 ) -> None:
     """In place: `residual += x; x = rms_norm(residual)`, normalizing the
     unrounded fp32 sum (as flashinfer's `fused_add_rmsnorm`)."""
+    if (
+        x.is_contiguous()
+        and residual.is_contiguous()
+        and x.shape == residual.shape
+        and x.dtype == residual.dtype == torch.bfloat16
+    ):
+        _launch_rms_norm(x, weight, eps, x, residual)
+        return
     total = x.float() + residual
     residual.copy_(total)
     x.copy_(rms_norm(total, weight, eps, x.dtype))
