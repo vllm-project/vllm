@@ -411,6 +411,8 @@ class SnapshotLayout:
         position: int,
         tables: Sequence[list[KVCacheBlock]] | None = None,
         states: Mapping[int, KVCacheBlock] | None = None,
+        *,
+        indexed_through: int | None = None,
     ) -> tuple[list[KVCacheBlock] | None, int]:
         """Return the window or the next position worth trying.
 
@@ -444,7 +446,14 @@ class SnapshotLayout:
                     reach = self.window_reach[gid]
                     if table is None:
                         return None, i * bs if reach else position - self.alignment
-                    return None, (i + 1) * bs + reach if reach else 0
+                    if not reach:
+                        return None, 0
+                    # Past the last indexed window, only this table can supply
+                    # a block. Skip the whole gap before trying another window.
+                    if indexed_through is not None and (i + 1) * bs >= indexed_through:
+                        while i + 1 < len(table) and table[i + 1].block_hash is None:
+                            i += 1
+                    return None, (i + 1) * bs + reach
                 window.append(block)
             if table is not None:
                 window.reverse()
@@ -638,7 +647,7 @@ class SnapshotCache:
         self.alignment = layout.alignment
         self.nodes: dict[BlockHash, Snapshot] = {}
         # Eviction can leave this upper bound loose, never too small.
-        self._max_position = 0
+        self.max_position = 0
         self.window_version = 0
         self.eviction = eviction if eviction is not None else SnapshotLRU()
         self.reqs: dict[str, _ReqState] = {}
@@ -699,7 +708,7 @@ class SnapshotCache:
             node = None
             for _, candidate in layout.lookup.candidates(
                 block_hashes,
-                min(limit, self._max_position),
+                min(limit, self.max_position),
                 self.nodes,
                 layout.prefix_bound,
             ):
@@ -926,8 +935,8 @@ class SnapshotCache:
         self.nodes[node.key] = node
         if self.layout.composable:
             self.window_version += 1
-        if node.position > self._max_position:
-            self._max_position = node.position
+        if node.position > self.max_position:
+            self.max_position = node.position
         if node.parent is not None:
             node.parent.children.append(node.key)
 
@@ -1151,7 +1160,7 @@ class SnapshotCache:
         for node in self.nodes.values():
             node.alive = False
         self.nodes.clear()
-        self._max_position = 0
+        self.max_position = 0
         self.eviction.clear()
         self.reqs.clear()
         self._covered.clear()
@@ -1335,7 +1344,11 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 state = [groups[gid] for gid in layout.pending_group_ids]
             elif layout.hybrid:
                 state, blocked_until = layout.window_at(
-                    request.block_hashes, p, tables, checkpoints.get(p)
+                    request.block_hashes,
+                    p,
+                    tables,
+                    checkpoints.get(p),
+                    indexed_through=cache.max_position,
                 )
                 if state is None:
                     continue

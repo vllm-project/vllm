@@ -1037,6 +1037,7 @@ class BlockPool:
 
         """
         # Identify blocks with hash (LRU cache) and without it (never match APC)
+        held = []
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
@@ -1051,7 +1052,7 @@ class BlockPool:
             block.ref_cnt -= 1
             if block.ref_cnt == 0:
                 if block.cache_ref_cnt:
-                    self.cached_idle_queue.append(block)
+                    held.append(block)
                     continue
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.
@@ -1060,6 +1061,8 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        if held:
+            self.cached_idle_queue.append_n(held)
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.

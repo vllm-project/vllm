@@ -273,9 +273,8 @@ def _step(
     scheduler: Scheduler,
     abort: Request | None = None,
     **kv_connector_output,
-) -> tuple[SchedulerOutput, dict[str, dict | None]]:
-    """One step; finished prompts sample 7 and verification accepts one draft.
-    `abort` is aborted mid-step. Returns the output and `kv_transfer_params`."""
+) -> SchedulerOutput:
+    """Simulate one step, sampling token 7 and accepting at most one draft."""
     check = isinstance(
         scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator
     )
@@ -291,8 +290,7 @@ def _step(
         done = request is not None and request.num_computed_tokens >= request.num_tokens
         drafts = output.scheduled_spec_decode_tokens.get(req_id, ())
         sampled.append([7] * min(2, 1 + len(drafts)) if done else [])
-    finished = {}
-    outputs = scheduler.update_from_output(
+    scheduler.update_from_output(
         output,
         ModelRunnerOutput(
             req_ids=req_ids,
@@ -304,33 +302,26 @@ def _step(
             ),
         ),
     )
-    for eco in outputs.values():
-        for out in eco.outputs:
-            if out.finish_reason is not None:
-                finished[out.request_id] = out.kv_transfer_params
     if scheduler.num_spec_tokens:
         running = [r.request_id for r in scheduler.running]
         draft_ids = [[7] * scheduler.num_spec_tokens for _ in running]
         scheduler.update_draft_token_ids(DraftTokenIds(running, draft_ids))
     if check:
         check_cache(_cache(scheduler))
-    return output, finished
+    return output
 
 
-def _drain(scheduler: Scheduler, max_steps: int = 1000) -> None:
-    for _ in range(max_steps):
+def _run(scheduler: Scheduler, *requests: Request) -> None:
+    """Add any new requests and run until the scheduler is idle."""
+    for request in requests:
+        scheduler.add_request(request)
+    for _ in range(1000):
         if not scheduler.requests:
             break
         _step(scheduler)
     assert not scheduler.requests
     if isinstance(scheduler.kv_cache_manager.coordinator, SnapshotKVCacheCoordinator):
         check_cache(_cache(scheduler), quiescent=True)
-
-
-def _run(scheduler: Scheduler, *requests: Request) -> None:
-    for request in requests:
-        scheduler.add_request(request)
-    _drain(scheduler)
 
 
 def _hit(scheduler: Scheduler, tokens: list[int]) -> int:
@@ -960,7 +951,7 @@ def test_duplicate_copies_and_repair():
         check_cache(cache)
     assert tip.alive and tip.blocks[0] == [r1_copy]
     pool.free_blocks(held)
-    _drain(scheduler)
+    _run(scheduler)
 
     stored = _replay(events)
     cached = Counter(
@@ -1050,7 +1041,7 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed(trim: bool):
     else:
         assert not nodes[128].alive and not copy.cache_ref_cnt
     check_cache(cache)
-    _drain(scheduler)
+    _run(scheduler)
 
 
 # Preemption inside the step that cached the blocks.
@@ -1079,7 +1070,7 @@ def test_in_step_preemption_rolls_back_unwritten_blocks(layout: str, mode: str):
     _step(scheduler)
     assert low.status == RequestStatus.PREEMPTED
     assert _hit(scheduler, prompt) == 96
-    _drain(scheduler)
+    _run(scheduler)
 
 
 # Stale states, accounting, reset.
@@ -1162,7 +1153,7 @@ def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int
                 ):
                     requests.append(_request(tokens, max_tokens=4, hash_block_size=hbs))
                     scheduler.add_request(requests[-1])
-            num_scheduled = _step(scheduler)[0].num_scheduled_tokens
+            num_scheduled = _step(scheduler).num_scheduled_tokens
             steps.append([num_scheduled.get(r.request_id, 0) for r in requests])
         scheduled[mode] = steps
     assert scheduled["snapshot"] == scheduled["block"]
@@ -1180,7 +1171,7 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     assert not scheduler.reset_prefix_cache()
     assert cache.nodes == nodes
     check_cache(cache)
-    _drain(scheduler)
+    _run(scheduler)
     assert scheduler.reset_prefix_cache()
     assert not cache.nodes and not cache.eviction.lru
     assert not any(
@@ -1287,7 +1278,7 @@ def test_load_past_a_cut_sub_block_hit_is_indexed(layout: str, dcp: int):
         request = _request(tokens, max_tokens=3, hash_block_size=hbs)
         _start_load(scheduler, request, 64)
         _step(scheduler, finished_recving={request.request_id})
-        _drain(scheduler)
+        _run(scheduler)
         hits[mode] = _hit(scheduler, tokens + [7] * 3 + list(range(900, 920)))
     assert hits == {"block": 160, "snapshot": 160}
 
@@ -1330,10 +1321,10 @@ def test_failed_async_load(
     if resume is None:
         assert request.status == RequestStatus.FINISHED_ERROR
     else:
-        output, _ = _step(scheduler)
+        output = _step(scheduler)
         (new_req,) = output.scheduled_new_reqs
         assert new_req.num_computed_tokens == resume
-    _drain(scheduler)
+    _run(scheduler)
     assert _hit(scheduler, prompt[:32] + [9999] * 20) == 32
 
 
@@ -1396,18 +1387,19 @@ def test_the_cache_is_never_reentered(
     scheduler = next(trace)
     cache = _cache(scheduler)
     pool = scheduler.kv_cache_manager.block_pool
-    calls: Counter = Counter()
-    depth = [0]
+    calls = set()
+    active = None
 
     def guard(name, fn):
         def call(*args, **kwargs):
-            calls[name] += 1
-            calls["nested"] += depth[0] > 0
-            depth[0] += 1
+            nonlocal active
+            assert active is None, f"{active} reentered the cache through {name}"
+            calls.add(name)
+            active = name
             try:
                 return fn(*args, **kwargs)
             finally:
-                depth[0] -= 1
+                active = None
 
         return call
 
@@ -1418,8 +1410,7 @@ def test_the_cache_is_never_reentered(
     )
     for _ in trace:
         pass
-    assert calls["on_uncached"] and calls["evict"]
-    assert calls["nested"] == 0
+    assert {"on_uncached", "evict"} <= calls
 
 
 @pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
@@ -1540,6 +1531,25 @@ def test_mode_selection(layout: str, mode: str | None, expected: str):
         assert _hit(scheduler, tokens) == 48
 
 
+def test_window_gap_skips_only_unindexed_blocks():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
+    tokens = list(range(161))
+    _run(scheduler, _request(tokens[:81]))
+    cache = _cache(scheduler)
+    tables = [[], [cache.pool.null_block] * 10]
+    hashes = _request(tokens).block_hashes
+
+    def probe(position):
+        return cache.layout.window_at(
+            hashes, position, tables, indexed_through=cache.max_position
+        )
+
+    # The empty table can borrow the cached window at 80, but nothing later.
+    assert probe(16)[1] <= 80
+    assert probe(80)[0] is not None
+    assert probe(96)[1] > 160
+
+
 def test_long_request_skips_positions_beyond_the_index():
     """Capping snapshot search must still allow a longer request to reuse the tip."""
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
@@ -1649,7 +1659,7 @@ def test_mooncake_load_extends_local_snapshot(monkeypatch, failed):
         finished_recving={req.request_id},
         failed_recving={req.request_id} if failed else set(),
     )
-    output, _ = _step(s)
+    output = _step(s)
     assert output.scheduled_new_reqs[0].num_computed_tokens == (32 if failed else 64)
-    _drain(s)
+    _run(s)
     check_cache(_cache(s), quiescent=True)
