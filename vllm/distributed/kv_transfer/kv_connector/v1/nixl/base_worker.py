@@ -233,6 +233,7 @@ class NixlBaseConnectorWorker:
 
     # Created in __init__ with a host-pinned KV cache (see DeferredBlockRelease).
     deferred_recv_report: DeferredBlockRelease | None = None
+    _csa_device_pages: dict[str, torch.Tensor] | None = None
 
     # Transfer mode included in the NIXL compatibility hash so that a push
     # (WRITE) connector and a pull (READ) connector never handshake together.
@@ -1511,6 +1512,58 @@ class NixlBaseConnectorWorker:
 
         fut.add_done_callback(request_ready)
 
+    def _stage_csa_cache(self, caches: KVCacheViews) -> torch.Tensor:
+        """Mirror the committed slots once, retaining overlapping layer pages."""
+        config = self.kv_cache_config
+        if not self.use_mla or self._has_mamba or config.host_group_ids:
+            raise NotImplementedError(
+                "CSA host staging requires device-only MLA without Mamba state"
+            )
+        memory = caches.memory
+        count = config.num_blocks
+        # VMM segment offsets can include uncommitted gaps. Pack the live
+        # slots on the host, preserving each layer offset within its slot.
+        starts = {}
+        offset = 0
+        for segment in memory.segments:
+            starts[segment.offset] = offset
+            offset += count * segment.block_stride
+        host = torch.empty(offset, dtype=torch.int8, device="cpu")
+
+        self._csa_device_pages = {}
+        for name, spans in memory.layer_spans.items():
+            if name not in self._layer_specs:
+                continue
+            if len(spans) != 1:
+                raise NotImplementedError("CSA host staging requires contiguous pages")
+            (span,) = spans
+            group = config.transfer_group_index_by_layer[name]
+            ratio = self._physical_blocks_per_group[group]
+            shape = (count * ratio, span.length // ratio)
+            strides = (span.block_stride // ratio, 1)
+            start = 0 if self._has_packed_cache else span.offset
+            self.host_xfer_buffers[name] = host.as_strided(
+                shape, strides, starts[start] + span.offset - start
+            )
+            self._csa_device_pages[name] = memory.span_view(span, count).view(shape)
+        return host
+
+    def _copy_csa_pages(self, blocks: BlockIds, *, to_host: bool) -> None:
+        assert self.copy_blocks is not None
+        assert self._csa_device_pages is not None
+        for group, ids in zip(
+            self.kv_cache_config.transfer_groups, blocks, strict=True
+        ):
+            if not ids:
+                continue
+            names = [n for n in group.layer_names if n in self._csa_device_pages]
+            device = {n: self._csa_device_pages[n] for n in names}
+            host = {n: self.host_xfer_buffers[n] for n in names}
+            if to_host:
+                self.copy_blocks(device, host, ids, ids, "d2h")
+            else:
+                self.copy_blocks(host, device, ids, ids, "h2d")
+
     def register_kv_caches(self, kv_caches: KVCacheViews):
         """Register the KV Cache data in nixl."""
         # Regions are arrays of the kernel blocks the attention kernels split a
@@ -1545,12 +1598,11 @@ class NixlBaseConnectorWorker:
             transfer_mode=self._TRANSFER_MODE,
         )
 
+        csa_host = None
         if self._is_csa_linear and self.use_host_buffer:
-            raise NotImplementedError(
-                "NIXL host staging does not preserve CSA-linear shared tensors."
-            )
-
-        if self.use_host_buffer:
+            csa_host = self._stage_csa_cache(kv_caches)
+            xfer_buffers = self.host_xfer_buffers
+        elif self.use_host_buffer:
             self.initialize_host_xfer_buffer(kv_caches=kv_caches)
             assert len(self.host_xfer_buffers) == len(kv_caches), (
                 f"host_buffer: {len(self.host_xfer_buffers)}, "
@@ -1613,9 +1665,10 @@ class NixlBaseConnectorWorker:
                 "Registering layer %s with cache shape: %s", layer_name, cache.shape
             )
             if self.use_host_buffer:
-                # Our own staging copy of the layer: compact blocks.
                 base_addr = cache.data_ptr()
-                block_stride = block_len = cache.stride(0) * cache.element_size()
+                block_stride = cache.stride(0) * cache.element_size()
+                # CSA pages may occupy only part of a shared slot.
+                block_len = cache.shape[1] if csa_host is not None else block_stride
                 num_blocks = cache.shape[0]
                 contiguous = True
             else:
@@ -1632,6 +1685,8 @@ class NixlBaseConnectorWorker:
             else:
                 mem_type = self.nixl_memory_type
                 self.device_id = max(cache.get_device(), 0)
+            if csa_host is not None:
+                cache = kv_caches[layer_name]
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
             else:
@@ -1670,7 +1725,9 @@ class NixlBaseConnectorWorker:
             )
         # Each separately backed tensor once: our own staging copy of each
         # layer, or the registration tensors of the layers' block pools.
-        if self.use_host_buffer:
+        if csa_host is not None:
+            backed = [csa_host]
+        elif self.use_host_buffer:
             backed = [xfer_buffers[name] for names in region_layers for name in names]
         else:
             pools = dict.fromkeys(
@@ -2261,6 +2318,9 @@ class NixlBaseConnectorWorker:
         local_block_ids = meta.local_physical_block_ids
         # The h2d block copies below are intentionally synchronous.
         with gpu_sync_allowed():
+            if self._csa_device_pages is not None:
+                self._copy_csa_pages(local_block_ids, to_host=False)
+                return
             # NIXL fills each layer's host buffer only at its own group's
             # blocks, and layers of different groups share device tensors.
             for group, block_ids in zip(
@@ -2299,6 +2359,9 @@ class NixlBaseConnectorWorker:
                         req_id,
                         ",".join(map(str, meta.local_physical_block_ids)),
                     )
+                if self._csa_device_pages is not None:
+                    self._copy_csa_pages(meta.local_physical_block_ids, to_host=True)
+                    continue
                 # blocking
                 block_ids = [
                     block_id
@@ -3368,6 +3431,7 @@ class NixlBaseConnectorWorker:
             # host memory; handshake futures may outlive model-runner shutdown.
             self.device_kv_caches = {}
             self.host_xfer_buffers = {}
+            self._csa_device_pages = None
 
     def _create_nixl_wrapper(self) -> Any:
         # Each restored copy of the process needs a new agent name.

@@ -37,6 +37,7 @@ from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     FullAttentionManager,
     MambaManager,
 )
@@ -58,6 +59,7 @@ class NixlBaseConnectorScheduler:
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
     # scheduler.
     _TRANSFER_MODE: str = "pull"
+    _stage_csa: bool = False
 
     def __init__(
         self,
@@ -103,6 +105,10 @@ class NixlBaseConnectorScheduler:
                 not issubclass(g.manager_cls, FullAttentionManager)
                 for g in kv_cache_config.transfer_groups
             )
+        )
+        self._stage_csa = self.use_host_buffer and any(
+            issubclass(g.manager_cls, CircularBufferManager)
+            for g in kv_cache_config.kv_cache_groups
         )
         self._has_mamba = kv_cache_config.has_mamba_layers
         self._bounded_replay = any(
@@ -267,6 +273,9 @@ class NixlBaseConnectorScheduler:
         params = request.kv_transfer_params
         if params is not None and params.get("do_remote_decode"):
             self._truncate_request_for_prefill(request)
+            if self._stage_csa:
+                # Never advertise blocks generated after the final host snapshot.
+                request.max_tokens = 1
 
         # NOTE (NickLucche) This excludes request meant for P, ie heartbeats are
         # effectively disabled for Bidirectional KV transfer.
@@ -602,11 +611,25 @@ class NixlBaseConnectorScheduler:
         # NOTE: For the prefill side, there might be a chance that an early added
         # request is a chunked prefill, so we need to check if new blocks are added
         for req_id, new_block_id_groups, _ in yield_req_data(scheduler_output):
-            req_to_save = self._reqs_need_save.get(req_id)
-            if req_to_save is None or new_block_id_groups is None:
+            req = self._reqs_need_save.get(req_id)
+            if req is None or (not self._stage_csa and new_block_id_groups is None):
                 continue
-            req = req_to_save
-
+            end = (
+                req.num_computed_tokens + scheduler_output.num_scheduled_tokens[req_id]
+            )
+            is_partial = end < req.num_prompt_tokens
+            if self._stage_csa:
+                # Ring blocks are allocated once but rewritten on every chunk.
+                # Snapshot the final live pages, including partial boundary pages,
+                # even when the last step allocated no new blocks.
+                if is_partial:
+                    continue
+                new_block_id_groups = (
+                    self._kv_cache_manager.get_block_ids_for_computed_tokens(
+                        request_id=req_id, num_computed_tokens=end
+                    )
+                )
+            assert new_block_id_groups is not None
             assert req.kv_transfer_params is not None
             clipped_block_id_groups = self.get_exchange_clipped_blocks(
                 new_block_id_groups, clip_ssm=False
@@ -616,11 +639,6 @@ class NixlBaseConnectorScheduler:
                 local_block_ids=clipped_block_id_groups,
                 kv_transfer_params=req.kv_transfer_params,
             )
-            assert scheduler_output.num_scheduled_tokens is not None
-            num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
-            is_partial = (
-                req.num_computed_tokens + num_scheduled_tokens
-            ) < req.num_prompt_tokens
             if not is_partial:
                 # For non-partial prefills, once new req_meta is scheduled, it
                 # can be removed from _reqs_need_save.
