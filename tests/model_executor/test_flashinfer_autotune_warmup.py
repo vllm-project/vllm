@@ -317,6 +317,7 @@ def test_flashinfer_autotune_lifecycle(
         rank_cache_path.write_text(json.dumps({"_metadata": {}, "op": 1}))
     events = Mock()
     events.tuner.load_configs.return_value = True
+    events.tuner._file_configs = {}
     events.tuner._dirty = True
     world = SimpleNamespace(
         rank_in_group=rank,
@@ -568,8 +569,10 @@ class _AutotuneGroup:
     def all_gather_object(self, out, obj):
         # Ranks run sequentially: snapshot every rank's file before any saves.
         self.record(("all_gather",))
-        if isinstance(obj, bool):
-            out[:] = [rank not in self.run.rejected_load_ranks for rank in self.ranks]
+        if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], bool):
+            out[:] = [
+                (rank not in self.run.rejected_load_ranks, ()) for rank in self.ranks
+            ]
             assert out[self.rank_in_group] == obj
             return
         out[:] = self.run.gathered.setdefault(
@@ -589,6 +592,7 @@ class _AutotuneTuner:
         self.run = run
         self.cache = {}
         self.loaded = None
+        self._file_configs = {}
         self._dirty = False
 
     def load_configs(self, path):
