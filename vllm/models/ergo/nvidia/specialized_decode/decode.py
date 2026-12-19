@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The Ergo specialized decode executor over the stock backbone: one request
-verifying q tokens at TP8 with EP8 experts, two fused boundaries per layer.
+"""The Ergo specialized decode executor over the stock backbone: uniform
+decode steps (every request verifying q tokens) at TP8 with EP8 experts, two
+fused boundaries per layer. A captured step of b rows runs here when every
+kernel takes b rows; others run stock.
 
-Per layer, on b = q rows:
+Per layer, on b = requests * q rows:
 
     attention  the QKV front (wqkv GEMM, QK norm + RoPE, K/V insert, q into
                its own buffer), the attention decode (the SWA or global
                kernel where it supports the layer, else stock), wo GEMM
                publishing its partial into the attention boundary's mailbox
-               (zero-copy)
+               (zero-copy up to 16 rows, cuBLAS + a publish above)
     boundary   all-reduce + post_attention_norm + gated residual + ffn_norm
     FFN        layer 0: the dense ReLU² MLP, its down partial published
                MoE: the MXFP8 expert input and the shared expert on the aux
@@ -18,8 +20,8 @@ Per layer, on b = q rows:
                TRT-LLM routing metadata) and this rank's routed experts (the
                stock EP experts from that metadata, stopped after GEMM2)
     boundary   MoE: the routed partial finalized (per-expert norms, top-k
-               sum) and published, then
-               all-reduce of both partials + the shared-expert norm +
+               sum) and published in its own launch, then, after the shared
+               expert, all-reduce of both partials + the shared-expert norm +
                post_ffn_norm + gated residual + the next attention_norm
                (model.norm after the last layer)
 
@@ -52,6 +54,7 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.policy impo
     UnpoolerShape,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.gemm.unpooler import (
+    MAX_M,
     Unpooler,
 )
 from vllm.platforms import current_platform
@@ -59,12 +62,12 @@ from vllm.utils.torch_utils import aux_stream
 from vllm.v1.attention.backends.flashinfer import FlashInferTrtllmAPIDecode
 
 from ..moe import ErgoMLP, ErgoMoE
-from . import MAX_TOKENS, DecodeConfig
+from . import DecodeConfig
 from . import global_attention as ga
 from . import qkv_front as qf
 from . import swa_attention as swa
 from .boundary import BoundBoundary, FusedBoundary, H
-from .routing import EXPERTS, TOP_K, ErgoRouting, compiled_router
+from .routing import EXPERTS, MAX_TOKENS, TOP_K, ErgoRouting, compiled_router
 
 logger = init_logger(__name__)
 
@@ -92,14 +95,42 @@ def layer_metadata(layer: nn.Module, context):
     return md.get(layer.attention.attn.layer_name)
 
 
-def one_request(md, q: int, b: int) -> bool:
-    """Whether the step is one request verifying all b = q tokens."""
+def uniform_decode(md, q: int, b: int) -> bool:
+    """Whether the step is b // q requests each verifying q tokens."""
     return (
         md is not None
         and not md.num_prefills
-        and md.num_decodes == 1
-        and md.num_decode_tokens == q == b
+        and md.num_decodes * q == md.num_decode_tokens == b
     )
+
+
+class Gemm:
+    """out = x @ W^T, published into `mailbox` if given: the Unpooler up to
+    its MAX_M rows, cuBLAS (and the mailbox's publisher) above, where the
+    Unpooler is slower in the decode chain."""
+
+    def __init__(
+        self,
+        weight: torch.Tensor,
+        mailbox=None,
+        *,
+        shape: UnpoolerShape,
+        rows: tuple[int, ...],
+    ) -> None:
+        self.weight, self.mailbox = weight, mailbox
+        small = tuple(m for m in rows if m <= MAX_M)
+        self.unpooler = Unpooler(weight, mailbox, shape=shape, rows=small)
+        self.publisher = None
+        if mailbox is not None and max(rows, default=0) > MAX_M:
+            self.publisher = mailbox.compile_publish()
+
+    def run(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        if x.shape[0] <= MAX_M:
+            return self.unpooler.run(x, out)
+        torch.mm(x, self.weight.t(), out=out)
+        if self.mailbox is not None:
+            self.mailbox.publish(self.publisher, out)
+        return out
 
 
 class DecodeLayer:
@@ -115,7 +146,7 @@ class DecodeLayer:
     ) -> None:
         attention = layer.attention
         self.attention = attention
-        self.wo = Unpooler(
+        self.wo = Gemm(
             attention.wo.weight,
             attention_boundary.mailboxes[0],
             shape=OPROJ,
@@ -137,13 +168,13 @@ class DecodeLayer:
         self.moe = isinstance(ffn, ErgoMoE)
         experts = None
         if self.moe:
-            self.shared_down = Unpooler(
+            self.shared_down = Gemm(
                 ffn.shared_expert.down_proj.weight,
                 ffn_boundary.mailboxes[1],
                 shape=OPROJ,
                 rows=rows,
             )
-            self.shared_up = Unpooler(
+            self.shared_up = Gemm(
                 ffn.shared_expert.up_proj.weight, shape=SHARED_UP, rows=rows
             )
             routed = ffn.experts.routed_experts
@@ -199,8 +230,13 @@ class SpecializedDecode:
         self.layers = layers
         self.first_norm = layers[0].attention_norm
 
+        # Of the captured row counts, those every kernel takes.
+        self.decode_rows = config.rows
+        self.rows = tuple(b for b in config.rows if b <= qf.MAX_ROWS)
+        capacity = max(self.rows, default=self.q)
+
         def buffer(name: str, width: int, dtype: torch.dtype) -> torch.Tensor:
-            return torch.zeros(MAX_TOKENS, width, dtype=dtype, device=self.device)
+            return torch.zeros(capacity, width, dtype=dtype, device=self.device)
 
         self.stream = buffer("stream", H, torch.float32)
         self.attention_input = buffer("attention_input", H, torch.bfloat16)
@@ -209,7 +245,7 @@ class SpecializedDecode:
         self.attn_out = buffer("attn_out", layers[0].attention.q_size, torch.bfloat16)
         # Per attention layer: why it runs the stock attention (None: ours).
         self.attn_fallback: dict[str, str | None] = {}
-        qf.prepare(rows=(self.q,))
+        qf.prepare(rows=self.rows)
         shared = layers[-1].feed_forward.shared_expert.up_proj.weight.shape[0]
         self.shared_up = buffer("shared_up", shared, torch.bfloat16)
         self.partial = buffer("partial", H, torch.bfloat16)
@@ -234,16 +270,17 @@ class SpecializedDecode:
         self.routing = ErgoRouting(
             moe.moe_config.ep_rank * local, local, ROUTING_TILE, self.device
         )
-        compiled_router(self.q)
+        for b in self.rows:
+            if b <= MAX_TOKENS:
+                compiled_router(b)
 
         # Collective: every rank builds the same mailboxes in the same order.
         boundary = dict(
-            tp=self.tp, rank=self.rank, capacity=MAX_TOKENS, device=self.device
+            tp=self.tp, rank=self.rank, capacity=capacity, device=self.device
         )
         attention_boundary = FusedBoundary(group.device_group, parts=1, **boundary)
         dense_boundary = FusedBoundary(group.device_group, parts=1, **boundary)
         moe_boundary = FusedBoundary(group.device_group, parts=2, **boundary)
-        rows = (self.q,)
         self.decode_layers = tuple(
             DecodeLayer(
                 layer,
@@ -252,17 +289,19 @@ class SpecializedDecode:
                 if isinstance(layer.feed_forward, ErgoMoE)
                 else dense_boundary,
                 layers[i + 1].attention_norm if i + 1 < len(layers) else backbone.norm,
-                rows,
+                self.rows,
             )
             for i, layer in enumerate(layers)
         )
         self.logged: set[str] = set()
         torch.accelerator.synchronize(self.device)
         logger.info(
-            "Ergo specialized decode built: TP%d, %d layers, %d tokens per step",
+            "Ergo specialized decode built: TP%d, %d layers, %d tokens per "
+            "request, specialized rows %s",
             self.tp,
             len(layers),
             self.q,
+            self.rows,
         )
 
     def prepare_kv(self) -> None:
@@ -278,7 +317,9 @@ class SpecializedDecode:
             if window is None:
                 reason = ga.unsupported(kv_cache, self.q, heads)
                 if reason is None:
-                    ga.compile_global_attn(self.q)
+                    for b in self.rows:
+                        if b // self.q <= ga.MAX_REQS:
+                            ga.compile_global_attn(self.q, b // self.q)
             else:
                 reason = swa.unsupported(kv_cache, window, self.q, heads)
                 if reason is None:
@@ -287,10 +328,14 @@ class SpecializedDecode:
 
     def plan(self, positions: torch.Tensor) -> bool:
         """Whether this step runs the specialized decode: inside a CUDA graph
-        capture (not PIECEWISE), one request verifying all q tokens. Host
-        state only, the same on every rank."""
+        capture (not PIECEWISE) of a row count every kernel takes, requests
+        each verifying q tokens. Host state only, the same on every rank."""
         b = positions.shape[0]
-        if b != self.q or not torch.cuda.is_current_stream_capturing():
+        if not torch.cuda.is_current_stream_capturing():
+            return False
+        if b not in self.rows:
+            if b in self.decode_rows:
+                return self.captured(b, f"{b} rows beyond the specialized rows")
             return False
         if not is_forward_context_available():
             return False
@@ -302,10 +347,10 @@ class SpecializedDecode:
             if reason is not None:
                 return self.captured(b, f"QKV front: {reason}")
         if not all(
-            one_request(layer_metadata(layer, context), self.q, b)
+            uniform_decode(layer_metadata(layer, context), self.q, b)
             for layer in self.layers
         ):
-            return self.captured(b, "not one request verifying all tokens")
+            return self.captured(b, "not a uniform decode of q tokens per request")
         return self.captured(b, None)
 
     @staticmethod
@@ -357,6 +402,8 @@ class SpecializedDecode:
         if fallback is None and not isinstance(decode, FlashInferTrtllmAPIDecode):
             fallback = "no trtllm decode metadata"
         kind = "global" if attn.sliding_window is None else "SWA"
+        if fallback is None and kind == "global" and b // self.q > ga.MAX_REQS:
+            fallback = f"over {ga.MAX_REQS} requests"
         outcome = f"stock ({fallback})" if fallback else "specialized"
         self.log_once(f"Ergo decode graph {kind} attention for {b} tokens: {outcome}")
         if fallback is not None:
@@ -375,28 +422,26 @@ class SpecializedDecode:
             )
         else:
             assert isinstance(decode, FlashInferTrtllmAPIDecode)
-            b_pad = swa.padded_tokens(b)
             attn_out = swa.ergo_swa(
-                self.query[:b_pad],
+                self.query[:b],
                 kv_cache,
                 decode.block_tables,
                 decode.seq_lens,
-                self.attn_out[:b_pad],
+                self.attn_out[:b],
                 float(attn.impl.scale),
                 attn.sliding_window,
-                b,
+                self.q,
             )
         layer.wo.run(attn_out, self.partial[:b])
 
-    def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> tuple:
-        """This rank's FFN: (the dense partial to publish, None) or, for MoE,
-        (None, the routes for the boundary's finalize); the shared expert
-        publishes its own partial."""
+    def ffn(self, layer: DecodeLayer, x: torch.Tensor) -> torch.Tensor | None:
+        """This rank's FFN: the dense partial to publish, or None for MoE,
+        whose routed and shared partials are published here."""
         ffn = layer.ffn
         b = x.shape[0]
         if not layer.moe:
             up, _ = ffn.up(x)
-            return torch.mm(ffn.act_fn(up), ffn.down.weight.t()), None
+            return torch.mm(ffn.act_fn(up), ffn.down.weight.t())
         # On the aux stream: the experts' MXFP8 input, then the shared expert
         # (its down GEMM publishing into the shared mailbox), beside the fused
         # router.
@@ -411,19 +456,29 @@ class SpecializedDecode:
             up = layer.shared_up.run(x, self.shared_up[:b])
             layer.shared_down.run(ffn.shared_expert.act_fn(up), self.shared_out[:b])
             self.shared_done.record()
-        ids, weights = self.topk_ids[:b], self.topk_weights[:b]
         gate, bias, scale = ffn.gate, ffn.router_bias, ffn.routed_scaling_factor
-        if gate._forward_hooks or gate._forward_pre_hooks:
-            # A hook observes or replaces the gate's logits: run the gate.
-            self.routing(gate(x)[0], bias, scale, ids, weights)
+        if b > MAX_TOKENS:
+            # The stock router; the routed MoE op builds its own metadata.
+            weights, ids = ffn.experts.router.select_experts(x, gate(x)[0])
+            self.quantized.wait()
+            rows, _, permuted = self.routed_experts(layer, xq, x_scale, ids, weights)
         else:
-            self.routing.route(x, gate.weight, bias, scale, ids, weights)
-        self.quantized.wait()
-        # This rank's experts from the routing metadata, stopped after GEMM2;
-        # the boundary finalizes.
-        rows = self.routed_experts(layer, xq, x_scale, ids, weights)
-        permuted = self.routing.slot(weights).expanded_idx_to_permuted_idx
-        return None, (rows, permuted.view(b, -1), ids, weights)
+            ids, weights = self.topk_ids[:b], self.topk_weights[:b]
+            if gate._forward_hooks or gate._forward_pre_hooks:
+                # A hook observes or replaces the gate's logits: run the gate.
+                self.routing(gate(x)[0], bias, scale, ids, weights)
+            else:
+                self.routing.route(x, gate.weight, bias, scale, ids, weights)
+            self.quantized.wait()
+            slot = self.routing.slot(weights)
+            rows, *_ = self.routed_experts(layer, xq, x_scale, ids, weights, slot)
+            permuted = slot.expanded_idx_to_permuted_idx
+        layer.ffn_boundary.publish(rows, permuted.view(b, -1), ids, weights)
+        # The boundary spins until every rank's shared partial is published:
+        # it starts after this rank's, so its clusters never hold SMs the
+        # shared expert still needs.
+        self.shared_done.wait()
+        return None
 
     def routed_experts(
         self,
@@ -432,15 +487,17 @@ class SpecializedDecode:
         x_scale: torch.Tensor,
         ids: torch.Tensor,
         weights: torch.Tensor,
-    ) -> torch.Tensor:
+        metadata=None,
+    ) -> list[torch.Tensor]:
         """The stock routed MoE op on this rank's experts with the stock
-        layer's weights and arguments, from the routing metadata (no routing
-        kernel), stopped after GEMM2: its permuted GEMM2 rows."""
+        layer's weights and arguments, stopped after GEMM2: its permuted GEMM2
+        rows, the weights and the permute map. With `metadata` (the Ergo
+        routing's) it runs no routing kernel."""
         from flashinfer import trtllm_fp4_block_scale_routed_moe
 
         routed, experts = layer.routed, layer.kernel.fused_experts
         local = routed.w13_weight.size(0)
-        rows, *_ = trtllm_fp4_block_scale_routed_moe(
+        return trtllm_fp4_block_scale_routed_moe(
             topk_ids=(ids, weights),
             routing_bias=None,
             hidden_states=xq,
@@ -470,9 +527,8 @@ class SpecializedDecode:
             enable_pdl=True,
             activation_type=experts._flashinfer_activation_type(routed.activation),
             tune_max_num_tokens=fi_moe_largest_bucket(experts.moe_config),
-            routing_metadata=self.routing.slot(weights),
+            routing_metadata=metadata,
         )
-        return rows
 
     def run(
         self,
@@ -498,9 +554,6 @@ class SpecializedDecode:
                 aux.append(stream.to(attention_input.dtype))
             self.attention(layer, positions, attention_input)
             layer.attention_boundary.run(None, stream, ffn_input)
-            partial, routes = self.ffn(layer, ffn_input)
-            layer.ffn_boundary.run(partial, stream, attention_input, routes)
-        # The aux stream joins once: each MoE boundary reads its shared partial
-        # from the mailbox, not after the aux stream.
-        self.shared_done.wait()
+            partial = self.ffn(layer, ffn_input)
+            layer.ffn_boundary.run(partial, stream, attention_input)
         return (attention_input, aux) if aux else attention_input

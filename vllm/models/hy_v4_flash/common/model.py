@@ -10,6 +10,7 @@ import regex as re
 import torch
 from torch import nn
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -42,14 +43,24 @@ class HYV4FlashModelMixin(nn.Module):
     def init_engram(self, vllm_config: VllmConfig, prefix: str) -> None:
         self.loaded_parts: dict[str, set[Any]] = {}
         self.engram_hash: FlashNgramHashState | None = None
+        self.engram_prefetch_stream: torch.cuda.Stream | None = None
         self.local_engram_layer_ids = [
             layer_id
             for layer_id in self.config.engram_layer_ids or ()
             if self.start_layer <= layer_id - 1 < self.end_layer
         ]
         if self.local_engram_layer_ids:
+            engram_config = vllm_config.engram_config
+            if engram_config is None:
+                raise ValueError("HYV4 Flash Engram requires an EngramConfig")
             self.engram_hash = FlashNgramHashState(
                 self.config, dummy=loads_dummy_weights(vllm_config)
+            )
+            # A shared stream serializes host-table reads across Engram layers.
+            self.engram_prefetch_stream = (
+                torch.cuda.Stream(device=vllm_config.device_config.device)
+                if engram_config.cpu_offload
+                else None
             )
             for layer_id in self.local_engram_layer_ids:
                 self.layers[layer_id - 1].engram_layer = FlashEngram(
@@ -57,10 +68,25 @@ class HYV4FlashModelMixin(nn.Module):
                     self.engram_hash.layout,
                     layer_id,
                     f"{prefix}.layers.{layer_id - 1}.engram_layer",
+                    prefetch_stream=self.engram_prefetch_stream,
                 )
         self.token_lookback_depth = (
-            self.config.engram_max_ngram_size - 1 if self.config.engram_layer_ids else 0
+            self.config.engram_max_ngram_size - 1
+            if self.config.engram_layer_ids is not None
+            else 0
         )
+
+    @eager_break_during_capture
+    def prepare_engram_lookups(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
+        stream = self.engram_prefetch_stream
+        assert stream is not None
+        stream.wait_stream(torch.cuda.current_stream(hashes.device))
+        for hash_index, layer_id in enumerate(self.config.engram_layer_ids):
+            if layer_id not in self.local_engram_layer_ids:
+                continue
+            self.layers[layer_id - 1].engram_layer.prepare_lookup(
+                hashes[hash_index], dtype
+            )
 
     def _record_part(self, name: str, part: Any) -> None:
         parts = self.loaded_parts.setdefault(name, set())
