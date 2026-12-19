@@ -37,6 +37,9 @@ if not (current_platform.is_rocm() and mori_available):
 moriio_common = importlib.import_module(
     "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common"
 )
+moriio_connector = importlib.import_module(
+    "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector"
+)
 moriio_engine = importlib.import_module(
     "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine"
 )
@@ -533,6 +536,7 @@ def test_write_transfer_plan_caches_offsets_per_layer_geometry():
             remote_block_ids,
             remote_moriio_meta,
             remote_engine_id=None,
+            block_plans=None,
         ):
             calls.append(layer_name)
             call_id = len(calls)
@@ -571,6 +575,47 @@ def test_write_transfer_plan_caches_offsets_per_layer_geometry():
     assert len(request_info.transfer_offsets) == 3
 
 
+def test_layers_of_one_geometry_share_a_block_plan(monkeypatch):
+    kv_caches = {
+        "dense0": torch.empty((8, 2, 4, 2, 3), dtype=torch.bfloat16),
+        "dense1": torch.empty((8, 2, 4, 2, 3), dtype=torch.bfloat16),
+        "indexer": torch.empty((8, 1, 4, 3), dtype=torch.bfloat16),
+    }
+    worker = moriio_connector.MoRIIOConnectorWorker.__new__(
+        moriio_connector.MoRIIOConnectorWorker
+    )
+    worker.kv_caches = kv_caches
+    worker.layer_to_spec = {
+        "dense0": _full_spec(),
+        "dense1": _full_spec(),
+        "indexer": _mla_spec(),
+    }
+    worker.world_size = 1
+    worker.kv_layer_mr_offset = {"dense0": 0, "dense1": 1000, "indexer": 2000}
+    worker._remote_layer_mr_offset = (  # type: ignore[method-assign]
+        lambda layer_name, meta, engine_id: 10 * worker.kv_layer_mr_offset[layer_name]
+    )
+    plan = Mock(side_effect=moriio_layout.plan_block_transfer_offsets)
+    monkeypatch.setattr(moriio_connector, "plan_block_transfer_offsets", plan)
+    meta = _remote_meta()
+    local, remote = [6, 1, 2], [9, 4, 5, 7]
+    block_plans: dict = {}
+
+    for name, base in worker.kv_layer_mr_offset.items():
+        offsets, remote_offsets, sizes = moriio_layout.compute_block_transfer_offsets(
+            name, kv_caches[name], worker.layer_to_spec, local, remote, 16
+        )
+        assert worker._compute_block_transfer_offsets(
+            name, local, remote, meta, remote_engine_id="peer", block_plans=block_plans
+        ) == (
+            [x + base for x in offsets],
+            [x + 10 * base for x in remote_offsets],
+            sizes,
+        )
+
+    assert plan.call_count == len(block_plans) == 2
+
+
 def test_write_scheduler_deduplicates_layers_and_seals_expected_count():
     request_info = RemoteAllocInfo(block_ids=[[4, 5]])
     wrapper = _wrapper_for_messages()
@@ -606,7 +651,12 @@ def test_hybrid_write_attention_uses_its_own_group_not_the_first_group():
     meta = _remote_meta()
     plan = writer._prepare_transfer_plan(task, remote, meta)
     worker._compute_block_transfer_offsets.assert_called_once_with(
-        "draft", [30, 31], [60, 61], meta, remote_engine_id=task.dst_engine_id
+        "draft",
+        [30, 31],
+        [60, 61],
+        meta,
+        remote_engine_id=task.dst_engine_id,
+        block_plans=remote.block_plans,
     )
     assert plan.sess_idx == 5
 
@@ -658,11 +708,14 @@ def test_write_skips_blocks_the_consumer_prefix_cache_already_holds(
         )
     )
     meta = _remote_meta()
-    writer._prepare_transfer_plan(
-        task, wrapper.done_remote_allocate_req_dict["xfer"], meta
-    )
+    info = wrapper.done_remote_allocate_req_dict["xfer"]
+    writer._prepare_transfer_plan(task, info, meta)
     worker._compute_block_transfer_offsets.assert_called_once_with(
-        "dense", *written, meta, remote_engine_id=task.dst_engine_id
+        "dense",
+        *written,
+        meta,
+        remote_engine_id=task.dst_engine_id,
+        block_plans=info.block_plans,
     )
 
 

@@ -699,6 +699,7 @@ class MoRIIOWriter:
                     remote_blocks,
                     remote_moriio_meta,
                     remote_engine_id=remote_engine_id,
+                    block_plans=request_info.block_plans,
                 )
             else:
                 offsets = self.worker._compute_head_slice_transfer_offsets(
