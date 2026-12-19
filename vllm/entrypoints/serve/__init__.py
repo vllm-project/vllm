@@ -3,6 +3,7 @@
 
 from fastapi import FastAPI
 
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
 from vllm.logger import init_logger
 
 from .exception_handling.error_response import create_error_response
@@ -24,20 +25,20 @@ def register_vllm_serve_api_routers(app: FastAPI):
     from vllm.entrypoints.serve.lora.api_router import (
         attach_router as attach_lora_router,
     )
-
-    attach_lora_router(app)
-
     from vllm.entrypoints.serve.profile.api_router import (
         attach_router as attach_profile_router,
     )
 
-    attach_profile_router(app)
+    with RouteAudience.OPERATOR.register(app):
+        attach_lora_router(app)
+        attach_profile_router(app)
 
     from vllm.entrypoints.serve.tokenize.api_router import (
         attach_router as attach_tokenize_router,
     )
 
-    attach_tokenize_router(app)
+    with RouteAudience.PUBLIC.register(app):
+        attach_tokenize_router(app)
 
 
 def register_vllm_dev_api_routers(app: FastAPI):

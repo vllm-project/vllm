@@ -18,8 +18,11 @@ call in `events`, so tests can check their order.
 
 from fastapi import FastAPI, HTTPException, Request
 
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
+
 
 class DummyAdminEndpointPlugin:
+    route_audience = RouteAudience.OPERATOR
     name = "dummy_admin_endpoint_plugin"
     required_tasks: tuple[str, ...] | None = None
 

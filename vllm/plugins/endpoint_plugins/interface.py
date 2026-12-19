@@ -31,6 +31,7 @@ either exclude `"render"` from `required_tasks` or check for `None` in
 import asyncio
 import inspect
 from argparse import Namespace
+from contextlib import nullcontext
 from copy import copy
 from functools import partial
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -40,13 +41,14 @@ from fastapi.routing import APIRoute
 from starlette.datastructures import State
 from starlette.routing import BaseRoute
 
-from vllm.engine.protocol import EngineClient
+from vllm.entrypoints.launchers.api_server.route_audience import RouteAudience
 from vllm.entrypoints.launchers.utils.constants import (
     ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT,
 )
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    from vllm.engine.protocol import EngineClient
     from vllm.tasks import SupportedTask
 
 logger = init_logger(__name__)
@@ -78,6 +80,10 @@ class EndpointPlugin(Protocol):
         Called once during `build_app()` after all core routers have been
         attached. HTTP routes registered here replace earlier routes with the
         same path template and method. Other methods remain available.
+
+        Set `route_audience` to a `RouteAudience` for all routes, or use
+        `with RouteAudience.SERVICE.register(app):` per group. This is
+        checked by `validate_route_audiences`, so legacy plugins still load.
         """
         ...
 
@@ -148,7 +154,13 @@ def attach_endpoint_plugins(
     endpoint_plugins = load_endpoint_plugins(supported_tasks)
     existing_routes = {id(route): route for route in app.routes}
     for plugin in endpoint_plugins:
-        plugin.attach_router(app)
+        audience = getattr(plugin, "route_audience", None)
+        with (
+            audience.register(app)
+            if isinstance(audience, RouteAudience)
+            else nullcontext()
+        ):
+            plugin.attach_router(app)
 
     routes: list[BaseRoute] = []
     for route in app.routes:
@@ -187,7 +199,7 @@ def attach_endpoint_plugins(
 
 
 async def init_endpoint_plugins_state(
-    engine_client: EngineClient | None, state: State, args: Namespace
+    engine_client: "EngineClient | None", state: State, args: Namespace
 ) -> None:
     """Phase B of endpoint plugin wiring: initialize per app plugin state.
 
