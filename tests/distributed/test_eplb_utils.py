@@ -775,8 +775,8 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
 class _PlannedEplbTestModel(_EplbTestModel):
     """Two MoE layers whose weights were loaded in a per-layer placement."""
 
-    def __init__(self, initial: torch.Tensor | None):
-        super().__init__(num_experts=4, num_redundant=2)
+    def __init__(self, initial: torch.Tensor | None, num_redundant: int):
+        super().__init__(num_experts=4, num_redundant=num_redundant)
         self.num_moe_layers = 2
         self.expert_weights = [
             [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
@@ -795,6 +795,7 @@ def _add_planned_model(
     initial: torch.Tensor | None,
     rebalance: bool = True,
     initial_placement: str | None = None,
+    num_redundant: int = 2,
 ) -> tuple[EplbState, EplbModelState]:
     monkeypatch.setattr(
         parallel_config_module.current_platform, "supports_eplb", lambda: True
@@ -827,7 +828,7 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
     model_config = _EplbTestModelConfig("planned")
-    state.add_model(_PlannedEplbTestModel(initial), model_config)
+    state.add_model(_PlannedEplbTestModel(initial, num_redundant), model_config)
     model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
@@ -876,6 +877,18 @@ def test_initial_placement_needs_a_model_that_loads_it(monkeypatch):
 def test_initial_placement_needs_eplb():
     with pytest.raises(ValueError, match="EPLB is not enabled"):
         ParallelConfig(eplb_config=EPLBConfig(initial_placement="plan.npz"))
+
+
+@pytest.mark.parametrize("rebalance", [False, True])
+def test_covariance_starts_with_renumbered_experts(monkeypatch, rebalance):
+    _, model_state = _add_planned_model(
+        monkeypatch,
+        None,
+        rebalance=rebalance,
+        initial_placement="covariance",
+        num_redundant=0,
+    )
+    assert model_state.physical_to_logical_map.tolist() == [[0, 1, 2, 3]] * 2
 
 
 def test_static_placement_never_records_or_moves(monkeypatch):

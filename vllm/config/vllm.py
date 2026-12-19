@@ -1462,6 +1462,14 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
+        if (
+            self.aux_output_config.enable_return_routed_experts
+            and self.parallel_config.eplb_config.use_covariance_placement
+        ):
+            raise ValueError(
+                "--enable-return-routed-experts is incompatible with covariance "
+                "initial placement because it renumbers experts."
+            )
         # DCP shards only the KV cache: every DCP rank routes the full batch, and
         # rows are keyed by logical token position and DCP-scaled block hashes.
         # PCP shards the tokens themselves, which capture cannot restore.
@@ -1859,6 +1867,15 @@ class VllmConfig:
         self.try_verify_and_update_config()
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
+
+        if self.parallel_config.eplb_config.use_covariance_placement:
+            from vllm.model_executor.model_loader import get_model_loader_cls
+
+            if not get_model_loader_cls(self.load_config).supports_ep_weight_plan:
+                raise ValueError(
+                    "Covariance initial placement requires a safetensors checkpoint "
+                    f"with the default loader, got {self.load_config.load_format!r}."
+                )
 
         self._check_supports_watermarking()
         # Models may have supplied their own DCP defaults above; anything still

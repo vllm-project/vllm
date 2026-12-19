@@ -243,12 +243,16 @@ class EPLBConfig:
     """
 
     initial_placement: str | None = None
-    """Expert placement the MoE layers start from: a `.npz` plan holding the
-    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
+    """Initial expert placement. None uses the default placement.
+    "covariance" uses checkpoint router weights to disperse experts at load
+    time, with EP enabled and no redundant slots. It works without EPLB.
+
+    Other values name a `.npz` plan holding the logical expert of every
+    physical slot per layer (`phys2log`, `layer_ids`,
     `world_size`). Its slot count sets `num_redundant_experts` (an explicit
     value must match). A bare file name that is not an existing file finds the
     plans vLLM ships. Only models that load their weights in a given placement
-    accept it. None: the default placement."""
+    accept it."""
 
     rebalance: bool = True
     """Rearrange experts from the recorded load every `step_interval` steps.
@@ -260,6 +264,20 @@ class EPLBConfig:
     at most one peer. This reduces per-rank network contention at the cost of
     additional sequential communication steps. This option only applies to
     async EPLB and is disabled by default."""
+
+    @field_validator("num_redundant_experts", mode="wrap")
+    @classmethod
+    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
+        """Resolve an explicit null just like the unset count in ParallelConfig."""
+        return None if value is None else handler(value)
+
+    @property
+    def use_covariance_placement(self) -> bool:
+        return self.initial_placement == "covariance"
+
+    @property
+    def initial_placement_path(self) -> str | None:
+        return None if self.use_covariance_placement else self.initial_placement
 
     @property
     def migration_batching_enabled(self) -> bool:
@@ -776,6 +794,9 @@ class ParallelConfig:
                 )
             self.numa_bind = True
 
+        tp = self.tensor_parallel_size
+        pcp = self.prefill_context_parallel_size
+        ep_size = tp * pcp * self.data_parallel_size
         if self.enable_eplb:
             if not current_platform.supports_eplb():
                 raise ValueError(
@@ -786,29 +807,25 @@ class ParallelConfig:
                 raise ValueError("enable_expert_parallel must be True to use EPLB.")
             # The EP group spans the TP x PCP x DP ranks. EPLB therefore needs
             # TP, PCP, or DP > 1.
-            if (
-                self.tensor_parallel_size
-                * self.prefill_context_parallel_size
-                * self.data_parallel_size
-                <= 1
-            ):
+            if ep_size <= 1:
                 raise ValueError(
                     "EPLB requires tensor, prefill-context, or data parallelism, "
                     f"but got TP={self.tensor_parallel_size}, "
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
-            if (
-                self.eplb_config.initial_placement is not None
-                and self.expert_placement_strategy != "linear"
-            ):
-                raise ValueError(
-                    "EPLB initial_placement sets the expert placement; it "
-                    "cannot be combined with expert_placement_strategy="
-                    f"{self.expert_placement_strategy!r}."
-                )
 
-        if not self.enable_eplb:
+        if self.eplb_config.use_covariance_placement:
+            if not self.enable_expert_parallel:
+                raise ValueError(
+                    "Covariance placement requires enable_expert_parallel=True."
+                )
+            if self.eplb_config.num_redundant_experts not in (None, 0):
+                raise ValueError(
+                    "Covariance placement requires num_redundant_experts=0."
+                )
+            self.eplb_config.num_redundant_experts = 0
+        elif not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
                 raise ValueError(
                     "num_redundant_experts is set to "
@@ -824,8 +841,17 @@ class ParallelConfig:
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
 
-        tp = self.tensor_parallel_size
-        pcp = self.prefill_context_parallel_size
+        if (
+            ep_size > 1
+            and self.eplb_config.initial_placement is not None
+            and self.expert_placement_strategy != "linear"
+        ):
+            raise ValueError(
+                "EPLB initial_placement sets the expert placement; it "
+                "cannot be combined with expert_placement_strategy="
+                f"{self.expert_placement_strategy!r}."
+            )
+
         dcp = self.decode_context_parallel_size
         if pcp == 1:
             # DCP reuses the TP ranks when PCP is disabled.
@@ -869,12 +895,11 @@ class ParallelConfig:
             * self.prefill_context_parallel_size
             * self.data_parallel_size
         )
-        if self.enable_eplb and self.eplb_config.initial_placement is not None:
+        path = self.eplb_config.initial_placement_path
+        if self.enable_eplb and path is not None:
             from vllm.distributed.eplb import initial_placement
 
-            plan = initial_placement.load(
-                initial_placement.resolve(self.eplb_config.initial_placement)
-            )
+            plan = initial_placement.load(initial_placement.resolve(path))
             redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
             if self.eplb_config.num_redundant_experts is None:
                 self.eplb_config.num_redundant_experts = redundant
@@ -1301,6 +1326,8 @@ class ParallelConfig:
             self.world_size *= self.data_parallel_size
 
         if self.enable_elastic_ep:
+            if self.eplb_config.use_covariance_placement:
+                raise ValueError("Elastic EP does not support covariance placement.")
             if not self.enable_eplb:
                 raise ValueError("Elastic EP is only supported with enable_eplb=True.")
             if self.pipeline_parallel_size > 1:

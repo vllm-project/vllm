@@ -16,6 +16,11 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb.initial_placement import (
+    EpWeightPlan,
+    ExpertLayout,
+    linear_rank_capacities,
+)
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
@@ -1509,6 +1514,9 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
         else:
             expert_params_mapping = []
+        # MegaMoE has six distinct suffixes per expert (5,376 on K3.1 Pro).
+        if use_mega_moe:
+            by_suffix = {entry[1]: [entry] for entry in expert_params_mapping}
         params_dict = dict(self.named_parameters())
 
         # Under the MXFP4 quant interface the routed experts register unpacked
@@ -1560,12 +1568,16 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
+                candidates = expert_params_mapping
+                if use_mega_moe and ".experts." in name:
+                    key = "experts." + name.partition(".experts.")[2]
+                    candidates = by_suffix.get(key, expert_params_mapping)
                 for (
                     expert_param_name,
                     expert_weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in expert_params_mapping:
+                ) in candidates:
                     if expert_weight_name not in name:
                         continue
                     name = name.replace(expert_weight_name, expert_param_name)
@@ -1859,6 +1871,8 @@ class KimiK3ForConditionalGeneration(
     GQADraftKVCacheGrouping,
 ):
     """Kimi-K3 model with Kimi-K2.5 vision and KimiLinear text."""
+
+    ep_weight_plan: EpWeightPlan | None = None
 
     supports_encoder_tp_data = True
     supports_mm_device_do_normalize = True
@@ -2268,6 +2282,28 @@ class KimiK3ForConditionalGeneration(
             vllm_config, attn_page_size_1_token, mamba_page_size, alignment
         )
 
+    def get_expert_layout(self, ep_size: int) -> ExpertLayout | None:
+        cfg = self.config.text_config
+        if cfg.num_experts is None:
+            return None
+        return ExpertLayout(
+            owner=self,
+            layer_ids=[
+                i
+                for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers)
+                if i % cfg.moe_layer_freq == 0
+            ],
+            rank_capacities=linear_rank_capacities(cfg.num_experts, ep_size),
+            raw_prefixes=(
+                "language_model.model.layers.{}.block_sparse_moe",
+                "language_model.layers.{}.block_sparse_moe",
+            ),
+            num_expert_groups=cfg.num_expert_group,
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loader = AutoWeightsLoader(self)
+        if self.ep_weight_plan is not None:
+            weights = cast(WeightsMapper, self.hf_to_vllm_mapper).apply(weights)
+            return loader.load_weights(self.ep_weight_plan.permute_moe_weights(weights))
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)

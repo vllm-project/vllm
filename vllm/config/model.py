@@ -1885,7 +1885,12 @@ class ModelConfig:
             return
 
         lowest_valid_counts = {(-count) % ep_size for count in expert_counts}
-        if len(lowest_valid_counts) == 1:
+        if parallel_config.eplb_config.use_covariance_placement:
+            remediation = (
+                "Use an EP size that divides all routed expert counts or remove "
+                "the covariance initial placement, which requires zero redundancy."
+            )
+        elif len(lowest_valid_counts) == 1:
             lowest_valid = next(iter(lowest_valid_counts))
             remediation = f"Set {config_name} to {lowest_valid}."
         else:

@@ -10,6 +10,9 @@ majority of storage I/O for MoE models (experts typically account for
 
 import regex as re
 
+# A model with a different permutation per MoE layer keys by checkpoint prefix.
+LocalExpertIds = set[int] | dict[str, set[int]]
+
 # Matches per-expert weight names like ".experts.42.gate_proj.weight".
 # Does NOT match 3D fused-expert names like ".experts.gate_proj.weight"
 # (no numeric id) — those are intentionally left unfiltered so the full
@@ -103,7 +106,7 @@ def compute_eplb_local_expert_ids(
 
 def should_skip_weight(
     weight_name: str,
-    local_expert_ids: set[int] | None,
+    local_expert_ids: LocalExpertIds | None,
 ) -> bool:
     """Return `True` if *weight_name* is an expert weight that does not
     belong to the local rank and should be skipped during loading."""
@@ -118,4 +121,8 @@ def should_skip_weight(
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
     if not weight_name.endswith((".weight", ".weight_packed")):
         return False
+    if isinstance(local_expert_ids, dict):
+        prefix = weight_name.partition(".experts.")[0]
+        ids = local_expert_ids.get(prefix)
+        return ids is not None and eid not in ids
     return eid not in local_expert_ids

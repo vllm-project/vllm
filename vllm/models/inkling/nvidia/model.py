@@ -20,6 +20,11 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
+from vllm.distributed.eplb.initial_placement import (
+    EpWeightPlan,
+    ExpertLayout,
+    linear_rank_capacities,
+)
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -370,6 +375,8 @@ class InklingModel(nn.Module):
 class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
     """Shared text-backbone causal-LM scaffolding for both entry classes."""
 
+    ep_weight_plan: EpWeightPlan | None = None
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
             ".w13_dn": ".gate_up_proj",
@@ -470,6 +477,24 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def get_expert_layout(self, ep_size: int) -> ExpertLayout:
+        return ExpertLayout(
+            owner=self,
+            layer_ids=[
+                i
+                for i, kind in enumerate(self.config.mlp_layer_types)
+                if kind != "dense"
+            ],
+            rank_capacities=linear_rank_capacities(
+                self.config.n_routed_experts, ep_size, padded=True
+            ),
+            raw_prefixes=(
+                "model.layers.{}.mlp",
+                "model.llm.layers.{}.mlp",
+                "language_model.layers.{}.mlp",
+            ),
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return _load_inkling_weights(self, weights, self.config)
@@ -642,7 +667,7 @@ _MOE_EXPERT_WEIGHT_RE = re.compile(
 
 
 def _load_inkling_weights(
-    module: nn.Module,
+    module: _TmlForCausalLMBase,
     weights: Iterable[tuple[str, torch.Tensor]],
     config: InklingTextConfig,
 ) -> set[str]:
@@ -653,6 +678,13 @@ def _load_inkling_weights(
     tp_size = get_tensor_model_parallel_world_size()
     tp_rank = get_tensor_model_parallel_rank()
     local_ids = set(config.local_layer_ids)
+
+    new_to_old = {}
+    if module.ep_weight_plan is not None:
+        new_to_old = {
+            f"model.layers.{i}.mlp": ids
+            for i, ids in module.ep_weight_plan.new_to_old.items()
+        }
 
     def _iter_loadable_weights() -> Iterable[tuple[str, torch.Tensor]]:
         for name, weight in module.hf_to_vllm_mapper.apply(weights):
@@ -681,11 +713,19 @@ def _load_inkling_weights(
             # the checkpoint layout to per-expert FusedMoE loads.
             moe_match = _MOE_EXPERT_WEIGHT_RE.match(name)
             if moe_match is not None and moe_match.group("mlp") in moe_modules:
-                moe = moe_modules[moe_match.group("mlp")]
-                for rel in moe.load_expert_weight(moe_match.group("rest"), weight):
-                    loaded.add(f"{moe_match.group('mlp')}.{rel}")
+                prefix = moe_match.group("mlp")
+                for rel in moe_modules[prefix].load_expert_weight(
+                    moe_match.group("rest"), weight, new_to_old.get(prefix)
+                ):
+                    loaded.add(f"{prefix}.{rel}")
                 continue
 
+            if new_to_old and name.endswith((".gate.weight", ".gate.bias")):
+                ids = new_to_old.get(name.rpartition(".gate.")[0])
+                if ids is not None:
+                    # The sink rows follow the routed experts in the gate.
+                    weight = weight.clone()
+                    weight[: len(ids)] = weight[ids]
             yield name, weight
 
     # The release checkpoint also carries auxiliary prediction-head weights;
