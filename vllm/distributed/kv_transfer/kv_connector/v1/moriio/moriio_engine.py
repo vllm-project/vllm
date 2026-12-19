@@ -38,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     WriteTask,
     WriteTransferState,
     fold_local_rank,
+    get_moriio_expected_ack_count,
     get_port_offset,
     get_role,
     pod_index,
@@ -1007,7 +1008,9 @@ class MoRIIOWrapper:
         tp_rank: int = 0,
         dp_rank: int = 0,
         transfer_timeout: float = MoRIIOConstants.DEFAULT_TRANSFER_TIMEOUT,
+        tp_size: int = 1,
     ):
+        self.tp_size = tp_size
         self.tp_rank = tp_rank
         self.dp_rank = dp_rank
         self.moriio_engine = moriio_engine
@@ -1029,7 +1032,8 @@ class MoRIIOWrapper:
         # Writers that reported, per transfer whose writers are not all in, and
         # whether one of them failed.
         self._write_done_senders: dict[TransferId, tuple[set[Any], bool]] = {}
-        self._terminal_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
+        # A terminal transfer may still need releases from other decode ranks.
+        self._terminal_transfer_ids: OrderedDict[TransferId, int] = OrderedDict()
         self._transfer_timeout = transfer_timeout
         self.notify_thread: threading.Thread | None = None
         self.sessions: list[IOEngine.Session] = []
@@ -1439,9 +1443,16 @@ class MoRIIOWrapper:
                 f"Invalid consumer_tp_size in release message: {consumer_tp_size}"
             )
         with self.lock:
+            remaining = self._terminal_transfer_ids.get(transfer_id)
+            if remaining is None:
+                remaining = get_moriio_expected_ack_count(
+                    self.tp_size, consumer_tp_size
+                )
+            if not remaining:
+                return
             self.done_req_ids.append(MoRIIOTransferAck(transfer_id, consumer_tp_size))
             self.done_remote_allocate_req_dict.pop(transfer_id, None)
-            self._mark_transfer_terminal_locked(transfer_id)
+            self._mark_transfer_terminal_locked(transfer_id, remaining - 1)
 
     def fail_unallocated_write(self, transfer_id: TransferId) -> bool:
         """Mark a WRITE transfer terminal and release its source blocks if
@@ -1472,8 +1483,10 @@ class MoRIIOWrapper:
     def _is_transfer_terminal_locked(self, transfer_id: TransferId) -> bool:
         return transfer_id in self._terminal_transfer_ids
 
-    def _mark_transfer_terminal_locked(self, transfer_id: TransferId) -> None:
-        self._terminal_transfer_ids[transfer_id] = None
+    def _mark_transfer_terminal_locked(
+        self, transfer_id: TransferId, remaining: int = 0
+    ) -> None:
+        self._terminal_transfer_ids[transfer_id] = remaining
         self._terminal_transfer_ids.move_to_end(transfer_id)
         while len(self._terminal_transfer_ids) > _MAX_TERMINAL_TRANSFER_IDS:
             self._terminal_transfer_ids.popitem(last=False)
