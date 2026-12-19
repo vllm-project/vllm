@@ -11,6 +11,7 @@ class LoRARequest(
     msgspec.Struct,
     omit_defaults=True,  # type: ignore[call-arg]
     array_like=True,
+    dict=True,
 ):  # type: ignore[call-arg]
     """Request for a LoRA adapter.
 
@@ -37,6 +38,9 @@ class LoRARequest(
     on-disk format is inferred from the base model."""
 
     def __post_init__(self):
+        # Frontend-local. The wire request carries the resolved MM identifier.
+        self.encoder_cache_version: str | None = None
+
         if self.lora_int_id < 1:
             raise ValueError(f"id must be > 0, got {self.lora_int_id}")
 

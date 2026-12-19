@@ -268,6 +268,9 @@ class WorkerBase:
     def pin_lora(self, lora_id: int) -> bool:
         raise NotImplementedError
 
+    def list_language_only_loras(self) -> list[int]:
+        return []
+
     def list_loras(self) -> set[int]:
         raise NotImplementedError
 
