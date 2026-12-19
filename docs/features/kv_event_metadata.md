@@ -27,8 +27,7 @@ vllm serve <model> \
 | `true` | `true` | Source is attached; known store/remove scope is included. Unknown scope is omitted. |
 
 The setting is fixed at initialization. Set it to `false` and restart to restore
-the legacy event format. When upgrading from a version that published metadata
-automatically, explicitly set it to `true` to retain that metadata.
+the legacy event format.
 
 On both the Python and Rust frontends, `GET /kv_event_sources` returns the
 resolved publisher endpoints for each data-parallel rank, including ports
@@ -121,6 +120,10 @@ source paths alone do not establish that a child event reaches the publisher.
 | Mooncake Store successful store | `shared` |
 | Filesystem / object-store offload tier | Optional `instance` or `shared` tier configuration |
 | Resource without an explicit declaration | Unknown; key omitted |
+
+UMBP, FlexKV, LMCache and KVCR tiers can emit events without an explicit scope.
+UMBP's node-level shared pool also does not fit the `instance` or `shared`
+values.
 
 P2P peers can fetch chunks from the publishing instance's primary CPU cache.
 The primary CPU scope is also omitted when a registered alias or `module_path`

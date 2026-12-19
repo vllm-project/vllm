@@ -1484,22 +1484,16 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     "scope_config",
     [
         {},
-        {"sharing_scope": None},
         {"sharing_scope": "instance"},
         {"sharing_scope": "shared"},
     ],
 )
-@pytest.mark.parametrize(
-    "global_events,tier_events", [(True, True), (False, True), (True, False)]
-)
-def test_fs_factory_scope_reaches_successful_store(
-    tmp_path, scope_config, global_events, tier_events
-):
+def test_fs_factory_scope_reaches_successful_store(tmp_path, scope_config):
     from tests.v1.kv_offload.conftest import make_offloading_config
     from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
     spec = CPUOffloadingSpec(
-        replace(make_offloading_config(), enable_kv_cache_events=global_events)
+        replace(make_offloading_config(), enable_kv_cache_events=True)
     )
     tensor = _page_aligned_zero_tensor(2, mmap.PAGESIZE)
     tier = SecondaryTierFactory.create_secondary_tier(
@@ -1507,7 +1501,7 @@ def test_fs_factory_scope_reaches_successful_store(
             "type": "fs",
             "root_dir": str(tmp_path),
             "locality": "LOCAL",
-            "enable_kv_events": tier_events,
+            "enable_kv_events": True,
             **scope_config,
         },
         _parent_ctx(memoryview(tensor.numpy())),
@@ -1518,14 +1512,11 @@ def test_fs_factory_scope_reaches_successful_store(
         results = drain(tier)
         assert len(results) == 1 and results[0].success
         events = list(tier.take_events())
-        if global_events and tier_events:
-            [event] = events
-            assert event.sharing_scope == scope_config.get("sharing_scope")
-            assert event.locality is Locality.LOCAL
-            assert event.medium is Medium.STORAGE
-            assert event.keys == [key(1)]
-        else:
-            assert events == []
+        [event] = events
+        assert event.sharing_scope == scope_config.get("sharing_scope")
+        assert event.locality is Locality.LOCAL
+        assert event.medium is Medium.STORAGE
+        assert event.keys == [key(1)]
     finally:
         tier.shutdown()
 

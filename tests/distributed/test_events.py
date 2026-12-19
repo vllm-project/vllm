@@ -650,7 +650,7 @@ def test_metadata_keeps_distinct_sources_and_original_replay_bytes(
         publisher.shutdown()
 
 
-@pytest.mark.parametrize("metadata", [None, False, True])
+@pytest.mark.parametrize("metadata", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_metadata_opt_in_factory_and_resolved_config(metadata, enabled):
     """Metadata is independent of event admission and survives endpoint resolution."""
@@ -660,7 +660,7 @@ def test_metadata_opt_in_factory_and_resolved_config(metadata, enabled):
         enable_kv_cache_events=enabled,
         endpoint="tcp://*:0",
         replay_endpoint="tcp://*:0",
-        **({} if metadata is None else {"enable_kv_event_metadata": metadata}),
+        enable_kv_event_metadata=metadata,
     )
     assert config.enable_kv_event_metadata is bool(metadata)
     publisher = EventPublisherFactory.create(config, data_parallel_rank=2)

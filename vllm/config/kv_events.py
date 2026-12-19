@@ -78,7 +78,8 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
 
     enable_kv_event_metadata: bool = False
     """Include logical source and known resource sharing scope in KV events.
-    Requires `enable_kv_cache_events`. When False, both fields are omitted.
+    Effective only when `enable_kv_cache_events` is true. When False, both
+    fields are omitted.
     """
 
     # Dataclasses collect base fields in reverse MRO, so the toggle stays first.

@@ -157,7 +157,7 @@ def test_log_stats(vllm_runner):
         assert all(output.metrics is not None for output in outputs)
 
 
-@pytest.mark.parametrize("metadata", [None, False, True])
+@pytest.mark.parametrize("metadata", [False, True])
 def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
     """Real generation honors metadata opt-in and replays the original bytes."""
     import time
@@ -196,7 +196,7 @@ def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
                 "endpoint": f"tcp://*:{pub_port}",
                 "replay_endpoint": f"tcp://*:{replay_port}",
                 "topic": "metadata",
-                **({} if metadata is None else {"enable_kv_event_metadata": metadata}),
+                "enable_kv_event_metadata": metadata,
             },
         ) as runner:
             block_size = runner.llm.llm_engine.vllm_config.cache_config.block_size

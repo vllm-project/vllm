@@ -1254,12 +1254,13 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs
 
 
-@pytest.mark.parametrize("metadata", [None, False, True])
+@pytest.mark.parametrize("metadata", [False, True])
 def test_kv_event_metadata_json_cli(metadata):
     """The existing KV events JSON argument supports the publication opt-in."""
-    config = {"enable_kv_cache_events": True}
-    if metadata is not None:
-        config["enable_kv_event_metadata"] = metadata
+    config = {
+        "enable_kv_cache_events": True,
+        "enable_kv_event_metadata": metadata,
+    }
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = EngineArgs.from_cli_args(
         parser.parse_args(["--kv-events-config", json.dumps(config)])

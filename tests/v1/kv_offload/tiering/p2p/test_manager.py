@@ -49,7 +49,6 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
     TieringTransferJob,
 )
-from vllm.v1.kv_offload.tiering.p2p import data as data_module
 from vllm.v1.kv_offload.tiering.p2p import manager as manager_module
 from vllm.v1.kv_offload.tiering.p2p.manager import (
     _RECONNECT_MAX_BACKOFF_S,
@@ -234,7 +233,7 @@ def _init_offloading_spec() -> SimpleNamespace:
 
 class TestInitHashSeed:
     def _build(self, monkeypatch) -> P2PSecondaryTierManager:
-        monkeypatch.setattr(data_module, "NixlTransport", lambda *a, **k: object())
+        monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
         monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
         monkeypatch.setattr(
             manager_module.FileMapper,
@@ -278,7 +277,7 @@ class TestInitHashSeed:
 
 class TestBackpressureRejected:
     def _patch_transports(self, monkeypatch) -> None:
-        monkeypatch.setattr(data_module, "NixlTransport", lambda *a, **k: object())
+        monkeypatch.setattr(manager_module, "NixlTransport", lambda *a, **k: object())
         monkeypatch.setattr(manager_module, "ZmqTransport", lambda *a, **k: object())
         monkeypatch.setattr(
             manager_module.FileMapper,
@@ -2829,7 +2828,7 @@ class TestBindHostPortDefaults:
         )
         recorded: dict = {} if calls is None else calls
         monkeypatch.setattr(
-            data_module,
+            manager_module,
             "NixlTransport",
             lambda agent_name, *a, **k: (
                 recorded.update(nixl_name=agent_name) or SimpleNamespace()
@@ -3880,7 +3879,9 @@ def drain_peers(monkeypatch, drain_transports, manager_lock, request):
         manager_module, "ZmqTransport", lambda local_id, *_: controls[local_id]
     )
     transports = iter(drain_transports)
-    monkeypatch.setattr(data_module, "NixlTransport", lambda *_, **__: next(transports))
+    monkeypatch.setattr(
+        manager_module, "NixlTransport", lambda *_, **__: next(transports)
+    )
     spec = CPUOffloadingSpec(make_offloading_config())
     second_spec = CPUOffloadingSpec(make_offloading_config())
     second_spec.async_init = getattr(request, "param", False)
@@ -4279,7 +4280,7 @@ def test_pd_terminal_rejects_late_stores(monkeypatch, lookup_clock, park_before_
 
     monkeypatch.setattr(manager_module, "ZmqTransport", make_control)
     monkeypatch.setattr(
-        data_module, "NixlTransport", lambda name, view, **kw: _FakeData(name)
+        manager_module, "NixlTransport", lambda name, view, **kw: _FakeData(name)
     )
     init_none_hash(sha256)
     spec = CPUOffloadingSpec(make_offloading_config())

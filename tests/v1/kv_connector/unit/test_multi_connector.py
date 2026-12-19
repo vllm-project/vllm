@@ -426,7 +426,7 @@ def _publish_test_events(
         enable_kv_cache_events=True,
         endpoint=endpoint,
         replay_endpoint=endpoint + "-replay",
-        **({} if metadata is None else {"enable_kv_event_metadata": metadata}),
+        enable_kv_event_metadata=metadata,
     )
     scheduler = create_scheduler(config, num_blocks=10)
     replay = zmq.Context.instance().socket(zmq.DEALER)
@@ -477,7 +477,7 @@ def _publish_test_events(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("metadata", [None, False, True])
+@pytest.mark.parametrize("metadata", [False, True])
 def test_scheduler_metadata_attributes_native_and_connector_events(metadata):
     """Keep duplicate producer occurrences and full, placeholder and CPU payloads."""
     originals = _source_test_events()

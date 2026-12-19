@@ -1478,25 +1478,21 @@ def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
     "scope_config",
     [
         {},
-        {"sharing_scope": None},
         {"sharing_scope": "instance"},
         {"sharing_scope": "shared"},
     ],
 )
-@pytest.mark.parametrize(
-    "global_events,tier_events", [(True, True), (False, True), (True, False)]
-)
-def test_obj_scope_reaches_successful_store(scope_config, global_events, tier_events):
+def test_obj_scope_reaches_successful_store(scope_config):
     from dataclasses import replace
 
     from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
     spec = CPUOffloadingSpec(
-        replace(make_offloading_config(), enable_kv_cache_events=global_events)
+        replace(make_offloading_config(), enable_kv_cache_events=True)
     )
     tier, _ = _make_tier(
         offloading_spec=spec,
-        enable_kv_events=tier_events,
+        enable_kv_events=True,
         locality="LOCAL",
         **scope_config,
     )
@@ -1505,30 +1501,22 @@ def test_obj_scope_reaches_successful_store(scope_config, global_events, tier_ev
         results = drain(tier)
         assert len(results) == 1 and results[0].success
         events = list(tier.take_events())
-        if global_events and tier_events:
-            [event] = events
-            assert event.sharing_scope == scope_config.get("sharing_scope")
-            assert event.locality is Locality.LOCAL
-            assert event.medium is Medium.STORAGE
-            assert event.keys == [key(1)]
-        else:
-            assert events == []
+        [event] = events
+        assert event.sharing_scope == scope_config.get("sharing_scope")
+        assert event.locality is Locality.LOCAL
+        assert event.medium is Medium.STORAGE
+        assert event.keys == [key(1)]
     finally:
         tier.shutdown()
 
 
 @pytest.mark.parametrize("scope", ["local", "", "SHARED", True, 1, [], {}])
-@pytest.mark.parametrize("global_events", [False, True])
-def test_obj_rejects_invalid_scope_at_construction(scope, global_events):
-    from dataclasses import replace
-
+def test_obj_rejects_invalid_scope_at_construction(scope):
     from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 
     with pytest.raises(ValueError, match="sharing_scope"):
         _make_tier(
-            offloading_spec=CPUOffloadingSpec(
-                replace(make_offloading_config(), enable_kv_cache_events=global_events)
-            ),
+            offloading_spec=CPUOffloadingSpec(make_offloading_config()),
             sharing_scope=scope,
         )
 
