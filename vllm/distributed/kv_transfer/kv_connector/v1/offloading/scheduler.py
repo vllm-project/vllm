@@ -1498,8 +1498,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
-        # A deferred async load arrives from update_from_output(), outside
-        # schedule(): hold the manager for this call only.
+        # A deferred async load arrives at the top of schedule(), before the
+        # step region opens: hold the manager for this call only.
         in_step = self._step_region is not None
         with nullcontext() if in_step else self.manager.lock:
             self._update_state_after_alloc(request, blocks, num_external_tokens)

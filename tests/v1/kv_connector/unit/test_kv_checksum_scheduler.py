@@ -914,21 +914,26 @@ def test_hybrid_model_verifies_mamba_state(connector, corrupt):
 
 @pytest.mark.cpu_test
 def test_loads_reported_failed_are_not_verified():
-    """A load the connector reports failed, by request or by its blocks, is
-    left to the scheduler's own handling, even if it finishes in a later step."""
+    """A load the connector reports failed, by request or by its blocks, or
+    that the scheduler cancelled before it started, is left to the scheduler's
+    own handling, even if the request finishes a load in a later step."""
     sched = _cpu_scheduler(_kv_cache_config(HEADS, LAYERS))
     for req_id, block_ids in (
         ("invalid", [1, 2]),
         ("unverified", [3, 4]),
         ("failed", [5, 6]),
+        ("cancelled", [7, 8]),
     ):
         sched._recvs[req_id] = _Pending(
             KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
         )
+    sched.cancel_recv("cancelled")
     output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
     sched.update_from_output(output)
     assert output.failed_recving == {"failed"}
-    output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})
+    output = KVConnectorOutput(
+        finished_recving={"invalid", "unverified", "failed", "cancelled"}
+    )
     sched.update_from_output(output)
     assert output.failed_recving == {"unverified"}
 

@@ -1477,8 +1477,8 @@ class _LockedCPUOffloadingManager(CPUOffloadingManager):
 
 
 def test_deferred_load_does_not_leave_manager_locked():
-    """A deferred async load is issued from update_from_output(), outside
-    schedule(); it must hold the manager only for the call."""
+    """A deferred async load is issued at the top of schedule(), before the
+    step region opens; it must hold the manager only for the call."""
     manager = _LockedCPUOffloadingManager(num_chunks=8)
     scheduler = _make_partial_tail_scheduler(manager=manager)
     request = _make_real_partial_tail_request(scheduler, "req")
@@ -1508,7 +1508,7 @@ def test_deferred_load_does_not_leave_manager_locked():
     scheduler.build_connector_meta(SchedulerOutput.make_empty())
     assert not manager.lock.locked()
 
-    # update_from_output(): Scheduler._drain_deferred_loads() issues the load.
+    # Next schedule(): Scheduler._drain_deferred_loads() issues the load.
     scheduler.update_state_after_alloc(
         request,
         KVCacheBlocks(
@@ -3295,6 +3295,90 @@ def test_cache_reset_fence_held_too_long_warns_on_idle_steps(monkeypatch):
         output = scheduler.schedule()
         assert output.total_num_scheduled_tokens == 0
         logger.warning_once.assert_called_once()
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("reset_after_drain", [False, True])
+@pytest.mark.cpu_test
+def test_cache_reset_recomputes_deferred_async_loads(reset_after_drain):
+    """A connector reset drops the offloaded chunks that deferred async loads
+    were promised, so those requests recompute their prefix instead."""
+    config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=64,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        },
+    )
+    config.scheduler_config.async_scheduling = False
+    scheduler = create_scheduler(config, num_blocks=64)
+    # HiSparse's gate: an async load waits for the steps still in flight.
+    scheduler.defer_block_free = True
+    scheduler.defer_async_loads = True
+
+    def report(output, reqs, completed_jobs=()):
+        scheduler.update_from_output(
+            output,
+            create_model_runner_output(
+                reqs,
+                kv_connector_worker_meta=OffloadingWorkerMetadata(
+                    completed_jobs=dict.fromkeys(completed_jobs, 1)
+                ),
+            ),
+        )
+
+    try:
+        # Offload a 16-token prefix, then drop it from the GPU prefix cache.
+        writer = create_request(
+            num_tokens=16, common_prefix_len=16, block_size=4, max_tokens=1
+        )
+        scheduler.add_request(writer)
+        store_jobs: set[int] = set()
+        for reqs in ([writer], []):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            store_jobs |= meta.store_jobs.keys()
+            report(output, reqs)
+        report(scheduler.schedule(), [], store_jobs)
+        assert scheduler.reset_prefix_cache()
+
+        # A step in flight defers the loads of the requests admitted after it.
+        running = create_request(num_tokens=8, block_size=4, max_tokens=5)
+        scheduler.add_request(running)
+        running_output = scheduler.schedule()
+        loaders = [
+            create_request(
+                num_tokens=num_tokens,
+                common_prefix_len=16,
+                block_size=4,
+                max_tokens=1,
+            )
+            for num_tokens in (20, 24)
+        ]
+        for loader in loaders:
+            scheduler.add_request(loader)
+        loaders_output = scheduler.schedule()
+        assert scheduler.deferred_loads.keys() == {r.request_id for r in loaders}
+
+        if not reset_after_drain:
+            scheduler.reset_prefix_cache(reset_connector=True)
+        report(running_output, [running])
+        report(loaders_output, [])
+        if reset_after_drain:
+            scheduler.reset_prefix_cache(reset_connector=True)
+
+        output = scheduler.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert not meta.load_jobs
+        first, second = loaders
+        assert output.num_scheduled_tokens[first.request_id] == 20
+        # The rest hits the prefix `first` computes in this step.
+        assert output.num_scheduled_tokens[second.request_id] == 24 - 16
     finally:
         scheduler.shutdown()
 

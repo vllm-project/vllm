@@ -629,6 +629,7 @@ def test_deferred_async_load_records_hit_sources_when_started():
     ):
         scheduler.update_from_output(out0, _make_model_runner_output(out0))
         scheduler.update_from_output(out1, _make_model_runner_output(out1))
+        scheduler.schedule()
     hit_sources.assert_called_once()
     assert hit_sources.call_args.args[0] is importer
     assert record.call_args.kwargs["hits_by_source"] is sources
@@ -637,6 +638,20 @@ def test_deferred_async_load_records_hit_sources_when_started():
 def test_async_load_registers_immediately_without_deferral():
     scheduler, importer, _, registered = _setup_async_load(defer_async_loads=False)
     registered.assert_called_once()
+
+
+@pytest.mark.parametrize("reset_result", [True, False, None])
+def test_connector_reset_cancels_deferred_load_whatever_it_reports(reset_result):
+    """Any connector reset may drop the KV a deferred load was promised, even
+    a refused (False, possibly partial) or unreported (None) one, so the
+    request recomputes instead of loading."""
+    scheduler, importer, _, _ = _setup_async_load(defer_async_loads=True)
+    connector = scheduler.connector
+    with patch.object(connector, "reset_cache", return_value=reset_result):
+        scheduler.reset_prefix_cache(reset_connector=True)
+
+    assert importer.request_id not in scheduler.deferred_loads
+    assert importer.num_computed_tokens == 0
 
 
 def test_abort_deferred_async_load_frees_after_inflight_step():
