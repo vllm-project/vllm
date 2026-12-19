@@ -1610,3 +1610,64 @@ class TestMalformedDsmlNoise:
         assert output.tool_calls[0]["name"] == "get_weather"
         assert json.loads(output.tool_calls[0]["arguments"]) == {"city": "Seoul"}
         assert "DSML" not in (output.content or "")
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("tool_wrapped", "tool_literal", [{"x": 1}, {"arguments": {"x": 1}}]),
+        ("tool_literal", "tool_wrapped", [{"arguments": {"x": 1}}, {"x": 1}]),
+    ],
+)
+def test_parallel_calls_identical_raw_args_use_own_schema(
+    mock_tokenizer, mock_request, first, second, expected
+):
+    from vllm.entrypoints.openai.chat_completion.protocol import (
+        ChatCompletionToolsParam,
+        FunctionDefinition,
+    )
+
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="tool_wrapped",
+                parameters={"type": "object", "properties": {"x": {"type": "integer"}}},
+            )
+        ),
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="tool_literal",
+                parameters={
+                    "type": "object",
+                    "properties": {"arguments": {"type": "object"}},
+                },
+            )
+        ),
+    ]
+    mock_request.tools = tools
+    param = _param("arguments", "false", '{"x": 1}')
+    text = (
+        f"{DSML_TOOL_START}\n"
+        f"{DSML_INVOKE_PREFIX}{first}{DSML_INVOKE_NAME_END}\n{param}\n{DSML_INVOKE_END}\n"
+        f"{DSML_INVOKE_PREFIX}{second}{DSML_INVOKE_NAME_END}\n{param}\n{DSML_INVOKE_END}\n"
+        f"{DSML_TOOL_END}"
+    )
+
+    ds = DeepSeekV4Parser(
+        mock_tokenizer, tools=tools, chat_template_kwargs={"thinking": False}
+    )
+    res = ds.extract_tool_calls(text, mock_request)
+    assert [tc.function.name for tc in res.tool_calls] == [first, second]
+    assert [json.loads(tc.function.arguments) for tc in res.tool_calls] == expected
+
+    stream_ds = DeepSeekV4Parser(
+        mock_tokenizer, tools=tools, chat_template_kwargs={"thinking": False}
+    )
+    deltas = simulate_tool_streaming(stream_ds, mock_request, list(text))
+    by_idx: dict[int, list[str]] = {}
+    for delta, _ in deltas:
+        if delta and delta.tool_calls:
+            for tc in delta.tool_calls:
+                if tc.function and tc.function.arguments:
+                    by_idx.setdefault(tc.index, []).append(tc.function.arguments)
+    assert [json.loads("".join(by_idx[i])) for i in sorted(by_idx)] == expected
