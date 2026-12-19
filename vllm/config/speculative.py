@@ -537,7 +537,9 @@ class SpeculativeConfig:
     generator with unquantized drafter)."""
     linear_backend: LinearBackend | None = None
     """Linear backend for the draft model, including its quantized copy of the
-    target lm_head (`draft_lm_head_quantization`). When `None`, the draft model
+    target lm_head (`draft_lm_head_quantization`), unless
+    `target_lm_head_quantization` makes the target compute its logits on that
+    copy, which then keeps the target's backend. When `None`, the draft model
     inherits the target model's `--linear-backend` setting. Useful when that
     backend cannot run a drafter layer, e.g. `--linear-backend b12x` with an
     "fp8" draft lm_head, whose per-token activation scales b12x's FP8 kernel
@@ -576,8 +578,8 @@ class SpeculativeConfig:
     builds select their kernel under the drafter's `linear_backend`; the
     single_forward and double_forward heads are built with the target and use
     its backend, and so does the copy when `target_lm_head_quantization` makes
-    the target compute its logits on it. The target verifies with its own
-    head, so only the acceptance length can change."""
+    the target compute its logits on it. Without that option the target
+    verifies with its own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
     """Compute the target's logits on the quantized lm_head copy that
     `draft_lm_head_quantization`, which must be "fp8", gives the drafter,

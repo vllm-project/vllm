@@ -362,7 +362,13 @@ def _no_kernel_for_copy(
     return ValueError(
         f"linear backend {backend!r} cannot run the {quantization} draft "
         f"lm_head copy: {err}\nSet speculative_config.linear_backend (for "
-        "example to 'auto') to choose the drafter's linear backend."
+        "example to 'auto') to choose the drafter's linear backend"
+        + (
+            ", or change --linear-backend if target_lm_head_quantization is set "
+            "(the target computes its logits on this copy with its own backend)."
+            if linear_backend is None
+            else "."
+        )
     )
 
 

@@ -85,8 +85,10 @@ kernels:
 A speculative-decoding draft model inherits `--linear-backend` unless
 `linear_backend` is set in `--speculative-config`. This also selects the kernel
 for the quantized copy of the target `lm_head` that `draft_lm_head_quantization`
-creates, which is not in the checkpoint, so a backend chosen for the
-checkpoint's layers may have no kernel for it:
+creates (unless `target_lm_head_quantization` makes the target compute its
+logits on that copy, which then keeps `--linear-backend`). The copy is not in
+the checkpoint, so a backend chosen for the checkpoint's layers may have no
+kernel for it:
 
 ```bash
 vllm serve <model> --linear-backend b12x \
