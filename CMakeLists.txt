@@ -1026,6 +1026,15 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
         "csrc/rocm/moe_w4a8_decode_rdna3.cu")
     endif()
 
+    set(VLLM_ROCM_HAS_GFX942 OFF)
+    if("gfx942" IN_LIST VLLM_GPU_ARCHES)
+      set(VLLM_ROCM_HAS_GFX942 ON)
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/rocm/moe_w4a16_mfma_cdna.cu"
+        "csrc/rocm/moe_decode_tail_cdna.cu"
+        "csrc/rocm/gdn_mtp_decode_cdna.cu")
+    endif()
+
     # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
     # gfx1201): the registry here, the kernels in the object libraries linked
     # into _C_stable_libtorch below.
@@ -1094,6 +1103,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   endif()
   if(VLLM_ROCM_HAS_GFX11)
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX11)
+  endif()
+  if(VLLM_ROCM_HAS_GFX942)
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX942)
   endif()
 
   # Set TORCH_TARGET_VERSION for stable ABI compatibility.
