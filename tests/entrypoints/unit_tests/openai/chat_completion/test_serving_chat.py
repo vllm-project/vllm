@@ -85,6 +85,7 @@ class MockHFConfig:
 @dataclass
 class MockModelConfig:
     task = "generate"
+    is_hybrid = False
     runner_type = "generate"
     model = MODEL_NAME
     served_model_name = MODEL_NAME

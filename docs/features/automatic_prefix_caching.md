@@ -42,6 +42,10 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 - **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
+- **Resume-point prediction**: when a request finishes, vLLM refreshes its own prompt state. If `reasoning_reuse` says whether later requests reuse the output verbatim (the Python frontend finds this from the template; clients can set it), vLLM keeps the state the next request will resume from and deprioritizes the request's other states:
+    - `always`: no change (clients may rewrite the output, so the prompt state stays refreshed).
+    - `never`: the prompt state; the decode state is deprioritized.
+    - `within_tool_loop`: after a tool call, the decode state; the chain base (the first prompt state of the tool loop, where the next question resumes) is refreshed and never deprioritized. After a final answer (no token of `tool_call_end_token_ids` among the last output tokens), the loop's states after the base are deprioritized.
 
 ### FlashInfer ReplaySSM
 
