@@ -277,6 +277,9 @@ def test_fused_recurrent_kda_more_than_65535_programs(num_seqs: int, num_heads: 
         # The Triton path checkpoints on its 64-token chunk boundaries.
         ("triton", 64),
         ("triton", 256),
+        # AITER FlashKDA splits each row at its checkpoint.
+        ("aiter_flashkda", 64),
+        ("aiter_flashkda", 256),
     ],
 )
 @pytest.mark.parametrize("dim_first", [False, True])
@@ -304,13 +307,24 @@ def test_prefill_checkpoint_resumes_suffix(
     from vllm.v1.worker.workspace import WorkspaceManager
 
     if backend == "flashkda":
-        if kda._resolve_kda_prefill_backend("auto", D, torch.bfloat16, -5) != backend:
+        if (
+            kda._resolve_kda_prefill_backend(
+                "auto", D, torch.bfloat16, -5, torch.float32
+            )
+            != backend
+        ):
             pytest.skip("requires FlashKDA")
         import vllm._flashkda_C  # noqa: F401
     elif backend == "flashinfer" and not kda._is_flashinfer_kda_prefill_supported(
         D, torch.bfloat16, torch.float32, -5.0
     ):
         pytest.skip("requires FlashInfer KDA prefill")
+    elif backend == "aiter_flashkda":
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+        if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+            pytest.skip("requires AITER FlashKDA with paged state")
 
     torch.manual_seed(42)
     device = torch.device("cuda")
@@ -470,3 +484,161 @@ def test_prefill_checkpoint_resumes_suffix(
         actual[:, : length - offset], expected[:, suffix], atol=0.003, rtol=0.03
     )
     torch.testing.assert_close(recurrent[3], expected_state, atol=0.003, rtol=0.03)
+
+
+@pytest.mark.parametrize(
+    "heads,lengths,has_initial",
+    [
+        # 32 local heads: the default 64 KDA heads at tensor parallel size 2.
+        (32, [37, 100], [True, False]),
+        # Tensor parallel size 4, and a 4096-token sequence that starts from a
+        # cached state: long enough, with few enough heads, that AITER splits
+        # its recurrence into segments.
+        (16, [37, 4096], [False, True]),
+    ],
+)
+@pytest.mark.parametrize("with_checkpoint", [False, True])
+@torch.inference_mode()
+def test_aiter_flashkda_prefill_matches_triton(
+    monkeypatch, heads, lengths, has_initial, with_checkpoint
+):
+    """With `flashkda` on ROCm the layer's prefill runs AITER FlashKDA on
+    the paged state and output in place, and matches the Triton chunk path
+    to bf16 precision (chunk size 32 vs 64), checkpoint included."""
+    from types import SimpleNamespace
+
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.mamba import kda_checkpoint
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointMetadata,
+    )
+    from vllm.model_executor.layers.mamba.kda_checkpoint import (
+        FlashKDAPrefillCheckpointExporter,
+    )
+    from vllm.models.glm5next.common import kda
+    from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+    from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    # VLLM_ROCM_USE_AITER is read at import, and CI does not set it.
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    if not rocm_aiter_ops.is_kda_flashkda_prefill_available():
+        pytest.skip("requires gfx942/gfx950 and AITER FlashKDA with paged state")
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    num_tokens, num_slots = sum(lengths), 4
+    width, state_len, slot_size = 3 * heads * D, 3, heads * D * D
+    layer = object.__new__(kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "layer.0"
+    layer.local_num_heads = heads
+    layer.head_dim = D
+    layer.local_projection_size = heads * D
+    layer.conv_size = 4
+    layer.kda_safe_gate = True
+    layer.kda_lower_bound = LOWER_BOUND
+    layer.kda_decode_backend = "triton"
+    layer.kda_prefill_conv = "causal_conv1d"
+    layer._conv_state_dim_first = False
+    layer._triton_checkpoint_spec = ((len(lengths), heads, D, D), torch.float32)
+    layer._checkpoint_exporter = (
+        FlashKDAPrefillCheckpointExporter(state_len=state_len)
+        if with_checkpoint
+        else None
+    )
+    workspace = WorkspaceManager(device)
+    monkeypatch.setattr(kda, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(kda_checkpoint, "current_workspace_manager", lambda: workspace)
+    layer.conv1d = SimpleNamespace(
+        weight=0.5 * torch.randn(width, 1, 4, device=device), bias=None
+    )
+    layer.A_log = 0.5 * torch.randn(1, 1, heads, 1, device=device)
+    layer.dt_bias = 0.1 * torch.randn(heads * D, device=device)
+
+    # Padded slot strides, as in the hybrid KV cache.
+    conv_storage = torch.randn(
+        num_slots, width * state_len + 8, device=device, dtype=torch.bfloat16
+    )
+    recurrent_storage = 0.5 * torch.randn(num_slots, slot_size + 8, device=device)
+    projected = torch.randn(
+        num_tokens, width + heads, device=device, dtype=torch.bfloat16
+    )
+    raw_qkv, beta = projected[:, :width], projected[:, width:].unsqueeze(0)
+    gate = torch.randn(1, num_tokens, heads, D, device=device, dtype=torch.bfloat16)
+
+    cu_cpu = torch.tensor([0, lengths[0], num_tokens], dtype=torch.int32)
+    nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
+        cu_cpu, device=device
+    )
+    checkpoint = None
+    if with_checkpoint:
+        # Only the second row has a checkpoint, mid-row, into slot 3.
+        offsets = [0, 64 * max(1, lengths[1] // 128)]
+        checkpoint = MambaPrefillCheckpointMetadata(
+            torch.tensor(offsets, dtype=torch.int32, device=device),
+            torch.tensor([0, 3], dtype=torch.int32, device=device),
+            offsets=offsets,
+            query_lens=list(lengths),
+        )
+    metadata = GDNAttentionMetadata(
+        num_prefills=len(lengths),
+        num_prefill_tokens=num_tokens,
+        num_decodes=0,
+        num_decode_tokens=0,
+        num_spec_decodes=0,
+        num_spec_decode_tokens=0,
+        num_actual_tokens=num_tokens,
+        has_initial_state=torch.tensor(has_initial, device=device),
+        non_spec_query_start_loc=cu_cpu.to(device),
+        non_spec_state_indices_tensor=torch.tensor(
+            [1, 2], dtype=torch.int32, device=device
+        ),
+        checkpoint=checkpoint,
+        nums_dict=nums,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=chunk_offsets,
+    )
+    monkeypatch.setattr(
+        kda,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={layer.prefix: metadata}),
+    )
+
+    prefill_calls = []
+    kda_flashkda_prefill = rocm_aiter_ops.kda_flashkda_prefill
+
+    def spy(**kwargs):
+        prefill_calls.append(kwargs)
+        return kda_flashkda_prefill(**kwargs)
+
+    monkeypatch.setattr(rocm_aiter_ops, "kda_flashkda_prefill", staticmethod(spy))
+
+    def run(backend: str):
+        conv_pool, recurrent_pool = conv_storage.clone(), recurrent_storage.clone()
+        conv = conv_pool[:, : width * state_len].view(num_slots, state_len, width)
+        recurrent = recurrent_pool[:, :slot_size].view(num_slots, heads, D, D)
+        layer.kv_cache = (conv, recurrent)
+        layer.kda_prefill_backend = backend
+        out = torch.full(
+            (1, num_tokens, heads, D), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        layer._forward(raw_qkv, gate, beta, out, gate[0])
+        return out, recurrent, conv
+
+    triton_out, triton_recurrent, triton_conv = run("triton")
+    assert not prefill_calls
+    out, recurrent, conv = run("aiter_flashkda")
+    assert len(prefill_calls) == (2 if with_checkpoint else 1)
+
+    torch.testing.assert_close(out, triton_out, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(recurrent, triton_recurrent, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(conv, triton_conv, rtol=0, atol=0)
+    written = slice(1, 4 if with_checkpoint else 3)
+    for actual, expected in (
+        (out, triton_out),
+        (recurrent[written], triton_recurrent[written]),
+    ):
+        actual, expected = actual.float(), expected.float()
+        error = (actual - expected).norm() / expected.norm()
+        assert error < 2e-2, f"relative L2 error {error:.2e}"
