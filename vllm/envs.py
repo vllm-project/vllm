@@ -2375,7 +2375,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Emergency rollback for the DeepSeek-V4 NVIDIA MegaMoE path. By default,
     # DeepGEMM computes replicated FP8 shared experts in the same persistent
-    # SM100 kernel as the routed FP4 experts.
+    # SM100 kernel as the routed FP4 experts, and so does the FlashInfer
+    # megakernel on SM107.
     "VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION": lambda: bool(
         int(os.getenv("VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION", "0"))
     ),
