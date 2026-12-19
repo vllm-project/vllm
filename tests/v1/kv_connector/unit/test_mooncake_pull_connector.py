@@ -301,6 +301,7 @@ def register_ready_transfer(
     p_req_id: str,
     block_ids: list[list[int]],
     ready: bool = True,
+    kv_checksums: bytes | None = None,
 ) -> SendBlockMeta:
     """Stand in for the prefiller's scheduler having finished a request."""
     send_meta = SendBlockMeta(
@@ -308,6 +309,7 @@ def register_ready_transfer(
         transfer_id=transfer_id,
         local_block_ids=block_ids,
         ready=asyncio.Event(),
+        kv_checksums=kv_checksums,
     )
     if ready:
         send_meta.ready.set()
@@ -316,11 +318,17 @@ def register_ready_transfer(
 
 
 def send_metadata(
-    p_req_id: str, transfer_id: str, block_ids: list[list[int]] | None = None
+    p_req_id: str,
+    transfer_id: str,
+    block_ids: list[list[int]] | None = None,
+    *,
+    kv_checksums: bytes | None = None,
 ) -> MooncakeConnectorMetadata:
     """Scheduler metadata for a prefiller request that just finished."""
     metadata = MooncakeConnectorMetadata()
     metadata.reqs_to_send[p_req_id] = (transfer_id, block_ids or [])
+    if kv_checksums is not None:
+        metadata.kv_checksums[p_req_id] = kv_checksums
     return metadata
 
 
@@ -435,6 +443,7 @@ class Pair:
         block_ids: list[list[int]],
         *,
         ready: bool = True,
+        kv_checksums: bytes | None = None,
     ) -> SendBlockMeta:
         return register_ready_transfer(
             self.producer,
@@ -442,6 +451,7 @@ class Pair:
             p_req_id,
             block_ids,
             ready=ready,
+            kv_checksums=kv_checksums,
         )
 
     def read(self, requests: dict[str, tuple[str, list[list[int]]]]) -> None:
@@ -1138,7 +1148,10 @@ def test_read_leases_rejects_expired_renew_and_report():
 
 
 @pytest.mark.asyncio
-async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair):
+@pytest.mark.parametrize("kv_checksums", [None, b"cs-stale"])
+async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(
+    pair, kv_checksums
+):
     """Overwritten KV read after lease expiry is invalidated by DoneAck."""
     producer = pair.producer
     decoder = pair.decoder
@@ -1152,17 +1165,23 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
         return None
 
     decoder._hold_read_lease = no_renew  # type: ignore[method-assign]
-    send_meta = pair.ready("xfer-stale", "p-req-stale", [[2]])
+    send_meta = pair.ready(
+        "xfer-stale", "p-req-stale", [[2]], kv_checksums=kv_checksums
+    )
     send_meta.expire_time = time.perf_counter() + 0.2
     pair.read({"d-req-stale": ("xfer-stale", [[10]])})
     await wait_read_start(pair.engine, 0)
 
-    await asyncio.sleep(0.25)
+    early = decoder.get_transfer_results()
+    assert not early.finished_recving
+    expected = {} if kv_checksums is None else {"d-req-stale": kv_checksums}
+    assert early.kv_checksums == expected
 
-    async def expire_sends() -> None:
+    async def expired() -> bool:
         producer._expire_sends()
+        return "xfer-stale" not in producer.reqs_need_send
 
-    await run_on(producer.sender_loop, expire_sends())
+    await wait_for(lambda: run_on(producer.sender_loop, expired()))
     assert finished_sent(producer) == {"p-req-stale"}
     assert "xfer-stale" not in producer.reqs_need_send
 
@@ -1172,6 +1191,7 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
 
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-stale"}
     assert decoder.get_block_ids_with_load_errors() == {10}
+    assert not decoder.get_transfer_results().kv_checksums
 
 
 @pytest.mark.asyncio
@@ -1193,3 +1213,71 @@ async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
         "d-req-no-ack"
     }
     assert decoder.get_block_ids_with_load_errors() == {10}
+
+
+@pytest.mark.asyncio
+async def test_pull_delivers_kv_checksums_across_waves(pair):
+    """Each wave reports its checksums once, without waiting for DoneAck."""
+    producer = pair.producer
+    decoder = pair.decoder
+    pair.fill()
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+
+    pair.ready("xfer-1", "p-req-1", [[2]], kv_checksums=b"checksum-1")
+    pair.read(
+        {
+            "d-req-1": ("xfer-1", [[10]]),
+            "d-req-2": ("xfer-2", [[11]]),
+            "d-req-hit": ("xfer-hit", []),
+        }
+    )
+    await wait_read_start(pair.engine, 0)
+    early = decoder.get_transfer_results()
+    assert not early.finished_recving
+    assert early.kv_checksums == {"d-req-1": b"checksum-1"}
+    gate.set()
+
+    meta_wave2 = send_metadata("p-req-2", "xfer-2", [[3]], kv_checksums=b"checksum-2")
+    meta_hit = send_metadata(
+        "p-req-hit", "xfer-hit", [[4]], kv_checksums=b"checksum-hit"
+    )
+    await run_on(producer.sender_loop, producer.record_send_reqs(meta_wave2))
+    await run_on(producer.sender_loop, producer.record_send_reqs(meta_hit))
+
+    await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-1", "d-req-2"})
+    results = decoder.get_transfer_results()
+    assert results.finished_recving == {"d-req-1", "d-req-2"}
+    assert results.kv_checksums == {"d-req-2": b"checksum-2"}
+    assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
+    assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
+    await wait_for(
+        lambda: producer.finished_sending_reqs >= {"p-req-1", "p-req-2", "p-req-hit"}
+    )
+    assert finished_sent(producer) == {"p-req-1", "p-req-2", "p-req-hit"}
+
+
+@pytest.mark.asyncio
+async def test_pull_reports_kv_checksums_even_if_read_fails(pair):
+    """Receiving checksums does not mask a read failure or affect its sibling."""
+    producer = pair.producer
+    decoder = pair.decoder
+    pair.fill()
+
+    # Wave 1 fails while Wave 2 succeeds within the same batch.
+    pair.engine.fail_reads = 1
+    pair.ready("xfer-fail", "p-req-fail", [[2]], kv_checksums=b"cs-fail")
+    ok_meta = pair.ready(
+        "xfer-ok", "p-req-ok", [[3]], ready=False, kv_checksums=b"cs-ok"
+    )
+    pair.read({"d-req-fail": ("xfer-fail", [[10]]), "d-req-ok": ("xfer-ok", [[11]])})
+    await wait_read_start(pair.engine, 0)
+    await run_on(producer.sender_loop, mark_producer_ready(ok_meta))
+
+    await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-fail", "d-req-ok"})
+    results = decoder.get_transfer_results()
+    assert results.finished_recving == {"d-req-fail", "d-req-ok"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert results.kv_checksums == {"d-req-fail": b"cs-fail", "d-req-ok": b"cs-ok"}
+    await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-fail", "p-req-ok"})
+    assert finished_sent(producer) == {"p-req-fail", "p-req-ok"}
