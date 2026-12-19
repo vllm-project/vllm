@@ -912,6 +912,8 @@ class precompiled_wheel_utils:
     )
     # Changes here are usually harmless for an older wheel.
     WHEEL_WARNING_PATHS = ("rust", "setup.py")
+    # CUDA variants that are no longer built for new commits.
+    WHEEL_DISCONTINUED_VARIANTS = ("cu129", "cu130")
 
     @staticmethod
     def find_published_wheel_commit(
@@ -920,13 +922,20 @@ class precompiled_wheel_utils:
         """Find the nearest ancestor of base_commit that has a published wheel.
 
         Raises:
-            ValueError: If no wheel is published within WHEEL_SEARCH_DEPTH
-                commits, or compiled sources changed since the nearest one.
+            ValueError: If the variant is discontinued, no wheel is published
+                within WHEEL_SEARCH_DEPTH commits, or compiled sources changed
+                since the nearest one.
 
         """
         from urllib.error import HTTPError
 
         utils = precompiled_wheel_utils
+        if variant in utils.WHEEL_DISCONTINUED_VARIANTS:
+            raise ValueError(
+                f"Precompiled wheels for variant {variant} are no longer "
+                "published. Use a PyTorch build and NVIDIA driver for a newer CUDA "
+                "version, or build vLLM from source (unset VLLM_USE_PRECOMPILED)."
+            )
         candidates = subprocess.check_output(
             [
                 "git",

@@ -67,14 +67,14 @@ class TestPublishedWheelSearch(unittest.TestCase):
         self.git("commit", "-q", "-m", path)
         return self.git("rev-parse", "HEAD")
 
-    def search(self, base: str, arch: str = "x86_64") -> str:
+    def search(self, base: str, arch: str = "x86_64", variant: str = "cu132") -> str:
         def fetch(commit, variant):
             if commit not in self.published:
                 raise NOT_FOUND
             return [WHEEL], "url"
 
         with patch.object(wheel_utils, "fetch_metadata_for_variant", fetch):
-            return wheel_utils.find_published_wheel_commit(base, "cu130", arch)
+            return wheel_utils.find_published_wheel_commit(base, variant, arch)
 
     def test_published_base_is_used_despite_local_native_edits(self):
         base = self.commit("csrc/ops.cpp")
@@ -109,6 +109,10 @@ class TestPublishedWheelSearch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No published precompiled wheel"):
             self.search("HEAD", arch="aarch64")
 
+    def test_discontinued_variant_is_rejected_even_if_indexed(self):
+        with self.assertRaisesRegex(ValueError, "no longer published"):
+            self.search("HEAD", variant="cu129")
+
     def test_search_stops_at_depth_limit(self):
         with patch.object(wheel_utils, "WHEEL_SEARCH_DEPTH", 2):
             self.commit("vllm/b.py")
@@ -127,7 +131,7 @@ class TestPublishedWheelSearch(unittest.TestCase):
                 ) as fetch,
                 self.assertRaises(type(error)),
             ):
-                wheel_utils.find_published_wheel_commit("HEAD", "cu130", "x86_64")
+                wheel_utils.find_published_wheel_commit("HEAD", "cu132", "x86_64")
             fetch.assert_called_once()
 
 
