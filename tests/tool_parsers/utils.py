@@ -12,10 +12,7 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     ToolCall,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import (
-    ChatCompletionRequest,
-    ChatCompletionToolsParam,
-)
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers import ToolParser
 
@@ -134,17 +131,12 @@ def run_tool_extraction(
         return extracted.content, extracted.tool_calls
 
 
-def _default_request(tool_parser: ToolParser) -> ChatCompletionRequest:
-    tools = [t for t in tool_parser.tools if isinstance(t, ChatCompletionToolsParam)]
-    return ChatCompletionRequest(messages=[], model="test-model", tools=tools)
-
-
 def run_tool_extraction_nonstreaming(
     tool_parser: ToolParser,
     model_output: str,
     request: ChatCompletionRequest | None = None,
 ) -> ExtractedToolCallInformation:
-    request = request or _default_request(tool_parser)
+    request = request or ChatCompletionRequest(messages=[], model="test-model")
     return tool_parser.extract_tool_calls(model_output, request)
 
 
@@ -174,7 +166,7 @@ def run_tool_extraction_streaming(
             tool_parser.model_tokenizer, model_deltas
         )
 
-    request = request or _default_request(tool_parser)
+    request = request or ChatCompletionRequest(messages=[], model="test-model")
     reconstructor = StreamingToolReconstructor(
         assert_one_tool_per_delta=assert_one_tool_per_delta
     )
