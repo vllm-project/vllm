@@ -213,3 +213,28 @@ def test_delegating_parse_tool_choice_none(parser_cls, parser_name, sample):
         terminals,
         context=f"parser={parser_name}",
     )
+
+
+@pytest.mark.parametrize(
+    "parser_cls,parser_name,sample",
+    _TOOL_CALL_SAMPLES,
+    ids=lambda v: v.id if hasattr(v, "id") else "",
+)
+def test_delegating_replay_tool_choice_none_truncated(parser_cls, parser_name, sample):
+    """Without tools (`tool_choice="none"`), a stream that ends inside a tool
+    call must not return that call from the final flush."""
+    for cut in range(1, len(sample.tokens)):
+        parser = parser_cls(
+            make_mock_tokenizer(sample),
+            None,
+            chat_template_kwargs=sample.chat_template_kwargs,
+        )
+        deltas = replay_streaming(
+            parser,
+            sample.tokens[:cut],
+            chunk_size=1,
+            finished_on_last=True,
+            prompt_token_ids=sample.prompt_token_ids,
+        )
+        tool_calls = [tc for d in deltas if d is not None for tc in d.tool_calls]
+        assert tool_calls == [], f"parser={parser_name}, cut={cut}"
