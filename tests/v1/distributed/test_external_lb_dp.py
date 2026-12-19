@@ -18,6 +18,7 @@ import requests
 from tests.utils import RemoteOpenAIServer
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
+    ExternalElasticEPScaleUpHandshakeServer,
 )
 from vllm.platforms import current_platform
 
@@ -136,6 +137,197 @@ async def test_external_elastic_ep_late_rank_observes_epoch_error():
 
     with pytest.raises(RuntimeError, match="scale failed"):
         await coordinator._wait_for_bootstrap(store, requested_new_dp_size=3)
+
+
+@pytest.mark.parametrize("with_colocated_frontend", [False, True])
+@pytest.mark.parametrize("handshake_redundant_experts", [32, 1])
+def test_external_elastic_ep_scale_up_handshake_validates_eplb_config(
+    tmp_path,
+    monkeypatch,
+    handshake_redundant_experts: int,
+    with_colocated_frontend: bool,
+):
+    """Scale-up rank defers EPLB divisibility check at EngineArgs construction
+    and re-validates inside `EngineCoreProc._perform_handshakes()` before
+    entering engine initialization."""
+    import json
+
+    import zmq
+    from transformers import DeepseekV2Config
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.utils.network_utils import get_open_port, make_zmq_socket
+    from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
+    from vllm.v1.engine.core import EngineCoreProc
+    from vllm.v1.engine.utils import EngineHandshakeMetadata, EngineZmqAddresses
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    if current_platform.is_cpu():
+        monkeypatch.setattr(
+            current_platform, "check_and_update_config", lambda cfg: None
+        )
+    monkeypatch.setenv("VLLM_ELASTIC_EP_SCALE_UP_LAUNCH", "1")
+
+    hf_config = DeepseekV2Config(
+        architectures=["DeepseekV2ForCausalLM"],
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+        max_position_embeddings=2048,
+        n_routed_experts=64,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+    )
+    (tmp_path / "config.json").write_text(json.dumps(hf_config.to_dict()))
+
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        tokenizer_mode="skip",
+        max_model_len=2048,
+        data_parallel_size=3,
+        data_parallel_rank=2,
+        data_parallel_size_local=1,
+        tensor_parallel_size=1,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_elastic_ep=True,
+        elastic_ep_max_dp_size=3,
+        enable_eplb=True,
+        eplb_config={
+            "communicator": "pynccl",
+            "num_redundant_experts": 0,
+            "use_async": False,
+        },
+    ).create_engine_config()
+    assert not vllm_config.parallel_config._external_elastic_ep_handshaked
+    assert vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+
+    rank0_addresses = EngineZmqAddresses(
+        inputs=["tcp://127.0.0.1:12348"],
+        outputs=[],
+        coordinator_input="tcp://127.0.0.1:12349",
+        coordinator_output="tcp://127.0.0.1:12350",
+    )
+    colocated_addresses = EngineZmqAddresses(
+        inputs=["tcp://127.0.0.1:22348"],
+        outputs=["tcp://127.0.0.1:22349"],
+    )
+    server = ExternalElasticEPScaleUpHandshakeServer(
+        handshake_address=f"tcp://127.0.0.1:{get_open_port()}",
+        expected_new_ranks=[2],
+        addresses=rank0_addresses,
+        bootstrap=ReconfigureDistributedRequest(
+            new_data_parallel_size=3,
+            new_data_parallel_rank=ReconfigureRankType.KEEP_CURRENT_RANK,
+            new_data_parallel_rank_local=ReconfigureRankType.KEEP_CURRENT_RANK,
+            new_data_parallel_master_ip="127.0.0.1",
+            new_data_parallel_master_port=12345,
+            new_data_parallel_master_port_list=[12346],
+            coord_store_port=12347,
+        ),
+        num_redundant_experts=handshake_redundant_experts,
+        elastic_ep_max_dp_size=3,
+    )
+
+    colocated_stop = threading.Event()
+    colocated_ready_msgs: list[dict] = []
+    colocated_error: list[BaseException] = []
+    client_handshake_address: str | None = None
+    colocated_thread: threading.Thread | None = None
+
+    if with_colocated_frontend:
+        client_handshake_address = f"tcp://127.0.0.1:{get_open_port()}"
+        colocated_started = threading.Event()
+
+        def _serve_colocated_frontend() -> None:
+            assert client_handshake_address is not None
+            try:
+                with (
+                    zmq.Context() as ctx,
+                    make_zmq_socket(
+                        ctx, client_handshake_address, zmq.ROUTER, bind=True, linger=0
+                    ) as raw_sock,
+                ):
+                    sock = cast(zmq.Socket, raw_sock)
+                    colocated_started.set()
+                    while not colocated_stop.is_set():
+                        if not sock.poll(timeout=50):
+                            continue
+                        ident, payload = sock.recv_multipart()
+                        msg = msgspec.msgpack.decode(payload)
+                        if msg["status"] == "HELLO":
+                            reply = msgspec.msgpack.encode(
+                                EngineHandshakeMetadata(
+                                    addresses=colocated_addresses,
+                                    parallel_config={},
+                                )
+                            )
+                            sock.send_multipart((ident, reply), copy=False)
+                        elif msg["status"] == "READY":
+                            colocated_ready_msgs.append(msg)
+                            return
+            except BaseException as exc:
+                colocated_error.append(exc)
+                colocated_started.set()
+
+        colocated_thread = threading.Thread(
+            target=_serve_colocated_frontend, daemon=True
+        )
+        colocated_thread.start()
+        assert colocated_started.wait(timeout=5)
+
+    proc = EngineCoreProc.__new__(EngineCoreProc)
+    handshakes = proc._perform_handshakes(
+        handshake_address=server.handshake_address,
+        identity=(2).to_bytes(2, "little"),
+        local_client=True,
+        vllm_config=vllm_config,
+        client_handshake_address=client_handshake_address,
+    )
+    entered_engine_init = False
+
+    server.start()
+    try:
+        if handshake_redundant_experts == 32:
+            with handshakes as addresses:
+                entered_engine_init = True
+                assert vllm_config.parallel_config._external_elastic_ep_handshaked
+                assert (
+                    vllm_config.parallel_config.eplb_config.num_redundant_experts == 32
+                )
+                expected_inputs = (
+                    colocated_addresses.inputs
+                    if with_colocated_frontend
+                    else rank0_addresses.inputs
+                )
+                assert addresses.inputs == expected_inputs
+            assert entered_engine_init
+            if with_colocated_frontend:
+                assert colocated_thread is not None
+                colocated_thread.join(timeout=5)
+                assert len(colocated_ready_msgs) == 1
+                assert colocated_ready_msgs[0]["num_redundant_experts"] == 32
+        else:
+            with (
+                pytest.raises(
+                    ValueError,
+                    match=r"Set eplb_config\.num_redundant_experts to 2",
+                ),
+                handshakes,
+            ):
+                entered_engine_init = True
+            assert not entered_engine_init
+    finally:
+        colocated_stop.set()
+        if colocated_thread is not None:
+            colocated_thread.join(timeout=5)
+        server.stop()
+        if colocated_error:
+            raise colocated_error[0]
 
 
 class ExternalLBServerManager:

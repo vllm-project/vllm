@@ -1861,6 +1861,9 @@ class ModelConfig:
         if ep_size <= 1:
             return
 
+        if parallel_config.defers_eplb_validation_until_handshake():
+            return
+
         redundant_experts = parallel_config.eplb_config.num_redundant_experts
         expert_counts = self.get_eplb_expert_counts(num_experts)
         if not expert_counts:

@@ -596,6 +596,11 @@ class ParallelConfig:
     """Port of the coordination TCPStore. Can be set by the API server; workers
     connect as clients to exchange self-picked group ports at runtime."""
 
+    _external_elastic_ep_handshaked: bool = Field(default=False, repr=False)
+    """Whether an external-LB Elastic EP scale-up rank has received its live
+    runtime topology (including `num_redundant_experts`) from rank 0's
+    startup handshake."""
+
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
@@ -904,6 +909,21 @@ class ParallelConfig:
                 num_logical_experts,
                 ep_size,
             )
+
+    def defers_eplb_validation_until_handshake(self) -> bool:
+        """Whether EPLB divisibility validation must wait for the startup
+        handshake.
+
+        External-LB Elastic EP scale-up ranks are launched from the initial CLI
+        template before receiving the resized `num_redundant_experts` from rank
+        0 in `EngineCoreProc.startup_handshake()`.
+        """
+        return (
+            envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH
+            and self.enable_elastic_ep
+            and self.data_parallel_external_lb
+            and not self._external_elastic_ep_handshaked
+        )
 
     def set_dcp_defaults(
         self,
@@ -1251,6 +1271,7 @@ class ParallelConfig:
             "data_parallel_master_port",
             "_data_parallel_master_port_list",
             "_coord_store_port",
+            "_external_elastic_ep_handshaked",
             "data_parallel_rpc_port",
             "data_parallel_coordinator_startup_timeout_seconds",
             "rank",

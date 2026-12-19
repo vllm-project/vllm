@@ -1976,6 +1976,11 @@ class SpeculativeConfig:
             disable_config_name="speculative_config.draft_enable_eplb",
         )
 
+    def verify_eplb_config(self, parallel_config: ParallelConfig) -> None:
+        """Re-validate draft EPLB settings against an updated `parallel_config`."""
+        self.target_parallel_config = parallel_config
+        self._verify_draft_eplb_config()
+
     def _apply_draft_eplb_override(
         self, parallel_config: ParallelConfig
     ) -> ParallelConfig:
