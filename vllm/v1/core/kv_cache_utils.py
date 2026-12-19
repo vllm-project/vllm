@@ -285,8 +285,8 @@ class FreeKVCacheBlockQueue:
         # in the queue has prev and next blocks.
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
-        # First block inserted via append/append_n (the cached/evict-last tail).
-        # Maintained so middle-tier blocks can be spliced before it in O(1).
+        # Eviction order: [uncached/deprioritized] -> [_unpinned_head] -> [_cached_head]
+        self._unpinned_head: KVCacheBlock | None = None
         self._cached_head: KVCacheBlock | None = None
         if self.num_free_blocks > 0:
             # Connect fake_head and fake_tail to the first and last block
@@ -334,6 +334,8 @@ class FreeKVCacheBlockQueue:
             self._cached_head = (
                 next_block if next_block is not self.fake_free_list_tail else None
             )
+        elif first_block is self._unpinned_head:
+            self._unpinned_head = self._next_unpinned_head(next_block)
 
         # Remove the block from the linked list.
         first_block.prev_free_block = first_block.next_free_block = None
@@ -369,6 +371,8 @@ class FreeKVCacheBlockQueue:
                 self._cached_head = (
                     next_block if next_block is not self.fake_free_list_tail else None
                 )
+            elif curr_block is self._unpinned_head:
+                self._unpinned_head = self._next_unpinned_head(next_block)
             return [curr_block]
 
         # Pop n blocks from the head of the list
@@ -391,6 +395,12 @@ class FreeKVCacheBlockQueue:
             self._cached_head = (
                 curr_block if curr_block is not self.fake_free_list_tail else None
             )
+            self._unpinned_head = None
+        elif (
+            self._unpinned_head is not None
+            and self._unpinned_head.prev_free_block is None
+        ):
+            self._unpinned_head = self._next_unpinned_head(curr_block)
         return ret
 
     def remove(self, block: KVCacheBlock) -> None:
@@ -416,6 +426,8 @@ class FreeKVCacheBlockQueue:
             self._cached_head = (
                 next_block if next_block is not self.fake_free_list_tail else None
             )
+        elif block is self._unpinned_head:
+            self._unpinned_head = self._next_unpinned_head(next_block)
 
         # Remove the block from the linked list.
         block.prev_free_block = block.next_free_block = None
@@ -499,16 +511,16 @@ class FreeKVCacheBlockQueue:
 
         self.num_free_blocks += len(blocks)
 
-    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
-        """Insert blocks right before the first appended block (or at the tail
-        if none exist), preserving FIFO order among inserted blocks."""
-        if not blocks:
-            return
-        target = (
-            self._cached_head
-            if self._cached_head is not None
-            else self.fake_free_list_tail
-        )
+    @property
+    def unpinned_head(self) -> KVCacheBlock | None:
+        return self._unpinned_head
+
+    def _next_unpinned_head(self, block: KVCacheBlock | None) -> KVCacheBlock | None:
+        if block is self._cached_head or block is self.fake_free_list_tail:
+            return None
+        return block
+
+    def _insert_before(self, blocks: list[KVCacheBlock], target: KVCacheBlock) -> None:
         prev_block = target.prev_free_block
         assert prev_block is not None
         for block in blocks:
@@ -519,7 +531,26 @@ class FreeKVCacheBlockQueue:
         target.prev_free_block = prev_block
         self.num_free_blocks += len(blocks)
 
+    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
+        """Insert blocks ahead of unpinned and cached blocks in FIFO order.
+
+        Kept under this name for compatibility with existing callers.
+        """
+        if not blocks:
+            return
+        target = self._unpinned_head or self._cached_head or self.fake_free_list_tail
+        self._insert_before(blocks, target)
+
+    def insert_unpinned(self, blocks: list[KVCacheBlock]) -> None:
+        """Insert unpinned blocks ahead of cached blocks in FIFO order."""
+        if not blocks:
+            return
+        self._insert_before(blocks, self._cached_head or self.fake_free_list_tail)
+        if self._unpinned_head is None:
+            self._unpinned_head = blocks[0]
+
     def reset_cached_head(self) -> None:
+        self._unpinned_head = None
         self._cached_head = None
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:

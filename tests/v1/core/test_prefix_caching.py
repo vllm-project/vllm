@@ -2091,6 +2091,76 @@ def test_hisparse_finished_copies_do_not_evict_older_prefix():
     assert num_computed == 3 * HISPARSE_BLOCK_SIZE
 
 
+def test_hisparse_running_unpinned_copies_do_not_evict_older_prefix():
+    """Running requests' unpinned copies are reclaimed before cached prefixes."""
+    num_tokens = 4 * HISPARSE_BLOCK_SIZE
+    # 5 warmed prompts: 20 indexer blocks + 20 copies fit in 40 usable blocks.
+    manager = make_hisparse_kv_cache_manager(41, 64, enable_caching=True)
+    prompts = [list(range(i * 1000, i * 1000 + num_tokens)) for i in range(5)]
+    for i, tokens in enumerate(prompts):
+        req = make_request(f"warm_{i}", tokens, HISPARSE_BLOCK_SIZE, sha256)
+        assert _allocate_scheduled(manager, req, num_tokens) is not None
+        _publish_hisparse_pages(manager)
+        manager.free(req)
+
+    # Replay P4..P1 concurrently: their unpinned copies must evict before P0.
+    for idx in (4, 3, 2, 1):
+        base = 90000 + idx * 100
+        tokens = prompts[idx] + list(range(base, base + HISPARSE_BLOCK_SIZE))
+        req = make_request(f"replay_{idx}", tokens, HISPARSE_BLOCK_SIZE, sha256)
+        computed, num_computed, _ = manager.get_computed_blocks(req)
+        assert num_computed == num_tokens
+        assert _allocate_scheduled(
+            manager,
+            req,
+            HISPARSE_BLOCK_SIZE,
+            new_computed_blocks=computed,
+            num_new_computed_tokens=num_computed,
+        )
+
+    probe = make_request("probe_0", prompts[0], HISPARSE_BLOCK_SIZE, sha256)
+    _, num_computed, _ = manager.get_computed_blocks(probe)
+    assert num_computed == 3 * HISPARSE_BLOCK_SIZE
+
+
+def test_hisparse_unpin_blocks_tiering_and_uncached_count():
+    """Unpinned blocks evict after deprioritized blocks and stop uncached counting."""
+    pool = BlockPool(num_gpu_blocks=5, enable_caching=True, hash_block_size=16)
+    uncached, deprio, unpinned, cached = pool.get_new_blocks(4)
+    pool.free_blocks([uncached])
+    cached.set_block_hash(make_block_hash_with_group_id(BlockHash(b"c"), 0))
+    pool.free_blocks([cached])
+    pool.unpin_blocks([unpinned], lambda _: None)
+    pool.unpin_blocks([deprio], lambda _: None)
+    pool.deprioritize_blocks([deprio])
+
+    assert pool.get_num_uncached_free_blocks(4) == 2
+    assert pool.get_new_blocks(4) == [uncached, deprio, unpinned, cached]
+
+
+def test_hisparse_evicting_unpinned_page_demotes_orphan_sibling():
+    """Evicting one block of a 2-group unpinned page demotes its orphan sibling."""
+    manager = make_hisparse_kv_cache_manager(
+        32, 16, enable_caching=True, num_device_groups=2
+    )
+    coordinator = get_hisparse_coordinator(manager)
+    num_tokens = 4 * HISPARSE_BLOCK_SIZE
+    req = make_request("req", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, req, num_tokens) is not None
+    _publish_hisparse_pages(manager)
+    for hot in coordinator.hot_managers:
+        hot.request_hot_buffer(req.request_id)
+        hot.allocate_new_blocks(req.request_id, num_tokens, num_tokens)
+    coordinator.update_residency(req.request_id)
+
+    pool = manager.block_pool
+    pool.get_new_blocks(pool.get_num_uncached_free_blocks(pool.num_gpu_blocks))
+    assert pool.get_num_uncached_free_blocks(4) == 0
+
+    pool.get_new_blocks(1)
+    assert pool.get_num_uncached_free_blocks(4) == 1
+
+
 @pytest.mark.parametrize(
     "status,expected_cached_pages",
     [
