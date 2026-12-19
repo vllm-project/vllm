@@ -13,15 +13,15 @@ from vllm.models.mistral.common.layer_pattern import parse_hybrid_layer_pattern
 logger = init_logger(__name__)
 
 
-class MistralLarge5Config(PreTrainedConfig):
-    """PreTrainedConfig subclass for Mistral Large 5 with per-layer MoE lookup.
+class Mistral5Config(PreTrainedConfig):
+    """PreTrainedConfig subclass for Mistral 5 with per-layer MoE lookup.
 
-    ML5 interleaves dense, no-FFN, and MoE blocks across the trunk, so
+    Mistral 5 interleaves dense, no-FFN, and MoE blocks across the trunk, so
     `first_k_dense_replace` alone cannot identify which layers are MoE for
     `ModelConfig.get_total_num_moe_layers` / EPLB accounting.
     """
 
-    model_type = "mistral_large5"
+    model_type = "mistral5"
 
     def is_moe_layer(self, layer_idx: int) -> bool:
         ffn_types = getattr(self, "ffn_layer_types", None)
@@ -37,11 +37,11 @@ def adapt_config_dict(
     config_dict = _remap_general_mistral_args(config_dict)
     config_dict = _remap_mistral_sliding_window(config_dict)
 
-    is_mistral_large_5 = bool(config_dict.get("hybrid_layer_pattern")) and bool(
+    is_mistral5 = bool(config_dict.get("hybrid_layer_pattern")) and bool(
         config_dict.get("gdp")
     )
 
-    if bool(config_dict.get("quantization")) and not is_mistral_large_5:
+    if bool(config_dict.get("quantization")) and not is_mistral5:
         config_dict = _remap_mistral_quantization_args(config_dict)
 
     is_mla = bool(config_dict.get("qk_nope_head_dim"))
@@ -50,16 +50,16 @@ def adapt_config_dict(
 
     is_moe = bool(config_dict.get("moe"))
     is_mistral_large_3 = (
-        not is_mistral_large_5
+        not is_mistral5
         and is_moe
         and (config_dict["moe"].get("num_shared_experts") or 0) > 0
     )
     is_dsa = bool(config_dict.get("dsa"))
     if config_dict.get("model_type") == "mamba":
         config_dict["architectures"] = ["Mamba2ForCausalLM"]
-    elif is_mistral_large_5:
-        config_dict = _remap_mistral_large5_args(config_dict)
-        config_dict["architectures"] = ["MistralLarge5ForCausalLM"]
+    elif is_mistral5:
+        config_dict = _remap_mistral5_args(config_dict)
+        config_dict["architectures"] = ["Mistral5ForCausalLM"]
     elif is_dsa:
         assert is_mla and is_mistral_large_3, "Mistral DSA requires MLA + MoE."
         config_dict = _remap_moe_args(config_dict)
@@ -124,8 +124,8 @@ def adapt_config_dict(
         config_dict.setdefault(k, v)
 
     config_cls: type[PreTrainedConfig] = (
-        MistralLarge5Config
-        if is_mistral_large_5 and not is_vision and not is_audio
+        Mistral5Config
+        if is_mistral5 and not is_vision and not is_audio
         else PreTrainedConfig
     )
     config = config_cls.from_dict(config_dict)
@@ -136,10 +136,10 @@ def adapt_config_dict(
 
 
 def _remap_mistral_vision_args(config: dict) -> dict:
-    is_ml5 = config.get("architectures") == ["MistralLarge5ForCausalLM"]
+    is_mistral5 = config.get("architectures") == ["Mistral5ForCausalLM"]
     if config.get("multimodal"):
         multimodal = config.pop("multimodal")
-        if is_ml5 and "vision_encoder_args" in multimodal:
+        if is_mistral5 and "vision_encoder_args" in multimodal:
             vision_config = dict(multimodal["vision_encoder_args"])
             for old_name, new_name in (
                 ("use_mlp_bias", "adapter_bias"),
@@ -152,7 +152,7 @@ def _remap_mistral_vision_args(config: dict) -> dict:
                     vision_config[new_name] = multimodal[old_name]
                 elif old_name in vision_config:
                     vision_config[new_name] = vision_config.pop(old_name)
-            # Pixtral's VisionEncoderArgs requires these; ML5 stores the image
+            # Pixtral's VisionEncoderArgs requires these; Mistral 5 stores the image
             # size cap as `max_image_size` and the token id next to the encoder.
             vision_config.setdefault("image_size", vision_config["max_image_size"])
             vision_config.setdefault("image_token_id", multimodal["image_token_id"])
@@ -164,12 +164,12 @@ def _remap_mistral_vision_args(config: dict) -> dict:
     quant_config = config.get("quantization_config")
     head_dtype = config.get("head_dtype")
     arch = (
-        "MistralLarge5ForConditionalGeneration"
-        if is_ml5
+        "Mistral5ForConditionalGeneration"
+        if is_mistral5
         else "PixtralForConditionalGeneration"
     )
     text_config_cls: type[PreTrainedConfig] = (
-        MistralLarge5Config if is_ml5 else PreTrainedConfig
+        Mistral5Config if is_mistral5 else PreTrainedConfig
     )
     config = {
         "model_type": "pixtral",
@@ -411,7 +411,7 @@ def _remap_mistral_mla_args(config: dict) -> dict:
     return config
 
 
-def _expand_ml5_layer_pattern(values: list[str], target_len: int) -> list[str]:
+def _expand_mistral5_layer_pattern(values: list[str], target_len: int) -> list[str]:
     if len(values) == target_len:
         return list(values)
     if len(values) == 1:
@@ -421,9 +421,9 @@ def _expand_ml5_layer_pattern(values: list[str], target_len: int) -> list[str]:
     raise ValueError(f"Cannot expand pattern of length {len(values)} to {target_len}")
 
 
-def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
-    """Map Mistral Large 5 params.json fields into vLLM-native config fields."""
-    # Consolidated ML5 checkpoints store BF16 weights alongside FP32 scales and
+def _remap_mistral5_args(config: dict[str, Any]) -> dict[str, Any]:
+    """Map Mistral 5 params.json fields into vLLM-native config fields."""
+    # Consolidated Mistral 5 checkpoints store BF16 weights alongside FP32 scales and
     # router biases, causing generic safetensors dtype inference to pick FP32.
     if config.get("dtype") in (torch.float32, "float32"):
         config["dtype"] = "bfloat16"
@@ -432,15 +432,15 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
     quantization = config.pop("quantization", None)
     if (config.get("converted") or {}).get("PackMxfp4RoutedExperts"):
         config["quantization_config"] = {
-            "quant_method": "mistral_large5",
+            "quant_method": "mistral5",
             "mxfp8_linears": bool(quantization),
         }
     elif quantization:
         raise ValueError(
-            "Quantized MistralLarge5 checkpoints need packed MXFP4 routed experts."
+            "Quantized Mistral5 checkpoints need packed MXFP4 routed experts."
         )
 
-    # ML5 params.json states its context as `max_seq_len` and has no
+    # Mistral 5 params.json states its context as `max_seq_len` and has no
     # `max_position_embeddings`, which the generic remap defaults to 128000:
     # serving the checkpoint's length then needs VLLM_ALLOW_LONG_MAX_MODEL_LEN.
     config["max_position_embeddings"] = max(
@@ -460,9 +460,7 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
         ("moe.expert_latent_rms_norm", moe.pop("expert_latent_rms_norm"), True),
     ):
         if value != required:
-            raise ValueError(
-                f"MistralLarge5 expects {name}={required!r}, got {value!r}."
-            )
+            raise ValueError(f"Mistral5 expects {name}={required!r}, got {value!r}.")
 
     config["hidden_act"] = "clamped_relu2"
     config["activation_tanh_clamp_scale"] = float(
@@ -495,7 +493,7 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
         or decay["activation"] != "softplus"
     ):
         raise ValueError(
-            "MistralLarge5 GDP requires n_qk_heads == n_v_heads, "
+            "Mistral5 GDP requires n_qk_heads == n_v_heads, "
             f"output_gate='mamba2', and softplus decay, got {gdp}."
         )
     config["linear_attention_type"] = "gdp"
@@ -553,7 +551,7 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
         config["index_kv_dtype"] = "fp8" if config["dsa_fp8_indexer"] else "bf16"
         sharing_str = dsa.get("sharing")
         if sharing_str is not None:
-            sublayer_sharing = _expand_ml5_layer_pattern(
+            sublayer_sharing = _expand_mistral5_layer_pattern(
                 sharing_str.split(","), len(pattern)
             )
             block_sharing = [
@@ -576,10 +574,10 @@ def _remap_mistral_large5_args(config: dict[str, Any]) -> dict[str, Any]:
     if isinstance(mtp, dict) and mtp:
         if mtp.get("index_share_for_mtp_iteration", False):
             raise NotImplementedError(
-                "Mistral Large 5 MTP does not support index_share_for_mtp_iteration"
+                "Mistral 5 MTP does not support index_share_for_mtp_iteration"
             )
         config["mtp_config"] = mtp
-    config["model_type"] = "mistral_large5"
+    config["model_type"] = "mistral5"
     return config
 
 
@@ -783,17 +781,17 @@ def get_mistral_large_4_dspark_config(
     return config
 
 
-def get_mistral_large_5_mtp_config(text_config: Any) -> Any:
-    """Build the draft HF config for a Mistral Large 5 sequential MTP head."""
+def get_mistral5_mtp_config(text_config: Any) -> Any:
+    """Build the draft HF config for a Mistral 5 sequential MTP head."""
     mtp = getattr(text_config, "mtp_config", None) or {}
     if not mtp or mtp.get("dspark") is not None:
         raise ValueError(
-            "Mistral Large 5 MTP requires a sequential `mtp` block in params.json"
+            "Mistral 5 MTP requires a sequential `mtp` block in params.json"
         )
     norm_strategy = str(mtp.get("norm_strategy", "eagle"))
     if norm_strategy not in ("eagle", "megatron"):
         raise NotImplementedError(
-            f"Mistral Large 5 MTP does not support norm_strategy={norm_strategy!r}"
+            f"Mistral 5 MTP does not support norm_strategy={norm_strategy!r}"
         )
     n_layers = int(mtp["n_layers"])
     depth = int(mtp["depth"])
@@ -820,10 +818,10 @@ def get_mistral_large_5_mtp_config(text_config: Any) -> Any:
             delattr(config, inherited_field)
 
     updates: dict[str, Any] = {
-        "model_type": "mistral_large5_mtp",
-        "architectures": ["MistralLarge5MTP"],
+        "model_type": "mistral5_mtp",
+        "architectures": ["Mistral5MTP"],
         "num_hidden_layers": n_layers,
-        # MistralLarge5MTP is a single shared sequential MTP module repeated
+        # Mistral5MTP is a single shared sequential MTP module repeated
         # num_speculative_tokens times; n_predict=1 keeps vLLM on the single-
         # module sequential MTP path instead of MultiModuleMTPSpeculator.
         "n_predict": 1,

@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Sequence-parallel wide-residual execution with fused SM100 GEMM+ReduceScatter (ML5).
+"""Mistral 5 sequence-parallel wide residual with fused SM100 GEMM+ReduceScatter.
 
 On SM100-family GPUs with TP in {2, 4, 8, 16}, steps of at least
-`SP_RESIDUAL_MIN_TOKENS` tokens keep ML5's wide residual streams sharded across
+`SP_RESIDUAL_MIN_TOKENS` tokens keep Mistral 5's wide residual streams sharded across
 TP ranks (`ceil(T / tp)` rows per rank):
 - wide-residual read, RMSNorm, and write run on local rows only;
 - each sublayer input (mixer, FFN, MoE shortcut, final readout) is all-gathered
@@ -88,7 +88,7 @@ __all__ = [
 ]
 
 _active_sp: ContextVar["SPResidual | None"] = ContextVar(
-    "mistral_large5_active_sp_residual", default=None
+    "mistral5_active_sp_residual", default=None
 )
 
 
