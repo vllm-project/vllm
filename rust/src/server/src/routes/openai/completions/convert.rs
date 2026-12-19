@@ -6,7 +6,8 @@ use std::num::NonZeroU32;
 use thiserror_ext::AsReport as _;
 use vllm_chat::ChatRequestProcessor;
 use vllm_text::{
-    BeamSearchParams, Prompt, SamplingParams, TextDecodeOptions, TextRequest, TextRequestProcessor,
+    BeamSearchParams, Prompt, PromptEcho, SamplingParams, TextDecodeOptions, TextRequest,
+    TextRequestProcessor,
 };
 
 use super::types::CompletionRequest;
@@ -52,7 +53,7 @@ pub(super) struct PreparedPrompt {
     /// Lowered text request for the shared `vllm-text` facade.
     pub text_request: TextRequest,
     /// Prompt text that should be echoed back northbound when `echo=true`.
-    pub echo: Option<String>,
+    pub echo: Option<PromptEcho>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -291,13 +292,12 @@ fn render_completion_suffix(
         .collect()
 }
 
-/// Return the prompt text to echo.
 fn completion_echo_text(
     request: &mut TextRequest,
     echo: bool,
     return_token_ids: bool,
     processor: &TextRequestProcessor,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<PromptEcho>, ApiError> {
     if !echo {
         return Ok(None);
     }
@@ -305,19 +305,24 @@ fn completion_echo_text(
     // With `return_token_ids` the prompt goes back as `prompt_token_ids` and is
     // left out of `text`, whether the caller sent text or token IDs.
     if return_token_ids {
-        return Ok(Some(String::new()));
+        return Ok(Some(PromptEcho::default()));
     }
 
-    match &request.prompt {
-        Prompt::Text(prompt) => return Ok(Some(prompt.clone())),
-        Prompt::TokenIds(_) => {}
+    if let Prompt::Text(text) = &request.prompt {
+        let Some(truncation) = request.prompt_truncation.take() else {
+            return Ok(Some(text.as_str().into()));
+        };
+        let (ids, echo) = processor
+            .tokenize_for_echo(text, request.add_special_tokens, truncation)
+            .map_err(|error| text_request_error("failed to prepare the echoed prompt", error))?;
+        request.prompt = Prompt::TokenIds(ids);
+        return Ok(Some(echo));
     }
-    // Truncation decides which prompt tokens the engine receives, so apply it
-    // now and echo the text of the tokens that remain, like Python's renderer.
-    let token_ids = processor
+
+    let ids = processor
         .tokenize_in_place(request)
         .map_err(|error| text_request_error("failed to prepare the echoed prompt", error))?;
-    processor.tokenizer().decode(token_ids, false).map(Some).map_err(|error| {
+    let text = processor.tokenizer().decode(ids, false).map_err(|error| {
         ApiError::invalid_request(
             format!(
                 "Failed to decode token-ID prompt for echo: {}",
@@ -325,7 +330,11 @@ fn completion_echo_text(
             ),
             Some("prompt"),
         )
-    })
+    })?;
+    Ok(Some(PromptEcho {
+        text,
+        ..Default::default()
+    }))
 }
 
 #[cfg(test)]
@@ -361,7 +370,7 @@ mod tests {
 
         /// The echoed text of a single-prompt request.
         fn echo(&self) -> Option<String> {
-            self.single_prompt().echo.clone()
+            self.single_prompt().echo.as_ref().map(|echo| echo.text.clone())
         }
 
         fn single_prompt(&self) -> &super::PreparedPrompt {

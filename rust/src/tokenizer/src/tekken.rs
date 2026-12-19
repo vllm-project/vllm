@@ -42,6 +42,13 @@ impl Tokenizer for TekkenTokenizer {
             .map_err(|error| backend!("encoding failed: {error}"))
     }
 
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<u32>)> {
+        let ids = self.encode(text, true)?;
+        let mut mask = vec![0; ids.len()];
+        mask[0] = 1;
+        Ok((ids, mask))
+    }
+
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let policy = if skip_special_tokens {
             tekken::SpecialTokenPolicy::Ignore
