@@ -81,6 +81,8 @@ def post_load(model, draft: bool) -> None:
             why = "the shared expert is fused into the routed experts"
         elif experts.swiglu_limit not in (0.0, 10.0):
             why = f"SwiGLU limit {experts.swiglu_limit}"
+        elif experts.quant != "a8w4":
+            why = f"{experts.quant} activations (fused_ep8 runs a8w4)"
         else:
             why = None
             layers.append(experts)

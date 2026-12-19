@@ -72,8 +72,9 @@ route and amd-kernels entry.
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
 
-`fused_ep8` needs EP size 8 and the unfused shared expert; above 1024 rows per
-rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
+`fused_ep8` needs EP size 8, the unfused shared expert and MXFP8 activations
+(it is off with `--quantization-config.moe.activation mxfp4`); above 1024 rows
+per rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
 
 ## Configuration keys
