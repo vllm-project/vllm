@@ -16,6 +16,7 @@ from vllm.config.kernel import KernelConfig
 from vllm.model_executor.kernels.linear import (
     AiterFlyDSLMxfp8LinearKernel,
     AiterTritonMxfp8LinearKernel,
+    B12xMxfp8LinearKernel,
     EmulationMxfp8LinearKernel,
     FlashInferCutedslMxfp8LinearKernel,
     FlashInferCutlassMxfp8LinearKernel,
@@ -61,13 +62,14 @@ _SELECTION_CASES = [
     (100, (130, 256), FlashInferCutedslMxfp8LinearKernel),
     (103, (128, 128), FlashInferCutedslMxfp8LinearKernel),
     (103, (130, 256), FlashInferCutedslMxfp8LinearKernel),
-    (120, (128, 128), FlashInferCutlassMxfp8LinearKernel),
-    (120, (130, 256), MarlinMxfp8LinearKernel),
-    (121, (128, 128), FlashInferCutlassMxfp8LinearKernel),
-    (121, (130, 256), MarlinMxfp8LinearKernel),
+    *[
+        (capability, shape, B12xMxfp8LinearKernel)
+        for capability in (120, 121)
+        for shape in [(128, 128), (130, 256), *_MARLIN_ONLY_SHAPES]
+    ],
     *[
         (capability, shape, MarlinMxfp8LinearKernel)
-        for capability in (100, 103, 120, 121)
+        for capability in (100, 103)
         for shape in _MARLIN_ONLY_SHAPES
     ],
 ]
@@ -101,7 +103,7 @@ def test_marlin_mxfp8_rejects_unsupported_shape(weight_shape):
 def _patch_cuda_platform(capability: int):
     """Patch the platform so kernel selection runs as on a CUDA GPU with the
     given compute capability. The FlashInfer and Marlin kernels report as
-    supported, CuTe-DSL only on SM100/103."""
+    supported, CuTe-DSL only on SM100/103 and b12x only on SM12x."""
     with (
         patch("vllm.model_executor.kernels.linear.current_platform") as platform,
         patch(
@@ -125,6 +127,11 @@ def _patch_cuda_platform(capability: int):
         ),
         patch.object(
             MarlinMxfp8LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        patch.object(
+            B12xMxfp8LinearKernel,
+            "is_supported",
+            return_value=(capability in (120, 121), None),
         ),
     ):
         platform._enum = PlatformEnum.CUDA
