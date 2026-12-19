@@ -76,6 +76,11 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
     group_size: ClassVar[int]
     """Input channels per scale; -1 for one scale per output channel."""
     zero_points: ClassVar[bool]
+    source: ParallelLMHead | None = None
+    """For a drafter's copy: the head it is derived from, which computes
+    batches of more than `max_rows` rows, where the kernel leaves its fast
+    path."""
+    max_rows: int | None = None
     n_align: ClassVar[int] = 1
     """Required divisor of the vocab shard (output rows)."""
     k_align: ClassVar[int] = 1
@@ -253,6 +258,8 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
     def apply(
         self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
+        if self.max_rows is not None and x.shape[0] > self.max_rows:
+            return self.source.quant_method.apply(self.source, x, bias)
         assert self.kernel is not None
         return self.kernel.apply_weights(layer, x, bias)
 
@@ -337,6 +344,11 @@ def quantized_lm_head_copy(
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
     _SOURCES[head] = (lm_head, quantization)
+    method = head.quant_method
+    if isinstance(method, OnlineLMHeadMethodBase):
+        max_rows = method.kernel_cls.max_fast_rows(method.mp_config)
+        if max_rows is not None:
+            method.source, method.max_rows = lm_head, max_rows
     logger.info(
         "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
         head.output_size_per_partition,
