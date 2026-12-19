@@ -911,6 +911,9 @@ class EngineCore:
         # Tear down distributed state initialized in this EngineCore process
         # before it exits and release cached memory.
         cleanup_dist_env_and_memory()
+        from vllm.utils.network_utils import release_all_open_ports
+
+        release_all_open_ports()
         logger.debug_once("[shutdown] EngineCore: local resource teardown complete")
 
     def profile(

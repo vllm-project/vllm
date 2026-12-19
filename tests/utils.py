@@ -1407,10 +1407,9 @@ def init_test_distributed_environment(
     )
     from vllm.platforms import current_platform
 
-    # get_open_port() closes its probe socket before the ranks bind, leaving
-    # the port unreserved, so use a file store as the executors do. This
-    # runs in every Ray worker, so the path must come from the shared token
-    # rather than a per-call uuid4(), or each rank would get its own file.
+    # File store, as the executors do. This runs in every Ray worker, so the
+    # path must come from the shared token rather than a per-call uuid4(),
+    # or each rank would get its own file.
     distributed_init_method = f"file://{_test_rendezvous_path(distributed_init_port)}"
     backend = current_platform.dist_backend
 
