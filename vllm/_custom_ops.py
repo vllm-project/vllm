@@ -3062,6 +3062,7 @@ def fused_gdn_decode_post_conv_mtp(
     norm_eps: float = 1e-5,
     output_gate_activation: str = "silu",
     enable_pdl: bool = False,
+    defer_spec_state: bool = False,
 ) -> torch.Tensor:
     """When enable_pdl=True (SM90+), state and metadata may load before waiting
     on the predecessor writing mixed_qkv."""
@@ -3084,6 +3085,7 @@ def fused_gdn_decode_post_conv_mtp(
         norm_eps,
         output_gate_activation,
         enable_pdl,
+        defer_spec_state,
     )
     return out
 
