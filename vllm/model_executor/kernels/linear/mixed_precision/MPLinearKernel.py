@@ -58,9 +58,7 @@ class MPLinearKernel(LinearKernel[MPLinearLayerConfig]):
 
     @classmethod
     def max_fast_rows(cls, c: MPLinearLayerConfig) -> int | None:
-        """The most activation rows this kernel serves on its fast decode path,
-        or None if it has no such cutoff. A caller that also holds the layer's
-        unquantized weight can run that instead above this many rows."""
+        """The most activation rows served on the fast decode path, if any."""
         return None
 
     def __init__(
