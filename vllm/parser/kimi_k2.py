@@ -15,7 +15,9 @@ call id. The function name is the final component before `:N`.
 
 from __future__ import annotations
 
+import enum
 import functools
+import json
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -29,6 +31,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
+from vllm.tool_parsers.utils import extract_types_from_schema, find_tool_properties
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -47,6 +50,161 @@ TOOL_CALL_END = "<|tool_call_end|>"
 TOOL_ARG_START = "<|tool_call_argument_begin|>"
 
 _TOOL_ID_RE = re.compile(r"(?P<id>.+:\d+)")
+
+
+_NULL_STRING = '"null"'
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_PARTIAL_ESCAPE_RE = re.compile(r"\\(u[0-9a-fA-F]{0,3})?$")
+
+
+def _decode_unless_quote(match: re.Match[str]) -> str:
+    char = chr(int(match[1], 16))
+    return match[0] if char == '"' else char
+
+
+def _lowered_without_unicode_escapes(raw_value: str) -> str:
+    complete = _PARTIAL_ESCAPE_RE.sub("", raw_value)
+    return _UNICODE_ESCAPE_RE.sub(_decode_unless_quote, complete).lower()
+
+
+def _is_utf8_encodable(text: str) -> bool:
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_unchanged_by_coercion(first_char: str, schema: dict) -> bool:
+    if first_char == '"':
+        return set(extract_types_from_schema(schema)) == {"string"}
+    if first_char == "[":
+        return not isinstance(schema.get("items"), dict)
+    if first_char == "{":
+        return not isinstance(schema.get("properties"), dict)
+    return False
+
+
+class _ValuePhase(enum.Enum):
+    KEY = enum.auto()
+    BEFORE_VALUE = enum.auto()
+    VALUE = enum.auto()
+
+
+class _ArgTypeRewriter:
+    def __init__(self, properties: dict) -> None:
+        self._properties = properties
+        self._depth = 0
+        self._in_string = False
+        self._escaped = False
+        self._string: list[str] = []
+        self._key: str | None = None
+        self._phase = _ValuePhase.KEY
+        self._held_schema: dict | None = None
+        self._is_nullable_string = False
+        self._pending: list[str] = []
+
+    def feed(self, text: str) -> str:
+        if not self._properties:
+            return text
+        return "".join(self._feed_char(char) for char in text)
+
+    def flush(self) -> str:
+        return self._take_pending()
+
+    def _take_pending(self) -> str:
+        pending = "".join(self._pending)
+        self._pending.clear()
+        self._held_schema = None
+        return pending
+
+    def _feed_char(self, char: str) -> str:
+        if self._phase is _ValuePhase.BEFORE_VALUE and not char.isspace():
+            self._start_value(char)
+        released = ""
+        at_top_level = self._depth == 1 and not self._in_string
+        if self._phase is _ValuePhase.VALUE and at_top_level and char in ",}":
+            released = self._end_value()
+        self._track_structure(char)
+        if self._held_schema is None:
+            return released + char
+        self._pending.append(char)
+        if self._is_nullable_string:
+            released += self._release_unless_null()
+        return released
+
+    def _start_value(self, first_char: str) -> None:
+        self._phase = _ValuePhase.VALUE
+        self._is_nullable_string = False
+        schema = self._properties.get(self._key)
+        if not isinstance(schema, dict) or _is_unchanged_by_coercion(
+            first_char, schema
+        ):
+            return
+        if first_char == '"':
+            types = set(extract_types_from_schema(schema))
+            self._is_nullable_string = types == {"string", "null"}
+        self._held_schema = schema
+
+    def _release_unless_null(self) -> str:
+        lowered = _lowered_without_unicode_escapes("".join(self._pending))
+        if not _NULL_STRING.startswith(lowered):
+            self._is_nullable_string = False
+            return self._take_pending()
+        if lowered == _NULL_STRING:
+            self._is_nullable_string = False
+        return ""
+
+    def _end_value(self) -> str:
+        self._phase = _ValuePhase.KEY
+        schema = self._held_schema
+        if schema is None:
+            return ""
+        raw = self._take_pending()
+        value = raw.rstrip()
+        trailing_space = raw[len(value) :]
+        try:
+            coerced, changed = ParserEngine._coerce_value(json.loads(value), schema)
+            if changed:
+                rewritten = json.dumps(coerced, ensure_ascii=False)
+                if _is_utf8_encodable(rewritten):
+                    value = rewritten
+        except (ValueError, RecursionError):
+            pass
+        return value + trailing_space
+
+    def _track_structure(self, char: str) -> None:
+        if self._in_string:
+            self._track_string(char)
+        elif char == '"':
+            self._in_string = True
+            self._string = [char]
+        elif char in "{[":
+            self._depth += 1
+        elif char in "}]":
+            self._depth -= 1
+        elif char == ":" and self._depth == 1 and self._phase is _ValuePhase.KEY:
+            self._phase = _ValuePhase.BEFORE_VALUE
+
+    def _track_string(self, char: str) -> None:
+        at_key = self._depth == 1 and self._phase is _ValuePhase.KEY
+        if at_key:
+            self._string.append(char)
+        if self._escaped:
+            self._escaped = False
+        elif char == "\\":
+            self._escaped = True
+        elif char == '"':
+            self._in_string = False
+            if at_key:
+                self._key = self._decode_key("".join(self._string))
+
+    @staticmethod
+    def _decode_key(raw_key: str) -> str | None:
+        try:
+            return json.loads(raw_key, strict=False)
+        except ValueError:
+            return None
 
 
 @functools.cache
@@ -171,10 +329,31 @@ class KimiK2Parser(ParserEngine):
         )
         super().__init__(tokenizer, tools, **kwargs)
 
+        self._arg_rewriters: dict[int, _ArgTypeRewriter] = {}
         vocab = self.vocab
         self._start_token_id = vocab.get(THINK_START)
         self._end_token_id = vocab.get(THINK_END)
         self._tool_section_start_token_id = vocab.get(TOOL_SECTION_START)
+
+    def _reset(self, initial_state: ParserState | None = None) -> None:
+        super()._reset(initial_state)
+        self._arg_rewriters = {}
+
+    def _new_rewriter(self, func_name: str) -> _ArgTypeRewriter:
+        return _ArgTypeRewriter(find_tool_properties(self._tools, func_name) or {})
+
+    def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
+        if idx not in self._arg_rewriters:
+            self._arg_rewriters[idx] = self._new_rewriter(self._tool_slots[idx].name)
+        return self._arg_rewriters[idx].feed(raw_delta) or None
+
+    def _flush_arg_converter(self, idx: int) -> str | None:
+        rewriter = self._arg_rewriters.get(idx)
+        return (rewriter.flush() or None) if rewriter else None
+
+    def _fix_arg_types(self, args_json: str, func_name: str) -> str:
+        rewriter = self._new_rewriter(func_name)
+        return rewriter.feed(args_json) + rewriter.flush()
 
     @staticmethod
     def _extract_tool_id_and_name(header: str | None) -> tuple[str | None, str | None]:
@@ -226,11 +405,13 @@ class KimiK2Parser(ParserEngine):
             and not name_sent_before
             and 0 <= idx < len(self._tool_slots)
             and self._tool_slots[idx].name_sent
+            and self._emit_arg_deltas
+            and (arguments := self._compute_arg_delta(idx, event.value))
         ):
             deltas.append(
                 DeltaToolCall(
                     index=idx,
-                    function=DeltaFunctionCall(arguments=event.value),
+                    function=DeltaFunctionCall(arguments=arguments),
                 )
             )
 
