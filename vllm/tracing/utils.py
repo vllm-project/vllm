@@ -30,6 +30,9 @@ class SpanAttributes:
     # Custom attributes added until they are standardized
     GEN_AI_REQUEST_ID = "gen_ai.request.id"
     GEN_AI_REQUEST_N = "gen_ai.request.n"
+    # Times the request was preempted. Each preemption's requeue wait and
+    # recompute fall inside the prefill or decode latency.
+    GEN_AI_REQUEST_NUM_PREEMPTIONS = "gen_ai.request.num_preemptions"
     GEN_AI_USAGE_NUM_SEQUENCES = "gen_ai.usage.num_sequences"
     GEN_AI_LATENCY_TIME_IN_QUEUE = "gen_ai.latency.time_in_queue"
     GEN_AI_LATENCY_TIME_TO_FIRST_TOKEN = "gen_ai.latency.time_to_first_token"

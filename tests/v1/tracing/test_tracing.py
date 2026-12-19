@@ -8,7 +8,16 @@ from opentelemetry.sdk.environment_variables import OTEL_EXPORTER_OTLP_TRACES_IN
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.platforms import current_platform
-from vllm.tracing import SpanAttributes
+from vllm.tracing import SpanAttributes, init_tracer
+from vllm.v1.engine import (
+    EngineCoreEvent,
+    EngineCoreEventType,
+    EngineCoreOutput,
+    EngineCoreRequest,
+    FinishReason,
+)
+from vllm.v1.engine.output_processor import OutputProcessor
+from vllm.v1.metrics.stats import IterationStats
 
 # Import shared fixtures from the tracing conftest
 from tests.tracing.conftest import (  # noqa: F401
@@ -89,6 +98,7 @@ def test_traces(
                 == sampling_params.max_tokens
             )
             assert attributes.get(SpanAttributes.GEN_AI_REQUEST_N) == sampling_params.n
+            assert attributes.get(SpanAttributes.GEN_AI_REQUEST_NUM_PREEMPTIONS) == 0
             assert attributes.get(SpanAttributes.GEN_AI_USAGE_PROMPT_TOKENS) == len(
                 outputs[0].prompt_token_ids
             )
@@ -106,3 +116,75 @@ def test_traces(
                 shutdown_timeout = 60.0 if current_platform.is_rocm() else 5.0
                 llm.llm_engine.engine_core.shutdown(timeout=shutdown_timeout)
             cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize("num_preemptions", [0, 2])
+def test_llm_request_span_num_preemptions(
+    monkeypatch: pytest.MonkeyPatch,
+    trace_service: FakeTraceService,
+    num_preemptions: int,
+):
+    """A preempted request's prefill or decode latency includes its requeue
+    wait and recompute, so the span carries the preemption count. Feeds engine
+    core outputs to the output processor; no engine or GPU."""
+    monkeypatch.setenv(OTEL_EXPORTER_OTLP_TRACES_INSECURE, "true")
+    init_tracer("vllm.llm_engine", FAKE_TRACE_SERVER_ADDRESS)
+    output_processor = OutputProcessor(
+        tokenizer=None, collect_stats=True, tracing_enabled=True
+    )
+    request = EngineCoreRequest(
+        request_id=f"request-{num_preemptions}",
+        external_req_id=f"external-{num_preemptions}",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=None,
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        arrival_time=time.time(),
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    output_processor.add_request(request, None)
+
+    # First token after one schedule; last token after num_preemptions
+    # preemptions, each followed by a reschedule.
+    first = EngineCoreOutput(
+        request.request_id,
+        [7],
+        events=[
+            EngineCoreEvent.new_event(EngineCoreEventType.QUEUED, 1.0),
+            EngineCoreEvent.new_event(EngineCoreEventType.SCHEDULED, 2.0),
+        ],
+    )
+    last = EngineCoreOutput(
+        request.request_id,
+        [8],
+        finish_reason=FinishReason.LENGTH,
+        events=[
+            EngineCoreEvent.new_event(EngineCoreEventType.PREEMPTED, 3.0),
+            EngineCoreEvent.new_event(EngineCoreEventType.SCHEDULED, 4.0),
+        ]
+        * num_preemptions,
+    )
+    output_processor.process_outputs([first], 2.5, IterationStats())
+    output_processor.process_outputs([last], 5.0, IterationStats())
+
+    deadline = time.time() + 15
+    spans = []
+    while time.time() < deadline:
+        spans = [
+            s
+            for s in trace_service.get_all_spans()
+            if s["name"] == "llm_request"
+            and s["attributes"].get(SpanAttributes.GEN_AI_REQUEST_ID)
+            == request.external_req_id
+        ]
+        if spans:
+            break
+        time.sleep(0.5)
+
+    assert len(spans) == 1
+    assert (
+        spans[0]["attributes"].get(SpanAttributes.GEN_AI_REQUEST_NUM_PREEMPTIONS)
+        == num_preemptions
+    )
