@@ -10,15 +10,11 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
-from vllm.model_executor.models.interfaces import (
-    SupportsEncoderCudaGraph,
-    supports_encoder_cudagraph,
-)
 from vllm.tasks import GenerationTask
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+from vllm.v1.worker.encoder_cudagraph import create_encoder_cudagraph_manager
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -70,20 +66,8 @@ class ModelState(ABC):
 
         self.supports_mm_inputs = encoder_cache is not None
         if encoder_cache is not None:
-            enable_encoder_cuda_graph = (
-                not self.model_config.enforce_eager
-                and vllm_config.compilation_config.cudagraph_mm_encoder
-                and supports_encoder_cudagraph(model)
-            )
-            cudagraph_manager = (
-                EncoderCudaGraphManager(
-                    vllm_config=vllm_config,
-                    device=device,
-                    dtype=self.dtype,
-                    model=cast(SupportsEncoderCudaGraph, model),
-                )
-                if enable_encoder_cuda_graph
-                else None
+            cudagraph_manager = create_encoder_cudagraph_manager(
+                vllm_config, device, self.dtype, model
             )
 
             self.encoder_cache = encoder_cache

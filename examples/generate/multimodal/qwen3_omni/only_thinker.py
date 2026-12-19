@@ -148,6 +148,9 @@ def main(args):
     model_name = args.model
     query_result = query_map[args.query_type]()
 
+    compilation_config = (
+        {"cudagraph_mm_encoder": True} if args.enable_vit_cuda_graph else None
+    )
     llm = LLM(
         model=model_name,
         max_model_len=args.max_model_len,
@@ -156,6 +159,7 @@ def main(args):
         seed=args.seed,
         tensor_parallel_size=args.tensor_parallel_size,
         gpu_memory_utilization=args.gpu_memory_utilization,
+        compilation_config=compilation_config,
     )
 
     # We set temperature to 0.2 so that outputs can be different
@@ -212,6 +216,11 @@ def parse_args():
         type=int,
         default=12800,
         help="Maximum model context length.",
+    )
+    parser.add_argument(
+        "--enable-vit-cuda-graph",
+        action="store_true",
+        help="Enable encoder CUDA graph capture and replay for audio/vision towers.",
     )
 
     return parser.parse_args()
