@@ -479,7 +479,15 @@ def _copy_and_restore_kernel_tensors(layer: torch.nn.Module, info: LayerReloadin
     non_persistent = info.kernel_non_persistent_buffers
     loaded_tensor_names = {name for name, _ in info.loaded_weights}
     for name, param in parameters.items():
-        param.data.copy_(getattr(layer, name))
+        processed = getattr(layer, name)
+        if param.numel() == 0 and processed.numel() > 0:
+            # Emptied after this layer's processing by a module that derives
+            # its own tensors from it (AMX MLA packs `kv_b_proj`). Nothing
+            # reads the empty storage, so take the new values for that
+            # module's post-load hook, which releases them again.
+            param.data = processed.data
+        else:
+            param.data.copy_(processed)
     for name, buffer in buffers.items():
         if name not in layer._buffers:
             continue
