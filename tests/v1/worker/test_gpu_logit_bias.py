@@ -43,6 +43,15 @@ def _params(structured: bool) -> SamplingParams:
     )
 
 
+def _params_with_allowed(allowed_token_ids: list[int] | None) -> SamplingParams:
+    """min_tokens + allowed_token_ids, no structured output."""
+    return SamplingParams(
+        min_tokens=MIN_TOKENS,
+        stop_token_ids=[STOP_TOKEN],
+        allowed_token_ids=allowed_token_ids,
+    )
+
+
 def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     """Logits as a terminal grammar leaves them: every token masked but one."""
     logits = torch.full((num_rows, VOCAB_SIZE), -float("inf"), device=DEVICE)
@@ -50,7 +59,7 @@ def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     return logits
 
 
-def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
+def _apply_params(logits: torch.Tensor, params: list[SamplingParams]) -> torch.Tensor:
     """Run the fused bias kernel with one logits row per request."""
     req_states = RequestState(
         max_num_reqs=4,
@@ -64,11 +73,11 @@ def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
     req_states.prompt_len.np[:] = PROMPT_LEN
 
     state = LogitBiasState(None, LogitsProcRequestState.from_request_state(req_states))
-    for req_idx, is_structured in enumerate(structured):
-        state.add_request(req_idx, _params(is_structured))
+    for req_idx, sp in enumerate(params):
+        state.add_request(req_idx, sp)
     state.apply_staged_writes()
 
-    num_reqs = len(structured)
+    num_reqs = len(params)
     idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=DEVICE)
     state.apply(
         logits,
@@ -83,6 +92,10 @@ def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
         ),
     )
     return logits.cpu()
+
+
+def _apply(logits: torch.Tensor, structured: list[bool]) -> torch.Tensor:
+    return _apply_params(logits, [_params(is_structured) for is_structured in structured])
 
 
 def test_v2_min_tokens_restores_stop_token_when_row_would_be_empty():
@@ -112,6 +125,42 @@ def test_v2_min_tokens_mixed_batch_gates_restore_per_request():
     """CHECK_ALL_MASKED_ROWS is a batch-wide constexpr, so a mixed batch must
     still consult the per-request flag."""
     out = _apply(_only_stop_token_left(2), structured=[True, False])
+
+    assert out[0, STOP_TOKEN] == 1.0
+    assert torch.isneginf(out[1]).all()
+
+
+def test_v2_min_tokens_restores_allowed_stop_token():
+    """#73238: when the only allowed token is also a stop token that
+    min_tokens suppresses, the row would be all -inf and argmax would emit
+    token 0. The allowed stop token must be restored instead."""
+    out = _apply_params(
+        _only_stop_token_left(1), [_params_with_allowed([STOP_TOKEN])]
+    )
+    assert out[0, STOP_TOKEN] == 1.0
+
+
+def test_v2_min_tokens_keeps_masking_when_allowlist_has_no_stop_token():
+    """The restore trigger is precise: if the allowlist does not overlap a
+    stop token, min_tokens keeps suppressing and the row stays all -inf
+    rather than weakening the min_tokens constraint."""
+    out = _apply_params(
+        _only_stop_token_left(1), [_params_with_allowed([OTHER_TOKEN])]
+    )
+    assert torch.isneginf(out).all()
+
+
+def test_v2_min_tokens_allowed_restore_gated_per_request_in_mixed_batch():
+    """A mixed batch: one request's allowlist overlaps a stop token (restore),
+    the other's does not (keep masking). The batch-wide constexpr must still
+    consult the per-request flag."""
+    out = _apply_params(
+        _only_stop_token_left(2),
+        [
+            _params_with_allowed([STOP_TOKEN]),
+            _params_with_allowed([OTHER_TOKEN]),
+        ],
+    )
 
     assert out[0, STOP_TOKEN] == 1.0
     assert torch.isneginf(out[1]).all()

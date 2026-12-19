@@ -99,6 +99,15 @@ def _min_tokens_params(structured: bool) -> SamplingParams:
     )
 
 
+def _allowed_params(allowed_token_ids: list[int] | None) -> SamplingParams:
+    """min_tokens + allowed_token_ids, no structured output."""
+    return SamplingParams(
+        min_tokens=MIN_TOKENS,
+        stop_token_ids=[STOP_TOKEN],
+        allowed_token_ids=allowed_token_ids,
+    )
+
+
 def _only_stop_token_left(num_rows: int) -> torch.Tensor:
     logits = torch.full((num_rows, VOCAB_SIZE), -float("inf"))
     logits[:, STOP_TOKEN] = 1.0
@@ -160,6 +169,32 @@ def test_cpu_min_tokens_restores_only_structured_rows_in_mixed_batch() -> None:
     actual = _apply(
         _only_stop_token_left(2),
         [_min_tokens_params(True), _min_tokens_params(False)],
+    )
+
+    assert actual[0, STOP_TOKEN] == 1.0
+    assert torch.isneginf(actual[1]).all()
+
+
+def test_cpu_min_tokens_restores_allowed_stop_token() -> None:
+    """#73238: when the only allowed token is also a stop token that
+    min_tokens suppresses, the row would be all -inf and argmax would emit
+    token 0. The allowed stop token must be restored instead."""
+    actual = _apply(_only_stop_token_left(1), [_allowed_params([STOP_TOKEN])])
+    assert actual[0, STOP_TOKEN] == 1.0
+
+
+def test_cpu_min_tokens_keeps_masking_when_allowlist_has_no_stop_token() -> None:
+    """The restore trigger is precise: if the allowlist does not overlap a
+    stop token, min_tokens keeps suppressing and the row stays all -inf
+    rather than weakening the min_tokens constraint."""
+    actual = _apply(_only_stop_token_left(1), [_allowed_params([OTHER_TOKEN])])
+    assert torch.isneginf(actual).all()
+
+
+def test_cpu_min_tokens_allowed_restore_gated_per_request_in_mixed_batch() -> None:
+    actual = _apply(
+        _only_stop_token_left(2),
+        [_allowed_params([STOP_TOKEN]), _allowed_params([OTHER_TOKEN])],
     )
 
     assert actual[0, STOP_TOKEN] == 1.0
