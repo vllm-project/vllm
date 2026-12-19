@@ -456,6 +456,103 @@ def test_default_endpoints_do_not_collide_across_dp_ranks():
     assert kv_ports.isdisjoint(ec_ports)
 
 
+def test_event_endpoints_too_close_across_dp_ranks_raise():
+    """Pub/replay ports closer than the local DP size must fail at config time.
+
+    Each rank shifts both ports by its rank, so with 5557/5558 and 2 ranks on
+    one host, rank 1's publish port lands on rank 0's replay port and the
+    engine dies with "Address already in use" instead of a clear error.
+    """
+    from vllm.config import VllmConfig
+    from vllm.config.ec_events import ECEventsConfig
+    from vllm.config.kv_events import KVEventsConfig
+    from vllm.config.parallel import ParallelConfig
+
+    parallel_config = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        distributed_executor_backend="mp",
+    )
+    with pytest.raises(ValueError, match="collides with"):
+        VllmConfig(
+            parallel_config=parallel_config,
+            kv_events_config=KVEventsConfig(
+                enable_kv_cache_events=True,
+                endpoint="tcp://*:5557",
+                replay_endpoint="tcp://*:5558",
+            ),
+        )
+    with pytest.raises(ValueError, match="collides with"):
+        VllmConfig(
+            parallel_config=parallel_config,
+            ec_events_config=ECEventsConfig(
+                enable_ec_cache_events=True,
+                endpoint="tcp://*:6558",
+                replay_endpoint="tcp://*:6559",
+            ),
+        )
+
+
+def test_event_endpoints_far_enough_across_dp_ranks_pass():
+    """Ports at least the local DP size apart, or one rank per host, are fine."""
+    from vllm.config import VllmConfig
+    from vllm.config.kv_events import KVEventsConfig
+    from vllm.config.parallel import ParallelConfig
+
+    two_ranks = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=2,
+        distributed_executor_backend="mp",
+    )
+    # Gap equals the local DP size: the shifted port blocks just touch.
+    VllmConfig(
+        parallel_config=two_ranks,
+        kv_events_config=KVEventsConfig(
+            enable_kv_cache_events=True,
+            endpoint="tcp://*:5557",
+            replay_endpoint="tcp://*:5559",
+        ),
+    )
+    # One rank per host: only identical ports could collide.
+    one_rank = ParallelConfig(
+        data_parallel_size=2,
+        data_parallel_size_local=1,
+        distributed_executor_backend="mp",
+    )
+    VllmConfig(
+        parallel_config=one_rank,
+        kv_events_config=KVEventsConfig(
+            enable_kv_cache_events=True,
+            endpoint="tcp://*:5557",
+            replay_endpoint="tcp://*:5558",
+        ),
+    )
+    # No replay endpoint, port 0 (OS-assigned), and inproc have no clash.
+    VllmConfig(
+        parallel_config=two_ranks,
+        kv_events_config=KVEventsConfig(
+            enable_kv_cache_events=True,
+            endpoint="tcp://*:5557",
+        ),
+    )
+    VllmConfig(
+        parallel_config=two_ranks,
+        kv_events_config=KVEventsConfig(
+            enable_kv_cache_events=True,
+            endpoint="tcp://*:0",
+            replay_endpoint="tcp://*:0",
+        ),
+    )
+    VllmConfig(
+        parallel_config=two_ranks,
+        kv_events_config=KVEventsConfig(
+            enable_kv_cache_events=True,
+            endpoint="inproc://cache",
+            replay_endpoint="inproc://replay",
+        ),
+    )
+
+
 def test_kv_and_ec_event_streams_run_together_across_dp_ranks(random_port):
     """Every DP rank of both streams binds its own port and decodes its own
     batch type, with no cross-talk between the two streams."""
