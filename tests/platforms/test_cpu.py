@@ -222,3 +222,24 @@ def test_cpu_conv_state_layout_selection(
 
     CpuPlatform.check_and_update_config(config)
     assert os.environ.get(layout_env) == expected_layout
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_space", "expected_bytes"),
+    [("0", None), ("1", 1 << 30)],
+)
+def test_cpu_kv_cache_space_zero_does_not_override(
+    monkeypatch: pytest.MonkeyPatch,
+    kv_cache_space: str,
+    expected_bytes: int | None,
+) -> None:
+    """VLLM_CPU_KVCACHE_SPACE=0 means 'do not override' the KV cache size, so
+    it must not plant an explicit 0-byte budget."""
+    monkeypatch.setenv("VLLM_CPU_KVCACHE_SPACE", kv_cache_space)
+    monkeypatch.setattr("torch.cpu._is_avx512_bf16_supported", lambda: False)
+    cache_config = CacheConfig()
+    config = _cpu_config(cache_config, model_type="qwen3_5", resolved_dtype="float32")
+
+    CpuPlatform.check_and_update_config(config)
+
+    assert cache_config.kv_cache_memory_bytes == expected_bytes
