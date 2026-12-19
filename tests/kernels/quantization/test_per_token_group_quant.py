@@ -80,6 +80,39 @@ def test_per_token_group_quant_fp8(
     assert torch.allclose(scale, ref_s, atol=0.01, rtol=0.01)
 
 
+@pytest.mark.parametrize("column_major", [False, True])
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(89),
+    reason="Requires CUDA with native E4M3 support.",
+)
+def test_per_token_group_quant_fp8_strided_rounds_to_nearest_even(
+    column_major: bool,
+    scale_ue8m0: bool,
+):
+    # Each group has an amax of 448, so the E4M3 scale is exactly 1.
+    group_size = 128
+    x = torch.full((2, group_size), 448.0, dtype=torch.float32)
+    x[:, :4] = torch.tensor([3.125, 3.1259, -3.125, -3.1259])
+    expected_bytes = x.to(torch.float8_e4m3fn).view(torch.uint8)
+
+    # Keep the elements of each group contiguous, with a gap between rows.
+    padded = torch.empty((2, 2 * group_size), device="cuda", dtype=x.dtype)
+    strided = padded[:, :group_size]
+    strided.copy_(x)
+    actual, scales = fp8_utils.per_token_group_quant_fp8(
+        strided,
+        group_size,
+        column_major_scales=column_major,
+        use_ue8m0=scale_ue8m0,
+    )
+
+    torch.testing.assert_close(scales, torch.ones_like(scales), atol=0, rtol=0)
+    torch.testing.assert_close(
+        actual.view(torch.uint8).cpu(), expected_bytes, atol=0, rtol=0
+    )
+
+
 def _misaligned_clone(x: torch.Tensor) -> torch.Tensor:
     """Contiguous copy of `x` whose `data_ptr` is not 16B aligned."""
     numel = x.numel()
