@@ -32,6 +32,9 @@ GET_META_MSG = b"get_meta_msg"
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
 # PUSH_REG_NOTIF_PREFIX + msgpack(registration_data).
 PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
+# Only sent to decoders advertising supports_push_abort. The non-UTF-8 byte
+# distinguishes an abort from a normal completion with a user-supplied ID.
+PUSH_ABORT_NOTIF_PREFIX = b"PUSH_ABORT:\xff"
 
 # Lease renewal notification, D worker -> P worker: HB_NOTIF_PREFIX + "req1,req2".
 HB_NOTIF_PREFIX = "HB:"
@@ -353,6 +356,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         # Push mode (P side): KV checksums of push_finished_blocks requests,
         # sent to D on the WRITE completion notif.
         self.push_finished_kv_checksums: dict[ReqId, bytes] = {}
+        # Push mode (P side): transfer_ids of P requests that ended without
+        # producing blocks to push (e.g. client abort during prefill), so the
+        # P writer immediately drops any stashed D registration.
+        self.push_aborted_transfer_ids: set[TransferId] = set()
 
     def _add_new_req(
         self,

@@ -91,6 +91,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # P-side: newly finished blocks (and their transfer_id) to ship to P
         # workers on next step.
         self._newly_finished_push_blocks: dict[ReqId, tuple[BlockIds, TransferId]] = {}
+        # P-side: transfer_ids of requests that finished without blocks to push
+        # (e.g. aborted during prefill) so P workers immediately drop any
+        # already-stashed D registrations.
+        self._aborted_push_transfer_ids: set[TransferId] = set()
 
         # Soft watchdog timeout (seconds) for D-side registrations that
         # never receive a push completion. Defaults to the existing
@@ -194,6 +198,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "request_id": request.request_id,
             "transfer_id": params["transfer_id"],
             "decode_engine_id": self.engine_id,
+            "supports_push_abort": True,
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
             "decode_tp_size": (self.vllm_config.parallel_config.tensor_parallel_size),
@@ -283,6 +288,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 logger.debug(
                     "Missing transfer_id, not pushing KV for %s", request.request_id
                 )
+        else:
+            aborted_transfer_id = get_transfer_id(params)
+            if aborted_transfer_id is not None:
+                self._aborted_push_transfer_ids.add(aborted_transfer_id)
         if transfer_id is None:
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
@@ -311,6 +320,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 block_ids,
                 transfer_id,
             )
+        else:
+            self._aborted_push_transfer_ids.add(transfer_id)
 
         return delay_free_blocks, dict(
             do_remote_prefill=True,
@@ -334,11 +345,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         meta = super().build_connector_meta(scheduler_output)
         assert isinstance(meta, NixlConnectorMetadata)
 
-        # Watchdog: any D-side registration whose deadline has passed without
-        # a corresponding push completion is treated as failed and cleaned up.
-        # The corresponding request is already tracked via _reqs_need_recv;
-        # the engine layer will eventually time it out via the lease, but we
-        # at least drop the stale registration so we don't keep retrying.
+        # Stop retrying expired registrations. Only the workers know when
+        # all producers have finished writing or reported an abort.
         now = time.perf_counter()
         # Deadlines are inserted in non-decreasing order (monotonic clock +
         # constant timeout, armed once per request), and dict insertion order
@@ -375,14 +383,23 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 scheduler_output.kv_checksums_to_send or {}
             )
 
+        if self._aborted_push_transfer_ids:
+            meta.push_aborted_transfer_ids = set(self._aborted_push_transfer_ids)
+            self._aborted_push_transfer_ids.clear()
+
         return meta
 
     def has_pending_push_work(self) -> bool:
         # Keep the engine main loop alive while we have:
         # - finished P blocks awaiting WRITE completion, or
         # - pending D registrations the worker has not yet shipped, or
+        # - aborted P transfer_ids awaiting eviction on P workers, or
         # - newly finished blocks not yet shipped to P workers.
-        return bool(self._finished_request_blocks or self._push_pending_registrations)
+        return bool(
+            self._finished_request_blocks
+            or self._push_pending_registrations
+            or self._aborted_push_transfer_ids
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Clean up finished request blocks after push completes."""
