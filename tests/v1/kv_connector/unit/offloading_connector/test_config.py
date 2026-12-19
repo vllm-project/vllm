@@ -36,6 +36,7 @@ from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     CircularBufferManager,
     HiSparseDeviceManager,
     MambaManager,
@@ -1204,6 +1205,9 @@ _SWA_SPEC = SlidingWindowManager.layer_config(
 _SWA_MLA_SPEC = SlidingWindowManager.layer_config(
     _mla_spec(head_size=576), sliding_window=128
 )
+_CHUNKED_LOCAL_SPEC = ChunkedLocalAttentionManager.layer_config(
+    _full_attention_spec(), attention_chunk_size=128
+)
 
 
 def _groups(*specs: KVCacheSpec | KVCacheLayerConfig) -> list[KVCacheGroup]:
@@ -1235,6 +1239,18 @@ def test_parallelism_agnostic_excluded(kv_cache_groups: list[KVCacheGroup]):
         pytest.param(_groups(_mla_spec(head_size=576)), True, id="mla-latent"),
         pytest.param(
             _groups(_full_attention_spec(), _SWA_SPEC), True, id="attention-hybrid"
+        ),
+        pytest.param(
+            _groups(_CHUNKED_LOCAL_SPEC),
+            True,
+            marks=pytest.mark.cpu_test,
+            id="chunked-local",
+        ),
+        pytest.param(
+            _groups(_CHUNKED_LOCAL_SPEC, _full_attention_spec()),
+            True,
+            marks=pytest.mark.cpu_test,
+            id="chunked-local-hybrid",
         ),
         pytest.param(_groups(_SWA_MLA_SPEC), False, id="swa-mla"),
         pytest.param(
@@ -1355,11 +1371,20 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
 
 
 @pytest.mark.parametrize(
-    "total_kv_heads,tp_size,canonical",
-    [(4, 2, True), (1, 4, True), (2, 4, True), (1, 4, False)],
-    ids=["sharded", "fully-replicated", "partially-replicated", "noncanonical"],
+    "total_kv_heads,tp_size,canonical,chunked_local",
+    [
+        pytest.param(4, 2, True, False, id="sharded"),
+        pytest.param(1, 4, True, False, id="fully-replicated"),
+        pytest.param(2, 4, True, False, id="partially-replicated"),
+        pytest.param(1, 4, False, False, id="noncanonical"),
+        pytest.param(
+            1, 2, True, True, marks=pytest.mark.cpu_test, id="chunked-local-replicated"
+        ),
+    ],
 )
-def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, canonical):
+def test_canonical_gqa_file_size_matches_across_tp(
+    total_kv_heads, tp_size, canonical, chunked_local
+):
     """A shared file namespace must not grow when TP replicates KV heads."""
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
@@ -1370,22 +1395,31 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
     get_kv_heads.return_value = total_kv_heads
     config.cache_config.kv_cache_layout = "LBNHC"
     config.parallel_config.distributed_executor_backend = "mp"
+    # Use a page larger than the platform alignment for the TP2 replica case.
+    block_size = 64 if chunked_local else 16
+    config.cache_config.block_size = block_size
     cache_spec = AttentionSpec(
-        block_size=16,
+        block_size=block_size,
         num_kv_heads=max(1, total_kv_heads // tp_size),
         head_size=128,
         dtype=torch.float16,
     )
+    layer_spec = (
+        ChunkedLocalAttentionManager.layer_config(cache_spec, attention_chunk_size=128)
+        if chunked_local
+        else cache_spec
+    )
     kv_config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
+        kv_cache_groups=[make_kv_cache_group(["layer"], layer_spec)],
     )
     off_config = build_offloading_config(config, as_single_stage(kv_config))
     off = TieringOffloadingSpec(off_config)
     replicas = max(1, tp_size // total_kv_heads) if canonical else 1
     assert off_config.canonical_kv_replicas == replicas
-    expected_bytes = 8192 * (
+    bytes_per_head = cache_spec.page_size_bytes // cache_spec.num_kv_heads
+    expected_bytes = bytes_per_head * (
         total_kv_heads if canonical else max(total_kv_heads, tp_size)
     )
     expected_bytes = round_up(expected_bytes, off.BLOCK_SIZE_ALIGNMENT)
