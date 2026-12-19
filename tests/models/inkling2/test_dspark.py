@@ -24,7 +24,7 @@ if not (
     or (_is_rocm and is_supported_rocm_arch())
 ):
     pytest.skip(
-        "Inkling2 requires Hopper, Blackwell, gfx942, gfx950 or RDNA4",
+        "Inkling2 requires Hopper, Blackwell or a supported ROCm GPU",
         allow_module_level=True,
     )
 
