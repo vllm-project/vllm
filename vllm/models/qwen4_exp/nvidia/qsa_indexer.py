@@ -93,9 +93,13 @@ def _supports_fused_pre_indexer(
 
 
 def supports_qsa_prefill_tp(tp_size: int) -> bool:
-    return current_platform.is_cuda() and (
-        (tp_size == 4 and current_platform.is_device_capability(89))
-        or (tp_size in (4, 8) and current_platform.is_device_capability(90))
+    return (
+        current_platform.is_cuda()
+        and tp_size in (4, 8)
+        and (
+            current_platform.is_device_capability(89)
+            or current_platform.is_device_capability(90)
+        )
     )
 
 
