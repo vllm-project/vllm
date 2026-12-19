@@ -188,11 +188,11 @@ def test_deferred_task_ip_is_per_task_under_overwrite():
     task_a = _write_task(
         "tA", "10.0.0.1", multi_pod_hosts=["10.0.0.1"], remote_dp_size_local=1
     )
-    writer._deferred_tasks.append(task_a)
+    writer._deferred_tasks["tA"] = [task_a]
     writer._process_deferred_tasks()
 
     assert alloc["tA"].completion_remote_ip == "10.0.0.1"
-    assert writer._deferred_tasks == []
+    assert writer._deferred_tasks == {}
 
 
 def test_two_requests_resolve_distinct_hosts():
@@ -620,11 +620,11 @@ def test_deferred_write_timeout_fails_transfer_on_every_decode_rank(
         remote_dp_size=4,
     )
     task.enqueue_time = time.perf_counter() - 2 * writer._defer_timeout
-    writer._deferred_tasks.append(task)
+    writer._deferred_tasks["tA"] = [task]
 
     writer._process_deferred_tasks()
 
-    assert writer._deferred_tasks == []
+    assert writer._deferred_tasks == {}
     assert [ack.transfer_id for ack in wrapper.done_req_ids] == ["tA"]
     # Global DP ranks 0-3, two per pod: the owning rank is unknown.
     assert sent == [
@@ -666,7 +666,7 @@ def test_deferred_write_timeout_notifies_every_fanout_target(
         tp_mapping=MLA_FANOUT,
     )
     task.enqueue_time = time.perf_counter() - 2 * writer._defer_timeout
-    writer._deferred_tasks.append(task)
+    writer._deferred_tasks["tA"] = [task]
 
     writer._process_deferred_tasks()
 
@@ -1118,15 +1118,43 @@ def test_release_of_a_transfer_with_scheduled_writes_leaves_no_writer_state(
     writer.seal_pending_transfers()
     if not queued:
         _run_write_worker(writer)
-        assert len(writer._deferred_tasks) == 2
+        assert len(writer._deferred_tasks["tA"]) == 2
 
     wrapper._handle_structured_message({"type": "release", "transfer_id": "tA"})
+    writer._next_defer_sweep = 0.0
     _run_write_worker(writer)
 
-    assert writer._deferred_tasks == []
+    assert writer._deferred_tasks == {}
     assert "tA" not in writer._scheduled_writes
     assert "tA" not in writer._scheduled_layers
     assert "tA" not in writer._sealed_writes
+
+
+def test_allocation_after_the_ready_check_wakes_the_deferred_task(producer_role):
+    wrapper = _real_wrapper()
+    writer = make_moriio_writer(
+        SimpleNamespace(moriio_wrapper=wrapper, world_size=1, pp_size=1)
+    )
+    assert writer.schedule_write(_write_task("tA", "10.0.0.1"))
+    is_remote_ready = writer._is_remote_ready
+
+    def allocation_lands_after_the_check(task: WriteTask) -> bool:
+        ready = is_remote_ready(task)
+        wrapper._handle_remote_blocks_message(
+            {"transfer_id": "tA", "block_notify_list": [7]}
+        )
+        return ready
+
+    executed: list[WriteTask] = []
+    vars(writer).update(
+        _is_remote_ready=allocation_lands_after_the_check,
+        _execute_write_task=executed.append,
+        _next_defer_sweep=float("inf"),
+    )
+    _run_write_worker(writer)
+
+    assert [task.transfer_id for task in executed] == ["tA"]
+    assert writer._deferred_tasks == {}
 
 
 def test_write_that_fails_after_a_release_leaves_no_writer_state(producer_role):
