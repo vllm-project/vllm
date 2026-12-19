@@ -10,9 +10,26 @@ from tests.tool_parsers.common_tests import (
     ToolParserTestConfig,
     ToolParserTests,
 )
-from tests.tool_parsers.utils import run_tool_extraction_streaming
+from tests.tool_parsers.utils import (
+    run_tool_extraction,
+    run_tool_extraction_streaming,
+)
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+    FunctionDefinition,
+)
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.internlm2_tool_parser import Internlm2ToolParser
+
+# The shared suite asserts that the calls in its model outputs are extracted, so
+# the parser has to know those tools; an unregistered name is text, not a call.
+INTERNLM2_TEST_TOOLS = [
+    ChatCompletionToolsParam(
+        function=FunctionDefinition(name=name, parameters={"type": "object"})
+    )
+    for name in ("get_weather", "test_function", "refresh")
+]
 
 
 class TestInternLM2ToolParser(ToolParserTests):
@@ -33,6 +50,12 @@ class TestInternLM2ToolParser(ToolParserTests):
             default_tokenizer, "get_vocab", MagicMock(return_value=tokenizer_vocab)
         )
         return default_tokenizer
+
+    @pytest.fixture
+    def tool_parser(
+        self, test_config: ToolParserTestConfig, tokenizer: TokenizerLike
+    ) -> Internlm2ToolParser:
+        return Internlm2ToolParser(tokenizer, INTERNLM2_TEST_TOOLS)
 
     @pytest.fixture
     def test_config(self) -> ToolParserTestConfig:
@@ -118,12 +141,6 @@ class TestInternLM2ToolParser(ToolParserTests):
                     "content instead of None - streaming/non-streaming inconsistency"
                 ),
             },
-            xfail_nonstreaming={
-                "test_malformed_input": (
-                    "InternLM2 parser raises JSONDecodeError on malformed JSON "
-                    "instead of gracefully handling it"
-                ),
-            },
         )
 
 
@@ -197,3 +214,84 @@ def test_streaming_arguments_match_final_arguments(
     streamed = reconstructor.tool_calls[0].function.arguments
     streamed += parser.get_remaining_unstreamed_args()
     assert streamed == '{"location": "Beijing", "days": 3}'
+
+
+TRUNCATED_TOOL_CALL_OUTPUT = (
+    "Let me check.<|action_start|><|plugin|>\n"
+    '{"name": "get_weather", "parameters": {"ci'
+)
+
+
+def test_truncated_tool_call_returns_text(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """A call cut off by max_tokens must not raise: the output comes back as
+    content with no tool calls, so the response keeps finish_reason length."""
+    parser = Internlm2ToolParser(default_tokenizer, INTERNLM2_TEST_TOOLS)
+    request = ChatCompletionRequest(messages=[], model="test-model")
+
+    result = parser.extract_tool_calls(TRUNCATED_TOOL_CALL_OUTPUT, request)
+
+    assert not result.tools_called
+    assert result.tool_calls == []
+    assert result.content == TRUNCATED_TOOL_CALL_OUTPUT
+
+
+def test_truncated_tool_call_keeps_the_text_streaming_also_keeps(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """Streaming and non-streaming both keep the text before the cut call."""
+    parser = Internlm2ToolParser(default_tokenizer, INTERNLM2_TEST_TOOLS)
+    request = ChatCompletionRequest(messages=[], model="test-model")
+
+    streamed_content, streamed_calls = run_tool_extraction(
+        parser, TRUNCATED_TOOL_CALL_OUTPUT, request, streaming=True
+    )
+    content, tool_calls = run_tool_extraction(
+        parser, TRUNCATED_TOOL_CALL_OUTPUT, request, streaming=False
+    )
+
+    assert streamed_content == "Let me check."
+    assert content is not None
+    assert content.startswith(streamed_content)
+    assert tool_calls == []
+    # Streaming reports the call it managed to read, non-streaming cannot.
+    assert [call.function.name for call in streamed_calls] == ["get_weather"]
+
+
+def test_complete_tool_call_still_parses(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """The truncation fallback must not swallow calls that parse cleanly."""
+    parser = Internlm2ToolParser(default_tokenizer, INTERNLM2_TEST_TOOLS)
+    request = ChatCompletionRequest(messages=[], model="test-model")
+    output = (
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Tokyo"}}<|action_end|>'
+    )
+
+    result = parser.extract_tool_calls(output, request)
+
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].function.name == "get_weather"
+    assert json.loads(result.tool_calls[0].function.arguments) == {"city": "Tokyo"}
+
+
+def test_call_without_registered_tools_returns_text(
+    default_tokenizer: TokenizerLike,
+) -> None:
+    """With no tools registered the call is text, not a tool call."""
+    parser = Internlm2ToolParser(default_tokenizer)
+    request = ChatCompletionRequest(messages=[], model="test-model")
+    output = (
+        "Checking the weather."
+        '<|action_start|><|plugin|>{"name": "get_weather", '
+        '"parameters": {"city": "Tokyo"}}<|action_end|>'
+    )
+
+    result = parser.extract_tool_calls(output, request)
+
+    assert not result.tools_called
+    assert result.tool_calls == []
+    assert result.content == "Checking the weather."
