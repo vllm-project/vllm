@@ -155,22 +155,22 @@ def test_pipeline_cache_relay_matches_direct_insert(
     ],
 )
 @pytest.mark.parametrize(
-    "cache_dtype,kv_mxfp8",
+    "model,cache_dtype,kv_mxfp8",
     [
-        (torch.uint8, False),
-        (torch.uint8, True),
-        (torch.bfloat16, False),
-        (torch.float8_e4m3fn, False),
-    ],
+        (model, dtype, False)
+        for model in ("deepseek_v4", "deepseek_v41")
+        for dtype in (torch.uint8, torch.bfloat16, torch.float8_e4m3fn)
+    ]
+    + [("deepseek_v41", torch.uint8, True)],
 )
 @pytest.mark.parametrize("num_tokens", [1, 17, 1023, 1024])
 @pytest.mark.parametrize("use_graph", [False, True])
 def test_dspark_context_kv_matches_query_insert(
-    platform, cache_dtype, kv_mxfp8, num_tokens, use_graph
+    platform, model, cache_dtype, kv_mxfp8, num_tokens, use_graph
 ):
     """KV-only insertion must preserve every cache byte, including graph replay."""
     _insert_context_kv = importlib.import_module(
-        f"vllm.models.deepseek_v41.{platform}.dspark"
+        f"vllm.models.{model}.{platform}.dspark"
     )._insert_context_kv
 
     torch.manual_seed(42)
