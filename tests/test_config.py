@@ -1589,6 +1589,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
     model_config = SimpleNamespace(
         model=model,
         architectures=[architecture],
+        using_transformers_backend=lambda: False,
         runner_type="generate",
         is_moe=True,
         is_hybrid=False,
@@ -1660,7 +1661,9 @@ def test_breakable_cudagraph_platform_default(
         )
     default_breakable_cudagraph_architectures.cache_clear()
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architectures=[architecture]),
+        model_config=SimpleNamespace(
+            architectures=[architecture], using_transformers_backend=lambda: False
+        ),
         compilation_config=CompilationConfig(),
     )
     config._uses_breakable_cudagraph_by_default = lambda: (
@@ -1724,6 +1727,7 @@ def test_batch_invariant_breakable_cudagraph(
     config = object.__new__(VllmConfig)
     config.model_config = SimpleNamespace(
         architectures=["Qwen3ForCausalLM"],
+        using_transformers_backend=lambda: False,
         enforce_eager=case == "eager",
         dtype=torch.float16 if case == "fp16" else torch.bfloat16,
         quantization={
@@ -1756,7 +1760,9 @@ def test_batch_invariant_breakable_cudagraph(
 
 def _breakable_resolution_stub(architecture: str):
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architectures=[architecture]),
+        model_config=SimpleNamespace(
+            architectures=[architecture], using_transformers_backend=lambda: False
+        ),
         compilation_config=CompilationConfig(),
     )
     config._uses_breakable_cudagraph_by_default = lambda: (

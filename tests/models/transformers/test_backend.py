@@ -4,6 +4,7 @@
 
 import ast
 import contextlib
+import json
 import os
 import tempfile
 from collections import Counter
@@ -1035,6 +1036,20 @@ def test_attention_scale_rejects_unresolvable_expression():
 
     with pytest.raises(ValueError, match="Cannot resolve attention scaling expression"):
         fuser.scale(Attention())
+
+
+def test_backend_for_natively_implemented_model(monkeypatch, tmp_path):
+    """The backend gets Transformers' config class and is compiled like any other
+    backend model, not with the native model's breakable CUDA graphs."""
+    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    config = build_model("ergo").config
+    config_dict = config.to_dict() | {"architectures": ["ErgoForCausalLM"]}
+    (tmp_path / "config.json").write_text(json.dumps(config_dict))
+
+    model_config = ModelConfig(str(tmp_path), model_impl="transformers")
+    assert type(model_config.hf_config) is type(config)
+    vllm_config = VllmConfig(model_config=model_config)
+    assert not vllm_config.compilation_config.use_breakable_cudagraph
 
 
 class _ImageOnlyMRoPEModel:
