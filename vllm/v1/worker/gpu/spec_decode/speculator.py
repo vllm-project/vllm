@@ -85,6 +85,10 @@ class BaseSpeculator(ABC):
 
     num_query_per_req: int = 1
     supports_mm_inputs: bool = False
+    # Whether the drafter embeds the prompt's input ids itself, so the target's
+    # multimodal embeddings must be merged into them. Drafters whose context
+    # is the target's hidden states (DFlash) never embed the prompt.
+    draft_embeds_prompt: bool = True
     # Draft logits for probabilistic rejection sampling, or None for
     # greedy-draft verification and for speculators without a draft model.
     draft_logits: DraftLogitsCache | None = None
@@ -324,7 +328,7 @@ class DraftModelSpeculator(BaseSpeculator):
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)
         self.supports_mm_inputs = target_supports_mm and draft_supports_mm
-        if target_supports_mm and not draft_supports_mm:
+        if target_supports_mm and not draft_supports_mm and self.draft_embeds_prompt:
             logger.warning_once(
                 "Draft model %s does not support external multimodal embeddings. "
                 "Embeddings from the target model will not be passed to the "

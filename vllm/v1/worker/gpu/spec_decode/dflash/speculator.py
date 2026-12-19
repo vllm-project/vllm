@@ -45,6 +45,10 @@ class DFlashSpeculator(DraftModelSpeculator):
     # load_draft_model.
     shared_head_dtype: torch.dtype | None = None
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    # The draft context is the target's hidden states; embed_input_ids only
+    # sees the bonus and mask query tokens, so there are no prompt embeddings
+    # to merge the target's multimodal embeddings into.
+    draft_embeds_prompt = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         parallel_config = vllm_config.parallel_config
@@ -89,9 +93,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
-
-        # Multimodal inputs not currently supported.
-        self.supports_mm_inputs = False
 
         # Fill-in: bonus + N mask queries; anchor-first: N queries, the anchor
         # predicting the first draft token. See _prepare_dflash_inputs_kernel.
