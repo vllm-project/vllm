@@ -147,6 +147,12 @@ def _is_kda_layer(
     )
 
 
+def _get_kda_head_dim(config: PreTrainedConfig) -> int:
+    # The native Transformers config keeps the KDA width in linear_head_dim and
+    # reuses head_dim for the MLA rotary width.
+    return getattr(config, "linear_head_dim", None) or config.head_dim
+
+
 def _get_kda_state_shape_for_config(
     vllm_config: VllmConfig,
 ) -> tuple[tuple[int, int], tuple[int, int, int]]:
@@ -159,7 +165,7 @@ def _get_kda_state_shape_for_config(
     shapes = MambaStateShapeCalculator.kda_state_shape(
         vllm_config.parallel_config.tensor_parallel_size,
         config.num_attention_heads,
-        config.head_dim,
+        _get_kda_head_dim(config),
         conv_kernel_size=config.short_conv_kernel_size,
         num_spec=num_spec,
     )
@@ -692,7 +698,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
         self.hidden_size = config.hidden_size
-        self.head_dim = config.head_dim
+        self.head_dim = _get_kda_head_dim(config)
         self.num_heads = config.num_attention_heads
         self.local_num_heads = self.num_heads // self.tp_size
         self.conv_size = config.short_conv_kernel_size
