@@ -135,7 +135,9 @@ def load_endpoint_plugins(
     """
     from importlib.metadata import entry_points
 
-    from vllm.plugins.endpoint_plugins.interface import validate_endpoint_plugin_hooks
+    from vllm.plugins.endpoint_plugins.interface import (
+        filter_and_validate_endpoint_plugin,
+    )
 
     # `plugins_to_load` loads none of them without `VLLM_PLUGINS`; say why.
     if envs.VLLM_PLUGINS is None:
@@ -159,20 +161,8 @@ def load_endpoint_plugins(
             logger.exception("Failed to instantiate endpoint plugin %s", name)
             continue
 
-        required_tasks = plugin.required_tasks
-        if required_tasks is not None and (
-            supported_tasks is None or not set(required_tasks) & set(supported_tasks)
-        ):
-            logger.info(
-                "Skipping endpoint plugin %s: requires one of tasks %s, "
-                "server supports %s",
-                name,
-                required_tasks,
-                supported_tasks,
-            )
+        if not filter_and_validate_endpoint_plugin(plugin, name, supported_tasks):
             continue
-
-        validate_endpoint_plugin_hooks(plugin)
         logger.info("Loaded endpoint plugin %s", name)
         endpoint_plugins.append(plugin)
 
