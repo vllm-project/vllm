@@ -1905,15 +1905,15 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             self.norm = MiniMAXGemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
             self.norm = PPMissingLayer()
-        self.akr_arnorm = False
-        if akr_config.on("norm"):
-            self._plan_akr_arnorm(vllm_config)
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
         self._mono: MonoDecode | None = None
         if vllm_config.kernel_config.monokernel:
             self._init_monokernel(vllm_config)
+        self.akr_arnorm = False
+        if akr_config.on("norm"):
+            self._plan_akr_arnorm(vllm_config)
 
         # MiniMax-M3.1 TP4 glue paths (glue/): None where they do not apply, and
         # off while amd_kernels routes run (they own the same MoE half)
@@ -1986,6 +1986,21 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         reason = akr_arnorm.unsupported_reason(vllm_config)
         if reason is None and self.specialized_decode_config is not None:
             reason = "the specialized decode owns the layers"
+        if reason is None:
+            for layer in layers:
+                if not akr_gemm.is_akr_layer(layer.self_attn.qkv_proj):
+                    reason = f"layer {layer.layer_id} qkv is not on amd_kernels"
+                    break
+                if layer.is_moe_layer:
+                    if not getattr(layer.block_sparse_moe, "use_akr_moe", False):
+                        reason = f"layer {layer.layer_id} MoE is not on amd_kernels"
+                        break
+                elif not (
+                    akr_gemm.is_akr_layer(layer.mlp.gate_up_proj)
+                    and akr_gemm.is_akr_layer(layer.mlp.down_proj)
+                ):
+                    reason = f"layer {layer.layer_id} dense MLP is not on amd_kernels"
+                    break
         if reason is not None:
             logger.warning("amd_kernels norm off: %s", reason)
             return

@@ -88,9 +88,14 @@ def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
     routes(enabled=True)
     cfg = Mxfp8LinearLayerConfig(weight_shape=(2560, 6144))
     monkeypatch.setattr(
+        RocmDotScaledMxfp8LinearKernel,
+        "is_supported",
+        classmethod(lambda cls, compute_capability=None: (True, None)),
+    )
+    monkeypatch.setattr(
         akr_gemm.AkrMxfp8LinearKernel,
         "is_supported",
-        classmethod(lambda cls: (True, None)),
+        classmethod(lambda cls, compute_capability=None: (True, None)),
     )
     monkeypatch.setattr(
         akr_gemm.AkrMxfp8LinearKernel,
