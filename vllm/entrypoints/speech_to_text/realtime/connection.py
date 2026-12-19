@@ -72,7 +72,17 @@ class RealtimeConnection:
 
         try:
             while True:
-                message = await self.websocket.receive_text()
+                frame = await self.websocket.receive()
+                if frame["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect(frame.get("code", 1000))
+                message = frame.get("text")
+                if message is None:
+                    await self.send_error(
+                        "Binary frames are not supported; send events as "
+                        "JSON text frames",
+                        "invalid_frame",
+                    )
+                    continue
                 try:
                     event = json.loads(message)
                     await self.handle_event(event)
