@@ -9,7 +9,7 @@ use thiserror_ext::AsReport as _;
 use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
-use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::multimodal::{MultimodalInput, RawMediaAtPlaceholder};
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -19,44 +19,147 @@ use super::pb;
 /// Maximum total serialized kwargs size accepted in one gRPC request.
 const MAX_INLINE_MM_BYTES: usize = 16 * 1024 * 1024;
 
-/// Adapt a request containing either raw media or preprocessed features.
+/// Adapt a request containing raw media, raw media with placeholders,
+/// preprocessed features, or a mix of preprocessed features and raw media with
+/// placeholders.
 ///
-/// Require a single input kind and bound the total kwargs size before decoding.
-/// Shared media preparation validates features, model support, item limits, and prompt bounds.
+/// Raw media without a placeholder cannot be mixed with either of the others,
+/// because expanding its markers would shift the prompt positions they declare.
+/// Shared media preparation validates features, spans, model support, item
+/// limits, and prompt bounds.
 pub(super) fn from_proto(
     media: Vec<pb::MediaItem>,
     media_io_kwargs: Option<&prost_types::Struct>,
 ) -> Result<MultimodalInput, Status> {
     let video_fps = video_fps(media_io_kwargs)?;
-    if !media
-        .iter()
-        .any(|item| matches!(item.source, Some(pb::media_item::Source::Features(_))))
-    {
+    let mut has_features = false;
+    let mut has_raw_at_placeholder = false;
+    let mut has_unexpanded_raw = false;
+    let mut encoded_bytes = 0usize;
+
+    for (index, item) in media.iter().enumerate() {
+        match &item.source {
+            Some(pb::media_item::Source::Features(feature)) => {
+                if item.placeholder.is_some() {
+                    return Err(Status::invalid_argument(format!(
+                        "media[{index}]: preprocessed features must not carry a top-level placeholder"
+                    )));
+                }
+                if item.mm_hash.is_some() {
+                    return Err(Status::invalid_argument(format!(
+                        "media[{index}]: preprocessed features must not carry a top-level mm_hash"
+                    )));
+                }
+                has_features = true;
+                encoded_bytes =
+                    encoded_bytes.saturating_add(feature.kwargs.as_ref().map_or(0, Vec::len));
+            }
+            Some(_) => {
+                if item.placeholder.is_some() {
+                    has_raw_at_placeholder = true;
+                } else {
+                    if item.mm_hash.is_some() {
+                        return Err(Status::invalid_argument(format!(
+                            "media[{index}]: mm_hash on raw media requires placeholder"
+                        )));
+                    }
+                    has_unexpanded_raw = true;
+                }
+            }
+            None => {
+                return Err(Status::invalid_argument(format!(
+                    "media[{index}].source is required"
+                )));
+            }
+        }
+    }
+
+    if !has_features && !has_raw_at_placeholder {
         return raw_parts_from_proto(media, video_fps).map(MultimodalInput::from);
     }
+    if has_unexpanded_raw {
+        return Err(mixed_media_error());
+    }
     if video_fps.is_some() {
-        return Err(Status::invalid_argument(
-            "media_io_kwargs cannot change preprocessed media features",
-        ));
-    }
-    let mut encoded_bytes = 0usize;
-    for item in &media {
-        let Some(pb::media_item::Source::Features(feature)) = &item.source else {
-            return Err(mixed_media_error());
+        let message = if has_features && !has_raw_at_placeholder {
+            "media_io_kwargs cannot change preprocessed media features"
+        } else {
+            "media_io_kwargs is not supported with media placeholders"
         };
-        encoded_bytes = encoded_bytes.saturating_add(feature.kwargs.as_ref().map_or(0, Vec::len));
+        return Err(Status::invalid_argument(message));
     }
-    check_inline_kwargs_size(encoded_bytes)?;
-    let features = media
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            feature_from_proto(item).map_err(|error| {
-                Status::new(error.code(), format!("media[{index}]: {}", error.message()))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(MultimodalInput::from(features))
+    if has_features {
+        check_inline_kwargs_size(encoded_bytes)?;
+    }
+
+    // Past the checks above, an item carries a placeholder exactly when it
+    // is raw media; every other item is a preprocessed feature.
+    let mut preprocessed = Vec::new();
+    let mut raw_at_placeholders = Vec::new();
+    for (index, mut item) in media.into_iter().enumerate() {
+        match item.placeholder.take() {
+            Some(placeholder) => {
+                raw_at_placeholders.push(raw_at_placeholder_from_proto(index, item, placeholder)?);
+            }
+            None => {
+                let feature = feature_from_proto(item).map_err(|error| {
+                    Status::new(error.code(), format!("media[{index}]: {}", error.message()))
+                })?;
+                preprocessed.push(feature);
+            }
+        }
+    }
+    Ok(MultimodalInput {
+        preprocessed,
+        raw_at_placeholders,
+        raw: Vec::new(),
+    })
+}
+
+/// Convert one raw item and its placeholder, taken off the item, to the chat
+/// layer's type. The span, its modality, and `mm_hash` are checked there,
+/// against the worker's own preprocessing.
+fn raw_at_placeholder_from_proto(
+    index: usize,
+    mut item: pb::MediaItem,
+    placeholder: pb::MediaPlaceholder,
+) -> Result<RawMediaAtPlaceholder, Status> {
+    let offset = usize::try_from(placeholder.offset).map_err(|_| {
+        Status::invalid_argument(format!(
+            "media[{index}]: placeholder.offset exceeds platform limits"
+        ))
+    })?;
+    let length = usize::try_from(placeholder.length).map_err(|_| {
+        Status::invalid_argument(format!(
+            "media[{index}]: placeholder.length exceeds platform limits"
+        ))
+    })?;
+    let is_embed = if placeholder.is_embed.is_empty() {
+        None
+    } else {
+        Some(
+            WireTensor::from_bool(vec![length], placeholder.is_embed)
+                .map_err(|error| Status::invalid_argument(format!("media[{index}]: {error}")))?,
+        )
+    };
+    let expected_mm_hash = match item.mm_hash.take() {
+        Some(hash) if hash.is_empty() => {
+            return Err(Status::invalid_argument(format!(
+                "media[{index}]: mm_hash must be nonempty"
+            )));
+        }
+        hash => hash,
+    };
+    let part = raw_part_from_proto(index, item, None)?;
+    Ok(RawMediaAtPlaceholder {
+        part,
+        placeholder: PlaceholderRange {
+            offset,
+            length,
+            is_embed,
+        },
+        expected_mm_hash,
+    })
 }
 
 fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
@@ -189,95 +292,104 @@ pub(super) fn check_inline_kwargs_size(encoded_bytes: usize) -> Result<(), Statu
 }
 
 fn mixed_media_error() -> Status {
-    Status::invalid_argument("raw media and preprocessed media features cannot be mixed")
+    Status::invalid_argument(
+        "raw media without placeholder cannot be mixed with preprocessed features or raw media with a placeholder",
+    )
 }
 
 fn raw_parts_from_proto(
     media: Vec<pb::MediaItem>,
     video_fps: Option<f64>,
 ) -> Result<Vec<MediaContentPart>, Status> {
-    let mut parts = Vec::with_capacity(media.len());
-    for (index, item) in media.into_iter().enumerate() {
-        let modality = item.modality();
-        if modality == pb::Modality::Unspecified {
-            return Err(Status::invalid_argument(format!(
-                "media[{index}].modality is required"
-            )));
-        }
-        let uuid = (!item.uuid.is_empty()).then_some(item.uuid);
-        let mime_type = (!item.mime_type.is_empty()).then_some(item.mime_type);
-        let source = item.source.ok_or_else(|| {
-            Status::invalid_argument(format!("media[{index}].source is required"))
-        })?;
-        match &source {
-            pb::media_item::Source::Url(url) => {
-                validate_media_uri(index, "url", url, &["http", "https"])?;
-            }
-            pb::media_item::Source::DataUri(uri) => {
-                validate_media_uri(index, "data_uri", uri, &["data"])?;
-            }
-            pb::media_item::Source::RawBytes(_) => {}
-            pb::media_item::Source::Features(_) => return Err(mixed_media_error()),
-        }
-        let part = match (modality, source) {
-            (
-                pb::Modality::Image,
-                pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::ImageUrl {
-                url: url.into(),
-                detail: None,
-                uuid,
-                max_long_side_pixel: None,
-            },
-            (pb::Modality::Image, pb::media_item::Source::RawBytes(data)) => {
-                MediaContentPart::ImageData {
-                    data,
-                    mime_type,
-                    uuid,
-                    detail: None,
-                }
-            }
-            (
-                pb::Modality::Video,
-                pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::VideoUrl {
-                url: url.into(),
-                uuid,
-                fps: video_fps,
-                max_long_side_pixel: None,
-            },
-            (pb::Modality::Video, pb::media_item::Source::RawBytes(_)) if video_fps.is_some() => {
-                return Err(Status::invalid_argument(format!(
-                    "media[{index}]: media_io_kwargs.video.fps requires a url or data_uri source"
-                )));
-            }
-            (pb::Modality::Video, pb::media_item::Source::RawBytes(data)) => {
-                MediaContentPart::VideoData {
-                    data,
-                    mime_type,
-                    uuid,
-                }
-            }
-            (
-                pb::Modality::Audio,
-                pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
-            ) => MediaContentPart::AudioUrl {
-                url: url.into(),
-                uuid,
-            },
-            (pb::Modality::Audio, pb::media_item::Source::RawBytes(data)) => {
-                MediaContentPart::AudioData {
-                    data,
-                    mime_type,
-                    uuid,
-                }
-            }
-            (_, pb::media_item::Source::Features(_)) => return Err(mixed_media_error()),
-            (pb::Modality::Unspecified, _) => unreachable!("modality validated above"),
-        };
-        parts.push(part);
+    media
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| raw_part_from_proto(index, item, video_fps))
+        .collect()
+}
+
+fn raw_part_from_proto(
+    index: usize,
+    item: pb::MediaItem,
+    video_fps: Option<f64>,
+) -> Result<MediaContentPart, Status> {
+    let modality = item.modality();
+    if modality == pb::Modality::Unspecified {
+        return Err(Status::invalid_argument(format!(
+            "media[{index}].modality is required"
+        )));
     }
-    Ok(parts)
+    let uuid = (!item.uuid.is_empty()).then_some(item.uuid);
+    let mime_type = (!item.mime_type.is_empty()).then_some(item.mime_type);
+    let source = item
+        .source
+        .ok_or_else(|| Status::invalid_argument(format!("media[{index}].source is required")))?;
+    match &source {
+        pb::media_item::Source::Url(url) => {
+            validate_media_uri(index, "url", url, &["http", "https"])?;
+        }
+        pb::media_item::Source::DataUri(uri) => {
+            validate_media_uri(index, "data_uri", uri, &["data"])?;
+        }
+        pb::media_item::Source::RawBytes(_) => {}
+        pb::media_item::Source::Features(_) => return Err(mixed_media_error()),
+    }
+    match (modality, source) {
+        (
+            pb::Modality::Image,
+            pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
+        ) => Ok(MediaContentPart::ImageUrl {
+            url: url.into(),
+            detail: None,
+            uuid,
+            max_long_side_pixel: None,
+        }),
+        (pb::Modality::Image, pb::media_item::Source::RawBytes(data)) => {
+            Ok(MediaContentPart::ImageData {
+                data,
+                mime_type,
+                uuid,
+                detail: None,
+            })
+        }
+        (
+            pb::Modality::Video,
+            pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
+        ) => Ok(MediaContentPart::VideoUrl {
+            url: url.into(),
+            uuid,
+            fps: video_fps,
+            max_long_side_pixel: None,
+        }),
+        (pb::Modality::Video, pb::media_item::Source::RawBytes(_)) if video_fps.is_some() => {
+            Err(Status::invalid_argument(format!(
+                "media[{index}]: media_io_kwargs.video.fps requires a url or data_uri source"
+            )))
+        }
+        (pb::Modality::Video, pb::media_item::Source::RawBytes(data)) => {
+            Ok(MediaContentPart::VideoData {
+                data,
+                mime_type,
+                uuid,
+            })
+        }
+        (
+            pb::Modality::Audio,
+            pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
+        ) => Ok(MediaContentPart::AudioUrl {
+            url: url.into(),
+            uuid,
+        }),
+        (pb::Modality::Audio, pb::media_item::Source::RawBytes(data)) => {
+            Ok(MediaContentPart::AudioData {
+                data,
+                mime_type,
+                uuid,
+            })
+        }
+        (_, pb::media_item::Source::Features(_)) => Err(mixed_media_error()),
+        (pb::Modality::Unspecified, _) => unreachable!("modality validated above"),
+    }
 }
 
 fn validate_media_uri(
@@ -561,5 +673,94 @@ mod tests {
             }),
         };
         assert_eq!(kwargs["pixel_values"], expected);
+    }
+
+    fn image_at_placeholder(offset: u64, length: u64) -> pb::MediaItem {
+        pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::RawBytes(vec![1, 2, 3])),
+            placeholder: Some(pb::MediaPlaceholder {
+                offset,
+                length,
+                is_embed: Vec::new(),
+            }),
+            mm_hash: Some("content:deadbeef".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn raw_at_placeholder_can_mix_with_preprocessed_features() {
+        let input = from_proto(vec![preprocessed(), image_at_placeholder(5, 4)], None).unwrap();
+        assert_eq!(input.preprocessed.len(), 1);
+        assert_eq!(input.raw_at_placeholders.len(), 1);
+        assert!(input.raw.is_empty());
+        assert_eq!(input.raw_at_placeholders[0].placeholder.offset, 5);
+        assert_eq!(input.raw_at_placeholders[0].placeholder.length, 4);
+        assert_eq!(
+            input.raw_at_placeholders[0].expected_mm_hash.as_deref(),
+            Some("content:deadbeef")
+        );
+    }
+
+    /// `MediaItem.mm_hash` in `inference.proto` spells out the worker's image
+    /// key. These digests were computed from that recipe alone, so a change to
+    /// the worker's hasher fails here until the documented recipe follows it.
+    #[test]
+    fn image_key_follows_the_documented_mm_hash_recipe() {
+        use llm_multimodal::TransparencyPolicy;
+        let key =
+            |policy| llm_multimodal::hasher::hash_image_with_transparency(b"vllm", None, policy);
+        assert_eq!(
+            key(TransparencyPolicy::KeepAlpha),
+            "0cd2f1f13b564715b45c24415da313e551f747055003a4208dddad7d3b2169b1"
+        );
+        assert_eq!(
+            key(TransparencyPolicy::CompositeOverWhite),
+            "51a3440ce02116d7465d00955f5da5f5bf89385d8bbb7eb2c7890521d7ff701b"
+        );
+    }
+
+    #[test]
+    fn media_placeholder_wire_invariants_are_enforced() {
+        let mut feature_with_placeholder = preprocessed();
+        feature_with_placeholder.placeholder = Some(pb::MediaPlaceholder {
+            offset: 0,
+            length: 1,
+            is_embed: Vec::new(),
+        });
+        let mut feature_with_mm_hash = preprocessed();
+        feature_with_mm_hash.mm_hash = Some("content:abc".to_owned());
+
+        let unexpanded_raw = pb::MediaItem {
+            modality: pb::Modality::Image as i32,
+            source: Some(pb::media_item::Source::RawBytes(vec![1])),
+            ..Default::default()
+        };
+        let mut unexpanded_with_hash = unexpanded_raw.clone();
+        unexpanded_with_hash.mm_hash = Some("content:abc".to_owned());
+
+        let mut bad_mask = image_at_placeholder(0, 2);
+        bad_mask.placeholder.as_mut().unwrap().is_embed = vec![true];
+
+        let mut empty_hash = image_at_placeholder(0, 2);
+        empty_hash.mm_hash = Some(String::new());
+
+        for media in [
+            vec![feature_with_placeholder],
+            vec![feature_with_mm_hash],
+            vec![unexpanded_with_hash],
+            vec![unexpanded_raw.clone(), image_at_placeholder(2, 2)],
+            vec![image_at_placeholder(2, 2), unexpanded_raw],
+            vec![bad_mask],
+            vec![empty_hash],
+        ] {
+            let error = from_proto(media, None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error:?}");
+        }
+
+        let kwargs = json_to_proto_struct(&serde_json::json!({"video": {"fps": 1}}));
+        let error = from_proto(vec![image_at_placeholder(0, 2)], kwargs.as_ref()).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
     }
 }

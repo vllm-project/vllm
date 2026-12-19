@@ -102,6 +102,9 @@ message ModelInfo {
   bool supports_multimodal = 23;
   string reasoning_parser = 24;
   string tool_call_parser = 25;
+  // Generate accepts raw image `MediaItem`s with a `placeholder`: prompt
+  // token_ids the caller has already expanded at that span.
+  bool supports_media_placeholder = 26;
 }
 
 message ShutdownRequest {}
