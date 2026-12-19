@@ -693,6 +693,15 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
+!!! note "Loading Inkling 2 checkpoints with BF16 routed experts on NVIDIA"
+
+    For a merged BF16 checkpoint in the original Inkling 2 tensor layout, run
+    `vllm serve /path/to/merged --quantization-config '{"moe":"mxfp8"}'`.
+    This converts the routed experts to MXFP8 in memory during loading. The
+    conversion is lossy and leaves the checkpoint on disk unchanged.
+    Omit this option for released NVFP4/MXFP8 checkpoints. By default, the
+    NVIDIA loader rejects BF16 routed experts.
+
 !!! note "Inkling 2 on NVIDIA Rubin"
 
     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on

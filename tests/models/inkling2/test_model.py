@@ -872,6 +872,43 @@ def test_sm12x_logits_preserve_softcap_and_vocabulary(tmp_path, dist_init, token
     assert torch.equal(actual.argmax(-1), expected.argmax(-1))
 
 
+@pytest.mark.skipif(_is_rocm, reason="NVIDIA expert loader")
+def test_online_mxfp8_experts(tmp_path, dist_init):
+    """Each BF16 projection fills both parameters before kernel repacking."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=_write_model(tmp_path, TINY_CONFIG),
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+            dtype="bfloat16",
+            max_model_len=2048,
+            quantization_config={"moe": "mxfp8"},
+        )
+    )
+    with (
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(current_platform.device_type),
+    ):
+        model = initialize_model(config)
+    for proj, value, exponent in (("w13", 1.0, 119), ("w2", 0.5, 118)):
+        name = f"layers.0.mlp.experts.{proj}_weight"
+        weight = model.get_parameter(f"model.{name}")
+        scale = model.get_parameter(f"model.{name}_scale")
+        src = torch.full(weight.shape, value, dtype=torch.bfloat16)
+        loaded = model.load_weights([(f"model.llm.{name}", src)])
+        assert loaded == {f"model.{name}", f"model.{name}_scale"}
+        assert weight.dtype == torch.float8_e4m3fn
+        assert torch.all(weight.float() == 256)
+        assert torch.all(scale == exponent)
+
+    with pytest.raises(ValueError, match="requires BF16"):
+        model.load_weights([("model.llm.layers.0.mlp.experts.w2_weight_scale", scale)])
+
+
 def _write_mixed_model(path, *, with_modelopt_config: bool) -> str:
     """Write a tiny 2-layer mixed NVFP4 (layer 0) + MXFP8 (layer 1) config."""
     path.mkdir(parents=True, exist_ok=True)
