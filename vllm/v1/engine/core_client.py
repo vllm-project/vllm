@@ -889,9 +889,14 @@ class MPClient(EngineCoreClient):
         # Monitor engine core process liveness. If any die unexpectedly,
         # marks the engine as dead, and shuts down the client.
         def monitor_engine_cores():
-            engine_manager.monitor_engine_liveness()
+            stopped_cleanly = engine_manager.monitor_engine_liveness()
             _self = self_ref()
-            if not _self or not _self._finalizer.alive or _self.resources.engine_dead:
+            if (
+                stopped_cleanly is True
+                or not _self
+                or not _self._finalizer.alive
+                or _self.resources.engine_dead
+            ):
                 return
             _self.resources.engine_dead = True
             logger.warning_once(
