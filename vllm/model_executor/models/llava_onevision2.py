@@ -114,6 +114,7 @@ from vllm.multimodal.video import (
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processor import _merge_mm_kwargs
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
 from vllm.transformers_utils.utils import convert_model_repo_to_path
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
@@ -121,6 +122,7 @@ logger = init_logger(__name__)
 
 
 @lru_cache
+@validate_tokenizer_config()
 def _load_ov2_processor(
     model: str,
     revision: str | None,

@@ -5,6 +5,8 @@ from transformers.models.qwen2_vl import Qwen2VLImageProcessor
 from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
 from transformers.processing_utils import ProcessingKwargs, ProcessorMixin
 
+from vllm.transformers_utils.tokenizer import validate_tokenizer_config
+
 
 class Lfm3VlProcessorKwargs(ProcessingKwargs, total=False):  # type: ignore[call-arg]
     _defaults = {
@@ -21,6 +23,7 @@ class Lfm3VlProcessor(Qwen3VLProcessor):
     valid_processor_kwargs = Lfm3VlProcessorKwargs
 
     @classmethod
+    @validate_tokenizer_config()
     def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
         # The hub checkpoints point the sub-processors at remote code that wraps
         # these stock classes; load them directly and reuse vLLM's tokenizer.
