@@ -238,6 +238,9 @@ class EngineCore:
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
         self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
+        # Outputs produced while draining in-flight batches during an
+        # in-process pause, buffered for InprocClient.get_output().
+        self._pending_outputs: deque[EngineCoreOutputs] = deque()
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
         parallel_config = vllm_config.parallel_config
         self._pp_admission = (
@@ -1081,13 +1084,25 @@ class EngineCore:
             or getattr(self, "deferred_step", None) is not None
             or (drain_scheduler and self.scheduler.has_requests())
         ):
-            _, model_executed = self.step_fn()
+            outputs, model_executed = self.step_fn()
             self.post_step(model_executed)
+            if outputs:
+                client_outputs = outputs.get(0)
+                if client_outputs and (
+                    client_outputs.outputs or client_outputs.finished_requests
+                ):
+                    if not hasattr(self, "_pending_outputs"):
+                        self._pending_outputs = deque()
+                    self._pending_outputs.append(client_outputs)
             if not model_executed:
                 time.sleep(0.001)
         self._finish_pause(clear_cache, reset_connector, reset_mm_cache)
 
         return None
+
+    def pop_pending_output(self) -> EngineCoreOutputs | None:
+        pending = getattr(self, "_pending_outputs", None)
+        return pending.popleft() if pending else None
 
     def resume_scheduler(self) -> None:
         """Resume the scheduler and flush any requests queued while paused."""
