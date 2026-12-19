@@ -28,6 +28,7 @@ every batch size and k/p mix.
 """
 
 import functools
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -89,6 +90,11 @@ def is_supported(vocab_size: int) -> bool:
     return HAS_TRITON and vocab_ok and _supported_device()
 
 
+# A platform kernel set by a model's set-up (vllm.models.minimax_m3.amd.top_p_akr):
+# masks (logits, p, mask_value) bit for bit and returns True, or returns False.
+split_top_p_override: Callable[[torch.Tensor, torch.Tensor, float], bool] | None = None
+
+
 def apply_top_k_top_p_triton(
     logits: torch.Tensor,
     k: torch.Tensor | None,
@@ -122,6 +128,12 @@ def apply_top_k_top_p_triton(
             apply_top_k_top_p_triton(logits[part], k_part, p_part)
         return logits
     has_k, has_p = k is not None, p is not None
+    if p is not None and k is None and rows <= 64:
+        override = split_top_p_override
+        if override is not None and override(
+            logits, p.to(torch.float32).contiguous(), float("-inf")
+        ):
+            return logits
     # An absent k or p: an empty tensor (a null pointer the kernels never read), so the
     # pointer dtypes, and thus the compiled variant, do not change.
     empty = functools.partial(torch.empty, 0, device=logits.device)
