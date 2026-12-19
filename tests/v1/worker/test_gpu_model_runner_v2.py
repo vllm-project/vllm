@@ -8,6 +8,7 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -793,3 +794,81 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+def test_prepare_inputs_reuses_persistent_single_token_buffers(monkeypatch):
+    """Single-token prepare_inputs views persistent constant buffers without
+    allocating or mutating them across steps."""
+    device = torch.device("cpu")
+    max_num_reqs = 8
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.device = device
+    runner.max_num_reqs = max_num_reqs
+    runner.input_buffers = InputBuffers(max_num_reqs, 16, device)
+    runner.model_state = SimpleNamespace(num_new_sampled_tokens_per_step=1)
+    runner.adaptive_verification = None
+    runner.fast_prefill = None
+    runner.pcp_manager = None
+    runner.model_config = SimpleNamespace(rswa_window=None)
+    runner.req_states = SimpleNamespace(
+        num_computed_tokens=SimpleNamespace(
+            gpu=torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        ),
+        num_computed_tokens_np=np.zeros(max_num_reqs, dtype=np.int32),
+        last_sampled_tokens=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
+        prefill_len=SimpleNamespace(
+            gpu=torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        ),
+        draft_tokens=torch.zeros((max_num_reqs, 1), dtype=torch.int32, device=device),
+    )
+
+    def _copy_to_cpu(value, device=None, dtype=None, out=None):
+        tensor = torch.as_tensor(value, dtype=dtype)
+        return out.copy_(tensor) if out is not None else tensor
+
+    monkeypatch.setattr(model_runner_module, "async_tensor_h2d", _copy_to_cpu)
+    monkeypatch.setattr(model_runner_module, "prepare_pos_seq_lens", lambda *a: None)
+    monkeypatch.setattr(
+        model_runner_module,
+        "combine_sampled_and_draft_tokens",
+        lambda *a: torch.arange(a[8], dtype=torch.int64, device=device),
+    )
+
+    scheduler_output = SchedulerOutput.make_empty()
+    for num_reqs in (3, 5, 1):
+        batch_req_state = SimpleNamespace(
+            req_ids=[f"req_{i}" for i in range(num_reqs)],
+            num_tokens=num_reqs,
+            num_scheduled_tokens=np.ones(num_reqs, dtype=np.int32),
+            idx_mapping_np=np.arange(num_reqs, dtype=np.intp),
+            prefill_len_np=np.zeros(num_reqs, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
+            is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
+            has_prefill=False,
+            prefill_runs_as_decode_np=None,
+            decode_graph_eligible=True,
+            max_seq_len_np=None,
+        )
+        batch_desc = BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE, num_tokens=num_reqs, num_reqs=None
+        )
+        batch = runner.prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras=0
+        )
+        assert (
+            batch.cu_num_logits.data_ptr()
+            == runner.input_buffers.cu_num_logits.data_ptr()
+        )
+        assert (
+            batch.expanded_local_pos.data_ptr()
+            == runner.input_buffers.expanded_local_pos.data_ptr()
+        )
+        assert batch.cu_num_logits.dtype == torch.int32
+        assert batch.expanded_local_pos.dtype == torch.int32
+        assert batch.cu_num_logits.is_contiguous()
+        assert batch.expanded_local_pos.is_contiguous()
+        assert batch.cu_num_logits.tolist() == list(range(num_reqs + 1))
+        assert batch.expanded_local_pos.tolist() == [0] * num_reqs
+
+    assert runner.input_buffers.cu_num_logits.tolist() == list(range(max_num_reqs + 1))
+    assert runner.input_buffers.expanded_local_pos.tolist() == [0] * max_num_reqs

@@ -267,3 +267,25 @@ def test_single_token_sampled_counts_ignore_stale_buffer():
     seq_lens.copy_(torch.tensor([6, 5, 8, 9]))
     sampled, _ = get_num_sampled_and_rejected(buf[:4], *args)
     assert sampled.tolist() == [1, 1, 1, 1]
+
+
+def test_dummy_batch_reuses_persistent_single_token_buffers():
+    """make_dummy views persistent constant cu_num_logits / expanded_local_pos."""
+    max_num_reqs = 8
+    buffers = InputBuffers(max_num_reqs, 16, torch.device("cpu"))
+
+    for num_reqs, num_tokens in ((3, 6), (max_num_reqs, 16), (1, 1)):
+        batch = InputBatch.make_dummy(num_reqs, num_tokens, buffers)
+        assert batch.cu_num_logits.data_ptr() == buffers.cu_num_logits.data_ptr()
+        assert (
+            batch.expanded_local_pos.data_ptr() == buffers.expanded_local_pos.data_ptr()
+        )
+        assert batch.cu_num_logits.dtype == torch.int32
+        assert batch.expanded_local_pos.dtype == torch.int32
+        assert batch.cu_num_logits.is_contiguous()
+        assert batch.expanded_local_pos.is_contiguous()
+        assert batch.cu_num_logits.tolist() == list(range(num_reqs + 1))
+        assert batch.expanded_local_pos.tolist() == [0] * num_reqs
+
+    assert buffers.cu_num_logits.tolist() == list(range(max_num_reqs + 1))
+    assert buffers.expanded_local_pos.tolist() == [0] * max_num_reqs
