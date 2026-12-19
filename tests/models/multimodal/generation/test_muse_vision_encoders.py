@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import re
 from functools import partial
 
+import cv2
 import numpy as np
 import pytest
+import regex as re
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -220,11 +221,14 @@ def test_glimmer_quantized_vision_names() -> None:
             "model.vision_tower.layers.0.mlp.fc1",
             "model.vision_tower.layers.0.mlp.fc2.weight_scale_inv",
             "model.vision_tower.layers.0.attn.proj.weight_scale_inv",
+            # FP8 block scales outside the vision tower keep their name.
+            "model.language_model.layers.0.mlp.down_proj.weight_scale_inv",
         ]
     ) == [
         "vision_encoder.transformer.0.mlp.c_fc",
         "vision_encoder.transformer.0.mlp.c_proj.weight_scale",
         "vision_encoder.transformer.0.attn.o_proj.weight_scale",
+        "model.layers.0.mlp.down_proj.weight_scale_inv",
     ]
 
 
@@ -346,6 +350,44 @@ def test_glimmer_engine_has_no_gpu_sync(monkeypatch, vllm_runner, pooled: bool) 
         # Each pair is labeled with its first frame's time in the source video.
         prompt = tokenizer.decode(outputs[1].prompt_token_ids)
         assert re.findall(r"Time: ([\d.]+)s", prompt) == ["0.0", "3.0", "4.5"]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_glimmer_chat_video_follows_processor_sampling(vllm_runner, tmp_path) -> None:
+    arch = "MuseGlimmerForConditionalGeneration"
+    model_info = HF_EXAMPLE_MODELS.get_hf_info(arch)
+    model_info.check_available_online(on_fail="skip")
+    model_info.check_transformers_version(on_fail="skip")
+    path = tmp_path / "video.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 4, (112, 112))
+    for _ in range(240):
+        writer.write(np.zeros((112, 112, 3), dtype=np.uint8))
+    writer.release()
+
+    with vllm_runner(
+        model_info.default,
+        load_format="dummy",
+        enforce_eager=True,
+        max_model_len=8192,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 0, "video": 1},
+        allowed_local_media_path=str(tmp_path),
+        hf_overrides=partial(dummy_hf_overrides, model_arch=arch),
+    ) as runner:
+        content = [
+            {"type": "video_url", "video_url": {"url": path.as_uri()}},
+            {"type": "text", "text": "Describe."},
+        ]
+        output = runner.llm.chat(
+            [{"role": "user", "content": content}],
+            SamplingParams(temperature=0, max_tokens=1),
+        )[0]
+        prompt = runner.llm.get_tokenizer().decode(output.prompt_token_ids)
+
+    # The processor samples this 60 s clip at 2 fps up to 96 frames (the
+    # loader's own default is 32): 48 pairs, the last starting at 59 s.
+    times = re.findall(r"Time: ([\d.]+)s", prompt)
+    assert (len(times), times[0], times[-1]) == (48, "0.0", "59.0")
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
