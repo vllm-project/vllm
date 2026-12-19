@@ -3510,3 +3510,340 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+def _canonical_topk_reference(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    top_k: int,
+    row_starts: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Canonical top-k of each row's logits[start:end], as row-local columns
+    in ascending order: every column above the k-th logit, then the
+    lowest-index columns tied with it; -1 past a short row. Every NaN, of
+    either sign, ties above +inf (as in torch.sort); +0 ranks above -0."""
+    if row_starts is None:
+        row_starts = torch.zeros_like(row_ends)
+    # Order-preserving int32 key: a larger key is a larger logit.
+    bits = logits.view(torch.int32)
+    key = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+    key = torch.where(torch.isnan(logits), torch.iinfo(torch.int32).max, key)
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    in_row = (cols[None] >= row_starts[:, None]) & (cols[None] < row_ends[:, None])
+    # Stable sorts, least significant first: key descending (equal keys keep
+    # ascending columns), then the row's own columns first.
+    order = torch.sort(key, dim=1, descending=True, stable=True).indices
+    first = torch.sort(
+        in_row.gather(1, order).to(torch.uint8), dim=1, descending=True, stable=True
+    ).indices
+    order = order.gather(1, first)[:, :top_k] - row_starts[:, None]
+    ref = torch.sort(order, dim=1).values.to(torch.int32)
+    row_lens = row_ends - row_starts
+    short = row_lens < top_k
+    if short.any():
+        pos = torch.arange(top_k, device=logits.device)
+        ref[short] = torch.where(
+            pos[None] < row_lens[short, None], pos[None].to(torch.int32), -1
+        )
+    return ref
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize(
+    "num_rows,num_cols,top_k",
+    [
+        (64, 4096, 512),  # GLM-5.3 kpool shape (512 pools of 2048 tokens)
+        (64, 8192, 2048),
+        (16, 32768, 2048),
+        (13000, 4096, 2048),  # rows past 12288 take the radix-sort kernel
+        (32, 8192, 3000),
+    ],
+)
+@pytest.mark.parametrize("ties", [False, True])
+@torch.inference_mode()
+def test_top_k_per_row_prefill_canonical_and_repeatable(
+    num_rows: int, num_cols: int, top_k: int, ties: bool
+) -> None:
+    """The prefill top-k is the canonical top-k (ties at the k-th logit taken
+    by lowest index), in ascending index order, and bitwise identical across
+    calls."""
+    set_random_seed(0)
+    logits = torch.randn(num_rows, num_cols, device="cuda", dtype=torch.float32)
+    if ties:
+        # 64 distinct values (none zero): many ties at the k-th logit.
+        logits = torch.round(logits * 8) / 8 + 1 / 16
+    row_starts = torch.zeros(num_rows, dtype=torch.int32, device="cuda")
+    row_ends = torch.randint(
+        top_k // 2, num_cols + 1, (num_rows,), dtype=torch.int32, device="cuda"
+    )
+    row_ends[0] = num_cols
+
+    def run() -> torch.Tensor:
+        out = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            row_starts,
+            row_ends,
+            out,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(
+        first, _canonical_topk_reference(logits, row_ends, top_k), rtol=0, atol=0
+    )
+    for _ in range(10):
+        assert torch.equal(run(), first)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048), (262144, 2048)])
+@pytest.mark.parametrize("ties", [False, True])
+@torch.inference_mode()
+def test_top_k_per_row_decode_canonical_and_repeatable(
+    num_cols: int, top_k: int, ties: bool
+) -> None:
+    """Same contract for decode rows, including the split path (>= 200K)."""
+    set_random_seed(0)
+    batch_size = 32
+    logits = torch.randn(batch_size, num_cols, device="cuda", dtype=torch.float32)
+    if ties:
+        logits = torch.round(logits * 8) / 8 + 1 / 16
+    seq_lens = torch.randint(
+        top_k // 2, num_cols + 1, (batch_size,), dtype=torch.int32, device="cuda"
+    )
+
+    def run() -> torch.Tensor:
+        out = torch.full((batch_size, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_decode(
+            logits,
+            1,
+            seq_lens,
+            out,
+            batch_size,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(
+        first, _canonical_topk_reference(logits, seq_lens, top_k), rtol=0, atol=0
+    )
+    for _ in range(10):
+        assert torch.equal(run(), first)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize(
+    "num_rows,num_cols,top_k",
+    [(64, 4096, 512), (16, 32768, 2048), (13000, 4096, 2048)],
+)
+@pytest.mark.parametrize("strided", [False, True])
+@pytest.mark.parametrize("ties", [False, True])
+@torch.inference_mode()
+def test_top_k_per_row_prefill_canonical_layouts(
+    num_rows: int, num_cols: int, top_k: int, strided: bool, ties: bool
+) -> None:
+    """Non-zero row starts (odd and multiples of 4, so rows start both on and
+    off a 16-byte boundary) and a column stride of 2 (logits[:, ::2])."""
+    set_random_seed(0)
+    width = num_cols + 37  # odd: row alignment varies from row to row
+    logits = torch.randn(
+        num_rows, 2 * width if strided else width, device="cuda", dtype=torch.float32
+    )
+    if ties:
+        logits = torch.round(logits * 8) / 8 + 1 / 16
+    if strided:
+        logits = logits[:, ::2]
+        assert logits.stride(1) == 2
+    row_starts = torch.randint(0, 37, (num_rows,), dtype=torch.int32, device="cuda")
+    row_starts[:4] = torch.tensor([1, 4, 7, 36], dtype=torch.int32)
+    row_ends = row_starts + torch.randint(
+        top_k // 2, num_cols + 1, (num_rows,), dtype=torch.int32, device="cuda"
+    )
+    row_ends[0] = row_starts[0] + num_cols
+
+    def run() -> torch.Tensor:
+        out = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+        torch.ops._C.top_k_per_row_prefill(
+            logits,
+            row_starts,
+            row_ends,
+            out,
+            num_rows,
+            logits.stride(0),
+            logits.stride(1),
+            top_k,
+        )
+        return out
+
+    first = run()
+    torch.testing.assert_close(
+        first,
+        _canonical_topk_reference(logits, row_ends, top_k, row_starts),
+        rtol=0,
+        atol=0,
+    )
+    for _ in range(3):
+        assert torch.equal(run(), first)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("num_cols,top_k", [(4096, 512), (16384, 2048), (262144, 2048)])
+@torch.inference_mode()
+def test_top_k_per_row_decode_canonical_strided(num_cols: int, top_k: int) -> None:
+    """Decode rows read with a column stride of 2, split decode included."""
+    set_random_seed(0)
+    batch_size = 32
+    logits = torch.randn(batch_size, 2 * num_cols, device="cuda")[:, ::2]
+    seq_lens = torch.randint(
+        top_k // 2, num_cols + 1, (batch_size,), dtype=torch.int32, device="cuda"
+    )
+    seq_lens[0] = num_cols
+    # Rows a little longer than top_k: on the split path (10 blocks) every
+    # block of these rows has at most top_k columns.
+    seq_lens[1:4] = torch.tensor(
+        [top_k + 1, 3 * top_k + 5, min(10 * top_k + 9, num_cols)]
+    )
+    out = torch.full((batch_size, top_k), -2, dtype=torch.int32, device="cuda")
+    torch.ops._C.top_k_per_row_decode(
+        logits, 1, seq_lens, out, batch_size, logits.stride(0), 2, top_k
+    )
+    torch.testing.assert_close(
+        out, _canonical_topk_reference(logits, seq_lens, top_k), rtol=0, atol=0
+    )
+
+
+def _nan_bits(
+    n: int, generator: torch.Generator, sign_set: bool = False
+) -> torch.Tensor:
+    """NaNs with mixed signs and payloads (quiet, signaling, all-ones)."""
+    patterns = torch.tensor(
+        [0x7FC00000, -0x400000, 0x7F800001, -1], dtype=torch.int32, device="cuda"
+    )  # -0x400000 == 0xFFC00000, -1 == 0xFFFFFFFF
+    bits = patterns[torch.randint(0, 4, (n,), device="cuda", generator=generator)]
+    if sign_set:
+        bits = bits | torch.iinfo(torch.int32).min
+    return bits.view(torch.float32)
+
+
+def _special_value_rows(num_cols: int, top_k: int) -> torch.Tensor:
+    """Rows where the k-th logit falls among finite values, NaNs, -0, -inf and
+    +inf, with NaNs of both signs mixed in."""
+    g = torch.Generator(device="cuda").manual_seed(0)
+    rows = torch.randn(8, num_cols, device="cuda", generator=g)
+    used = torch.zeros_like(rows, dtype=torch.bool)
+
+    def put(row: int, count: int, values: torch.Tensor | float) -> None:
+        free = torch.nonzero(~used[row]).flatten()
+        pos = free[torch.randperm(free.numel(), device="cuda", generator=g)[:count]]
+        rows[row, pos] = values
+        used[row, pos] = True
+
+    k = top_k
+    # 0: a few NaNs, +-inf and +-0; the k-th logit is finite.
+    put(0, k // 4, _nan_bits(k // 4, g))
+    put(0, k // 8, float("inf"))
+    put(0, k // 8, float("-inf"))
+    put(0, 16, 0.0)
+    put(0, 16, -0.0)
+    # 1: more NaNs than the histogram's final pass holds (> 2048): the k-th
+    # logit is a NaN, resolved by the later histogram steps.
+    nans = min(num_cols - 1, max(3 * k // 2, 3000))
+    put(1, nans, _nan_bits(nans, g))
+    # 2: more NaNs than k, few enough for step 0's final pass.
+    put(2, k + k // 2, _nan_bits(k + k // 2, g))
+    # 3: all sign-set NaN.
+    rows[3] = _nan_bits(num_cols, g, sign_set=True)
+    # 4: the k-th logit is -0: +0 ranks above -0.
+    rows[4] = -1.0
+    put(4, k // 2, 1.0)
+    put(4, k // 4, 0.0)
+    put(4, k, -0.0)
+    # 5: mostly -inf; sign-set NaNs still rank first.
+    rows[5] = float("-inf")
+    rows[5, :: max(1, num_cols // (k // 2))] = 1.0
+    put(5, k // 8, _nan_bits(k // 8, g, sign_set=True))
+    # 6: the k-th logit is +inf, behind NaNs.
+    put(6, 2 * k, float("inf"))
+    put(6, k // 4, _nan_bits(k // 4, g))
+    # 7: plain.
+    return rows
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize(
+    "kernel,num_cols,top_k",
+    [
+        ("prefill", 4096, 512),
+        ("prefill_radix", 4096, 512),  # behind 12288 rows: radix-sort kernel
+        ("decode", 4096, 512),
+        ("decode", 16384, 2048),
+        ("decode", 262144, 2048),  # split decode
+    ],
+)
+@torch.inference_mode()
+def test_top_k_per_row_nan_and_special_values(
+    kernel: str, num_cols: int, top_k: int
+) -> None:
+    """NaNs of either sign and payload rank as the largest values and tie with
+    each other (lowest index first), as in torch.sort; every slot is filled."""
+    logits = _special_value_rows(num_cols, top_k)
+    if kernel == "prefill_radix":
+        set_random_seed(0)
+        pad = torch.randn(12288, num_cols, device="cuda")
+        logits = torch.cat([pad, logits])
+    num_rows = logits.shape[0]
+    row_ends = torch.full((num_rows,), num_cols, dtype=torch.int32, device="cuda")
+
+    def run() -> torch.Tensor:
+        out = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+        if kernel == "decode":
+            torch.ops._C.top_k_per_row_decode(
+                logits, 1, row_ends, out, num_rows, logits.stride(0), 1, top_k
+            )
+        else:
+            torch.ops._C.top_k_per_row_prefill(
+                logits,
+                torch.zeros_like(row_ends),
+                row_ends,
+                out,
+                num_rows,
+                logits.stride(0),
+                1,
+                top_k,
+            )
+        return out
+
+    first = run()
+    torch.testing.assert_close(
+        first, _canonical_topk_reference(logits, row_ends, top_k), rtol=0, atol=0
+    )
+    assert (first >= 0).all()
+    for _ in range(3):
+        assert torch.equal(run(), first)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("kernel", ["prefill", "decode"])
+@pytest.mark.parametrize("nan_bits", [0x7FC00000, -0x400000])  # +NaN, sign-set NaN
+@torch.inference_mode()
+def test_top_k_per_row_nan_short_row(kernel: str, nan_bits: int) -> None:
+    """[NaN, 3, 2, 1, 0.5, 0, -1] with k=2 gives [0, 1] for either NaN sign."""
+    logits = torch.tensor([[0, 3, 2, 1, 0.5, 0, -1]], device="cuda")
+    logits.view(torch.int32)[0, 0] = nan_bits
+    lens = torch.tensor([7], dtype=torch.int32, device="cuda")
+    out = torch.full((1, 2), -2, dtype=torch.int32, device="cuda")
+    if kernel == "decode":
+        torch.ops._C.top_k_per_row_decode(logits, 1, lens, out, 1, 7, 1, 2)
+    else:
+        torch.ops._C.top_k_per_row_prefill(
+            logits, torch.zeros_like(lens), lens, out, 1, 7, 1, 2
+        )
+    assert out.tolist() == [[0, 1]]
