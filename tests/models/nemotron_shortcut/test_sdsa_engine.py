@@ -116,16 +116,17 @@ def gdp_front_counters(worker) -> dict:
 
 
 def run(path, index_topk, **kwargs) -> tuple[list, dict]:
-    """Greedy outputs for PROMPTS at TP2, with SDSA (`index_topk`) or full
-    attention (None), and the engine's metrics."""
+    """Greedy outputs for PROMPTS at TP2 (by default), with SDSA (`index_topk`)
+    or full attention (None), and the engine's metrics."""
     generate = kwargs.pop("generate", None)  # outputs of other prompts
+    tensor_parallel_size = kwargs.pop("tensor_parallel_size", 2)
     with VllmRunner(
         str(path),
         trust_remote_code=True,  # the checkpoint's config is remote code
         load_format="dummy",
         skip_tokenizer_init=True,
         hf_overrides={"text_config": {"index_topk": index_topk}},
-        tensor_parallel_size=2,
+        tensor_parallel_size=tensor_parallel_size,
         dtype="bfloat16",
         max_model_len=4096,
         block_size=None,  # the hybrid model picks it
@@ -201,6 +202,49 @@ def test_sdsa_engine(tmp_path, monkeypatch) -> None:
         name_1="full",
     )
     assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
+
+
+def test_adaptive_verification_keeps_greedy_tokens(tmp_path, monkeypatch) -> None:
+    """Adaptive verification sizes each request's drafts on the device, and
+    draft early exit stops drafting inside the draft decode CUDA graph: SDSA
+    and GDP verify windows of 1 to 3 tokens a request in FULL decode graphs,
+    and greedy decoding picks fixed-size verification's tokens."""
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "512")
+    save_tiny_checkpoint(tmp_path)
+    mtp = {
+        "method": "mtp",
+        "num_speculative_tokens": 2,
+        "use_local_argmax_reduction": False,
+    }
+    adaptive = {"enable_adaptive_verification": True, "draft_early_exit": True}
+    graphs = {"cudagraph_mode": "FULL_AND_PIECEWISE"}
+    (fixed, _), (varlen, metrics) = (
+        run(
+            tmp_path,
+            K,
+            speculative_config=config,
+            compilation_config=graphs,
+            max_num_seqs=4,
+            # Under TP, draft early exit's symmetric memory all-gather buffer
+            # holds the draft logits, less than the tiny model's hidden states.
+            tensor_parallel_size=1,
+        )
+        for config in (mtp, {**mtp, **adaptive})
+    )
+    fixed, varlen = (
+        [(o.outputs[0].token_ids, "", o.outputs[0].logprobs) for o in outputs]
+        for outputs in (fixed, varlen)
+    )
+    check_logprobs_close(
+        outputs_0_lst=fixed, outputs_1_lst=varlen, name_0="fixed", name_1="adaptive"
+    )
+    # Adaptive verification verified some drafts, but not all of them.
+    drafts = metrics["vllm:spec_decode_num_drafts"].value
+    verified = metrics["vllm:spec_decode_num_verified_tokens"].value
+    assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
+    assert 0 < verified < 2 * drafts, (verified, drafts)
 
 
 def long_then_shared(llm) -> list:

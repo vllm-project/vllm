@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 import numpy as np
@@ -61,6 +61,7 @@ from vllm.v1.attention.backend import (
     AttentionType,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import (
     get_compressed_slot_mapping,
@@ -121,7 +122,9 @@ class SdsaIndexerBackend(AttentionBackend):
 
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
-        return False
+        # Under adaptive verification the builder lays decodes out from the
+        # device query starts (SdsaIndexerMetadataBuilder.build).
+        return True
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -145,11 +148,31 @@ class SdsaPagesMetadata(AttentionMetadata):
     num_actual_tokens: int
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
+    # The step's metadata, whose device tensors a draft decode step advances
+    # in place (update_draft_decode_metadata).
+    common: CommonAttentionMetadata = field(kw_only=True, repr=False)
+
+
+def _device_query_lens(vllm_config: VllmConfig) -> bool:
+    """Whether decode query lengths are known on the device only: adaptive
+    verification sizes each request's verified drafts there."""
+    spec = vllm_config.speculative_config
+    return bool(spec is not None and spec.enable_adaptive_verification)
 
 
 class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
     # CUDA graphs for pure-decode steps, speculative ones included.
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls, vllm_config: VllmConfig, kv_cache_spec: KVCacheSpec
+    ) -> int | None:
+        return (
+            max_decode_query_len(vllm_config)
+            if _device_query_lens(vllm_config)
+            else None
+        )
 
     # AttentionMetadataBuilder declares __init__ abstract.
     def __init__(
@@ -175,6 +198,7 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
         )
         self.dcp_interleave = parallel_config.cp_kv_cache_interleave_size
         self.tokens = torch.arange(tokens, device=device)
+        self.supports_draft_decode_metadata_update = self.dcp_world == 1
 
     def kernel_page_slots(self, common: CommonAttentionMetadata) -> torch.Tensor:
         """The step's tokens' slots in this cache's kernel pages: vLLM computes
@@ -193,7 +217,8 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
             request = torch.searchsorted(starts[1:], tokens, right=True)
             request.clamp_(max=common.num_reqs - 1)
             position = common.seq_lens[request] - starts[request + 1] + tokens
-            keep = (position >= 0) & (tokens < common.num_actual_tokens)
+            # A CUDA graph's padding tokens follow the last request's.
+            keep = (position >= 0) & (tokens < starts[-1])
             if self.dcp_world > 1:
                 owner = position // self.dcp_interleave % self.dcp_world
                 keep &= owner == self.dcp_rank
@@ -221,7 +246,12 @@ class SdsaPagesMetadataBuilder(AttentionMetadataBuilder[SdsaPagesMetadata]):
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=self.kernel_page_slots(common_attn_metadata),
+            common=common_attn_metadata,
         )
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        # The runner advanced the positions and seq_lens `common` views.
+        self.kernel_page_slots(metadata.common)
 
 
 @dataclass
@@ -273,6 +303,13 @@ class SdsaIndexerMetadata(SdsaPagesMetadata):
     dcp_row_lens: torch.Tensor | None = None
     dcp_group_requests: torch.Tensor | None = None
     dcp_rounds: list[DcpRound] | None = None
+    # Decodes whose token counts only the device knows (adaptive
+    # verification), when the step has no prefill: each request keeps
+    # `decode_rows` rows, its tokens in the last ones. Each token's row (the
+    # padding tokens': the one past the decode rows), and the dense selector's
+    # count of each row (0 for a row without a token). Else None.
+    decode_token_rows: torch.Tensor | None = None
+    dense_row_lens: torch.Tensor | None = None
 
 
 class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
@@ -295,6 +332,23 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
         self.decode_slots = torch.arange(rows, dtype=torch.int64, device=device)
         self.dense_lens, self.fused_lens = torch.zeros(2, rows).to(self.token_requests)
         self.fused_ends = torch.zeros(rows, 128).to(self.token_requests)
+        self.device_query_lens = _device_query_lens(config)
+        if self.device_query_lens:
+            if self.dcp_world > 1:
+                raise NotImplementedError(
+                    "SDSA under decode context parallelism does not support "
+                    "adaptive verification"
+                )
+            if self.reorder_batch_threshold != 1 + config.num_speculative_tokens:
+                raise NotImplementedError(
+                    "SDSA with adaptive verification does not support drafters "
+                    "that add query slots"
+                )
+            # Varlen decodes (_varlen_decode_rows): each request's first row of
+            # a token, each token's row, and the dense selector's row counts.
+            self.first_rows = torch.zeros_like(self.dense_lens)
+            self.token_rows = torch.zeros_like(self.slots)
+            self.dense_row_lens = torch.zeros_like(self.dense_lens)
         capacity = _sample_capacity(config.model_config.max_model_len)
         self.sample_offsets = _sample_offsets(capacity, device)
         self.heads = config.model_config.get_num_attention_heads(config.parallel_config)
@@ -375,12 +429,23 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             common, decode_threshold=self.reorder_batch_threshold
         )
         query_lens = torch.diff(common.query_start_loc_cpu)
-        rows = int(query_lens[:num_decodes].max()) if num_decodes else 1
+        decode_lens = query_lens[:num_decodes]
+        rows = int(decode_lens.max()) if num_decodes else 1
         lengths = common.seq_lens[:num_decodes]
         table_rows = slice(None, num_decodes)
-        if ((query_lens[:num_decodes] != rows) & (query_lens[:num_decodes] > 0)).any():
+        # Under adaptive verification only the device knows each decode's
+        # tokens: decodes alone keep rows of the widest decode, as the decode
+        # CUDA graphs capture them, their tokens in the last ones; so that the
+        # selector still reads each request's keys once.
+        varlen = bool(self.device_query_lens and num_decodes)
+        first_rows = token_rows = None
+        if varlen and not num_prefills:
+            rows = self.reorder_batch_threshold
+            first_rows, token_rows = self._varlen_decode_rows(common, num_decodes, rows)
+        elif varlen or bool(((decode_lens != rows) & (decode_lens > 0)).any()):
             # Decodes of unequal lengths: each token a one-row decode of its own
-            # length, as vLLM's indexer builder flattens them.
+            # length, as vLLM's indexer builder flattens them. With a prefill,
+            # the host knows the decodes' token count.
             starts = common.query_start_loc[: num_decodes + 1]
             request = torch.arange(num_decodes, device=self.device).repeat_interleave(
                 starts.diff(), output_size=num_tokens
@@ -388,22 +453,13 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             token = torch.arange(num_tokens, device=self.device)
             lengths = lengths[request] - starts[request + 1] + token + 1
             table_rows, num_decodes, rows = request, num_tokens, 1
-        rule = self.sdsa_config.fused("decode")
-        fused = _fused(rule, lengths)
-        dense_lens = fused_lens = None
-        if rule is not True:
-            dense_lens = self.dense_lens[:num_decodes]
-            dense_lens.copy_(lengths.masked_fill(fused, 0))
-        if rule is not False:
-            fused_lens = self.fused_lens[:num_decodes]
-            fused_lens.copy_(lengths.masked_fill(~fused, 0))
-            column = torch.arange(128, device=self.device)
-            ends = (fused_lens[:, None] - rows + 1 + column).clamp(min=0)
-            self.fused_ends[:num_decodes] = ends.masked_fill(column >= rows, 0)
+        dense_lens, fused_lens, dense_row_lens = self._decode_lengths(
+            lengths, num_decodes, rows, first_rows
+        )
         tokens = self.token_requests[: num_decodes * rows]
         torch.arange(len(tokens), out=tokens).floor_divide_(rows)
         prefill = None
-        if num_prefills or rule is not False:
+        if num_prefills or fused_lens is not None:
             self.sample_offsets.copy_(
                 _sample_offsets(len(self.sample_offsets), self.device)
             )
@@ -424,24 +480,98 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
                 config=self.sdsa_config,
                 kv_cache_dtype=self.prefill_dtype,
             )
+        if token_rows is not None:
+            query_slots = token_rows
+        elif prefill is not None:
+            query_slots = prefill.query_slots
+        else:
+            query_slots = self.decode_slots[: len(tokens)]
         return SdsaIndexerMetadata(
             num_actual_tokens=common.num_actual_tokens,
             block_table=common.block_table_tensor[table_rows],
             slot_mapping=self.kernel_page_slots(common),
+            common=common,
             num_decodes=num_decodes,
             decode_rows=rows,
             table_rows=table_rows,
-            query_slots=(
-                self.decode_slots[: len(tokens)]
-                if prefill is None
-                else prefill.query_slots
-            ),
+            query_slots=query_slots,
             token_requests=tokens,
             dense_lens=dense_lens,
             fused_lens=fused_lens,
             fused_ends=self.fused_ends.view(-1),
             sample_offsets=self.sample_offsets,
             prefill=prefill,
+            decode_token_rows=token_rows,
+            dense_row_lens=dense_row_lens,
+        )
+
+    def _varlen_decode_rows(
+        self, common: CommonAttentionMetadata, num_decodes: int, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Decodes of 1 to `rows` tokens, from the device query starts, as
+        requests of `rows` rows with their tokens in the last ones: each
+        request's first row of a token, and each of the step's tokens' row (a
+        CUDA graph's padding tokens': num_decodes * rows), in the persistent
+        buffers. Capture-safe."""
+        starts = common.query_start_loc[: num_decodes + 1].long()
+        first_rows = self.first_rows[:num_decodes]
+        first_rows.copy_(rows - starts.diff())
+        token = self.tokens[: len(common.slot_mapping)]
+        request = torch.searchsorted(starts[1:], token, right=True)
+        last = request.clamp(max=num_decodes - 1)
+        row = (last + 1) * rows - starts[last + 1] + token
+        token_rows = self.token_rows[: len(token)]
+        token_rows.copy_(row.masked_fill_(request == num_decodes, num_decodes * rows))
+        return first_rows, token_rows
+
+    def _decode_lengths(
+        self,
+        lengths: torch.Tensor,
+        num_decodes: int,
+        rows: int,
+        first_rows: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Each decode's key count for the selector it takes (dense or fused,
+        0 for the other), and its rows' counts, ends in its 128-row tile for
+        the fused one: row r of `rows` sees the first n - rows + r + 1 keys,
+        none before first_rows. The dense one's row counts only with
+        first_rows (varlen decodes). In the persistent buffers; capture-safe."""
+
+        def row_ends(lens: torch.Tensor, width: int) -> torch.Tensor:
+            column = torch.arange(width, device=self.device)
+            ends = (lens[:, None] - rows + 1 + column).clamp(min=0)
+            padding = column >= rows
+            if first_rows is not None:
+                padding = padding | (column < first_rows[:, None])
+            return ends.masked_fill(padding, 0)
+
+        rule = self.sdsa_config.fused("decode")
+        fused = _fused(rule, lengths)
+        dense_lens = fused_lens = dense_row_lens = None
+        if rule is not True:
+            dense_lens = self.dense_lens[:num_decodes]
+            dense_lens.copy_(lengths.masked_fill(fused, 0))
+            if first_rows is not None:
+                dense_row_lens = self.dense_row_lens[: num_decodes * rows]
+                dense_row_lens.view(num_decodes, rows).copy_(row_ends(dense_lens, rows))
+        if rule is not False:
+            fused_lens = self.fused_lens[:num_decodes]
+            fused_lens.copy_(lengths.masked_fill(~fused, 0))
+            self.fused_ends[:num_decodes] = row_ends(fused_lens, 128)
+        return dense_lens, fused_lens, dense_row_lens
+
+    def update_draft_decode_metadata(self, metadata: SdsaPagesMetadata) -> None:
+        # A draft decode step from the `common` views the runner wrote, in place:
+        # a CUDA graph replay of the draft steps runs no build.
+        assert isinstance(metadata, SdsaIndexerMetadata)
+        assert metadata.prefill is None and metadata.dcp_rounds is None
+        common, num_decodes = metadata.common, metadata.num_decodes
+        rows, first_rows = metadata.decode_rows, None
+        if metadata.decode_token_rows is not None:
+            first_rows, _ = self._varlen_decode_rows(common, num_decodes, rows)
+        self.kernel_page_slots(common)
+        self._decode_lengths(
+            common.seq_lens[:num_decodes], num_decodes, rows, first_rows
         )
 
     def _dcp_row_lengths(self, lengths: torch.Tensor, rows: int) -> torch.Tensor:
@@ -569,6 +699,7 @@ class SdsaIndexerMetadataBuilder(SdsaPagesMetadataBuilder):
             num_actual_tokens=common.num_actual_tokens,
             block_table=common.block_table_tensor[:num_reqs],
             slot_mapping=self.kernel_page_slots(common),
+            common=common,
             table_rows=slice(None, num_reqs),
             num_decodes=groups,
             decode_rows=rows,
@@ -971,6 +1102,36 @@ class SdsaAttentionImpl(AttentionImpl):
     ) -> torch.Tensor:
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError("SDSA does not support fused output quantization")
+        indexer = None
+        if attn_metadata is not None:
+            metadata = get_forward_context().attn_metadata
+            assert isinstance(metadata, dict)
+            indexer = metadata[self.indexer_name]
+            assert isinstance(indexer, SdsaIndexerMetadata)
+        if indexer is None or indexer.decode_token_rows is None:
+            return self._forward(layer, query, kv_cache, attn_metadata, output)
+        # Varlen decodes attend in the indexer's query rows: the rows without
+        # a token, and the padding tokens' row past them, attend to no key.
+        assert attn_metadata is not None
+        token_rows = indexer.decode_token_rows
+        rows = indexer.num_decodes * indexer.decode_rows
+        row_query = query.new_zeros(rows + 1, *query.shape[1:])
+        tokens = query[: len(token_rows)].view(torch.uint8)  # also FP8 queries
+        row_query.view(torch.uint8).index_copy_(0, token_rows, tokens)
+        row_output = output.new_zeros(rows + 1, *output.shape[1:])
+        row_metadata = replace(attn_metadata, num_actual_tokens=rows)
+        self._forward(layer, row_query, kv_cache, row_metadata, row_output)
+        out = output[: len(token_rows)]
+        return torch.index_select(row_output, 0, token_rows, out=out)
+
+    def _forward(
+        self,
+        layer: torch.nn.Module,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: SdsaPagesMetadata | None,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.token_sparse import token_sparse_kv_indices
 
