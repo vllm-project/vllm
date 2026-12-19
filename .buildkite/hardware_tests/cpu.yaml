@@ -56,6 +56,9 @@ steps:
   - vllm/v1/worker/cpu_worker.py
   - vllm/v1/worker/gpu/warmup.py
   - tests/v1/worker/test_cpu_sampling_warmup.py
+  - vllm/triton_utils/__init__.py
+  - vllm/triton_utils/cpu_target.py
+  - tests/kernels/test_triton_cpu_target.py
   commands:
     - |
       bash .buildkite/scripts/hardware_ci/run-cpu-test.sh 30m "
@@ -84,6 +87,7 @@ steps:
       tests/v1/worker/test_cpu_sampling_warmup.py \
       tests/kernels/mamba/test_mamba2_checkpoint_state.py \
       tests/kernels/mamba/cpu/test_cpu_mamba2_ops.py \
+      tests/kernels/test_triton_cpu_target.py \
       tests/v1/sample/test_topk_topp_sampler.py::TestTritonTopkTopp"
   parallelism: 2
 

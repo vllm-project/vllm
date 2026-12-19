@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 import vllm.envs as envs
+from vllm.platforms import current_platform
 from vllm.triton_utils.importing import (
     HAS_TRITON,
     TritonLanguagePlaceholder,
@@ -39,6 +40,11 @@ if envs.VLLM_TRITON_FORCE_FIRST_CONFIG:
     )
 
     _install_force_first_config()
+
+if HAS_TRITON and current_platform.is_cpu() and "cpu" in triton.backends.backends:
+    from vllm.triton_utils.cpu_target import install as _install_cpu_target
+
+    _install_cpu_target()
 
 LOG2E = 1.4426950408889634
 LOGE2 = 0.6931471805599453
