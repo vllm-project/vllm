@@ -72,7 +72,13 @@ from vllm.models.deepseek_v4.amd.model import (
 )
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v4.common.spec_decode import needs_mtp_hidden_buffer
-from vllm.models.deepseek_v41.amd import akr_draft, akr_hooks, akr_mhc, akr_moe
+from vllm.models.deepseek_v41.amd import (
+    akr_draft,
+    akr_experts,
+    akr_hooks,
+    akr_mhc,
+    akr_moe,
+)
 from vllm.models.deepseek_v41.amd.engram import RocmEngram
 from vllm.models.deepseek_v41.amd.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
@@ -201,6 +207,19 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         if ls is not None and ls.takes(hidden_states):
             return ls.forward(self, hidden_states, input_ids)
         return super().forward(hidden_states, input_ids, x_quant)
+
+    def _forward_mega_moe(
+        self,
+        hidden_states: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        x_quant: QuantizedActivation | None = None,
+    ) -> torch.Tensor:
+        # amd_kernels route `fused_ep8_shared`: the fused EP8 launch already
+        # adds the shared expert
+        m = hidden_states.shape[0]
+        if akr_experts.runs_shared_expert(self.experts, m, x_quant):
+            return self._forward_mega_moe_routed(hidden_states, input_ids, x_quant)
+        return super()._forward_mega_moe(hidden_states, input_ids, x_quant)
 
 
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:

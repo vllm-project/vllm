@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
     ROUTES,
+    SWIGLU_LIMIT,
     decode_rows,
     prepared,
     quant_activation,
@@ -198,9 +199,14 @@ def forward_parts(
 ) -> tuple[torch.Tensor, QuantizedActivation] | None:
     """The routed output and the shared expert's MXFP8 activation, for a caller
     that runs the shared down projection in its own epilogue. None, having done
-    nothing, where the shared-expert route does not serve."""
+    nothing, where the shared-expert route does not serve or the fused EP8
+    launch runs the shared expert (`fused_ep8_shared`)."""
+    from vllm.models.deepseek_v41.amd import akr_experts
+
     shared = moe.shared_experts
     if not moe.use_mega_moe or shared is None or shared.akr is None:
+        return None
+    if akr_experts.runs_shared_expert(moe.experts, x.shape[0], x_quant):
         return None
     act = shared.akr.activation(shared, x, x_quant)
     if act is None:
@@ -246,7 +252,7 @@ def _shared_gate_up(mlp):
     if (
         stock is None
         or not isinstance(mlp.act_fn, SiluAndMulWithClamp)
-        or mlp.act_fn.swiglu_limit != 10.0
+        or mlp.act_fn.swiglu_limit != SWIGLU_LIMIT
         or not takes_rocm_mxfp8_input(mlp.down_proj)
         or not stock[0].is_cuda
         or stock[0].shape[0] // 2 not in clamp_silu_mul_mxfp8_shapes()

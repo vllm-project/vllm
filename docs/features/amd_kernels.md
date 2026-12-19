@@ -63,6 +63,7 @@ route and amd-kernels entry.
 | `router` | backbone router (384 experts, top 6) | 1-1024 | |
 | `shared_expert` | shared expert `gate_up` + clamped SiLU-mul for `mhc_ffn` | 1-192 | |
 | `fused_ep8` | MegaMoE's routed experts (backbone and DSpark draft layers): dispatch, both GEMMs, combine in one launch | 1-1024 per rank | |
+| `fused_ep8_shared` | the target layers' FP8 shared expert (`gate_up`, clamped SwiGLU, `down`) and its add, inside the `fused_ep8` launch; also skips `mhc_ffn` | 1-512 per rank (`ExpertParallel.runs_shared_expert`), MXFP8 input | `fused_ep8` |
 | `mhc_seam` | AITER mHC seam (post-mix, pre-mix, Sinkhorn, RMSNorm), MXFP8 output | 1-288, 513-720 | |
 | `mhc_tail` | last post-mix, collapse and final RMSNorm | 1-1024 | |
 | `mhc_wo_b` | `wo_b` with the attention post-mix as epilogue | 1-64 | `mhc_seam`, `wo_a` |
@@ -75,6 +76,15 @@ route and amd-kernels entry.
 `fused_ep8` needs EP size 8 and the unfused shared expert; above 1024 rows per
 rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
+
+`fused_ep8_shared` decides on the DP-group maximum like `fused_ep8`; where it
+serves, the MoE block runs no shared expert of its own and the next layer
+takes the plain `mhc_seam`. Elsewhere (more rows, the DSpark draft layers) the
+launch runs the routed experts alone and the stock shared expert path runs.
+The kernel takes no bf16 rows with the shared expert, so the route fails at
+load unless every target layer's MoE input is MXFP8 codes on every call.
+It keeps a copy of the shared expert in the kernel's layout (about 36 MB per
+layer); weight updates refresh it in place.
 
 ## Configuration keys
 
