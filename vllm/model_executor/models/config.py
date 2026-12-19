@@ -1774,7 +1774,13 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     "Qwen4Exp supports only the following speculative decoding "
                     f"methods on this platform: {sorted(supported_methods)}"
                 )
-        if current_platform.is_cpu():
+        if current_platform.is_cuda():
+            from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
+                maybe_select_qwen4_mega_moe,
+            )
+
+            maybe_select_qwen4_mega_moe(vllm_config)
+        elif current_platform.is_cpu():
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 
             verify_cpu_config(vllm_config)

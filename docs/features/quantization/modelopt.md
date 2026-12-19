@@ -85,6 +85,18 @@ other dispatch paths retain their backend-specific behavior.
 Set `VLLM_MOE_SKIP_PADDING=0` before starting the engine to disable this
 optimization for comparisons.
 
+## Qwen3.8-Flash-Next NVFP4 MoE megakernel
+
+The `qwen4_mega_moe` MoE backend runs the routed experts of `nvidia/Qwen3.8-Flash-Next-NVFP4` (architecture `Qwen4ExpForConditionalGeneration`, or `Qwen4ExpForCausalLM`) on vLLM's CuTeDSL MoE megakernel, which dispatches the tokens, computes the NVFP4 experts and combines the outputs in one backend instead of the framework all-gather/reduce-scatter. It is the default (`--moe-backend auto`) for these models on DEP2, DEP4 and DEP8 with SM100/SM103 GPUs, for example:
+
+```bash
+vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 -dp 4 -tp 1 --enable-expert-parallel
+```
+
+`auto` picks it when all of these hold: data parallel size 2, 4 or 8 with `--enable-expert-parallel`, all DP ranks started by one vLLM launch on one host (not external DP load balancing with `--data-parallel-rank`, the Ray DP backend, nor `distributed_executor_backend="external_launcher"`) unless the hosts share NVLink (GB200, GB300 or VR200 racks); tensor, pipeline and prefill context parallel size 1; routed experts with the model's MoE geometry (hidden size 2560, intermediate size 640, 512 experts, top-10) that run as stored in the ModelOpt NVFP4 checkpoint (W4A4, so no `--quantization-config` that requantizes them or overrides their activation quantization); bfloat16 activations; no LoRA, micro-batching (dual batch overlap or `--ubatch-size` > 1), elastic EP, redundant EPLB experts, CPU weight offloading (`--cpu-offload-gb` or `--offload-group-size`) or `VLLM_BATCH_INVARIANT=1`; linear expert placement; `--all2all-backend` unset or `allgather_reducescatter`. Otherwise `auto` keeps the regular backend and logs the unmet requirements at info level. Any other `--moe-backend`, for example `flashinfer_cutedsl`, opts out. `--moe-backend qwen4_mega_moe` requests it explicitly; on a deployment it cannot run, startup fails with one error that lists every unmet requirement. Unlike `auto`, it also accepts external DP load balancing and the Ray DP backend, trusting that all ranks share one host.
+
+The backend binds the internal `passthrough` all2all value. The shared expert still runs outside the kernel. An MTP draft (`--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`) keeps the regular MoE backend with `allgather_reducescatter` communication.
+
 ## Benchmarking with dummy weights
 
 For performance experiments with random weights, use `--load-format dummy`.
