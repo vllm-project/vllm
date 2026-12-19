@@ -40,6 +40,7 @@ post-sigmoid `beta`, as the GDP prefill calls it.
 from __future__ import annotations
 
 import threading
+from typing import Literal
 
 import torch
 
@@ -85,7 +86,18 @@ def _layout(t):
 
 
 def _flashinfer_call(
-    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+    q,
+    k,
+    v,
+    g,
+    beta,
+    num_householder,
+    initial_state,
+    cu_seqlens,
+    output,
+    *,
+    backend="auto",
+    cu_seqlens_cpu=None,
 ):
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
@@ -101,6 +113,8 @@ def _flashinfer_call(
         cu_seqlens=cu_seqlens,
         use_qk_l2norm_in_kernel=False,
         output=output,
+        backend=backend,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
 
 
@@ -265,7 +279,25 @@ def gdp_prefill(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     output: torch.Tensor | None = None,
+    *,
+    backend: Literal["auto", "cudnn", "cake"] = "auto",
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # Recorded launches are cuDNN-only.
+    if backend != "auto":
+        return _flashinfer_call(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            num_householder,
+            initial_state,
+            cu_seqlens,
+            output,
+            backend=backend,
+            cu_seqlens_cpu=cu_seqlens_cpu,
+        )
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
     # The device as well as the stream: every device's default stream is 0.
