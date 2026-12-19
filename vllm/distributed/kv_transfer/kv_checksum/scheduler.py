@@ -13,7 +13,7 @@ send them in their own messages. A consumer uses the checksums in its
 request's kv_transfer_params, or those its connector received with the load.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
@@ -216,15 +217,15 @@ class KVChecksumScheduler:
     def __init__(
         self,
         vllm_config: "VllmConfig",
-        kv_cache_manager: "KVCacheManager",
+        kv_cache_config: "KVCacheConfig",
+        get_blocks: Callable[[str], "KVCacheBlocks"],
         connector: KVConnectorBase_V1,
     ):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         parallel_config = vllm_config.parallel_config
         self._connector = connector
-        self._kv_cache_manager = kv_cache_manager
-        kv_cache_config = kv_cache_manager.kv_cache_config
+        self._get_blocks = get_blocks
         self._tp_size = parallel_config.tensor_parallel_size
         self._num_workers = (
             self._tp_size
@@ -252,7 +253,12 @@ class KVChecksumScheduler:
     ) -> "KVChecksumScheduler | None":
         if connector is None or not kv_checksum_enabled(vllm_config):
             return None
-        return cls(vllm_config, kv_cache_manager, connector)
+        return cls(
+            vllm_config,
+            kv_cache_manager.kv_cache_config,
+            kv_cache_manager.get_blocks,
+            connector,
+        )
 
     def add_recv(
         self, request: "Request", num_tokens: int, num_external_tokens: int
@@ -287,7 +293,7 @@ class KVChecksumScheduler:
         ):
             return
         blocks = self._blocks(
-            self._kv_cache_manager.get_blocks(request.request_id),
+            self._get_blocks(request.request_id),
             num_tokens - num_external_tokens,
             num_tokens,
         )
@@ -320,9 +326,7 @@ class KVChecksumScheduler:
                 continue
             params = request.kv_transfer_params
             if params and params.get("do_remote_decode"):
-                blocks = self._blocks(
-                    self._kv_cache_manager.get_blocks(req_id), 0, num_tokens
-                )
+                blocks = self._blocks(self._get_blocks(req_id), 0, num_tokens)
                 # A new prefill (after a preemption) replaces an earlier one.
                 self._sends[req_id] = _Pending(blocks)
                 reqs_to_send[req_id] = blocks

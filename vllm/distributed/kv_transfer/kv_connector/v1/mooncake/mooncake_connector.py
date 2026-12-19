@@ -1539,9 +1539,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        super().bind_kv_cache_manager(kv_cache_manager)
         if self.connector_scheduler is not None:
-            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
+            self.connector_scheduler.bind_state_checkpoint_tokens(
+                kv_cache_manager.get_state_checkpoint_tokens
+            )
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
@@ -1727,8 +1728,8 @@ class MooncakeConnectorScheduler:
                 for g in kv_cache_config.transfer_groups
             )
         )
-        # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
-        self._kv_cache_manager: KVCacheManager | None = None
+        # Set by `bind_state_checkpoint_tokens`, see `_num_prefill_backoff_tokens`.
+        self._get_state_checkpoint_tokens: Callable[[int], int] | None = None
         # GDN is represented as a MambaSpec in vLLM. This Mooncake MambaSpec
         # path is currently tested with GDN; Mamba2 is not validated yet.
         self._has_mamba = kv_cache_config.has_mamba_layers
@@ -1788,8 +1789,10 @@ class MooncakeConnectorScheduler:
             for i, blocks in enumerate(selected)
         ]
 
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
+    def bind_state_checkpoint_tokens(
+        self, get_state_checkpoint_tokens: Callable[[int], int]
+    ) -> None:
+        self._get_state_checkpoint_tokens = get_state_checkpoint_tokens
 
     def _prefill_backoff(self) -> int:
         """Trailing prompt tokens the prefiller must not compute; the decoder
@@ -1810,8 +1813,8 @@ class MooncakeConnectorScheduler:
             return 0
         if not self._mamba_checkpoint_backoff:
             return backoff
-        if self._kv_cache_manager is not None:
-            checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
+        if self._get_state_checkpoint_tokens is not None:
+            checkpoint = self._get_state_checkpoint_tokens(
                 num_prompt_tokens - backoff + 1
             )
             if checkpoint > 0:

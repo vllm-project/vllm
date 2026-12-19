@@ -313,9 +313,7 @@ def test_lookahead_hashes_follow_truncated_prefill(
     )
     scheduler = scheduler_cls(config, "test-engine", kv_config)
     # No Mamba checkpoint cut: only the lookahead backoff truncates.
-    scheduler.bind_kv_cache_manager(
-        SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
-    )
+    scheduler.bind_state_checkpoint_tokens(lambda num_tokens: 0)
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -825,12 +823,8 @@ def _bind_mooncake_mamba_checkpoints(
 ) -> None:
     block_size = scheduler.block_size
     scheduler._mamba_checkpoint_backoff = backoff
-    scheduler.bind_kv_cache_manager(
-        SimpleNamespace(
-            get_state_checkpoint_tokens=lambda num_tokens: (
-                (num_tokens - 1) // block_size * block_size
-            )
-        )
+    scheduler.bind_state_checkpoint_tokens(
+        lambda num_tokens: (num_tokens - 1) // block_size * block_size
     )
 
 

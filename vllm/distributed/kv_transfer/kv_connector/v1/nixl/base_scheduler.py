@@ -5,6 +5,7 @@
 import ipaddress
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -43,7 +44,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -109,8 +110,8 @@ class NixlBaseConnectorScheduler:
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
 
-        # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
-        self._kv_cache_manager: KVCacheManager
+        # Set by `bind_state_checkpoint_tokens`, see `_num_prefill_backoff_tokens`.
+        self._get_state_checkpoint_tokens: Callable[[int], int]
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -477,8 +478,10 @@ class NixlBaseConnectorScheduler:
             self.vllm_config.num_reprefillable_tokens,
         )
 
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
+    def bind_state_checkpoint_tokens(
+        self, get_state_checkpoint_tokens: Callable[[int], int]
+    ) -> None:
+        self._get_state_checkpoint_tokens = get_state_checkpoint_tokens
 
     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
         """Trailing prompt tokens the prefiller skips and the decoder
@@ -496,9 +499,7 @@ class NixlBaseConnectorScheduler:
             return backoff
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the
         # cut also clears a wider backoff window (multi-module MTP).
-        checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
-            num_prompt_tokens - backoff + 1
-        )
+        checkpoint = self._get_state_checkpoint_tokens(num_prompt_tokens - backoff + 1)
         if checkpoint > 0:
             return num_prompt_tokens - checkpoint
         return backoff
