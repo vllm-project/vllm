@@ -59,6 +59,7 @@ class FlashInferPcieIpcAllReduce:
         self.rank = dist.get_rank(group)
         self.workspace: Any | None = None
         self.hidden_dim = 0
+        self.hidden_dims: tuple[int, ...] = ()
         self.dtype: torch.dtype | None = None
 
         if not _pcie_ipc_available:
@@ -114,8 +115,13 @@ class FlashInferPcieIpcAllReduce:
         dtype: torch.dtype,
         capture_sizes: Sequence[int],
         tune_cache: Path,
+        extra_hidden_dims: Sequence[int] = (),
     ) -> None:
-        """Allocate, tune, and prepare the exact graph-capture shapes."""
+        """Allocate, tune, and prepare the exact graph-capture shapes.
+
+        `extra_hidden_dims` are narrower row widths the model also all-reduces
+        (e.g. a latent MoE output); they share the workspace sized for
+        `hidden_dim`."""
         if self.disabled or self.workspace is not None:
             return
         if dtype not in _SUPPORTED_DTYPES:
@@ -137,6 +143,12 @@ class FlashInferPcieIpcAllReduce:
             return
 
         self.hidden_dim = int(hidden_dim)
+        self.hidden_dims = tuple(
+            dict.fromkeys(
+                [self.hidden_dim]
+                + [int(h) for h in extra_hidden_dims if 0 < h <= self.hidden_dim]
+            )
+        )
         self.dtype = dtype
         max_numel = batches[-1] * self.hidden_dim
         workspace = flashinfer_comm.PcieIpcAllReduceWorkspace(
@@ -154,18 +166,21 @@ class FlashInferPcieIpcAllReduce:
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         workspace.tune(
-            [self.hidden_dim],
+            list(self.hidden_dims),
             dtype=dtype,
             tune_group=self.tune_group,
         )
-        workspace.prepare([(batch, self.hidden_dim) for batch in batches], dtype=dtype)
+        workspace.prepare(
+            [(batch, hidden) for hidden in self.hidden_dims for batch in batches],
+            dtype=dtype,
+        )
         torch.accelerator.synchronize(self.device)
         workspace.rebind_stream()
         logger.info_once(
-            "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dim=%d, "
+            "Initialized FlashInfer PCIe IPC all-reduce for TP%d, hidden_dims=%s, "
             "dtype=%s, max_tokens=%d.",
             self.world_size,
-            self.hidden_dim,
+            ", ".join(map(str, self.hidden_dims)),
             dtype,
             batches[-1],
         )
@@ -178,7 +193,7 @@ class FlashInferPcieIpcAllReduce:
             and inp.is_cuda
             and inp.is_contiguous()
             and inp.dim() == 2
-            and inp.shape[1] == self.hidden_dim
+            and inp.shape[1] in self.hidden_dims
             and inp.dtype == self.dtype
             and workspace.supports(inp)
         )
@@ -251,4 +266,12 @@ def warmup_flashinfer_pcie_ipc_allreduce(worker: "Worker") -> None:
         dtype=worker.model_config.dtype,
         capture_sizes=capture_sizes,
         tune_cache=tune_cache,
+        extra_hidden_dims=_extra_all_reduce_widths(worker.model_config),
     )
+
+
+def _extra_all_reduce_widths(model_config) -> tuple[int, ...]:
+    """Row widths besides the hidden size that decode graphs all-reduce over
+    TP: a latent MoE reduces its routed output at `moe_latent_size`."""
+    latent = getattr(model_config.hf_text_config, "moe_latent_size", None)
+    return (int(latent),) if latent else ()
