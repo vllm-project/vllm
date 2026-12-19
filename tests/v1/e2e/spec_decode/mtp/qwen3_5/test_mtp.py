@@ -18,6 +18,7 @@ from vllm import SamplingParams, TokensPrompt
 from vllm.model_executor.model_loader.weight_utils import download_weights_from_hf
 from vllm.platforms import current_platform
 from vllm.v1.metrics.reader import Vector
+from vllm.v1.sample.ops import topk_topp_triton
 
 from ...utils import (
     assert_request_outputs_match,
@@ -260,6 +261,42 @@ def test_mtp_draft_temperature_scale_preserves_greedy_target(vllm_runner):
             name_0="greedy_draft",
             name_1=f"draft_temperature_scale={scale}",
         )
+
+
+@single_gpu_only
+@pytest.mark.skipif(
+    not topk_topp_triton.is_supported(2),
+    reason="Draft masking requires the Triton top-k/top-p filter",
+)
+def test_mtp_synthetic_drafts_respect_single_token_support(vllm_runner):
+    """With all drafts accepted, a one-token filter reproduces greedy drafts."""
+    model = "Qwen/Qwen3.5-0.8B-Base"
+    prompts = ["Write the beginning of a short story about a robot."] * 2
+    params = [
+        SamplingParams(temperature=1, top_k=1, seed=42, max_tokens=32, ignore_eos=True),
+        SamplingParams(
+            temperature=1, top_p=1e-5, seed=43, max_tokens=32, ignore_eos=True
+        ),
+    ]
+    token_ids = {}
+    for method in ("greedy", "probabilistic"):
+        with vllm_runner(
+            model,
+            max_model_len=128,
+            max_num_seqs=len(prompts),
+            disable_log_stats=False,
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 3,
+                "draft_sample_method": method,
+                "rejection_sample_method": "synthetic",
+                "synthetic_acceptance_rates": [1.0, 1.0, 1.0],
+            },
+        ) as runner:
+            outputs = runner.llm.generate(prompts, params)
+            assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
+        token_ids[method] = [o.outputs[0].token_ids for o in outputs]
+    assert token_ids["probabilistic"] == token_ids["greedy"]
 
 
 @pytest.mark.parametrize(
