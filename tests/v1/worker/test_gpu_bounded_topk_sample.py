@@ -10,12 +10,12 @@ pytest.importorskip("triton")
 if not current_platform.is_rocm():
     pytest.skip("ROCm AITER topk_select required", allow_module_level=True)
 
-from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.topk_sample import (
     bounded_topk_available,
     bounded_topk_sample,
 )
+from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
 
 if not bounded_topk_available():
     pytest.skip("AITER topk_select unavailable", allow_module_level=True)

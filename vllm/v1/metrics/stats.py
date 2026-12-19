@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import QueuedWorkload, ScheduledWorkload
 from vllm.v1.metrics.perf import PerfStats
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 
 logger = init_logger(__name__)
 
@@ -249,6 +249,10 @@ class SchedulerStats:
     # iterations in iteration_records ran. Only with
     # --enable-logging-iteration-details.
     queued_workload: QueuedWorkload | None = None
+    # True on the stats EngineCore sends when it stops stepping, False on those
+    # it sends when it resumes, None on all others. Only with
+    # --enable-logging-iteration-details.
+    engine_idle: bool | None = None
 
     prefix_cache_stats: PrefixCacheStats = field(default_factory=PrefixCacheStats)
     connector_prefix_cache_stats: PrefixCacheStats | None = None

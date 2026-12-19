@@ -19,6 +19,10 @@
 #
 # [tool.uv.sources]
 # torch = { index = "pytorch-cpu" }
+#
+# [tool.uv]
+# # xgrammar needs triton only for its GPU bitmask kernel, which the replay never uses.
+# exclude-dependencies = ["triton"]
 # ///
 """Replay the grammar cases exported by the roundtrip tests through XGrammar.
 

@@ -6,7 +6,7 @@
 //!
 //! Each item becomes one ordinary text request with `max_tokens=1` that asks
 //! for the label tokens' logprobs, so sampling-parameter validation
-//! (`max_logprobs`, vocabulary range, cache salt) stays in `vllm-text`.
+//! (label count, vocabulary range, cache salt) stays in `vllm-text`.
 
 mod types;
 
@@ -14,13 +14,11 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::future;
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 use vllm_text::{
     CollectedTextOutput, FinishReason, Prompt, PromptTruncation, PromptTruncationLimit,
     SamplingParams, TextDecodeOptions, TextOutputStreamExt as _, TextRequest, TruncationSide,
@@ -34,15 +32,14 @@ use crate::error::{
 };
 use crate::routes::openai::utils::types::Usage;
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, unix_timestamp};
+use crate::utils::{Json, resolve_request_context, unix_timestamp};
 
 /// Score every item of one request, each as its own engine request.
 pub async fn generative_scoring(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    request: Result<Json<GenerativeScoringRequest>, JsonRejection>,
+    Json(request): Json<GenerativeScoringRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = request?;
     let ctx = resolve_request_context(
         &headers,
         "generative-scoring-",
@@ -191,12 +188,12 @@ pub async fn generative_scoring(
 /// ([`SamplingParams::neutral`]), not the model's generation config: under
 /// `--logprobs-mode processed_logprobs` the logprobs are taken after
 /// temperature and top-k/p, and the scored distribution must not depend on
-/// the model's sampling defaults.
+/// the model's sampling defaults. `logprobs` stays unset, so a request may
+/// have more labels than `--max-logprobs`.
 fn label_read_sampling_params(label_token_ids: &[u32]) -> SamplingParams {
     SamplingParams {
         watermarking: Some(false),
         max_tokens: Some(1),
-        logprobs: Some(i32::try_from(label_token_ids.len()).unwrap_or(i32::MAX)),
         logprob_token_ids: Some(label_token_ids.to_vec()),
         ..SamplingParams::neutral()
     }

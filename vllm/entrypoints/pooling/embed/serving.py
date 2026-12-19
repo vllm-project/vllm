@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 from typing import TypeAlias, assert_never, cast
 
 from fastapi.responses import Response, StreamingResponse
 
+from vllm import envs
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.outputs import PoolingRequestOutput
 from vllm.utils.serial_utils import EmbedDType, Endianness
@@ -15,7 +17,6 @@ from ..utils import (
     BytesEncodingFormat,
     JsonEncodingFormat,
     build_pooling_bytes_streaming_response,
-    encode_pooling_output_float,
     encode_pooling_output_float_or_ndarray,
     get_pooling_output_encoder,
     get_pooling_usage,
@@ -48,7 +49,15 @@ class ServingEmbedding(PoolingServing):
         self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
     ):
         await super()._preprocessing(io_processor, ctx)
-        self.io_processor.maybe_pre_process_chunked(ctx)
+        if (
+            envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0
+            and self.io_processor.enable_chunked_processing
+        ):
+            await asyncio.get_running_loop().run_in_executor(
+                self._executor, self.io_processor.maybe_pre_process_chunked, ctx
+            )
+        else:
+            self.io_processor.maybe_pre_process_chunked(ctx)
 
     def _build_response(
         self,
@@ -175,10 +184,6 @@ class ServingEmbedding(PoolingServing):
         request = ctx.request
         assert isinstance(request, CohereEmbedRequest)
 
-        all_floats = [
-            cast(list[float], encode_pooling_output_float(out))
-            for out in ctx.final_res_batch
-        ]
         total_tokens = get_pooling_usage(ctx.final_res_batch).prompt_tokens
 
         has_image_input = request.images is not None or any(
@@ -189,13 +194,12 @@ class ServingEmbedding(PoolingServing):
         image_tokens = total_tokens if has_image_input else 0
         texts_echo = request.texts
 
-        embedding_types = request.embedding_types or ["float"]
-        embeddings_obj = build_typed_embeddings(all_floats, embedding_types)
-
         input_tokens = total_tokens - image_tokens
         response = CohereEmbedResponse(
             id=ctx.request_id,
-            embeddings=embeddings_obj,
+            embeddings=build_typed_embeddings(
+                ctx.final_res_batch, request.embedding_types or ["float"]
+            ),
             texts=texts_echo,
             meta=CohereMeta(
                 billed_units=CohereBilledUnits(

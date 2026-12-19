@@ -787,6 +787,7 @@ def _sm107_nvfp4_init_warmup_forward(
     vllm_config = VllmConfig()
     vllm_config.parallel_config.data_parallel_size = world_size
     vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.enable_eplb = True
     vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
 
     with set_current_vllm_config(vllm_config):
@@ -923,6 +924,7 @@ def _sm107_mxfp4_init_warmup_forward(
     vllm_config = VllmConfig()
     vllm_config.parallel_config.data_parallel_size = world_size
     vllm_config.parallel_config.enable_expert_parallel = True
+    vllm_config.parallel_config.enable_eplb = True
     vllm_config.kernel_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
 
     with set_current_vllm_config(vllm_config):
@@ -1362,7 +1364,10 @@ def _fake_mega_layer(
     class FakeMegaLayer:
         def __init__(self, *args) -> None:
             layer_args.append(args)
-            self._transformed = args[3].transformed_weights
+            self.transformed_weights = args[3].transformed_weights
+
+        def get_transformed_weights(self):
+            return self.transformed_weights
 
         def create_workspace(self, max_tokens_per_rank: int) -> object:
             assert workspace_capacities is not None
