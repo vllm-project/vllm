@@ -89,6 +89,7 @@ class BatchExecutionDescriptor:
     num_active_loras: int = 0
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
+    prefill_only: bool = False
 
     def dummy_num_reqs(self, max_num_reqs: int) -> int:
         return self.num_reqs or min(self.num_tokens, max_num_reqs)
@@ -682,6 +683,16 @@ class ModelCudaGraphManager(CudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
+        if vllm_config.model_config.allow_disaggregated_quantization:
+            # Pair general graphs so memory profiling samples both precisions.
+            # Capture A4 first to include its quantization buffers in the pool.
+            for mode, descs in self._capture_descs.items():
+                captures = []
+                for desc in descs:
+                    if desc.uniform_token_count is None and desc.max_query_len is None:
+                        captures.append(replace(desc, prefill_only=True))
+                    captures.append(desc)
+                self._capture_descs[mode] = captures
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
         # Outputs of the FULL graphs that return their own tensors (see
@@ -884,12 +895,11 @@ class ModelCudaGraphManager(CudaGraphManager):
                 is_padding = pcp_manager.moe_is_padding(is_padding)
 
             def forward_fn(cg_mode: CUDAGraphMode) -> None:
-                batch_descriptor = None
-                if cg_mode == CUDAGraphMode.PIECEWISE:
-                    batch_descriptor = BatchDescriptor(
-                        num_tokens=num_tokens,
-                        num_active_loras=desc.num_active_loras,
-                    )
+                batch_descriptor = BatchDescriptor(
+                    num_tokens=num_tokens,
+                    num_active_loras=desc.num_active_loras,
+                    prefill_only=desc.prefill_only,
+                )
                 with set_forward_context(
                     attn_metadata,
                     self.vllm_config,

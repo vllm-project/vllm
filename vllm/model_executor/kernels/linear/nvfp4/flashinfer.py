@@ -4,6 +4,7 @@
 import torch
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.forward_context import is_prefill_only
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
 )
@@ -26,10 +27,10 @@ from vllm.utils.flashinfer import (
     has_flashinfer_bf16_fp4,
 )
 
-from .base import NVFP4_A16_MAX_TOKENS, NvFp4LinearKernel, NvFp4LinearLayerConfig
+from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 
 
-# Keep the row-count decision opaque to torch.compile for dynamic M.
+# Read batch metadata inside the op so torch.compile cannot specialize on it.
 @torch.library.custom_op("vllm::cutedsl_dynamic_nvfp4", mutates_args=())
 def _cutedsl_dynamic_nvfp4(
     x: torch.Tensor,
@@ -39,7 +40,7 @@ def _cutedsl_dynamic_nvfp4(
     input_scale_inv: torch.Tensor,
     alpha: torch.Tensor,
 ) -> torch.Tensor:
-    if x.shape[0] <= NVFP4_A16_MAX_TOKENS:
+    if not is_prefill_only():
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
         return flashinfer_mm_bf16_fp4(x, weight, scale, global_scale)

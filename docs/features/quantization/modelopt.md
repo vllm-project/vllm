@@ -54,9 +54,10 @@ following `quantization.quant_algo` values:
 With `--allow-disaggregated-quantization`, compatible ModelOpt kernels can
 choose between BF16 and NVFP4 activations on the same weights. For example,
 use `{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
-with a calibrated `input_scale`. The backend selects one precision for the
-entire call based on the input row count, including padding.
-Batching and padding can change the result and reduce accuracy.
+with a calibrated `input_scale`. Kernels use NVFP4 for prefill-only batches and
+BF16 for the whole batch if it contains any decode tokens. Graph padding does
+not affect this decision. This optimization can reduce accuracy.
+B12X requires [FlashInfer activation overrides](https://github.com/flashinfer-ai/flashinfer/pull/11087).
 The flag preserves backend priority. Kernels without this optimization keep
 their usual precision. By default, vLLM ignores `input_quant_algo`.
 

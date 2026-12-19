@@ -2466,6 +2466,7 @@ def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace
     """Allow precision changes only on the normally selected backend."""
     from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
     from vllm._custom_ops import scaled_fp4_quant
+    from vllm.forward_context import BatchDescriptor, set_forward_context
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
     sm12x = current_platform.is_device_capability_family(120)
@@ -2498,11 +2499,13 @@ def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace
         layer.input_scale.fill_(1 / 448)
         weight = layer.quant_method.dequantize_weight(layer).float()
         layer.quant_method.process_weights_after_loading(layer)
-        for rows in (1, 32):
-            x = torch.randn(rows, 512, dtype=torch.bfloat16)
-            result, _ = layer(x)
+        x = torch.randn(32, 512, dtype=torch.bfloat16)
+        for prefill_only in (False, True):
+            desc = BatchDescriptor(num_tokens=32, prefill_only=prefill_only)
+            with set_forward_context(None, config, batch_descriptor=desc):
+                result, _ = layer(x)
             ref = x.float()
-            if not marlin and hint == "NVFP4" and rows == 32:
+            if not marlin and hint == "NVFP4" and prefill_only:
                 packed, scales = scaled_fp4_quant(x, torch.tensor(448.0))
                 ref = dequantize_nvfp4_to_dtype(
                     packed, scales, 448, torch.float32, "cuda"
