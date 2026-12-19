@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """LoRA utilities for the Model Runner V2 and cudagraph."""
 
+import itertools
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -61,8 +62,13 @@ def get_num_active_loras_for_dispatch(
 def create_lora_capture_hook(
     lora_config: "LoRAConfig | None",
     runner: Any,
+    use_gpu_slots: bool = False,
 ) -> Callable[[int, int, int], None] | None:
-    """Create a hook to set up LoRA state before each cudagraph capture."""
+    """Create a hook to set up LoRA state before each cudagraph capture.
+
+    With `use_gpu_slots` (runtime capture), requests map to the adapters in GPU
+    slots; empty slots are zero and get placeholder ids for the capture only.
+    """
     if lora_config is None:
         return None
 
@@ -73,10 +79,21 @@ def create_lora_capture_hook(
         num_extra = num_tokens % num_reqs
         if num_extra > 0:
             num_scheduled[-num_extra:] += 1
-        with runner.maybe_select_dummy_loras(
-            lora_config, num_scheduled, num_active_loras=num_active_loras
-        ):
-            pass
+        slots = runner.lora_manager._adapter_manager.lora_index_to_id
+        empty = [i for i, x in enumerate(slots) if x is None] if use_gpu_slots else []
+        for i in empty:
+            slots[i] = next(n for n in itertools.count(1) if n not in slots)
+        try:
+            with runner.maybe_select_dummy_loras(
+                lora_config,
+                num_scheduled,
+                num_active_loras=num_active_loras,
+                lora_ids=list(slots) if use_gpu_slots else None,
+            ):
+                pass
+        finally:
+            for i in empty:
+                slots[i] = None
 
     return hook
 

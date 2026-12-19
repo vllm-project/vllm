@@ -197,6 +197,18 @@ def test_measure_kv_cache_bytes():
         )
         == 5 * gib
     )
+    # Runtime CUDA graphs are allocated after sizing and stay allocated, so
+    # their reserve comes off the KV cache in full, on either bound.
+    for budget, expected in ((20 * gib, 4 * gib), (9 * gib, 3 * gib)):
+        assert (
+            measure_kv_cache_bytes(
+                requested_memory=budget,
+                transient_peak_bytes=gib,
+                persistent_reserve_bytes=2 * gib,
+                **common,
+            )
+            == expected
+        )
     # So is a larger growth of torch's reservation over the same steps
     # (fragmentation), without raising the margin, which scales with the
     # allocated peak alone.

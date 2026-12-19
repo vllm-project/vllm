@@ -2444,6 +2444,7 @@ class VllmConfig:
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
         self._validate_kv_checksum()
+        self._validate_runtime_cudagraph()
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
@@ -3765,6 +3766,35 @@ class VllmConfig:
                 "a host (e.g. NIXL) fall back to TCP. Transfers across hosts use "
                 "RDMA."
             )
+
+    def _validate_runtime_cudagraph(self) -> None:
+        if not self.compilation_config.runtime_cudagraph_config.enabled:
+            return
+        spec = self.speculative_config
+        if (
+            not current_platform.is_cuda()
+            or self.parallel_config.data_parallel_size > 1
+            or self.parallel_config.enable_eplb
+            or self.parallel_config.enable_elastic_ep
+            or self.attention_config.hisparse_config is not None
+            or (self.model_config is not None and self.model_config.enable_sleep_mode)
+            or (spec is not None and spec.enable_adaptive_verification)
+        ):
+            raise ValueError(
+                "Runtime CUDA graph capture is CUDA only, and does not support data "
+                "parallelism, elastic EP, EPLB, HiSparse, sleep mode or adaptive "
+                "verification."
+            )
+        from vllm.v1.worker.gpu.cudagraph_policy import make_runtime_graph_policy
+
+        rt = self.compilation_config.runtime_cudagraph_config
+        try:
+            make_runtime_graph_policy(rt.policy, rt.max_graphs or 1, rt.policy_kwargs)
+        except Exception as e:
+            raise ValueError(
+                f"Invalid runtime CUDA graph policy {rt.policy!r} or policy_kwargs "
+                f"{rt.policy_kwargs}: {e}"
+            ) from e
 
     def _validate_adaptive_verification(self) -> None:
         spec_config = self.speculative_config
