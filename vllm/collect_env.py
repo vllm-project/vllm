@@ -88,7 +88,7 @@ DEFAULT_CONDA_PATTERNS = {
     "zmq",
     "nvidia",
     "pynvml",
-    "flashinfer-python",
+    "flashinfer",
     "helion",
 }
 
@@ -105,7 +105,7 @@ DEFAULT_PIP_PATTERNS = {
     "zmq",
     "nvidia",
     "pynvml",
-    "flashinfer-python",
+    "flashinfer",
     "helion",
 }
 

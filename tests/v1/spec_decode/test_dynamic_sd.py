@@ -5,9 +5,9 @@
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.structured_output import StructuredOutputManager
 
 
@@ -30,15 +30,11 @@ def _make_scheduler_with_dynamic_sd(
     max_num_seqs: int = 16,
     max_num_batched_tokens: int = 8192,
     runtime_num_speculative_tokens: int = 3,
-    enable_prefix_caching: bool = False,
-    block_size: int = 16,
 ) -> Scheduler:
     base_scheduler = create_scheduler(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
         num_speculative_tokens=runtime_num_speculative_tokens,
-        enable_prefix_caching=enable_prefix_caching,
-        block_size=block_size,
     )
 
     speculative_config = base_scheduler.vllm_config.speculative_config
@@ -259,62 +255,39 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert output.num_spec_tokens_to_schedule == 3
 
 
-def test_uniform_scheduled_spec_tokens_detects_uniform_and_mixed_batches():
-    reqs = create_requests(num_requests=3, num_tokens=4)
-    uniform_map = {r.request_id: [10, 11] for r in reqs}
-    assert Scheduler._uniform_scheduled_spec_tokens(reqs, uniform_map) == 2
-
-    mixed_map = {
-        reqs[0].request_id: [10, 11],
-        reqs[1].request_id: [10],
-        reqs[2].request_id: [10, 11],
-    }
-    assert Scheduler._uniform_scheduled_spec_tokens(reqs, mixed_map) == 0
-    assert Scheduler._uniform_scheduled_spec_tokens([], uniform_map) == 0
-    empty_map = {r.request_id: [] for r in reqs}
-    assert Scheduler._uniform_scheduled_spec_tokens(reqs, empty_map) == 0
-
-
-def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k():
-    """A new first-decode request (full prefix-cache hit) joining a running
-    dynamic-SD batch at uniform K=2 is padded to 1 + 2 tokens with (-1)
-    placeholders so FULL_DECODE_ONLY cudagraph stays eligible."""
-    scheduler = _make_scheduler_with_dynamic_sd(
-        [(1, 1, 3), (2, 16, 2)],
-        max_num_seqs=16,
-        max_num_batched_tokens=1024,
-        runtime_num_speculative_tokens=3,
+@pytest.mark.parametrize(
+    "drafts, expected_padding",
+    [
+        ([[1, 2], [3, 4]], [-1, -1]),
+        ([[1, 2], [3]], []),
+        ([[1, 2], []], []),
+        ([[], []], []),
+    ],
+)
+def test_dynamic_sd_pads_new_decode_request_to_running_uniform_k(
+    drafts, expected_padding
+):
+    """Match the current verification width, even across a draft bucket change."""
+    scheduler = create_scheduler(
+        num_speculative_tokens=3,
+        num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 2, 2), (3, 16, 1)],
         enable_prefix_caching=True,
-        block_size=16,
     )
-    r1, r2, r3 = create_requests(
-        num_requests=3, num_tokens=33, same_prompt=True, max_tokens=16
-    )
-
-    # Prefill r1 and r2 together (batch size 2 -> dynamic SD schedules K=2).
-    scheduler.add_request(r1)
-    scheduler.add_request(r2)
-    out1 = scheduler.schedule()
-    assert out1.num_spec_tokens_to_schedule == 2
-    req_ids = list(out1.num_scheduled_tokens.keys())
+    first, second, joining = create_requests(3, num_tokens=33, same_prompt=True)
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    prefill = scheduler.schedule()
+    ids = list(prefill.num_scheduled_tokens)
     scheduler.update_from_output(
-        out1,
-        ModelRunnerOutput(
-            req_ids=req_ids,
-            sampled_token_ids=[[100], [101]],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[],
-        ),
+        prefill, ModelRunnerOutput(req_ids=ids, sampled_token_ids=[[100], [101]])
     )
-    scheduler.update_draft_token_ids(
-        DraftTokenIds([r1.request_id, r2.request_id], [[1, 2], [3, 4]])
-    )
+    scheduler.update_draft_token_ids(DraftTokenIds(ids, drafts))
 
-    # r3 hits the 32-token prefix cache -> 1 new token -> padded to 1 + 2.
-    scheduler.add_request(r3)
-    out2 = scheduler.schedule()
-    assert out2.scheduled_spec_decode_tokens[r1.request_id] == [1, 2]
-    assert out2.scheduled_spec_decode_tokens[r2.request_id] == [3, 4]
-    assert out2.num_scheduled_tokens[r3.request_id] == 3
-    assert out2.scheduled_spec_decode_tokens[r3.request_id] == [-1, -1]
+    # The new request hits 32 cached tokens and needs one real token.
+    scheduler.add_request(joining)
+    out = scheduler.schedule()
+    assert out.num_spec_tokens_to_schedule == 1
+    assert out.num_scheduled_tokens[joining.request_id] == 1 + len(expected_padding)
+    assert (
+        out.scheduled_spec_decode_tokens.get(joining.request_id, []) == expected_padding
+    )
