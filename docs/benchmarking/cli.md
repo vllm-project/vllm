@@ -113,6 +113,7 @@ th {
 | HuggingFace-MTBench | ✅ | ✅ | `philschmid/mt-bench` |
 | HuggingFace-HumanEval | ✅ | ✅ | `openai/openai_humaneval` |
 | HuggingFace-GSM8K | ✅ | ✅ | `openai/gsm8k` |
+| HuggingFace-MLPerf | ✅ | ✅ | `mgoin/mlperf-inference-llama2-data`, `mgoin/mlperf-inference-llama3.1-data` |
 | HuggingFace-Blazedit | ✅ | ✅ | `vdaita/edit_5k_char`, `vdaita/edit_10k_char` |
 | HuggingFace-ASR | ✅ | ✅ | `openslr/librispeech_asr`, `facebook/voxpopuli`, `LIUM/tedlium`, `edinburghcstr/ami`, `speechcolab/gigaspeech`, `kensho/spgispeech`, `ArtificialAnalysis/Earnings22-Cleaned-AA`, `D4nt3/esb-datasets-earnings22-validation-tiny-filtered` |
 | Spec Bench | ✅ | ✅ | `wget https://raw.githubusercontent.com/hemingkx/Spec-Bench/refs/heads/main/data/spec_bench/question.jsonl` |
@@ -134,6 +135,10 @@ Legend:
     ```bash
     --dataset-path /datasets/VisionArena-Chat/ --hf-name lmarena-ai/VisionArena-Chat
     ```
+
+For MLPerf, `openai-chat`, `openai-responses`, and `vllm-chat` receive the system
+instruction and user question as separate messages so the backend applies its
+chat template once. Completion backends receive the rendered prompt.
 
 For AIMO benchmark commands that use `AI-MO/` dataset IDs, replace the `AI-MO/`
 prefix with `project-numina/`.

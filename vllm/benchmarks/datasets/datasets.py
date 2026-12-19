@@ -2091,11 +2091,10 @@ def _parse_range_ratio(value: str) -> RangeRatio:
         return json.loads(value)
 
 
-# Backends whose endpoint applies the chat template to the prompt it receives.
+CHAT_MESSAGE_BACKENDS = ("openai-chat", "openai-responses", "vllm-chat")
+# Decisions backends apply a chat template but only accept plain text.
 CHAT_TEMPLATE_BACKENDS = (
-    "openai-chat",
-    "openai-responses",
-    "vllm-chat",
+    *CHAT_MESSAGE_BACKENDS,
     "vllm-systemone",
     "openai-decisions",
 )
@@ -2112,8 +2111,9 @@ def get_samples(
 
     # Chat backends render the chat template themselves (the server, or
     # LLM.chat for throughput), so a client-side render would apply it twice.
+    backend = getattr(args, "backend", None)
     skip_chat_template = getattr(args, "skip_chat_template", False) or (
-        getattr(args, "backend", None) in CHAT_TEMPLATE_BACKENDS
+        backend in CHAT_TEMPLATE_BACKENDS
     )
 
     if hasattr(args, "random_range_ratio") and isinstance(args.random_range_ratio, str):
@@ -2328,6 +2328,7 @@ def get_samples(
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
             skip_chat_template=skip_chat_template,
+            return_messages=backend in CHAT_MESSAGE_BACKENDS,
             **hf_kwargs,
         )
 
@@ -4175,9 +4176,9 @@ class MLPerfDataset(HuggingFaceDataset):
       - "question": user question.
       - "output": reference answer.
 
-    We combine the system prompt and question into a chat-formatted prompt
-    (using the tokenizer's chat template) and set the expected output length to
-    the tokenized length of the provided reference answer.
+    Chat backends receive the system prompt and question as separate messages.
+    Text backends receive the rendered prompt. The default output length is
+    the tokenized length of the reference answer.
     """
 
     SUPPORTED_DATASET_PATHS = {
@@ -4192,6 +4193,7 @@ class MLPerfDataset(HuggingFaceDataset):
         request_id_prefix: str = "",
         no_oversample: bool = False,
         output_len: int | None = None,
+        return_messages: bool = False,
         **kwargs,
     ) -> list[SampleRequest]:
         assert self.data is not None, "Dataset must be loaded before sampling"
@@ -4206,7 +4208,7 @@ class MLPerfDataset(HuggingFaceDataset):
             question = item["question"]
             reference_answer = item["output"]
 
-            # Build chat-style prompt using tokenizer template, if available.
+            # Use the rendered prompt for length filtering on all backends.
             messages = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": question},
@@ -4231,7 +4233,7 @@ class MLPerfDataset(HuggingFaceDataset):
 
             sampled_requests.append(
                 SampleRequest(
-                    prompt=prompt_formatted,
+                    prompt=messages if return_messages else prompt_formatted,
                     prompt_len=prompt_len,
                     expected_output_len=expected_output_len,
                     request_id=request_id_prefix + str(ind),
