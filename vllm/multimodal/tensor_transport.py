@@ -8,7 +8,14 @@ import hashlib
 import weakref
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from concurrent.futures import Executor
 from typing import Any, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
@@ -344,6 +351,51 @@ async def run_in_read_slot(
 
     future.add_done_callback(release)
     return await asyncio.shield(future)
+
+
+async def run_in_read_slots(
+    semaphore: asyncio.Semaphore,
+    fns: Sequence[Callable[[], _T]],
+    reservation: MMTensorReservation | None = None,
+    executor: Executor | None = None,
+) -> list[_T]:
+    """Run each of one request's `fns` like `run_in_read_slot`, returning
+    their results in order.
+
+    The first one waits for a slot like any other read. Later ones start
+    only while a slot is free and no other read is waiting, so a request with
+    many objects never queues ahead of other requests. Once one is seen to
+    fail, no further ones start, and the first failure in order is raised
+    after the started ones finish.
+    """
+    tasks: list[asyncio.Future[_T]] = []
+    try:
+        while len(tasks) < len(fns):
+            if any(t.done() and t.exception() is not None for t in tasks):
+                break
+            running = [t for t in tasks if not t.done()]
+            if running and semaphore.locked():
+                await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                continue
+            fn = fns[len(tasks)]
+            tasks.append(
+                asyncio.ensure_future(
+                    run_in_read_slot(semaphore, fn, reservation, executor)
+                )
+            )
+            # Let it take its slot before deciding on the next one.
+            await asyncio.sleep(0)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        raise
+    items: list[_T] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        items.append(result)
+    return items
 
 
 def verify_mm_tensor_digest(payload: bytes, expected_digest: str) -> bool:

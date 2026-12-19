@@ -73,7 +73,7 @@ from vllm.multimodal.tensor_transport import (
     MMTensorTransportError,
     MultiStoreMMReader,
     ReleasingStream,
-    run_in_read_slot,
+    run_in_read_slots,
     validate_mm_tensor_request_size,
 )
 from vllm.outputs import RequestOutput
@@ -764,15 +764,27 @@ class ServingTokens(GenerateBaseServing):
 
                 reservations.append(reservation)
                 try:
-                    mm_kwargs = await run_in_read_slot(
+                    modality_refs = [
+                        (modality, ref)
+                        for modality, refs in (features.kwargs_refs or {}).items()
+                        for ref in refs
+                        if ref is not None
+                    ]
+                    items = await run_in_read_slots(
                         tensor_refs.read_slots,
-                        partial(
-                            mm_kwargs_from_features,
-                            features,
-                            reference_loader=self._load_external_mm_item,
-                        ),
+                        [
+                            partial(self._load_external_mm_item, modality, ref)
+                            for modality, ref in modality_refs
+                        ],
                         reservation,
                         tensor_refs.read_executor,
+                    )
+                    loaded = {
+                        id(ref): item
+                        for (_, ref), item in zip(modality_refs, items, strict=True)
+                    }
+                    mm_kwargs = mm_kwargs_from_features(
+                        features, reference_loader=lambda _, ref: loaded[id(ref)]
                     )
                 except ValueError as exc:
                     raise VLLMValidationError(str(exc), parameter="features") from exc

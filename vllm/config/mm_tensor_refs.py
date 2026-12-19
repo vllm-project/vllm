@@ -39,8 +39,9 @@ class MMTensorRefsConfig:
     Default: 8 GiB."""
 
     max_concurrent_reads: int = Field(default=32, ge=1)
-    """How many requests per API server can download references at once.
-    Default: 32."""
+    """How many references per API server can download at once. A request
+    downloads its references in parallel while no other request is waiting
+    for a read. Default: 32."""
 
     @model_validator(mode="after")
     def _validate(self) -> "MMTensorRefsConfig":
