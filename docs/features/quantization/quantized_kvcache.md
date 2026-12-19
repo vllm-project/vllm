@@ -41,6 +41,7 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+
 - `kv_cache_dtype="nvfp4"` on dense MLA models: see [NVFP4 KV Cache for Dense MLA](#nvfp4-kv-cache-for-dense-mla)
 - `kv_cache_dtype="nvfp4_swa_fp8"` / `"nvfp4_4over6_swa_fp8"`: NVFP4 for full-attention layers and FP8 for sliding-window layers; see [Hybrid NVFP4/FP8 KV Cache for Sliding-Window Models](#hybrid-nvfp4fp8-kv-cache-for-sliding-window-models-nvfp4_swa_fp8)
+- `kv_cache_dtype="ultraquant_4bit"`: 4-bit cache, see [UltraQuant 4-Bit KV Cache](#ultraquant-4-bit-kv-cache)
 
 ### NVFP4 KV Cache for Dense MLA
 
@@ -111,6 +112,26 @@ Compared with `--kv-cache-dtype fp8`, the KV capacity gain grows with `--max-mod
 Layers passed to `--kv-cache-dtype-skip-layers` keep the model's native dtype under a recipe. A recipe cannot be combined with `--kv-cache-dtype-skip-layers sliding_window`, since the recipe already sets the sliding-window dtype.
 
 All KV cache groups share one page size in bytes, so each FP8 sliding-window page holds as many tokens as fit in the NVFP4 full-attention page and is padded up to it. With the default block size, this costs about 11% of the sliding-window KV memory for 128-dim heads. An explicit `--block-size` smaller than the FP8 page at FlashInfer's smallest kernel block (16 tokens) is raised to fit it.
+
+---
+
+## UltraQuant 4-Bit KV Cache
+
+`ultraquant_4bit` stores keys and values as FP4 (E2M1) codes with a UE8M0 scale per group of 32 channels, and rotates keys by a Hadamard transform before quantizing them. At a head size of 128 a slot is 136 B per token per KV head, against 256 B for fp8, so a given KV cache memory budget holds substantially more tokens.
+
+```bash
+vllm serve <model> --kv-cache-dtype ultraquant_4bit
+```
+
+No calibration is required, and no scales are read from the checkpoint.
+
+This dtype trades accuracy for capacity and is never selected automatically. On GSM8K 5-shot with Phi-4-mini-instruct-w4a16 it scores about 2 points below fp8. Choose it for workloads bounded by how many requests fit in the KV cache rather than by per-request quality. To limit the loss on dense (non-hybrid) models, the first and last two attention layers are kept at the model's native dtype; because those layers are the larger ones per token, the capacity actually gained is below the ratio of the slot sizes.
+
+Both the ROCm and CPU backends require a bfloat16 model and causal, decoder-only attention, and neither supports sliding-window attention. On a model that interleaves sliding-window layers, keep those layers at the native dtype with `--kv-cache-dtype-skip-layers sliding_window` (see [Skipping Specific Layers from KV-Cache Quantization](#skipping-specific-layers-from-kv-cache-quantization)). When every layer declares a window, that leaves nothing to quantize; `--disable-sliding-window` serves such a model with full attention instead, but caps `max_model_len` at the window size.
+
+### Running UltraQuant on CPU
+
+CPU support requires an x86 host with AVX-512-BF16; vLLM rejects the dtype at startup otherwise. The CPU backend additionally requires a head size of 32, 64, 128 or 256, and refuses ALiBi and logit soft-capping.
 
 ---
 
