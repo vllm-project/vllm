@@ -136,6 +136,39 @@ def test_draft_model_correctness(args: ArgsTest, vllm_runner):
     assert_draft_model_correctness(args, vllm_runner)
 
 
+@single_gpu_only
+def test_draft_model_loads_full_checkpoint_of_mtp_family(vllm_runner):
+    """A full checkpoint of a family with an MTP head, given as
+    method="draft_model", is loaded as the model it is and not as the
+    target's MTP head (#74403)."""
+    model = "Qwen/Qwen3.5-0.8B"
+    prompts = ["The capital of France is", "Explain why the sky is blue:"]
+    with vllm_runner(
+        model,
+        max_model_len=512,
+        max_num_batched_tokens=512,
+        max_num_seqs=2,
+        # With it on, the draft's GDN groups assert at warmup (#74456).
+        enable_prefix_caching=False,
+        language_model_only=True,
+        enforce_eager=True,
+        disable_log_stats=False,
+        speculative_config={
+            "method": "draft_model",
+            "model": model,
+            "num_speculative_tokens": 3,
+            "enforce_eager": True,
+        },
+    ) as runner:
+        llm = runner.llm
+        spec_config = llm.llm_engine.vllm_config.speculative_config
+        assert spec_config.draft_model_config.architectures == [
+            "Qwen3_5ForConditionalGeneration"
+        ]
+        llm.generate(prompts, SamplingParams(temperature=0, max_tokens=32))
+        assert compute_acceptance_rate(llm.get_metrics()) > 0
+
+
 def _invalidate_draft_logits(worker) -> None:
     draft = worker.get_draft_model()
     assert draft is not None

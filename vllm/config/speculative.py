@@ -1411,11 +1411,10 @@ class SpeculativeConfig:
     def _apply_composed_hf_override(
         target_hf_overrides: Callable[[PreTrainedConfig], PreTrainedConfig],
         hf_config: PreTrainedConfig,
-        transformers_mtp_overrides: dict[str, Any] | None = None,
+        arch_override: Callable[[PreTrainedConfig], PreTrainedConfig] | None,
     ) -> PreTrainedConfig:
-        hf_config = SpeculativeConfig.hf_config_override(
-            hf_config, transformers_mtp_overrides
-        )
+        if arch_override is not None:
+            hf_config = arch_override(hf_config)
         return target_hf_overrides(hf_config)
 
     @staticmethod
@@ -1437,9 +1436,9 @@ class SpeculativeConfig:
     def _apply_dict_then_arch_override(
         target_hf_overrides: dict[str, Any],
         hf_config: PreTrainedConfig,
-        transformers_mtp_overrides: dict[str, Any] | None = None,
+        arch_override: Callable[[PreTrainedConfig], PreTrainedConfig] | None,
     ) -> PreTrainedConfig:
-        """Apply dict rope overrides, then the draft arch rewrite.
+        """Apply dict rope overrides, then the draft arch rewrite, if any.
 
         Dict patches run first so nested keys (`text_config.rope_parameters`)
         apply before arch mapping may promote `text_config`. Nested wrappers
@@ -1453,15 +1452,16 @@ class SpeculativeConfig:
             or getattr(hf_config, key, None) is not None
         }
         ModelConfig._apply_dict_overrides(hf_config, overrides)
-        return SpeculativeConfig.hf_config_override(
-            hf_config, transformers_mtp_overrides
-        )
+        if arch_override is not None:
+            return arch_override(hf_config)
+        return hf_config
 
     @staticmethod
     def compose_draft_hf_overrides(
         target_hf_overrides: HfOverrides | None,
         transformers_mtp_overrides: dict[str, Any] | None = None,
-    ) -> Callable[[PreTrainedConfig], PreTrainedConfig]:
+        rewrite_architecture: bool = True,
+    ) -> HfOverrides:
         """Build the `hf_overrides` for the draft `ModelConfig`.
 
         Callable overrides on the target are config-to-config transforms
@@ -1478,33 +1478,39 @@ class SpeculativeConfig:
         fail with `Can't get local object` during pickling. Bind the
         target via `functools.partial` over a module-referenceable static
         method instead.
+
+        The arch rewrite turns the checkpoint into the target's own MTP or
+        EAGLE head. A draft that is a model in its own right passes
+        `rewrite_architecture=False` to keep its architecture: it then gets
+        only the target's overrides, or `{}` if none of them reach it.
         """
+        arch_override: Callable[[PreTrainedConfig], PreTrainedConfig] | None = None
+        if rewrite_architecture:
+            arch_override = functools.partial(
+                SpeculativeConfig.hf_config_override,
+                transformers_mtp_overrides=transformers_mtp_overrides,
+            )
+
         if callable(target_hf_overrides):
             return functools.partial(
                 SpeculativeConfig._apply_composed_hf_override,
                 target_hf_overrides,
-                transformers_mtp_overrides=transformers_mtp_overrides,
+                arch_override=arch_override,
             )
 
         if not isinstance(target_hf_overrides, Mapping) or not target_hf_overrides:
-            return functools.partial(
-                SpeculativeConfig.hf_config_override,
-                transformers_mtp_overrides=transformers_mtp_overrides,
-            )
+            return arch_override if arch_override is not None else {}
 
         draft_overrides = SpeculativeConfig._select_draft_hf_overrides(
             target_hf_overrides
         )
         if not draft_overrides:
-            return functools.partial(
-                SpeculativeConfig.hf_config_override,
-                transformers_mtp_overrides=transformers_mtp_overrides,
-            )
+            return arch_override if arch_override is not None else {}
 
         return functools.partial(
             SpeculativeConfig._apply_dict_then_arch_override,
             draft_overrides,
-            transformers_mtp_overrides=transformers_mtp_overrides,
+            arch_override=arch_override,
         )
 
     def get_subfolder_checkpoint(
