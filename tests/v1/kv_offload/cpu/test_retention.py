@@ -1004,6 +1004,36 @@ def test_request_invalidate_preserves_another_requests_store(
     assert _hint_keys(mgr) == {("cpu.invalidate", "not_cached"): 1}
 
 
+def test_request_invalidate_survives_reset_cache() -> None:
+    mgr = CPUOffloadingManager(num_chunks=3)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+
+    # One request stores before reset; another has no stores (and no counted keys).
+    stored_before = _ctx(_act("cpu.invalidate", scope="request"), keys=[k1, k2])
+    idle_before = _ctx(_act("cpu.invalidate", scope="request"), keys=[k3])
+    mgr.on_new_request(stored_before)
+    mgr.on_new_request(idle_before)
+    out = mgr.prepare_store([k1], stored_before, trigger=_TRIGGER)
+    assert out is not None
+    mgr.complete_store(out.keys_to_store, stored_before, trigger=_TRIGGER)
+
+    mgr.reset_cache()
+    # A second reset must keep the state the first one rebuilt.
+    mgr.reset_cache()
+
+    # k1 restored by another request must not be invalidated by stored_before.
+    _store(mgr, [k1])
+    for req, key in ((stored_before, k2), (idle_before, k3)):
+        out = mgr.prepare_store([key], req, trigger=_TRIGGER)
+        assert out is not None and out.keys_to_store == [key]
+        mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+        mgr.on_request_finished(req)
+
+    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
+    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
+    assert mgr.lookup(k3, _ctx()) is LookupResult.MISS
+
+
 def test_only_a_request_scoped_invalidate_records_stored_keys(
     clock: _FakeClock,
 ) -> None:
