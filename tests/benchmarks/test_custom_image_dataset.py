@@ -11,13 +11,18 @@ import pytest
 from PIL import Image
 
 import vllm.benchmarks.datasets.datasets as datasets_module
-from vllm.benchmarks.datasets import CustomImageDataset, get_samples
+from vllm.benchmarks.datasets import (
+    CustomImageDataset,
+    add_dataset_parser,
+    get_samples,
+)
 from vllm.benchmarks.lib.endpoint_request_func import (
     RequestFuncInput,
     _get_chat_content,
     _get_chat_messages,
 )
 from vllm.tokenizers import TokenizerLike
+from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -113,6 +118,32 @@ def test_get_samples_custom_image_cli_path_supports_multi_image_and_content(
     assert samples[1].prompt[0] == {"type": "text", "text": "Now compare "}
     assert isinstance(samples[1].prompt[1], dict)
     assert samples[1].prompt[1]["image_url"]["url"] == f"file://{image_c}"
+
+
+_ROWS_WITH_OUTPUT_TOKENS = [
+    {"prompt": "Describe the image.", "image_files": ["a.png"], "output_tokens": 37},
+    {"content": [{"type": "image", "image": "b.png"}], "output_tokens": 50},
+]
+
+
+@pytest.mark.benchmark
+def test_custom_image_output_len_minus_one_uses_row_output_tokens(
+    tmp_path: Path,
+) -> None:
+    """`--custom-output-len -1` means "use each row's `output_tokens`", as for
+    `custom` and `custom_audio`; -1 must not reach the request's max_tokens."""
+    jsonl = tmp_path / "images.jsonl"
+    _write_jsonl(jsonl, _ROWS_WITH_OUTPUT_TOKENS)
+    parser = FlexibleArgumentParser()
+    add_dataset_parser(parser)
+    args = parser.parse_args(
+        ["--dataset-name", "custom_image", "--dataset-path", str(jsonl)]
+        + ["--num-prompts", "2", "--custom-output-len", "-1", "--disable-shuffle"]
+    )
+
+    samples = get_samples(args, _tokenizer())
+
+    assert [s.expected_output_len for s in samples] == [37, 50]
 
 
 @pytest.mark.benchmark
