@@ -2569,7 +2569,7 @@ def _run_triton_experts(
     moe_config = experts.moe_config
     workspace13_shape, workspace2_shape, out_shape = experts.workspace_shapes(
         M=hidden_states.size(0),
-        N=moe_config.intermediate_size,
+        N=w1.size(1),
         K=moe_config.hidden_dim,
         topk=topk_ids.size(1),
         global_num_experts=moe_config.num_experts,
