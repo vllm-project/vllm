@@ -252,3 +252,101 @@ def markov_gate(
     if rows:
         _markov_gate_kernel[(rows,)](raw, state, out, latent, rank)
     return out, latent
+
+
+@triton.jit
+def _markov_step_kernel(
+    State,  # [N, R] bf16
+    Prev,  # [N] int64 previous tokens
+    Embed,  # [V, R] bf16 markov_w1
+    Weight,  # [3R, 2R] bf16 (row-strided): rnn_proj's [state, embedding] columns
+    stride_w,
+    Context,  # [N, 3R] fp32 (row-strided)
+    stride_ctx,
+    StateOut,
+    Latent,
+    num_rows,
+    R: tl.constexpr,
+    BM: tl.constexpr,
+    BC: tl.constexpr,
+    BK: tl.constexpr,
+):
+    # (row block, BC columns of each of gate, candidate and output) per
+    # program: `addmm(context, cat([state, markov_w1[prev]]), weight.T)` in
+    # fp32 for its columns, then `_markov_gate_kernel`'s math.
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    c = tl.program_id(1) * BC + tl.arange(0, BC)
+    rmask = rows < num_rows
+    rows64 = rows.to(tl.int64)
+    tokens = tl.load(Prev + rows64, rmask, other=0).to(tl.int64)
+    kk = tl.arange(0, BK)
+    acc_g = tl.zeros((BM, BC), tl.float32)
+    acc_c = tl.zeros((BM, BC), tl.float32)
+    acc_o = tl.zeros((BM, BC), tl.float32)
+    w_rows = Weight + c.to(tl.int64)[None, :] * stride_w
+    for k0 in tl.static_range(0, 2 * R, BK):
+        if k0 < R:
+            a = tl.load(State + rows64[:, None] * R + (k0 + kk)[None, :], rmask[:, None], other=0)
+        else:
+            a = tl.load(
+                Embed + tokens[:, None] * R + (k0 - R + kk)[None, :], rmask[:, None], other=0
+            )
+        w = w_rows + (k0 + kk)[:, None]
+        acc_g = tl.dot(a, tl.load(w), acc_g)
+        acc_c = tl.dot(a, tl.load(w + R * stride_w), acc_c)
+        acc_o = tl.dot(a, tl.load(w + 2 * R * stride_w), acc_o)
+    ctx = Context + rows64[:, None] * stride_ctx + c[None, :]
+    mask = rmask[:, None]
+    gate = _round_bf16(acc_g + tl.load(ctx, mask, other=0))
+    cand = _round_bf16(acc_c + tl.load(ctx + R, mask, other=0))
+    out = _round_bf16(acc_o + tl.load(ctx + 2 * R, mask, other=0))
+    state = tl.load(State + rows64[:, None] * R + c[None, :], mask, other=0).to(tl.float32)
+    gate = _round_bf16(tl.div_rn(1.0, 1.0 + tldevice.exp(-gate)))
+    cand = _round_bf16(tldevice.tanh(cand))
+    keep = _round_bf16(gate * state)
+    update = _round_bf16(_round_bf16(1.0 - gate) * cand)
+    offs = rows64[:, None] * R + c[None, :]
+    tl.store(StateOut + offs, (keep + update).to(tl.bfloat16), mask)
+    tl.store(Latent + offs, tldevice.tanh(out).to(tl.bfloat16), mask)
+
+
+def markov_step(
+    state: torch.Tensor,
+    prev_tokens: torch.Tensor,
+    embed: torch.Tensor,
+    weight: torch.Tensor,
+    context: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`Inkling2MarkovHead.step` up to the bias, in one launch: `raw =
+    addmm(context, cat([state, embed[prev_tokens]]), weight.T)` (fp32) and
+    `markov_gate(raw, state)`. `weight` is the `(3r, 2r)` `[state,
+    embedding]` column block of `rnn_proj` (rows may be strided), `context`
+    `(N, 3r)` fp32. Returns the new state and the latent (bf16)."""
+    rows, rank = state.shape
+    assert state.is_contiguous() and embed.is_contiguous() and embed.shape[1] == rank
+    assert weight.shape == (3 * rank, 2 * rank) and weight.stride(1) == 1
+    assert context.shape == (rows, 3 * rank) and context.stride(1) == 1
+    assert context.dtype == torch.float32 and prev_tokens.is_contiguous()
+    new_state, latent = torch.empty_like(state), torch.empty_like(state)
+    if rows:
+        # gfx942, rank 256: 16 x 16 tiles of one warp (48 programs at 40
+        # rows) beat 16-64 x 16-64 tiles of 1-4 warps at 8-64 rows.
+        block_m, block_c = 16, 16
+        _markov_step_kernel[(triton.cdiv(rows, block_m), rank // block_c)](
+            state,
+            prev_tokens,
+            embed,
+            weight,
+            weight.stride(0),
+            context,
+            context.stride(0),
+            new_state,
+            latent,
+            rows,
+            R=rank,
+            BM=block_m,
+            BC=block_c,
+            BK=128,
+            num_warps=1,
+        )
+    return new_state, latent
