@@ -84,8 +84,7 @@ def select(
         q_in = _mxfp8_qr(qr, *qx)
 
     def queries():
-        weights, _ = indexer.weights_proj(normed)
-        return indexer.forward_q(q_in, None, weights, positions, rotary)
+        return indexer.forward_q(q_in, None, None, positions, rotary, normed)
 
     if comp is None:
         out = queries()
