@@ -495,6 +495,15 @@ class TieringOffloadingManager(OffloadingManager):
         # complete_store(), since complete_store() can still submit cascades.
         self._req_state: dict[str, RequestState] = {}
 
+        # Request IDs whose secondary->primary promotion completed since the
+        # last pop_newly_promoted_req_ids() call.
+        self._newly_promoted_req_ids: set[str] = set()
+        # Local waiters that committed a key already in flight (primary write or
+        # promotion), so coalesced shared-prefix requests are notified when it
+        # lands.
+        self._pending_promotion_waiters: dict[OffloadKey, set[str]] = {}
+        self._req_pending_waiter_keys: dict[str, set[OffloadKey]] = {}
+
         # Cached ParentManager wrappers for each secondary tier.
         self._tier_parents: dict[SecondaryTierManager, _SecondaryTierFacingParent] = {
             tier: _SecondaryTierFacingParent(self, tier_idx)
@@ -723,6 +732,43 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
 
+    def _is_active_request(self, req_id: str) -> bool:
+        state = self._req_state.get(req_id)
+        return state is not None and not state.is_finished
+
+    def _record_pending_waiter(self, key: OffloadKey, req_id: str) -> None:
+        self._pending_promotion_waiters.setdefault(key, set()).add(req_id)
+        self._req_pending_waiter_keys.setdefault(req_id, set()).add(key)
+
+    def _clear_pending_waiters(self, req_id: str) -> None:
+        waiter_keys = self._req_pending_waiter_keys.pop(req_id, None)
+        if waiter_keys is None:
+            return
+        for key in waiter_keys:
+            waiters = self._pending_promotion_waiters.get(key)
+            if waiters is not None:
+                waiters.discard(req_id)
+                if not waiters:
+                    del self._pending_promotion_waiters[key]
+
+    def _consume_key_waiters(
+        self, keys: Collection[OffloadKey], *, notify: bool
+    ) -> None:
+        if not self._pending_promotion_waiters:
+            return
+        for key in keys:
+            waiters = self._pending_promotion_waiters.pop(key, None)
+            if not waiters:
+                continue
+            for waiter_id in waiters:
+                waiter_keys = self._req_pending_waiter_keys.get(waiter_id)
+                if waiter_keys is not None:
+                    waiter_keys.discard(key)
+                    if not waiter_keys:
+                        del self._req_pending_waiter_keys[waiter_id]
+                if notify and self._is_active_request(waiter_id):
+                    self._newly_promoted_req_ids.add(waiter_id)
+
     def _maybe_update_plan_sources(
         self, job_metadata: JobMetadata, failed_keys: Collection[OffloadKey]
     ):
@@ -754,6 +800,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
             )
+            self._consume_key_waiters(transfer_job.requested_keys, notify=False)
             return
 
         if completed_job.success:
@@ -779,6 +826,12 @@ class TieringOffloadingManager(OffloadingManager):
                 True,
             )
             self._pin_for_plans(successful_keys)
+            req_id = transfer_job.req_context.req_id
+            if self._is_active_request(req_id):
+                self._newly_promoted_req_ids.add(req_id)
+            self._consume_key_waiters(successful_keys, notify=True)
+        if failed_keys:
+            self._consume_key_waiters(failed_keys, notify=False)
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -1062,6 +1115,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
+        pending_keys: list[OffloadKey] = []
         for key in keys:
             result, source_tier = self._locate(key, req_context)
             if result is LookupResult.HIT:
@@ -1071,6 +1125,8 @@ class TieringOffloadingManager(OffloadingManager):
             elif result is LookupResult.HIT_PENDING:
                 if source_tier is not None:
                     to_promote.append((source_tier, key))
+                else:
+                    pending_keys.append(key)
             else:
                 self._release_plan(req_id)
                 return None
@@ -1085,6 +1141,8 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
+        for key in pending_keys:
+            self._record_pending_waiter(key, req_id)
 
         for key in keys:
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
@@ -1130,6 +1188,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _release_plan(self, req_id: str) -> None:
         """Drop a request's committed plan, releasing everything it took."""
+        self._clear_pending_waiters(req_id)
         state = self._req_state.get(req_id)
         if state is not None:
             self._unpin(state, list(state.commit_pins))
@@ -1274,6 +1333,8 @@ class TieringOffloadingManager(OffloadingManager):
                 for key in entry.keys:
                     (kept if key in keep else dropped).append(key)
                 self._forget_promotions(dropped)
+                if dropped:
+                    self._consume_key_waiters(dropped, notify=False)
                 entry.keys = kept
                 if not entry.keys:
                     del pending_by_ctx[req_id]
@@ -1437,6 +1498,7 @@ class TieringOffloadingManager(OffloadingManager):
                 # request reports them missing and recomputes instead of
                 # retrying a failing submit forever.
                 self._forget_promotions(entry.keys)
+                self._consume_key_waiters(entry.keys, notify=False)
                 self._promotion_failed_requests.add(entry.req_context.req_id)
                 for retry_tier_idx, retry_entry in entries[idx + 1 :]:
                     self._pending_load_submissions.setdefault(retry_tier_idx, {})[
@@ -1502,6 +1564,18 @@ class TieringOffloadingManager(OffloadingManager):
                 self._issued_lookups.difference_update(flushed)
         finally:
             self._processing_ready_lookups = False
+
+    @override
+    def pop_newly_promoted_req_ids(self) -> set[str]:
+        """Return and clear request IDs whose secondary-to-primary promotion
+        completed since the last call.
+        """
+        self._maybe_process_finished_jobs()
+        if not self._newly_promoted_req_ids:
+            return set()
+        promoted = self._newly_promoted_req_ids
+        self._newly_promoted_req_ids = set()
+        return promoted
 
     @override
     def prepare_load(
@@ -1722,8 +1796,10 @@ class TieringOffloadingManager(OffloadingManager):
 
         if success and dropped_keys:
             # Invalidated keys were dropped instead of stored.
+            self._consume_key_waiters(dropped_keys, notify=False)
             dropped = set(dropped_keys)
             keys = [key for key in keys if key not in dropped]
+        self._consume_key_waiters(keys, notify=success)
         if success and keys:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
@@ -1748,6 +1824,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> None:
         """Hold the primary chunks: a late write may still reach them."""
         self.primary_tier.quarantine_store(keys)
+        self._consume_key_waiters(keys, notify=False)
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
         assert state.pending_primary_stores > 0
@@ -1824,6 +1901,7 @@ class TieringOffloadingManager(OffloadingManager):
         """
         state = RequestState(req_context=req_context)
         self._metrics.on_new_request(req_context)
+        may_load_async = False
         for tier_idx, tier in enumerate(self.secondary_tiers):
             if tier_idx == exclude_tier_idx:
                 continue
@@ -1836,6 +1914,12 @@ class TieringOffloadingManager(OffloadingManager):
                 if state.request_level_tiers is None:
                     state.request_level_tiers = set()
                 state.request_level_tiers.add(tier_idx)
+            if (
+                tier_ctx.may_load_async
+                and tier.access_mode.can_read
+                and req_context.load_tier_filter.allows(tier.medium, tier.locality)
+            ):
+                may_load_async = True
         self.primary_tier.on_new_request(req_context)
         self._req_state[req_context.req_id] = state
 
@@ -1844,7 +1928,7 @@ class TieringOffloadingManager(OffloadingManager):
             if state.request_level_tiers
             else OffloadPolicy.CHUNK_LEVEL
         )
-        return RequestOffloadingContext(policy=policy)
+        return RequestOffloadingContext(policy=policy, may_load_async=may_load_async)
 
     @override
     def on_request_finished(
@@ -1854,12 +1938,14 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
+        req_id = req_context.req_id
+        self._newly_promoted_req_ids.discard(req_id)
         state = self._get_req_state(req_context)
         state.is_finished = True
         # A plan that never reached prepare_load gives its pins back now.
-        self._release_plan(req_context.req_id)
-        self._cancel_request_promotions(req_context.req_id)
-        self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
+        self._release_plan(req_id)
+        self._cancel_request_promotions(req_id)
+        self._maybe_finalize_request(req_id, exclude_tier_idx)
 
     def _maybe_cancel_promotion(self, job_id: JobId) -> None:
         job_meta = self._jobs[job_id]
@@ -1871,6 +1957,7 @@ class TieringOffloadingManager(OffloadingManager):
             # inflight promotion keys book-keeping.
             self._forget_promotions(transfer_job.requested_keys)
             self._maybe_update_plan_sources(job_meta, transfer_job.requested_keys)
+            self._consume_key_waiters(transfer_job.requested_keys, notify=False)
 
     def _cancel_request_promotions(self, req_id: str) -> None:
         """Stop a finished request's promotions before they materialize.
@@ -2085,6 +2172,9 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.commit_pins.clear()
         self._promotion_failed_requests.clear()
+        self._newly_promoted_req_ids.clear()
+        self._pending_promotion_waiters.clear()
+        self._req_pending_waiter_keys.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []
