@@ -45,6 +45,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionImpl,
+    AttentionImplBase,
     AttentionMetadata,
     CommonAttentionMetadata,
     subclass_attention_backend,
@@ -56,7 +57,7 @@ PAD_SLOT_ID = -1
 NULL_BLOCK_ID = 0
 
 
-ImplT = TypeVar("ImplT", bound=AttentionImpl)
+ImplT = TypeVar("ImplT", bound=AttentionImplBase)
 
 
 def find_attention_impl_variant(
@@ -481,7 +482,7 @@ class PerLayerParameters:
 
 
 def get_per_layer_parameters(
-    vllm_config: VllmConfig, layer_names: list[str], cls_: type["AttentionImpl"]
+    vllm_config: VllmConfig, layer_names: list[str], cls_: type["AttentionImplBase"]
 ) -> dict[str, PerLayerParameters]:
     """Scan layers in `layer_names` and determine some hyperparameters
     to use during `plan`.

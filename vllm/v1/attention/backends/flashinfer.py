@@ -6,7 +6,7 @@ import inspect
 from dataclasses import dataclass, fields
 from enum import Enum
 from functools import partial
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import torch
@@ -213,11 +213,12 @@ class NVFP4AttentionSpec(AttentionSpec, MultiComponentSpec):
         plain = {f.name: getattr(self, f.name) for f in fields(AttentionSpec) if f.init}
         plain |= {"num_head_slots": None, "page_size_padded": None}
         # Packed fp4 data and one fp8 scale per 16 elements.
-        return {
-            f"{side}_{part}": AttentionSpec(**plain | {"state_content_bytes": size})
-            for side, head_size in (("k", self.head_size), ("v", self.head_size_v))
-            for part, size in (("data", head_size // 2), ("scale", head_size // 16))
-        }
+        components: dict[str, KVCacheSpec] = {}
+        for side, head_size in (("k", self.head_size), ("v", self.head_size_v)):
+            for part, size in (("data", head_size // 2), ("scale", head_size // 16)):
+                spec_kwargs: dict[str, Any] = plain | {"state_content_bytes": size}
+                components[f"{side}_{part}"] = AttentionSpec(**spec_kwargs)
+        return components
 
 
 def _get_trtllm_workspace_buffer():
@@ -1913,12 +1914,14 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             )
         use_mm_prefix = num_mm_tokens > 0
 
+        reorder_batch_threshold = self.reorder_batch_threshold
+        assert reorder_batch_threshold is not None
         route_decode = not dynamic_causal and (causal or self.use_xqa)
         if route_decode:
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
                     common_attn_metadata,
-                    decode_threshold=self.reorder_batch_threshold,
+                    decode_threshold=reorder_batch_threshold,
                     require_uniform=not (
                         self.use_xqa or self.use_trtllm_gen_varlen_decode
                     ),
@@ -1943,7 +1946,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Step 1: Decide which dispatch modes to use:
         # - Prefill (FI native or TRTLLM)
         # - Decode (FI native, XQA, or trtllm-gen)
-        uses_spec_reorder = self.reorder_batch_threshold > 1
+        uses_spec_reorder = reorder_batch_threshold > 1
         # Page sizes >= 128 must use trtllm-gen; force it for prefill too.
         prefill_force_trtllm = (
             True if page_size >= 128 else self.attention_config.use_trtllm_attention
@@ -2349,7 +2352,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
                     # CPU placeholders may underestimate query lengths;
                     # use a safe upper bound.
                     q_len_per_req = min(
-                        common_attn_metadata.max_query_len, self.reorder_batch_threshold
+                        common_attn_metadata.max_query_len, reorder_batch_threshold
                     )
                     # Always pass GPU offsets so a graph captured with uniform
                     # query lengths can replay batches with variable query lengths.
@@ -2568,6 +2571,11 @@ class FlashInferImpl(AttentionImpl):
             self.dcp_combine = partial(dcp_a2a_lse_reduce, is_lse_base_on_e=False)
         else:
             self.dcp_combine = partial(cp_lse_ag_out_rs, is_lse_base_on_e=False)
+
+    def _get_nvfp4_fp8_out(self) -> torch.Tensor:
+        # Allocated in __init__ only for NVFP4 with TRTLLM.
+        assert self._nvfp4_fp8_out is not None, "NVFP4 FP8 output buffer missing"
+        return self._nvfp4_fp8_out
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
         if quant_key == kNvfp4Dynamic and self.is_kvcache_nvfp4:
@@ -2940,7 +2948,7 @@ class FlashInferImpl(AttentionImpl):
                         self.nvfp4_trtllm and output.dtype != FP8_DTYPE
                     )
                     if needs_fp8_out_prefill:
-                        out_prefill = self._nvfp4_fp8_out[:num_prefill_tokens]
+                        out_prefill = self._get_nvfp4_fp8_out()[:num_prefill_tokens]
                     else:
                         out_prefill = output[num_decode_tokens:]
 
@@ -3008,7 +3016,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_prefill_tokens]
+                    out = self._get_nvfp4_fp8_out()[:num_prefill_tokens]
 
                 prefill_kv_block_scales = None
                 if self.is_kvcache_nvfp4:
@@ -3157,7 +3165,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.nvfp4_trtllm and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out_decode = self._nvfp4_fp8_out[:num_decode_tokens]
+                    out_decode = self._get_nvfp4_fp8_out()[:num_decode_tokens]
                 else:
                     out_decode = output[:num_decode_tokens]
 
@@ -3288,7 +3296,7 @@ class FlashInferImpl(AttentionImpl):
                 # Use a pre-allocated FP8 buffer and dequantize afterwards.
                 needs_fp8_out = self.is_kvcache_nvfp4 and output.dtype != FP8_DTYPE
                 if needs_fp8_out:
-                    out = self._nvfp4_fp8_out[:num_decode_tokens]
+                    out = self._get_nvfp4_fp8_out()[:num_decode_tokens]
 
                 q_cu_seq_lens = attn_metadata.decode.q_cu_seq_lens
                 max_q_len = None

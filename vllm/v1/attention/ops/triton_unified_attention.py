@@ -1540,6 +1540,10 @@ def unified_attention(
         ):
             use_3d = False
         if use_3d:
+            # use_3d is only set when all split-K scratch buffers are given.
+            assert softmax_segm_output is not None
+            assert softmax_segm_max is not None
+            assert softmax_segm_expsum is not None
             # Split-KV segment count and launch. The count depends only on the batch
             # size and the model shape, so it is fixed per CUDA graph.
             if is_gfx1201 and head_size_padded in _GFX1201_3D_HEADS:
@@ -1654,6 +1658,7 @@ def unified_attention(
     # ``USE_PER_TOKEN_HEAD_SCALES`` branch is dead so Triton can skip
     # materialising those arguments and the associated registers.
     if use_per_token_head_scales:
+        assert k_scale_cache is not None and v_scale_cache is not None
         ks_strides = k_scale_cache.stride()
         vs_strides = v_scale_cache.stride()
         ks_blk, ks_slot, ks_head = ks_strides[0], ks_strides[1], ks_strides[2]

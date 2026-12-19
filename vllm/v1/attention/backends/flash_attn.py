@@ -1740,11 +1740,11 @@ class FlashAttentionImpl(AttentionImpl):
         )
         dcp_context_out = dcp_context_out_workspace[:n]
 
+        assert attn_metadata.max_dcp_context_kv_len is not None
         if split_dcp_context:
             # TODO: Remove this DCP + FA2 mixed decode/prefill workaround once
             # FA4 supports this Qwen3.5 shape.
             assert attn_metadata.dcp_context_kv_lens is not None
-            assert attn_metadata.max_dcp_context_kv_len is not None
             assert self.vllm_flash_attn_version is not None
             context_attn_out, context_lse = run_split_fa2_dcp_context_attention(
                 flash_attn_varlen_func,
