@@ -72,3 +72,64 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/models/language/pooling/test_auto_prefix_cache_support.py'
+
+- label: ":intel: (BMG) Ergo (2 GPUs)"
+  key: ergo-xpu
+  timeout_in_minutes: 40
+  device: intel_gpu_k8s
+  num_devices: 2
+  resource_claim_template: b70-2
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/models/ergo/__init__.py
+  - vllm/models/ergo/configs.py
+  - vllm/models/ergo/strict_thinking.py
+  - vllm/models/ergo/xpu/
+  - vllm/model_executor/layers/activation.py
+  - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/attention/
+  - vllm/model_executor/layers/layernorm.py
+  - vllm/model_executor/layers/linear.py
+  - vllm/model_executor/layers/logits_processor.py
+  - vllm/model_executor/layers/vocab_parallel_embedding.py
+  - vllm/model_executor/layers/rotary_embedding/
+  - vllm/model_executor/layers/quantization/__init__.py
+  - vllm/model_executor/layers/quantization/base_config.py
+  - vllm/model_executor/layers/quantization/modelopt.py
+  - vllm/model_executor/layers/quantization/mxfp4.py
+  - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+  - vllm/model_executor/layers/quantization/utils/quant_utils.py
+  - vllm/model_executor/model_loader/weight_utils.py
+  - vllm/model_executor/utils.py
+  - vllm/model_executor/models/interfaces.py
+  - vllm/model_executor/models/utils.py
+  - vllm/sequence.py
+  - vllm/config/kernel.py
+  - vllm/forward_context.py
+  - vllm/distributed/communication_op.py
+  - vllm/distributed/eplb/
+  - vllm/tokenizers/ergo.py
+  - vllm/triton_utils/
+  - vllm/utils/platform_utils.py
+  - vllm/utils/torch_utils.py
+  - vllm/platforms/xpu.py
+  - vllm/v1/worker/xpu_model_runner.py
+  - vllm/v1/worker/xpu_worker.py
+  - vllm/v1/worker/workspace.py
+  - vllm/v1/worker/gpu/sample/logits_processor/
+  - vllm/compilation/
+  - requirements/xpu.txt
+  - tests/models/ergo/xpu/
+  - tests/models/ergo/test_strict_thinking.py
+  - tests/models/test_initialization.py
+  - tests/model_executor/model_loader/test_reload.py
+  commands:
+    - >-
+      pytest -v -s
+      tests/models/ergo/xpu
+      tests/models/ergo/test_strict_thinking.py
+      'tests/models/test_initialization.py::test_can_initialize_large_subset[ErgoForCausalLM]'
+      tests/model_executor/model_loader/test_reload.py::test_ergo_residual_coefficients_keep_addresses_after_reload

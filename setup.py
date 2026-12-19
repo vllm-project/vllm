@@ -1638,6 +1638,8 @@ package_data = {
         "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # Ergo XPU MX MoE tuned launches
+        "models/ergo/xpu/configs/*.json",
         # ZAYA1 gfx950 kernels, compiled at first use
         "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
