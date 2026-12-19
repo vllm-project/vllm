@@ -1201,6 +1201,20 @@ class RocmPlatform(Platform):
 
         _maybe_default_dsv4_mxfp4_indexer(vllm_config)
 
+        if (
+            on_rdna4()
+            and parallel_config.tensor_parallel_size > 1
+            and scheduler_config.async_scheduling
+            and os.environ.get("NCCL_P2P_DISABLE") != "1"
+        ):
+            logger.warning_once(
+                "RDNA 4 (gfx1200/gfx1201) with tensor_parallel_size > 1, "
+                "--async-scheduling, and PCIe P2P enabled can deadlock under "
+                "sustained concurrent >4K-token batches (see #74904 / #40980). "
+                "If you encounter hangs, disable --async-scheduling and set "
+                "NCCL_P2P_DISABLE=1."
+            )
+
         if parallel_config.all2all_backend == "mori":
             from vllm.config.parallel import resolve_mori_all2all
 
