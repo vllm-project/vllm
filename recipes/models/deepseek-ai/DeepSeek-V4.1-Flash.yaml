@@ -1822,12 +1822,7 @@ presets:
       on the 0909 launch checkpoint. KV moves from prefill to decode by
       `MooncakeConnector` over RDMA. Throughput runs use DSpark's synthetic golden
       acceptance length; the commands above keep block verification. The lane has not been
-      measured on this image yet, so this preset makes no performance claim for it. On the
-      previous image and configuration (nightly `a7969e711`, AITER MoE prefill, static S49
-      decode placement),
-      [InferenceX run 48490069133](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/48490069133)
-      measured the 2048 point at 95.1 tokens/s/user P90 interactivity and 483.2K total
-      tokens/s per GPU (one 3600 s run).
+      measured on this image yet, so this preset makes no performance claim.
 
       **Image.** The vLLM main nightly
       `vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f` (main
