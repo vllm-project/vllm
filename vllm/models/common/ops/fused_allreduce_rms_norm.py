@@ -12,11 +12,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    _AR_RESIDUAL_RMS_NORM,
-    _can_use_flashinfer,
-    flashinfer_trtllm_fused_allreduce_norm,
-)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.platforms import current_platform
 
@@ -58,6 +53,12 @@ def fused_allreduce_rms_norm(
         if residual is None:
             return norm(hidden_states), hidden_states
         return norm(hidden_states, residual)
+
+    from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+        _AR_RESIDUAL_RMS_NORM,
+        _can_use_flashinfer,
+        flashinfer_trtllm_fused_allreduce_norm,
+    )
 
     if flashinfer_trtllm_fused_allreduce_norm is not None:
         ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
