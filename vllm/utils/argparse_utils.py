@@ -438,6 +438,19 @@ class FlexibleArgumentParser(ArgumentParser):
                     original[k] = v
             return duplicates
 
+        # Dotted options may belong to a subcommand such as "bench latency".
+        command: ArgumentParser = self
+        for arg in processed_args:
+            for action in command._actions:
+                if (
+                    isinstance(action, argparse._SubParsersAction)
+                    and arg in action.choices
+                ):
+                    command = action.choices[arg]
+                    break
+            else:
+                break
+
         delete = set[int]()
         dict_args = defaultdict[str, dict[str, Any]](dict)
         duplicates = set[str]()
@@ -474,6 +487,9 @@ class FlexibleArgumentParser(ArgumentParser):
                     value_str = json.dumps(list(value_str.split(",")))
 
                 key, *keys = processed_arg.split(".")
+                # Merge aliases (e.g. -cc and --compilation-config) in CLI order.
+                if option := command._option_string_actions.get(key):
+                    key = option.option_strings[0]
                 try:
                     value = json.loads(value_str)
                 except json.decoder.JSONDecodeError:
