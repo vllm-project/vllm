@@ -1103,6 +1103,9 @@ class OnlineDerenderer:
         return_token_ids = (
             completion_request is not None and completion_request.return_token_ids
         )
+        return_weight_versions = (
+            completion_request is not None and completion_request.return_weight_versions
+        )
 
         for gen, pt, seed_ids_override in zip(
             generate_responses, prompt_tokens_list, prompt_token_ids_list
@@ -1155,6 +1158,9 @@ class OnlineDerenderer:
                             gen.prompt_token_ids if return_token_ids else None
                         ),
                         token_ids=choice.token_ids if return_token_ids else None,
+                        weight_versions=(
+                            choice.weight_versions if return_weight_versions else None
+                        ),
                         prompt_logprobs=prompt_logprobs,
                         routed_experts=choice.routed_experts,
                     )
@@ -1228,6 +1234,9 @@ class OnlineDerenderer:
         return_token_ids = (
             completion_request is not None and completion_request.return_token_ids
         )
+        return_weight_versions = (
+            completion_request is not None and completion_request.return_weight_versions
+        )
         for choice in generate_chunk.choices:
             delta_tids = choice.token_ids or []
             text_tids, stop_reason = self._drop_stop_token(
@@ -1281,6 +1290,9 @@ class OnlineDerenderer:
                         generate_chunk.prompt_token_ids if return_token_ids else None
                     ),
                     token_ids=choice.token_ids if return_token_ids else None,
+                    weight_versions=(
+                        choice.weight_versions if return_weight_versions else None
+                    ),
                 )
             )
 
