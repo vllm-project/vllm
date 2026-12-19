@@ -131,7 +131,6 @@ If using the [LLM.chat](../models/generative_models.md#llmchat) method, you can 
     llm = LLM(model="llava-hf/llava-1.5-7b-hf")
     image_url = "https://picsum.photos/id/32/512/512"
     image_pil = ImageAsset('cherry_blossom').pil_image
-    image_embeds = torch.load(...)
 
     conversation = [
         {"role": "system", "content": "You are a helpful assistant"},
@@ -149,10 +148,6 @@ If using the [LLM.chat](../models/generative_models.md#llmchat) method, you can 
                     "image_pil": image_pil,
                 },
                 {
-                    "type": "image_embeds",
-                    "image_embeds": image_embeds,
-                },
-                {
                     "type": "text",
                     "text": "What's in these images?",
                 },
@@ -167,6 +162,8 @@ If using the [LLM.chat](../models/generative_models.md#llmchat) method, you can 
         generated_text = o.outputs[0].text
         print(generated_text)
     ```
+
+To pass pre-computed embeddings instead, construct the `LLM` with `enable_mm_embeds=True` and send each embedding as an `image_embeds` part in the format described in the Embedding Inputs section under [Online Serving](#online-serving): a base64 string from `vllm.utils.serial_utils.tensor2base64`, or a dict of such strings for models that need extra inputs such as `image_grid_thw`. A request cannot mix raw images and image embeddings.
 
 Multi-image input can be extended to perform video captioning. We show this with [Qwen2-VL](https://huggingface.co/Qwen/Qwen2-VL-2B-Instruct) as it supports videos:
 
