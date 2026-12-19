@@ -168,6 +168,11 @@ When batch invariance is enabled, vLLM:
 9. On CUDA, floating-point reduce-scatter routes through `reduce_scatter_batch_invariant` (all-to-all data movement followed by a fixed rank-order FP32 summation kernel), keeping the reduction independent of both destination rank and batch size.
 10. Computes logprobs returned by the autoregressive sampler, speculative decoding, and prompt logprobs (sampled, top-k, and prompt) from contiguous FP32 logits, so they equal `log_softmax(logits.float())` under the batch-invariant ops bit for bit (diffusion samplers such as DiffusionGemma and Nemotron dLLM compute logprobs on separate paths and are not covered). An RL trainer that recomputes logprobs this way, with the same forward kernels, gets zero sampler/trainer mismatch.
 
+In `VLLM_COMPILE` mode with the Inductor backend, batch invariance ignores
+`compile_sizes`. This prevents a change in batch size from selecting a separate
+graph for an exact token count, which can change logprobs. It may reduce
+performance at those sizes. CUDA graph capture sizes are unchanged.
+
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,
 the FlashAttention version selector uses FlashAttention 2 in this mode.

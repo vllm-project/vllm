@@ -1661,6 +1661,59 @@ def test_compile_sizes_post_init():
     assert sorted(config.compile_sizes) == [3, 5, 7]
 
 
+@pytest.mark.parametrize("compile_sizes", [[4], ["cudagraph_capture_sizes"]])
+def test_batch_invariant_compile_sizes(monkeypatch, compile_sizes):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        backend="inductor",
+        compile_sizes=compile_sizes,
+        cudagraph_capture_sizes=[2, 4],
+        max_cudagraph_capture_size=4,
+    )
+    config.post_init_cudagraph_sizes()
+    assert config.compile_sizes == []
+    assert config.cudagraph_capture_sizes == [2, 4]
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(80),
+    reason="Requires CUDA batch invariance",
+)
+@create_new_process_for_each_test("spawn")
+def test_batch_invariant_compile_sizes_logprobs(vllm_runner, monkeypatch):
+    """Cross the 503-token specialization by batching a second prompt."""
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    # Breakable CUDA graphs bypass Inductor on some GPUs.
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    with vllm_runner(
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        dtype="bfloat16",
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=1024,
+        max_num_seqs=4,
+        gpu_memory_utilization=0.74,
+        compilation_config={
+            "cudagraph_mode": CUDAGraphMode.NONE,
+            "compile_sizes": [503],
+        },
+    ) as runner:
+        config = runner.llm.llm_engine.vllm_config.compilation_config
+        assert config.mode == CompilationMode.VLLM_COMPILE
+        prompt = list(range(503))
+        params = SamplingParams(
+            temperature=0, max_tokens=4, logprobs=5, ignore_eos=True
+        )
+        _, alone = runner.generate([prompt], params, return_logprobs=True)
+        _, batched = runner.generate([prompt, prompt[:5]], params, return_logprobs=True)
+        assert len(alone[0]) == 4
+        assert alone[0] == batched[0]
+
+
 def test_get_inductor_factors_includes_configs():
     """Changing inductor or functorch config must change the cache key factors."""
     from torch._functorch import config as functorch_config
