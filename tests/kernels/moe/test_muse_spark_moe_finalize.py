@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    _launch_finalize,
     fused_post_expert_finalize,
 )
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.moe_finalize_rmsnorm import (
@@ -132,18 +133,25 @@ _WEIGHTS = [None, "first", "after"]
 
 
 # A Latin square: every shape/layout, shape/weight and layout/weight pair once.
+# `tiled` forces one kernel for the expert-map layout, whichever one the
+# default would pick; None takes the default.
 @pytest.mark.parametrize(
-    "tokens,hidden,topk,layout,weight_mode",
+    "tokens,hidden,topk,layout,weight_mode,tiled",
     [
-        (33, *_SHAPES[i], _LAYOUTS[j], _WEIGHTS[(i + j) % 3])
+        (33, *_SHAPES[i], _LAYOUTS[j], _WEIGHTS[(i + j) % 3], None)
         for i in range(3)
         for j in range(3)
     ]
-    + [(0, 4096, 8, "permuted", "after")],
+    + [(0, 4096, 8, "permuted", "after", None)]
+    + [
+        (17, hidden, topk, "expert_map", "after", tiled)
+        for hidden, topk in [(4096, 8), (513, 3)]
+        for tiled in (True, False)
+    ],
 )
 @torch.inference_mode()
 def test_triton_finalize_masks_remote_experts(
-    tokens, hidden, topk, layout, weight_mode
+    tokens, hidden, topk, layout, weight_mode, tiled
 ):
     """Remote route workspaces can be NaN and must never enter normalization."""
     torch.manual_seed(42)
@@ -160,6 +168,9 @@ def test_triton_finalize_masks_remote_experts(
         if tokens:
             local[0] = False
             ids[0] = 1
+        if layout == "expert_map" and tokens > 1:
+            ids[1] = -1  # an unrouted slot
+            local[1] = False
     routed.masked_fill_(~local[..., None], float("nan"))
     norm_weight = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) / 10
     output = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
@@ -173,9 +184,25 @@ def test_triton_finalize_masks_remote_experts(
     gain = None if weight_mode is None else norm_weight
     weight_first = weight_mode == "first"
 
-    fused_post_expert_finalize(
-        rows, gain, weights, 1e-8, 1.0, weight_first, output, **kwargs
-    )
+    if tiled is None:
+        fused_post_expert_finalize(
+            rows, gain, weights, 1e-8, 1.0, weight_first, output, **kwargs
+        )
+    else:
+        _launch_finalize(
+            rows,
+            gain,
+            weights,
+            eps=1e-8,
+            gain_center=1.0,
+            weight_first=weight_first,
+            out=output,
+            topk_ids=kwargs["topk_ids"],
+            expert_map=kwargs["expert_map"],
+            permuted_idx=None,
+            round_routes=False,
+            tiled=tiled,
+        )
 
     expected = _ref_finalize(
         routed.masked_fill(~local[..., None], 0), gain, weights, 1e-8, weight_first

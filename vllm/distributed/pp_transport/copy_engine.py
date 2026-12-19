@@ -120,7 +120,7 @@ def _views(
     return out
 
 
-def _device_bytes(ptr: int, nbytes: int) -> torch.Tensor:
+def device_bytes(ptr: int, nbytes: int) -> torch.Tensor:
     cai = dict(shape=(nbytes,), typestr="|u1", data=(ptr, False), version=3)
     return torch.as_tensor(SimpleNamespace(__cuda_array_interface__=cai), device="cuda")
 
@@ -485,7 +485,7 @@ class CopyEngineTransport(PPTransport):
             self.src = rank - 1
             self.persistent = persistent
             self.recv_layout = layout
-            self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(layout))
+            self.recv_buf = device_bytes(ptr + _DATA_OFFSET, _nbytes(layout))
             self.full = ptr
             self.peer_empty = prev_ptr + 8
         if not pp_group.is_last_rank:
@@ -493,7 +493,7 @@ class CopyEngineTransport(PPTransport):
             self.dst = rank + 1
             self.send_layout = ranks[rank + 1][2]
             self.send_specs = ranks[rank + 1][5]
-            self.send_buf = _device_bytes(send_ptr, _nbytes(self.send_layout))
+            self.send_buf = device_bytes(send_ptr, _nbytes(self.send_layout))
             self.empty = ptr + 8
             self.stream = torch.cuda.Stream()
             self.seq = 0
@@ -606,10 +606,10 @@ class CopyEngineBroadcast(PPBroadcast):
         last_ptr, send_ptr, self.copiers = setup.step(connect)[rank]
         self.seq = 0
         if is_last:
-            self.send_buf = _device_bytes(send_ptr, _nbytes(self.layout))
+            self.send_buf = device_bytes(send_ptr, _nbytes(self.layout))
             self.empty = [ptr + _DATA_OFFSET + 8 * r for r in range(last)]
         else:
-            self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(self.layout))
+            self.recv_buf = device_bytes(ptr + _DATA_OFFSET, _nbytes(self.layout))
             self.full = ptr
             self.peer_empty = last_ptr + _DATA_OFFSET + 8 * rank
             # Local staging for the empty flag written to another node.
