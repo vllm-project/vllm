@@ -848,3 +848,150 @@ def test_unwrap_recurses_through_nested_wrappers():
 
     assert inner.unwrap() is model
     assert outer.unwrap() is model
+
+
+# ---------------------------------------------------------------------------
+# CUDA graph persistence hooks (--cuda-graph-persistence)
+# ---------------------------------------------------------------------------
+
+
+def test_eager_steps_are_recorded_as_values(monkeypatch):
+    """A persistence backend reads what each eager step calls, with what."""
+    from vllm.compilation.breakable_cudagraph import (
+        BreakableCUDAGraphCapture,
+        EagerStep,
+        eager_break_during_capture,
+    )
+
+    def op(x, *, y):
+        return x + y
+
+    decorated = eager_break_during_capture(op)
+    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
+
+    class _Capture:
+        _capturing = True
+
+        def __init__(self):
+            self.eager = []
+
+        def add_eager(self, fn):
+            self.eager.append(fn)
+            return fn()
+
+    capture = _Capture()
+    monkeypatch.setattr(BreakableCUDAGraphCapture._tls, "active", capture)
+    assert decorated(1, y=2) == 3
+    (step,) = capture.eager
+    assert isinstance(step, EagerStep)
+    assert (step.fn, step.args, step.kwargs) == (op, (1,), {"y": 2})
+
+
+def test_segment_graph_factory_and_from_segments(cuda_capture_stream):
+    from vllm.compilation.breakable_cudagraph import (
+        BreakableCUDAGraphCapture,
+        EagerStep,
+    )
+
+    def double(t):
+        t.mul_(2)
+
+    built = []
+
+    def factory():
+        built.append(torch.cuda.CUDAGraph())
+        return built[-1]
+
+    x = torch.ones(4, device="cuda")
+    with BreakableCUDAGraphCapture(graph_factory=factory) as capture:
+        x.add_(1)
+        capture.add_eager(EagerStep(double, (x,), {}))
+        x.add_(1)
+    assert len(built) == 2 and capture.num_graphs == 2
+
+    restored = BreakableCUDAGraphCapture.from_segments(capture.segments)
+    assert (restored.num_graphs, restored.num_eager_breaks) == (2, 1)
+    x.fill_(1)
+    restored.replay()
+    torch.accelerator.synchronize()
+    assert x.tolist() == [5.0] * 4  # (1 + 1) * 2 + 1
+
+
+def test_wrapper_hands_its_capture_to_the_persistence_backend():
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import BatchDescriptor, set_forward_context
+    from vllm.v1.worker.gpu import cudagraph_persistence
+
+    def model(x):
+        return x + 1
+
+    calls = []
+
+    class _Backend(cudagraph_persistence.CudaGraphPersistenceBackend):
+        def capture_one_breakable(self, key, capture_fn, **kwargs):
+            calls.append((key, kwargs))
+            return "restored capture", "output"
+
+    config = _mock_vllm_config()
+    wrapper = BreakableCUDAGraphWrapper(
+        model, config, runtime_mode=CUDAGraphMode.PIECEWISE
+    )
+    desc = BatchDescriptor(num_tokens=4)
+    with (
+        patch.object(
+            cudagraph_persistence, "get_cuda_graph_persistence", return_value=_Backend()
+        ),
+        patch.object(BreakableCUDAGraphWrapper, "_run_capture") as native,
+        patch(
+            "vllm.compilation.breakable_cudagraph.weak_ref_tensors",
+            side_effect=lambda o: o,
+        ),
+        set_forward_context(
+            None,
+            config,
+            cudagraph_runtime_mode=CUDAGraphMode.PIECEWISE,
+            batch_descriptor=desc,
+        ),
+    ):
+        assert wrapper(1) == "output"
+
+    native.assert_not_called()
+    assert wrapper.entries[desc].capture == "restored capture"
+    (key, kwargs) = calls[0]
+    assert key == desc and kwargs["model"] is model and kwargs["input_addresses"] == []
+
+
+def test_nccl_all_reduce_is_an_eager_step_when_asked(monkeypatch):
+    """With eager collectives, a captured pynccl all-reduce becomes an eager
+    step naming its group (a restored graph cannot replay an NCCL kernel)."""
+    from torch.distributed import ReduceOp
+
+    from vllm.compilation.breakable_cudagraph import EagerStep
+    from vllm.distributed.device_communicators import pynccl
+
+    class _Capture:
+        _capturing = True
+
+        def __init__(self):
+            self.eager = []
+
+        def add_eager(self, fn):
+            self.eager.append(fn)
+
+    capture = _Capture()
+    monkeypatch.setattr(
+        pynccl.eager_collectives_capture, "active", capture, raising=False
+    )
+    monkeypatch.setattr(pynccl, "_group_name", lambda comm: "tp:0")
+    monkeypatch.setattr("vllm.utils.torch_utils.weak_ref_tensor", lambda t: t)
+    comm = object.__new__(pynccl.PyNcclCommunicator)
+    comm.disabled, comm.device = False, torch.device("cpu")
+
+    x = torch.ones(4)
+    out = comm.all_reduce(x)
+    (step,) = capture.eager
+    assert isinstance(step, EagerStep) and step.fn is pynccl.pynccl_all_reduce_into
+    assert step.args[0] is x and step.args[1] is out and step.args[2] == "tp:0"
+    with pytest.raises(RuntimeError, match="non-default op or stream"):
+        comm.all_reduce(x, op=ReduceOp.MAX)
