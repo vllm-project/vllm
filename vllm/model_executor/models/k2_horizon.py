@@ -428,8 +428,8 @@ class K2HorizonMLP(nn.Module):
         self.expert_gate = expert_gate
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        out = self.act_fn(gate_up)
+        out, _ = self.gate_up_proj(x)
+        out = self.act_fn(out)
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:

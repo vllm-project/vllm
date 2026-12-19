@@ -273,6 +273,7 @@ class DeepseekV4MLP(nn.Module):
             )
         else:
             x = self.act_fn(gate_up)
+        del gate_up
         x, _ = self.down_proj(x)
         return x
 

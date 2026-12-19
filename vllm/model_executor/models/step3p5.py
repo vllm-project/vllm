@@ -165,9 +165,9 @@ class Step3p5MLP(nn.Module):
             self.act_fn = SwigluStepAndMul(limit=self.limit)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.gate_up_proj(hidden_states)
-        intermediate_act = self.act_fn(gate_up)
-        output, _ = self.down_proj(intermediate_act)
+        hidden_states, _ = self.gate_up_proj(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
+        output, _ = self.down_proj(hidden_states)
         return output
 
 

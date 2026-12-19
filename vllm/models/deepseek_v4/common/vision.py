@@ -181,8 +181,9 @@ class DeepseekV4VisionMLP(nn.Module):
         self.act_fn = SiluAndMul()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.w1(x)
-        out, _ = self.w2(self.act_fn(gate_up))
+        x, _ = self.w1(x)
+        x = self.act_fn(x)
+        out, _ = self.w2(x)
         return out
 
 
