@@ -2333,6 +2333,18 @@ def test_glm46v_duration_estimation_from_fps():
     assert all(0 <= idx < 90 for idx in indices)
 
 
+@pytest.mark.parametrize("duration", [0.0, 5.0])
+def test_glm46v_rejects_unknown_source_fps(duration: float):
+    """Unknown source fps cannot produce GLM-4.6V timestamps."""
+    source = VideoSourceMetadata(
+        total_frames_num=150, original_fps=0.0, duration=duration
+    )
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+
+    with pytest.raises(ValueError, match=r"GLM-4\.6V.*known source fps"):
+        GLM46VVideoBackend.compute_frames_index_to_sample(source, target)
+
+
 class TestGLMGASamplingCaps:
     """Regression tests for GHSA-58v5-2m8f-94pr: request-controlled fps
     and max_frames must not create intermediate allocations larger than

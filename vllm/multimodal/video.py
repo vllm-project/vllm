@@ -849,6 +849,13 @@ class GLM46VVideoBackend(VideoBackend):
         duration = source.duration
         temporal_patch_size = kwargs.get("temporal_patch_size", 2)
 
+        if not is_positive_number(original_fps):
+            raise ValueError(
+                "GLM-4.6V video sampling needs a known source fps, but the "
+                f"container reported {original_fps} "
+                "(variable or unknown frame rate)."
+            )
+
         max_frame_idx = total_frames_num - 1
 
         # Estimate duration from frame count and fps when not reported
