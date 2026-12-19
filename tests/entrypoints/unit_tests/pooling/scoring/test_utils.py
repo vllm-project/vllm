@@ -94,5 +94,11 @@ def test_truncate_text_to_tokens_with_mistral_tokenizer(model_name: str):
     tokenizer = MistralTokenizer.from_pretrained(model_name)
     text = "The quick brown fox jumps over the lazy dog"
 
-    assert truncate_text_to_tokens(text, tokenizer, max_tokens=3) == "The quick brown"
-    assert truncate_text_to_tokens(text, tokenizer, max_tokens=100) == text
+    assert (
+        truncate_text_to_tokens(text, tokenizer, max_tokens=3, is_mistral=True)
+        == "The quick brown"
+    )
+    assert (
+        truncate_text_to_tokens(text, tokenizer, max_tokens=100, is_mistral=True)
+        == text
+    )
