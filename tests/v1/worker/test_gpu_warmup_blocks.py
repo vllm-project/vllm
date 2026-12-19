@@ -104,6 +104,7 @@ def _make_runner(
         decode_query_len=num_spec_steps + 1,
         is_pooling_model=False,
         is_encoder_decoder=False,
+        supports_mm_inputs=False,
         is_last_pp_rank=True,
         max_num_reqs=4,
         max_num_tokens=2048,
