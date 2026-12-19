@@ -113,6 +113,7 @@ class ParserManager:
         is_harmony: bool = False,
         tool_strict_level: str | None = None,
         tokenizer: TokenizerLike | None = None,
+        enable_in_reasoning: bool = False,
     ) -> type[Parser] | None:
         """Get a Parser that handles both reasoning and tool parsing.
 
@@ -122,6 +123,7 @@ class ParserManager:
             tool_parser_name: The name of the tool parser.
             reasoning_parser_name: The name of the reasoning parser.
             enable_auto_tools: Whether auto tool choice is enabled.
+            enable_in_reasoning: Apply structured output constraints during reasoning.
             model_name: The model name for parser-specific warnings.
             is_harmony: Whether the selected model uses the Harmony format.
                         If True, HarmonyParser is always returned.
@@ -144,6 +146,7 @@ class ParserManager:
             enable_auto_tools=enable_auto_tools,
             model_name=model_name,
             is_harmony=is_harmony,
+            enable_in_reasoning=enable_in_reasoning,
             tool_strict_level=tool_strict_level,
             tokenizer=tokenizer,
         )
@@ -167,6 +170,7 @@ class ParserManager:
         is_harmony: bool,
         tool_strict_level: str | None,
         tokenizer: TokenizerLike | None,
+        enable_in_reasoning: bool = False,
     ) -> type[Parser] | None:
         if not tool_parser_name and not reasoning_parser_name:
             return None
@@ -278,6 +282,7 @@ class ParserManager:
         t_cls = tool_parser_cls
 
         class _Parser(DelegatingParser):
+            grammar_in_reasoning = enable_in_reasoning
             reasoning_parser_cls = r_cls
             tool_parser_cls = t_cls
             tool_strict_level = strict_level

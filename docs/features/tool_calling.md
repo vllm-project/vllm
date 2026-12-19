@@ -159,7 +159,7 @@ Most OpenAI-compatible clients and agent frameworks never set `strict` on their 
 vllm serve ... --tool-strict-level function
 ```
 
-When the option is unset, the tool parser's default level applies: `function` for `ergo` and `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
+When the option is unset, the tool parser's default level applies: `function` for `ergo`, `glm47`, and `hydra`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
 
 The floor never relaxes a constraint the request would already receive: tools the client marked `strict: true` keep their schemas at every level. With `tool_choice="auto"`, the grammar does not force a tool call; a plain text response stays valid. `VLLM_ENFORCE_STRICT_TOOL_CALLING=false` disables structural tags entirely and takes precedence over this option.
 
@@ -583,6 +583,14 @@ Supported models:
 * `zai-org/GLM-5.3-Flash`
 
 Flags: `--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47`
+
+### Perplexity Hydra-1-Flash (`hydra`)
+
+Use `--enable-auto-tool-choice --tool-call-parser hydra --reasoning-parser glm47`
+with `perplexity-ai/hydra-1-flash` to extract reasoning and GLM XML tool calls.
+The template always opens `<think>`. If you omit the reasoning parser, the
+tool grammar accepts empty or nonempty reasoning followed by `</think>`.
+In that mode the reasoning and closing marker remain in the raw response content.
 
 ### FunctionGemma Models (`functiongemma`)
 
