@@ -38,6 +38,45 @@ class StubTokenizer:
         return list(self.token_ids)
 
 
+class XtmlTokenizer(StubTokenizer):
+    """Renders messages like K3's encoder, one token id per character."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+        return [ord(ch) for ch in text]
+
+    def apply_chat_template(self, conversation, **kwargs) -> list[int]:
+        super().apply_chat_template(conversation, **kwargs)
+        thinking = kwargs.get("thinking", True)
+        # The tokenizer defaults thinking_effort to "max".
+        text = "<effort>" if kwargs.get("thinking_effort", "max") else ""
+        tool_calls = None
+        for message in conversation:
+            role = message["role"]
+            if role == "tool" and "tool" not in message and not tool_calls:
+                raise ValueError("Kimi K3 tool messages need a resolvable tool name")
+            body = message["content"]
+            if not isinstance(body, str):
+                body = "".join(part["text"] for part in body)
+            if role == "assistant":
+                tool_calls = message.get("tool_calls")
+                reasoning = message.get("reasoning_content") or ""
+                body = f"<|open|>response<|sep|>{body}<|close|>response<|sep|>"
+                if thinking:
+                    body = f"<|open|>think<|sep|>{reasoning}<|close|>think<|sep|>{body}"
+                if tool_calls:
+                    body += "<|open|>tools<|sep|><|close|>tools<|sep|>"
+            text += f'<|open|>message role="{role}"<|sep|>{body}'
+            text += "<|close|>message<|sep|><|end_of_msg|>"
+        if kwargs.get("tool_choice"):
+            text += "<tool-choice>"
+        if kwargs.get("add_generation_prompt", True):
+            text += '<|open|>message role="assistant"<|sep|><|open|>think<|sep|>'
+        return self.encode(text)
+
+
 @dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "kimi_k3"
@@ -344,6 +383,83 @@ def test_apply_chat_template_omits_tool_choice_without_tools():
     )
 
     assert "tool_choice" not in tokenizer.calls[-1]
+
+
+_OPEN_THINK = "<|open|>think<|sep|>Short."
+_OPEN_REPLY = "<|open|>response<|sep|>Conclusion: "
+
+
+@pytest.mark.parametrize(
+    ("reasoning", "content", "tail"),
+    [
+        ("Short.", "Conclusion: ", _OPEN_THINK + "<|close|>think<|sep|>" + _OPEN_REPLY),
+        # No reply to continue: the reasoning is continued instead.
+        ("Short.", "", _OPEN_THINK),
+        # No reasoning: the reply is continued without a think channel.
+        (None, "Conclusion: ", _OPEN_REPLY),
+    ],
+    ids=["reasoning_and_reply", "reasoning", "reply"],
+)
+def test_continue_final_message_leaves_the_final_message_open(reasoning, content, tail):
+    """K3's encoder ignores continue_final_message and closes every message.
+    The open shapes follow the prompt token counts of Moonshot's partial mode."""
+    renderer = _make_renderer(XtmlTokenizer())
+    params = ChatParams(
+        chat_template_kwargs={
+            "add_generation_prompt": True,
+            "continue_final_message": True,
+        },
+        tool_choice="required",
+    )
+    messages = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": content, "reasoning": reasoning},
+    ]
+
+    _, prompt = renderer.render_messages(messages, params)
+
+    expected = (
+        '<effort><|open|>message role="user"<|sep|>hi<|close|>message<|sep|>'
+        '<|end_of_msg|><tool-choice><|open|>message role="assistant"<|sep|>' + tail
+    )
+    assert prompt == {"prompt_token_ids": [ord(ch) for ch in expected]}
+
+
+_TOOL_CALL_MESSAGE = {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+        {
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"},
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [{"role": "user", "content": "hi"}],
+        [_TOOL_CALL_MESSAGE],
+        # The encoder names this tool message from the call before it, so it
+        # cannot render the message alone.
+        [
+            _TOOL_CALL_MESSAGE,
+            {"role": "tool", "tool_call_id": "unknown", "content": "result"},
+        ],
+    ],
+    ids=["user", "tool_calls", "tool"],
+)
+def test_continue_final_message_rejects_a_message_it_cannot_continue(messages):
+    renderer = _make_renderer(XtmlTokenizer())
+    params = ChatParams(chat_template_kwargs={"continue_final_message": True})
+
+    with pytest.raises(VLLMValidationError) as exc_info:
+        renderer.render_messages(messages, params)
+
+    assert exc_info.value.parameter == "continue_final_message"
 
 
 def test_render_messages_returns_token_prompt():
