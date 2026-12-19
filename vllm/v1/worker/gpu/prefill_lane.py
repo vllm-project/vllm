@@ -205,6 +205,35 @@ def _cu_masked_stream(device: torch.device, units: range) -> torch.cuda.Stream:
     return torch.cuda.ExternalStream(handle.value, device=device)
 
 
+def _reserve_queue_scratch(group, stream: torch.cuda.Stream) -> None:
+    """Run the group's RCCL collectives once on `stream`.
+
+    A CU-masked stream is a hardware queue of its own, and ROCr reserves its
+    scratch the first time a kernel there needs it. RCCL's kernels do, so
+    without this the reservation happens when the lane first runs, after the
+    KV cache and activations have taken the memory, and the queue aborts with
+    HSA_STATUS_ERROR_OUT_OF_RESOURCES. Set HSA_NO_SCRATCH_RECLAIM=1 so ROCr
+    keeps it afterwards.
+    """
+    pynccl = getattr(group.device_communicator, "pynccl_comm", None)
+    if pynccl is None or pynccl.disabled:
+        return
+    free_before = torch.accelerator.get_memory_info()[0]
+    reserved_before = torch.accelerator.memory_reserved()
+    for numel in (1 << 10, 1 << 16, 1 << 22):
+        x = torch.zeros(numel, dtype=torch.float16, device=stream.device)
+        out = x.new_empty(numel * group.world_size)
+        stream.wait_stream(torch.cuda.current_stream())
+        pynccl.all_reduce(x, stream=stream)
+        pynccl.all_gather(out, x, stream=stream)
+        stream.synchronize()
+    used = free_before - torch.accelerator.get_memory_info()[0]
+    used -= torch.accelerator.memory_reserved() - reserved_before
+    logger.info(
+        "Reserved queue scratch for %s: %.1f MiB", group.unique_name, used / (1 << 20)
+    )
+
+
 class PrefillLane:
     """Runs prefill jobs in submission order on a side thread.
 
@@ -215,7 +244,7 @@ class PrefillLane:
     def __init__(self, main: GPUModelRunner, chunk_tokens: int, num_units: int):
         self.chunk_tokens = chunk_tokens
         self.device = main.device
-        init_tp_lane_group()
+        lane_group = init_tp_lane_group()
         total = torch.cuda.get_device_properties(self.device).multi_processor_count
         if current_platform.is_rocm() and 0 < num_units < total:
             self.stream = _cu_masked_stream(
@@ -227,6 +256,8 @@ class PrefillLane:
                 comm.eager_comm_stream = _cu_masked_stream(
                     self.device, range(total - num_units)
                 )
+                _reserve_queue_scratch(get_tp_group(), comm.eager_comm_stream)
+            _reserve_queue_scratch(lane_group, self.stream)
             logger.info(
                 "Prefill lane stream on %d of %d compute units", num_units, total
             )
