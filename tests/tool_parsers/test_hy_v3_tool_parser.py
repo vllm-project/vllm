@@ -267,6 +267,28 @@ class TestHYV3ExtractToolCallsStreaming:
         assert json.loads(tc[0]["arguments"])["city"] == "Beijing"
         assert json.loads(tc[1]["arguments"])["city"] == "Hangzhou"
 
+    @pytest.mark.parametrize("one_delta", [False, True], ids=["deltas", "one-delta"])
+    def test_tool_calls_marker_inside_string_argument(
+        self, hy_v3_tool_parser, mock_request, one_delta
+    ):
+        # Once the block is open, a quoted `<tool_calls>` is argument text.
+        deltas = [
+            "<tool_calls>",
+            "\n<tool_call>",
+            "get_weather",
+            "<tool_sep>",
+            "\n<arg_key>city</arg_key>",
+            "\n<arg_value>a<tool_calls>b</arg_value>",
+            "\n</tool_call>",
+            "\n</tool_calls>",
+        ]
+        if one_delta:
+            deltas = ["".join(deltas)]
+        results = _simulate_streaming(hy_v3_tool_parser, deltas, mock_request)
+        tc = _collect_streaming_tool_calls(results)
+        assert len(tc) == 1 and tc[0]["name"] == "get_weather"
+        assert json.loads(tc[0]["arguments"]) == {"city": "a<tool_calls>b"}
+
     def test_all_in_one_delta_streaming(self, hy_v3_tool_parser, mock_request):
         out = "<tool_calls>\n<tool_call>get_current_date<tool_sep>\n</tool_call>\n</tool_calls>"
         results = _simulate_streaming(hy_v3_tool_parser, [out], mock_request)
