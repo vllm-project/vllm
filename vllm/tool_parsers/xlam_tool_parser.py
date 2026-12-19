@@ -139,7 +139,19 @@ class xLAMToolParser(ToolParser):
             # Parse the potential tool calls as JSON
             tool_calls_data = json.loads(potential_tool_calls)
 
-            # Ensure it's an array
+            # A single object must come from a trailing tool tag, not a JSON example.
+            if isinstance(tool_calls_data, dict):
+                tag = f"<tool_call>{potential_tool_calls}</tool_call>"
+                prefix, marker, suffix = model_output.rpartition(tag)
+                content = model_output
+                if (
+                    marker
+                    and not suffix.strip()
+                    and "<think>" not in prefix.rpartition("</think>")[2]
+                ):
+                    content = prefix.rstrip()
+                    tool_calls_data = [tool_calls_data]
+
             if not isinstance(tool_calls_data, list):
                 logger.debug("Tool calls data is not an array")
                 return ExtractedToolCallInformation(

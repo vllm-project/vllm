@@ -97,14 +97,35 @@ def stream_delta_message_generator(
         read_offset = new_read_offset
 
 
-def test_extract_tool_calls_no_tools(xlam_tool_parser):
-    model_output = "This is a test"
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "This is a test",
+        '```json\n{"name":"weather","arguments":{}}\n```',
+        '[TOOL_CALLS]{"name":"weather","arguments":{}}',
+        '<tool_call>{"name":"weather","arguments":{}}',
+        '<think><tool_call>{"name":"weather","arguments":{}}</tool_call>',
+        'Example: `<tool_call>{"name":"weather","arguments":{}}</tool_call>`',
+    ],
+)
+def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
     extracted_tool_calls = xlam_tool_parser.extract_tool_calls(
         model_output, request=None
     )
     assert not extracted_tool_calls.tools_called
     assert extracted_tool_calls.tool_calls == []
     assert extracted_tool_calls.content == model_output
+
+
+@pytest.mark.parametrize("prefix", ["", "Checking.", "<think>Plan</think>Checking."])
+def test_single_tagged_object(xlam_tool_parser, prefix):
+    output = prefix + '<tool_call>\n{"name":"weather","arguments":{}}\n</tool_call>'
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.tools_called
+    assert result.content == prefix
+    (call,) = result.tool_calls
+    assert call.function.name == "weather"
+    assert json.loads(call.function.arguments) == {}
 
 
 @pytest.mark.parametrize(
