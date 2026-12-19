@@ -982,7 +982,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             if wait > 0:
                 logger.info(
                     "P2P %s: rejecting inbound peer %s — reconnect backoff "
-                    "after a data-plane fault (%.1fs left)",
+                    "(%.1fs left)",
                     self._local_id,
                     conn.peer_id,
                     wait,
@@ -1072,6 +1072,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 backoff = self._schedule_reconnect_backoff(pid)
                 if backoff:
                     fault_info += f"; reconnect backoff {backoff:.0f}s"
+            elif session.handshake_rejection is not None:
+                backoff = self._schedule_reconnect_backoff(pid)
+                if backoff:
+                    fault_info = f"; reconnect backoff {backoff:.0f}s"
             logger.warning(
                 "P2P %s: peer %s down (%s)%s",
                 self._local_id,
@@ -1175,7 +1179,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         return any(pid == peer_id for pid, _, _ in self._retained.values())
 
     def _schedule_reconnect_backoff(self, peer_id: str) -> float:
-        """Record a data-plane fault for *peer_id*; return its reconnect wait.
+        """Record a fault or handshake rejection for *peer_id*; return its wait.
 
         The wait doubles (1 s up to the max) when the previous fault's wait
         expired less than the max ago, and is 0 otherwise. Only time is

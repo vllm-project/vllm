@@ -593,6 +593,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert session.handshake_rejection is not None
 
     def test_config_fingerprint_mismatch_marks_dead(self):
         """Mismatched config fingerprint rejects peer."""
@@ -602,6 +603,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert session.handshake_rejection is not None
 
     def test_config_fingerprint_match_succeeds(self):
         """Matching fingerprints register the peer."""
@@ -611,6 +613,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" in transport._remote_peers
         assert session.alive
+        assert session.handshake_rejection is None
 
     def test_missing_fingerprint_allowed(self):
         """Missing fingerprint on either side is allowed."""
@@ -627,6 +630,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert session.handshake_rejection is not None
         assert not any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
 
     def test_hash_seed_match_succeeds(self):
@@ -663,6 +667,7 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert session.handshake_rejection is not None
         assert not any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
 
     def test_ucx_mode_mismatch_explicit_local_marks_dead(self):
