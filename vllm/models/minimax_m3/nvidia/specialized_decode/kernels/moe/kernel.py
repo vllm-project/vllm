@@ -23,7 +23,7 @@ try:
 except ImportError as _err:  # pragma: no cover - depends on the installed DSL
     raise ImportError(
         "the MiniMax-M3 fused MoE engine needs cutlass.experimental (cuda, primitives: tcgen05_mma_block_scale, "
-        "Tcgen05MMABlockScale, ...) from nvidia-cutlass-dsl; vLLM pins nvidia-cutlass-dsl==4.8.0 "
+        "Tcgen05MMABlockScale, ...) from nvidia-cutlass-dsl; vLLM pins nvidia-cutlass-dsl==4.9.0 "
         "(requirements/cuda.txt). Install that version or run the stock MoE."
     ) from _err
 
