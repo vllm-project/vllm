@@ -92,14 +92,18 @@ def _fwd_kernel(
     cur_kv_head = cur_head // kv_group_num
 
     cur_batch_seq_len = tl.load(B_Seqlen + cur_batch)
-    cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch)
+    # Token-row offsets can pass 2**31 elements: fold them into int64 base
+    # pointers so the per-element tile offsets stay int32.
+    cur_batch_in_all_start_index = tl.load(B_Start_Loc + cur_batch).to(tl.int64)
+    tile_row = cur_batch_in_all_start_index + start_m * BLOCK_M
 
     block_start_loc = BLOCK_M * start_m
 
     # initialize offsets
     offs_n = tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, BLOCK_DMODEL)
-    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_m_tile = tl.arange(0, BLOCK_M)
+    offs_m = start_m * BLOCK_M + offs_m_tile
 
     # Triton only marks stride_*h divisible by 8 when head_dim is a multiple of
     # 16, so at head_dim=72 the D-contiguous Q/K/V loads lower to scalar ones.
@@ -114,11 +118,9 @@ def _fwd_kernel(
         off_h_v = tl.multiple_of(off_h_v, 8)
         off_h_o = tl.multiple_of(off_h_o, 8)
 
-    off_q = (
-        (cur_batch_in_all_start_index + offs_m[:, None]) * stride_qbs
-        + off_h_q
-        + offs_d[None, :]
-    )
+    Q += tile_row * stride_qbs
+    Out += tile_row * stride_obs
+    off_q = offs_m_tile[:, None] * stride_qbs + off_h_q + offs_d[None, :]
     off_k = offs_n[None, :] * stride_kbs + off_h_k + offs_d[:, None]
     off_v = offs_n[:, None] * stride_vbs + off_h_v + offs_d[None, :]
 
@@ -142,11 +144,7 @@ def _fwd_kernel(
     if BLOCK_DMODEL_TAIL > 0:
         offs_dt = BLOCK_DMODEL + tl.arange(0, BLOCK_DMODEL_TAIL)
         mask_dt = offs_dt < Lk
-        off_qt = (
-            (cur_batch_in_all_start_index + offs_m[:, None]) * stride_qbs
-            + off_h_q
-            + offs_dt[None, :]
-        )
+        off_qt = offs_m_tile[:, None] * stride_qbs + off_h_q + offs_dt[None, :]
         off_kt = offs_n[None, :] * stride_kbs + off_h_k + offs_dt[:, None]
         off_vt = offs_n[:, None] * stride_vbs + off_h_v + offs_dt[None, :]
         qt = tl.load(
@@ -272,22 +270,14 @@ def _fwd_kernel(
         m_i = m_ij
 
     acc = acc / l_i[:, None]
-    off_o = (
-        (cur_batch_in_all_start_index + offs_m[:, None]) * stride_obs
-        + off_h_o
-        + offs_d[None, :]
-    )
+    off_o = offs_m_tile[:, None] * stride_obs + off_h_o + offs_d[None, :]
     out_ptrs = Out + off_o
     tl.store(
         out_ptrs, acc, mask=(offs_m[:, None] < cur_batch_seq_len) & (mask_d[None, :])
     )
     if BLOCK_DMODEL_TAIL > 0:
         acc_t = acc_t / l_i[:, None]
-        off_o_tail = (
-            (cur_batch_in_all_start_index + offs_m[:, None]) * stride_obs
-            + off_h_o
-            + offs_dt[None, :]
-        )
+        off_o_tail = offs_m_tile[:, None] * stride_obs + off_h_o + offs_dt[None, :]
         tl.store(
             Out + off_o_tail,
             acc_t,

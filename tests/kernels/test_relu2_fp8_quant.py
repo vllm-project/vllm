@@ -227,3 +227,27 @@ def test_relu2_static_fp8_quant_torch_compile_dynamic(
         assert compile_count == 1
     finally:
         torch._dynamo.reset()
+
+
+@requires_sm90
+@torch.inference_mode()
+def test_relu2_static_fp8_quant_int64_offsets(o2_relu2_fp8_ops) -> None:
+    """Regression for #74130: flat offsets past 2**31 elements must not wrap."""
+    shape = (2**31 // 8192 + 1, 8192)  # last row starts at element 2**31
+    needed = shape[0] * shape[1] * 3 + (1 << 30)  # bf16 in, fp8 out
+    if torch.accelerator.get_memory_info()[0] < needed:
+        pytest.skip(f"needs ~{needed / 2**30:.0f} GiB of free device memory")
+    torch.manual_seed(0)
+    x = torch.zeros(shape, device="cuda", dtype=torch.bfloat16)
+    x[0].normal_()
+    x[-1].normal_()
+    scale = torch.tensor(0.1495535671710968, device="cuda", dtype=torch.float32)
+
+    relu2, quant_fp8 = o2_relu2_fp8_ops
+    result = maybe_fused_act_quant(relu2, x, _StaticFp8Linear(scale))
+    torch.accelerator.synchronize()  # surface an async illegal memory access
+
+    assert isinstance(result, QuantizedActivation)
+    for row in (0, shape[0] - 1):
+        expected, _ = quant_fp8(relu2(x[row : row + 1]), scale)
+        _assert_fp8_bitwise_equal(result.data[row : row + 1], expected)
