@@ -13,7 +13,10 @@ steps:
   - csrc/
   - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/models/glm4_moe_lite.py
+  - vllm/model_executor/models/openpangu.py
   - vllm/model_executor/models/qwen3_dflash.py
+  - vllm/model_executor/models/qwen3_moe.py
   - vllm/model_executor/models/utils.py
   - vllm/transformers_utils/model_arch_config_convertor.py
   - vllm/models/deepseek_v41/quant_config.py

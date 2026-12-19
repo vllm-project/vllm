@@ -59,6 +59,89 @@ MODELS = [
 ]
 
 
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen3MoeForCausalLM", "Glm4MoeLiteForCausalLM", "PanguUltraMoEForCausalLM"],
+)
+def test_fp8_exclusions_are_local_to_model(
+    tmp_path, dist_init, workspace_init, architecture
+):
+    """Building a second model must not change which projections use FP8."""
+    from transformers import Glm4MoeLiteConfig, Qwen3MoeConfig
+
+    from vllm.config import VllmConfig
+    from vllm.model_executor.model_loader.utils import initialize_model
+
+    if architecture == "Qwen3MoeForCausalLM":
+        config = Qwen3MoeConfig(
+            mlp_only_layers=[0],
+            num_experts=4,
+            head_dim=64,
+        )
+        layer, fused = "mlp", "gate_up_proj"
+        shards = ["gate_proj", "up_proj"]
+    else:
+        # Both MLA implementations pack the same two input projections.
+        config = Glm4MoeLiteConfig(
+            first_k_dense_replace=1,
+            n_routed_experts=4,
+            n_shared_experts=1,
+            q_lora_rank=256,
+            kv_lora_rank=512,
+            qk_nope_head_dim=128,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            n_group=1,
+            topk_group=1,
+        )
+        layer, fused = "self_attn", "fused_qkv_a_proj"
+        shards = ["q_a_proj", "kv_a_proj_with_mqa"]
+
+    config.update(
+        dict(
+            architectures=[architecture],
+            vocab_size=1024,
+            hidden_size=256,
+            intermediate_size=512,
+            moe_intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            num_experts_per_tok=2,
+            max_position_embeddings=256,
+            quantization_config={
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "modules_to_not_convert": [
+                    f"model.layers.0.{layer}.{s}" for s in shards
+                ],
+            },
+        )
+    )
+    config.save_pretrained(tmp_path)
+
+    dtypes = []
+    for _ in range(2):
+        vllm_config = VllmConfig(
+            model_config=ModelConfig(
+                model=str(tmp_path),
+                dtype="bfloat16",
+                skip_tokenizer_init=True,
+            )
+        )
+        with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE_TYPE):
+            model = initialize_model(vllm_config)
+        model_cls = type(model)
+        assert model_cls.__name__ == architecture
+        proj = model.get_submodule(f"model.layers.0.{layer}.{fused}")
+        dtypes.append(proj.weight.dtype)
+        assert model.packed_modules_mapping[fused] == shards
+        del model, proj
+
+    assert dtypes == [torch.bfloat16, torch.bfloat16]
+    assert fused not in model_cls.packed_modules_mapping
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize("block_quant", [False, True])
 def test_humming_fp8_matches_checkpoint_forward(
