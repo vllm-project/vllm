@@ -419,7 +419,15 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            # A token the cached proposal gives no mass (q = 0) or NaN was not
+            # drawn from q; clipping its +inf/NaN ratio to 0 would accept it
+            # with probability 1. Reject from this step instead.
+            step_log_ratio = target_logprob - draft_logprob
+            valid = (draft_logprob > float("-inf")) & (
+                step_log_ratio == step_log_ratio
+            )
+            step_log_ratio = tl.where(valid, step_log_ratio, float("-inf"))
+            log_p = tl.minimum(log_p + step_log_ratio, 0.0)
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -686,7 +694,13 @@ def _rejection_kernel(
                         HAS_DRAFT_LOGITS,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
-                    h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                    # denom == 0 is the exact p >= q case (accept); a NaN
+                    # denom comes from an invalid p or q and must reject.
+                    h = tl.where(
+                        denom > 0.0,
+                        residual_mass / denom,
+                        tl.where(denom == denom, 1.0, 0.0),
+                    )
                 else:
                     h = prefix_joint_ratio
                 accepted_length = tl.where(u <= h, i + 1, accepted_length)
@@ -730,7 +744,11 @@ def _rejection_kernel(
                 else:
                     # Probability ratio test: p(x) > u * q(x)
                     # Equivalent log form: log_p(x) > log(u) + log_q(x)
-                    accepted = target_logprob > tl.log(u) + draft_logprob
+                    # A token the cached proposal gives no mass (q = 0) was
+                    # not drawn from q; log(u) + (-inf) would accept it.
+                    accepted = (draft_logprob > float("-inf")) & (
+                        target_logprob > tl.log(u) + draft_logprob
+                    )
                 if FLY_WINDOW_SIZE > 0:
                     accepted &= is_valid_draft
                     can_defer = (
@@ -1005,6 +1023,9 @@ def _resample_kernel(
         # The more numerically stable form is:
         #   log(max(exp(a) - exp(b), 0)) = a + log(max(1 - exp(b - a), 0))
         ratio = tl.exp(draft_log_probs - target_log_probs)
+        # NaN q (invalid proposal) -> q = 0: resample from the target alone.
+        # p = q = 0 still gives a NaN ratio here, which stays at -inf below.
+        ratio = tl.where(draft_log_probs == draft_log_probs, ratio, 0.0)
         residual_logits = tl.where(
             ratio < 1.0,
             target_log_probs + tldevice.log1p(-ratio),
