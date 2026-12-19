@@ -25,6 +25,7 @@ from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import get_config
+from vllm.v1.attention.backends.fa_utils import flash_attn_supports_mla
 
 
 @skip_unsupported
@@ -1395,3 +1396,40 @@ def test_pcp_batch_invariance_across_request_positions(vllm_runner):
             actual = output[position].outputs[0]
             assert actual.token_ids == baseline.token_ids, f"position={position}"
             assert actual.logprobs == baseline.logprobs, f"position={position}"
+
+
+@skip_unsupported
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not flash_attn_supports_mla(),
+    reason="Requires CUDA with MLA-capable FlashAttention",
+)
+def test_flash_attn_mla_prefix_cache_hit_matches_cold_miss():
+    """A prefix-cache hit and a cold miss of the same prompt must take the
+    same attention kernel and so produce identical logprobs (issue #72489):
+    `reorder_batch_threshold` otherwise picks the kernel by new-token count,
+    which a hit lowers versus a miss for the same prompt."""
+    model = "deepseek-ai/DeepSeek-V2-Lite"
+    llm = LLM_with_max_seqs(
+        model=model,
+        max_num_seqs=1,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=4096,
+        max_num_batched_tokens=4096,  # keep the cold run unchunked
+        enable_prefix_caching=True,
+        attention_config={"backend": "FLASH_ATTN_MLA"},
+    )
+    sp = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True, logprobs=5)
+    rng = random.Random(0)
+    ids = [rng.randrange(1000, 20000) for _ in range(1324)]
+    prompt = TokensPrompt(prompt_token_ids=ids)
+    try:
+        (cold,) = llm.generate([prompt], sp, use_tqdm=False)
+        (hit,) = llm.generate([prompt], sp, use_tqdm=False)
+        assert hit.num_cached_tokens
+        cold_logprobs, cold_tokens = _extract_step_logprobs(cold)
+        hit_logprobs, hit_tokens = _extract_step_logprobs(hit)
+        assert cold_tokens == hit_tokens
+        torch.testing.assert_close(cold_logprobs, hit_logprobs, atol=0, rtol=0)
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
