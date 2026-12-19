@@ -252,11 +252,18 @@ class MultiModalFeatures(BaseModel):
         # way with `use_audio_in_video`.
         end = 0
         for (offset, length), items in sorted(spans.items()):
-            masks = [is_embed or [True] * length for _, is_embed in items]
+            masks = [mask for _, mask in items if mask is not None]
+            implicit_masks = len(items) - len(masks)
             if (
                 offset < end
                 or len({modality for modality, _ in items}) < len(items)
-                or any(sum(position) > 1 for position in zip(*masks))
+                or implicit_masks > 1
+                or (
+                    len(items) > 1
+                    and any(
+                        sum(position) + implicit_masks > 1 for position in zip(*masks)
+                    )
+                )
             ):
                 raise ValueError(
                     "mm_placeholders must be non-overlapping, except that items "

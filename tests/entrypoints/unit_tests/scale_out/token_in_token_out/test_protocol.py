@@ -8,6 +8,7 @@ fail loudly if the validator semantics ever drift.
 """
 
 import json
+import tracemalloc
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -134,14 +135,43 @@ def _features(placeholders: dict[str, list[tuple[int, int, list[bool] | None]]])
     )
 
 
-def test_multimodal_features_accept_a_span_shared_across_modalities():
+def test_multimodal_features_keep_single_implicit_mask_compact():
+    length = 128 * 1024
+    tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        features = _features({"image": [(0, length, None)]})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+    assert features.mm_placeholders["image"][0].is_embed is None
+    # Even a byte per position would exceed the validation budget.
+    assert peak - before < length
+
+
+@pytest.mark.parametrize(
+    ("video_mask", "audio_mask"),
+    [
+        pytest.param(
+            [True, False, True, False], [False, True, False, True], id="split-masks"
+        ),
+        pytest.param(None, [False, False, False, False], id="implicit-mask"),
+    ],
+)
+def test_multimodal_features_accept_a_span_shared_across_modalities(
+    video_mask, audio_mask
+):
     """Qwen2.5-Omni and Qwen3-Omni place a video and its audio track on one
     span with `use_audio_in_video`, each embedding its own positions."""
     _features(
         {
             "image": [(0, 2, None)],
-            "video": [(2, 4, [True, False, True, False])],
-            "audio": [(2, 4, [False, True, False, True])],
+            "video": [(2, 4, video_mask)],
+            "audio": [(2, 4, audio_mask)],
         }
     )
 
@@ -169,6 +199,10 @@ def test_multimodal_features_accept_a_span_shared_across_modalities():
         pytest.param(
             {"video": [(0, 2, None)], "audio": [(0, 2, [False, True])]},
             id="absent-mask",
+        ),
+        pytest.param(
+            {"video": [(0, 2, None)], "audio": [(0, 2, None)]},
+            id="both-masks-absent",
         ),
     ],
 )
