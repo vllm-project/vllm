@@ -1214,6 +1214,12 @@ class TestSchemaCoercionBoolNumberNull:
                             "count": {"type": "integer"},
                             "value": {"type": ["integer", "null"]},
                             "label": {"type": "string"},
+                            "payload": {
+                                "anyOf": [{"type": "object"}, {"type": "string"}]
+                            },
+                            "targets": {
+                                "anyOf": [{"type": "array"}, {"type": "string"}]
+                            },
                         },
                     },
                 },
@@ -1351,6 +1357,26 @@ class TestSchemaCoercionBoolNumberNull:
             "value": None,
             "label": "hello",
         }
+
+    def test_object_and_array_string_unions_preserve_non_matching_json(
+        self, parser_with_tools, mock_request
+    ):
+        text = (
+            "<tool_call>\n"
+            "<function=configure>\n"
+            "<parameter=payload>12345</parameter>\n"
+            '<parameter=targets>{"a": 1}</parameter>\n'
+            "</function>\n"
+            "</tool_call>"
+        )
+        non_stream = parser_with_tools.extract_tool_calls(text, mock_request)
+        ns_args = json.loads(non_stream.tool_calls[0].function.arguments)
+        assert ns_args == {"payload": "12345", "targets": '{"a": 1}'}
+
+        chunks = [line + "\n" for line in text.split("\n") if line]
+        results = simulate_tool_streaming(parser_with_tools, mock_request, chunks)
+        s_args = json.loads(collect_tool_arguments(results))
+        assert s_args == ns_args
 
 
 class TestNestedSchemaCoercion:

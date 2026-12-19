@@ -223,6 +223,61 @@ class TestCoerceToSchemaType:
         def test_falls_through_to_string(self):
             assert coerce_to_schema_type("hello", ["integer", "string"]) == "hello"
 
+        @pytest.mark.parametrize(
+            ("value", "schema_type"),
+            [
+                ("123", ["object", "string"]),
+                ("3.14", ["object", "string"]),
+                ("true", ["object", "string"]),
+                ("null", ["object", "string"]),
+                ('"quoted"', ["object", "string"]),
+                ("[1, 2]", ["object", "string"]),
+                ("123", ["dict", "str"]),
+            ],
+        )
+        def test_object_string_union_preserves_non_object_json_as_string(
+            self, value, schema_type
+        ):
+            result = coerce_to_schema_type(value, schema_type)
+            assert result == value
+            assert isinstance(result, str)
+
+        @pytest.mark.parametrize(
+            ("value", "schema_type"),
+            [
+                ("123", ["array", "string"]),
+                ("3.14", ["array", "string"]),
+                ("false", ["array", "string"]),
+                ("null", ["array", "string"]),
+                ('"quoted"', ["array", "string"]),
+                ('{"a": 1}', ["array", "string"]),
+                ('{"a": 1}', ["list", "string"]),
+            ],
+        )
+        def test_array_string_union_preserves_non_array_json_as_string(
+            self, value, schema_type
+        ):
+            result = coerce_to_schema_type(value, schema_type)
+            assert result == value
+            assert isinstance(result, str)
+
+        @pytest.mark.parametrize(
+            ("value", "schema_type", "expected"),
+            [
+                ('{"a": 1}', ["object", "string"], {"a": 1}),
+                ("[1, 2]", ["array", "string"], [1, 2]),
+                ('{"a": 1}', ["object", "array", "string"], {"a": 1}),
+                ("[1, 2]", ["object", "array", "string"], [1, 2]),
+                ("42", ["object", "array", "string"], "42"),
+            ],
+        )
+        def test_object_and_array_unions_coerce_matching_containers(
+            self, value, schema_type, expected
+        ):
+            result = coerce_to_schema_type(value, schema_type)
+            assert result == expected
+            assert type(result) is type(expected)
+
     class TestFallback:
         def test_unknown_type_returns_string(self):
             assert coerce_to_schema_type("hello", "unknown_type") == "hello"
