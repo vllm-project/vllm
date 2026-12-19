@@ -81,7 +81,7 @@ class EngramPrefetch:
                 heads = engram.staged_rows[:num_tokens]
                 if engram.embed_tokens.tp_size > 1:
                     heads = tensor_model_parallel_all_gather(heads, dim=1)
-                kv = engram.wkv(heads[:, : engram.embed_tokens.n_hash_cols].flatten(-2))
+                kv = engram.wkv(engram.embed_tokens.heads_in_order(heads).flatten(-2))
                 # Temporaries stay on this stream; only the persistent output
                 # reaches the consumer, after the event below.
                 out[:num_tokens].copy_(kv)
