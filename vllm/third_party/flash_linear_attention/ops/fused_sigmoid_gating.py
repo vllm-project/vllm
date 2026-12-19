@@ -49,6 +49,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     BV: tl.constexpr,
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
+    stride_a: tl.constexpr,
+    stride_b: tl.constexpr,
     stride_indices_seq: tl.constexpr,
     stride_indices_tok: tl.constexpr,
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
@@ -87,13 +89,13 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
 
     p_A_log = A_log + i_hv
     if not IS_KDA:
-        p_a = a + bos * HV + i_hv
+        p_a = a + bos * stride_a + i_hv
         p_dt_bias = dt_bias + i_hv
     else:
         p_a = a + (bos * HV + i_hv) * K + o_k
         p_dt_bias = dt_bias + i_hv * K + o_k
 
-    p_b = b + bos * HV + i_hv
+    p_b = b + bos * stride_b + i_hv
     p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
 
     mask_k = o_k < K
@@ -177,8 +179,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         p_k += H * K
         p_o += HV * V
         p_v += HV * V
-        p_b += HV
-        p_a += HV
+        p_b += stride_b
+        p_a += stride_a
 
 
 def fused_sigmoid_gating_delta_rule_update(
@@ -242,11 +244,22 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
+    # Qwen splits a packed [tokens, 2 * HV] projection into two gate views.
+    if (
+        not is_kda
+        and a.shape == b.shape == (B * T, HV)
+        and a.stride(1) == b.stride(1) == 1
+    ):
+        stride_a, stride_b = a.stride(0), b.stride(0)
+    else:
+        a, b = a.contiguous(), b.contiguous()
+        stride_a = stride_b = HV
+
     grid = (NK, NV, N * HV)
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
         A_log=A_log,
-        a=a.contiguous(),
-        b=b.contiguous(),
+        a=a,
+        b=b,
         dt_bias=dt_bias,
         beta=beta,
         threshold=threshold,
@@ -271,6 +284,8 @@ def fused_sigmoid_gating_delta_rule_update(
         BV=BV,
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
+        stride_a=stride_a,
+        stride_b=stride_b,
         stride_indices_seq=stride_indices_seq,
         stride_indices_tok=stride_indices_tok,
         INPLACE_FINAL_STATE=inplace_final_state,
