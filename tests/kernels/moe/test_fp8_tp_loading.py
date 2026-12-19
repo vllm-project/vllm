@@ -41,9 +41,6 @@ def _make_fp8_tp_experts(
             "select_unquantized_moe_backend",
             lambda **kwargs: (None, None),
         )
-    monkeypatch.setattr(
-        fp8_module, "get_tensor_model_parallel_world_size", lambda: tp_size
-    )
     # The block-shape validator imports this function from vllm.distributed.
     monkeypatch.setattr(
         distributed, "get_tensor_model_parallel_world_size", lambda: tp_size
@@ -80,6 +77,64 @@ def _make_fp8_tp_experts(
     )
 
 
+def _dequant_fp8(w: torch.Tensor, s: torch.Tensor, bn: int, bk: int) -> torch.Tensor:
+    return w.float() * s.repeat_interleave(bn, dim=-2).repeat_interleave(bk, dim=-1)
+
+
+def _make_fp8_moe_checkpoint(num_experts: int, hidden: int, inter: int, seed: int):
+    gen = torch.Generator().manual_seed(seed)
+    shapes = {
+        "w1": (num_experts, inter, hidden),
+        "w3": (num_experts, inter, hidden),
+        "w2": (num_experts, hidden, inter),
+    }
+    weights = {
+        n: torch.randn(s, generator=gen).to(torch.float8_e4m3fn)
+        for n, s in shapes.items()
+    }
+    scales = {
+        n: torch.rand(num_experts, s[1] // 128, s[2] // 128, generator=gen) + 0.1
+        for n, s in shapes.items()
+    }
+    return weights, scales
+
+
+def _load_fp8_moe_checkpoint(
+    layer,
+    weights: dict[str, torch.Tensor],
+    scales: dict[str, torch.Tensor],
+    *,
+    batched: bool,
+    reload_dirty: bool = False,
+) -> None:
+    num_experts = weights["w1"].shape[0]
+    for name in weights:
+        prefix = "w2" if name == "w2" else "w13"
+        for suffix, checkpoint in (
+            ("weight", weights[name]),
+            ("weight_scale_inv", scales[name]),
+        ):
+            param_name = f"{prefix}_{suffix}"
+            param = getattr(layer, param_name)
+            for _ in range(2 if reload_dirty else 1):
+                if reload_dirty and name != "w3":
+                    param.data.fill_(7)
+                if batched:
+                    assert param.weight_loader(
+                        param, checkpoint, param_name, name, 0, return_success=True
+                    )
+                else:
+                    for expert in range(num_experts):
+                        assert param.weight_loader(
+                            param,
+                            checkpoint[expert],
+                            param_name,
+                            name,
+                            expert,
+                            return_success=True,
+                        )
+
+
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("intermediate_size", [640, 896])
@@ -89,59 +144,25 @@ def test_fp8_block_aligned_tp_preserves_checkpoint(
     """All ranks reconstruct the original dequantized projections, including
     padding-only ranks. Reloading must clear stale weights and scales.
     """
-    generator = torch.Generator().manual_seed(42)
-    weights = {
-        "w1": torch.randn(2, intermediate_size, 256, generator=generator).to(
-            torch.float8_e4m3fn
-        ),
-        "w3": torch.randn(2, intermediate_size, 256, generator=generator).to(
-            torch.float8_e4m3fn
-        ),
-        "w2": torch.randn(2, 256, intermediate_size, generator=generator).to(
-            torch.float8_e4m3fn
-        ),
-    }
-    scales = {
-        name: torch.rand(2, w.shape[1] // 128, w.shape[2] // 128, generator=generator)
-        + 0.1
-        for name, w in weights.items()
-    }
+    weights, scales = _make_fp8_moe_checkpoint(2, 256, intermediate_size, seed=42)
     reconstructed: dict[str, list[torch.Tensor]] = {name: [] for name in weights}
     num_blocks = intermediate_size // 128
     for rank in range(tp_size):
         layer = _make_fp8_tp_experts(
             monkeypatch, tp_size, rank, intermediate_size=intermediate_size
         )
-        assert layer.quant_method.weight_scale_refine is None
+        assert layer.quant_method.w13_weight_scale_refine is None
+        assert layer.quant_method.w2_weight_scale_refine is None
         assert layer.quant_method.moe_block_shape == [128, 128]
+        assert layer.quant_method.w2_moe_block_shape == [128, 128]
         width = layer.moe_config.intermediate_size_per_partition
         assert width == ((num_blocks + tp_size - 1) // tp_size) * 128
+        # Also reload after dirtying the destination, to catch padding leaks.
+        _load_fp8_moe_checkpoint(
+            layer, weights, scales, batched=batched, reload_dirty=True
+        )
         for name in weights:
             prefix = "w2" if name == "w2" else "w13"
-            for suffix, checkpoint in (
-                ("weight", weights[name]),
-                ("weight_scale_inv", scales[name]),
-            ):
-                param_name = f"{prefix}_{suffix}"
-                param = getattr(layer, param_name)
-                # Also reload after dirtying the destination, to catch padding leaks.
-                for _ in range(2):
-                    if name != "w3":
-                        param.data.fill_(7)
-                    if batched:
-                        assert param.weight_loader(
-                            param, checkpoint, param_name, name, 0, return_success=True
-                        )
-                    else:
-                        for expert in range(2):
-                            assert param.weight_loader(
-                                param,
-                                checkpoint[expert],
-                                param_name,
-                                name,
-                                expert,
-                                return_success=True,
-                            )
             w = getattr(layer, f"{prefix}_weight").float()
             s = getattr(layer, f"{prefix}_weight_scale_inv")
             if name in ("w1", "w3"):
@@ -152,12 +173,11 @@ def test_fp8_block_aligned_tp_preserves_checkpoint(
             valid = max(0, min(width, intermediate_size - rank * width))
             assert torch.count_nonzero(w.narrow(dim, valid, width - valid)) == 0
             assert torch.all(s.narrow(dim, valid // 128, (width - valid) // 128) == 1)
-            dequant = w * s.repeat_interleave(128, dim=1).repeat_interleave(128, dim=2)
-            reconstructed[name].append(dequant.narrow(dim, 0, valid))
+            reconstructed[name].append(
+                _dequant_fp8(w, s, 128, 128).narrow(dim, 0, valid)
+            )
     for name, parts in reconstructed.items():
-        expected = weights[name].float() * scales[name].repeat_interleave(
-            128, dim=1
-        ).repeat_interleave(128, dim=2)
+        expected = _dequant_fp8(weights[name], scales[name], 128, 128)
         assert torch.equal(torch.cat(parts, dim=2 if name == "w2" else 1), expected)
 
 
@@ -166,7 +186,86 @@ def test_fp8_block_aligned_tp_preserves_checkpoint(
 def test_fp8_tp_default_keeps_refined_layout(monkeypatch, backend, tp_size, block):
     layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0, backend)
     assert layer.moe_config.intermediate_size_per_partition == 640 // tp_size
-    assert layer.quant_method.moe_block_shape == [block, block]
+    assert layer.quant_method.moe_block_shape == [block, 128]
+    assert layer.quant_method.w2_moe_block_shape == [128, block]
+    assert layer.quant_method.w13_weight_scale_refine == (128 // block, 1)
+    assert layer.quant_method.w2_weight_scale_refine == (1, 128 // block)
+    assert layer.w13_weight_scale_inv.shape == (2, 2 * (640 // tp_size // block), 2)
+    assert layer.w2_weight_scale_inv.shape == (2, 2, 640 // tp_size // block)
+
+
+def _block_fp8_moe_ref(
+    x, w13, w2, w13_s, w2_s, topk_weights, topk_ids, w13_block, w2_block
+):
+    from tests.kernels.quant_utils import native_w8a8_block_matmul
+    from vllm.model_executor.layers.activation import SiluAndMul
+    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+        per_token_group_quant_fp8,
+    )
+
+    act = SiluAndMul()
+    x_q, x_s = per_token_group_quant_fp8(x, w13_block[1], dtype=w13.dtype)
+    out = torch.zeros_like(x, dtype=torch.float32)
+    for eid in range(w13.shape[0]):
+        tok_idx, k_idx = (topk_ids == eid).nonzero(as_tuple=True)
+        if tok_idx.numel() == 0:
+            continue
+        h = act.forward_native(
+            native_w8a8_block_matmul(
+                x_q[tok_idx], w13[eid], x_s[tok_idx], w13_s[eid], w13_block, x.dtype
+            )
+        )
+        a2_q, a2_s = per_token_group_quant_fp8(h, w2_block[1], dtype=w13.dtype)
+        y = native_w8a8_block_matmul(a2_q, w2[eid], a2_s, w2_s[eid], w2_block, x.dtype)
+        out.index_add_(0, tok_idx, y.float() * topk_weights[tok_idx, k_idx, None])
+    return out.to(x.dtype)
+
+
+@pytest.mark.parametrize(
+    ("intermediate_size", "tp_size", "block"), [(640, 4, 32), (1536, 8, 64)]
+)
+@pytest.mark.parametrize("batched", [False, True])
+def test_fp8_asymmetric_refined_tp_loading_and_dequantize(
+    monkeypatch, intermediate_size, tp_size, block, batched
+):
+    """Asymmetric TP refinement upsamples only the sharded axis and reconstructs
+    exact dequantized weights across all TP ranks (including `dequantize_weight`).
+    """
+    weights, scales = _make_fp8_moe_checkpoint(2, 256, intermediate_size, seed=17)
+    reconstructed: dict[str, list[torch.Tensor]] = {n: [] for n in weights}
+    dq_w13, dq_w2 = [], []
+
+    for rank in range(tp_size):
+        layer = _make_fp8_tp_experts(
+            monkeypatch, tp_size, rank, "auto", intermediate_size=intermediate_size
+        )
+        assert layer.quant_method.moe_block_shape == [block, 128]
+        assert layer.quant_method.w2_moe_block_shape == [128, block]
+        _load_fp8_moe_checkpoint(layer, weights, scales, batched=batched)
+
+        w1_l, w3_l = layer.w13_weight.chunk(2, dim=1)
+        s1_l, s3_l = layer.w13_weight_scale_inv.chunk(2, dim=1)
+        reconstructed["w1"].append(_dequant_fp8(w1_l, s1_l, block, 128))
+        reconstructed["w3"].append(_dequant_fp8(w3_l, s3_l, block, 128))
+        reconstructed["w2"].append(
+            _dequant_fp8(layer.w2_weight, layer.w2_weight_scale_inv, 128, block)
+        )
+        chunks = list(layer.quant_method.dequantize_weight(layer))
+        assert len(chunks) == 1
+        dq_w13.append(chunks[0][1])
+        dq_w2.append(chunks[0][2])
+
+    expected = {n: _dequant_fp8(weights[n], scales[n], 128, 128) for n in weights}
+    for name, parts in reconstructed.items():
+        assert torch.equal(
+            torch.cat(parts, dim=2 if name == "w2" else 1), expected[name]
+        )
+    for half, name in enumerate(("w1", "w3")):
+        assert torch.equal(
+            torch.cat([c.chunk(2, dim=1)[half] for c in dq_w13], dim=1),
+            expected[name].to(torch.bfloat16),
+        )
+    assert torch.equal(torch.cat(dq_w2, dim=2), expected["w2"].to(torch.bfloat16))
 
 
 @pytest.mark.parametrize(
@@ -188,7 +287,8 @@ def test_fp8_aligned_tp_keeps_original_layout(monkeypatch, tp_size):
     layer = _make_fp8_tp_experts(monkeypatch, tp_size, 0)
     assert layer.moe_config.intermediate_size_per_partition == 640 // tp_size
     assert not layer.moe_config.tp_shard_with_padding
-    assert layer.quant_method.weight_scale_refine is None
+    assert layer.quant_method.w13_weight_scale_refine is None
+    assert layer.quant_method.w2_weight_scale_refine is None
 
 
 def test_fp8_skipped_layer_keeps_original_tp_layout(monkeypatch, default_vllm_config):
@@ -435,3 +535,80 @@ def test_factory_unpadded_size_flags_padding(dist_init, unpadded):
         unpadded or 384
     )
     assert _flagged(experts) == ({"w13_weight", "w2_weight"} if unpadded else set())
+
+
+@pytest.mark.parametrize(
+    ("intermediate_size", "tp_size", "block"), [(640, 4, 32), (1536, 8, 64)]
+)
+@pytest.mark.parametrize("num_tokens", [1, 16, 128])
+@torch.inference_mode()
+def test_fp8_asymmetric_refined_triton_moe_accuracy(
+    intermediate_size, tp_size, block, num_tokens, workspace_init
+):
+    """Verify TritonExperts and fused_experts with asymmetric FP8 block shapes
+    ([block, 128] for w13, [128, block] for w2) match the PyTorch reference.
+    """
+    from tests.kernels.moe.utils import modular_triton_fused_moe
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import fp8_w8a8_moe_quant_config
+    from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts
+    from vllm.platforms import current_platform
+
+    if not (current_platform.is_cuda_alike() and current_platform.supports_fp8()):
+        pytest.skip("Requires CUDA/ROCm native FP8 GPU support")
+
+    torch.manual_seed(42)
+    e, hidden, topk = 8, 512, 2
+    ispp, factor = intermediate_size // tp_size, 128 // block
+    nb, fp8_dtype = ispp // block, current_platform.fp8_dtype()
+
+    with torch.device("cuda"), set_current_vllm_config(VllmConfig()):
+        x = (torch.randn(num_tokens, hidden, dtype=torch.bfloat16) / 4).contiguous()
+        topk_weights, topk_ids = (
+            torch.randn(num_tokens, e, dtype=torch.float32)
+            .softmax(dim=-1)
+            .topk(topk, dim=-1)
+        )
+        topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
+
+        # TP rank 1 scales cross a 128-block boundary for both 160 and 192.
+        w13 = torch.randn(e, 2 * ispp, hidden).to(fp8_dtype)
+        w2 = torch.randn(e, hidden, ispp).to(fp8_dtype)
+        n_blk, k_blk = intermediate_size // 128, hidden // 128
+        s13 = (torch.rand(2, e, n_blk, k_blk) + 0.5) / 16.0
+        s2 = (torch.rand(e, k_blk, n_blk) + 0.5) / 16.0
+        w13_s = torch.cat(
+            [s.repeat_interleave(factor, dim=-2)[:, nb : 2 * nb] for s in s13], dim=1
+        ).contiguous()
+        w2_s = s2.repeat_interleave(factor, dim=-1)[:, :, nb : 2 * nb].contiguous()
+
+        moe_config = make_dummy_moe_config(
+            num_experts=e,
+            experts_per_token=topk,
+            hidden_dim=hidden,
+            intermediate_size=ispp,
+            max_num_tokens=num_tokens,
+        )
+        qc = fp8_w8a8_moe_quant_config(
+            w1_scale=w13_s,
+            w2_scale=w2_s,
+            block_shape=[block, 128],
+            w2_block_shape=[128, block],
+        )
+        out_mod = modular_triton_fused_moe(moe_config, qc).apply(
+            x,
+            w13,
+            w2,
+            topk_weights,
+            topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=e,
+            expert_map=None,
+            apply_router_weight_on_input=False,
+        )
+        out_func = fused_experts(x, w13, w2, topk_weights, topk_ids, quant_config=qc)
+        ref = _block_fp8_moe_ref(
+            x, w13, w2, w13_s, w2_s, topk_weights, topk_ids, [block, 128], [128, block]
+        )
+        torch.testing.assert_close(out_mod, ref, atol=0.035, rtol=0.035)
+        assert torch.equal(out_mod, out_func)

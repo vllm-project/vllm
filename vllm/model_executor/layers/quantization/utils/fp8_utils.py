@@ -1659,6 +1659,7 @@ def dequantize_fp8_moe_weights(
     weight_block_size: Sequence[int] | None,
     static_input_scales: bool,
     out_dtype: torch.dtype,
+    w2_weight_block_size: Sequence[int] | None = None,
 ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
     """Dequantize FP8 MoE weights for online requantization.
 
@@ -1678,6 +1679,9 @@ def dequantize_fp8_moe_weights(
             which are not supported: w1 and w3 share one input-scale slot, which
             the layerwise loader counts twice.
         out_dtype: The dequantized dtype.
+        w2_weight_block_size: Optional `[bn, bk]` block shape for `w2` when
+            asymmetric TP refinement gives `w2` a different grid from `w13`.
+            Defaults to `weight_block_size`.
 
     Returns:
         An iterator of `(experts, w13, w2)` over groups of experts, bounding the
@@ -1706,21 +1710,27 @@ def dequantize_fp8_moe_weights(
     )
     experts_per_chunk = max(1, _DEQUANT_CHUNK_BYTES // expert_bytes)
 
-    def dequant(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    w2_block_size = (
+        w2_weight_block_size if w2_weight_block_size is not None else weight_block_size
+    )
+
+    def dequant(
+        w: torch.Tensor,
+        scale: torch.Tensor,
+        block_size: Sequence[int] | None,
+    ) -> torch.Tensor:
         """`w` is `[B, N, K]`, `scale` is `[B, ...]` broadcastable to it, or the
         block grid of it."""
         if strategy != "block":
             return (w.to(torch.float32) * scale.to(torch.float32)).to(out_dtype)
-        assert weight_block_size is not None
+        assert block_size is not None
         n, k = w.shape[-2:]
-        if (-(-n // weight_block_size[0]), -(-k // weight_block_size[1])) != tuple(
-            scale.shape[-2:]
-        ):
+        if (-(-n // block_size[0]), -(-k // block_size[1])) != tuple(scale.shape[-2:]):
             raise ValueError(
                 f"FP8 scale grid {tuple(scale.shape[-2:])} does not match block "
-                f"shape {list(weight_block_size)} for a {(n, k)} weight."
+                f"shape {list(block_size)} for a {(n, k)} weight."
             )
-        return dequant_block_fp8(w, scale, weight_block_size, out_dtype)
+        return dequant_block_fp8(w, scale, block_size, out_dtype)
 
     for start in range(0, num_experts, experts_per_chunk):
         experts = slice(start, min(start + experts_per_chunk, num_experts))
@@ -1739,4 +1749,8 @@ def dequantize_fp8_moe_weights(
         else:
             w13_s = w13_s.reshape(n_exp * shards, w13_b.shape[1], 1)
             w2_s = w2_s.reshape(n_exp, w2.shape[1], 1)
-        yield experts, dequant(w13_b, w13_s).reshape(w13.shape), dequant(w2, w2_s)
+        yield (
+            experts,
+            dequant(w13_b, w13_s, weight_block_size).reshape(w13.shape),
+            dequant(w2, w2_s, w2_block_size),
+        )

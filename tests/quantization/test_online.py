@@ -3855,6 +3855,7 @@ def _fp8_moe_source_method(
     )
     method.weight_scale_name = method.scale_name
     method.scale_block_size = block_size
+    method.w2_scale_block_size = block_size
     method.static_input_scales = static
     method.quant_config = SimpleNamespace(
         activation_scheme="static" if static else "dynamic"
@@ -4031,7 +4032,7 @@ def _enable_aiter_mxfp4_moe(monkeypatch) -> None:
 def test_block_fp8_source_layout_ignores_pinned_moe_backend(moe_backend) -> None:
     """A pinned --moe-backend (an FP8 one rejecting the refined block key, or the
     target's) must not decide the layout of a block-FP8 source: the unaligned TP4
-    shard 352 refines to [32, 32] instead of being padded or raising."""
+    shard 352 refines to [32, 128] / [128, 32] instead of being padded or raising."""
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
         resolve_fp8_moe_weight_block_shape,
     )
@@ -4048,22 +4049,28 @@ def test_block_fp8_source_layout_ignores_pinned_moe_backend(moe_backend) -> None
         tp_shard_with_padding=False,
     )
     with skip_checkpoint_backend_selection():
-        shape, refine = resolve_fp8_moe_weight_block_shape(
+        w13_shape, w2_shape, w13_refine, w2_refine = resolve_fp8_moe_weight_block_shape(
             config, [128, 128], kFp8Dynamic128Sym, True
         )
-    assert (shape, refine) == ([32, 32], (4, 4))
+    assert (w13_shape, w2_shape, w13_refine, w2_refine) == (
+        [32, 128],
+        [128, 32],
+        (4, 1),
+        (1, 4),
+    )
     assert not config.tp_shard_with_padding
     assert config.intermediate_size_per_partition == 352
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm AITER.")
-# 192 is not a multiple of the 128 block: the source then allocates its scales on a
-# refined block grid, which `dequantize_weight` must follow.
-@pytest.mark.parametrize("intermediate_size", [256, 192])
+# 384 / 2 = 192 is not a multiple of the 128 block: the source then allocates its
+# scales on asymmetric refined grids ([64, 128] / [128, 64]), which
+# `dequantize_weight` must follow.
+@pytest.mark.parametrize(("intermediate_size", "tp_size"), [(256, 1), (384, 2)])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
-    intermediate_size, default_vllm_config, monkeypatch
+    intermediate_size, tp_size, default_vllm_config, monkeypatch
 ) -> None:
     """A block-FP8 checkpoint requantized to MXFP4 by online quantization
     (`--quantization-config.moe mxfp4`, which replaces
@@ -4080,6 +4087,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
     )
 
     num_experts, hidden_size = 4, 256
+    ispp = intermediate_size // tp_size
     block = [128, 128]
     device = current_platform.device_type
 
@@ -4089,6 +4097,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
             top_k=2,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
+            tp_size=tp_size,
             prefix=prefix,
         ).routed_experts
         layer.moe_config.moe_backend = "aiter"
@@ -4110,9 +4119,12 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
             layer=source_layer,
             num_experts=num_experts,
             hidden_size=hidden_size,
-            intermediate_size_per_partition=intermediate_size,
+            intermediate_size_per_partition=ispp,
             params_dtype=torch.bfloat16,
         )
+        if tp_size > 1:
+            assert fp8_method.scale_block_size == [64, 128]
+            assert fp8_method.w2_scale_block_size == [128, 64]
         assert online_method.uses_meta_device
         # The block size the FP8 source sets on the layer describes the serialized
         # weights: the target must not inherit it in its kernel selection.
@@ -4121,16 +4133,12 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
         assert source_layer.w13_weight.dtype == torch.float8_e4m3fn
 
         w13_fp8 = (
-            torch.randn(
-                num_experts, 2 * intermediate_size, hidden_size, dtype=torch.bfloat16
-            )
+            torch.randn(num_experts, 2 * ispp, hidden_size, dtype=torch.bfloat16)
             .clamp(-4, 4)
             .to(torch.float8_e4m3fn)
         )
         w2_fp8 = (
-            torch.randn(
-                num_experts, hidden_size, intermediate_size, dtype=torch.bfloat16
-            )
+            torch.randn(num_experts, hidden_size, ispp, dtype=torch.bfloat16)
             .clamp(-4, 4)
             .to(torch.float8_e4m3fn)
         )
@@ -4161,7 +4169,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
             layer=reference_layer,
             num_experts=num_experts,
             hidden_size=hidden_size,
-            intermediate_size_per_partition=intermediate_size,
+            intermediate_size_per_partition=ispp,
             params_dtype=torch.bfloat16,
         )
         replace_parameter(
@@ -4172,7 +4180,7 @@ def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
         replace_parameter(
             reference_layer,
             "w2_weight",
-            _naive_block_fp8_dequant(w2_fp8, w2_scale, fp8_method.scale_block_size),
+            _naive_block_fp8_dequant(w2_fp8, w2_scale, fp8_method.w2_scale_block_size),
         )
         reference_method.process_weights_after_loading(reference_layer)
 
