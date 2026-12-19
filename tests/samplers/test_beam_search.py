@@ -89,15 +89,34 @@ def test_beam_search_stops_at_context_limit_per_prompt(vllm_runner, model: str) 
                 )
 
 
+def _mock_llm(monkeypatch, run_requests) -> LLM:
+    llm = LLM.__new__(LLM)
+    llm.llm_engine = Mock()
+    llm.model_config = Mock(max_model_len=16)
+    llm.llm_engine.input_processor.generation_config_fields = {}
+    tokenizer = SimpleNamespace(
+        eos_token_id=0,
+        decode=lambda tokens, skip_special_tokens=False: " ".join(
+            str(token) for token in tokens if not skip_special_tokens or token != 0
+        ),
+    )
+    llm.renderer = Mock(get_tokenizer=Mock(return_value=tokenizer))
+    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+    monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
+    return llm
+
+
+@pytest.mark.parametrize("finish_reason", ["abort", "error"])
 @pytest.mark.parametrize(("abort_after", "prompt_token"), [(0, 1), (1, 1), (0, 0)])
 @pytest.mark.parametrize("terminal_logprobs", [None, [], [{11: Logprob(-0.1)}]])
-def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
+def test_beam_search_abort_or_error_returns_partial_outputs(
     monkeypatch,
+    finish_reason: str,
     abort_after: int,
     prompt_token: int,
     terminal_logprobs: SampleLogprobs | None,
 ) -> None:
-    """Return tokens and scores from the last completed step for aborted prompts.
+    """Return tokens and scores from the last completed step for stopped prompts.
 
     Other prompts in the batch continue generating.
     """
@@ -129,26 +148,15 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
                             logprobs=terminal_logprobs
                             if aborted
                             else [{11: Logprob(-0.1), 12: Logprob(-0.2)}],
-                            finish_reason="abort" if aborted else "length",
+                            finish_reason=finish_reason if aborted else "length",
                         )
                     ],
                 )
             )
         return results
 
-    llm = LLM.__new__(LLM)
-    llm.llm_engine = Mock()
-    llm.model_config = Mock(max_model_len=16)
-    llm.llm_engine.input_processor.generation_config_fields = {}
-    tokenizer = SimpleNamespace(
-        eos_token_id=0,
-        decode=lambda tokens, skip_special_tokens=False: " ".join(
-            str(token) for token in tokens if not skip_special_tokens or token != 0
-        ),
-    )
-    llm.renderer = Mock(get_tokenizer=Mock(return_value=tokenizer))
-    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
-    monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
+    llm = _mock_llm(monkeypatch, run_requests)
+    tokenizer = llm.renderer.get_tokenizer()
     # Engine inputs, since _preprocess_cmpl is patched to the identity
     prompts: list[TokensInput] = [
         {"type": "token", "prompt_token_ids": [token]} for token in [prompt_token, 2]
@@ -162,7 +170,7 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
     )
     assert [beam.tokens for beam in aborted.sequences] == expected_tokens
     for beam in aborted.sequences:
-        assert beam.finish_reason == "abort"
+        assert beam.finish_reason == finish_reason
         assert beam.text == tokenizer.decode(
             beam.tokens, skip_special_tokens=params.skip_special_tokens
         )
@@ -170,7 +178,26 @@ def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
     assert aborted.sequences[0].cum_logprob == pytest.approx(-0.1 * abort_after)
     assert len(normal.sequences) == 2
     assert all(len(beam.tokens) == 4 for beam in normal.sequences)
-    assert all(beam.finish_reason != "abort" for beam in normal.sequences)
+    assert all(beam.finish_reason is None for beam in normal.sequences)
+
+
+def test_beam_search_error_marks_finished_beams(monkeypatch) -> None:
+    """An error is reported even if only an already finished beam is returned."""
+    first_step = [{0: Logprob(-0.1), 11: Logprob(-5.0)}]
+    steps = iter([("length", first_step), ("error", [])])
+
+    def run_requests(**kwargs):
+        finish_reason, logprobs = next(steps)
+        output = SimpleNamespace(finish_reason=finish_reason, logprobs=logprobs)
+        return [SimpleNamespace(outputs=[output])]
+
+    llm = _mock_llm(monkeypatch, run_requests)
+    prompts: list[TokensInput] = [{"type": "token", "prompt_token_ids": [1]}]
+    [output] = llm.beam_search(prompts, BeamSearchParams(beam_width=1, max_tokens=3))
+
+    [beam] = output.sequences
+    assert beam.tokens == [1, 0]
+    assert beam.finish_reason == "error"
 
 
 @pytest.mark.parametrize("model", MODELS)

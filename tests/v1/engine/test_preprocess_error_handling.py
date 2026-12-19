@@ -6,6 +6,7 @@ import torch.cuda
 
 from vllm import LLM, SamplingParams
 from vllm.platforms import current_platform
+from vllm.sampling_params import BeamSearchParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core import EngineCore
 
@@ -54,6 +55,15 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
     assert len(outputs[0].outputs[0].token_ids) == 0
     assert outputs[0].finished
     assert outputs[0].outputs[0].finish_reason == "error"
+
+    # Beam search reports the failed prompt and still completes the other one
+    params = BeamSearchParams(beam_width=2, max_tokens=2, ignore_eos=True)
+    failed, normal = llm.beam_search(
+        [failing_prompt, TokensPrompt(prompt_token_ids=[1, 2])], params
+    )
+    assert [beam.finish_reason for beam in failed.sequences] == ["error"]
+    assert [len(beam.logprobs) for beam in normal.sequences] == [2, 2]
+    assert all(beam.finish_reason is None for beam in normal.sequences)
 
     # Verify the engine is still functional with a normal request
     outputs = llm.generate("Hello, my name is", SamplingParams(max_tokens=10))
