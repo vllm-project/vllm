@@ -16,9 +16,9 @@ from vllm import envs
 from vllm.logger import init_logger
 from vllm.utils.serial_utils import numpy2tensor, tensor2base64
 from vllm.utils.sparse_utils import (
-    check_sparse_tensor_invariants_threadsafe,
+    check_numpy_payload_size,
+    load_torch_file,
     load_torch_payload,
-    safe_to_dense,
 )
 
 from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
@@ -307,6 +307,7 @@ class VideoEmbeddingMediaIO(MediaIO[torch.Tensor]):
 
     def _load_numpy(self, data: bytes) -> torch.Tensor:
         with BytesIO(data) as buffer:
+            check_numpy_payload_size(buffer, parameter="video_embeds")
             return numpy2tensor(np.load(buffer))
 
     def load_bytes(self, data: bytes) -> torch.Tensor:
@@ -320,11 +321,12 @@ class VideoEmbeddingMediaIO(MediaIO[torch.Tensor]):
 
     def load_file(self, filepath: Path) -> torch.Tensor:
         if filepath.suffix == ".npy":
-            return numpy2tensor(np.load(filepath))
+            with filepath.open("rb") as f:
+                check_numpy_payload_size(f, parameter="video_embeds")
+                array = np.load(f)
+            return numpy2tensor(array)
 
-        with check_sparse_tensor_invariants_threadsafe():
-            tensor = torch.load(filepath, weights_only=True)
-            return safe_to_dense(tensor, parameter="video_embeds")
+        return load_torch_file(filepath, parameter="video_embeds")
 
     def encode_base64(self, media: torch.Tensor) -> str:
         return tensor2base64(media)
