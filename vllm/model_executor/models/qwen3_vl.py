@@ -2629,6 +2629,10 @@ class Qwen3VLForConditionalGeneration(
         # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -2689,24 +2693,19 @@ class Qwen3VLForConditionalGeneration(
         multimodal_embeddings: MultiModalEmbeddings,
         is_multimodal: torch.Tensor,
     ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
+        main_embeds = []
+        multiscale_embeds = []
+        for embed in multimodal_embeddings:
+            if getattr(embed, "modality", None) == "prompt_embeds":
+                # Text occupies placeholder positions but has no visual residuals.
+                main = embed
+                multiscale = embed.new_zeros((len(embed), self.multiscale_dim))
+            else:
+                main, multiscale = embed.split(
+                    [self.visual_dim, self.multiscale_dim], dim=-1
+                )
+            main_embeds.append(main)
+            multiscale_embeds.append(multiscale)
 
         deepstack_input_embeds = inputs_embeds.new_zeros(
             inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
@@ -2714,7 +2713,7 @@ class Qwen3VLForConditionalGeneration(
 
         deepstack_input_embeds = _merge_multimodal_embeddings(
             inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
+            multimodal_embeddings=multiscale_embeds,
             is_multimodal=is_multimodal,
         )
         deepstack_input_embeds = deepstack_input_embeds.view(
@@ -2722,7 +2721,7 @@ class Qwen3VLForConditionalGeneration(
         )
         deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
 
-        return deepstack_input_embeds, multimodal_embeddings
+        return deepstack_input_embeds, main_embeds
 
     def embed_input_ids(
         self,
