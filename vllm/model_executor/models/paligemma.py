@@ -9,6 +9,7 @@ from transformers import BatchFeature, PaliGemmaConfig
 
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
+from vllm.distributed import get_pp_group
 from vllm.inputs import MultiModalDataDict, MultiModalInput
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -294,8 +295,9 @@ class PaliGemmaForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
             )
 
-            logit_scale = getattr(config, "logit_scale", 1.0)
-            self.language_model.logits_processor.scale *= logit_scale
+            if get_pp_group().is_last_rank:
+                logit_scale = getattr(config, "logit_scale", 1.0)
+                self.language_model.logits_processor.scale *= logit_scale
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
