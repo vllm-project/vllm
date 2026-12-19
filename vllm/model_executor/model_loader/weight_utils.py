@@ -1246,6 +1246,20 @@ def safetensors_weights_iterator(
                     yield name, param
 
 
+def _drop_file_page_cache(path: str) -> None:
+    """Hint the OS kernel to drop page cache for a finished checkpoint shard."""
+    if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        finally:
+            os.close(fd)
+    except OSError:
+        return
+
+
 def multi_thread_safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1256,28 +1270,50 @@ def multi_thread_safetensors_weights_iterator(
 
     def _load_file(st_file: str):
         result = load_file(st_file, device="cpu")
+        _drop_file_page_cache(st_file)
         return result
 
     if shuffle_safetensors_files:
         hf_weights_files = _shuffle_files(hf_weights_files)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # Note to use generator here so we do not store all the loaded files in memory
-        # at the same time, which can cause OOM for large models.
-        futures = (executor.submit(_load_file, st_file) for st_file in hf_weights_files)
-        futures_iter = tqdm(
-            concurrent.futures.as_completed(futures),
+    max_in_flight = max(1, max_workers)
+    file_iter = iter(hf_weights_files)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_in_flight) as executor:
+        # Bound in-flight futures to max_workers so completed shard state_dicts
+        # do not accumulate in host RAM (as_completed() eagerly consumes its
+        # input iterable, which would otherwise submit every shard up front).
+        in_flight: set[concurrent.futures.Future] = set()
+        for _ in range(max_in_flight):
+            st_file = next(file_iter, None)
+            if st_file is None:
+                break
+            in_flight.add(executor.submit(_load_file, st_file))
+
+        pbar = tqdm(
             total=len(hf_weights_files),
             desc="Multi-thread loading shards",
             disable=not enable_tqdm(use_tqdm_on_load),
             bar_format=_BAR_FORMAT,
         )
-
-        for future in futures_iter:
-            state_dict = future.result()
-            del future
-            for key in list(state_dict):
-                yield key, state_dict.pop(key)
+        try:
+            while in_flight:
+                done, in_flight = concurrent.futures.wait(
+                    in_flight,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for future in done:
+                    state_dict = future.result()
+                    del future
+                    for key in list(state_dict):
+                        yield key, state_dict.pop(key)
+                    del state_dict
+                    pbar.update(1)
+                    next_file = next(file_iter, None)
+                    if next_file is not None:
+                        in_flight.add(executor.submit(_load_file, next_file))
+        finally:
+            pbar.close()
 
 
 def runai_safetensors_weights_iterator(
