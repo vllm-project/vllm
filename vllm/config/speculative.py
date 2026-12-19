@@ -136,6 +136,8 @@ _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
     "use_confidence_head",
     "draft_early_exit",
+    "dspark_tree_num_drafts",
+    "dspark_tree_beam_widths",
     "draft_lm_head_quantization",
     "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
@@ -745,6 +747,19 @@ class SpeculativeConfig:
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
     top-k base-logit candidates. Requires draft tensor parallel size 1."""
 
+    dspark_tree_num_drafts: int | None = Field(default=None, ge=1)
+    """Enable zero-sync compact Markov tree speculation for DSpark with this
+    many candidate draft nodes per verification step (fixed-width tree)."""
+
+    dspark_tree_beam_widths: list[int] | None = None
+    """Optional per-depth beam widths (length K_blk - 1) for DSpark compact
+    Markov tree construction when `dspark_tree_num_drafts` is set."""
+
+    @property
+    def tree_num_drafts(self) -> int | None:
+        """Total speculative tree drafts per request when tree mode is enabled."""
+        return self.dspark_tree_num_drafts
+
     xpress_topc: int | None = Field(default=None, ge=0)
     """For XPress drafting, score each Jacobi pass only on the drafter's top-C
     base-logit candidates. 0 disables the narrowing and scores the full
@@ -810,6 +825,8 @@ class SpeculativeConfig:
             "draft_temperature_scale",
             "dspark_draft_topk",
             "use_confidence_head",
+            "dspark_tree_num_drafts",
+            "dspark_tree_beam_widths",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
