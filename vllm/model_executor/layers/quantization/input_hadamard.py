@@ -10,6 +10,7 @@ shrinks the error of block-scaled quantization (MXFP4, MXFP8, ...).
 """
 
 import functools
+from collections.abc import Callable
 
 import torch
 
@@ -20,8 +21,13 @@ from vllm.model_executor.layers.linear import (
     register_weight_loader_v2_supported_method,
 )
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+_FWHT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+# QuACK 0.6.5 needs more shared memory above this than SM80/86/89/120 have.
+_FWHT_MAX_SIZE = 1 << 14
 
 
 @functools.cache
@@ -36,11 +42,56 @@ def hadamard_matrix(size: int, device: torch.device) -> torch.Tensor:
     return h / size**0.5
 
 
-def block_hadamard_rotate(x: torch.Tensor, hadamard: torch.Tensor) -> torch.Tensor:
+@functools.cache
+def quack_hadamard_transform(
+    size: int, dtype: torch.dtype, device: torch.device
+) -> Callable[..., torch.Tensor] | None:
+    """QuACK's fast Walsh-Hadamard kernel if one call shows that it rotates
+    `size`-wide `dtype` blocks on `device`, else None."""
+    if (
+        not current_platform.is_cuda()
+        or device.type != "cuda"
+        or dtype not in _FWHT_DTYPES
+        or size > _FWHT_MAX_SIZE
+    ):
+        return None
+    try:
+        from quack.transform.hadamard import hadamard_transform_fwd
+
+        probe = torch.zeros(1, size, dtype=dtype, device=device)
+        probe[0, -1] = 1
+        rotated = hadamard_transform_fwd(probe, scale=size**-0.5)
+        want = hadamard_matrix(size, device)[-1:]
+        torch.testing.assert_close(rotated.float(), want, rtol=1e-2, atol=0)
+    except Exception as e:
+        logger.warning(
+            "QuACK's Hadamard kernel is not usable, rotating linear inputs in "
+            "PyTorch instead: %r",
+            e,
+        )
+        return None
+    return hadamard_transform_fwd
+
+
+def block_hadamard_rotate(
+    x: torch.Tensor,
+    hadamard: torch.Tensor,
+    fwht: Callable[..., torch.Tensor] | None = None,
+) -> torch.Tensor:
     """Rotate each contiguous `hadamard.shape[0]`-wide block of the last
     dimension of `x` by `hadamard`, computed in fp32 and returned in
-    `x.dtype`."""
+    `x.dtype`. `fwht` (`quack_hadamard_transform`) replaces the fp32 copy
+    and matmul for the inputs it supports: 16-byte aligned fp16, bf16 or fp32
+    on CUDA. The alignment cannot be checked while compiling."""
     size = hadamard.shape[0]
+    if (
+        fwht is not None
+        and x.is_cuda
+        and x.dtype in _FWHT_DTYPES
+        and size <= _FWHT_MAX_SIZE
+        and (torch.compiler.is_compiling() or x.data_ptr() % 16 == 0)
+    ):
+        return fwht(x.reshape(-1, size), scale=size**-0.5).view(x.shape)
     rotated = x.float().unflatten(-1, (-1, size)) @ hadamard
     return rotated.flatten(-2).to(x.dtype)
 
@@ -68,8 +119,9 @@ class InputHadamardLinearMethod(LinearMethodBase):
     together with an int8 `input_rotation` tensor holding the unnormalized
     (+-1) Sylvester matrix, which is checked and then dropped.
 
-    The activation rotation runs in PyTorch unless the wrapped method takes it
-    over through `InputHadamardFusable`.
+    Unless the wrapped method takes the activation rotation over through
+    `InputHadamardFusable`, it runs in QuACK's Walsh-Hadamard kernel where
+    available and in PyTorch otherwise.
     """
 
     def __init__(
@@ -78,6 +130,7 @@ class InputHadamardLinearMethod(LinearMethodBase):
         self.quant_method = quant_method
         self.size = size
         self.rotate_weight = rotate_weight
+        self.fwht: Callable[..., torch.Tensor] | None = None
 
     @property
     def uses_meta_device(self) -> bool:  # type: ignore[override]
@@ -93,6 +146,7 @@ class InputHadamardLinearMethod(LinearMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        self.params_dtype = params_dtype
         if input_size_per_partition % self.size != 0:
             raise ValueError(
                 f"Input size per partition {input_size_per_partition} is not "
@@ -160,7 +214,11 @@ class InputHadamardLinearMethod(LinearMethodBase):
                 self.size,
             )
         else:
-            layer.input_hadamard = hadamard_matrix(self.size, layer.weight.device)
+            device = layer.weight.device
+            layer.input_hadamard = hadamard_matrix(self.size, device)
+            # None, without a warning, while the weight is on the meta device;
+            # every call resolves it again.
+            self.fwht = quack_hadamard_transform(self.size, self.params_dtype, device)
 
     def apply(
         self,
@@ -170,5 +228,7 @@ class InputHadamardLinearMethod(LinearMethodBase):
     ) -> torch.Tensor:
         if not layer.input_hadamard_fused:
             hadamard: torch.Tensor = layer.input_hadamard
-            x = block_hadamard_rotate(x, hadamard)
+            # The kernel was only tried on params_dtype.
+            fwht = self.fwht if x.dtype == self.params_dtype else None
+            x = block_hadamard_rotate(x, hadamard, fwht)
         return self.quant_method.apply(layer, x, bias)
