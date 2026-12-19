@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ctypes
+import resource
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
@@ -1013,6 +1014,95 @@ class TestNixlPeerFaults:
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
         assert transport.poll(peer_id="peer:1").peer_fault is None
         assert self._fail_one(transport).peer_fault is None
+
+
+# ---------------------------------------------------------------------------
+# Pinned registration and the locked-memory limit
+# ---------------------------------------------------------------------------
+
+
+class TestNixlPinnedRegistrationLimit:
+    """A failed pinned registration names a finite locked-memory limit as a
+    possible cause, whatever its size: each RDMA device charges the whole
+    region. Only a failure is checked: without an RDMA device nothing counts
+    against the limit, and a low limit must not stop the transport."""
+
+    @pytest.fixture
+    def memlock(self, monkeypatch, tmp_path):
+        """Set the RLIMIT_MEMLOCK soft limit and the effective capabilities."""
+        status, real_open = tmp_path / "status", open
+        monkeypatch.setattr(
+            "builtins.open",
+            lambda file, *args, **kwargs: real_open(
+                status if file == "/proc/self/status" else file, *args, **kwargs
+            ),
+        )
+        monkeypatch.delenv("UCX_REG_NONBLOCK_MEM_TYPES", raising=False)
+
+        def set_limit(soft: int, cap_eff: int = 0) -> None:
+            status.write_text(f"CapEff:\t{cap_eff:016x}\n")
+            monkeypatch.setattr(resource, "getrlimit", lambda _: (soft, soft))
+
+        return set_limit
+
+    def _construct(
+        self, monkeypatch, error: Exception | None = None, backends=None
+    ) -> NixlTransport:
+        """Build the transport over a 2 KiB region; registration raises *error*."""
+        agent = MagicMock()
+        agent.register_memory.side_effect = error
+        monkeypatch.setattr(nixl_module, "_NixlAgent", lambda *args: agent)
+        monkeypatch.setattr(nixl_module, "_NixlAgentConfig", lambda **kwargs: None)
+        view = memoryview(np.zeros((2, 1024), dtype=np.uint8))
+        return NixlTransport("test:1", view, backends=backends)
+
+    @pytest.mark.parametrize(
+        "soft",
+        [
+            pytest.param(1024, id="limit-below-region"),
+            pytest.param(1 << 20, id="limit-above-region"),
+        ],
+    )
+    def test_failure_names_the_limit(self, monkeypatch, memlock, soft):
+        """The error gives the region, the limit and the ways out."""
+        memlock(soft)
+        error = nixlBackendError("NIXL_ERR_BACKEND")
+        with pytest.raises(RuntimeError) as exc_info:
+            self._construct(monkeypatch, error)
+        assert exc_info.value.__cause__ is error
+        message = str(exc_info.value)
+        assert "the 2 KiB host region" in message
+        assert f"(ulimit -l) of {soft // 1024} KiB" in message
+        assert "CAP_IPC_LOCK" in message
+        assert "UCX_REG_NONBLOCK_MEM_TYPES=host" in message
+
+    @pytest.mark.parametrize(
+        ("soft", "cap_eff", "env", "backends"),
+        [
+            pytest.param(resource.RLIM_INFINITY, 0, None, None, id="unlimited"),
+            pytest.param(1024, 1 << 14, None, None, id="cap-ipc-lock"),
+            pytest.param(1024, 0, "host", None, id="env-sets-odp"),
+            pytest.param(1024, 0, None, ["MOONCAKE"], id="non-ucx-backend"),
+        ],
+    )
+    def test_other_failures_propagate_unchanged(
+        self, monkeypatch, memlock, soft, cap_eff, env, backends
+    ):
+        """The limit is not the cause, or the region is not pinned here."""
+        memlock(soft, cap_eff)
+        if env is not None:
+            monkeypatch.setenv("UCX_REG_NONBLOCK_MEM_TYPES", env)
+        error = nixlBackendError("NIXL_ERR_BACKEND")
+        with pytest.raises(nixlBackendError) as exc_info:
+            self._construct(monkeypatch, error, backends)
+        assert exc_info.value is error
+
+    def test_low_limit_allows_a_registration_that_succeeds(self, monkeypatch, memlock):
+        """Without an RDMA device nothing counts against the limit."""
+        memlock(soft=1024)
+        transport = self._construct(monkeypatch)
+        assert transport.available
+        transport.close()
 
 
 # ---------------------------------------------------------------------------
