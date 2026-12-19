@@ -4,12 +4,18 @@
 from __future__ import annotations
 
 import atexit
+import math
+import mmap
 import multiprocessing
+import os
+import sys
 import threading
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack
 from io import BytesIO
 from multiprocessing.connection import Connection
+from typing import NamedTuple
 
 import numpy as np
 import numpy.typing as npt
@@ -64,13 +70,93 @@ def _reset_decode_pool() -> None:
 atexit.register(_reset_decode_pool)
 
 
-def _decode_with_budget(conn: Connection, fn, /, *args, **kwargs):
-    def charge(num_bytes: int) -> None:
-        conn.send_bytes(str(num_bytes).encode())
-        conn.recv_bytes()  # Wait for the request's budget before allocating frames.
+# Keep small outputs on the existing process pool result queue.
+_MIN_SHARED_FRAME_BYTES = 32 * 1024 * 1024
 
-    with conn, charging_sampled_frames(SampledFramesCharge(charge)):
-        return fn(*args, **kwargs)
+
+class _FrameLayout(NamedTuple):
+    shape: tuple[int, ...]
+
+
+def _open_frame_fd(size: int) -> int | None:
+    if size < _MIN_SHARED_FRAME_BYTES or not hasattr(os, "MFD_ALLOW_SEALING"):
+        return None
+    try:
+        return os.memfd_create("vllm-video", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    except OSError:
+        return None
+
+
+def _seal_frames(fd: int) -> None:
+    import fcntl
+
+    # Some standalone CPython builds omit the Linux fcntl constants.
+    fcntl.fcntl(
+        fd,
+        getattr(fcntl, "F_ADD_SEALS", 1033),
+        getattr(fcntl, "F_SEAL_WRITE", 8)
+        | getattr(fcntl, "F_SEAL_GROW", 4)
+        | getattr(fcntl, "F_SEAL_SHRINK", 2),
+    )
+
+
+def _map_frames(fd: int, layout: _FrameLayout, budget: int) -> npt.NDArray:
+    shape = layout.shape
+    if (
+        len(shape) != 4
+        or shape[-1] != 3
+        or min(shape) <= 0
+        or math.prod(shape) != budget
+    ):
+        raise ValueError("Invalid shared video frame layout")
+    if os.fstat(fd).st_size != budget:
+        raise ValueError("Incomplete shared video frames")
+    # ndarray retains the mapping after the descriptor is closed. Consumers
+    # can still modify pixels without writing back to the sealed file.
+    if sys.version_info >= (3, 13):
+        buf = mmap.mmap(fd, budget, access=mmap.ACCESS_COPY, trackfd=False)
+    else:
+        buf = mmap.mmap(fd, budget, access=mmap.ACCESS_COPY)
+    return np.ndarray(shape, dtype=np.uint8, buffer=buf)
+
+
+def _decode_with_budget(conn: Connection, fn, /, *args, **kwargs):
+    fd = None
+    size = 0
+
+    def charge(num_bytes: int) -> None:
+        nonlocal fd, size
+        size = num_bytes
+        conn.send_bytes(str(num_bytes).encode())
+        if conn.recv_bytes() == b"fd":
+            from multiprocessing.reduction import recv_handle
+
+            fd = recv_handle(conn)
+            stack.callback(os.close, fd)
+
+    with (
+        conn,
+        ExitStack() as stack,
+        charging_sampled_frames(SampledFramesCharge(charge)),
+    ):
+        result = fn(*args, **kwargs)
+        if fd is None:
+            return result
+        frames, *metadata = result
+        if (
+            frames.dtype == np.uint8
+            and frames.flags.c_contiguous
+            and frames.ndim == 4
+            and frames.shape[-1] == 3
+            and frames.nbytes == size
+        ):
+            try:
+                if os.write(fd, memoryview(frames).cast("B")) == frames.nbytes:
+                    _seal_frames(fd)
+                    return (_FrameLayout(frames.shape), *metadata)
+            except OSError:
+                pass
+        return result
 
 
 def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
@@ -87,15 +173,32 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
             return pool.submit(fn, *args, **kwargs).result()
 
         parent, worker = multiprocessing.Pipe()
-        with parent, worker:
+        fd = None
+        size = 0
+        with ExitStack() as stack, parent, worker:
             future = pool.submit(_decode_with_budget, worker, fn, *args, **kwargs)
             # Opening the video can fail before the worker requests a charge.
             while not future.done():
                 if parent.poll(0.1):
-                    charge(int(parent.recv_bytes()))
-                    parent.send_bytes(b"")
+                    size = int(parent.recv_bytes())
+                    charge(size)
+                    fd = _open_frame_fd(size)
+                    if fd is None:
+                        parent.send_bytes(b"")
+                    else:
+                        from multiprocessing.reduction import send_handle
+
+                        stack.callback(os.close, fd)
+                        # The worker has received its endpoint. Release our copy
+                        # before send_handle temporarily duplicates the socket.
+                        worker.close()
+                        parent.send_bytes(b"fd")
+                        send_handle(parent, fd, 0)
                     break
-        return future.result()
+            result = future.result()
+            if fd is not None and isinstance(result[0], _FrameLayout):
+                return (_map_frames(fd, result[0], size), *result[1:])
+            return result
     except BrokenProcessPool as exc:
         _reset_decode_pool()
         raise ValueError(
