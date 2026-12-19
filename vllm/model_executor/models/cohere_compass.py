@@ -128,6 +128,7 @@ from .interfaces import (
 )
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     WeightsMapper,
     _merge_multimodal_embeddings,
     extract_layer_index,
@@ -1122,6 +1123,7 @@ class CohereCompassForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -1530,6 +1532,10 @@ class CohereCompassForConditionalGeneration(
         # Strip position information from embeddings (last 5 channels)
         # For Cohere VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -1575,47 +1581,6 @@ class CohereCompassForConditionalGeneration(
 
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
-
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, multimodal_embeddings
 
     def embed_input_ids(
         self,
