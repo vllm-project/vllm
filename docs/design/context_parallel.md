@@ -15,8 +15,8 @@ PCP and DCP address complementary sides of this problem:
 
 | Dimension | Primary Goal | Extra GPUs | KV Cache Ownership | Best For |
 | --- | --- | --- | --- | --- |
-| **PCP** | Parallelize long-prompt compute (lower TTFT) | Multiplies GPUs by `PCP` | Full KV replica per rank when `DCP = 1` | Compute-bound long prompts |
-| **DCP** | Expand KV capacity and shard decode KV reads (higher concurrency, lower TPOT on long sequences) | Zero — reuses existing `TP` and/or `PCP` ranks | Sequence-sharded within each `DCP` group | Memory-bound long-context decode |
+| **PCP** | Parallelize long-prompt compute (lower TTFT vs. DP; lower TTFT and higher throughput vs. TP) | Multiplies GPUs by `PCP` | Full KV replica per rank when `DCP = 1` | Compute-bound long prompts, especially on sparse models such as MoE and sparse MLA |
+| **DCP** | Expand KV capacity in prefill and decode, and shard decode KV reads (lower TPOT on long sequences) | Zero — reuses existing `TP` and/or `PCP` ranks | Sequence-sharded within each `DCP` group | Larger KV capacity and memory-bound long-context decode |
 | **PCP + DCP** | Lower TTFT while eliminating KV duplication within each DCP group—and across both axes when `DCP = PCP * TP` | Multiplies GPUs by `PCP`; `DCP` overlays `PCP` or `PCP x TP` | Sequence-sharded within each `DCP` group | Ultra-long prompts needing fast prefill and high capacity |
 
 vLLM arranges workers in a five-dimensional logical mesh:
@@ -34,7 +34,7 @@ Within a single DP replica and pipeline stage, workers form a 2D `PCP x TP` grid
 
 ## Prefill Context Parallelism (PCP)
 
-PCP builds on [Model Runner V2](model_runner_v2.md) and targets MLA models. Its partitioning and cross-rank collectives apply to partitioned target-model forward steps—auxiliary steps on the same workers, such as local draft decode, may run unpartitioned without decode round-robin splitting or cross-PCP KV gather. The architecture rests on three ideas: keeping the scheduler completely blind to PCP, balancing dense causal attention with Head-Tail splitting, and trading ring communication for a compact Full-KV Gather.
+PCP builds on [Model Runner V2](model_runner_v2.md) and targets MLA models, delivering its strongest gains on sparse architectures such as MoE and sparse MLA models—lowering TTFT compared to DP, and delivering both lower TTFT and higher throughput compared to TP. Its partitioning and cross-rank collectives apply to partitioned target-model forward steps—auxiliary steps on the same workers, such as local draft decode, may run unpartitioned without decode round-robin splitting or cross-PCP KV gather. The architecture rests on three ideas: keeping the scheduler completely blind to PCP, balancing dense causal attention with Head-Tail splitting, and trading ring communication for a compact Full-KV Gather.
 
 ### Virtual Batch: Decoupling Scheduling from Execution
 
@@ -80,7 +80,7 @@ After attention, dense FFN layers remain rank-local on each GPU's Virtual Batch,
 
 ## Decode Context Parallelism (DCP)
 
-DCP scales KV cache capacity and decode memory bandwidth **without adding GPUs**. By sharding every sequence's KV cache along the sequence dimension across the `DCP` ranks in a group, it removes intra-group KV duplication—multiplying effective token capacity per GPU by up to `DCP` on sharded layers.
+DCP scales KV cache capacity and decode memory bandwidth **without adding GPUs**. By sharding every sequence's KV cache along the sequence dimension across the `DCP` ranks in a group, it removes intra-group KV duplication—multiplying effective token capacity per GPU by up to `DCP` on sharded layers. Across execution phases, DCP primarily increases KV cache capacity during prefill, while during decode it expands capacity and trades extra cross-GPU collective communication against KV read bandwidth—degrading TPOT on short sequences and lowering TPOT on long sequences.
 
 ### Virtual Block Size (`B × DCP`)
 
