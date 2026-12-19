@@ -651,6 +651,23 @@ class Worker(WorkerBase):
             logger.debug(
                 "worker requested memory: %sGiB", format_gib(self.requested_memory)
             )
+
+            # Creating the all-reduce fusion workspaces is collective. Do it on
+            # every rank now: ranks that load AOT-compiled artifacts never build
+            # the fusion pass. After the snapshot, so profiling counts them.
+            compilation_config = self.vllm_config.compilation_config
+            if (
+                current_platform.is_cuda()
+                and compilation_config.mode == CompilationMode.VLLM_COMPILE
+                and compilation_config.pass_config.fuse_allreduce_rms
+            ):
+                from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
+                    init_fi_ar_fusion_workspaces,
+                )
+
+                self._owns_fi_ar_workspaces = init_fi_ar_fusion_workspaces(
+                    self.vllm_config
+                )
         else:
             raise RuntimeError(f"Unsupported device type: {self.device_config.device}")
 
@@ -2087,6 +2104,18 @@ class Worker(WorkerBase):
             abort_async_model_load(model)
             unbind_model_loader(model)
             model_runner.shutdown()
+
+        if getattr(self, "_owns_fi_ar_workspaces", False):
+            from vllm.distributed.device_communicators.flashinfer_all_reduce import (
+                destroy_fi_ar_workspace,
+            )
+
+            try:
+                destroy_fi_ar_workspace()
+            except Exception:
+                logger.exception("Failed to destroy FlashInfer all-reduce workspaces")
+            finally:
+                self._owns_fi_ar_workspaces = False
 
         # Finish communicator retirement before distributed shutdown. Release
         # model-runner graphs first because live graphs can block NCCL abort.

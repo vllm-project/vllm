@@ -366,6 +366,11 @@ def get_fi_ar_quant_workspace(
     return _fi_ar_quant_workspace
 
 
+def fi_ar_workspace_initialized() -> bool:
+    """Whether this process already ran the collective workspace creation."""
+    return _fi_ar_workspace is not None or _fi_ar_workspace_failed
+
+
 _fi_ar_workspace_lock = threading.Lock()
 
 

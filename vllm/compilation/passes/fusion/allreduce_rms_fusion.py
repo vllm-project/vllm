@@ -152,6 +152,7 @@ def _select_flashinfer_allreduce_use_oneshot(
 if flashinfer_comm is not None:
     from vllm.distributed.device_communicators.flashinfer_all_reduce import (
         destroy_fi_ar_workspace,
+        fi_ar_workspace_initialized,
         get_fi_ar_quant_workspace,
         get_fi_ar_workspace,
     )
@@ -941,7 +942,7 @@ def _fused_ar_workspace_hidden_dim(config: VllmConfig) -> int:
     """Widest hidden size across the target and (optional) draft models.
 
     The FlashInfer allreduce+RMSNorm workspace is a process-global singleton
-    created eagerly at pass construction and reused by every model. Under
+    shared by every model. Under
     speculative decoding the draft shares it, so it must fit the larger of the
     two hidden sizes; a draft wider than the target otherwise overflows the
     target-sized buffer (vLLM #52023).
@@ -952,6 +953,40 @@ def _fused_ar_workspace_hidden_dim(config: VllmConfig) -> int:
     if draft_model_config is not None:
         hidden_dim = max(hidden_dim, draft_model_config.get_hidden_size())
     return hidden_dim
+
+
+def _fi_ar_fusion_workspace_kwargs(config: VllmConfig, max_size: int) -> dict[str, Any]:
+    hidden_dim = _fused_ar_workspace_hidden_dim(config)
+    dtype = config.model_config.dtype
+    element_size = torch.tensor([], dtype=dtype, device="cpu").element_size()
+    max_token_num = min(
+        max_size // (hidden_dim * element_size),
+        config.scheduler_config.max_num_batched_tokens,
+    )
+    return dict(
+        world_size=get_tensor_model_parallel_world_size(),
+        rank=get_tensor_model_parallel_rank(),
+        max_token_num=max_token_num,
+        hidden_dim=hidden_dim,
+        dtype=dtype,
+        group=get_tp_group().cpu_group,
+    )
+
+
+def init_fi_ar_fusion_workspaces(config: VllmConfig) -> bool:
+    """Initialize fusion workspaces on the TP group and report ownership."""
+    tp_size = get_tensor_model_parallel_world_size()
+    if tp_size <= 1 or flashinfer_comm is None or config.model_config is None:
+        return False
+    max_size = config.compilation_config.pass_config.flashinfer_max_size(tp_size)
+    if max_size is None:
+        return False
+    owns_workspace = not fi_ar_workspace_initialized()
+    workspace_kwargs = _fi_ar_fusion_workspace_kwargs(config, max_size)
+    # Same calls in the same order as AllReduceFusionPass.__init__.
+    if get_fi_ar_workspace(**workspace_kwargs) is not None:
+        get_fi_ar_quant_workspace(**workspace_kwargs)
+    return owns_workspace and fi_ar_workspace_initialized()
 
 
 class AllReduceFusionPass(VllmPatternMatcherPass):
@@ -970,11 +1005,6 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 "AllReduce fusion pass is disabled for missing model_config."
             )
             return
-        # Size the shared workspace for the widest model that reuses it (the
-        # draft under speculative decoding may be wider than the target).
-        self.workspace_hidden_dim = _fused_ar_workspace_hidden_dim(config)
-        self.group = get_tp_group().cpu_group
-        rank = get_tensor_model_parallel_rank()
         if flashinfer_comm is None:
             logger.warning(
                 "Flashinfer is not installed or comm module not found, "
@@ -992,13 +1022,10 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
                 self.tp_size,
             )
             return
-        element_size = torch.tensor([], dtype=self.model_dtype).element_size()
-        self.max_token_num = max_size // (self.workspace_hidden_dim * element_size)
-        # take the min to save workspace size and we'll never use more
-        # than max_num_batched_tokens anyways
-        self.max_token_num = min(
-            self.max_token_num, config.scheduler_config.max_num_batched_tokens
-        )
+        # Size the shared workspace for the widest model that reuses it (the
+        # draft under speculative decoding may be wider than the target).
+        workspace_kwargs = _fi_ar_fusion_workspace_kwargs(config, max_size)
+        self.max_token_num = workspace_kwargs["max_token_num"]
         logger.debug_once(
             f"Flashinfer max size: {max_size // (1024 * 1024)} MB,"
             "Maximal number of tokens used by "
@@ -1006,14 +1033,9 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             scope="global",
         )
 
-        workspace_kwargs = dict(
-            world_size=self.tp_size,
-            rank=rank,
-            max_token_num=self.max_token_num,
-            hidden_dim=self.workspace_hidden_dim,
-            dtype=self.model_dtype,
-            group=self.group,
-        )
+        # Worker init normally creates the workspaces (see
+        # init_fi_ar_fusion_workspaces). Destroy them only if this pass made them.
+        self._owns_workspace = not fi_ar_workspace_initialized()
         if get_fi_ar_workspace(**workspace_kwargs) is None:
             logger.warning_once(
                 "Failed to initialize Flashinfer allreduce workspace. "
@@ -1114,7 +1136,9 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
         logger.debug("Replaced %s patterns", self.matched_count)
 
     def __del__(self) -> None:
-        if getattr(self, "disabled", True):
+        if getattr(self, "disabled", True) or not getattr(
+            self, "_owns_workspace", False
+        ):
             return
         with contextlib.suppress(Exception):
             destroy_fi_ar_workspace()
