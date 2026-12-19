@@ -7,6 +7,7 @@ them."""
 import pytest
 import torch
 
+from tests.models.utils import check_logprobs_close
 from vllm.platforms import current_platform
 
 PROMPTS = [
@@ -82,6 +83,50 @@ def test_reload_keeps_moe_output(
         for old, new in zip(ptrs, after_ptrs)
     ]
     assert all(ptrs) and moved == [[]] * len(ptrs)
+
+
+def _device_memory_used(worker) -> int:
+    torch.accelerator.empty_cache()
+    free, total = torch.accelerator.get_memory_info()
+    return total - free
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Measures the CUDA Triton MoE kernel"
+)
+def test_layerwise_reload_frees_triton_mxfp4_weights(vllm_runner, monkeypatch) -> None:
+    """A layerwise reload must not leave a second copy of the expert weights
+    behind, and the kernels must read the reloaded ones: level-2 sleep discards
+    the originals."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        "openai/gpt-oss-20b",
+        max_model_len=1024,
+        max_num_seqs=4,
+        gpu_memory_utilization=0.5,
+        enable_prefix_caching=False,
+        enable_sleep_mode=True,
+        kernel_config={"moe_backend": "triton"},
+    ) as llm:
+        cold = llm.generate_greedy_logprobs(PROMPTS, max_tokens=8, num_logprobs=5)
+        cold_memory = llm.collective_rpc(_device_memory_used)[0]
+        for _ in range(2):
+            llm.get_llm().sleep(level=2)
+            llm.get_llm().wake_up()
+            llm.collective_rpc("reload_weights")
+            growth = llm.collective_rpc(_device_memory_used)[0] - cold_memory
+            # the expert weights take about 10 GiB
+            assert growth < 2**30, f"reload kept {growth / 2**30:.1f} GiB"
+            reloaded = llm.generate_greedy_logprobs(
+                PROMPTS, max_tokens=8, num_logprobs=5
+            )
+            check_logprobs_close(
+                outputs_0_lst=cold,
+                outputs_1_lst=reloaded,
+                name_0="cold",
+                name_1="reloaded",
+            )
 
 
 def test_fused_gate_weight_refilled_after_reload():
