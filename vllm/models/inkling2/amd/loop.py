@@ -23,8 +23,8 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 
 from ..configs import Inkling2ModelConfig
-from ..quant_config import Inkling2QuantConfig
 from .model import (
+    ExpertQuantConfig,
     Inkling2DecoderLayer,
     Inkling2ForConditionalGeneration,
     Inkling2Model,
@@ -75,7 +75,7 @@ class Inkling2LoopDecoderLayer(Inkling2DecoderLayer):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> None:
         super().__init__(
@@ -136,7 +136,7 @@ class Inkling2LoopModel(Inkling2Model):
     def __init__(
         self,
         config: Inkling2ModelConfig,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> None:
         # Serving options set through --hf-overrides skip the constructor.
@@ -186,7 +186,7 @@ class Inkling2LoopModel(Inkling2Model):
         self,
         config: Inkling2ModelConfig,
         layer_id: int,
-        quant_config: Inkling2QuantConfig | None,
+        quant_config: ExpertQuantConfig,
         prefix: str,
     ) -> Inkling2DecoderLayer:
         if layer_id in config.loop_core_layers:
