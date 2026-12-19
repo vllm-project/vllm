@@ -86,7 +86,7 @@ def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
         akr_gemm.AkrMxfp8LinearKernel not in _POSSIBLE_MXFP8_KERNELS[PlatformEnum.ROCM]
     )
     routes(enabled=True)
-    cfg = Mxfp8LinearLayerConfig(weight_shape=(2048, 6144))
+    cfg = Mxfp8LinearLayerConfig(weight_shape=(2560, 6144))
     monkeypatch.setattr(
         akr_gemm.AkrMxfp8LinearKernel,
         "is_supported",
@@ -95,7 +95,7 @@ def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
     monkeypatch.setattr(
         akr_gemm.AkrMxfp8LinearKernel,
         "can_implement",
-        classmethod(lambda cls, c: (c.weight_shape == (2048, 6144), None)),
+        classmethod(lambda cls, c: (c.weight_shape == (2560, 6144), None)),
     )
     layer = torch.nn.Module()
     layer.scheme = SimpleNamespace(ocp_mx_linear=RocmDotScaledMxfp8LinearKernel(cfg))
@@ -113,42 +113,12 @@ def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
     ),
     reason="requires ROCm gfx950 GPU with amd_kernels installed",
 )
-def test_gfx950_top_p_override_matches_triton(monkeypatch):
-    from amd_kernels.sampling.top_p_mask_f32_v200064 import (
-        V,
-        top_p_blocker,
-        top_p_mask,
-        top_p_mask_reference,
-        warmup_top_p_mask,
-    )
+def test_gfx950_core_route_entries_available(routes):
+    from vllm.models.minimax_m3.amd import akr_arnorm, akr_attn, akr_gemm
 
-    from vllm.v1.worker.gpu.sample import topk_topp_triton
-
-    assert top_p_blocker(V, float("-inf")) is None
-    device = torch.device("cuda", 0)
-    warmup_top_p_mask(device)
-    gen = torch.Generator().manual_seed(0)
-    x = torch.randn((4, V), dtype=torch.float32, generator=gen) * 2.0
-    head = torch.randint(0, V, (4, 64), generator=gen)
-    x.scatter_(1, head, torch.rand((4, 64), generator=gen) * 12.0 + 6.0)
-    logits = x.to(torch.bfloat16).float().to(device)
-    p = torch.tensor([0.9, 0.95, 0.5, 1.0], dtype=torch.float32, device=device)
-
-    monkeypatch.setattr(topk_topp_triton, "split_top_p_override", None)
-    triton_ref = topk_topp_triton.apply_top_k_top_p_triton(logits.clone(), None, p)
-    exact_ref = top_p_mask_reference(logits, p)
-
-    called: list[bool] = []
-
-    def override(buf: torch.Tensor, p_arg: torch.Tensor, mask_value: float) -> bool:
-        if mask_value != float("-inf") or buf.shape[1] != V:
-            return False
-        called.append(True)
-        top_p_mask(buf, p_arg)
-        return True
-
-    monkeypatch.setattr(topk_topp_triton, "split_top_p_override", override)
-    got = topk_topp_triton.apply_top_k_top_p_triton(logits.clone(), None, p)
-    assert called == [True]
-    torch.testing.assert_close(got, exact_ref, rtol=0.0, atol=0.0)
-    torch.testing.assert_close(got, triton_ref, rtol=0.0, atol=0.0)
+    routes(enabled=True)
+    ok, reason = akr_gemm.AkrMxfp8LinearKernel.is_supported()
+    assert ok, reason
+    assert (2560, 6144) in akr_gemm._gemm().tuned_shapes(torch.bfloat16)
+    assert akr_arnorm._lib().unsupported_reason(4, 6144) is None
+    assert callable(akr_attn.kernels().sparse_decode)

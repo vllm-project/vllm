@@ -12,7 +12,6 @@ ROUTES: tuple[str, ...] = (
     "attention",
     "indexer",
     "norm",
-    "top_p",
 )
 # prerequisites, each listed before the routes that need it
 _NEEDS = {

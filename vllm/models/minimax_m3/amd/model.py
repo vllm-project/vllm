@@ -115,7 +115,6 @@ from vllm.models.minimax_m3.amd import (
     akr_config,
     akr_gemm,
     akr_moe,
-    top_p_akr,  # amd_kernels top-p
 )
 from vllm.models.minimax_m3.amd.glue import M3Glue
 from vllm.models.minimax_m3.amd.glue.carry import Mxfp8Carry
@@ -2176,7 +2175,6 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.model.make_empty_intermediate_tensors
         )
-        top_p_akr.configure(vllm_config)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -2293,7 +2291,6 @@ class MiniMaxM3SparseForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        top_p_akr.configure(vllm_config)
 
     def _parse_and_validate_image_input(self, **kwargs: object) -> dict | None:
         pixel_values = kwargs.pop("pixel_values", None)
