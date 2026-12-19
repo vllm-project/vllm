@@ -443,19 +443,12 @@ class Qwen2AudioEncoder(nn.Module):
         token_lengths = [
             (length - 1) // 2 + 1 if length > 0 else 0 for length in length_list
         ]
-        flat_hidden = hidden_states.reshape(-1, self.embed_dim)
         if all(n == time_extent for n in token_lengths):
-            packed = flat_hidden
+            packed = hidden_states.reshape(-1, self.embed_dim)
         else:
-            keep_np = np.concatenate(
-                [
-                    np.arange(i * time_extent, i * time_extent + n, dtype=np.int64)
-                    for i, n in enumerate(token_lengths)
-                    if n > 0
-                ]
+            packed = torch.cat(
+                [hidden_states[i, :n] for i, n in enumerate(token_lengths)]
             )
-            keep = async_tensor_h2d(keep_np, dtype=torch.long, device=device)
-            packed = flat_hidden.index_select(0, keep)
 
         cu_seqlens, max_seqlen, sequence_lengths = self._prepare_attn_metadata(
             token_lengths, device
