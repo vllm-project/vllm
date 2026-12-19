@@ -32,7 +32,8 @@ IMAGE_BUDGET_TEST_LIMIT = 6 * IMAGE_BUDGET_TEST_SIDE**2
 
 
 @pytest.mark.skip_rust_frontend("media-fetch-timeout is not implemented")
-def test_media_fetch_timeout_cli():
+@pytest.mark.parametrize("legacy_timeout", ["60", "invalid"])
+def test_media_fetch_timeout_cli(legacy_timeout):
     """CLI policy overrides the env, and a timed-out image does not poison serving."""
     model = "Qwen/Qwen2-VL-2B-Instruct"
     image = BytesIO()
@@ -46,8 +47,8 @@ def test_media_fetch_timeout_cli():
             self.send_header("Content-Type", "image/png")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            if self.path == "/slow.png" and not release.wait(timeout=15):
-                return
+            if self.path == "/slow.png":
+                release.wait(timeout=5)
             with suppress(BrokenPipeError):
                 self.wfile.write(data)
 
@@ -55,7 +56,7 @@ def test_media_fetch_timeout_cli():
     thread = threading.Thread(target=http_server.serve_forever)
     args = [
         "--media-fetch-timeout",
-        '{"image": 1}',
+        '{"image": 1, "audio": 2, "video": 3}',
         "--max-model-len",
         "1024",
         "--max-num-seqs",
@@ -71,7 +72,9 @@ def test_media_fetch_timeout_cli():
                 model,
                 args,
                 env_dict={
-                    "VLLM_IMAGE_FETCH_TIMEOUT": "60",
+                    "VLLM_IMAGE_FETCH_TIMEOUT": legacy_timeout,
+                    "VLLM_AUDIO_FETCH_TIMEOUT": legacy_timeout,
+                    "VLLM_VIDEO_FETCH_TIMEOUT": legacy_timeout,
                     "VLLM_MEDIA_FETCH_MAX_RETRIES": "1",
                 },
             ) as server,
@@ -99,7 +102,10 @@ def test_media_fetch_timeout_cli():
                     ],
                 )
 
-            with pytest.raises(openai.UnprocessableEntityError):
+            with pytest.raises(
+                openai.UnprocessableEntityError,
+                match="(?i)(timed out|time limit)",
+            ):
                 complete("slow.png")
             release.set()
             assert complete("fast.png").choices[0].message.content
