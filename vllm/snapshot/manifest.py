@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import grp
 import json
 import math
 import os
+import pwd
 import stat
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -84,6 +86,7 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
     created_at: str
     artifact_bytes: Annotated[int, Field(ge=0)]
     portable: Literal[True, False] = False
+    external_pid_namespace: Literal[True, False] = False
     work_dir: StrictStr
     # True if work_dir is removed when its owning run ends.
     # Always False for in-place artifacts because work_dir is also
@@ -126,6 +129,10 @@ class SnapshotManifest(SnapshotRuntimeIdentity):
             raise ValueError("cuda_holders contains duplicate PIDs")
         if not set(self.cuda_holders).issubset(self.process_tree):
             raise ValueError("cuda_holders must be a subset of process_tree")
+        if self.external_pid_namespace and not self.portable:
+            raise ValueError("external_pid_namespace requires a portable snapshot")
+        if self.external_pid_namespace and 1 in self.process_tree:
+            raise ValueError("portable snapshot process_tree cannot contain PID 1")
         return self
 
     @model_validator(mode="after")
@@ -196,7 +203,26 @@ def _is_trusted_sticky_directory(path_stat: os.stat_result) -> bool:
     )
 
 
-def _require_trusted_path_chain(path: Path, *, what: str) -> None:
+def _is_user_private_group(uid: int, gid: int) -> bool:
+    """Whether gid matches uid's primary user-private group entry."""
+    if uid == 0 or uid != os.geteuid() or gid != os.getegid():
+        return False
+    try:
+        user = pwd.getpwuid(uid)
+        group = grp.getgrgid(gid)
+    except KeyError:
+        return False
+    return (
+        user.pw_gid == gid
+        and group.gr_name == user.pw_name
+        and all(member == user.pw_name for member in group.gr_mem)
+        and all(entry.pw_uid == uid for entry in pwd.getpwall() if entry.pw_gid == gid)
+    )
+
+
+def _require_trusted_path_chain(
+    path: Path, *, what: str, allow_user_private_group: bool = False
+) -> None:
     """Reject paths whose components can be replaced by untrusted users."""
     effective_uid = os.geteuid()
     for component in _existing_path_chain(path):
@@ -205,12 +231,18 @@ def _require_trusted_path_chain(path: Path, *, what: str) -> None:
             raise SnapshotSecurityError(f"{what} contains a symlink: {component}")
         if component_stat.st_uid not in (0, effective_uid):
             raise SnapshotSecurityError(f"{what} has an untrusted owner: {component}")
-        if component_stat.st_mode & (
-            stat.S_IWGRP | stat.S_IWOTH
-        ) and not _is_trusted_sticky_directory(component_stat):
-            raise SnapshotSecurityError(
-                f"{what} has a group- or world-writable ancestor: {component}"
-            )
+        writable = component_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if not writable or _is_trusted_sticky_directory(component_stat):
+            continue
+        if (
+            allow_user_private_group
+            and writable == stat.S_IWGRP
+            and _is_user_private_group(component_stat.st_uid, component_stat.st_gid)
+        ):
+            continue
+        raise SnapshotSecurityError(
+            f"{what} has a group- or world-writable ancestor: {component}"
+        )
 
 
 def validate_artifact_root(path: Path, *, creating: bool) -> None:
