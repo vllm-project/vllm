@@ -166,10 +166,9 @@ class ErgoDecoderLayer(nn.Module):
             ffn_output, shared = self.feed_forward(
                 ffn_input, sequence_parallel, ffn_input_mxfp8
             )
-            # Only its TRT-LLM steps leave partial rows, the shared expert's too.
-            partial_outputs = shared is not None
-            if partial_outputs:
-                shared_scale = self.feed_forward.experts.shared_post_expert_norm_scale
+            partial_outputs = self.feed_forward.use_hybrid_moe and not sequence_parallel
+            if shared is not None:
+                shared_scale = self.feed_forward.shared_norm_scale
         else:
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
             partial_outputs = not sequence_parallel
