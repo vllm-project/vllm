@@ -195,8 +195,8 @@ def replace_parameter(
     Custom attributes set on `new_tensor` (e.g. kernel dispatch flags such as
     `is_shuffled`) are carried over to the parameter, except `weight_loader`,
     which is always taken from the existing parameter, and the direct-reload
-    attributes `_ckpt` and `fill_on_reload`, which belong to the parameter they
-    were set on.
+    attributes `_ckpt`, `_ckpt_storage`, and `fill_on_reload`, which belong to
+    the parameter they were set on.
 
     Under direct reload, a `new_tensor` larger than the parameter at cold start
     may be written into the parameter's existing storage on a reload, so do not
@@ -232,6 +232,7 @@ def replace_parameter(
     # reload); one on new_tensor (another checkpoint parameter) must not overwrite it.
     # Likewise the reload zero-fill flag: it is declared per parameter.
     new_tensor_attrs.pop("_ckpt", None)
+    new_tensor_attrs.pop("_ckpt_storage", None)
     new_tensor_attrs.pop("fill_on_reload", None)
 
     if isinstance(new_tensor, torch.nn.Parameter):
@@ -310,6 +311,23 @@ def refill_derived(
         return old.copy_(new)
     setattr(obj, name, new)
     return new
+
+
+def retain_checkpoint_storage(param: torch.Tensor) -> None:
+    """Retain a tensor's checkpoint storage before rebinding it for inference.
+
+    Call during post-load processing, while `param` still exposes checkpoint
+    bytes. Direct reload restores a writable view of this storage. The caller
+    restores the runtime tensor at its original address, e.g. with
+    `refill_derived`. Retention only applies to a recorded checkpoint layout
+    and preserves the first retained storage across subsequent calls.
+    """
+    ckpt = getattr(param, "_ckpt", None)
+    if ckpt is None or hasattr(param, "_ckpt_storage"):
+        return
+    storage = param.untyped_storage()
+    offset = ckpt[1][3] if storage.data_ptr() == ckpt[3] else param.storage_offset()
+    param._ckpt_storage = (storage, offset)
 
 
 def move_parameter(layer: torch.nn.Module, src_name: str, dst_name: str) -> None:
