@@ -755,13 +755,8 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("use_c_ext", [True, False])
 def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
-    """A store that runs out of space partway through a block raises an error
-    that says it was a short write and may mean a full filesystem, instead of
-    EIO, which reads as a device error.
-
-    A soft RLIMIT_FSIZE below the block size makes write(2) return a short
-    count, as a nearly full filesystem does. The hard limit is left alone, so
-    the soft limit can be restored afterwards.
+    """A store that hits RLIMIT_FSIZE partway through a block retries after the
+    partial write, surfaces the kernel's EFBIG errno, and removes its temp file.
     """
     resource = pytest.importorskip("resource")
     import vllm.v1.kv_offload.tiering.fs.io as io_mod
@@ -783,13 +778,392 @@ def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
         signal.signal(signal.SIGXFSZ, old_handler)
 
+    assert exc_info.value.errno == errno.EFBIG
+    # Neither the block nor its temp file is left behind.
+    assert os.listdir(tmp_path) == []
+
+
+def test_store_zero_write_names_likely_cause(tmp_path, monkeypatch):
+    """A zero-progress write(2) raises the descriptive short-write OSError."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+    monkeypatch.setattr(os, "write", lambda fd, data: 0)
+
+    block = 4096
+    dest = tmp_path / "block.bin"
+    buf = memoryview(bytearray(block))
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_store_block([str(dest)], buf, [0], block, use_o_direct=False)
+
     assert exc_info.value.errno is None
     assert str(exc_info.value) == (
         f"Encountered short-write error when writing {dest}. This could be a "
         "hardware error or the filesystem may be full (ENOSPC)"
     )
-    # Neither the block nor its temp file is left behind.
     assert os.listdir(tmp_path) == []
+
+
+def test_store_and_load_retry_partial_posix_io(tmp_path, monkeypatch):
+    """Partial POSIX readv/write calls must loop until the full block is
+    transferred instead of failing or unlinking a healthy block file."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    real_write = os.write
+    real_readv = os.readv
+    chunk = 1024
+    write_calls = 0
+    read_calls = 0
+
+    def partial_write(fd, data):
+        nonlocal write_calls
+        write_calls += 1
+        return real_write(fd, memoryview(data)[:chunk])
+
+    def partial_readv(fd, buffers):
+        nonlocal read_calls
+        read_calls += 1
+        return real_readv(fd, [memoryview(buffers[0])[:chunk]])
+
+    monkeypatch.setattr(os, "write", partial_write)
+    monkeypatch.setattr(os, "readv", partial_readv)
+
+    block = 4096
+    dest = tmp_path / "partial_block.bin"
+    payload = bytearray(os.urandom(block))
+    n = io_mod.batch_store_block(
+        [str(dest)], memoryview(payload), [0], block, use_o_direct=False
+    )
+    assert n == 1
+    assert write_calls == 4
+    assert dest.exists()
+
+    out = bytearray(block)
+    io_mod.batch_load_block(
+        [str(dest)], memoryview(out), [0], block, use_o_direct=False
+    )
+    assert read_calls == 4
+    assert dest.exists()
+    assert out == payload
+
+
+@pytest.mark.parametrize("use_c_ext", [True, False])
+def test_load_truncated_file_unlinks_on_eof(tmp_path, monkeypatch, use_c_ext):
+    """A genuinely truncated file hits EOF (0 bytes read) and is still unlinked."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if use_c_ext and not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
+
+    block = 8192
+    src = tmp_path / "truncated.bin"
+    src.write_bytes(b"x" * 1024)
+    out = bytearray(block)
+    with pytest.raises(OSError):
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert not src.exists()
+
+
+def test_should_delete_defaults_true_and_escapes_transient_errnos():
+    """should_delete defaults to True (e.g. EIO, unknown errnos, None) and
+    escapes transient/resource/network/access/path errnos."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    assert io_mod.should_delete(errno.EIO) is True
+    assert io_mod.should_delete(None) is True
+    assert io_mod.should_delete(9999) is True
+
+    escaped_names = (
+        "EACCES",
+        "EAGAIN",
+        "EBADF",
+        "EBUSY",
+        "ECONNABORTED",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "EFAULT",
+        "EHOSTDOWN",
+        "EHOSTUNREACH",
+        "EINTR",
+        "EINVAL",
+        "EISDIR",
+        "EKEYEXPIRED",
+        "ELOOP",
+        "EMFILE",
+        "ENAMETOOLONG",
+        "ENETDOWN",
+        "ENETUNREACH",
+        "ENFILE",
+        "ENOBUFS",
+        "ENODEV",
+        "ENOENT",
+        "ENOLCK",
+        "ENOMEM",
+        "ENOTCONN",
+        "ENOTDIR",
+        "ENXIO",
+        "EOPNOTSUPP",
+        "EPERM",
+        "EROFS",
+        "ESTALE",
+        "ETIMEDOUT",
+        "EWOULDBLOCK",
+    )
+    for name in escaped_names:
+        err = getattr(errno, name, None)
+        if err is not None:
+            assert io_mod.should_delete(err) is False, f"{name} should be escaped"
+
+
+def test_cpp_and_python_non_deletable_errnos_in_sync():
+    """C++ NON_DELETABLE_ERRNOS in csrc/fs_io.cpp must stay in sync with
+    Python's _NON_DELETABLE_ERRNOS in fs/io.py."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    if not io_mod._HAS_FSIO_C:
+        pytest.skip("fs_io_C extension not built")
+    from vllm.fs_io_C import NON_DELETABLE_ERRNOS
+
+    assert NON_DELETABLE_ERRNOS == io_mod._NON_DELETABLE_ERRNOS
+
+
+def test_o_direct_retries_entire_block_from_offset_zero(tmp_path, monkeypatch):
+    """Under use_o_direct=True, a short write/read seeks back to offset 0 and
+    retries the full aligned block instead of advancing offsets."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+    monkeypatch.setattr(io_mod, "O_DIRECT", 0)
+
+    real_write = os.write
+    real_readv = os.readv
+    write_seen: list[tuple[int, int]] = []
+    read_seen: list[tuple[int, int]] = []
+
+    def short_once_write(fd, data):
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        write_seen.append((pos, len(data)))
+        if len(write_seen) == 1:
+            return real_write(fd, memoryview(data)[:1024])
+        return real_write(fd, data)
+
+    def short_once_readv(fd, buffers):
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        read_seen.append((pos, len(buffers[0])))
+        if len(read_seen) == 1:
+            return real_readv(fd, [memoryview(buffers[0])[:1024]])
+        return real_readv(fd, buffers)
+
+    monkeypatch.setattr(os, "write", short_once_write)
+    monkeypatch.setattr(os, "readv", short_once_readv)
+
+    block = 4096
+    dest = tmp_path / "odirect_retry.bin"
+    payload = bytearray(os.urandom(block))
+    assert (
+        io_mod.batch_store_block(
+            [str(dest)], memoryview(payload), [0], block, use_o_direct=True
+        )
+        == 1
+    )
+    assert write_seen == [(0, block), (0, block)]
+
+    out = bytearray(block)
+    io_mod.batch_load_block([str(dest)], memoryview(out), [0], block, use_o_direct=True)
+    assert read_seen == [(0, block), (0, block)]
+    assert out == payload
+
+
+def test_should_retry_bounds_eintr():
+    """should_retry allows EINTR only up to _MAX_IO_RETRIES and rejects other
+    errnos."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    assert io_mod.should_retry(errno.EINTR, 0) is True
+    assert io_mod.should_retry(errno.EINTR, io_mod._MAX_IO_RETRIES - 1) is True
+    assert io_mod.should_retry(errno.EINTR, io_mod._MAX_IO_RETRIES) is False
+    for err in (errno.EIO, errno.EAGAIN, errno.ENOSPC, None):
+        assert io_mod.should_retry(err, 0) is False
+
+
+def test_load_eio_deletes_corrupt_file(tmp_path, monkeypatch):
+    """A read failing with EIO (e.g. checksum mismatch) deletes the file."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    def fail_eio(fd, buffers):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "readv", fail_eio)
+
+    block = 4096
+    src = tmp_path / "corrupt_checksum.bin"
+    src.write_bytes(b"a" * block)
+    out = bytearray(block)
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert exc_info.value.errno == errno.EIO
+    assert not src.exists()
+
+
+def test_load_open_failure_never_deletes_file(tmp_path, monkeypatch):
+    """Open failures reflect host, mount, or path state and must never unlink
+    the block file, even when the errno is not in _NON_DELETABLE_ERRNOS."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    def fail_open(path, flags, mode=0o777):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "open", fail_open)
+
+    block = 4096
+    payload = b"m" * block
+    src = tmp_path / "open_eio.bin"
+    src.write_bytes(payload)
+    out = bytearray(block)
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert exc_info.value.errno == errno.EIO
+    assert src.exists()
+    assert src.read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        errno.EMFILE,
+        errno.EINVAL,
+        errno.ESTALE,
+        errno.EACCES,
+        errno.ECONNREFUSED,
+        errno.ENODEV,
+        errno.ENOLCK,
+        errno.EOPNOTSUPP,
+    ],
+)
+def test_load_escaped_errno_preserves_file(tmp_path, monkeypatch, err):
+    """Escaped non-corruption errnos fail the load without deleting the file."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    def fail_err(fd, buffers):
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(os, "readv", fail_err)
+
+    block = 4096
+    payload = b"z" * block
+    src = tmp_path / f"healthy_{err}.bin"
+    src.write_bytes(payload)
+    out = bytearray(block)
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert exc_info.value.errno == err
+    assert src.exists()
+    assert src.read_bytes() == payload
+
+
+def test_store_and_load_retry_bounded_eintr(tmp_path, monkeypatch):
+    """EINTR retries succeed up to _MAX_IO_RETRIES and stop once exhausted."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    real_write = os.write
+    real_readv = os.readv
+    max_retries = io_mod._MAX_IO_RETRIES
+    block = 4096
+    payload = bytearray(os.urandom(block))
+    dest = tmp_path / "eintr_ok.bin"
+
+    # Exactly _MAX_IO_RETRIES EINTRs before succeeding should pass.
+    write_eintrs = 0
+
+    def flaky_write_ok(fd, data):
+        nonlocal write_eintrs
+        if write_eintrs < max_retries:
+            write_eintrs += 1
+            raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+        return real_write(fd, data)
+
+    read_eintrs = 0
+
+    def flaky_readv_ok(fd, buffers):
+        nonlocal read_eintrs
+        if read_eintrs < max_retries:
+            read_eintrs += 1
+            raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+        return real_readv(fd, buffers)
+
+    monkeypatch.setattr(os, "write", flaky_write_ok)
+    monkeypatch.setattr(os, "readv", flaky_readv_ok)
+
+    assert (
+        io_mod.batch_store_block(
+            [str(dest)], memoryview(payload), [0], block, use_o_direct=False
+        )
+        == 1
+    )
+    assert write_eintrs == max_retries
+    out = bytearray(block)
+    io_mod.batch_load_block(
+        [str(dest)], memoryview(out), [0], block, use_o_direct=False
+    )
+    assert read_eintrs == max_retries
+    assert out == payload
+    assert dest.exists()
+
+    # Persistent EINTR must stop after max_retries + 1 attempts.
+    write_attempts = 0
+
+    def always_eintr_write(fd, data):
+        nonlocal write_attempts
+        write_attempts += 1
+        raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+
+    read_attempts = 0
+
+    def always_eintr_readv(fd, buffers):
+        nonlocal read_attempts
+        read_attempts += 1
+        raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+
+    monkeypatch.setattr(os, "write", always_eintr_write)
+    monkeypatch.setattr(os, "readv", always_eintr_readv)
+
+    dest_fail = tmp_path / "eintr_fail.bin"
+    with pytest.raises(OSError) as write_exc:
+        io_mod.batch_store_block(
+            [str(dest_fail)], memoryview(payload), [0], block, use_o_direct=False
+        )
+    assert write_exc.value.errno == errno.EINTR
+    assert write_attempts == max_retries + 1
+    assert not dest_fail.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["eintr_ok.bin"]
+
+    with pytest.raises(OSError) as read_exc:
+        io_mod.batch_load_block(
+            [str(dest)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert read_exc.value.errno == errno.EINTR
+    assert read_attempts == max_retries + 1
+    # EINTR is escaped by should_delete, so the healthy block file survives.
+    assert dest.exists()
 
 
 def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
