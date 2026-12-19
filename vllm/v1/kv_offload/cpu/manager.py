@@ -55,6 +55,9 @@ class _RequestCacheAccess:
 
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
+    # Keys another request was still writing when this request offered them. A
+    # drain keeps protecting them after the write completes.
+    pending_prefix_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
     # Chunks stored from the GPU by key, without tiering promotions. Recorded only
     # for a request-scoped cpu.invalidate, which drops them when the request finishes.
@@ -449,8 +452,12 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             if chunk is None:
                 keys_to_store.append(key)
-            elif chunk.is_ready and not chunk.invalidated:
+            elif chunk.invalidated:
+                continue
+            elif chunk.is_ready:
                 ready_existing_keys.append(key)
+            else:
+                state.pending_prefix_keys.add(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -492,9 +499,10 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's prefix, inserted or reused; evicting
-            # that prefix would make the stored suffix unreachable.
-            protected |= state.seen_keys
+            # A drain extends the request's prefix: inserted, reused, or pending
+            # when offered. Evicting that prefix would make the stored suffix
+            # unreachable.
+            protected |= state.seen_keys | state.pending_prefix_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
