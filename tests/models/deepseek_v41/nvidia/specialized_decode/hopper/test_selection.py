@@ -8,6 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.models.deepseek_v41.nvidia import model
+from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn_sm90 import (
+    DeepseekV41SM90MegaAttention,
+)
 from vllm.models.deepseek_v41.nvidia.flashmla import (
     DeepseekSparseSWAFlashMLAMetadataBuilder,
     DeepseekV4FlashMLAAttention,
@@ -54,6 +57,21 @@ def sm90(monkeypatch):
 )
 def test_sm90_keeps_the_flashmla_layer(sm90, config):
     assert model._select_dsv4_attn_cls(config) is DeepseekV4FlashMLAAttention
+
+
+@pytest.mark.parametrize(
+    ("lora", "expected"),
+    [(None, DeepseekV41SM90MegaAttention), (object(), DeepseekV4FlashMLAAttention)],
+)
+def test_sm90_explicit_mega_backend_preserves_lora_projection(
+    sm90, monkeypatch, lora, expected
+):
+    monkeypatch.setattr(
+        model.current_platform, "get_device_capability", lambda: DeviceCapability(9, 0)
+    )
+    config = _config(backend=AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41)
+    config.lora_config = lora
+    assert model._select_dsv4_attn_cls(config) is expected
 
 
 @pytest.mark.parametrize("heads", [8, 16, 32, 20, 64, 128])

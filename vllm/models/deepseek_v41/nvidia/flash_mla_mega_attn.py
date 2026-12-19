@@ -29,7 +29,10 @@ from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8Dynamic128Sym,
+    kMxfp8Dynamic,
+)
 from vllm.models.deepseek_v41.common.ops import (
     combine_topk_swa_indices,
     compute_global_topk_indices_and_lens,
@@ -60,7 +63,7 @@ if TYPE_CHECKING:
 
 _HEAD_DIM_V = 512
 _ROPE_DIM = 64
-# The kernel always emits per-32 scales, whatever num_per_channels says.
+# The SM100 kernel emits four per-32 scales per packed word.
 _QUANT_GROUP = 32
 # Fixed kernel conventions: GPT-J (non-neox) RoPE, TMA-aligned col-major
 # scales, round-to-nearest, packed ue8m0 -- i.e. what DeepGEMM's fp8_einsum
@@ -146,12 +149,13 @@ def alloc_mega_attn_output(
     num_tokens: int,
     n_wv_group: int,
     device: torch.device,
+    *,
+    head_major: bool = False,
 ) -> QuantizedActivation:
     """Allocate the output buffer pair the mega-attention kernels write into.
 
     One pair per forward step: the prefill and decode segments fill disjoint
-    token ranges, so a single `fp8_einsum` over all `num_tokens` can
-    consume the result instead of one call per segment.
+    token ranges. One grouped projection consumes all `num_tokens`.
 
     The scale buffer is MN-major -- stride 1 along tokens, head-dim stride
     `ceil4(num_tokens)` -- which is both what the kernel requires of a
@@ -162,9 +166,10 @@ def alloc_mega_attn_output(
         (num_tokens, n_wv_group, d), dtype=torch.float8_e4m3fn, device=device
     )
     aligned = get_tma_aligned_size(num_tokens, torch.int32.itemsize)
+    # One FP32 K128 scale (SM90) or four packed E8M0 K32 scales (SM100).
     scale = torch.empty(
-        (n_wv_group, d // (_QUANT_GROUP * 4), aligned),
-        dtype=torch.int32,
+        (n_wv_group, d // 128, aligned),
+        dtype=torch.float32 if head_major else torch.int32,
         device=device,
     ).permute(2, 0, 1)[:num_tokens]
     return QuantizedActivation(
@@ -172,7 +177,7 @@ def alloc_mega_attn_output(
         scale=scale,
         orig_dtype=torch.bfloat16,
         orig_shape=data.shape,
-        quant_key=kMxfp8Dynamic,
+        quant_key=kFp8Dynamic128Sym if head_major else kMxfp8Dynamic,
     )
 
 
@@ -186,6 +191,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
     """FlashMLA mega-attention layer for DeepSeek V4.1 (SM100)."""
 
     backend_cls = FlashMLAMegaAttnBackend
+    _sf_args = _SF_ARGS
+    _layout_args: tuple[bool, ...] = ()
 
     @classmethod
     def is_available_for(cls, vllm_config: VllmConfig) -> bool:
@@ -224,6 +231,12 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 "wo_a group."
             )
         self.n_wv_group = self.padded_heads // WV_GROUP_SIZE
+        self._init_projection_layout()
+        self._use_swapab = _swapab_decode_supported(self)
+        if self._use_swapab and vllm_config.kernel_config.enable_jit_warmup:
+            self._register_swapab_warmup()
+
+    def _init_projection_layout(self) -> None:
         q_perm = q_fused_permutation(self.n_local_heads, self.head_dim)
         permute_on_load(self.wq_b.weight, q_perm, dim=0)
         permute_on_load(self.wq_b.weight_scale, q_perm, dim=0)
@@ -231,9 +244,6 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         permute_on_load(self.wo_a.weight, o_perm, dim=1)
         o_chunk_perm = o_fused_chunk_permutation(WV_GROUP_SIZE, self.head_dim)
         permute_on_load(self.wo_a.weight_scale, o_chunk_perm, dim=1)
-        self._use_swapab = _swapab_decode_supported(self)
-        if self._use_swapab and vllm_config.kernel_config.enable_jit_warmup:
-            self._register_swapab_warmup()
 
     # ---- interface contract ------------------------------------------------
 
@@ -360,8 +370,13 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
             "DeepseekSparseSWAMetadata", attn_metadata[self.swa_cache_layer.prefix]
         )
         num_decode_tokens = swa_metadata.num_decode_tokens
+        live = num_decode_tokens + swa_metadata.num_prefill_tokens
+        if output.quant_key == kFp8Dynamic128Sym and live < output.data.shape[0]:
+            # The SM90 CUTLASS projection also consumes the graph's padding rows.
+            output.data[live:].zero_()
+            output.scale[live:].zero_()
 
-        if swa_metadata.num_prefills > 0:
+        if swa_metadata.num_prefill_tokens > 0:
             self._forward_prefill_mega(
                 q[num_decode_tokens:],
                 positions[num_decode_tokens:],
@@ -370,7 +385,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 output,
                 num_decode_tokens,
             )
-        if swa_metadata.num_decodes > 0:
+        if num_decode_tokens > 0:
             self._forward_decode_mega(
                 q[:num_decode_tokens],
                 positions[:num_decode_tokens],
@@ -494,9 +509,10 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
             *_ROPE_ARGS,
             self.rotary_emb.cos_sin_cache,
             self.n_wv_group,
-            *_SF_ARGS,
+            *self._sf_args,
             out.data,
             out.scale,
+            *self._layout_args,
         )
 
     def _forward_prefill_mega(
@@ -533,6 +549,11 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         index_specs = self._prefill_index_workspace_specs(top_k)
         for chunk in chunk_plan:
             chunk_start, chunk_end, chunk_n, chunk_m = chunk
+            first, last = num_decodes + chunk_start, num_decodes + chunk_end
+            qs = int(query_start_loc_cpu[first] - prefill_token_base)
+            qe = int(query_start_loc_cpu[last] - prefill_token_base)
+            if qe == qs:
+                continue  # CED trimming can leave a whole chunk without queries.
             chunk_size = chunk_end - chunk_start
             kv_spec = ((chunk_size, chunk_m, q.shape[-1]), torch.bfloat16)
             if swa_only:
@@ -574,9 +595,6 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 block_size=swa_metadata.block_size,
                 offset=chunk_n,
             )
-            first, last = num_decodes + chunk_start, num_decodes + chunk_end
-            qs = int(query_start_loc_cpu[first] - prefill_token_base)
-            qe = int(query_start_loc_cpu[last] - prefill_token_base)
             combined_indices, combined_lens = combine_topk_swa_indices(
                 topk_indices[qs:qe],
                 query_start_loc[first : last + 1],
@@ -607,7 +625,8 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
                 *_ROPE_ARGS,
                 self.rotary_emb.cos_sin_cache,
                 self.n_wv_group,
-                *_SF_ARGS,
+                *self._sf_args,
                 chunk_out.data,
                 chunk_out.scale,
+                *self._layout_args,
             )
