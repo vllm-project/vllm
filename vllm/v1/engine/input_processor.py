@@ -33,6 +33,11 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
+from vllm.v1.core.sched.prefix_lm_scheduler import (
+    PREFIX_LM_LEN,
+    PrefixLMMediaScheduler,
+    prefix_lm_len,
+)
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
 
@@ -89,6 +94,9 @@ class InputProcessor:
                 mm_budget.processor.info.skip_prompt_length_check
             )
             mm_budget.reset_cache()  # Not used anymore
+        self.prefix_lm_media = self.supports_mm_inputs and issubclass(
+            self.scheduler_config.get_scheduler_cls(), PrefixLMMediaScheduler
+        )
 
         self._process_text_inputs_async = make_async(
             self.process_inputs, executor=self.renderer._executor
@@ -462,6 +470,7 @@ class InputProcessor:
         try:
             current_platform.validate_request(engine_input, params)
             self._validate_model_inputs(encoder_input, decoder_input)
+            self._validate_prefix_lm_media(decoder_input, params)
         except Exception:
             # Rendering recorded the multimodal items as sent to the engine,
             # which a rejected request never does: resend them next time.
@@ -739,3 +748,25 @@ class InputProcessor:
             self._validate_model_input(encoder_input, prompt_type="encoder")
 
         self._validate_model_input(decoder_input, prompt_type="decoder")
+
+    def _validate_prefix_lm_media(
+        self, prompt_input: SingletonInput, params: SamplingParams | PoolingParams
+    ) -> None:
+        """PrefixLM models that read media are trained with each item inside the
+        prefix or after it."""
+        if not self.prefix_lm_media or prompt_input["type"] != "multimodal":
+            return
+        prefix_len = prefix_lm_len(params, prompt_input["prompt_token_ids"])
+        if prefix_len is None:
+            return
+        for modality, positions in prompt_input["mm_placeholders"].items():
+            for position in positions:
+                start, end = position.offset, position.offset + position.length
+                if start < prefix_len < end:
+                    raise VLLMValidationError(
+                        f"A(n) {modality} item at tokens [{start}, {end}) crosses "
+                        f"the end of the PrefixLM prefix at {PREFIX_LM_LEN}="
+                        f"{prefix_len}; it must lie inside the prefix or after it.",
+                        parameter=PREFIX_LM_LEN,
+                        value=prefix_len,
+                    )

@@ -44,11 +44,10 @@ class PrefixLMMixin(DefaultModelState):
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
-        if new_req_data.mm_features:
-            # The encoder budget can end a step inside the prompt.
-            return
+        # The scheduler keeps the prefix length only where the mask applies.
         ids = new_req_data.prompt_token_ids
-        prefix_len = prefix_lm_len(new_req_data.sampling_params, ids)
+        params = new_req_data.sampling_params or new_req_data.pooling_params
+        prefix_len = prefix_lm_len(params, ids)
         if prefix_len is not None:
             assert ids is not None
             blocks = [(0, prefix_len - 1)]

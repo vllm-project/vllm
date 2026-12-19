@@ -1919,13 +1919,18 @@ def _verify_prefix_lm_serving(
     vllm_config: "VllmConfig",
     model_unsupported: dict[str, object] | None = None,
     segments_backend: "AttentionBackendEnum | None" = None,
+    media: bool = False,
 ) -> None:
+    """With `media`, requests with media keep their prefix length
+    (`PrefixLMMediaScheduler`), for models that read such prompts under the mask."""
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     model_config = vllm_config.model_config
     cache_config = vllm_config.cache_config
     scheduler_config = vllm_config.scheduler_config
     prefix_lm = "vllm.v1.core.sched.prefix_lm_scheduler.PrefixLM"
+    if media:
+        prefix_lm += "Media"
     prefix_lm_schedulers = (f"{prefix_lm}Scheduler", f"{prefix_lm}AsyncScheduler")
     unsupported = {
         "KV transfer connectors": vllm_config.kv_transfer_config,
