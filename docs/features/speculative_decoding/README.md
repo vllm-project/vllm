@@ -285,6 +285,14 @@ produce draft temperatures of `0.375` and `0.5`, respectively. Requests with
 different target temperatures can share a batch, and a greedy target (`T=0`)
 always gets greedy drafts.
 
+A drafter checkpoint may also ship `draft_temperature_scale` in the
+`speculators_config` of its `config.json`. When the option is omitted from the
+speculative config, vLLM uses that checkpoint value, and a positive one also
+selects `draft_sample_method="probabilistic"`. An explicit
+`draft_temperature_scale` takes precedence, and an explicit
+`draft_sample_method="greedy"` is an error against a checkpoint with a
+positive scale; pass `draft_temperature_scale=0` to draft greedily instead.
+
 After scaling, positive draft temperatures are clamped to at least `0.01`,
 matching regular temperature handling. A zero target temperature or scale still
 selects greedy drafting.

@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import math
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import field
@@ -721,13 +722,15 @@ class SpeculativeConfig:
             )
         return SpeculativeConfig._acceptance_length_to_rates(length, n)
 
-    draft_sample_method: DraftSampleMethod = "greedy"
+    draft_sample_method: DraftSampleMethod | None = None
     """How the draft model samples tokens. 'greedy' always picks the argmax
     token, and the draft probabilities are treated as one-hot during rejection
     sampling. 'probabilistic' samples stochastically from the draft
     distribution and uses the full draft logits for the probability ratio test
     during rejection sampling. This comes at the cost of additional GPU memory
-    usage."""
+    usage. Unset resolves to 'greedy', except that a positive
+    `draft_temperature_scale` in the drafter checkpoint selects
+    'probabilistic'."""
 
     draft_temperature_scale: float | None = Field(
         default=None, ge=0, allow_inf_nan=False
@@ -739,7 +742,8 @@ class SpeculativeConfig:
     zero selects greedy drafting without caching draft logits. Positive resolved
     draft temperatures have a minimum of 0.01, matching regular temperatures.
     Only valid for model-based speculators. Target sampling parameters are
-    unchanged."""
+    unchanged. Takes precedence over `draft_temperature_scale` in the drafter
+    checkpoint's `speculators_config`, which is used when this is unset."""
 
     dspark_draft_topk: int | None = Field(default=None, ge=1)
     """For Qwen3 DSpark drafting, evaluate the Markov projection only for the
@@ -1528,7 +1532,79 @@ class SpeculativeConfig:
             )
         return None
 
+    def _apply_drafter_temperature_scale(
+        self,
+        config_cls: type[SpeculatorConfig],
+        explicit_draft_sample_method: DraftSampleMethod | None,
+    ) -> None:
+        """Default `draft_temperature_scale` to the drafter checkpoint's.
+
+        A drafter may ship the scale it was calibrated for in the
+        `speculators_config` of its `config.json`, which
+        `SpeculatorsConfig.extract_transformers_pre_trained_config` lifts onto
+        the drafter config. An explicit `draft_temperature_scale` wins;
+        otherwise the checkpoint value is applied here and selects the
+        matching `draft_sample_method`, unless one was given explicitly.
+
+        This runs from `__post_init__` rather than from
+        `SpeculatorConfig.apply_options` because speculator subclasses
+        override `apply_options` without chaining to `super()`, which would
+        silently skip the checkpoint default for eagle, mtp, dspark and
+        others.
+        """
+        if (
+            self.draft_temperature_scale is not None
+            or "draft_temperature_scale" not in config_cls.supported_options
+            or self.draft_model_config is None
+        ):
+            return
+        scale = getattr(
+            self.draft_model_config.hf_config, "draft_temperature_scale", None
+        )
+        # Absent, or not a number at all: leave the scale unset rather than
+        # reject a drafter config that simply does not carry this option.
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)):
+            return
+        scale = float(scale)
+        if not math.isfinite(scale) or scale < 0:
+            raise ValueError(
+                "draft_temperature_scale in the drafter config must be a "
+                f"finite non-negative number, got {scale!r}"
+            )
+
+        if scale == 0.0:
+            if explicit_draft_sample_method == "probabilistic":
+                raise ValueError(
+                    "draft_temperature_scale=0 in the drafter config selects "
+                    "greedy drafting; pass a positive draft_temperature_scale "
+                    "in the speculative config to use probabilistic drafting."
+                )
+            self.draft_sample_method = "greedy"
+        elif explicit_draft_sample_method == "greedy":
+            raise ValueError(
+                f"The drafter config sets draft_temperature_scale={scale}, "
+                "which requires draft_sample_method='probabilistic'. Set "
+                "draft_temperature_scale=0 in the speculative config to draft "
+                "greedily with this checkpoint."
+            )
+        else:
+            self.draft_sample_method = "probabilistic"
+        self.draft_temperature_scale = scale
+        logger.info(
+            "Using draft_temperature_scale=%s and draft_sample_method=%s from "
+            "the drafter config.",
+            scale,
+            self.draft_sample_method,
+        )
+
     def __post_init__(self):
+        # `None` distinguishes an unset draft_sample_method from an explicit
+        # 'greedy' that a drafter checkpoint's draft_temperature_scale must
+        # not override. Resolve it now so nothing downstream observes `None`.
+        explicit_draft_sample_method = self.draft_sample_method
+        if self.draft_sample_method is None:
+            self.draft_sample_method = "greedy"
+
         if self.draft_temperature_scale == 0.0:
             if self.draft_sample_method == "probabilistic":
                 logger.info(
@@ -1608,6 +1684,7 @@ class SpeculativeConfig:
                     f"{self.custom_method or self.method!r}."
                 )
         config_cls.apply_options(self)
+        self._apply_drafter_temperature_scale(config_cls, explicit_draft_sample_method)
 
         if self.prefill_context_kv_only and not config_cls.projects_context_kv:
             raise ValueError(
