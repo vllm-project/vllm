@@ -37,6 +37,9 @@ class StepTimingSample:
     full_cudagraph: bool
     context_len: int = 0
     skip_drafts: bool = False
+    commit_ms: float = 0.0
+    committed_tokens: int = 0
+    tree_verify: bool = False
 
 
 def _timing_event() -> torch.Event:
@@ -47,10 +50,14 @@ def _timing_event() -> torch.Event:
 class StepTimingEvents:
     forward_start: torch.Event = field(default_factory=_timing_event)
     forward_end: torch.Event = field(default_factory=_timing_event)
+    commit_start: torch.Event = field(default_factory=_timing_event)
+    commit_end: torch.Event = field(default_factory=_timing_event)
     drafter_start: torch.Event = field(default_factory=_timing_event)
     drafter_end: torch.Event = field(default_factory=_timing_event)
     forward_wall_ms: float = 0.0
     drafter_wall_ms: float = 0.0
+    commit_recorded: bool = False
+    committed_tokens: int = 0
 
 
 class StepTimingCollector:
@@ -64,9 +71,9 @@ class StepTimingCollector:
         self._collecting = False
         self._step: StepTimingEvents | None = None
         self._wall_start = 0.0
-        self._batch = (False, 0, 0, 0, False)
+        self._batch = (False, 0, 0, 0, False, False)
         self._timed: list[
-            tuple[StepTimingEvents, tuple[bool, int, int, int, bool]]
+            tuple[StepTimingEvents, tuple[bool, int, int, int, bool, bool]]
         ] = []
 
     @contextlib.contextmanager
@@ -87,7 +94,14 @@ class StepTimingCollector:
             return
         # Same stream, issue order: once the last step is done, so are the rest.
         timed[-1][0].drafter_end.synchronize()
-        for ev, (full_cg, num_toks, num_reqs, ctx_len, skip_drafts) in timed:
+        for ev, (
+            full_cg,
+            num_toks,
+            num_reqs,
+            ctx_len,
+            skip_drafts,
+            tree_verify,
+        ) in timed:
             fwd_ms = ev.forward_start.elapsed_time(ev.forward_end)
             samples.append(
                 StepTimingSample(
@@ -101,6 +115,13 @@ class StepTimingCollector:
                     full_cg,
                     context_len=ctx_len,
                     skip_drafts=skip_drafts,
+                    commit_ms=(
+                        ev.commit_start.elapsed_time(ev.commit_end)
+                        if ev.commit_recorded
+                        else 0.0
+                    ),
+                    committed_tokens=ev.committed_tokens,
+                    tree_verify=tree_verify,
                 )
             )
 
@@ -115,6 +136,7 @@ class StepTimingCollector:
         *,
         context_len: int = 0,
         skip_drafts: bool = False,
+        tree_verify: bool = False,
     ) -> None:
         """Costs from different execution modes must not share a cost curve."""
         if self._collecting:
@@ -124,6 +146,7 @@ class StepTimingCollector:
                 input_batch.num_reqs,
                 context_len,
                 skip_drafts,
+                tree_verify,
             )
 
     def forward_start(self) -> None:
@@ -137,6 +160,16 @@ class StepTimingCollector:
             self._step.forward_end.record()
             self._step.forward_wall_ms = (time.perf_counter() - self._wall_start) * 1e3
 
+    def commit_start(self, committed_tokens: int = 0) -> None:
+        if self._step is not None:
+            self._step.committed_tokens = int(committed_tokens)
+            self._step.commit_start.record()
+
+    def commit_end(self) -> None:
+        if self._step is not None:
+            self._step.commit_end.record()
+            self._step.commit_recorded = True
+
     def drafter_start(self) -> None:
         if self._step is not None:
             self._wall_start = time.perf_counter()
@@ -149,6 +182,10 @@ class StepTimingCollector:
             self._step.drafter_wall_ms = (time.perf_counter() - self._wall_start) * 1e3
             self._timed.append((self._step, self._batch))
             self._step = None
+
+    def discard(self) -> None:
+        """Exclude the current step from collected timing samples."""
+        self._step = None
 
 
 class AsyncOutput(AsyncModelRunnerOutput):

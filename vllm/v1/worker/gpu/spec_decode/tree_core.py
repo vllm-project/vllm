@@ -17,6 +17,7 @@ slot-mapping suppression, and lossless Sample-and-Match tree verification:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -76,6 +77,10 @@ class TreeSpecProposal:
 
     draft_tokens: torch.Tensor  # [B, N_tree] int32/int64
     parent_indices: torch.Tensor  # [B, M_tree] int32 (-1 at root, 0 <= par[u] < u)
+    node_scores: torch.Tensor | None = None  # [B, N_tree] fp32 monotone survival S(u)
+    node_features: torch.Tensor | None = None  # [B, N_tree] fp32 log-odds features
+    node_edge_preds: torch.Tensor | None = None  # [B, N_tree] fp32 raw sigmoid preds
+    node_cell_ids: torch.Tensor | None = None  # [B, N_tree] int32 (depth, rank) cells
 
 
 @runtime_checkable
@@ -237,12 +242,18 @@ class SpecTreeInputs:
         self.device = device
         self._target_impls = list(target_impls) if target_impls is not None else []
         chain = torch.arange(-1, num_rows - 1, dtype=torch.int32, device=device)
+        self._chain_row = chain
         self.parents_by_req = chain.unsqueeze(0).repeat(max_num_reqs, 1).contiguous()
         self.batch_parents = chain.unsqueeze(0).repeat(max_num_reqs, 1).contiguous()
         chain_masks = _chain_ancestor_masks(num_rows, device)
         self.batch_ancestor_masks = (
             chain_masks.unsqueeze(0).repeat(max_num_reqs, 1).contiguous()
         )
+
+    def reset_parents(self, parents: torch.Tensor | None = None) -> None:
+        """Broadcast `parents` (or linear chain) into `parents_by_req`."""
+        row = self._chain_row if parents is None else parents
+        self.parents_by_req.copy_(row.unsqueeze(0).expand_as(self.parents_by_req))
 
     def scratch_bytes(self, max_num_tokens: int, dtype: torch.dtype) -> int:
         """Exact persistent GPU bytes required for tree KV scratch buffers."""
@@ -372,8 +383,11 @@ class TreeRejectionSampler:
         max_num_reqs: int,
         num_rows: int,
         device: torch.device,
+        *,
+        enable_adaptive_verification: bool = False,
     ):
         self.sampler = sampler
+        self.enable_adaptive_verification = bool(enable_adaptive_verification)
         self.path = torch.zeros(
             max_num_reqs, num_rows, dtype=torch.int32, device=device
         )
@@ -498,7 +512,10 @@ class TreeRejectionSampler:
             cu_list: list[int] | None = None
             cu_tensor: torch.Tensor | None = None
             if expanded_logits:
-                if input_batch.cu_num_logits_np is not None:
+                if (
+                    not self.enable_adaptive_verification
+                    and input_batch.cu_num_logits_np is not None
+                ):
                     cu_list = input_batch.cu_num_logits_np.tolist()
                 else:
                     cu_tensor = input_batch.cu_num_logits.clone()
@@ -764,7 +781,16 @@ def create_tree_verifier(
     )
     return (
         SpecTreeInputs(max_num_reqs, num_rows, device, target_impls=target_impls),
-        TreeRejectionSampler(sampler, max_num_reqs, num_rows, device),
+        TreeRejectionSampler(
+            sampler,
+            max_num_reqs,
+            num_rows,
+            device,
+            enable_adaptive_verification=bool(
+                vllm_config.speculative_config is not None
+                and vllm_config.speculative_config.enable_adaptive_verification
+            ),
+        ),
     )
 
 
@@ -874,3 +900,55 @@ def commit_accepted_tree_states(
     )
     compact_accepted_tree_path_states(compact_hidden, aux_hidden_states, input_batch)
     return commit_path_len
+
+
+def build_dummy_branching_parents(num_rows: int, max_depth: int) -> list[int]:
+    """Build deterministic branching parents (`0 <= par[u] < u`, `depth <= max`)."""
+    parents, depths = [-1], [0]
+    for u in range(1, num_rows):
+        p = (u - 1) // 2 if max_depth > 1 else 0
+        if depths[p] >= max_depth:
+            p = 0
+        parents.append(p)
+        depths.append(depths[p] + 1)
+    return parents
+
+
+def build_dummy_tree_probe_paths(
+    q_lens: Sequence[int],
+    parents_list: Sequence[int],
+    num_rows: int,
+    max_depth: int,
+    variant_offset: int,
+) -> tuple[int, torch.Tensor, torch.Tensor]:
+    """Compute valid reachable CPU probe paths (root/mid/deep) for commit timing."""
+    num_reqs = len(q_lens)
+    max_d = min(max_depth, num_rows - 1)
+    chains: list[list[int]] = [[0]]
+    for u in range(1, len(parents_list)):
+        p = parents_list[u]
+        chains.append(chains[p] + [u] if 0 <= p < u else [0, u])
+    paths = torch.zeros((num_reqs, num_rows), dtype=torch.int32, device="cpu")
+    path_lens = torch.ones(num_reqs, dtype=torch.int32, device="cpu")
+    total_committed = 0
+    for b, qlen in enumerate(q_lens):
+        limit = min(int(qlen), len(chains))
+        if limit <= 0:
+            path_lens[b] = 0
+            continue
+        mode = (b + variant_offset) % 3
+        if mode == 0 or limit == 1:
+            chain = [0]
+        else:
+            cap = min(max_d, 2) if mode == 1 else max_d
+            target_d = min(cap, max(len(chains[u]) - 1 for u in range(limit)))
+            chain = next(
+                chains[u]
+                for u in range(limit - 1, -1, -1)
+                if len(chains[u]) - 1 == target_d
+            )
+        p_len = len(chain)
+        path_lens[b] = p_len
+        paths[b, :p_len] = torch.tensor(chain, dtype=torch.int32)
+        total_committed += p_len
+    return total_committed, paths, path_lens
