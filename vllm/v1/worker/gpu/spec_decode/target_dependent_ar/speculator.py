@@ -465,12 +465,12 @@ def _prepare_prefill_inputs_kernel(
 
     query_start = tl.load(query_start_loc_ptr + req_idx)
     query_end = tl.load(query_start_loc_ptr + req_idx + 1)
-    query_len = query_end - query_start
+    window_len = query_end - query_start
     seq_len = tl.load(seq_lens_ptr + req_idx)
 
     # Get the true query length and next token after accounting for rejected tokens.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
-    query_len -= num_rejected
+    query_len = window_len - num_rejected
 
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
@@ -491,10 +491,16 @@ def _prepare_prefill_inputs_kernel(
     tl.store(last_token_indices_ptr + req_idx, last_token_index)
     tl.store(draft_input_ids_ptr + last_token_index, next_token)
 
-    # Copy positions.
-    for i in range(0, query_len, BLOCK_SIZE):
+    # Clear rejected-token rows so stale ids from an earlier batch cannot leak.
+    for i in range(query_len, window_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
-        mask = block < query_len
+        mask = block < window_len
+        tl.store(draft_input_ids_ptr + query_start + block, 0, mask=mask)
+
+    # Copy positions for the whole scheduled window, including rejected rows.
+    for i in range(0, window_len, BLOCK_SIZE):
+        block = i + tl.arange(0, BLOCK_SIZE)
+        mask = block < window_len
         target_pos = tl.load(target_positions_ptr + query_start + block, mask=mask)
         tl.store(draft_positions_ptr + query_start + block, target_pos, mask=mask)
 
