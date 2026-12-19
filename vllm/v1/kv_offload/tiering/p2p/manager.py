@@ -226,6 +226,12 @@ class _UnboundStoreBatch:
     submitted_at: float = field(default_factory=time.monotonic)
 
 
+@dataclass(frozen=True, slots=True)
+class _LoadSentinel:
+    marker: bytes
+    block_ids: tuple[int, ...]
+
+
 class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     """Secondary tier for P2P KV cache sharing.
 
@@ -459,6 +465,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # only marks its owning engine request even if two live requests share
         # (session, kv_request_id).
         self._load_job_to_req_id: dict[int, str] = {}
+        # Load jobs whose destination chunks are guarded by random sentinels.
+        self._load_sentinels: dict[int, _LoadSentinel] = {}
         # Synthetic lookup ctxs from reaped sessions still owing a
         # ``parent.on_request_finished`` (the session's failed_serves). The
         # dead session had no parent handle at teardown; these are flushed
@@ -710,6 +718,37 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             len(block_ids),
         )
 
+    def _write_load_sentinels(self, job_id: int, block_ids: Sequence[int]) -> None:
+        sentinel = _LoadSentinel(
+            marker=uuid.uuid4().bytes,
+            block_ids=tuple(int(block_id) for block_id in block_ids),
+        )
+        primary_kv_view = self._primary_kv_view.cast("B")
+        for block_id in sentinel.block_ids:
+            start = block_id * self._block_size_bytes
+            row = primary_kv_view[start : start + self._block_size_bytes]
+            if len(row) == 0:
+                continue
+            marker_len = min(len(sentinel.marker), max(1, len(row) // 2))
+            marker = sentinel.marker[:marker_len]
+            row[:marker_len] = marker
+            row[-marker_len:] = marker
+        self._load_sentinels[job_id] = sentinel
+
+    def _remaining_load_sentinels(self, sentinel: _LoadSentinel) -> int:
+        remaining = 0
+        primary_kv_view = self._primary_kv_view.cast("B")
+        for block_id in sentinel.block_ids:
+            start = block_id * self._block_size_bytes
+            row = primary_kv_view[start : start + self._block_size_bytes]
+            if len(row) == 0:
+                continue
+            marker_len = min(len(sentinel.marker), max(1, len(row) // 2))
+            marker = sentinel.marker[:marker_len]
+            if bytes(row[:marker_len]) == marker or bytes(row[-marker_len:]) == marker:
+                remaining += 1
+        return remaining
+
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
@@ -788,8 +827,14 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             len(block_ids),
             session.ready,
         )
+        self._write_load_sentinels(job_id, block_ids)
         self._load_job_to_req_id[job_id] = req_id
-        session.request_blocks(job_id, kv_request_id, keys, block_ids)
+        try:
+            session.request_blocks(job_id, kv_request_id, keys, block_ids)
+        except Exception:
+            self._load_job_to_req_id.pop(job_id, None)
+            self._load_sentinels.pop(job_id, None)
+            raise
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
 
@@ -1069,6 +1114,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             close_result = session.close()
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
+                self._load_sentinels.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
             for job_id in close_result.failed_stores:
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
@@ -1302,6 +1348,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             close_result = session.close()
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
+                self._load_sentinels.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
             for job_id in close_result.failed_stores:
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
@@ -1350,14 +1397,27 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             result = session.poll()
             for lr in result.loads:
                 owner_req_id = self._load_job_to_req_id.pop(lr.job_id, None)
+                sentinel = self._load_sentinels.pop(lr.job_id, None)
+                success = lr.success
+                if success and sentinel is not None:
+                    remaining = self._remaining_load_sentinels(sentinel)
+                    if remaining:
+                        logger.error(
+                            "P2P %s: load job_id=%d completed with a destination "
+                            "sentinel still intact in %d chunk(s)",
+                            self._local_id,
+                            lr.job_id,
+                            remaining,
+                        )
+                        success = False
                 self._finished_jobs.append(
                     JobResult(
                         job_id=lr.job_id,
-                        success=lr.success,
+                        success=success,
                         deferred_release=lr.deferred_release,
                     )
                 )
-                if not lr.success and not lr.request_finished:
+                if not success and not lr.request_finished:
                     if owner_req_id is not None:
                         if owner_req_id in self._fetching:
                             self._failed_req_ids.add(owner_req_id)
@@ -1429,6 +1489,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._skipped_prefill_ids.clear()
         if not self.is_ready():
             self._control.close()
+            self._load_sentinels.clear()
             return
         self._drain_inflight_for_shutdown()
         for session in self._sessions.values():
@@ -1440,6 +1501,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._kv_to_session.clear()
         self._fetching.clear()
         self._load_job_to_req_id.clear()
+        self._load_sentinels.clear()
         self._failed_req_ids.clear()
         # Surface buffered store jobs as failed so the engine doesn't
         # leak them; the manager is going away after this call.
