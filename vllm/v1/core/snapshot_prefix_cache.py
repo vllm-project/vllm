@@ -1393,21 +1393,19 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         rid = request.request_id
-        self._cache_group_blocks(request, num_computed_tokens)
-        if self.layout.pending_group_ids:
-            if rid not in self._checkpoints:
-                return
-        elif self.layout.composable:
-            # Decode often stays within the same window boundary for many steps.
+        if self.layout.composable and not self.enable_partial_hash_hits:
+            # No group can publish another full block before the next
+            # scheduler boundary. A sibling can still supply a missing window.
             checked = self._checked_windows.get(rid)
-            if checked is not None and checked[0] == self.snapshot_cache.window_version:
-                unit = self.layout.alignment
-                if (
-                    checked[1]
-                    <= num_computed_tokens
-                    < round_down(checked[1], unit) + unit
-                ):
-                    return
+            if (
+                checked is not None
+                and checked[0] == self.snapshot_cache.window_version
+                and checked[1] == self.get_num_cacheable_tokens(num_computed_tokens)
+            ):
+                return
+        self._cache_group_blocks(request, num_computed_tokens)
+        if self.layout.pending_group_ids and rid not in self._checkpoints:
+            return
         self._commit_snapshots(request, self.get_blocks(rid))
 
     def _cache_windows_on_free(
