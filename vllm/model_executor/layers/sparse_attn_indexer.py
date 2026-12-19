@@ -65,7 +65,7 @@ from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
     fp8_fp4_paged_mqa_logits,
     get_paged_mqa_logits_metadata,
-    is_deep_gemm_supported,
+    has_deep_gemm,
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
@@ -366,7 +366,9 @@ def fused_indexer_q_rope_quant(
     q_fp8 = torch.empty_like(q, dtype=current_platform.fp8_dtype())
     weights_out = torch.empty_like(weights, dtype=torch.float32)
     fp8_min, fp8_max = get_fp8_min_max()
-    emulate_fp8 = not current_platform.has_device_capability(89)
+    emulate_fp8 = (
+        current_platform.is_cuda() and not current_platform.has_device_capability(89)
+    )
     q_fp8_arg = q_fp8.view(torch.uint8) if emulate_fp8 else q_fp8
     _fused_indexer_q_rope_quant_kernel[(q.shape[0], q.shape[1])](
         positions,
@@ -605,6 +607,16 @@ def dcp_shardq_context(
     if gathered_context is None:
         return None
     return mla_layer_name, gathered_context
+
+
+def _use_triton_mqa_logits() -> bool:
+    """True where DeepGEMM cannot run the MQA logits: no DeepGEMM arch (e.g.
+    SM80/SM86/SM89) or no `deep_gemm` package. Like main, this ignores
+    `VLLM_USE_DEEP_GEMM` and the nvcc check, so DeepGEMM GPUs keep DeepGEMM.
+    """
+    return current_platform.is_cuda() and not (
+        current_platform.support_deep_gemm() and has_deep_gemm()
+    )
 
 
 def should_skip_indexer_scoring(
@@ -1086,11 +1098,16 @@ def sparse_attn_indexer(
                             )
                         row_starts = cu_seqlen_ks[rows]
                         row_ends = cu_seqlen_ke[rows]
-                    elif not is_deep_gemm_supported():
-                        if use_fp4_cache or q_scale_slice is not None:
+                    elif _use_triton_mqa_logits():
+                        if (
+                            use_fp4_cache
+                            or q_scale_slice is not None
+                            or mqa_logits_use_mx_scales()
+                        ):
                             raise RuntimeError(
                                 "Triton fp8_mqa_logits fallback does not support "
-                                "FP4 indexer caches; DeepGEMM is required."
+                                "FP4 or MX-scaled indexer caches; DeepGEMM is "
+                                "required."
                             )
                         row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
                         logits = fp8_mqa_logits_triton(
@@ -1370,11 +1387,15 @@ def sparse_attn_indexer(
                     decode_metadata.schedule_metadata,
                     decode_width,
                 )
-        elif not is_deep_gemm_supported():
-            if use_fp4_cache or padded_q_scale is not None:
+        elif _use_triton_mqa_logits():
+            if (
+                use_fp4_cache
+                or padded_q_scale is not None
+                or mqa_logits_use_mx_scales()
+            ):
                 raise RuntimeError(
                     "Triton fp8_paged_mqa_logits fallback does not support "
-                    "FP4 indexer caches; DeepGEMM is required."
+                    "FP4 or MX-scaled indexer caches; DeepGEMM is required."
                 )
             logits = fp8_paged_mqa_logits_triton(
                 padded_q_quant_cast,
@@ -1617,14 +1638,17 @@ class SparseAttnIndexer(CustomOp):
             )
             if workspace is not None:
                 self.dcp_direct_topk_max_rows = max_rows
+        # The Triton fallback reads only FP8 caches with fp32 scales; FP4 and
+        # SM100 MX-scaled caches need DeepGEMM. Gate on the package, not the
+        # arch: the DeepSeek-V4.1 Ampere subclass runs FP4 on SM80 itself.
         if (
             current_platform.is_cuda()
-            and use_fp4_cache
-            and not is_deep_gemm_supported()
+            and not has_deep_gemm()
+            and (use_fp4_cache or mqa_logits_use_mx_scales())
         ):
             raise RuntimeError(
-                "Sparse Attention Indexer with FP4 cache requires DeepGEMM "
-                "support in the current vLLM environment."
+                "Sparse Attention Indexer with FP4 or MX-scaled (SM100) cache "
+                "requires DeepGEMM support in the current vLLM environment."
             )
 
         if vllm_config.kernel_config.enable_jit_warmup:

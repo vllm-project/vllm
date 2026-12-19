@@ -31,7 +31,6 @@ from vllm.utils.deep_gemm import (
     get_paged_mqa_logits_metadata,
     get_paged_mqa_page_sizes,
     has_deep_gemm,
-    is_deep_gemm_supported,
     native_next_n_supported,
 )
 from vllm.utils.math_utils import round_down
@@ -1916,7 +1915,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             if (
                 current_platform.is_cuda()
                 and has_deep_gemm()
-                and is_deep_gemm_supported()
+                and current_platform.support_deep_gemm()
             ):
                 metadata = get_paged_mqa_logits_metadata(
                     seq_lens,
@@ -2001,7 +2000,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode.seq_lens.view(-1).copy_(metadata.seq_lens)
         decode.decode_lens.fill_(1)
 
-        if current_platform.is_cuda() and has_deep_gemm() and is_deep_gemm_supported():
+        if (
+            current_platform.is_cuda()
+            and has_deep_gemm()
+            and current_platform.support_deep_gemm()
+        ):
             # One slot per SM: drafts decode one token, so no KV multicast.
             schedule_metadata = get_paged_mqa_logits_metadata(
                 decode.seq_lens,

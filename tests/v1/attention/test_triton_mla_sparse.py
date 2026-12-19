@@ -3,6 +3,7 @@
 """Tests for the TRITON_MLA_SPARSE backend and SM80+ Triton MQA logits fallback."""
 
 import ast
+import contextlib
 import inspect
 import textwrap
 from types import SimpleNamespace
@@ -556,19 +557,24 @@ def test_triton_mla_sparse_kernels_pass_loge2_as_constexpr():
 # ---------------------------------------------------------------------------
 
 
-def test_indexer_skips_deepgemm_metadata_when_deepgemm_unsupported(monkeypatch):
-    """Even if `deep_gemm` is installed on SM80 (`has_deep_gemm()==True`),
-    `update_draft_decode_metadata` must not invoke DeepGEMM when
-    `is_deep_gemm_supported()` is False.
+@pytest.mark.parametrize("deep_gemm_arch", [False, True])
+def test_indexer_deepgemm_metadata_follows_deepgemm_arch(monkeypatch, deep_gemm_arch):
+    """With `deep_gemm` installed (`has_deep_gemm()==True`, e.g. the vendored
+    copy on SM80), `update_draft_decode_metadata` builds the DeepGEMM schedule
+    only on a DeepGEMM arch, whatever `VLLM_USE_DEEP_GEMM` says.
     """
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: deep_gemm_arch)
     monkeypatch.setattr(indexer_mod, "has_deep_gemm", lambda: True)
-    monkeypatch.setattr(indexer_mod, "is_deep_gemm_supported", lambda: False)
 
-    def _boom(*args, **kwargs):
-        raise AssertionError("get_paged_mqa_logits_metadata must not be called on SM80")
+    calls = []
 
-    monkeypatch.setattr(indexer_mod, "get_paged_mqa_logits_metadata", _boom)
+    def _fake_metadata(seq_lens, num_states, num_sms, indices=None):
+        calls.append(num_sms)
+        return torch.ones((num_sms + 1, 2), dtype=torch.int32)
+
+    monkeypatch.setattr(indexer_mod, "get_paged_mqa_logits_metadata", _fake_metadata)
 
     num_reqs = 2
     block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
@@ -599,85 +605,129 @@ def test_indexer_skips_deepgemm_metadata_when_deepgemm_unsupported(monkeypatch):
     builder.update_draft_decode_metadata(meta)
     torch.testing.assert_close(decode_meta.seq_lens.flatten(), meta.seq_lens)
     torch.testing.assert_close(decode_meta.block_table, block_table)
+    assert calls == ([3] if deep_gemm_arch else [])
+    assert bool(decode_meta.schedule_metadata.all()) is deep_gemm_arch
 
 
-def test_sparse_attn_indexer_init_allows_sm80_fp8_and_rejects_fp4(monkeypatch):
-    """CUDA SM80 without DeepGEMM must allow FP8 indexer init and reject FP4."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(
-        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 80
-    )
-    monkeypatch.setattr(sai_mod, "is_deep_gemm_supported", lambda: False)
-
-    fake_vllm_config = VllmConfig(
+def _make_sparse_attn_indexer(use_fp4_cache: bool) -> sai_mod.SparseAttnIndexer:
+    vllm_config = VllmConfig(
         cache_config=CacheConfig(),
         parallel_config=ParallelConfig(),
         scheduler_config=SchedulerConfig(max_model_len=256, is_encoder_decoder=False),
         attention_config=AttentionConfig(),
         device_config=DeviceConfig(device="cpu"),
     )
-    fake_vllm_config.kernel_config.enable_jit_warmup = False
-
-    topk_buf = torch.empty((4, 8), dtype=torch.int32)
-    dummy_cache = SimpleNamespace(
-        prefix="layer.0.indexer.k_cache", kv_cache=torch.empty(0)
-    )
-
-    with set_current_vllm_config(fake_vllm_config):
-        # FP8 cache succeeds without DeepGEMM (uses Triton fallback).
-        op = sai_mod.SparseAttnIndexer(
-            dummy_cache,
+    vllm_config.kernel_config.enable_jit_warmup = False
+    with set_current_vllm_config(vllm_config):
+        return sai_mod.SparseAttnIndexer(
+            SimpleNamespace(prefix="layer.0.indexer.k_cache", kv_cache=torch.empty(0)),
             quant_block_size=128,
             scale_fmt="ue8m0",
             topk_tokens=8,
             head_dim=128,
             max_model_len=256,
             max_total_seq_len=256,
-            topk_indices_buffer=topk_buf,
-            use_fp4_cache=False,
+            topk_indices_buffer=torch.empty((4, 8), dtype=torch.int32),
+            use_fp4_cache=use_fp4_cache,
         )
-        assert op.use_fp4_cache is False
-
-        # FP4 cache still requires DeepGEMM.
-        with pytest.raises(RuntimeError, match="FP4 cache requires DeepGEMM"):
-            sai_mod.SparseAttnIndexer(
-                dummy_cache,
-                quant_block_size=128,
-                scale_fmt="ue8m0",
-                topk_tokens=8,
-                head_dim=128,
-                max_model_len=256,
-                max_total_seq_len=256,
-                topk_indices_buffer=topk_buf,
-                use_fp4_cache=True,
-            )
 
 
-def test_sparse_attn_indexer_decode_dispatch_2d_seq_lens_and_max_model_len(
-    monkeypatch,
+@pytest.mark.parametrize(
+    ("use_fp4_cache", "mx_scales", "has_package", "raises"),
+    [
+        # FP8 cache with fp32 scales runs on the Triton fallback.
+        (False, False, False, False),
+        (True, False, False, True),
+        # With the (vendored) package, FP4 init succeeds on SM80: it stands in
+        # for the DeepSeek-V4.1 Ampere subclass, which runs FP4 with its own op.
+        (True, False, True, False),
+        # SM100 caches hold MX (UE8M0) scales the Triton fallback cannot read.
+        (False, True, False, True),
+        (False, True, True, False),
+    ],
+)
+def test_sparse_attn_indexer_init_requires_deepgemm_only_for_fp4_or_mx_caches(
+    monkeypatch, use_fp4_cache, mx_scales, has_package, raises
 ):
-    """Regression test for issue #48285:
-    1) Triton paged MQA logits must receive 2D `(B, next_n)` `seq_lens`.
-    2) Output width must use static `max_model_len`, NOT per-batch `max_seq_len`.
-    """
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 80
+    )
+    monkeypatch.setattr(sai_mod, "mqa_logits_use_mx_scales", lambda: mx_scales)
+    monkeypatch.setattr(sai_mod, "has_deep_gemm", lambda: has_package)
+
+    if raises:
+        with pytest.raises(RuntimeError, match="FP4 or MX-scaled .* requires DeepGEMM"):
+            _make_sparse_attn_indexer(use_fp4_cache)
+    else:
+        op = _make_sparse_attn_indexer(use_fp4_cache)
+        assert op.use_fp4_cache is use_fp4_cache
+
+
+@pytest.mark.parametrize(
+    ("is_cuda", "arch_supported", "has_package", "expected"),
+    [
+        (True, False, True, True),  # SM80/86/89 with the vendored package
+        (True, False, False, True),  # no DeepGEMM arch, no package
+        (True, True, False, True),  # SM90/SM120 without deep_gemm
+        (True, True, True, False),  # Hopper/Blackwell keep DeepGEMM
+        (False, False, True, False),  # ROCm/XPU never take this path
+    ],
+)
+def test_use_triton_mqa_logits_gates_on_arch_and_package(
+    monkeypatch, is_cuda, arch_supported, has_package, expected
+):
+    """`VLLM_USE_DEEP_GEMM=0` must not move Hopper/Blackwell off DeepGEMM, as on
+    main: SM100's MX-scaled indexer cache cannot be read by the Triton kernels."""
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: arch_supported)
+    monkeypatch.setattr(sai_mod, "has_deep_gemm", lambda: has_package)
+    assert sai_mod._use_triton_mqa_logits() is expected
+
+
+def _patch_cuda_indexer_platform(monkeypatch, deep_gemm_arch: bool) -> None:
+    """SM80 (no DeepGEMM arch) or SM90 with `VLLM_USE_DEEP_GEMM=0`, both with
+    the vendored `deep_gemm` package and an fp32-scale indexer cache."""
+    sm = 90 if deep_gemm_arch else 80
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM", "0")
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(
-        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 80
+        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= sm
     )
     monkeypatch.setattr(
         current_platform,
         "is_device_capability_family",
-        lambda fam, device_id=0: fam == 80,
+        lambda fam, device_id=0: fam == sm,
     )
-    monkeypatch.setattr(sai_mod, "is_deep_gemm_supported", lambda: False)
+    monkeypatch.setattr(current_platform, "support_deep_gemm", lambda: deep_gemm_arch)
+    monkeypatch.setattr(sai_mod, "has_deep_gemm", lambda: True)
+    monkeypatch.setattr(sai_mod, "mqa_logits_use_mx_scales", lambda: False)
     monkeypatch.setattr(sai_mod, "use_fused_mqa_topk", lambda **kwargs: False)
+    monkeypatch.setattr(
+        sai_mod, "mqa_logits_mx_inputs", lambda q, q_scale, w, dtype: (q_scale, w)
+    )
+
+
+@pytest.mark.parametrize("deep_gemm_arch", [False, True])
+def test_sparse_attn_indexer_decode_dispatch_2d_seq_lens_and_max_model_len(
+    monkeypatch, deep_gemm_arch
+):
+    """Regression test for issue #48285:
+    1) Paged MQA logits must receive 2D `(B, next_n)` `seq_lens`.
+    2) Output width must use static `max_model_len`, NOT per-batch `max_seq_len`.
+    Decode runs Triton only without a DeepGEMM arch; a DeepGEMM arch keeps
+    DeepGEMM even with `VLLM_USE_DEEP_GEMM=0`.
+    """
+    _patch_cuda_indexer_platform(monkeypatch, deep_gemm_arch)
 
     captured: dict[str, object] = {}
 
     def _fake_paged_triton(
         q, kv_cache, weights, context_lens, block_tables, max_model_len, indices=None
     ):
+        captured["route"] = "triton"
         captured["q_shape"] = tuple(q.shape)
         captured["context_lens_shape"] = tuple(context_lens.shape)
         captured["max_model_len"] = max_model_len
@@ -690,6 +740,17 @@ def test_sparse_attn_indexer_decode_dispatch_2d_seq_lens_and_max_model_len(
         )
 
     monkeypatch.setattr(sai_mod, "fp8_paged_mqa_logits_triton", _fake_paged_triton)
+
+    def _fake_paged_deep_gemm(
+        q, kv_cache, weights, context_lens, block_tables, schedule_metadata, **kwargs
+    ):
+        logits = _fake_paged_triton(
+            q[0], kv_cache, weights, context_lens, block_tables, kwargs["max_model_len"]
+        )
+        captured["route"] = "deep_gemm"
+        return logits
+
+    monkeypatch.setattr(sai_mod, "fp8_fp4_paged_mqa_logits", _fake_paged_deep_gemm)
 
     batch_size, next_n, num_heads, head_dim = 2, 2, 32, 128
     max_model_len = 256
@@ -748,6 +809,7 @@ def test_sparse_attn_indexer_decode_dispatch_2d_seq_lens_and_max_model_len(
             topk_backend="torch",
         )
 
+    assert captured["route"] == ("deep_gemm" if deep_gemm_arch else "triton")
     assert captured["q_shape"] == (batch_size, next_n, num_heads, head_dim)
     assert captured["context_lens_shape"] == (batch_size, next_n)
     assert captured["max_model_len"] == max_model_len
@@ -758,23 +820,24 @@ def test_sparse_attn_indexer_decode_dispatch_2d_seq_lens_and_max_model_len(
     assert out[3].tolist() == [11, 10, 9, 8]
 
 
+class _DeepGemmReached(Exception):
+    pass
+
+
+@pytest.mark.parametrize("deep_gemm_arch", [False, True])
 def test_sparse_attn_indexer_prefill_dispatch_uses_triton_compressed_logits(
-    monkeypatch,
+    monkeypatch, deep_gemm_arch
 ):
-    """Non-DeepGEMM CUDA prefill routes to `fp8_mqa_logits_triton` with
-    compressed `row_ends = cu_seqlen_ke - cu_seqlen_ks` and `row_starts=None`."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(
-        current_platform, "has_device_capability", lambda cap, device_id=0: cap <= 80
-    )
-    monkeypatch.setattr(
-        current_platform,
-        "is_device_capability_family",
-        lambda fam, device_id=0: fam == 80,
-    )
-    monkeypatch.setattr(sai_mod, "is_deep_gemm_supported", lambda: False)
-    monkeypatch.setattr(sai_mod, "use_fused_mqa_topk", lambda **kwargs: False)
+    """Without a DeepGEMM arch, CUDA prefill routes to `fp8_mqa_logits_triton`
+    with compressed `row_ends = cu_seqlen_ke - cu_seqlen_ks` and
+    `row_starts=None`. A DeepGEMM arch keeps DeepGEMM even with
+    `VLLM_USE_DEEP_GEMM=0`."""
+    _patch_cuda_indexer_platform(monkeypatch, deep_gemm_arch)
+
+    def _fake_deep_gemm_prefill(*args, **kwargs):
+        raise _DeepGemmReached
+
+    monkeypatch.setattr(sai_mod, "fp8_fp4_mqa_logits", _fake_deep_gemm_prefill)
 
     captured: dict[str, object] = {}
 
@@ -860,8 +923,11 @@ def test_sparse_attn_indexer_prefill_dispatch_uses_triton_compressed_logits(
     weights = torch.ones((num_tokens, num_heads), dtype=torch.float32)
     topk_buf = torch.full((num_tokens, topk_tokens), -1, dtype=torch.int32)
 
-    with set_forward_context(
-        {prefix: meta}, VllmConfig(device_config=DeviceConfig(device="cpu"))
+    with (
+        set_forward_context(
+            {prefix: meta}, VllmConfig(device_config=DeviceConfig(device="cpu"))
+        ),
+        pytest.raises(_DeepGemmReached) if deep_gemm_arch else contextlib.nullcontext(),
     ):
         out = sai_mod.sparse_attn_indexer(
             hidden_states=hidden_states,
@@ -884,6 +950,8 @@ def test_sparse_attn_indexer_prefill_dispatch_uses_triton_compressed_logits(
             dense_mha_metadata_layer_name="",
             topk_backend="torch",
         )
+    if deep_gemm_arch:
+        return
 
     assert captured["q_shape"] == (num_tokens, num_heads, head_dim)
     assert captured["k_shape"] == (12, head_dim)
