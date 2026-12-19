@@ -2717,8 +2717,9 @@ class NixlBaseConnectorWorker:
                 try:
                     xfer_state = self.nixl_wrapper.check_xfer_state(handle)
                     if xfer_state == "DONE":
-                        res = self.nixl_wrapper.get_xfer_telemetry(handle)
-                        self.xfer_stats.record_transfer(res)
+                        self.xfer_stats.record_transfer(
+                            self._try_get_xfer_telemetry(handle)
+                        )
                         self.nixl_wrapper.release_xfer_handle(handle)
                     elif xfer_state == "PROC":
                         in_progress.append(handle)
@@ -2749,6 +2750,23 @@ class NixlBaseConnectorWorker:
             else:
                 transfers[req_id] = in_progress
         return done_req_ids, failed_req_ids
+
+    def _try_get_xfer_telemetry(self, handle: int):
+        """Return NIXL transfer telemetry, or None when it is unavailable.
+
+        A NIXL build without telemetry raises from `get_xfer_telemetry` even
+        when the agent was created with `capture_telemetry=True`. Missing
+        stats must not fail a transfer that NIXL reported as DONE.
+        """
+        try:
+            return self.nixl_wrapper.get_xfer_telemetry(handle)
+        except Exception as e:
+            logger.warning_once(
+                "NIXL transfer telemetry is unavailable (%s); KV transfer "
+                "stats will be omitted. Transfers are unaffected.",
+                type(e).__name__,
+            )
+            return None
 
     def _try_release_xfer_handle(self, req_id: str, handle: int) -> bool:
         """Release a handle, returning False if the caller must retain it."""
