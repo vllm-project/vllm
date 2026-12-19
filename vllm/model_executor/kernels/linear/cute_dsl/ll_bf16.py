@@ -74,10 +74,17 @@ _SM90_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = 
     },
 }
 
+# SM12x default split-K config for every router shape. (6, 4) loses to cuBLAS
+# at M=32 on SM120; (2, 4) beats cuBLAS on all ten router shapes swept for
+# M in 1..32. Every M shares this split-K key, so the M<=16 warmup covers
+# the whole M<=32 range.
+_SM120_DEFAULT_SPLITK_CONFIG = (2, 4)
+
 
 def _arch_tuned_configs() -> tuple[
     dict[tuple[int, int], dict[int, int]],
     dict[tuple[int, int], dict[int, tuple[int, int]]],
+    tuple[int, int],
 ]:
     from vllm.platforms import current_platform
 
@@ -85,13 +92,17 @@ def _arch_tuned_configs() -> tuple[
         return (
             _SM100F_TUNED_DOTPROD_BS,
             _SM100F_TUNED_SPLITK_CONFIGS,
+            _DEFAULT_SPLITK_CONFIG,
         )
     if current_platform.is_device_capability(90):
         return (
             _SM90_TUNED_DOTPROD_BS,
             _SM90_TUNED_SPLITK_CONFIGS,
+            _DEFAULT_SPLITK_CONFIG,
         )
-    return {}, {}
+    if current_platform.is_device_capability_family(120):
+        return {}, {}, _SM120_DEFAULT_SPLITK_CONFIG
+    return {}, {}, _DEFAULT_SPLITK_CONFIG
 
 
 class LLBf16Gemm:
@@ -115,16 +126,14 @@ class LLBf16Gemm:
     def dispatch(
         self, *, M: int, K: int, N: int, output_dtype: torch.dtype = torch.float32
     ) -> CompileKey:
-        tuned_bs, tuned_splitk = _arch_tuned_configs()
+        tuned_bs, tuned_splitk, default_splitk = _arch_tuned_configs()
         if M <= _DEFAULT_DOTPROD_MAX_M or K < 2048:
             bs = tuned_bs.get((K, N), {}).get(M, _DEFAULT_DOTPROD_BS)
             return self.CompileKey(
                 backend="dotprod", M=M, K=K, bs=bs, output_dtype=output_dtype
             )
 
-        split_k, num_stages = tuned_splitk.get((K, N), {}).get(
-            M, _DEFAULT_SPLITK_CONFIG
-        )
+        split_k, num_stages = tuned_splitk.get((K, N), {}).get(M, default_splitk)
         return self.CompileKey(
             backend="splitk",
             split_k=split_k,
