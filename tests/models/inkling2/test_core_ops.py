@@ -800,3 +800,61 @@ def test_fp32_to_e4m3_sw_matches_pytorch():
     # Saturating, unlike torch's out-of-range -> NaN.
     expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
     assert torch.equal(out, expected)
+
+
+def test_inkling2_large_batch_grid_limit():
+    from vllm.models.inkling2 import add_softcap
+
+    loop_ops = import_module(f"{_LOOP_PACKAGE}.ops.loop")
+
+    t, d = 65536, 144
+    torch.manual_seed(0)
+
+    a = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    b = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    cap = 30.0
+    out_sc = add_softcap(a, b, cap)
+    ref_sc = (
+        ((a.float() + b.float()).bfloat16().float() / cap).tanh() * cap
+    ).bfloat16()
+    torch.testing.assert_close(out_sc, ref_sc, atol=0, rtol=1e-2)
+
+    dest = torch.randn((2, t, d), device=DEVICE, dtype=torch.float32)
+    msg = torch.randn((2, t, d), device=DEVICE, dtype=torch.float32)
+    out_pair = loop_ops.pair_rms_norm(dest, msg)
+    pair = torch.stack((dest, msg), dim=2)
+    ref_pair = (
+        (pair * torch.rsqrt(pair.square().mean(-1, keepdim=True) + 1e-6))
+        .bfloat16()
+        .flatten(2)
+    )
+    torch.testing.assert_close(out_pair, ref_pair, atol=1e-5, rtol=1e-2)
+
+    gf = torch.randn((2, t, 2 * d), device=DEVICE, dtype=torch.float32)
+    nw = torch.randn((2, d), device=DEVICE, dtype=torch.bfloat16)
+    out_blend = loop_ops.blend_rms_norm(dest, msg, gf, nw, 1e-6)
+    gain, forget = gf.tanh().chunk(2, dim=-1)
+    x_blend = (1.0 - forget) * dest + gain * msg
+    ref_blend = (
+        x_blend
+        * torch.rsqrt(x_blend.square().mean(-1, keepdim=True) + 1e-6)
+        * nw[:, None].float()
+    ).bfloat16()
+    torch.testing.assert_close(out_blend, ref_blend, atol=1e-5, rtol=1e-2)
+
+    stack = torch.randn((2, t, d), device=DEVICE, dtype=torch.float32)
+    last = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    addend = torch.randn((t, d), device=DEVICE, dtype=torch.bfloat16)
+    queries = torch.randn((2, d), device=DEVICE, dtype=torch.float32) * (d**-0.5)
+    out_ar = attn_res(stack, last, addend, queries, nw, 1e-6, True)
+    values = torch.cat([stack, (last.float() + addend.float())[None]])
+    inv_rms = torch.rsqrt(values.square().mean(-1) + 1e-6)
+    logits = torch.einsum("qd,ntd->qtn", queries, values) * inv_rms.T[None]
+    probs = logits.softmax(dim=-1)
+    mix = torch.einsum("qtn,ntd->qtd", probs, values * inv_rms[..., None])
+    ref_ar = (
+        mix
+        * torch.rsqrt(mix.square().mean(-1, keepdim=True) + 1e-6)
+        * nw[:, None].float()
+    ).bfloat16()
+    torch.testing.assert_close(out_ar, ref_ar, atol=1e-5, rtol=1e-2)
