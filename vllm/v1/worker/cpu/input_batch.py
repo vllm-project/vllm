@@ -11,6 +11,7 @@ import torch
 
 from vllm import _cpu_ops as ops
 from vllm.utils import random_uuid
+from vllm.v1.kv_cache_interface import MambaPrefillCheckpoints
 
 if TYPE_CHECKING:
     from vllm.v1.worker.cpu.attn_utils import FastPrefillBatchMetadata
@@ -106,8 +107,10 @@ class InputBatch:
     prefill_runs_as_decode_np: np.ndarray | None = None
 
     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
-    # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
-    mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+    # group_id -> {row_idx: [(offset, block_id), ...]}.
+    mamba_prefill_checkpoints: dict[int, dict[int, MambaPrefillCheckpoints]] | None = (
+        None
+    )
 
     @classmethod
     def make_dummy(
