@@ -523,7 +523,8 @@ class ParallelConfig:
     Xeons they also auto-bind to the SKU's PCT priority cores.
 
     If None (default), vLLM binds only when the environment supports it
-    (multiple NUMA nodes, `numactl` installed, unrestricted CPU affinity,
+    (multiple NUMA nodes, `numactl` installed, unrestricted CPU affinity
+    or an unconstrained multi-NUMA container cpuset,
     a default NUMA memory policy, and the `spawn` start method with an
     mp/uni executor and mp DP, including PCP).
     Ray, external launchers and device-ID remapping are excluded
