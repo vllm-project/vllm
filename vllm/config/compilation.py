@@ -236,7 +236,7 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
     100: {
         2: 64,  # 64MB
         4: 32,  # 32MB
-        8: 1,  # 1MB
+        8: 16,  # 16MB
         16: 64,  # 64MB (mnnvl multi-node)
     },
     103: {
@@ -251,6 +251,32 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
         8: 2,  # 2MB
     },
 }
+
+# Lower limit for a trtllm workspace, keyed (compute capability, world size):
+# above 1 MB at SM100 TP8 its fused kernel runs two-shot, slower than unfused.
+FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[tuple[int, int], float] = {
+    (100, 8): 1,
+}
+
+
+def fi_ar_backend_max_size(world_size: int, backend: str) -> int | None:
+    """Byte limit of FlashInfer all-reduce fusion on a workspace of `backend`
+    below the default, or None. Decided on the backend of the workspace that
+    exists (explicit trtllm or the auto fallback), not on the env var.
+
+    Readers check it before asking the workspace: FlashInfer logs a warning for
+    every call a workspace rejects."""
+    from vllm.platforms import current_platform
+
+    if backend != "trtllm" or not current_platform.is_cuda():
+        return None
+    capability = current_platform.get_device_capability()
+    if capability is None:
+        return None
+    max_size_mb = FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB.get(
+        (capability.to_int(), world_size)
+    )
+    return None if max_size_mb is None else int(max_size_mb * 1024 * 1024)
 
 
 @config

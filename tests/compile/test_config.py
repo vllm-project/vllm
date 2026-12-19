@@ -1738,3 +1738,41 @@ def test_combo_kernel_defaults_without_inductor_deterministic_setting():
 
     assert config.inductor_compile_config["combo_kernels"] is True
     assert config.inductor_compile_config["benchmark_combo_kernel"] is True
+
+
+@pytest.mark.parametrize(
+    ("capability", "tp_size", "explicit_mb", "endpoints"),
+    [
+        ((10, 0), 8, None, [102, 1638, 8192]),  # trtllm split at 1 MiB
+        ((10, 0), 8, 16.0, [1638, 8192]),  # explicit size: no split
+        ((10, 3), 8, None, [409, 8192]),  # no trtllm entry: as on main
+    ],
+)
+def test_allreduce_fusion_compile_ranges(
+    monkeypatch, capability, tp_size, explicit_mb, endpoints
+):
+    from vllm.platforms.interface import DeviceCapability
+
+    platform = SimpleNamespace(
+        is_cuda=lambda: True,
+        get_device_capability=lambda: DeviceCapability(*capability),
+    )
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    compilation_config = CompilationConfig(
+        pass_config=PassConfig(
+            fuse_allreduce_rms=True, fi_allreduce_fusion_max_size_mb=explicit_mb
+        )
+    )
+    config = SimpleNamespace(
+        compilation_config=compilation_config,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        speculative_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, get_hidden_size=lambda: 5120
+        ),
+    )
+
+    VllmConfig._set_compile_ranges(config)
+
+    assert compilation_config.compile_ranges_endpoints == endpoints

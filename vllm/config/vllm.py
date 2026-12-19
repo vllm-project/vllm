@@ -36,6 +36,7 @@ from .compilation import (
     CUDAGraphCaptureDefaults,
     CUDAGraphMode,
     decode_cudagraph_capture_shapes,
+    fi_ar_backend_max_size,
     validate_cudagraph_capture_grid,
 )
 from .device import DeviceConfig
@@ -3244,6 +3245,23 @@ class VllmConfig:
                         "Max num batched tokens below allreduce-rms fusion threshold, "
                         "allreduce-rms fusion will be enabled for all num_tokens."
                     )
+                # A trtllm workspace fuses less (fi_ar_backend_max_size) and the
+                # backend is known only once it exists, so split there too.
+                trtllm_max_size = fi_ar_backend_max_size(tp_size, "trtllm")
+                if (
+                    trtllm_max_size is not None
+                    and trtllm_max_size < max_size
+                    and compilation_config.pass_config.fi_allreduce_fusion_max_size_mb
+                    is None
+                ):
+                    trtllm_max_token_num = trtllm_max_size // (
+                        self.model_config.get_hidden_size()
+                        * self.model_config.dtype.itemsize
+                    )
+                    if compile_range_end is not None and (
+                        trtllm_max_token_num < compile_range_end
+                    ):
+                        computed_compile_ranges_endpoints.append(trtllm_max_token_num)
 
         if compilation_config.pass_config.fuse_rope_kvcache:
             max_token_num = (

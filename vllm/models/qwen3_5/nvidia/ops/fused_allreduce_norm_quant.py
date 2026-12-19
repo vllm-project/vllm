@@ -18,7 +18,7 @@ then runs an explicit all-reduce and the Triton norm-quant.
 import torch
 
 from vllm import _custom_ops as ops
-from vllm.config.compilation import PassConfig
+from vllm.config.compilation import PassConfig, fi_ar_backend_max_size
 from vllm.distributed.device_communicators import flashinfer_all_reduce as fi_ar
 from vllm.distributed.parallel_state import (
     get_tensor_model_parallel_rank,
@@ -89,9 +89,14 @@ def _get_workspace(hidden_states: torch.Tensor, tp_size: int):
         logger.warning_once("FlashInfer AR+norm+quant disabled: %s", e)
         _workspace_unsupported = True
         return None
+    if workspace is None:
+        return None
+    backend_max_size = fi_ar_backend_max_size(tp_size, workspace.backend)
+    if backend_max_size is not None and hidden_states.nbytes > backend_max_size:
+        return None
     # mnnvl rotates through three Lamport buffers, so less than the whole
     # budget is usable per call.
-    if workspace is None or not workspace.is_buffer_size_sufficient(
+    if not workspace.is_buffer_size_sufficient(
         tp_size=tp_size,
         num_tokens=num_tokens,
         hidden_dim=hidden_size,

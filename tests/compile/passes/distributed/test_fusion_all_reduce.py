@@ -123,6 +123,65 @@ def test_fused_ar_workspace_hidden_dim_spec_without_draft():
     assert _fused_ar_workspace_hidden_dim(config) == 2048
 
 
+@pytest.mark.parametrize(
+    ("backends", "explicit_mb", "max_token_num"),
+    [
+        (("mnnvl", "mnnvl"), None, 1638),  # 16 MiB / (5120 x 2 bytes)
+        (("trtllm", "trtllm"), None, 102),  # trtllm: 1 MiB
+        (("mnnvl", "trtllm"), None, 102),  # the smaller of the two workspaces
+        (("trtllm", "trtllm"), 16.0, 1638),  # an explicit size wins
+    ],
+)
+def test_fusion_pass_range_follows_the_workspace_backend(
+    monkeypatch, backends, explicit_mb, max_token_num
+):
+    from vllm.compilation.passes.fusion import allreduce_rms_fusion as fusion
+    from vllm.config import CompilationConfig, PassConfig
+    from vllm.config.utils import Range
+    from vllm.platforms.interface import DeviceCapability
+
+    platform = SimpleNamespace(
+        is_cuda=lambda: True, get_device_capability=lambda: DeviceCapability(10, 0)
+    )
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    monkeypatch.setattr(fusion, "get_tensor_model_parallel_world_size", lambda: 8)
+    monkeypatch.setattr(fusion, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(fusion, "get_tp_group", lambda: SimpleNamespace(cpu_group=None))
+    monkeypatch.setattr(fusion, "flashinfer_comm", object())
+    workspace, quant_workspace = (SimpleNamespace(backend=b) for b in backends)
+    monkeypatch.setattr(
+        fusion, "get_fi_ar_workspace", lambda **_: workspace, raising=False
+    )
+    monkeypatch.setattr(
+        fusion, "get_fi_ar_quant_workspace", lambda **_: quant_workspace, raising=False
+    )
+
+    def _register(self):
+        self.disabled = False
+
+    monkeypatch.setattr(fusion.AllReduceFusionPass, "register_patterns", _register)
+    monkeypatch.setattr(
+        fusion.AllReduceFusionPass, "dump_patterns", lambda *_, **__: None
+    )
+    config = SimpleNamespace(
+        compilation_config=CompilationConfig(
+            pass_config=PassConfig(fi_allreduce_fusion_max_size_mb=explicit_mb)
+        ),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16, get_hidden_size=lambda: 5120
+        ),
+        device_config=SimpleNamespace(device="cpu"),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        speculative_config=None,
+    )
+
+    fusion_pass = fusion.AllReduceFusionPass(config)
+
+    assert fusion_pass.max_token_num == max_token_num
+    assert fusion_pass.is_applicable_for_range(Range(1, max_token_num))
+    assert not fusion_pass.is_applicable_for_range(Range(1, max_token_num + 1))
+
+
 class TestAllReduceRMSNormModel(torch.nn.Module):
     def __init__(
         self,

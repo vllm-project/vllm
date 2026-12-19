@@ -17,6 +17,7 @@ from vllm.compilation.passes.fusion.rms_quant_fusion import (
     _rms_input_weight_dtype_match,
 )
 from vllm.config import VllmConfig
+from vllm.config.compilation import fi_ar_backend_max_size
 from vllm.config.utils import Range
 from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.parallel_state import (
@@ -999,12 +1000,6 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
         self.max_token_num = min(
             self.max_token_num, config.scheduler_config.max_num_batched_tokens
         )
-        logger.debug_once(
-            f"Flashinfer max size: {max_size // (1024 * 1024)} MB,"
-            "Maximal number of tokens used by "
-            f"Flashinfer Allreduce Fusion: {self.max_token_num}",
-            scope="global",
-        )
 
         workspace_kwargs = dict(
             world_size=self.tp_size,
@@ -1014,15 +1009,34 @@ class AllReduceFusionPass(VllmPatternMatcherPass):
             dtype=self.model_dtype,
             group=self.group,
         )
-        if get_fi_ar_workspace(**workspace_kwargs) is None:
+        explicit = self.pass_config.fi_allreduce_fusion_max_size_mb is not None
+        workspace = get_fi_ar_workspace(
+            **workspace_kwargs, fusion_size_explicit=explicit
+        )
+        if workspace is None:
             logger.warning_once(
                 "Failed to initialize Flashinfer allreduce workspace. "
                 "Flashinfer allreduce-norm fusion will be disabled."
             )
             return
 
-        self.supports_quant_fusion = (
-            get_fi_ar_quant_workspace(**workspace_kwargs) is not None
+        quant_workspace = get_fi_ar_quant_workspace(
+            **workspace_kwargs, fusion_size_explicit=explicit
+        )
+        self.supports_quant_fusion = quant_workspace is not None
+        # A trtllm workspace (explicit, or the auto fallback when mnnvl has no
+        # multicast) is created for less; sizes above it run unfused.
+        if not explicit:
+            for ws in (workspace, quant_workspace):
+                cap = fi_ar_backend_max_size(self.tp_size, ws.backend) if ws else None
+                if cap is not None:
+                    bytes_per_token = self.workspace_hidden_dim * element_size
+                    self.max_token_num = min(self.max_token_num, cap // bytes_per_token)
+        logger.debug_once(
+            f"Flashinfer max size: {max_size // (1024 * 1024)} MB,"
+            "Maximal number of tokens used by "
+            f"Flashinfer Allreduce Fusion: {self.max_token_num}",
+            scope="global",
         )
         if not self.supports_quant_fusion:
             logger.warning_once(
