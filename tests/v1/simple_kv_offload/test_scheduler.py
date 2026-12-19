@@ -465,6 +465,27 @@ def test_connector_reports_configured_cache_source(
     assert connector.get_external_cache_hit_sources(None, 0) == {}
 
 
+@pytest.mark.parametrize("server_wide_set", [False, True])
+def test_connector_warns_only_on_conflicting_cpu_budgets(
+    caplog_vllm, server_wide_set: bool
+):
+    """A per-rank budget conflicts only with a server-wide budget that was set."""
+    vllm_config = _make_vllm_config()
+    extra_config = {"cpu_bytes_to_use_per_rank": _BYTES_PER_BLOCK * 4}
+    if server_wide_set:
+        # Disagrees with the per-rank budget at world size 1.
+        extra_config["cpu_bytes_to_use"] = _BYTES_PER_BLOCK * 8
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config = extra_config
+
+    with caplog_vllm.at_level(logging.WARNING):
+        SimpleCPUOffloadConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config(num_blocks=4)
+        )
+
+    assert ("Using per-rank value" in caplog_vllm.text) == server_wide_set
+
+
 @pytest.mark.parametrize("num_layers", [1, 2])
 @pytest.mark.parametrize("backend", ["cpu", "disk"])
 def test_connector_explicit_cpu_blocks_align_uneven_stages(
