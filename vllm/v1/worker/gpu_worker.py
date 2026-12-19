@@ -1952,7 +1952,7 @@ class Worker(WorkerBase):
             if is_draft:
                 self._set_draft_weight_update_target()
             if draft_model is not None:
-                # Load through the unquantized target head, as without
+                # Load through the unquantized source head, as without
                 # draft_lm_head_quantization; finish re-derives the copies.
                 share_source_lm_heads(draft_model)
             # Starting may already move weights; only a successful finish

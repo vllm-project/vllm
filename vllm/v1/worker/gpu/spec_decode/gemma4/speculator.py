@@ -10,6 +10,9 @@ with the target model via cross-model KV sharing.
 import torch.nn as nn
 
 from vllm.compilation.backends import set_model_tag
+from vllm.model_executor.layers.quantization.online.lm_head import (
+    quantized_lm_head_copy,
+)
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
@@ -65,6 +68,10 @@ class Gemma4Speculator(TargetDependentARSpeculator):
                 model_config=self.speculative_config.draft_model_config,
                 load_config=get_draft_load_config(draft_vllm_config),
             )
+        if (quant := self.speculative_config.draft_lm_head_quantization) is not None:
+            # Centroid heads are refused in Gemma4MTPSpeculatorConfig.
+            assert draft_model.masked_embedding is None
+            draft_model.lm_head = quantized_lm_head_copy(draft_model.lm_head, quant)
         self._share_target_kv_scales(draft_model)
         self._share_embeddings(draft_model, target_model)
         return draft_model

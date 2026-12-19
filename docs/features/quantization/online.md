@@ -346,9 +346,11 @@ vllm serve amd/Qwen3.6-35B-A3B-Quark-UINT4-G128 \
 
 `draft_lm_head` gives a speculative-decoding drafter that shares the target's
 lm_head (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark, with Model Runner V2) a
-quantized copy of it. The target keeps and verifies with its own head, so
+quantized copy of it. A Gemma 4 MTP assistant gets a quantized copy of its own
+tied lm_head instead; the E2B and E4B assistants, which score with centroids,
+reject it. The target keeps and verifies with its own head, so
 outputs are unchanged; only the acceptance length can move. It accepts the same
-values as `lm_head`, but copies an unquantized target lm_head, so it cannot be
+values as `lm_head`, but copies an unquantized lm_head, so it cannot be
 combined with `lm_head`:
 
 ```bash

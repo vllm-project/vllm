@@ -196,6 +196,8 @@ steps:
     - vllm/v1/metrics/spec_decode.py
     - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
+    - vllm/model_executor/layers/quantization/online/
+    - vllm/model_executor/models/gemma4_mtp.py
     - vllm/v1/attention/backends/
     - vllm/transformers_utils/configs/speculators/
     - tests/v1/e2e/spec_decode/
@@ -218,6 +220,7 @@ steps:
       - vllm/model_executor/model_loader/
       - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/model_executor/layers/
+      - vllm/model_executor/models/gemma4_mtp.py
       - vllm/transformers_utils/configs/speculators/
       - tests/v1/e2e/spec_decode/
       - vllm/platforms/rocm.py

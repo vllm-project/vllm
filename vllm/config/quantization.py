@@ -199,8 +199,8 @@ class QuantizationConfigArgs:
 
     draft_lm_head: QuantSpec | None = None
     """Spec for a speculative-decoding drafter's copy of the target lm_head it
-    shares; the target keeps its own head. Sets
-    `speculative_config.draft_lm_head_quantization`."""
+    shares, or of a Gemma 4 MTP assistant's own tied lm_head; the target keeps
+    its own head. Sets `speculative_config.draft_lm_head_quantization`."""
 
     ignore: list[str] = Field(default_factory=list)
     """Layers to skip quantization for. Online quantization also supports

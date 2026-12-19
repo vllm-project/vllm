@@ -74,9 +74,17 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   is a good default to start with.
 - If your model does not support MTP, use another method such as EAGLE or draft
   model speculation.
-- When the MTP head shares the target's unquantized lm_head (most MTP models),
+- When the MTP head scores with an unquantized lm_head, either the target's
+  shared head (most MTP models) or its own tied head (Gemma 4 assistants),
   `--quantization-config.draft_lm_head fp8_per_channel` (or `nvfp4_weight_only`)
   gives the drafter a quantized copy of that head without changing outputs. It
   helps most on bandwidth-bound GPUs with a large vocabulary; see
   [Quantizing the drafter's lm_head](../quantization/online.md#quantizing-the-drafters-lm_head)
   for its memory cost.
+- For Gemma 4, `draft_lm_head` works with the dense-head assistants (12B,
+  26B-A4B, 31B; the FP8 copy of their 262144 x 1024 head is 256 MiB) and is
+  rejected for the E2B and E4B assistants, which score with centroids
+  (`use_ordered_embeddings`). As with the other drafters, it disables direct
+  weight reload: target reloads fall back to layerwise, and
+  `VLLM_RELOAD_MODE=direct` and the `sharded_rdt` and `sharded_nixl`
+  weight-transfer backends are rejected.
