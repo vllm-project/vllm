@@ -173,6 +173,9 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
+| `cpu_memory_backend` | no | `default` | both | Host-memory backend for the shared CPU region. `default`/`shm` use ordinary 4 KiB pages; `thp` requests Linux transparent huge pages with `MADV_HUGEPAGE`; `hugetlbfs` backs the region with pre-reserved Linux HugeTLB pages. See [Transparent huge pages](#transparent-huge-pages-for-offloadingconnector) and [HugeTLB pages](#hugetlb-pages-for-offloadingconnector). |
+| `cpu_memory_path` | no | `/dev/shm` for shared mmap | both | Directory for shared mmap files. Required for `cpu_memory_backend="hugetlbfs"` and must be a writable hugetlbfs mount; optional for `shm` to relocate the shared files. |
+| `cpu_hugepage_block_size` | no | `2MB` | both | Expected hugetlbfs page size: `"2MB"` or `"1GB"`. The mapped file is rounded up to whole hugepages while the logical KV capacity is unchanged; the mount page size is validated when detectable. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
 | `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile) or `hipfile` (AMD hipFile). |
@@ -720,6 +723,85 @@ startup fails; there is no fallback to ordinary pages.
 Without this key, the caches use ordinary pages, and `THP_MEM_ALLOC_ENABLE=1`
 requests transparent huge pages. In both cases, the memory follows the worker's
 NUMA policy, for example from `--numa-bind`.
+
+## Transparent huge pages for `OffloadingConnector`
+
+The CPU primary tier of `CPUOffloadingSpec` and `TieringOffloadingSpec` uses a
+shared `/dev/shm` mapping. Set `cpu_memory_backend` to `"thp"` to request
+transparent huge pages for that mapping:
+
+```json
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_bytes_to_use": 10737418240,
+    "cpu_memory_backend": "thp"
+  }
+}
+```
+
+The opt-in path calls `madvise(MADV_HUGEPAGE)` on the 2 MiB-aligned interior of
+the mapping and clears an inherited `PR_SET_THP_DISABLE` before pre-faulting.
+It does not reserve a HugeTLB pool. This is Linux-only and works with the
+kernel's shmem THP mode `advise` or `always`; with `never`, the mapping stays on
+ordinary pages. Verify
+the result in `/proc/<pid>/smaps` with a non-zero `ShmemPmdMapped` and
+`THPeligible: 1`.
+
+THP changes the host page size, not the KV layout, so no model or connector
+changes are needed. It is opt-in because the benefit depends on the kernel,
+memory fragmentation, and workload: large shared mappings can show faster
+pre-faulting and host-to-device copies, while end-to-end TTFT can be dominated
+by queueing and is not guaranteed to improve. `default` and `shm` keep the
+existing 4 KiB behavior.
+
+## HugeTLB pages for `OffloadingConnector`
+
+The CPU primary tier of `CPUOffloadingSpec` and `TieringOffloadingSpec` can
+also use pre-reserved Linux HugeTLB pages. This is opt-in and uses the same
+`cpu_memory_backend` namespace as THP:
+
+```json
+{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "spec_name": "TieringOffloadingSpec",
+    "cpu_memory_backend": "hugetlbfs",
+    "cpu_memory_path": "/dev/hugepages/vllm",
+    "cpu_hugepage_block_size": "2MB",
+    "cpu_bytes_to_use": 10737418240
+  }
+}
+```
+
+Before starting vLLM, reserve enough hugepages and mount a writable hugetlbfs
+directory on the host. vLLM validates and maps the existing mount; it does not
+reserve hugepages or create the mount for you. For example:
+
+```bash
+sudo mkdir -p /dev/hugepages/vllm
+sudo mount -t hugetlbfs -o pagesize=2M none /dev/hugepages
+```
+
+Containers must mount the hugetlbfs directory and have a matching hugepage
+allowance (for example Kubernetes `hugepages-2Mi` or `hugepages-1Gi`). The
+configured `cpu_memory_path` must be the same path inside the container.
+
+The mapped region is rounded up to whole `cpu_hugepage_block_size` pages while
+the exposed KV capacity remains the logical `cpu_bytes_to_use` size. Startup
+fails with an actionable error if the path is missing or not writable, is not
+backed by hugetlbfs, the mount page size does not match
+`cpu_hugepage_block_size`, or the reserved pool is too small. There is no
+silent fallback to ordinary pages.
+
+Verify the mapping through the worker's `/proc/<pid>/smaps`: the offload file
+under `cpu_memory_path` should report a matching `KernelPageSize` and
+`Private_Hugetlb` or `Shared_Hugetlb` bytes. This backend is opt-in because it
+requires a pre-reserved pool and container permission; HugeTLB offers
+deterministic page size, while THP avoids pool management.
 
 ## Explicit pool sizing for `SimpleCPUOffloadConnector`
 
