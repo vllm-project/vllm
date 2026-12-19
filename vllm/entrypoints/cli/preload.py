@@ -5,8 +5,7 @@
 Launches one weight cache daemon per GPU; each daemon holds the
 post-quantized, TP-sharded weights of its rank in GPU memory and serves
 GPU IPC handles to vLLM engines over a Unix domain socket, so restarting
-engines can map the weights via zero-copy IPC instead of reloading from disk.
-The VMM backend uses CUDA/HIP VMM allocations on Linux:
+engines can map the weights via zero-copy IPC instead of reloading from disk:
 
     vllm preload --model /path/to/model --tensor-parallel-size 4
 
@@ -14,9 +13,10 @@ Engines then load from the daemons with:
 
     vllm serve /path/to/model --tensor-parallel-size 4 --load-format ipc_cache
 
-Tensor, expert and data parallelism are supported, including across nodes;
-see vllm/preload/daemon.py for the rank
-layout and rendezvous details.
+On Linux, `--weight-cache-backend vmm_ipc` shares the weights as CUDA/HIP VMM
+allocations. Tensor, pipeline, expert and data parallelism are supported,
+including across nodes; see vllm/preload/daemon.py for the rank layout and
+rendezvous details.
 
 A second replica's daemons can instead pull their weights from a loaded
 replica (`--weight-cache-seed`); see `docs/features/preload.md`.
