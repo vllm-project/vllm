@@ -78,11 +78,11 @@ class BaseKVCacheMethod(QuantizeMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if is_weights_pre_processed():
             # Scale buffers were exported with post-processed values; rebuild the
-            # host-side copies.
+            # host-side copies. Per-head scales reduce to their max.
             if hasattr(layer, "_k_scale"):
-                layer._k_scale_float = layer._k_scale.item()
-                layer._v_scale_float = layer._v_scale.item()
-                layer._q_scale_float = layer._q_scale.item()
+                layer._k_scale_float = layer._k_scale.max().item()
+                layer._v_scale_float = layer._v_scale.max().item()
+                layer._q_scale_float = layer._q_scale.max().item()
                 layer._k_scale_cpu = layer._k_scale.detach().to("cpu")
                 layer._v_scale_cpu = layer._v_scale.detach().to("cpu")
             return
