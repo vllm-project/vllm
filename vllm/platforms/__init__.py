@@ -246,6 +246,11 @@ def resolve_current_platform_cls_qualname() -> str:
         assert cpu_platform_cls_qualname is not None
         logger.debug("Explicitly selected CPU platform.")
         return cpu_platform_cls_qualname
+    if envs.VLLM_TARGET_DEVICE == "xpu":
+        xpu_platform_cls_qualname = xpu_platform_plugin()
+        assert xpu_platform_cls_qualname is not None
+        logger.debug("Explicitly selected XPU platform.")
+        return xpu_platform_cls_qualname
 
     platform_plugins = load_plugins_by_group(PLATFORM_PLUGINS_GROUP)
 
