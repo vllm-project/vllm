@@ -3150,6 +3150,51 @@ def test_redo_prompt_logprobs_recomputes_past_a_prefix_hit():
     assert out.num_scheduled_tokens[request.request_id] == request.num_tokens
 
 
+def test_redo_prompt_logprobs_keeps_prefix_hit_before_scoring_start():
+    """A suffix-only prompt-scoring redo may keep a prefix hit that stops at
+    prompt_logprob_start: rows before the first scored row are not requested,
+    and #60960 bounds local hits to that limit."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        max_num_batched_tokens=128,
+    )
+    normal = create_requests(num_requests=1, num_tokens=64, req_ids=["A"])[0]
+    scoring = create_requests(
+        num_requests=1,
+        num_tokens=64,
+        req_ids=["B"],
+        sampling_params=SamplingParams(
+            prompt_logprobs=1,
+            prompt_logprob_start=48,
+            skip_reading_prefix_cache=False,
+            max_tokens=16,
+        ),
+    )[0]
+    scheduler.add_request(normal)
+    scheduler.add_request(scoring)
+
+    first = scheduler.schedule()
+    # B reuses the prefix A just cached while both are scheduled together.
+    assert first.num_scheduled_tokens["B"] == 16
+
+    scheduler.reset_prefix_cache(reset_running_requests=True)
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=["A", "B"],
+            sampled_token_ids=[[], []],
+            logprobs=None,
+            prompt_logprobs_dict={"B": Mock()},
+            pooler_output=[],
+        ),
+    )
+    assert scoring.prompt_logprobs_dropped
+
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens["B"] == 16
+
+
 def test_reset_arms_redo_before_mid_prefill_output_returns():
     """The redo is armed at reset even if the dropped prefill had not yet
     produced a prompt-logprobs output. Otherwise an immediate resume could

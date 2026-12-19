@@ -1398,21 +1398,26 @@ class Scheduler(SchedulerInterface):
                         load_kv_async = False
 
                     # A request redoing dropped prompt logprobs must recompute
-                    # the whole prompt. Only rows covered by the new prefill are
-                    # written; a retained prefix hit leaves those rows
-                    # uninitialized (#61490). The marker stays set
-                    # until the prompt logprobs are produced, so a redo that is
-                    # itself preempted before producing them still recomputes
-                    # in full on its next resume.
+                    # every scored prompt row; a retained prefix hit past the
+                    # scoring start leaves those rows uninitialized (#61490).
+                    # Rows before prompt_logprob_start are never scored, and
+                    # the local hit is already bounded by
+                    # prefix_cache_hit_limit, so a hit inside that limit can
+                    # stay. The marker stays set until the prompt logprobs are
+                    # produced, so a redo that is itself preempted before
+                    # producing them still recomputes in full on its next
+                    # resume.
                     if request.prompt_logprobs_dropped and num_computed_tokens > 0:
-                        new_computed_blocks = (
-                            self.kv_cache_manager.empty_kv_cache_blocks
-                        )
-                        num_new_local_computed_tokens = 0
-                        num_external_computed_tokens = 0
-                        connector_prefix_cache_hits = 0
-                        num_computed_tokens = 0
-                        load_kv_async = False
+                        hit_limit = request.prefix_cache_hit_limit or 0
+                        if num_computed_tokens > hit_limit:
+                            new_computed_blocks = (
+                                self.kv_cache_manager.empty_kv_cache_blocks
+                            )
+                            num_new_local_computed_tokens = 0
+                            num_external_computed_tokens = 0
+                            connector_prefix_cache_hits = 0
+                            num_computed_tokens = 0
+                            load_kv_async = False
 
                     # Computed tokens after the replay rewind applied later by
                     # _mark_prefix_replay; must match its calculation.
