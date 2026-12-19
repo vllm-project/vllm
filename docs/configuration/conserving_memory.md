@@ -25,6 +25,8 @@ llm = LLM(model="ibm-granite/granite-3.1-8b-instruct", tensor_parallel_size=2)
 
     You can convert the model checkpoint to a sharded checkpoint using [examples/features/sharded_state/load_sharded_state_offline.py](../../examples/features/sharded_state/load_sharded_state_offline.py). The conversion process might take some time, but later you can load the sharded checkpoint much faster. The model loading time should remain constant regardless of the size of tensor parallelism.
 
+    Load the sharded checkpoint with the same tensor parallel size used to save it. The sharded state loader rejects weights whose shapes do not match the destination parameters.
+
 ## Quantization
 
 Quantized models take less memory at the cost of lower precision.
