@@ -32,9 +32,11 @@ from vllm.model_executor.models.transformers.multimodal import (
     MultiModalProcessingInfo,
     MultiModalProcessor,
 )
+from vllm.model_executor.models.transformers.packed_encoder import PackedEncoderMixin
 from vllm.model_executor.models.transformers.pooling import (
     EmbeddingMixin,
     SequenceClassificationMixin,
+    TokenClassificationMixin,
 )
 from vllm.model_executor.models.transformers.transcription import (
     TranscriptionMixin,
@@ -171,7 +173,7 @@ class TransformersMultiModalMoEForCausalLM(MoEMixin, MultiModalMixin, CausalMixi
 
 
 # Embedding models
-class TransformersEmbeddingModel(EmbeddingMixin, LegacyMixin): ...
+class TransformersEmbeddingModel(EmbeddingMixin, PackedEncoderMixin, LegacyMixin): ...
 
 
 class TransformersMoEEmbeddingModel(EmbeddingMixin, MoEMixin): ...
@@ -183,6 +185,12 @@ class TransformersMoEEmbeddingModel(EmbeddingMixin, MoEMixin): ...
     dummy_inputs=MultiModalDummyInputsBuilder,
 )
 class TransformersMultiModalEmbeddingModel(EmbeddingMixin, MultiModalMixin): ...
+
+
+# Token classification models
+class TransformersForTokenClassification(
+    TokenClassificationMixin, PackedEncoderMixin, LegacyMixin
+): ...
 
 
 # Sequence classification models
