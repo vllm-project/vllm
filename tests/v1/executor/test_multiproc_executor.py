@@ -545,3 +545,79 @@ def test_collective_rpc_poll_early_raise_vs_ft_drain(
         assert fut.done()
         with pytest.raises(RuntimeError, match="One or more workers failed"):
             fut.result()
+
+
+@pytest.mark.parametrize("case", ["cached_failure", "wait_cancel", "partial_cancel"])
+def test_collective_rpc_poll_completes_after_response_queue_shutdown(case):
+    """Cancellation respects rank order without blocking poll or masking errors."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
+    writers = [MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=4) for _ in range(2)]
+    readers = [
+        MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+        for writer in writers
+    ]
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            ready = [pool.submit(reader.wait_until_ready) for reader in readers]
+            for writer in writers:
+                writer.wait_until_ready()
+            for future in ready:
+                future.result(timeout=5)
+
+        executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+        executor.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+        )
+        executor.is_failed = False
+        executor.futures_queue = deque()
+        executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda req: None)
+        executor.response_mqs = readers
+        fut = executor.collective_rpc("rpc_fn", non_block=True)
+        call_id = executor._next_rpc_id
+
+        if case == "partial_cancel":
+            readers[1].shutdown()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    assert pool.submit(fut.poll).result(timeout=2) is False
+                    assert not fut.done()
+                finally:
+                    # Release a blocking poll even when the regression is present.
+                    readers[0].shutdown()
+            assert fut.poll() is True
+            with pytest.raises(RuntimeError, match="cancelled"):
+                fut.result()
+            return
+
+        if case == "cached_failure":
+            writers[0].enqueue(
+                (call_id, WorkerProc.ResponseStatus.FAILURE, "rank 0 root cause")
+            )
+        else:
+            writers[0].enqueue((call_id, WorkerProc.ResponseStatus.SUCCESS, "ok"))
+            assert fut.poll() is False
+
+        writers[1].enqueue(
+            (call_id - 1, WorkerProc.ResponseStatus.FAILURE, "stale failure")
+        )
+        executor.is_failed = True
+        for reader in readers:
+            reader.shutdown()
+
+        if case == "wait_cancel":
+            # Drain the stale reply before exercising an idle wait racing shutdown.
+            assert readers[1].dequeue(timeout=0)[0] == call_id - 1
+            fut.wait_briefly((), time.monotonic() + 1)
+        assert fut.poll() is True
+        assert fut.done()
+        assert not executor.futures_queue
+        expected = "rank 0 root cause" if case == "cached_failure" else "cancelled"
+        with pytest.raises(RuntimeError, match=expected):
+            fut.result()
+    finally:
+        for mq in readers + writers:
+            mq.shutdown()
