@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Configure, prepare weights for, and assemble Humming MoE kernels."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -400,14 +400,16 @@ def _prepare_and_transform_sublayer(
 ) -> "LayerConfig":
     """Prepare Humming configuration and transform one sublayer's tensors."""
     from vllm.utils.humming import (
-        prepare_and_transform_humming_tensors,
+        WeightScale2Type,
+        prepare_layer_config,
+        transform_humming_tensors,
     )
 
     source_tensors = _extract_sublayer_tensors(layer, sublayer_name)
     for name in ("input_scale", "input_scale_2"):
         if name != input_schema.static_tensor_scale_name:
             source_tensors.pop(name, None)
-    config, tensors = prepare_and_transform_humming_tensors(
+    config = prepare_layer_config(
         tensors=source_tensors,
         shape_n=shape_n,
         shape_k=shape_k,
@@ -420,6 +422,19 @@ def _prepare_and_transform_sublayer(
         torch_dtype=param_dtype,
         device=getattr(layer, f"{sublayer_name}_weight").device,
     )
+    # EPLB moves packed expert rows across ranks and reuses the first layer's
+    # transfer buffers. A shard-local E8M0 range must not select the row layout.
+    # BF16 represents the generated power-of-two channel factors exactly.
+    if (
+        layer.moe_config.moe_parallel_config.enable_eplb
+        and config.use_fused_e8m0_scale
+        and param_dtype == torch.bfloat16
+        and config.weight_scale_group_size_n <= 1
+        and "weight_scale_2" not in source_tensors
+        and config.weight_scale_2_type != WeightScale2Type.CHANNEL
+    ):
+        config = replace(config, weight_scale_2_type=WeightScale2Type.CHANNEL)
+    tensors = transform_humming_tensors(config, source_tensors)
     for name in ("input_scale", "input_scale_2"):
         if name in source_tensors:
             tensors[name] = source_tensors[name]
