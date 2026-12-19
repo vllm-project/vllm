@@ -24,6 +24,7 @@ from .linear import k_group_partials
 from .moe import _load_bias, _local_experts, _select_experts
 
 if TYPE_CHECKING:
+    from vllm.models.inkling2.nvidia.moe import ExpertsLoRA
     from vllm.utils.humming import HummingInputSchema
 
 # Row block size when no Humming tuning range covers the row count.
@@ -292,6 +293,7 @@ class HummingExperts:
         num_global_experts: int,
         gate_cap: float,
         up_cap: float,
+        lora: "ExpertsLoRA | None" = None,
     ) -> torch.Tensor:
         """bf16 `[T * topk, H]` down-projection rows of the local slots of
         `ids` (`select_experts`); the other rows are left unset."""
@@ -309,8 +311,22 @@ class HummingExperts:
         gate_up = self._gemm(
             "w13", x, rows, alignments[block_m["w13"]], topk, valid_rows
         )
+        if lora is not None:
+            sorted_ids, perm = ids.flatten().sort(stable=True)
+            bounds = torch.arange(
+                self.num_experts + 1, device=x.device, dtype=sorted_ids.dtype
+            )
+            offsets = torch.searchsorted(sorted_ids, bounds).to(torch.int32)
+            sorted_gate_up = gate_up[perm].contiguous()
+            lora.add_w13(sorted_gate_up, x, perm, offsets, topk)
+            gate_up.index_copy_(0, perm, sorted_gate_up)
         activated = swiglu(gate_up, weights, src2dst, gate_cap, up_cap)
         del gate_up
-        return self._gemm(
+        down = self._gemm(
             "w2", activated, rows, alignments[block_m["w2"]], 1, valid_rows
         )
+        if lora is not None:
+            sorted_down = down[perm].contiguous()
+            lora.add_w2(sorted_down, activated[perm].contiguous(), perm, offsets, topk)
+            down.index_copy_(0, perm, sorted_down)
+        return down

@@ -37,6 +37,84 @@ requires_hopper_or_blackwell = pytest.mark.skipif(
 )
 
 NUM_LAYERS = 2
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="Hopper Humming experts"
+)
+def test_humming_expert_lora_end_to_end(tmp_path):
+    """A real quantized model loads and applies an expert adapter."""
+    from safetensors.torch import save_file
+
+    from vllm.lora.request import LoRARequest
+
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text(
+        json.dumps(
+            {
+                "peft_type": "LORA",
+                "task_type": "CAUSAL_LM",
+                "r": 8,
+                "lora_alpha": 8,
+                "lora_dropout": 0.0,
+                "bias": "none",
+                "target_modules": ["w13_weight", "w2_weight"],
+            }
+        )
+    )
+    torch.manual_seed(42)
+    tensors = {}
+    for name, n, k, rank in (
+        ("w13_weight", 2304, 2304, 16),
+        ("w2_weight", 2304, 1152, 8),
+    ):
+        prefix = f"base_model.model.model.llm.layers.0.mlp.experts.{name}"
+        tensors[f"{prefix}.lora_A.weight"] = (
+            torch.randn(128, rank, k) * 0.02
+        ).bfloat16()
+        tensors[f"{prefix}.lora_B.weight"] = (
+            torch.randn(128, n, rank) * 0.02
+        ).bfloat16()
+    save_file(tensors, adapter / "adapter_model.safetensors")
+    llm = LLM(
+        model="thinkingmachines/Inkling-2-Mini",
+        enable_lora=True,
+        max_lora_rank=8,
+        max_model_len=256,
+        max_num_seqs=2,
+        max_num_batched_tokens=256,
+        gpu_memory_utilization=0.75,
+        skip_tokenizer_init=True,
+        tokenizer_mode="hf",
+        limit_mm_per_prompt={"image": 0},
+        compilation_config={"cudagraph_capture_sizes": [1, 2, 8, 16]},
+        kernel_config={"enable_flashinfer_autotune": False},
+    )
+    tokens = [10, 12, 15, 25, 42, 64, 98, 102]
+    prompt = [{"prompt_token_ids": tokens}]
+    params = SamplingParams(
+        max_tokens=1, temperature=0, prompt_logprobs=0, detokenize=False
+    )
+    base = llm.generate(prompt, params)[0]
+    adapted = llm.generate(
+        prompt, params, lora_request=LoRARequest("test", 1, str(adapter))
+    )[0]
+    assert base.prompt_logprobs and adapted.prompt_logprobs
+    differences = []
+    for i, token in enumerate(tokens[1:], start=1):
+        base_logprobs = base.prompt_logprobs[i]
+        adapted_logprobs = adapted.prompt_logprobs[i]
+        assert base_logprobs is not None and adapted_logprobs is not None
+        differences.append(
+            abs(base_logprobs[token].logprob - adapted_logprobs[token].logprob)
+        )
+    assert max(differences) > 1e-5
+    llm.llm_engine.engine_core.shutdown(timeout=60)
+    del llm
+    cleanup_dist_env_and_memory()
+
+
 TINY_CONFIG: dict[str, Any] = {
     "architectures": ["Inkling2ForConditionalGeneration"],
     "model_type": "inkling2",
