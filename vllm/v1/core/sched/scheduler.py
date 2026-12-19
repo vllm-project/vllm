@@ -2211,7 +2211,12 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
-        session.status = RequestStatus.WAITING
+        session.structured_output_request = update.structured_output_request
+        session.status = (
+            RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+            if session.use_structured_output
+            else RequestStatus.WAITING
+        )
         self._refresh_queued_workload(session)
 
         if self.collect_stats:
