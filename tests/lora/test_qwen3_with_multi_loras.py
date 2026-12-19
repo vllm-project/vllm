@@ -7,7 +7,7 @@
 
 import pytest
 
-from tests.utils import multi_gpu_test
+from tests.utils import create_new_process_for_each_test, multi_gpu_only
 from vllm import SamplingParams
 from vllm.exceptions import VLLMValidationError
 from vllm.lora.request import LoRARequest
@@ -52,7 +52,8 @@ def make_add_lora_request(name: str, path: str):
     )
 
 
-@multi_gpu_test(num_gpus=2)
+@multi_gpu_only(num_gpus=2)
+@create_new_process_for_each_test(method="spawn")
 def test_multi_loras_with_tp_sync(vllm_runner):
     with vllm_runner(
         MODEL_PATH,
@@ -197,8 +198,8 @@ def test_multiple_lora_requests(vllm_runner):
 def test_load_inplace_offline_reload(
     vllm_runner, qwen3_meowing_lora_files: str, qwen3_woofing_lora_files: str
 ) -> None:
-    """Test that load_inplace=True allows reloading LoRA adapters with the same ID
-    in offline mode (using LLM class directly).
+    """Offline, add_lora(load_inplace=True) reloads an adapter under the same
+    ID, and generation requests carrying load_inplace are rejected.
     """
     with vllm_runner(
         MODEL_PATH,
@@ -231,14 +232,20 @@ def test_load_inplace_offline_reload(
             f"Expected meowing output, got: {first_output}"
         )
 
-        # Reload with woofing LoRA (same ID, different weights, load_inplace=True)
+        # Same ID, different weights: reload through add_lora.
         woofing_request = LoRARequest(
             lora_name="test-adapter-woof",
-            lora_int_id=adapter_id,  # Same ID
-            lora_path=qwen3_woofing_lora_files,  # Different weights
-            load_inplace=True,  # Force reload
+            lora_int_id=adapter_id,
+            lora_path=qwen3_woofing_lora_files,
+            load_inplace=True,
         )
+        # Generation requests reject load_inplace instead of reloading the
+        # adapter from disk on every step.
+        with pytest.raises(VLLMValidationError, match="load_inplace"):
+            runner.llm.chat([messages], sampling_params, lora_request=woofing_request)
+        assert runner.llm.llm_engine.add_lora(woofing_request)
 
+        woofing_request.load_inplace = False
         outputs = runner.llm.chat(
             [messages], sampling_params, lora_request=woofing_request
         )

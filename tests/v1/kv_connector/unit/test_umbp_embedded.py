@@ -53,6 +53,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
     _MoriSchedulerHandle,
     _MoriWorkerHandle,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.umbp.scheduler import (
+    UMBPStoreConnectorScheduler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.worker import (
     UMBPStoreConnectorWorker,
 )
@@ -360,7 +363,8 @@ def test_bulk_load_falls_back_for_entire_mixed_batch(bulk_worker, special):
 @pytest.mark.parametrize(
     ("options", "error"),
     [
-        ({"dram_low_watermark": 0.9, "dram_high_watermark": 0.7}, "must not"),
+        ({"dram_low_watermark": 0.9, "dram_high_watermark": 0.7}, "must be below"),
+        ({"dram_low_watermark": 0.8, "dram_high_watermark": 0.8}, "must be below"),
         ({"dram_use_hugepages": 1}, "boolean"),
         ({"dram_numa_node": -2}, ">= -1"),
         ({"dram_hugepage_size": 0}, "positive integer"),
@@ -415,7 +419,9 @@ def test_mori_client_is_created_only_for_worker(monkeypatch, socket_dir):
         "mori.cpp",
         SimpleNamespace(
             UMBPClient=create_client,
-            UMBPConfig=lambda: SimpleNamespace(dram=SimpleNamespace()),
+            UMBPConfig=lambda: SimpleNamespace(
+                dram=SimpleNamespace(high_watermark=0.9, low_watermark=0.7)
+            ),
         ),
     )
     worker = runtime.create_worker_handle("worker-only", topology, layout)
@@ -424,6 +430,21 @@ def test_mori_client_is_created_only_for_worker(monkeypatch, socket_dir):
         assert configs[0].dram.capacity_bytes == 1024
     finally:
         worker.close()
+
+
+@pytest.mark.skipif(not mori_has_umbp(), reason="MORI was built without UMBP")
+def test_high_watermark_alone_below_mori_default_low_is_rejected():
+    """MORI keeps eviction off unless low < high, counting its own defaults."""
+    runtime = EmbeddedRuntime.from_config(
+        UMBPRuntimeConfig(
+            "embedded",
+            {"capacity_bytes": 1 << 20, "dram_high_watermark": 0.6},
+        )
+    )
+    topology = RankTopology()
+    layout = KVLayoutPlanner.from_kv_cache_config(_kv_cache_config()).describe(topology)
+    with pytest.raises(ValueError, match="must be below"):
+        runtime.create_worker_handle("watermark", topology, layout)
 
 
 def test_runtime_config_resolves_total_embedded_capacity_per_rank():
@@ -559,6 +580,65 @@ def test_mori_scheduler_routes_lookup_and_clear_to_all_ranks(socket_dir, close_r
             False,
         ]
     finally:
+        for server in servers:
+            server.close()
+
+
+def test_two_phase_lookup_stays_within_each_data_parallel_replica(socket_dir):
+    """With DP2 x TP2 each replica asks only its own ranks, in both phases, and
+    finds only what its own pools hold."""
+
+    class _Pool:
+        def __init__(self, keys):
+            self.keys = set(keys)
+            self.queries = []
+
+        def batch_exists(self, keys):
+            self.queries.append(list(keys))
+            return [key in self.keys for key in keys]
+
+    namespace = "dp-two-phase"
+    topology = RankTopology(tp_size=2)
+    codec = BlockIdentityCodec(UMBPNamespace(namespace))
+    objects = [
+        codec.keys_for_topology(block_hash, topology, (0,))
+        for block_hash in (b"a", b"b", b"c")
+    ]
+    (a0, a1), (b0, b1), (c0, c1) = objects
+    # Replica 0 holds a on both ranks and b on its first; replica 1 holds c on
+    # both ranks and b on its second.
+    pools = {0: (_Pool([a0, b0]), _Pool([a1])), 1: (_Pool([c0]), _Pool([c1, b1]))}
+    schedulers = {}
+    servers = []
+    try:
+        for dp_index, rank_pools in pools.items():
+            vllm_config = _vllm_config(
+                {"mode": "embedded", "lookup_dir": socket_dir},
+                tensor_parallel_size=2,
+                world_size=2,
+                data_parallel_size=2,
+                data_parallel_index=dp_index,
+            )
+            runtime = EmbeddedRuntime.from_config(
+                UMBPRuntimeConfig.from_vllm(vllm_config)
+            )
+            handle = runtime.create_scheduler_handle(namespace, topology, None)
+            assert isinstance(handle, _MoriSchedulerHandle)
+            for rank, pool in zip(topology.all_namespaces(), rank_pools, strict=True):
+                server = _MoriLookupServer(handle._paths[rank], pool)
+                server.start()
+                servers.append(server)
+            schedulers[dp_index] = UMBPStoreConnectorScheduler(
+                vllm_config, _kv_cache_config(), handle, codec, topology
+            )
+
+        assert schedulers[0]._lookup_all_ranks(objects) == [True] * 3 + [False] * 3
+        assert schedulers[1]._lookup_all_ranks(objects) == [False] * 4 + [True] * 2
+        assert [pool.queries for pool in pools[0]] == [[[a0, b0, c0]], [[a1, b1]]]
+        assert [pool.queries for pool in pools[1]] == [[[a0, b0, c0]], [[c1]]]
+    finally:
+        for scheduler in schedulers.values():
+            scheduler.close()
         for server in servers:
             server.close()
 
@@ -897,8 +977,11 @@ def test_object_evicted_after_lookup_follows_failure_policy(
     worker.shutdown()
 
 
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
 @pytest.mark.parametrize("load_fails", [False, True])
-def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fails):
+def test_synchronous_load_blocks_skip_zeroing(
+    monkeypatch, socket_dir, load_fails, policy
+):
     """New blocks are zeroed on the forward stream, which a transfer is not
     ordered behind. Blocks a synchronous load fills must skip that zeroing, and
     blocks a failed load left unfilled must be zeroed when they are reused."""
@@ -907,13 +990,15 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
     (group,) = kv_cache_config.kv_cache_groups
     spec = group.kv_cache_specs["layer2"]
     assert isinstance(spec, AttentionSpec)
-    # Mixed precision makes core zero new blocks.
+    # Mixed precision makes planning require zeroing new blocks.
     mixed_specs = {
         "layer1": group.kv_cache_specs["layer1"],
         "layer2": replace(spec, dtype=torch.bfloat16),
     }
     kv_cache_config = replace(
-        kv_cache_config, kv_cache_groups=[replace(group, kv_cache_specs=mixed_specs)]
+        kv_cache_config,
+        kv_cache_groups=[replace(group, kv_cache_specs=mixed_specs)],
+        needs_kv_cache_zeroing=True,
     )
     vllm_config = create_vllm_config(
         kv_connector="UMBPStoreConnector",
@@ -923,7 +1008,7 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
             "lookup_dir": socket_dir,
             "load_async": False,
         },
-        kv_load_failure_policy="fail",
+        kv_load_failure_policy=policy,
     )
     scheduler = create_scheduler(
         vllm_config,
@@ -959,8 +1044,9 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
     assert output.new_block_ids_to_zero == block_ids[3:]
 
     if load_fails:
-        assert request.status == RequestStatus.FINISHED_ERROR
-        scheduler.add_request(create_request(num_tokens=num_tokens, max_tokens=1))
+        if policy == "fail":
+            assert request.status == RequestStatus.FINISHED_ERROR
+            scheduler.add_request(create_request(num_tokens=num_tokens, max_tokens=1))
         reused = _engine_step(scheduler, worker)
         (reused_ids,) = reused.scheduled_new_reqs[0].block_ids
         assert set(loaded) <= set(reused_ids)
@@ -969,3 +1055,32 @@ def test_synchronous_load_blocks_skip_zeroing(monkeypatch, socket_dir, load_fail
         assert reused.new_block_ids_to_zero == reused_ids
     _run_to_completion(scheduler, worker)
     worker.shutdown()
+
+
+def test_coalesce_load_layout_merges_runs_that_touch_for_every_block():
+    from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime.embedded import (
+        _coalesce_load_layout,
+    )
+
+    # Block-outer: three layers' pages sit back to back inside a 300-byte block.
+    assert _coalesce_load_layout(
+        [1000, 1100, 1200], [300, 300, 300], [100, 100, 100], [0, 100, 200], [1000] * 3
+    ) == ([1000], [300], [300], [0])
+    # Layer-outer: other blocks separate the pages of consecutive layers.
+    assert _coalesce_load_layout(
+        [1000, 9000, 17000], [100, 100, 100], [100, 100, 100], [0, 100, 200], [1000] * 3
+    ) == ([1000, 9000, 17000], [100, 100, 100], [100, 100, 100], [0, 100, 200])
+    # Adjacent bases but different strides only touch for block 0.
+    assert _coalesce_load_layout(
+        [0, 100], [200, 400], [100, 100], [0, 100], [0, 0]
+    ) == (
+        [0, 100],
+        [200, 400],
+        [100, 100],
+        [0, 100],
+    )
+    # Runs that touch but belong to different registered storages stay apart.
+    assert _coalesce_load_layout(
+        [0, 100], [200, 200], [100, 100], [0, 100], [0, 100]
+    ) == ([0, 100], [200, 200], [100, 100], [0, 100])
+    assert _coalesce_load_layout([], [], [], [], []) == ([], [], [], [])
