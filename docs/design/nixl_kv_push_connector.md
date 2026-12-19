@@ -171,6 +171,7 @@ Fields in the dict:
 | ``decode_host``      | D      | D's NIXL side-channel host                                             |
 | ``decode_port``      | D      | D's NIXL side-channel port                                             |
 | ``decode_tp_size``   | D      | D's tensor-parallel size                                               |
+| ``decode_tp_rank``   | D      | destination rank when a PP producer fans out to a larger TP group      |
 | ``local_block_ids``  | D      | per-group lists of D's *logical* block ids (preallocated)              |
 | ``remote_engine_id`` | D      | P's engine id (for the existing P-side handshake)                      |
 | ``remote_host``      | D      | P's NIXL side-channel host                                             |
@@ -275,6 +276,24 @@ mode requires the same DCP size on P and D, so shards pair rank to rank.
 Packed PP push
 requires MLA caches and equal P/D block sizes. MLA pages are replicated
 across TP ranks, so producer TP1 to consumer TP2 is supported.
+
+### Push from pipeline stages to a larger TP group
+
+For example, with non-MLA attention-only hybrid caches, P at PP4/TP1
+and D at PP1/TP8, each P stage waits for eight distinct D ranks to
+register the same transfer and block lists. Each stage writes only its own
+layers, slicing the contiguous KV heads in `LBHNC` for each D rank.
+A fully cached stage sends a completion notification without a WRITE.
+D waits for all contributing stages before using the blocks.
+
+With concurrent dispatch, D may register before P finishes prefill.
+A complete registration waits for P's blocks, even if prefill takes longer
+than `kv_lease_duration`. The producer block lease starts when P finishes.
+Incomplete rank sets and duplicate suppression records expire separately.
+
+Use matching connector versions on both sides. A missing rank prevents the
+stage from writing. The registration watchdog reports the timeout but cannot
+make destination blocks safe to reuse while another stage may still be writing.
 
 ### Pull from pipeline stages
 

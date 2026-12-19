@@ -24,7 +24,7 @@ import logging
 import queue
 import threading
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from concurrent.futures import Future
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
@@ -436,6 +436,8 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_kv_checksums = {}
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
+        w._rank_registrations = OrderedDict()
+        w._kv_lease_duration = 30
         w._reg_send_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
@@ -626,6 +628,80 @@ class TestPushWriterRegSend:
 
 
 class TestPushWriterMatching:
+    @staticmethod
+    def _send_push_reg(worker: _StubWriterWorker, payload: dict[str, Any]) -> None:
+        worker._handle_push_reg_notif(
+            PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(payload)
+        )
+
+    def test_pp_rejects_mixed_and_duplicate_registrations(self):
+        producer = _layer_routing_worker([["a"]], {"a": 0})
+        producer._handle_finished_blocks("p", ([1],), "xfer-0")
+        reg = _registration_data("d", decode_tp_size=2)
+
+        def send(rank, **extra):
+            self._send_push_reg(producer, dict(reg, decode_tp_rank=rank, **extra))
+
+        send(0, decode_tp_size=1 << 63)
+        send(0)
+        send(2)
+        send(0, decode_tp_size=1, decode_engine_id="other")
+        send(1, decode_engine_id="other")
+        send(1, request_id="retry")
+        send(1, local_block_ids=[[888]])
+        assert not producer.start_push_calls
+        send(1)
+        assert len(producer.start_push_calls) == 1
+        send(0)
+        send(1)
+        assert not producer._pending_d_registrations
+        assert len(producer.start_push_calls) == 1
+
+    @pytest.mark.parametrize("retry", [False, True])
+    def test_pp_completed_registration_waits_for_slow_prefill(self, retry):
+        producer = _layer_routing_worker([["a"]], {"a": 0})
+
+        def register(request_id):
+            reg = _registration_data(request_id, decode_tp_size=2)
+            for rank in range(2):
+                self._send_push_reg(producer, dict(reg, decode_tp_rank=rank))
+
+        register("d")
+        with patch.object(time, "perf_counter", return_value=time.perf_counter() + 31):
+            if retry:
+                register("other")
+            producer._handle_finished_blocks("p", ([1],), "xfer-0")
+        [(_, _, matched)] = producer.start_push_calls
+        assert matched["request_id"] == "d"
+        assert not producer._pending_d_registrations
+
+    def test_expiry_discards_partial_pp_registration(self):
+        producer = _layer_routing_worker([["a"]], {"a": 0})
+        producer._handle_finished_blocks("p-req", ([1],), "xfer-0")
+        reg = _registration_data("d-req", decode_tp_size=8)
+        self._send_push_reg(producer, reg)
+        assert not producer.start_push_calls
+        self._send_push_reg(producer, dict(reg, decode_tp_rank=2))
+        assert producer._rank_registrations["xfer-0"].ranks == {2}
+        producer._evict_finished_inbox.put("p-req")
+        producer.nixl_wrapper = MagicMock()
+        producer.nixl_wrapper.get_new_notifs.side_effect = lambda: (
+            producer._push_writer_stop.set() or {}
+        )
+        producer._push_writer_wake.set()
+        producer._push_writer_loop()
+        for rank in range(8):
+            self._send_push_reg(producer, dict(reg, decode_tp_rank=rank))
+        assert not producer._pending_d_registrations
+        assert producer._rank_registrations["xfer-0"].payload is None
+        with patch.object(time, "perf_counter", return_value=time.perf_counter() + 31):
+            self._send_push_reg(
+                producer, dict(reg, transfer_id="xfer-1", decode_tp_rank=7)
+            )
+        assert "xfer-0" not in producer._rank_registrations
+        assert not producer._push_finished_blocks
+        assert not producer.start_push_calls
+
     def test_handle_push_reg_matches_existing_finished_blocks(self):
         """PUSH_REG arrives second (P finished first): match + fire."""
         w = _StubWriterWorker.fresh()
@@ -1786,7 +1862,7 @@ class TestPushPipelineParallel:
         class _StopAfterSlice(RuntimeError):
             pass
 
-        w.transfer_topo = MagicMock()
+        w.transfer_topo = MagicMock(tp_size=1)
         w.transfer_topo.register_remote_engine.side_effect = _StopAfterSlice()
 
         meta = NixlAgentMetadata(
@@ -2046,16 +2122,27 @@ def _layer_routing_worker(
     region_layers: list[list[str]],
     group_by_layer: dict[str, int],
     pp_size: int = 2,
+    block_size: int = 16,
 ) -> _StubWriterWorker:
     worker = _StubWriterWorker.fresh()
     worker.pp_size = pp_size
     worker.dcp_size = 1
-    worker.block_size = 16
+    worker.block_size = block_size
+    worker.use_mla = False
     worker._has_mamba = False
     worker._is_hma_required = True
     worker.kv_cache_config = MagicMock(transfer_group_index_by_layer=group_by_layer)
     worker._group_spec_types = (AttentionSpec,) * (max(group_by_layer.values()) + 1)
-    worker.transfer_topo = MagicMock()
+    worker.transfer_topo = TransferTopology(
+        tp_rank=0,
+        tp_size=1,
+        block_size=worker.block_size,
+        engine_id=worker.engine_id,
+        is_mla=False,
+        is_mamba=False,
+        total_num_kv_heads=8,
+        attn_backends=[],
+    )
     worker.region_group_ids = [group_by_layer[layers[0]] for layers in region_layers]
     worker.block_len_per_layer = [128] * len(region_layers)
     worker._set_region_layers(region_layers)
@@ -2269,40 +2356,23 @@ def test_push_requires_equal_dcp():
 
 
 @pytest.mark.parametrize(
-    ("local_block_size", "remote_block_size", "remote_tp_size", "error"),
-    [
-        (32, 16, 1, "identical P/D block sizes"),
-        (16, 32, 1, "identical P/D block sizes"),
-        (16, 16, 2, "decode TP greater"),
-    ],
+    ("local_block_size", "remote_block_size"), [(32, 16), (16, 32)]
 )
 def test_layer_handshake_rejects_unsupported_geometry(
-    local_block_size: int, remote_block_size: int, remote_tp_size: int, error: str
+    local_block_size: int, remote_block_size: int
 ):
     """Reject unsupported peers without registering agents or transfer state."""
     metadata = _agent_metadata([["a"]], [0xA000], [128])
     metadata.block_size = remote_block_size
-    worker = _layer_routing_worker([["a"]], {"a": 0})
-    worker.block_size = local_block_size
+    worker = _layer_routing_worker([["a"]], {"a": 0}, block_size=local_block_size)
     worker.block_len_per_layer = [128]
-    worker.use_mla = False
     worker.nixl_wrapper = MagicMock()
     worker.kv_caches_base_addr = defaultdict(dict)
     worker.dst_num_blocks = {}
     worker.source_ranks = {}
-    worker.transfer_topo = TransferTopology(
-        tp_rank=0,
-        tp_size=1,
-        block_size=local_block_size,
-        engine_id=worker.engine_id,
-        is_mla=False,
-        is_mamba=False,
-        total_num_kv_heads=8,
-        attn_backends=[],
-    )
 
-    with pytest.raises(NotImplementedError, match=error):
-        worker.add_remote_agent(metadata, remote_tp_size=remote_tp_size)
+    with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
+        worker.add_remote_agent(metadata, remote_tp_size=1)
     worker.nixl_wrapper.add_remote_agent.assert_not_called()
     worker.nixl_wrapper.prep_xfer_dlist.assert_not_called()
     assert not worker.source_ranks

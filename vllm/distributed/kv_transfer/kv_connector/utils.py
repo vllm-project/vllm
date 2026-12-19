@@ -924,11 +924,11 @@ class TransferTopology:
         """Whether the local engine's KV cache is replicated."""
         return self.is_mla or self.tp_size > self.total_num_kv_heads
 
-    def handshake_target_ranks(
+    def handshake_target_groups(
         self, remote_tp_size: int, remote_dcp_size: int = 1
-    ) -> list[int]:
-        """The remote TP ranks this rank handshakes with: those holding some
-        of what it holds. Pure math on the TP and DCP sizes of the two
+    ) -> range:
+        """Remote DCP groups this rank handshakes with. Without remote DCP,
+        each group is one TP rank. Pure math on the TP and DCP sizes of the two
         sides; the remote engine need not be registered yet.
 
         DCP: a DCP rank holds every `dcp_size`-th block of a request from
@@ -958,10 +958,16 @@ class TransferTopology:
             f"Local tensor parallel size {self.tp_size} and remote tensor "
             f"parallel size {remote_tp_size} are not divisible by one another."
         )
-        dcp_groups = range(
+        return range(
             place * num_dcp_groups // num_places,
             cdiv((place + 1) * num_dcp_groups, num_places),
         )
+
+    def handshake_target_ranks(
+        self, remote_tp_size: int, remote_dcp_size: int = 1
+    ) -> list[int]:
+        """Remote TP ranks that share KV blocks with this rank."""
+        dcp_groups = self.handshake_target_groups(remote_tp_size, remote_dcp_size)
         return [
             rank
             for dcp_group in dcp_groups
