@@ -51,6 +51,7 @@ class BatchDescriptor:
     (like fused_moe_lora) whose grid size depends on num_active_loras
     to be properly captured.
     """
+    prefill_only: bool = False
 
 
 def _compute_sp_num_tokens(
@@ -212,6 +213,12 @@ def get_forward_context() -> ForwardContext:
 
 def is_forward_context_available() -> bool:
     return _forward_context is not None
+
+
+def is_prefill_only() -> bool:
+    """Read the activation policy inside an opaque op, before graph replay."""
+    desc = _forward_context.batch_descriptor if _forward_context else None
+    return desc is not None and desc.prefill_only
 
 
 def in_piecewise_cudagraph() -> bool:

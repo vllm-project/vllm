@@ -43,6 +43,8 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     match for the current hardware.
     """
 
+    disagg_quant = False
+
     def prepare_input(
         self,
         layer: torch.nn.Module,
