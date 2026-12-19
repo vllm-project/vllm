@@ -8,7 +8,10 @@ https://arxiv.org/abs/2310.18547
 
 import torch
 
-from vllm.lora.ops.triton_ops.fp8_kernel_utils import do_expand_kernel_fp8
+from vllm.lora.ops.triton_ops.fp8_kernel_utils import (
+    do_expand_kernel_fp8,
+    torch_dtype_to_triton,
+)
 from vllm.lora.ops.triton_ops.utils import (
     _get_lora_b_ptr,
     get_lora_op_configs,
@@ -87,6 +90,7 @@ def _lora_expand_kernel_fp8(
     USE_GDC: tl.constexpr,
     use_fp8_w8a8: tl.constexpr,
     per_channel_quant: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     """FP8-compatible expand kernel wrapper."""
@@ -164,6 +168,7 @@ def _lora_expand_kernel_fp8(
         USE_GDC,
         use_fp8_w8a8,
         per_channel_quant,
+        WEIGHT_DTYPE,
     )
 
 
@@ -234,6 +239,11 @@ def _lora_expand_fp8(
         assert inputs.dtype in [torch.float16, torch.bfloat16, torch.float32]
         for weight in lora_b_weights:
             assert weight.dtype in [torch.float16, torch.bfloat16]
+    weight_dtype = lora_b_weights[0].dtype
+    assert all(w.dtype == weight_dtype for w in lora_b_weights), (
+        "All LoRA weight slices must have the same dtype."
+    )
+    weight_triton_dtype = torch_dtype_to_triton(weight_dtype)
     assert inputs.size(0) == len(lora_b_weights)
     assert output_tensor.is_contiguous()
 
@@ -356,6 +366,7 @@ def _lora_expand_fp8(
         use_gdc,
         use_fp8_w8a8=use_fp8_w8a8,
         per_channel_quant=per_channel_quant,
+        WEIGHT_DTYPE=weight_triton_dtype,
         num_warps=NUM_WARPS,
         num_ctas=NUM_CTAS,
         num_stages=NUM_STAGES,

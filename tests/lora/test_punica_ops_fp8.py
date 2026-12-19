@@ -958,3 +958,58 @@ def test_lora_expand_fp8(
         group_k=group_k,
         group_n=group_n,
     )
+
+
+@pytest.mark.parametrize("op", ["shrink", "expand"])
+@pytest.mark.parametrize(
+    "dtype,out_dtype",
+    [
+        (torch.float8_e5m2, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32),
+        (torch.float16, torch.float16),
+    ],
+)
+@pytest.mark.parametrize("nslices", [1, 2, 3])
+@pytest.mark.parametrize("device", DEVICES)
+def test_lora_fp8_multislice_weight_dtype(
+    op: str, dtype: torch.dtype, out_dtype: torch.dtype, nslices: int, device: str
+):
+    """Multi-slice kernels must read weights with their own dtype (#75787)."""
+    quantized = dtype == torch.float8_e5m2
+    if quantized and current_platform.is_fp8_fnuz():
+        pytest.skip("float8_e5m2 is not supported on FNUZ platforms")
+
+    torch.set_default_device(device)
+    M, K, N = 16, 64, 32
+    lora_meta = LoRAKernelMeta.make(max_loras=1, max_num_tokens=M, device=device)
+    lora_meta.prepare_tensors(torch.zeros(M, dtype=torch.long))
+    args = lora_meta.meta_args(token_nums=M, specialize_active_lora=False)
+
+    # Small integers are exact in every dtype, so the result must be exact too.
+    weights = [torch.full((1, N, K), s + 1.0, dtype=dtype) for s in range(nslices)]
+    b_scale = [torch.full((1,), s + 1.0) for s in range(nslices)] if quantized else None
+    a_scale = torch.ones(1) if quantized else None
+    kwargs = {"a_scale": a_scale, "use_fp8_w8a8": quantized}
+
+    with _dict_lock:
+        _LORA_A_PTR_DICT.clear()
+        _LORA_B_PTR_DICT.clear()
+        _SHRINK_LORA_SCALE_PTR_DICT.clear()
+        _EXPAND_LORA_SCALE_PTR_DICT.clear()
+        if op == "shrink":
+            inputs = torch.ones(M, K, dtype=dtype)
+            out = torch.zeros(nslices, M, N, dtype=out_dtype)
+            triton_ops.lora_shrink_fp8(
+                inputs, weights, out, *args, 1.0, b_scale or [], **kwargs
+            )
+            slices = out.unbind(0)
+        else:
+            inputs = torch.ones(nslices, M, K, dtype=dtype)
+            out = torch.zeros(M, N * nslices, dtype=out_dtype)
+            triton_ops.lora_expand_fp8(inputs, weights, out, *args, b_scale, **kwargs)
+            slices = out.split(N, dim=1)
+
+    for s, actual in enumerate(slices, 1):
+        expected = torch.full_like(actual, K * s * (s if quantized else 1))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

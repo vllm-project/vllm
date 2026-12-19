@@ -2,7 +2,28 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Utilities for Punica kernel construction."""
 
+import torch
+
 from vllm.triton_utils import tl, triton
+
+
+def torch_dtype_to_triton(dtype: torch.dtype):
+    """Map a PyTorch tensor dtype to the corresponding Triton dtype."""
+    if dtype == torch.float8_e4m3fn:
+        return tl.float8e4nv
+    if dtype == torch.float8_e5m2:
+        return tl.float8e5
+    if dtype == torch.bfloat16:
+        return tl.bfloat16
+    if dtype == torch.float16:
+        return tl.float16
+    if dtype == torch.float32:
+        return tl.float32
+    if hasattr(torch, "float8_e4m3fnuz") and dtype == torch.float8_e4m3fnuz:
+        return tl.float8e4b8
+    if hasattr(torch, "float8_e5m2fnuz") and dtype == torch.float8_e5m2fnuz:
+        return tl.float8e5b16
+    raise ValueError(f"Unsupported LoRA weight dtype: {dtype}")
 
 
 @triton.jit
@@ -233,6 +254,7 @@ def do_shrink_kernel_fp8(
     USE_GDC: tl.constexpr,
     use_fp8_w8a8: tl.constexpr,
     per_channel_quant: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     """Given an array of integers that identifies the rows of A, ram,
@@ -245,18 +267,13 @@ def do_shrink_kernel_fp8(
         cur_lora_ptr = lora_ptr
         cur_b_scale_ptr = b_scale_ptr
     else:
-        cur_lora_ptr = (
-            tl.load(lora_ptr + slice_id).to(tl.pointer_type(tl.float8e4nv))
-            if b_scale_ptr is not None
-            else tl.load(lora_ptr + slice_id).to(
-                tl.pointer_type(input_ptr.dtype.element_ty)
+        cur_lora_ptr = tl.load(lora_ptr + slice_id).to(tl.pointer_type(WEIGHT_DTYPE))
+        if use_fp8_w8a8:
+            cur_b_scale_ptr = tl.load(b_scale_ptr + slice_id).to(
+                tl.pointer_type(tl.float32)
             )
-        )
-        cur_b_scale_ptr = (
-            tl.load(b_scale_ptr + slice_id).to(tl.pointer_type(tl.float32))
-            if b_scale_ptr is not None
-            else b_scale_ptr
-        )
+        else:
+            cur_b_scale_ptr = b_scale_ptr
 
     # Identify the column indices of B to process.
     offset_n = tl.arange(0, BLOCK_N) + pid_n * BLOCK_N
@@ -426,6 +443,7 @@ def do_expand_kernel_fp8(
     USE_GDC: tl.constexpr,
     use_fp8_w8a8: tl.constexpr,
     per_channel_quant: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr,
 ):
     """FP8-compatible expand kernel for LoRA.
     Given an array of integers that identifies the rows of A, ram,
@@ -464,17 +482,12 @@ def do_expand_kernel_fp8(
             cur_b_scale_ptr = b_scale_ptr  # May be None for non-quantized
     else:
         cur_input_ptr = input_ptr + slice_id * input_d0_stride
+        cur_lora_ptr = tl.load(lora_ptr + slice_id).to(tl.pointer_type(WEIGHT_DTYPE))
         if use_fp8_w8a8:
-            cur_lora_ptr = tl.load(lora_ptr + slice_id).to(
-                tl.pointer_type(tl.float8e4nv)
-            )
             cur_b_scale_ptr = tl.load(b_scale_ptr + slice_id).to(
                 tl.pointer_type(tl.float32)
             )
         else:
-            cur_lora_ptr = tl.load(lora_ptr + slice_id).to(
-                tl.pointer_type(out_ptr.dtype.element_ty)
-            )
             cur_b_scale_ptr = (
                 tl.load(b_scale_ptr + slice_id).to(tl.pointer_type(tl.float32))
                 if b_scale_ptr is not None

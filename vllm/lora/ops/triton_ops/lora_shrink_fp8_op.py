@@ -8,7 +8,10 @@ https://arxiv.org/abs/2310.18547
 
 import torch
 
-from vllm.lora.ops.triton_ops.fp8_kernel_utils import do_shrink_kernel_fp8
+from vllm.lora.ops.triton_ops.fp8_kernel_utils import (
+    do_shrink_kernel_fp8,
+    torch_dtype_to_triton,
+)
 from vllm.lora.ops.triton_ops.utils import _get_lora_a_ptr, get_lora_op_configs
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
@@ -122,6 +125,7 @@ def _lora_shrink_kernel_fp8(
     USE_GDC: tl.constexpr,  ## should always be false in shrink kernel
     use_fp8_w8a8: tl.constexpr,
     per_channel_quant: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     cta_n_num = tl.cdiv(N, BLOCK_N)
@@ -213,6 +217,7 @@ def _lora_shrink_kernel_fp8(
         USE_GDC,
         use_fp8_w8a8,
         per_channel_quant,
+        WEIGHT_DTYPE,
         launch_pdl,
     )
 
@@ -262,6 +267,11 @@ def _lora_shrink_fp8(
         # None of the inputs require LoRA.
         return
 
+    weight_dtype = lora_a_weights[0].dtype
+    assert all(w.dtype == weight_dtype for w in lora_a_weights), (
+        "All LoRA weight slices must have the same dtype."
+    )
+    weight_triton_dtype = torch_dtype_to_triton(weight_dtype)
     assert inputs.size(1) == lora_a_weights[0].size(-1)
     assert inputs.is_contiguous()
     assert output_tensor.is_contiguous()
@@ -383,6 +393,7 @@ def _lora_shrink_fp8(
         use_gdc,
         use_fp8_w8a8,
         per_channel_quant,
+        weight_triton_dtype,
         use_gdc,
         num_warps=NUM_WARPS,
         num_ctas=NUM_CTAS,
