@@ -26,7 +26,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
     indexer = None
     # First owner per cache dtype and HiSparse mode:
     # `--kv-cache-dtype-skip-layers` can mix KV cache dtypes.
-    owners: dict[tuple[bool, object, bool], torch.nn.Module] = {}
+    owners: dict[tuple[bool, object, bool, bool], torch.nn.Module] = {}
     for layer in worker.get_model().modules():
         if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
             indexer = layer
@@ -34,6 +34,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
             key = (
                 layer.impl.is_nvfp4,
                 layer.kv_cache_torch_dtype,
+                getattr(layer, "kv_cache_dtype", "") == "fp8_per_token_head",
                 layer.index_group is not None,
             )
             owners.setdefault(key, layer)
@@ -166,12 +167,14 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
         )
         attention_cache = owner.kv_cache if hot_cache is None else hot_cache
         assert attention_cache.numel()
+        per_token_head = getattr(owner, "kv_cache_dtype", "") == "fp8_per_token_head"
         attention_profiles = warmup_qsa_sparse_paged_attention(
             attention_cache,
             owner_table,
             num_query_heads=owner.num_heads,
             block_topk=block_topk,
             compress_ratio=indexer.compress_ratio,
+            per_token_head=per_token_head,
             out_dtype=out_dtype,
             max_num_reqs=runner.max_num_reqs,
             max_num_batched_tokens=runner.max_num_tokens,
@@ -191,6 +194,7 @@ def qwen4_exp_qsa_triton_warmup(worker: "Worker") -> None:
                 block_topk=block_topk,
                 compress_ratio=indexer.compress_ratio,
                 physical_indices=True,
+                per_token_head=per_token_head,
                 out_dtype=out_dtype,
                 max_num_reqs=runner.max_num_reqs,
                 max_num_batched_tokens=runner.max_num_tokens,

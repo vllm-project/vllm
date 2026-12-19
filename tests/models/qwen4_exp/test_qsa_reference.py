@@ -1770,6 +1770,7 @@ def test_qsa_sparse_attention_warmup_covers_different_cache_pools(fp8: bool) -> 
         num_query_heads=24,
         block_topk=8,
         compress_ratio=4,
+        out_dtype=torch.bfloat16,
     )
 
     def fail_compile(**kwargs):
@@ -3276,10 +3277,14 @@ def test_native_qsa_routing(monkeypatch) -> None:
     ):
         _set_native(monkeypatch, cap)
         assert attention(fp16, fp16, fp16) is native
+        # FP16 Q over an FP8 cache (no FP8 MMA on SM75/SM80/SM86).
+        assert attention(fp16, fp8, fp16) is native
+        assert attention(fp16, u8, fp16) is native
         assert attention(fp8, u8, fp16) is native
         assert indexer(fp16) is native
         # BF16 requires major 8, and major 8/9 keep their default BF16 route.
         assert not attention(bf16, bf16, bf16)
+        assert not attention(bf16, fp8, bf16)
         assert indexer(bf16) is (native and cap is not None and cap[0] >= 8)
         assert attention(fp8, u8, bf16) is (native and cap is not None and cap[0] >= 8)
 
@@ -3288,8 +3293,9 @@ def test_native_qsa_routing(monkeypatch) -> None:
         (fp16, fp16, fp16, 0, 256),
         (fp16, fp16, fp16, 17, 256),
         (fp16, fp16, fp16, 4, 128),
-        (fp16, fp8, fp16, 4, 256),
-        (bf16, fp8, bf16, 4, 256),
+        (fp16, bf16, fp16, 4, 256),
+        (fp16, fp8, bf16, 4, 256),
+        (bf16, fp8, fp16, 4, 256),
         (fp8, fp16, fp16, 4, 256),
         (torch.float32, fp16, fp16, 4, 256),
     ):
@@ -3307,6 +3313,618 @@ def test_native_qsa_routing(monkeypatch) -> None:
     _set_native(monkeypatch, (9, 0), feature=False)
     assert not attention(fp16, fp16, fp16)
     assert not indexer(fp16)
+
+
+def test_qsa_q_dtype_does_not_follow_fp8_cache_without_fp8_hardware(
+    monkeypatch,
+) -> None:
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+
+    class FakePlatform:
+        def __init__(self, supports_fp8: bool) -> None:
+            self._supports_fp8 = supports_fp8
+
+        def supports_fp8(self) -> bool:
+            return self._supports_fp8
+
+    for supports_fp8 in (False, True):
+        monkeypatch.setattr(qsa_layer, "current_platform", FakePlatform(supports_fp8))
+        fp8_q = torch.float8_e4m3fn if supports_fp8 else torch.float16
+        assert qsa_layer._qsa_q_dtype(torch.float16, fp8_cache=True) == fp8_q
+        assert qsa_layer._qsa_q_dtype(torch.bfloat16, fp8_cache=True) == (
+            torch.float8_e4m3fn if supports_fp8 else torch.bfloat16
+        )
+        assert qsa_layer._qsa_q_dtype(torch.float16, fp8_cache=False) == torch.float16
+        assert qsa_layer._qsa_q_dtype(torch.bfloat16, fp8_cache=False) == torch.bfloat16
+
+
+def _set_pth_native(monkeypatch, cap=(7, 5), *, signature=True, feature=True):
+    _set_native(monkeypatch, cap, feature=feature)
+    monkeypatch.setattr(qsa_native, "_flashinfer_qsa_pth_signature", lambda: signature)
+
+
+def test_native_qsa_pth_routing(monkeypatch) -> None:
+    fp16, bf16, fp8 = torch.float16, torch.bfloat16, torch.float8_e4m3fn
+
+    def routed(q, kv, out):
+        return qsa_native.native_qsa_attention_routed(
+            q, kv, out, group_size=4, head_dim=256, per_token_head=True
+        )
+
+    _set_pth_native(monkeypatch, (7, 5))
+    assert routed(fp16, fp8, fp16)
+    assert not routed(bf16, fp8, bf16)
+    assert not routed(fp8, fp8, fp16)
+    assert not routed(fp16, fp16, fp16)
+    assert not routed(fp16, fp8, bf16)
+    # Per-token-head caches bypass the default major 8/9 BF16 preference.
+    _set_pth_native(monkeypatch, (8, 0))
+    assert routed(bf16, fp8, bf16)
+    _set_pth_native(monkeypatch, (9, 0))
+    assert routed(fp16, fp8, fp16)
+    for cap, signature, feature in (
+        ((7, 4), True, True),
+        ((10, 0), True, True),
+        ((9, 0), False, True),
+        ((9, 0), True, False),
+    ):
+        _set_pth_native(monkeypatch, cap, signature=signature, feature=feature)
+        assert not routed(fp16, fp8, fp16)
+
+
+def test_qsa_pth_sparse_attention_and_warmup(monkeypatch) -> None:
+    _set_pth_native(monkeypatch, (7, 5))
+    native_calls = []
+
+    def fake_native(*args, **kwargs):
+        native_calls.append((args, kwargs))
+        return args[8]
+
+    monkeypatch.setattr(qsa_ops, "_qsa_sparse_paged_attention_native", fake_native)
+    monkeypatch.setattr(qsa_ops, "warmup_native_qsa", lambda: None)
+    rows, heads, kv_heads, head_dim, page_size = 2, 8, 1, 256, 16
+    q = torch.zeros(rows, heads, head_dim, dtype=torch.float16)
+    gate = torch.zeros_like(q)
+    out = torch.zeros_like(q)
+    k_cache = torch.zeros(4, page_size, kv_heads, head_dim, dtype=torch.float8_e4m3fn)
+    v_cache = torch.zeros_like(k_cache)
+    k_sf = torch.ones(4, page_size, kv_heads, dtype=torch.float32)
+    v_sf = torch.ones_like(k_sf)
+    indices = torch.zeros(rows, 4, dtype=torch.int32)
+    table = torch.zeros(2, 2, dtype=torch.int32)
+    token_to_req = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.zeros(rows, dtype=torch.int64)
+    base = dict(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        indices=indices,
+        block_table=table,
+        token_to_req=token_to_req,
+        use_prefill_config=False,
+        out=out,
+        output_gate=gate,
+        positions=positions,
+        compress_ratio=4,
+        k_sf=k_sf,
+        v_sf=v_sf,
+    )
+
+    def call(**overrides):
+        return qsa_ops.qsa_sparse_paged_attention(**{**base, **overrides})
+
+    assert call() is out
+    args, kwargs = native_calls[-1]
+    assert args[0] is q and args[1] is k_cache and args[8] is out
+    assert args[10] == pytest.approx(head_dim**-0.5)
+    assert args[11] == 1.0
+    assert set(kwargs) == {"k_sf", "v_sf"}
+    assert kwargs["k_sf"] is k_sf and kwargs["v_sf"] is v_sf
+    for overrides, match in (
+        ({"v_sf": None}, "both k_sf and v_sf"),
+        ({"valid_counts": torch.zeros(rows, dtype=torch.int32)}, "valid_counts"),
+        ({"positions": None}, "positions"),
+        ({"k_scale": 2.0}, "inline scales"),
+        ({"k_sf": k_sf.to(torch.float16)}, "float32"),
+        (
+            {
+                "k_cache": k_cache.to(torch.float16),
+                "v_cache": k_cache.to(torch.float16),
+            },
+            "float8_e4m3fn",
+        ),
+    ):
+        with pytest.raises(ValueError, match=match):
+            call(**overrides)
+    with pytest.raises(ValueError, match="FP16/BF16 Q"):
+        call(q=q.to(torch.float8_e4m3fn))
+    for cap, signature in (((10, 0), True), ((7, 5), False)):
+        _set_pth_native(monkeypatch, cap, signature=signature)
+        with pytest.raises(NotImplementedError, match="FlashInfer native QSA"):
+            call()
+    _set_pth_native(monkeypatch, (7, 5))
+    bf16 = tuple(t.to(torch.bfloat16) for t in (q, gate, out))
+    with pytest.raises(NotImplementedError, match="FlashInfer native QSA"):
+        call(q=bf16[0], output_gate=bf16[1], out=bf16[2])
+
+    native_calls.clear()
+    cache = torch.zeros(2, 1, page_size, 2 * (head_dim + 16), dtype=torch.uint8)
+    profiles = qsa_ops.warmup_qsa_sparse_paged_attention(
+        cache,
+        torch.zeros(1, 2, dtype=torch.int32),
+        num_query_heads=heads,
+        block_topk=8,
+        compress_ratio=4,
+        per_token_head=True,
+        out_dtype=torch.float16,
+        max_num_reqs=2,
+        max_num_batched_tokens=4,
+        decode_query_len=1,
+    )
+    assert profiles == ()
+    assert len(native_calls) == 3
+    for args, kwargs in native_calls:
+        assert args[0].shape[1:] == (heads, head_dim)
+        assert args[0].dtype == args[8].dtype == torch.float16
+        assert kwargs["k_sf"].shape == (2, page_size, 1)
+        assert kwargs["v_sf"].dtype == torch.float32
+        assert set(kwargs) == {"k_sf", "v_sf"}
+    with pytest.raises(ValueError, match="physical indices"):
+        qsa_ops.warmup_qsa_sparse_paged_attention(
+            cache,
+            torch.zeros(1, 2, dtype=torch.int32),
+            num_query_heads=heads,
+            block_topk=8,
+            compress_ratio=4,
+            physical_indices=True,
+            per_token_head=True,
+            out_dtype=torch.float16,
+        )
+
+
+def test_fp8_per_token_head_cache_layout_and_backend() -> None:
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+
+    heads, page, head_dim = 2, 16, 256
+    slot_bytes = head_dim + 16
+    raw = torch.zeros(2, heads, page, 2 * slot_bytes, dtype=torch.uint8)
+    key_slot, value_slot, k_sf, v_sf = qsa_ops.fp8_per_token_head_cache_views(
+        raw, head_dim
+    )
+    assert key_slot.shape == value_slot.shape == (2, page, heads, slot_bytes)
+    assert k_sf.shape == v_sf.shape == (2, page, heads)
+    assert k_sf.dtype == v_sf.dtype == torch.float32
+    assert not k_sf.is_contiguous()
+    block, token, head = 1, 3, 1
+    k_sf[block, token, head] = 2.5
+    v_sf[block, token, head] = 0.25
+    assert raw[block, head, token, head_dim : head_dim + 4].view(
+        torch.float32
+    ).item() == pytest.approx(2.5)
+    v_scale = raw[
+        block, head, token, slot_bytes + head_dim : slot_bytes + head_dim + 4
+    ].view(torch.float32)
+    assert v_scale.item() == pytest.approx(0.25)
+    key_slot[block, token, head, head_dim + 4 :] = 0xAB
+    assert (raw[block, head, token, head_dim + 4 : slot_bytes] == 0xAB).all()
+    with pytest.raises(ValueError, match="invalid layout"):
+        qsa_ops.fp8_per_token_head_cache_views(raw[..., :-1], head_dim)
+
+    spec = AttentionSpec(
+        block_size=page,
+        num_kv_heads=heads,
+        head_size=head_dim,
+        dtype=torch.uint8,
+        kv_quant_mode=qsa_layer.KVQuantMode.FP8_PER_TOKEN_HEAD,
+    )
+    assert qsa_layer.Qwen4ExpQSABackend.supports_per_head_quant_scales()
+    custom = qsa_layer.Qwen4ExpQSABackend.customize_spec(spec)
+    assert custom.state_content_bytes == 2 * slot_bytes
+    assert custom.page_size_bytes == page * heads * 2 * slot_bytes
+    owner = SimpleNamespace(
+        num_kv_heads=heads,
+        head_dim=head_dim,
+        kv_cache_torch_dtype=torch.uint8,
+        kv_cache_dtype="fp8_per_token_head",
+        indexer=SimpleNamespace(output_width=64),
+        impl=SimpleNamespace(cache_head_size=slot_bytes, is_nvfp4=False, is_pth=True),
+    )
+    layer_cfg = qsa_layer.Qwen4ExpQSAAttention.get_kv_cache_config(
+        owner, SimpleNamespace(cache_config=SimpleNamespace(block_size=page))
+    )
+    assert isinstance(layer_cfg.spec, AttentionSpec)
+    assert layer_cfg.spec.state_content_bytes == 2 * slot_bytes
+    assert layer_cfg.spec.page_size_bytes == page * heads * 2 * slot_bytes
+
+    impl = qsa_layer.Qwen4ExpQSAImpl(
+        8, head_dim, head_dim**-0.5, 1, "fp8_per_token_head"
+    )
+    assert impl.is_pth and impl.cache_head_size == slot_bytes
+    cache_rows = torch.zeros(2, page, 2 * slot_bytes, dtype=torch.uint8)
+    assert impl.kv_view(cache_rows).shape == (2, 1, page, 2 * slot_bytes)
+    with pytest.raises(NotImplementedError, match="head_dim=256"):
+        qsa_layer.Qwen4ExpQSAImpl(8, 128, 128**-0.5, 1, "fp8_per_token_head")
+    with pytest.raises(NotImplementedError, match="HiSparse"):
+        qsa_layer.Qwen4ExpQSAImpl(
+            8, head_dim, head_dim**-0.5, 1, "fp8_per_token_head", index_group=object()
+        )
+
+
+def test_fp8_per_token_head_impl_update_and_attend(monkeypatch) -> None:
+    import flashinfer
+
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+
+    heads, kv_heads, page, head_dim = 8, 2, 16, 256
+    slot_bytes = head_dim + 16
+    impl = qsa_layer.Qwen4ExpQSAImpl(
+        heads, head_dim, head_dim**-0.5, kv_heads, "fp8_per_token_head"
+    )
+    raw = torch.full((2, kv_heads, page, 2 * slot_bytes), 0xA5, dtype=torch.uint8)
+    key = torch.zeros(3, kv_heads, head_dim, dtype=torch.float16)
+    value = torch.zeros_like(key)
+    slots = torch.tensor([0, 1, 17], dtype=torch.int64)
+    writer_calls = []
+    monkeypatch.setattr(
+        flashinfer,
+        "fp8_token_head_quantize_append_paged_kv_cache_with_slot_mapping",
+        lambda *args, **kwargs: writer_calls.append((args, kwargs)),
+    )
+    impl.do_kv_cache_update(None, key, value, raw, slots)
+    assert len(writer_calls) == 1
+    args, kwargs = writer_calls[0]
+    assert args[0] is key and args[1] is value and args[2] is slots
+    key_slot, value_slot = args[3]
+    k_sf, v_sf = args[4]
+    assert key_slot.shape == value_slot.shape == (2, page, kv_heads, slot_bytes)
+    assert key_slot.dtype == value_slot.dtype == torch.uint8
+    assert k_sf.shape == v_sf.shape == (2, page, kv_heads)
+    assert k_sf.dtype == v_sf.dtype == torch.float32
+    assert key_slot.data_ptr() == raw.data_ptr()
+    assert value_slot.data_ptr() == raw.data_ptr() + slot_bytes
+    assert k_sf.data_ptr() == raw.data_ptr() + head_dim
+    assert v_sf.data_ptr() == raw.data_ptr() + slot_bytes + head_dim
+    assert kwargs == {"kv_layout": "NHD", "kv_data_type": "e4m3"}
+
+    attend_calls = []
+    monkeypatch.setattr(
+        qsa_ops,
+        "qsa_sparse_paged_attention",
+        lambda *args, **kwargs: attend_calls.append((args, kwargs)),
+    )
+    layer = SimpleNamespace(
+        q_dtype=torch.float16, indexer=SimpleNamespace(compress_ratio=4)
+    )
+    q = torch.zeros(2, heads, head_dim, dtype=torch.float16)
+    gate = torch.zeros_like(q)
+    out = torch.zeros_like(q)
+    indices = torch.zeros(2, 4, dtype=torch.int32)
+    table = torch.zeros(2, 2, dtype=torch.int32)
+    token_to_req = torch.zeros(2, dtype=torch.int32)
+    positions = torch.zeros(2, dtype=torch.int64)
+    impl.attend(
+        layer, q, raw, indices, table, token_to_req, False, out, gate, positions
+    )
+    assert len(attend_calls) == 1
+    args, kwargs = attend_calls[0]
+    assert args[0] is q and args[1].dtype == args[2].dtype == torch.float8_e4m3fn
+    assert args[1].shape == args[2].shape == (2, page, kv_heads, head_dim)
+    assert args[7] is out
+    assert kwargs["output_gate"] is gate and kwargs["positions"] is positions
+    assert kwargs["compress_ratio"] == 4
+    assert kwargs["k_sf"].shape == kwargs["v_sf"].shape == (2, page, kv_heads)
+    assert "k_scale" not in kwargs and "v_scale" not in kwargs
+    with pytest.raises(NotImplementedError, match="HiSparse"):
+        impl.attend(
+            layer,
+            q,
+            raw,
+            indices,
+            table,
+            token_to_req,
+            False,
+            out,
+            gate,
+            positions,
+            valid_counts=torch.zeros(2, dtype=torch.int32),
+        )
+    with pytest.raises(NotImplementedError, match="FP16/BF16 Q"):
+        impl.attend(
+            layer,
+            q.to(torch.float8_e4m3fn),
+            raw,
+            indices,
+            table,
+            token_to_req,
+            False,
+            out,
+            gate,
+            positions,
+        )
+
+
+def test_qsa_indexer_uses_model_dtype_for_index_cache(monkeypatch) -> None:
+    from vllm.models.qwen4_exp.nvidia import qsa_indexer as qsa_indexer_mod
+
+    class StubLayer(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    captured = {}
+
+    def make_cache(tag):
+        def build(*args, **kwargs):
+            captured[tag] = kwargs
+            return StubLayer()
+
+        return build
+
+    monkeypatch.setattr(qsa_indexer_mod, "ReplicatedLinear", make_cache("linear"))
+    monkeypatch.setattr(qsa_indexer_mod, "GemmaRMSNorm", make_cache("norm"))
+    monkeypatch.setattr(qsa_indexer_mod, "QSARawKeyCache", make_cache("raw"))
+    monkeypatch.setattr(
+        qsa_indexer_mod, "QSACompressedKeyCache", make_cache("compressed")
+    )
+    config = SimpleNamespace(
+        hidden_size=256,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        rms_norm_eps=1e-6,
+    )
+    for dtype in (torch.float16, torch.bfloat16):
+        captured.clear()
+        cache_config = SimpleNamespace(
+            cache_dtype="fp8_per_token_head", kv_cache_dtype_skip_layers=[]
+        )
+        vllm_config = SimpleNamespace(
+            cache_config=cache_config,
+            model_config=SimpleNamespace(dtype=dtype, uses_mrope=False),
+            kernel_config=SimpleNamespace(sparse_indexer_topk_backend="persistent"),
+            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+            attention_config=SimpleNamespace(
+                resolve_indexer_kv_dtype=lambda default: default
+            ),
+        )
+        indexer = qsa_indexer_mod.QSAIndexer(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            rotary_emb=SimpleNamespace(rotary_dim=64, is_neox_style=False),
+            prefix="model.layers.0.self_attn.indexer",
+        )
+        assert indexer.indexer_dtype == dtype
+        assert captured["raw"]["dtype"] == dtype
+        assert captured["compressed"]["dtype"] == dtype
+
+
+@requires_qsa_kernels
+@pytest.mark.parametrize("q_dtype", [torch.float16, torch.bfloat16])
+def test_qsa_fp8_per_token_head_writer_and_native_attention(q_dtype) -> None:
+    """Inline pth layout writes and reads through native FlashInfer QSA."""
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+
+    raw_cap = current_platform.get_device_capability()
+    if raw_cap is None:
+        pytest.skip("Native QSA FP8 per-token-head requires SM75-SM90")
+    cap = (raw_cap[0], raw_cap[1])
+    if not ((7, 5) <= cap < (10, 0)):
+        pytest.skip("Native QSA FP8 per-token-head requires SM75-SM90")
+    if q_dtype == torch.bfloat16 and cap[0] < 8:
+        pytest.skip("Native BF16 requires SM80+")
+    if not qsa_native._flashinfer_qsa_pth_signature():
+        pytest.skip("FlashInfer native QSA per-token-head support is unavailable")
+
+    device = torch.device("cuda")
+    num_blocks, page_size, kv_heads, q_heads = 4, 16, 2, 8
+    head_dim, slot_bytes = 256, 272
+    raw = torch.full(
+        (num_blocks, kv_heads, page_size, 2 * slot_bytes),
+        0xA5,
+        dtype=torch.uint8,
+        device=device,
+    )
+    total = num_blocks * page_size
+    amplitudes = torch.linspace(0.25, 3.0, total, device=device).view(-1, 1, 1)
+    key = (torch.randn(total, kv_heads, head_dim, device=device) * amplitudes).to(
+        q_dtype
+    )
+    value = (
+        torch.randn(total, kv_heads, head_dim, device=device) * amplitudes.flip(0)
+    ).to(q_dtype)
+    slots = torch.arange(total, dtype=torch.int32, device=device)
+    slots[-1] = -1
+    impl = qsa_layer.Qwen4ExpQSAImpl(
+        q_heads, head_dim, head_dim**-0.5, kv_heads, "fp8_per_token_head"
+    )
+    impl.do_kv_cache_update(None, key, value, raw, slots)
+    torch.accelerator.synchronize()
+    key_slot, value_slot, k_sf, v_sf = qsa_ops.fp8_per_token_head_cache_views(
+        raw, head_dim
+    )
+    assert (key_slot[..., head_dim + 4 :] == 0xA5).all()
+    assert (value_slot[..., head_dim + 4 :] == 0xA5).all()
+    assert (raw[-1, :, -1] == 0xA5).all()
+    k_deq = key_slot[..., :head_dim].view(torch.float8_e4m3fn).float() * k_sf.unsqueeze(
+        -1
+    )
+    v_deq = value_slot[..., :head_dim].view(
+        torch.float8_e4m3fn
+    ).float() * v_sf.unsqueeze(-1)
+    written = torch.ones(total, dtype=torch.bool, device=device)
+    written[-1] = False
+    assert (k_sf.reshape(total, kv_heads)[written] > 0).all()
+    torch.testing.assert_close(
+        k_deq.reshape(total, kv_heads, head_dim)[written],
+        key[written].float(),
+        rtol=0.08,
+        atol=0.02,
+    )
+    torch.testing.assert_close(
+        v_deq.reshape(total, kv_heads, head_dim)[written],
+        value[written].float(),
+        rtol=0.08,
+        atol=0.02,
+    )
+
+    rows = 4
+    block_indices = torch.tensor(
+        [
+            [0, 1, 2, 3, 4, 5, 6, -1],
+            [0, 1, 2, 3, 4, 5, 6, -1],
+            [0, 1, 2, 3, 4, 5, -1, -1],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    positions = torch.tensor([30, 29, 27, 31], dtype=torch.int64, device=device)
+    table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32, device=device)
+    token_to_req = torch.tensor([0, 1, 1, 0], dtype=torch.int32, device=device)
+    logical = qsa_hisparse.expand_qsa_logical_indices(block_indices, positions, 4)[
+        :, :-1
+    ]
+    q = torch.randn(rows, q_heads, head_dim, device=device).to(q_dtype)
+    gate = torch.randn(rows, q_heads, head_dim, device=device).to(q_dtype)
+    out = torch.empty_like(q)
+    actual = qsa_ops.qsa_sparse_paged_attention(
+        q,
+        key_slot[..., :head_dim].view(torch.float8_e4m3fn),
+        value_slot[..., :head_dim].view(torch.float8_e4m3fn),
+        block_indices,
+        table,
+        token_to_req,
+        False,
+        out,
+        output_gate=gate,
+        positions=positions,
+        compress_ratio=4,
+        k_sf=k_sf,
+        v_sf=v_sf,
+    )
+    assert actual is out
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        k_deq,
+        v_deq,
+        logical,
+        table,
+        token_to_req,
+        head_dim**-0.5,
+        out_dtype=q_dtype,
+    )
+    expected = (expected.float() * torch.sigmoid(gate.float())).to(q_dtype)
+    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+    profiles = qsa_ops.warmup_qsa_sparse_paged_attention(
+        raw,
+        table,
+        num_query_heads=q_heads,
+        block_topk=8,
+        compress_ratio=4,
+        per_token_head=True,
+        out_dtype=q_dtype,
+        max_num_reqs=2,
+        max_num_batched_tokens=4,
+        decode_query_len=1,
+    )
+    assert profiles == ()
+
+
+@requires_qsa_kernels
+def test_qsa_fp8_cache_keeps_activation_dtype_q_without_fp8_hardware() -> None:
+    """On hardware without FP8 MMA, Q stays FP16 over an FP8 KV cache."""
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+
+    cap = current_platform.get_device_capability()
+    if cap is None or tuple(cap) < (7, 5):
+        pytest.skip("QSA requires SM75 or newer")
+    if current_platform.supports_fp8():
+        pytest.skip("FP8-capable hardware keeps FP8 Q with the FP8 cache")
+    if not qsa_native.has_flashinfer_qsa_native():
+        pytest.skip("FlashInfer native QSA is unavailable")
+
+    device = torch.device("cuda")
+    torch.manual_seed(5)
+    q_heads, kv_heads, head_dim, page_size, num_blocks = 8, 2, 256, 16, 4
+    k_scale, v_scale = 0.5, 2.0
+    q = torch.randn(4, q_heads, head_dim, device=device, dtype=torch.float16)
+    gate = torch.randn_like(q)
+    out = torch.empty_like(q)
+    k_fp8 = (
+        torch.randn(num_blocks, page_size, kv_heads, head_dim, device=device) / k_scale
+    ).to(torch.float8_e4m3fn)
+    v_fp8 = (
+        torch.randn(num_blocks, page_size, kv_heads, head_dim, device=device) / v_scale
+    ).to(torch.float8_e4m3fn)
+    # Engine cache layout: [blocks, kv_heads, page_size, 2 * head_dim].
+    kv_cache = torch.cat(
+        [k_fp8.view(torch.uint8), v_fp8.view(torch.uint8)], dim=-1
+    ).transpose(1, 2)
+    block_indices = torch.tensor(
+        [
+            [0, 1, 2, 3, 4, 5, 6, -1],
+            [0, 1, 2, 3, 4, 5, 6, -1],
+            [0, 1, 2, 3, 4, 5, -1, -1],
+            [0, 1, 2, 3, 4, 5, 6, 7],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    positions = torch.tensor([30, 29, 27, 31], dtype=torch.int64, device=device)
+    table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32, device=device)
+    token_to_req = torch.tensor([0, 1, 1, 0], dtype=torch.int32, device=device)
+    logical = qsa_hisparse.expand_qsa_logical_indices(block_indices, positions, 4)[
+        :, :-1
+    ]
+    layer = SimpleNamespace(
+        q_dtype=torch.float16,
+        _k_scale_float=k_scale,
+        _v_scale_float=v_scale,
+        indexer=SimpleNamespace(compress_ratio=4),
+    )
+    impl = qsa_layer.Qwen4ExpQSAImpl(q_heads, head_dim, head_dim**-0.5, kv_heads, "fp8")
+    impl.attend(
+        layer,
+        q,
+        kv_cache,
+        block_indices,
+        table,
+        token_to_req,
+        False,
+        out,
+        gate,
+        positions,
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        k_fp8,
+        v_fp8,
+        logical,
+        table,
+        token_to_req,
+        head_dim**-0.5,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        out_dtype=torch.float16,
+    )
+    expected = (expected.float() * torch.sigmoid(gate.float())).to(torch.float16)
+    torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
+
+    profiles = qsa_ops.warmup_qsa_sparse_paged_attention(
+        kv_cache,
+        table,
+        num_query_heads=q_heads,
+        block_topk=8,
+        compress_ratio=4,
+        out_dtype=torch.float16,
+        max_num_reqs=2,
+        max_num_batched_tokens=4,
+        decode_query_len=1,
+    )
+    assert profiles == ()
 
 
 def _indexer_logits_reference(

@@ -49,6 +49,22 @@ def _has_small_shared_memory(device_index: int) -> bool:
     return get_max_shared_memory_bytes(device_index) <= _SMALL_SHARED_MEMORY_BYTES
 
 
+@functools.cache
+def _flashinfer_qsa_pth_signature() -> bool:
+    """Whether FlashInfer's public QSA entry accepts per-token-head scales."""
+    try:
+        import inspect
+
+        from flashinfer import qsa_sparse_paged_attention
+    except Exception:
+        return False
+    try:
+        params = inspect.signature(qsa_sparse_paged_attention).parameters
+    except (TypeError, ValueError):
+        return False
+    return "k_sf" in params and "v_sf" in params
+
+
 def has_small_shared_memory() -> bool:
     """Whether the current CUDA device has the 64 KiB baseline shared memory."""
     if not current_platform.is_cuda():
@@ -63,6 +79,7 @@ def native_qsa_attention_routed(
     *,
     group_size: int,
     head_dim: int,
+    per_token_head: bool = False,
 ) -> bool:
     """Whether vLLM should route this attention call to FlashInfer native QSA."""
     if head_dim != _NATIVE_QSA_BLOCK_DIM or not (
@@ -71,10 +88,28 @@ def native_qsa_attention_routed(
         return False
     if out_dtype not in _LOW_PRECISION_DTYPES:
         return False
+    if per_token_head:
+        # Inline per-token-head FP8 caches are served only by the native path
+        # and keep FP16/BF16 Q; the default major 8/9 BF16 preference does not
+        # apply.
+        if kv_dtype != torch.float8_e4m3fn or not (
+            q_dtype == out_dtype and q_dtype in _LOW_PRECISION_DTYPES
+        ):
+            return False
+        capability = _native_qsa_capability()
+        if capability is None:
+            return False
+        if capability[0] < 8 and q_dtype == torch.bfloat16:
+            return False
+        return _flashinfer_qsa_pth_signature()
     if q_dtype == torch.float8_e4m3fn:
         if kv_dtype not in _FP8_DTYPES:
             return False
-    elif not (q_dtype == kv_dtype == out_dtype and q_dtype in _LOW_PRECISION_DTYPES):
+    elif q_dtype in _LOW_PRECISION_DTYPES and q_dtype == out_dtype:
+        # FP16/BF16 Q runs over an FP8 cache on hardware without FP8 MMA.
+        if kv_dtype not in _FP8_DTYPES and kv_dtype != q_dtype:
+            return False
+    else:
         return False
     capability = _native_qsa_capability()
     if capability is None:
