@@ -161,6 +161,19 @@ def _get_unique_name(name: str) -> str:
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 
 
+def _uses_nccl_symm_mem(device: torch.device, group: ProcessGroup | None) -> bool:
+    """Whether this process selected PyTorch's NCCL symmetric-memory backend."""
+    from vllm.distributed.device_communicators.symm_mem import (
+        uses_nccl_symm_mem_backend,
+    )
+
+    return (
+        group is not None
+        and uses_nccl_symm_mem_backend(device)
+        and "nccl" in str(torch.distributed.get_backend(group))
+    )
+
+
 def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
@@ -566,6 +579,12 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
+        if self.world_size > 1 and _uses_nccl_symm_mem(self.device, self.device_group):
+            # The NCCL symmetric-memory backend rendezvouses through the group's
+            # NCCL communicator, which PyTorch creates on the first collective.
+            torch.distributed.barrier(
+                group=self.device_group, device_ids=[self.device.index]
+            )
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
@@ -2190,6 +2209,7 @@ def initialize_model_parallel(
     assert torch.distributed.is_initialized()
 
     from vllm.config import get_current_vllm_config
+    from vllm.config.engram import is_ple_engram_model
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2291,12 +2311,7 @@ def initialize_model_parallel(
             # Qwen4Exp only shares its PLE table over this group. embedding_across_dp
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
-                config.model_config.architecture
-                in (
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                )
+                is_ple_engram_model(config.model_config)
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )
@@ -2489,11 +2504,15 @@ def initialize_model_parallel(
                         coord_store=coord_store,
                     )
             else:
+                # Only the pynccl EPLB communicator uses the device communicator;
+                # building it unused allocates NCCL buffers on every rank.
+                eplb_comm = config.parallel_config.eplb_config.communicator
                 _EPLB = init_model_parallel_group(
                     group_ranks,
                     get_world_group().local_rank,
                     backend,
                     group_name="eplb",
+                    use_device_communicator=eplb_comm == "pynccl",
                 )
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None
@@ -2702,7 +2721,7 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
         from vllm.triton_utils import HAS_TRITON
 
         if HAS_TRITON:
-            from vllm.v1.sample.ops.topk_topp_triton import reset_buffer_cache
+            from vllm.v1.worker.gpu.sample.topk_topp_triton import reset_buffer_cache
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()
