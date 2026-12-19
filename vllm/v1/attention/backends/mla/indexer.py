@@ -62,6 +62,8 @@ logger = init_logger(__name__)
 # The DSA indexer K cache is always quantized; "auto" means fp8 (V3.2 layout)
 # and mxfp4 is the opt-in Blackwell and gfx950 path.
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
+# Models wired to and validated with the MXFP4 indexer cache on ROCm and SM12x.
+_MXFP4_INDEXER_MODEL_TYPES = ("deepseek_v4", "deepseek_v41")
 
 
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
@@ -83,9 +85,9 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         # accepts physical page strides; its decode scorer reads the merged
         # index cache in place.
         model_config = vllm_config.model_config
-        if model_config is None or model_config.hf_config.model_type not in (
-            "deepseek_v4",
-            "deepseek_v41",
+        if (
+            model_config is None
+            or model_config.hf_config.model_type not in _MXFP4_INDEXER_MODEL_TYPES
         ):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
@@ -101,11 +103,22 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
-    # DeepGEMM's SM100 and SM120 MQA logits kernels both take MXFP4 Q and K.
+    if use_fp4 and current_platform.is_device_capability_family(120):
+        # DeepGEMM's SM120 MQA logits kernels take MXFP4 Q and K, but only
+        # DeepSeek-V4 and V4.1 have been run with them; other DSA models keep
+        # the SM10x-only gate until validated.
+        model_config = vllm_config.model_config
+        if (
+            model_config is None
+            or model_config.hf_config.model_type not in _MXFP4_INDEXER_MODEL_TYPES
+        ):
+            raise ValueError(
+                "indexer_kv_dtype='mxfp4' on sm_12x is only supported for "
+                "DeepSeek-V4 and DeepSeek-V4.1."
+            )
+        return True
     if use_fp4 and not (
-        current_platform.is_device_capability_family(100)
-        or current_platform.is_device_capability_family(120)
-        or current_platform.is_xpu()
+        current_platform.is_device_capability_family(100) or current_platform.is_xpu()
     ):
         raise ValueError(
             "indexer_kv_dtype='mxfp4' requires Blackwell GPUs (sm_10x or "
