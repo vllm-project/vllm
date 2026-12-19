@@ -27,7 +27,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
-from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.rows import HostBufferRegion, TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 if TYPE_CHECKING:
@@ -755,6 +755,16 @@ class CPUOffloadingWorker(OffloadingWorker):
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         handler = self._expedited_load_handler if expedited else self._load_handler
         return handler.transfer_async(job_id, device_ptrs, src_spec)
+
+    def host_buffer_regions(
+        self, max_chunk_bytes: int | None = None
+    ) -> tuple[HostBufferRegion, ...]:
+        """Row-aligned host memory spans a peer engine can register for RDMA."""
+        return self._endpoint.host_buffer_regions(max_chunk_bytes=max_chunk_bytes)
+
+    def cpu_tensor_rows(self) -> tuple[TensorRows, ...]:
+        """Where the rows of each CPU KV tensor are, in canonical tensor order."""
+        return tuple(self._load_handler.cpu_rows)
 
     def get_finished(self) -> list[TransferResult]:
         return (

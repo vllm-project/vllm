@@ -15,7 +15,7 @@ from abc import ABC, abstractmethod
 
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
-from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.rows import HostBufferRegion, TensorRows
 
 
 class CPUEndpoint(ABC):
@@ -60,3 +60,9 @@ class CPUEndpoint(ABC):
     @abstractmethod
     def cleanup(self) -> None:
         """Stop deferred setup, then release the rows and the memory behind them."""
+
+    def host_buffer_regions(
+        self, max_chunk_bytes: int | None = None
+    ) -> tuple[HostBufferRegion, ...]:
+        """Contiguous host memory spans a peer engine can register for RDMA."""
+        return ()
