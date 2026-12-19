@@ -332,6 +332,24 @@ def run_dp_sharded_vision_items(
     hidden_size: int,
     dtype: torch.dtype,
 ) -> tuple[torch.Tensor, ...]:
+    """Run `encode` on variable-size items, split across TP ranks.
+
+    Items are assigned to ranks by `item_num_tokens` with
+    `get_load_balance_assignment`. Each rank encodes its share and pads it to
+    the largest share, the outputs are gathered once, and they are returned in
+    input order.
+
+    Args:
+        encode: Encodes a list of items into one output tensor per item.
+        items: The items to encode, identical on every rank.
+        item_num_tokens: Number of output rows of each item.
+        hidden_size: Width of the output rows.
+        dtype: Dtype of the outputs.
+
+    Returns:
+        One output tensor per item, in input order.
+
+    """
     tp_size = get_tensor_model_parallel_world_size()
     if tp_size == 1:
         return tuple(encode(items))
