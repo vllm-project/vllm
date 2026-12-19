@@ -94,7 +94,7 @@ if TYPE_CHECKING:
         ConversationMessage,
     )
 
-    from .inputs import DictPrompt, SingletonTokPrompt
+    from .inputs import DictPrompt, SingletonDictPrompt, SingletonTokPrompt
     from .params import ChatParams, TokenizeParams
 
 logger = init_logger(__name__)
@@ -1639,6 +1639,20 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
         return engine_input
 
     @override
+    def _tokenize_singleton_prompt(
+        self,
+        prompt: SingletonDictPrompt,
+        params: TokenizeParams,
+    ) -> SingletonTokPrompt:
+        # Deferred prompt embeddings expand after the base tokenization step.
+        # Padding here would be computed from the compressed placeholder
+        # sequence and could be kept instead of real prompt content by later
+        # truncation. Apply it after expansion in _expand_deferred_prompt_embeds.
+        if "_deferred_prompt_embeds" in prompt and params.pad_prompt_tokens is not None:
+            params = params.with_kwargs(pad_prompt_tokens=None)
+        return super()._tokenize_singleton_prompt(prompt, params)
+
+    @override
     def _process_singleton(
         self,
         prompt: SingletonTokPrompt,
@@ -1741,6 +1755,15 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 - token_ids.count(placeholder_token_id)
                 + sum(tensor.shape[0] for tensor in tensors)
             )
+
+            pad_length = tok_params.pad_prompt_tokens
+            if pad_length is not None and pad_length < 0:
+                pad_length = tok_params.max_input_tokens
+            if pad_length is not None and pad_length > len(token_ids):
+                # Pad the expanded token sequence before building its embedding
+                # matrix so padding is included in the size check and allocation.
+                pad_count = pad_length - len(token_ids)
+                token_ids.extend([self.tokenizer.pad_token_id] * pad_count)
 
         if not tensors:
             return
