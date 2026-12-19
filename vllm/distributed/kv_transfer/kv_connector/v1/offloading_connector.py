@@ -256,6 +256,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
 
     @classmethod
+    def requires_prefix_cache_state(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        # The offload tier stores and looks up blocks by prefix hash, in both
+        # directions, regardless of whether local HBM reuse is enabled.
+        return True
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             # Match HiSparseConnector. Offload copies whole blocks, which works

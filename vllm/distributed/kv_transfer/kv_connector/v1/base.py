@@ -246,6 +246,18 @@ class KVConnectorBase_V1(ABC):
         return True
 
     @classmethod
+    def requires_prefix_cache_state(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether the connector reads or writes per-block prefix state.
+
+        Such a connector needs block hashes at `--prefix-match-unit`
+        granularity and Mamba checkpoints even when local HBM prefix caching
+        is off. Defaults to False: pure P/D transfer keeps no prefix state.
+        """
+        return False
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         """How the connector's workers reach the device KV cache, as
         `KVCacheAccess` flags, which decide how the extensible KV cache

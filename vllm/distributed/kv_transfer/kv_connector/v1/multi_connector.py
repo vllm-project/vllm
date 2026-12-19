@@ -219,6 +219,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 return False
         return True
 
+    @classmethod
+    def requires_prefix_cache_state(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Return True if any child connector keeps per-block prefix state."""
+        connectors_config = kv_transfer_config.kv_connector_extra_config.get(
+            "connectors", []
+        )
+        return any(
+            KVConnectorFactory.requires_prefix_cache_state(
+                KVTransferConfig(
+                    **{"engine_id": kv_transfer_config.engine_id, **conn_config}
+                )
+            )
+            for conn_config in connectors_config
+        )
+
     def __init__(
         self,
         vllm_config: "VllmConfig",

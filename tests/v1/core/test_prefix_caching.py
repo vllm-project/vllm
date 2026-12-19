@@ -8185,3 +8185,66 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+@pytest.mark.parametrize(
+    ("enable_local_prefix_caching", "expected_hit"),
+    [(True, 48), (False, 0)],
+)
+def test_local_prefix_cache_gate_keeps_state_but_serves_no_hits(
+    enable_local_prefix_caching: bool, expected_hit: int
+):
+    """`--no-enable-local-prefix-caching` still produces prefix state.
+
+    Blocks keep their hashes so Mamba checkpoint / boundary handoffs to KV
+    connectors can fire, while local HBM lookups report nothing.
+    """
+    block_size = 16
+    manager = KVCacheManager(
+        make_kv_cache_config(block_size, 64),
+        max_model_len=8192,
+        enable_caching=True,
+        enable_local_prefix_caching=enable_local_prefix_caching,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+    )
+    tokens = list(range(4 * block_size))
+    req0 = make_request("0", tokens, block_size, sha256)
+    assert manager.allocate_slots(req0, len(tokens), 0, None) is not None
+    assert manager.has_cached_block(req0.block_hashes[0], 0) is True
+
+    req1 = make_request("1", tokens, block_size, sha256)
+    computed_blocks, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    assert num_computed_tokens == expected_hit
+    assert len(computed_blocks.blocks[0]) == expected_hit // block_size
+
+    manager.free(req0)
+    manager.free(req1)
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_hybrid_mamba_offloads_are_independent_of_local_reuse(local: bool):
+    config = make_kv_cache_config_hybrid_model(16, 64, 0, "mamba")
+    manager = make_kv_cache_manager(
+        replace(config, kv_cache_groups=config.kv_cache_groups[:2]),
+        max_model_len=128,
+        enable_caching=True,
+        enable_local_prefix_caching=local,
+        hash_block_size=4,
+    )
+    tokens = list(range(30))
+    producer = make_request("producer", tokens, 4, sha256)
+    for end in (16, 28):
+        assert manager.allocate_slots(producer, end - producer.num_computed_tokens)
+        producer.num_computed_tokens = end
+        if end == 16:
+            [(group, _, boundary)] = manager.take_boundary_state_offloads()["producer"]
+            assert (group, boundary) == (1, 16)
+        manager.new_step_starts()
+
+    [(group, _, tail)] = manager.finalize_partial_tail_offloads(producer)
+    assert (group, tail) == (1, 28)
+    manager.free(producer)
+    repeat = make_request("repeat", tokens, 4, sha256)
+    assert manager.get_computed_blocks(repeat)[1] == (28 if local else 0)
+    manager.free(repeat)

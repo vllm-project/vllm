@@ -12,6 +12,23 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## External prefix pools without local HBM reuse
+
+Prefix state production and local HBM reuse are separate switches:
+
+- A KV connector that keeps its own prefix pool (`OffloadingConnector`, `MooncakeStoreConnector`)
+  keeps prefix state production on under `--no-enable-prefix-caching`: block hashes at
+  `--prefix-match-unit`, Mamba checkpoints and the boundary handoffs to the connector are still
+  produced, while local HBM lookups return no tokens.
+- `--no-enable-local-prefix-caching` keeps prefix caching on but makes local lookups always
+  return no tokens, for example to measure an external pool in isolation.
+
+```bash
+vllm serve <model> \
+    --no-enable-prefix-caching \
+    --kv-offloading-size 4
+```
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

@@ -177,6 +177,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        enable_local_prefix_caching: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -186,6 +187,7 @@ class KVCacheManager:
             max_in_flight_tokens = max_model_len
 
         self.enable_caching = enable_caching
+        self.enable_local_prefix_caching = enable_local_prefix_caching
         self.enable_kv_cache_events = enable_kv_cache_events
         self.collect_stats = collect_stats
         self.metrics_collector = metrics_collector
@@ -334,7 +336,11 @@ class KVCacheManager:
 
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         """Whether a local prefix cache lookup may be run for this request."""
-        return self.enable_caching and request.prefix_cache_hit_limit != 0
+        return (
+            self.enable_caching
+            and self.enable_local_prefix_caching
+            and request.prefix_cache_hit_limit != 0
+        )
 
     def get_num_cached_tokens(self, request: Request) -> int:
         """How many of a request's tokens are already in the prefix cache.

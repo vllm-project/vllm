@@ -394,6 +394,7 @@ class Scheduler(SchedulerInterface):
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
             enable_caching=self.cache_config.enable_prefix_caching,
+            enable_local_prefix_caching=self.cache_config.enable_local_prefix_caching,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             collect_stats=self.collect_stats,
             enable_kv_cache_events=self.enable_kv_cache_events,

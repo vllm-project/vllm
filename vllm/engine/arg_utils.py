@@ -582,6 +582,7 @@ class EngineArgs:
     )
     block_size: int | None = None
     enable_prefix_caching: bool | None = None
+    enable_local_prefix_caching: bool = CacheConfig.enable_local_prefix_caching
     prefix_caching_hash_algo: PrefixCachingHashAlgo = (
         CacheConfig.prefix_caching_hash_algo
     )
@@ -1462,6 +1463,10 @@ class EngineArgs:
                 **cache_kwargs["enable_prefix_caching"],
                 "default": None,
             },
+        )
+        cache_group.add_argument(
+            "--enable-local-prefix-caching",
+            **cache_kwargs["enable_local_prefix_caching"],
         )
         cache_group.add_argument(
             "--prefix-caching-hash-algo", **cache_kwargs["prefix_caching_hash_algo"]
@@ -2446,6 +2451,7 @@ class EngineArgs:
             num_gpu_blocks_override=self.num_gpu_blocks_override,
             sliding_window=sliding_window,
             enable_prefix_caching=self.enable_prefix_caching,
+            enable_local_prefix_caching=self.enable_local_prefix_caching,
             prefix_caching_hash_algo=self.prefix_caching_hash_algo,
             prefix_cache_retention_interval=self.prefix_cache_retention_interval,
             kv_cache_dtype_skip_layers=self.kv_cache_dtype_skip_layers,
@@ -3268,6 +3274,33 @@ class EngineArgs:
                 "disabling it for V1 backend."
             )
             self.enable_prefix_caching = False
+            self.enable_local_prefix_caching = False
+            return
+
+        if self.enable_prefix_caching:
+            return
+
+        self.enable_local_prefix_caching = False
+        transfer = self.kv_transfer_config
+        # VllmConfig resolves the native offload shorthand after cache planning.
+        if self.kv_offloading_size is not None:
+            if self.kv_offloading_backend != "native":
+                return
+            transfer = KVTransferConfig(
+                kv_connector=KVTransferConfig.native_offload_connector_name(),
+                kv_role="kv_both",
+            )
+        if transfer is None or not transfer.is_kv_transfer_instance:
+            return
+
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        if KVConnectorFactory.requires_prefix_cache_state(transfer):
+            logger.info_once(
+                "Producing prefix state for %s with local HBM reuse disabled.",
+                transfer.kv_connector,
+            )
+            self.enable_prefix_caching = True
 
     def _set_default_reasoning_config_args(self):
         if not self.reasoning_parser:

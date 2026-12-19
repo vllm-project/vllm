@@ -290,6 +290,14 @@ class CacheConfig:
     `ModelConfig` and that value should be manually duplicated here."""
     enable_prefix_caching: bool = True
     """Whether to enable prefix caching."""
+    enable_local_prefix_caching: bool = True
+    """Whether the local HBM prefix cache serves hits.
+
+    When disabled, block hashes, Mamba checkpoints and the boundary handoffs to
+    KV connectors are still produced, so an external KV pool keeps working at
+    `--prefix-match-unit` granularity, but local lookups always return no
+    tokens. Requires `enable_prefix_caching`; it is forced off without it.
+    """
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
     """Set the hash algorithm for prefix caching:
 
@@ -472,6 +480,7 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "enable_local_prefix_caching",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).

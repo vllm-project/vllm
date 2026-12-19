@@ -131,6 +131,15 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS
 
+    @classmethod
+    def requires_prefix_cache_state(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        # The shared pool stores whole blocks and boundary state by prefix
+        # hash; a write-only configuration (enable_lookup=False) needs the
+        # hashes just as much as a reading one.
+        return True
+
     @property
     def supports_transfer_polling(self) -> bool:
         return True
