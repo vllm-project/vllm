@@ -29,7 +29,7 @@ NUM_SPEC = 3
 
 def _config(adaptive: bool):
     vllm_config = create_vllm_config(
-        model_name="Qwen/Qwen3.5-0.8B",
+        model_name="vllm/Kimi-K3-8L-dummy",
         block_size=BLOCK_SIZE,
     )
     vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
