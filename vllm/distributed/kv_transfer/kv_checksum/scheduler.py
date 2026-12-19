@@ -45,6 +45,7 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.hidden_state_record import HiddenStateHandoffScheduler
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -218,12 +219,14 @@ class KVChecksumScheduler:
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
         connector: KVConnectorBase_V1,
+        hidden_state_handoff: "HiddenStateHandoffScheduler | None" = None,
     ):
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
         parallel_config = vllm_config.parallel_config
         self._connector = connector
         self._kv_cache_manager = kv_cache_manager
+        self._hidden_state_handoff = hidden_state_handoff
         kv_cache_config = kv_cache_manager.kv_cache_config
         self._tp_size = parallel_config.tensor_parallel_size
         self._num_workers = (
@@ -249,10 +252,11 @@ class KVChecksumScheduler:
         vllm_config: "VllmConfig",
         kv_cache_manager: "KVCacheManager",
         connector: KVConnectorBase_V1 | None,
+        hidden_state_handoff: "HiddenStateHandoffScheduler | None" = None,
     ) -> "KVChecksumScheduler | None":
         if connector is None or not kv_checksum_enabled(vllm_config):
             return None
-        return cls(vllm_config, kv_cache_manager, connector)
+        return cls(vllm_config, kv_cache_manager, connector, hidden_state_handoff)
 
     def add_recv(
         self, request: "Request", num_tokens: int, num_external_tokens: int
@@ -290,6 +294,7 @@ class KVChecksumScheduler:
             self._kv_cache_manager.get_blocks(request.request_id),
             num_tokens - num_external_tokens,
             num_tokens,
+            self._tail_tokens(request, load=True),
         )
         pending = _Pending(blocks)
         if (encoded := params.get(KV_TRANSFER_PARAMS_KEY)) is not None:
@@ -321,7 +326,10 @@ class KVChecksumScheduler:
             params = request.kv_transfer_params
             if params and params.get("do_remote_decode"):
                 blocks = self._blocks(
-                    self._kv_cache_manager.get_blocks(req_id), 0, num_tokens
+                    self._kv_cache_manager.get_blocks(req_id),
+                    0,
+                    num_tokens,
+                    self._tail_tokens(request, load=False),
                 )
                 # A new prefill (after a preemption) replaces an earlier one.
                 self._sends[req_id] = _Pending(blocks)
@@ -390,11 +398,25 @@ class KVChecksumScheduler:
             encoded = base64.b64encode_as_string(data)
             kv_transfer_params[KV_TRANSFER_PARAMS_KEY] = encoded
 
+    def _tail_tokens(self, request: "Request", load: bool) -> dict[int, int]:
+        """The slots past the request's tokens that its producer hands over
+        (`load` False) or its consumer loads with them, by group: those of a
+        P/D hidden-state record (`HiddenStateHandoffScheduler.tail`)."""
+        handoff = self._hidden_state_handoff
+        if handoff is None or not (tail := handoff.tail(request, load)):
+            return {}
+        return {handoff.group_id: tail}
+
     def _blocks(
-        self, blocks: "KVCacheBlocks", start_token: int, end_token: int
+        self,
+        blocks: "KVCacheBlocks",
+        start_token: int,
+        end_token: int,
+        tail_tokens: dict[int, int] | None = None,
     ) -> KVChecksumBlocks:
         """The blocks of each transfer group holding tokens in
-        `[start_token, end_token)`.
+        `[start_token, end_token)` and, for a group in `tail_tokens`, that many
+        slots past them.
 
         Leading null blocks (out of a sliding window) are left out, as is a
         group with a null block after a non-null one. Sliding-window groups
@@ -404,6 +426,7 @@ class KVChecksumScheduler:
         A Mamba group's state is not per token: its block is the request's
         running-state slot, the one connectors transfer, at position 0.
         """
+        tail_tokens = tail_tokens or {}
         groups: dict[int, tuple[int, list[int]]] = {}
         for group_id, (group, block_size) in self._groups.items():
             params = group.manager_config.params
@@ -417,17 +440,18 @@ class KVChecksumScheduler:
                     groups[group_id] = (0, state)
                 continue
             first = start_token // block_size
+            tail = tail_tokens.get(group_id, 0)
             run = _non_null_run(
-                blocks.blocks[group_id], first, cdiv(end_token, block_size)
+                blocks.blocks[group_id], first, cdiv(end_token + tail, block_size)
             )
             if run is None:
                 continue
             start, block_ids = run
-            if keep := sliding_window_transfer_blocks(group):
+            if keep := sliding_window_transfer_blocks(group, tail):
                 start += max(0, len(block_ids) - keep)
                 block_ids = block_ids[-keep:]
             groups[group_id] = (start, block_ids)
-        return KVChecksumBlocks(num_tokens=end_token, groups=groups)
+        return KVChecksumBlocks(end_token, groups, tail_tokens)
 
     def _payload(self, req_id: str, pending: _Pending) -> KVChecksumPayload | None:
         """The sum of every worker's checksums, or None if some are missing."""
@@ -569,9 +593,13 @@ class KVChecksumScheduler:
                 "the first loaded block starts inside a producer block",
                 f"group {group_id}",
             )
-        num_tokens = pending.blocks.num_tokens
+        # A P/D hidden-state record follows the tokens in as many slots on the
+        # producer, which agrees on its layout (get_hidden_state_handoff_compat).
+        tail = pending.blocks.tail_tokens.get(group_id, 0)
+        num_tokens = pending.blocks.num_tokens + tail
+        sent_num_tokens = expected.num_tokens + tail
         sent_first, sent_sums = _chunk_sums(
-            sent_values, sent_start, sent_block_size, chunk_size, expected.num_tokens
+            sent_values, sent_start, sent_block_size, chunk_size, sent_num_tokens
         )
         checks = [
             _chunk_sums(values, start, block_size, chunk_size, num_tokens)
@@ -593,7 +621,7 @@ class KVChecksumScheduler:
             # Only the last chunk can hold fewer tokens on one side.
             if is_mamba
             or num_valid_tokens(chunk, chunk_size, num_tokens)
-            == num_valid_tokens(chunk, chunk_size, expected.num_tokens)
+            == num_valid_tokens(chunk, chunk_size, sent_num_tokens)
         ]
         if not chunks:
             raise _Unverified("a group has no block in common", f"group {group_id}")

@@ -104,6 +104,11 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.hidden_state_record import (
+    describe_hidden_state_handoff_mismatch,
+    get_hidden_state_handoff_compat,
+    get_record_tail_tokens,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -1761,8 +1766,18 @@ class MooncakeConnectorScheduler:
         self._lease_reqs: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
         self._last_heartbeat_time = 0.0
 
+        # P/D hidden-state handoff: the prefiller computes the whole prompt of
+        # a request with a record and hands over the last positions' hidden
+        # states in the KV blocks just past the prompt, which the
+        # sliding-window clip also keeps.
+        record_tail_tokens = (
+            get_record_tail_tokens(vllm_config, kv_cache_config)
+            if vllm_config.kv_transfer_config.hidden_state_handoff
+            else 0
+        )
         self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
+            sliding_window_transfer_blocks(g, record_tail_tokens)
+            for g in kv_cache_config.transfer_groups
         ]
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
@@ -1826,6 +1841,10 @@ class MooncakeConnectorScheduler:
         disagrees with the mirrored cut, follow it unless a recurrent state
         sits past what this decoder must recompute."""
         num_prompt_tokens = len(request.prompt_token_ids or [])
+        if request.hidden_state_record_tokens:
+            # The prefiller computes the whole prompt and hands over its
+            # hidden-state record (vllm.v1.core.hidden_state_record).
+            return num_prompt_tokens
         backoff = self._prefill_backoff()
         max_tokens = (
             num_prompt_tokens - backoff
@@ -1879,6 +1898,8 @@ class MooncakeConnectorScheduler:
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
+            # With a hidden-state record the decoder recomputes nothing.
+            and not request.hidden_state_record_tokens
         ):
             if request.prompt_token_ids is not None:
                 del request.prompt_token_ids[-backoff:]
@@ -2421,6 +2442,10 @@ class MooncakeConnectorWorker:
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.kv_cache_config = kv_cache_config
+        # The P/D hidden-state record layout the peer must share.
+        self.hidden_state_handoff_compat = get_hidden_state_handoff_compat(
+            vllm_config, kv_cache_config
+        )
         self.use_mla = self.model_config.use_mla
         # Filled in by `register_kv_caches` from `KVCacheViews.kernel_block_sizes`.
         self._physical_blocks_per_logical_kv_block = [1] * len(
@@ -4290,6 +4315,10 @@ class MooncakeConnectorWorker:
         if consumer_needs_draft and not producer_has_draft:
             msg = "Missing draft context KV. Configure the same drafter on prefill."
             return [], [], msg
+        if msg := describe_hidden_state_handoff_mismatch(
+            self.hidden_state_handoff_compat, meta.hidden_state_handoff
+        ):
+            return [], [], msg
         producer_replicated = (
             meta.producer_cache_replicated
             if is_pull
@@ -4515,6 +4544,7 @@ class MooncakeConnectorWorker:
                 else False
             ),
             read_lease_timeout_s=read_lease_timeout_s,
+            hidden_state_handoff=self.hidden_state_handoff_compat,
         )
         if include_regions:
             meta.kv_caches_base_addr = self.kv_caches_base_addr

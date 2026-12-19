@@ -95,6 +95,9 @@ class KVChecksumBlocks:
     # Per KV cache group id, the position of the first block and the ids of the
     # blocks at consecutive positions from there.
     groups: dict[int, tuple[int, list[int]]]
+    # Per KV cache group id, slots past `num_tokens` that its blocks also hold
+    # and are checksummed: those of a P/D hidden-state record.
+    tail_tokens: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass

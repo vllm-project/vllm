@@ -562,7 +562,8 @@ class KVCacheManager:
                 blocks an already in-flight (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
-            skip_zeroing_group_ids: Groups whose external-token blocks will be
+            skip_zeroing_group_ids: Groups whose external-token blocks, and any
+                allocated past them (a P/D hidden-state record's slots), will be
                 written by an async load and must not be zeroed concurrently.
 
         Blocks layout:
@@ -776,6 +777,15 @@ class KVCacheManager:
             num_encoder_tokens,
             reachable_boundaries=boundaries,
         )
+        if num_tokens_need_slot > total_computed_tokens:
+            for group_id in skip_zeroing_group_ids:
+                mgr = self.coordinator.single_type_managers[group_id]
+                req_blocks = mgr.req_to_blocks[request.request_id]
+                skip = {
+                    b.block_id
+                    for b in req_blocks[cdiv(total_computed_tokens, mgr.block_size) :]
+                }
+                mgr.new_block_ids = [i for i in mgr.new_block_ids if i not in skip]
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.

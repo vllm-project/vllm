@@ -1420,6 +1420,9 @@ def plan_kv_cache(
         stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
         for stage in stage_configs
     )
+    record_layers = _resolve_hidden_state_record_layers(
+        vllm_config, layer_configs, global_groups, stage_layers[-1]
+    )
     for config in (scheduler_config, *stage_configs):
         config.prefix_cache_retention_interval = (
             cache_config.prefix_cache_retention_interval
@@ -1429,11 +1432,35 @@ def plan_kv_cache(
         config.global_kv_cache_groups = global_groups
         config.pipeline_stages = pipeline_stages
         config.needs_kv_cache_zeroing = needs_zeroing
+        config.hidden_state_record_layers = record_layers
 
     worker_configs = [
         copy(stage) for stage in stage_configs for _ in range(workers_per_stage)
     ]
     return scheduler_config, worker_configs
+
+
+def _resolve_hidden_state_record_layers(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    global_groups: Sequence[KVCacheGroup],
+    last_stage_layers: frozenset[str],
+) -> tuple[tuple[str, int], ...]:
+    """The layers carrying the P/D hidden-state record, if the handoff is on."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None or not kv_transfer_config.hidden_state_handoff:
+        return ()
+    from vllm.v1.core.hidden_state_record import resolve_record_layers
+
+    draft_layers = {
+        name for worker in layer_configs for name, lc in worker.items() if lc.is_draft
+    }
+    return resolve_record_layers(
+        vllm_config,
+        global_groups,
+        draft_layers,
+        last_stage_layers if kv_transfer_config.is_kv_producer else None,
+    )
 
 
 def resolve_mamba_block_size(
