@@ -307,6 +307,16 @@ def test_bmm_matches_dequantized_matmul(
     the dequantized operands, scaled per row (NVFP4) and rounded to bf16.
     With `a16` (ROCm), of bf16 activations and the dequantized weights
     scaled per expert (NVFP4)."""
+    _check_bmm(fmt, tile, n, k, counts, a16)
+
+
+@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
+def test_mini_mxfp8_gate_up_prefill_sm12x():
+    # Row 65 exercises the second 64-row subtile of a 128-row routed tile.
+    _check_bmm("mxfp8", 128, 2304, 2304, counts=[65, 0, 1], a16=False)
+
+
+def _check_bmm(fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool):
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
@@ -736,14 +746,16 @@ MOE_CONFIG = SimpleNamespace(
 )
 
 
-def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
+def _random_moe_weights(
+    fmt: str, hidden: int = 512, intermediate: int = 256
+) -> dict[str, torch.Tensor]:
     torch.manual_seed(0)
     random_q = random_nvfp4 if fmt == "nvfp4" else random_mxfp8
     weights = {
-        "gate.weight": (torch.randn(16, 512, device="cuda") * 0.05).bfloat16(),
+        "gate.weight": (torch.randn(16, hidden, device="cuda") * 0.05).bfloat16(),
         "gate.bias": torch.randn(16, device="cuda") * 0.01,
     }
-    for name, n, k in (("w13", 512, 512), ("w2", 512, 256)):
+    for name, n, k in (("w13", 2 * intermediate, hidden), ("w2", hidden, intermediate)):
         prefix = f"experts.{name}_weight"
         weights[prefix], weights[f"{prefix}_scale"] = random_q(16, n, k)
         if fmt == "nvfp4":
@@ -755,7 +767,10 @@ def _random_moe_weights(fmt: str) -> dict[str, torch.Tensor]:
 
 
 def _build_moe(
-    fmt: str, weights: dict[str, torch.Tensor], a16: bool = False
+    fmt: str,
+    weights: dict[str, torch.Tensor],
+    a16: bool = False,
+    config: SimpleNamespace = MOE_CONFIG,
 ) -> "Inkling2MoE":
     """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
     activations of the checkpoint."""
@@ -773,11 +788,11 @@ def _build_moe(
             )
         )
         with set_current_vllm_config(vllm_config), torch.device("cuda"):
-            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+            moe = moe_module.Inkling2MoE(config, fmt)
         assert moe.experts.bf16_activations == a16
     else:
         with torch.device("cuda"):
-            moe = moe_module.Inkling2MoE(MOE_CONFIG, fmt)
+            moe = moe_module.Inkling2MoE(config, fmt)
     for name, param in moe.named_parameters():
         param.weight_loader(param, weights[name])
     # ROCm runs the experts in the checkpoint's layout.
@@ -938,6 +953,34 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: b
     expected = run(TILES[0])
     for tile in TILES[1:]:
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
+def test_sm12x_mini_mxfp8_token_tiles_match_batch_invariant(dist_init, monkeypatch):
+    """At Mini's expert shapes, VLLM_BATCH_INVARIANT=1 keeps tile 128
+    bit-identical to the other token tiles."""
+    mini = SimpleNamespace(
+        **{**vars(MOE_CONFIG), "hidden_size": 2304, "intermediate_size": 1152}
+    )
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    weights = _random_moe_weights("mxfp8", hidden=2304, intermediate=1152)
+    weights["gate.bias"][:6] += 1.0
+    moe = _build_moe("mxfp8", weights, config=mini)
+    torch.manual_seed(1)
+    x = torch.randn(64, 2304, device="cuda").bfloat16()
+
+    def run(tile: int) -> torch.Tensor:
+        monkeypatch.setattr(bmm_module, "_TILES", ((1 << 31, tile),))
+        bmm_module.expert_plan.cache_clear()
+        return moe(x)
+
+    try:
+        expected = run(TILES[0])
+        for tile in (64, 128, 256):
+            torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
+    finally:
+        monkeypatch.undo()
+        bmm_module.expert_plan.cache_clear()
 
 
 @pytest.mark.skipif(not _is_rocm, reason="ROCm expert kernels")
