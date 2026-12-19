@@ -592,8 +592,8 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
-    def has_computed_block(self, request_id: str, index: int) -> bool:
-        """Exclude pending connector loads even if the request counts their tokens."""
+    def can_cache_block(self, request_id: str, index: int) -> bool:
+        """Allow skipped, computed blocks but exclude pending connector loads."""
         return index < self.num_cached_block.get(request_id, 0)
 
     def estimate_cached_tokens(self, request_id: str) -> int:
@@ -783,7 +783,7 @@ class SingleTypeKVCacheManager(ABC):
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """Deprecated. Only the block prefix cache uses per-manager lookup.
+        """Deprecated. Direct block lookups still use this method and its overrides.
 
         Get the longest cache hit prefix of the blocks that is not longer than
         `max_length`. The prefix should be a common prefix hit for all the
@@ -888,7 +888,6 @@ class FullAttentionManager(SingleTypeKVCacheManager):
     requires_full_context = True
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1235,7 +1234,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1659,7 +1657,6 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1830,7 +1827,6 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1915,7 +1911,6 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         )
         self.attention_chunk_size = self.manager_config.params.attention_chunk_size
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -2232,7 +2227,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 new_computed_blocks[-1].block_hash
             )
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -2878,9 +2872,9 @@ class MambaManager(SingleTypeKVCacheManager):
                         continue
                     self._record_cached_boundary(request.request_id, block)
 
-    def has_computed_block(self, request_id: str, index: int) -> bool:
+    def can_cache_block(self, request_id: str, index: int) -> bool:
         # A resumed prefill can skip the block end and leave its input state here.
-        return super().has_computed_block(request_id, index) and (
+        return super().can_cache_block(request_id, index) and (
             index not in self._mid_block_states.get(request_id, ())
         )
 
@@ -3151,7 +3145,6 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         # requests, so this method is not relevant.
         raise ValueError("Should not be called as prefix caching is disabled.")
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -3373,7 +3366,6 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
     ) -> None:
         return None
 
-    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,

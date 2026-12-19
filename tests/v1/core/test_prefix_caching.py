@@ -8296,7 +8296,7 @@ def _num_uncached_free_blocks(pool: BlockPool) -> int:
     return pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
 
 
-def _reuse_cached_blocks(pool: BlockPool, count: int = 1) -> None:
+def _allocate_past_uncached_blocks(pool: BlockPool, count: int = 1) -> None:
     pool.free_blocks(pool.get_new_blocks(_num_uncached_free_blocks(pool) + count))
 
 
@@ -8437,7 +8437,7 @@ def test_prompt_eviction_after_three_requests(group, interval, status, expected_
     assert _run_finished_request(manager, first, [32, 40]) == 0
     assert _run_finished_request(manager, second, [48, 56]) == 32
     assert _run_finished_request(manager, third, [64, 72], status) == 48
-    _reuse_cached_blocks(manager.block_pool)
+    _allocate_past_uncached_blocks(manager.block_pool)
     assert [manager.get_computed_blocks(r)[1] for r in (other, first)] == expected_hits
     assert manager.get_computed_blocks(third)[1] == 64
 
@@ -8454,7 +8454,7 @@ def test_evict_superseded_prompts_in_order(reuse):
         again = make_request("again", list(range(40)), 16, sha256)
         assert _run_finished_request(manager, again, [40]) == 32
 
-    _reuse_cached_blocks(manager.block_pool)
+    _allocate_past_uncached_blocks(manager.block_pool)
     hits = [manager.get_computed_blocks(turn)[1] for turn in turns]
     assert hits == ([32, 32, 64, 80] if reuse else [0, 48, 64, 80])
 
@@ -8486,7 +8486,7 @@ def test_sparse_decode_tail_eviction(reuse, policy):
     assert manager.get_computed_blocks(replay_a)[1] == 48
     if reuse:
         assert _run_finished_request(manager, replay_a, [49]) == 48
-    _reuse_cached_blocks(manager.block_pool)
+    _allocate_past_uncached_blocks(manager.block_pool)
     keep_tail = reuse or policy is SnapshotEvictionPolicy.PREFER_LAST
     assert manager.get_computed_blocks(older)[1] == (0 if keep_tail else 32)
 
@@ -8512,7 +8512,7 @@ def test_evict_old_state_preserves_latest_snapshot(groups):
     _run_finished_request(manager, request, [32, 64, 96, 97])
     earlier = make_request("earlier", list(range(33)), 16, sha256)
     assert manager.get_computed_blocks(earlier)[1] == 32
-    _reuse_cached_blocks(manager.block_pool)
+    _allocate_past_uncached_blocks(manager.block_pool)
     assert manager.get_computed_blocks(earlier)[1] < 32
     assert manager.get_computed_blocks(request)[1] == 96
 
@@ -8528,7 +8528,7 @@ def test_evict_full_attention_from_tail_of_oldest_prefix():
     newer = make_request("newer", [99] * 65, 16, sha256)
     assert manager.get_computed_blocks(older)[1] == 64
     for expected in (48, 32):
-        _reuse_cached_blocks(manager.block_pool, 2)
+        _allocate_past_uncached_blocks(manager.block_pool, 2)
         assert manager.get_computed_blocks(older)[1] == expected
         assert manager.get_computed_blocks(newer)[1] == 64
 
@@ -8635,6 +8635,6 @@ def test_deferred_free_only_caches_completed_window(
 
     request.num_in_flight_tokens = 1
     request.status = RequestStatus.FINISHED_STOPPED
-    manager.free_blocks(reversed(manager.pop_blocks_for_free(request)))
+    manager.free_blocks(manager.pop_blocks_for_free(request))
     probe = make_request("next", list(range(49)), 16, sha256)
     assert manager.get_computed_blocks(probe)[1] == expected

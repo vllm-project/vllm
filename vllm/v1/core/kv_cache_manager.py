@@ -837,7 +837,7 @@ class KVCacheManager:
             request.num_tokens,
         )
         self.coordinator.cache_blocks(
-            request, num_tokens_to_cache, start=num_local_computed_tokens
+            request, num_tokens_to_cache, scheduled_from=num_local_computed_tokens
         )
 
         return self.create_kv_cache_blocks(new_blocks)
@@ -1080,6 +1080,10 @@ class KVCacheManager:
                 request.num_computed_tokens - request.num_in_flight_tokens
             )
         self.coordinator.cache_blocks(request, num_computed_tokens)
+
+    def cache_snapshots(self, request: Request, start: int, end: int) -> None:
+        """Index prefixes after their host blocks finish copying."""
+        self.coordinator.cache_snapshots(request, start, end)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

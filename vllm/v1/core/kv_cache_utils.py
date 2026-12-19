@@ -261,8 +261,8 @@ class FreeKVCacheBlockQueue:
     2. If two blocks have the same last accessed time (allocated by the
        same sequence), the one with more hash tokens (the tail of a block
        chain) is at the front.
-    The caller maintains this order by reversing the blocks of a request
-    when freeing them. Empty blocks come first. The pool can place offloaded
+    The caller supplies blocks in eviction order across all groups when
+    freeing a request. Empty blocks come first. The pool can place offloaded
     copies ahead of other cached blocks. Blocks retained by snapshots stay
     out of the free list.
 

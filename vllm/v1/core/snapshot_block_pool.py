@@ -27,6 +27,9 @@ _GET_BLOCK_ID = attrgetter("block_id")
 class SnapshotBlockPool(BlockPool):
     """Evict resumable prefixes when the free queue runs out of blocks.
 
+    Reader references pin blocks. Snapshot references keep idle blocks off
+    the free queue, but they still count toward available capacity.
+
     This becomes BlockPool once block-based automatic prefix caching is retired.
     """
 
@@ -62,6 +65,7 @@ class SnapshotBlockPool(BlockPool):
 
     @property
     def max_snapshot_tokens(self) -> int:
+        """Largest prefix seen since the snapshot index was last empty."""
         return self.snapshot_cache.max_tokens if self.snapshot_cache is not None else 0
 
     def cache_full_blocks(
@@ -95,10 +99,9 @@ class SnapshotBlockPool(BlockPool):
                 or (materialized and blk.block_hash is not None)
                 or (block_mask is not None and not block_mask[idx - num_cached_blocks])
             ):
-                if event_ranges is not None:
-                    if start < idx:
-                        event_ranges.append(range(start, idx))
-                    start = idx + 1
+                if event_ranges is not None and start < idx:
+                    event_ranges.append(range(start, idx))
+                start = idx + 1
                 continue
             block_hash = block_hashes[idx]
             num_hash_tokens = (idx + 1) * block_size
@@ -148,16 +151,7 @@ class SnapshotBlockPool(BlockPool):
         src_block: KVCacheBlock,
         dst_block: KVCacheBlock,
     ) -> None:
-        assert dst_block.block_hash is None
-        assert dst_block.block_id not in self.cached_block_hashes_by_block
-        num_tokens = src_block.block_hash_num_tokens
-        moved_hashes = self._remove_cached_block_hashes(src_block)
-        for block_hash in moved_hashes:
-            # `num_tokens` only applies to the first (primary) insertion.
-            self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
-        if moved_hashes:
-            self._unmaterialized_block_ids.add(dst_block.block_id)
-
+        moved_hashes = self._move_block_hashes(src_block, dst_block)
         if src_block.cache_ref_cnt:
             assert self.snapshot_cache is not None
             self.snapshot_cache.move_tail(src_block, dst_block, moved_hashes)
@@ -242,20 +236,19 @@ class SnapshotBlockPool(BlockPool):
                 if pool is not None:
                     other_pools.setdefault(pool, []).append(block)
                 continue
+
             block.ref_cnt -= 1
-            if block.ref_cnt == 0:
+            if not block.ref_cnt:
                 self.num_available_blocks += 1
-                if block.cache_ref_cnt:
-                    continue
-                if (
-                    block.block_hash is None
-                    and block.block_id not in self._reuse_watchers
-                ):
-                    free.append(block)
-                    if self.metrics_collector and self.enable_caching:
-                        self.metrics_collector.on_block_evicted(block)
-                else:
-                    cached.append(block)
+            if block.ref_cnt or block.cache_ref_cnt:
+                continue
+
+            if block.block_hash is not None or block.block_id in self._reuse_watchers:
+                cached.append(block)
+            else:
+                free.append(block)
+                if self.metrics_collector and self.enable_caching:
+                    self.metrics_collector.on_block_evicted(block)
 
         self.free_block_queue.prepend_n(free)
         self.free_block_queue.append_n(cached)
@@ -314,25 +307,26 @@ class SnapshotBlockPool(BlockPool):
         return count
 
     def get_offload_candidates(self, target: int) -> list[KVCacheBlock]:
-        """Snapshot idle blocks near eviction. Empty blocks count toward the target."""
+        """Estimate which idle blocks will be evicted. Empty blocks count too."""
         target = min(target, self.num_available_blocks)
-        queue = self.free_block_queue
         candidates = super().get_offload_candidates(target)
-        if target > queue.num_free_blocks:
-            assert self.snapshot_cache is not None
-            # Allow extra work for shared prefixes and active readers. Each
-            # cached block in the free queue has already used one entry.
-            limit = 2 * target
-            preview = self.snapshot_cache.preview_evictions(limit - len(candidates))
-            seen: set[int] = set()
-            for block in islice(preview, 4 * limit - len(candidates)):
-                if block.pool is not self._weak_self or block.ref_cnt:
-                    continue
-                if block.block_id not in seen:
-                    seen.add(block.block_id)
-                    candidates.append(block)
-                    if len(seen) == target - queue.num_free_blocks:
-                        break
+        remaining = target - self.free_block_queue.num_free_blocks
+        if remaining <= 0:
+            return candidates
+
+        # Bound both the snapshots visited and the blocks inspected. Shared
+        # prefixes and active readers can make a snapshot release fewer blocks.
+        assert self.snapshot_cache is not None
+        snapshot_limit = 2 * target - len(candidates)
+        block_limit = 8 * target - len(candidates)
+        preview = self.snapshot_cache.preview_evictions(snapshot_limit)
+        idle: dict[int, KVCacheBlock] = {}
+        for block in islice(preview, block_limit):
+            if block.pool is self._weak_self and not block.ref_cnt:
+                idle[block.block_id] = block
+                if len(idle) == remaining:
+                    break
+        candidates.extend(idle.values())
         return candidates
 
 

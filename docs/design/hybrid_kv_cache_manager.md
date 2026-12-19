@@ -164,7 +164,7 @@ In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] 
 
 On supported hybrid models, `KVCacheCoordinator` indexes reusable prefixes by hash in `SnapshotCache`. A snapshot records the blocks each KV cache group needs to resume at the same token boundary. For example, a Mamba state at token 64 is useful only if the attention groups also have the blocks they need at token 64.
 
-Snapshots share blocks with their parents. Evicting a snapshot releases its references while preserving the blocks that other snapshots or active requests still need.
+Snapshots share blocks with their parents. Eviction releases a snapshot's references. Blocks still in use by other snapshots or active requests stay in place. Idle blocks return to the free queue and remain available by hash until reused.
 
 ### Block-based APC [deprecated]
 

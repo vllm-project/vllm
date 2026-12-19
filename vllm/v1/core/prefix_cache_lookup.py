@@ -101,13 +101,13 @@ def lookup_limited_context(
     num_request_tokens: int,
     blocks_by_group: list[list[KVCacheBlock]],
 ) -> int:
-    """Find the longest hit whose required window is cached beyond `start`."""
+    """Extend a verified prefix of `start` tokens through a cached window."""
     config, size, group_ids = group
     hash_size = pool.hash_block_size
     if not config.manager_cls.supports_fine_grained_hash_lookup:
         alignment = max(alignment, size)
     hit = round_down(end, alignment)
-    checked_from = hit // size
+    first_checked_block = hit // size
     last_block_tokens = min(alignment, size)
 
     while hit > start:
@@ -127,13 +127,13 @@ def lookup_limited_context(
                 blocks_by_group[gid].append(block)
             return hit
 
-        # Window lookups are block-aligned. Only check blocks between the
-        # snapshot and the part already matched in a longer window.
+        # On backoff, the new window overlaps the one we just checked.
+        # Only probe the gap between the snapshot and that overlap.
         assert alignment % size == 0
         first = max(0, hit - context) // size
         count = hit // size
-        stop = min(count, checked_from)
-        checked_from = first
+        stop = min(count, first_checked_block)
+        first_checked_block = first
         for i in range(max(first, start // size), stop):
             key = block_hashes[(i + 1) * size // hash_size - 1]
             blocks = pool.get_cached_block(key, group_ids)
@@ -147,6 +147,7 @@ def lookup_limited_context(
                     group_blocks.extend([pool.null_block] * (count - len(group_blocks)))
                 group_blocks[i] = block
         else:
+            # Every required block matched.
             break
 
     # Keep block indices aligned with the request. For example, a 16-token
@@ -159,5 +160,5 @@ def lookup_limited_context(
         if not blocks:
             blocks_by_group[gid] = [pool.null_block] * count
         elif start and hit > start:
-            blocks[:checked_from] = [pool.null_block] * checked_from
+            blocks[:first_checked_block] = [pool.null_block] * first_checked_block
     return hit

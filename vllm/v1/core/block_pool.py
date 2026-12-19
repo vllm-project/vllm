@@ -704,6 +704,11 @@ class BlockPool:
         : the prefix cache holds a private copy (`dst_block`)
         under the same hashes instead. Entries stay live; no events emitted.
         """
+        self._move_block_hashes(src_block, dst_block)
+
+    def _move_block_hashes(
+        self, src_block: KVCacheBlock, dst_block: KVCacheBlock
+    ) -> list[BlockHashWithGroupId]:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
@@ -713,6 +718,7 @@ class BlockPool:
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
         if moved_hashes:
             self._unmaterialized_block_ids.add(dst_block.block_id)
+        return moved_hashes
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.

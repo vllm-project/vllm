@@ -311,9 +311,9 @@ class CacheConfig:
       reproducible hashing. Requires the optional `xxhash` package."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
-    snapshots. `0` retains only semantic snapshots, including the latest
-    replay boundary and shared-prefix junctions. `None` retains snapshots
-    densely. Positive values additionally retain periodic snapshots at the
+    snapshots. During prefill, `0` keeps prompt replay boundaries and
+    shared-prefix junctions. `None` keeps every eligible boundary.
+    Positive values additionally retain periodic snapshots at the
     specified interval, which must be a multiple of the scheduler block size;
     positive values apply only to sliding-window cache groups (Mamba and hybrid
     Mamba models only allow `0` or `None`)."""

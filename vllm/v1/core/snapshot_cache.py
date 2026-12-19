@@ -75,18 +75,18 @@ class SnapshotCache:
 
         self.optional_context_groups: list[PrefixLookupGroup] = []
         self.fixed_context_groups: list[PrefixLookupGroup] = []
-        self.has_fixed_window = False
 
         # Context that prefill can rebuild is optional at snapshot creation.
         # Check which blocks the next request needs at lookup.
         for group in groups:
             if group.manager_cls.can_refill_context:
                 self.optional_context_groups.append(group)
-                continue
-            self.fixed_context_groups.append(group)
-            if not group.manager_cls.requires_full_context:
-                self.has_fixed_window = True
+            else:
+                self.fixed_context_groups.append(group)
 
+        self.has_fixed_window = any(
+            not g.manager_cls.requires_full_context for g in self.fixed_context_groups
+        )
         self.block_sizes = {
             i: g.block_size for g in self.fixed_context_groups for i in g.group_ids
         }
@@ -139,7 +139,7 @@ class SnapshotCache:
         return node.num_tokens
 
     def finish_request(self, key: BlockHash) -> None:
-        """Keep the two most recent consecutive prompts in LRU order."""
+        """Mark this prompt complete and keep the last two prompts in LRU order."""
         if self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST:
             return
         node = self.nodes.get(key)
@@ -174,11 +174,12 @@ class SnapshotCache:
             first_pass = remaining > 0
             remaining -= 1
             node = self.nodes[key]
-            shared = queue is self.lru and len(node.children) > 1
+            defer_shared = first_pass and queue is self.lru and len(node.children) > 1
             # After trying the other leaves, tail-first may have to remove
             # a fully referenced leaf to reach its idle parent.
-            if (first_pass and shared) or (
-                (first_pass or not tail_first)
+            check_readers = first_pass or not tail_first
+            if defer_shared or (
+                check_readers
                 and all(b.ref_cnt for b in chain.from_iterable(node.blocks))
             ):
                 self.lru[key] = None
@@ -208,9 +209,9 @@ class SnapshotCache:
             self._evict_first[prefix_hash] = None
         else:
             self.lru[prefix_hash] = None
+
         if node.parent is None:
             return
-
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
         if policy is SnapshotEvictionPolicy.TAIL_FIRST:
@@ -242,15 +243,14 @@ class SnapshotCache:
         """Update snapshots that reference a copied partial tail."""
         for key in moved_hashes:
             node = self.nodes.get(get_block_hash(key))
-            if node is None:
+            blocks = node.blocks[get_group_id(key)] if node else None
+            if not blocks or blocks[-1] is not src_block:
                 continue
-            group_blocks = node.blocks[get_group_id(key)]
-            if group_blocks and group_blocks[-1] is src_block:
-                group_blocks[-1] = dst_block
-                _owner(src_block).release_from_snapshot((src_block,))
-                _owner(dst_block).retain_for_snapshot((dst_block,))
-                if not src_block.cache_ref_cnt:
-                    break
+            blocks[-1] = dst_block
+            _owner(src_block).release_from_snapshot((src_block,))
+            _owner(dst_block).retain_for_snapshot((dst_block,))
+            if not src_block.cache_ref_cnt:
+                break
         assert not src_block.cache_ref_cnt
 
     def _released_groups(
@@ -264,13 +264,10 @@ class SnapshotCache:
         for gid, size in self.block_sizes.items():
             blocks = node.blocks[gid]
             start, end = node.inherited_range(gid, size, child.first_block[gid])
-            if start == end:
-                yield blocks
-                continue
             if start:
                 yield blocks[:start]
             if end < len(blocks):
-                yield blocks[end:]
+                yield blocks[end:] if end else blocks
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview blocks near eviction for lazy offloading. Consume before mutation."""
@@ -354,6 +351,7 @@ class SnapshotCache:
         # Transfer existing references to one child. Each other child
         # takes a new reference to the blocks it inherits.
         first_child = None
+        only_child = len(node.children) == 1
         for child_hash in node.children:
             child = self.nodes[child_hash]
             if first_child is None:
@@ -362,7 +360,7 @@ class SnapshotCache:
             for gid, blocks in enumerate(node.blocks):
                 size = self.block_sizes.get(gid)
                 # Avoid copying a growing prefix down a chain of evictions.
-                if len(node.children) == 1 and (
+                if only_child and (
                     size is None
                     or (child.first_block[gid] == 0 and node.num_tokens % size == 0)
                 ):
