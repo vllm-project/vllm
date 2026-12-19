@@ -16,7 +16,9 @@ use tokio::sync::{Notify, OnceCell};
 use tracing::warn;
 
 use super::HfOverrides;
-use super::config::{HfTokenizerConfig, load_tokenizer_config};
+use super::config::{
+    HfTokenizerConfig, load_tokenizer_config, mistral_params_to_config, tekken_eos_token_id,
+};
 use crate::error::{Error, Result};
 
 const HF_TOKEN_ENV: &str = "HF_TOKEN";
@@ -192,6 +194,21 @@ impl ResolvedModelFiles {
             )));
         }
 
+        // A Mistral-native checkpoint has `params.json` and no `config.json`: derive the
+        // HF-shaped config from it, like Python's `config_format="mistral"`.
+        let mut config_path = config_path;
+        let mut config_temp_path = None;
+        if config_path.is_none()
+            && hf_config.is_none()
+            && let Some(params_path) = model_files.get_required("params.json").await?
+        {
+            let tekken_path = model_files.get_required("tekken.json").await?;
+            let temp = materialize_mistral_config(&params_path, tekken_path.as_deref())
+                .map_err(|error| Error::Tokenizer(error.as_report().to_string()))?;
+            config_path = Some(temp.to_path_buf());
+            config_temp_path = Some(Arc::new(temp));
+        }
+
         Ok(Self {
             tokenizer,
             tokenizer_config_path,
@@ -203,7 +220,7 @@ impl ResolvedModelFiles {
             processor_config_path: model_files.get_optional("processor_config.json").await?,
             chat_template_path,
             config_path,
-            config_temp_path: None,
+            config_temp_path,
         })
     }
 }
@@ -226,14 +243,32 @@ fn materialize_config(
         None => serde_json::json!({}),
     };
     overrides.apply(&mut config);
+    write_temp_config(&config, "patched")
+}
+
+/// Build an HF-shaped config from a Mistral-native `params.json` (and the EOS id in
+/// the `tekken.json` beside it) and write it to a temp file.
+fn materialize_mistral_config(
+    params_path: &Path,
+    tekken_path: Option<&Path>,
+) -> anyhow::Result<tempfile::TempPath> {
+    let params: serde_json::Value = serde_json::from_slice(&fs::read(params_path)?)
+        .with_context(|| format!("failed to parse {}", params_path.display()))?;
+    let eos_token_id = tekken_path.map(tekken_eos_token_id).transpose()?.flatten();
+    let config = mistral_params_to_config(&params, eos_token_id)
+        .with_context(|| format!("invalid {}", params_path.display()))?;
+    write_temp_config(&config, "Mistral")
+}
+
+fn write_temp_config(config: &serde_json::Value, kind: &str) -> anyhow::Result<tempfile::TempPath> {
     let file = tempfile::Builder::new()
         .prefix("vllm-rs-hf-config-")
         .suffix(".json")
         .tempfile()
-        .context("failed to create the patched HF model config")?;
-    serde_json::to_writer(file.as_file(), &config).with_context(|| {
+        .with_context(|| format!("failed to create the {kind} HF model config"))?;
+    serde_json::to_writer(file.as_file(), config).with_context(|| {
         format!(
-            "failed to write the patched HF model config {}",
+            "failed to write the {kind} HF model config {}",
             file.path().display()
         )
     })?;
@@ -253,7 +288,7 @@ impl std::fmt::Display for RequiredFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Tokenizer => "supported tokenizer",
-            Self::Config => "config.json",
+            Self::Config => "config.json or params.json",
             Self::Nothing => "snapshot",
         })
     }
@@ -394,7 +429,10 @@ impl SourceFiles {
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
             RequiredFile::Tokenizer => self.tokenizer_file().await?.is_some(),
-            RequiredFile::Config => self.get_required("config.json").await?.is_some(),
+            RequiredFile::Config => {
+                self.get_required("config.json").await?.is_some()
+                    || self.get_required("params.json").await?.is_some()
+            }
             RequiredFile::Nothing => true,
         })
     }

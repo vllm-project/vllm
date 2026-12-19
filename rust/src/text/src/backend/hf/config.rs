@@ -360,6 +360,52 @@ impl ModelConfig {
     }
 }
 
+/// Build the HF-shaped config the frontend reads from a Mistral-native `params.json`:
+/// the fields Python's mistral config parser maps that this frontend uses.
+pub(super) fn mistral_params_to_config(
+    params: &Value,
+    eos_token_id: Option<u32>,
+) -> anyhow::Result<Value> {
+    let params = params
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("params.json must be a JSON object"))?;
+    let vocab_size = params
+        .get("vocab_size")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow::anyhow!("params.json does not define `vocab_size`"))?;
+    let mut config = Map::new();
+    config.insert("model_type".to_string(), "mistral".into());
+    config.insert("vocab_size".to_string(), vocab_size.into());
+    if let Some(num_experts) = params.get("moe").and_then(|moe| moe.get("num_experts")) {
+        config.insert("num_local_experts".to_string(), num_experts.clone());
+    }
+    if let Some(eos_token_id) = eos_token_id {
+        config.insert("eos_token_id".to_string(), eos_token_id.into());
+    }
+    Ok(Value::Object(config))
+}
+
+/// The id of the `</s>` special token in a `tekken.json`, if it has one.
+pub(super) fn tekken_eos_token_id(path: &Path) -> anyhow::Result<Option<u32>> {
+    #[derive(Deserialize)]
+    struct SpecialToken {
+        rank: u32,
+        token_str: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Tekken {
+        special_tokens: Vec<SpecialToken>,
+    }
+    let tekken: Tekken =
+        read_checkpoint_json(path).map_err(|error| anyhow::anyhow!(error.to_report_string()))?;
+    Ok(tekken
+        .special_tokens
+        .iter()
+        .find(|token| token.token_str == "</s>")
+        .map(|token| token.rank))
+}
+
 /// Load the tokenizer-side EOS metadata if a config file is present.
 pub fn load_tokenizer_config(path: Option<&Path>) -> Result<HfTokenizerConfig> {
     read_json_file(path)
