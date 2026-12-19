@@ -23,6 +23,7 @@ _SUPPORTED_FS_KEYS = {
     "n_write_threads",
     "backpressure",
     "fsync",
+    "initial_weight_version",
 }
 
 _SUPPORTED_BACKPRESSURE_KEYS = {
@@ -130,6 +131,7 @@ class ECFileSystemTierConfig:
     n_write_threads: int
     backpressure: ECFileSystemBackpressureConfig
     fsync: bool
+    initial_weight_version: str | None = None
 
 
 def _parse_filesystem_tier(raw_tier: object) -> ECFileSystemTierConfig:
@@ -158,7 +160,12 @@ def _parse_filesystem_tier(raw_tier: object) -> ECFileSystemTierConfig:
             "filesystem secondary tier 'root_dir' must be an absolute path"
         )
 
+    version = raw_tier.get("initial_weight_version")
+    if version is not None and (not isinstance(version, str) or not version.strip()):
+        raise ValueError("initial_weight_version must be a non-empty string")
+
     return ECFileSystemTierConfig(
+        initial_weight_version=version,
         root_dir=root_dir,
         capacity_bytes=_get_positive_int(raw_tier, "capacity_bytes"),
         n_read_threads=_get_positive_int(

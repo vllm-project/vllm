@@ -243,6 +243,17 @@ def test_filesystem_tier_accepts_explicit_values(_vllm_config) -> None:
                     "type": "fs",
                     "root_dir": "/tmp/cache",
                     "capacity_bytes": 1,
+                    "initial_weight_version": "  ",
+                }
+            ],
+            r"initial_weight_version must be a non-empty string",
+        ),
+        (
+            [
+                {
+                    "type": "fs",
+                    "root_dir": "/tmp/cache",
+                    "capacity_bytes": 1,
                     "unknown": 2,
                 }
             ],

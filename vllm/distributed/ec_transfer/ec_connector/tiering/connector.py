@@ -21,7 +21,8 @@ class ECTieringConnector(ECCPUConnector):
     """CPU-primary connector with optional asynchronous secondary tiers.
 
     After an encoder cache reset, the engine uses its own filesystem keys
-    until shutdown. A restart uses the original shared namespace.
+    until shutdown or the next explicit version selection when opted in. A restart
+    uses the configured initial_weight_version or the original shared namespace.
     Use a different root_dir when restarting with different weights under
     the same model identity.
     """
@@ -58,4 +59,6 @@ class ECTieringConnector(ECCPUConnector):
         )
 
         self._encoder_cache_query = lambda request, input_id: None
-        return ECTieringScheduler(vllm_config)
+        scheduler = ECTieringScheduler(vllm_config)
+        self.select_weight_version = scheduler.select_weight_version
+        return scheduler
