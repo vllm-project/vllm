@@ -833,12 +833,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.adaptive_verification is not None and self.draft_early_exit is not None:
             self.adaptive_verification.enable_draft_early_exit(self.draft_early_exit)
 
-        self.block_tables = BlockTables(
+        self.block_table_kwargs: dict[str, Any] = dict(
             block_sizes=[g.block_size for g in kv_cache_groups],
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
-            device=self.device,
             slot_mapping_enabled=[g.uses_slot_mapping for g in kv_cache_groups],
             dcp_sharded=[g.dcp_sharded for g in kv_cache_groups],
             sliding_window_reach=[g.sliding_window_reach for g in kv_cache_groups],
@@ -846,6 +845,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
         )
+        self.block_tables = BlockTables(device=self.device, **self.block_table_kwargs)
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
         self.ubatch_runner = maybe_build_ubatch_runner(
@@ -950,6 +950,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 kv_caches_dict,
                 self.output_copy_stream,
             )
+            self.kv_connector.bind_model_runner(self)
 
             # AuxOutput connector requires resolved kv_cache_config.
             if self.vllm_config.aux_output_config.enabled:

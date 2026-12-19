@@ -130,6 +130,9 @@ class KVConnector:
     def set_disabled(self, disabled: bool) -> None:
         pass
 
+    def bind_model_runner(self, runner: Any) -> None:
+        pass
+
     def reset_capture_state(self) -> None:
         pass
 
@@ -469,6 +472,12 @@ class ActiveKVConnector(KVConnector):
             self._kv_checksums = kv_checksums
         elif kv_checksums is not None:
             kv_checksums.copy_event.synchronize()
+
+    def bind_model_runner(self, runner: Any) -> None:
+        # For connectors that run the model themselves (PrefillLaneConnector).
+        bind = getattr(self.kv_connector, "bind_model_runner", None)
+        if bind is not None:
+            bind(runner)
 
     def set_disabled(self, disabled: bool) -> None:
         # Ensure that layer-wise connector hooks aren't called when disabled.
