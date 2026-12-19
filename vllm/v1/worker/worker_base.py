@@ -160,6 +160,15 @@ class WorkerBase:
         """Basic health check (override for device-specific checks)."""
         return
 
+    def init_kv_connector_channel(
+        self, engine_id: bytes, local_only: bool
+    ) -> str | None:
+        """Start sending KV transfer reports through the connector channel to
+        the engine core whose routing id is `engine_id`, over IPC if
+        `local_only` (the engine core runs on this node). Returns the address
+        of this worker's end, or None to keep reporting with step outputs."""
+        return None
+
     def next_kv_transfer_poll_time(self) -> float | None:
         """When `poll_kv_transfers()` is next due between RPCs
         (`time.monotonic()`), or None if it isn't needed."""

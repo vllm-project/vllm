@@ -46,6 +46,10 @@ class _FakeExecutor:
     def init_kv_output_aggregator(self, connector: KVConnectorBase_V1) -> None:
         pass
 
+    def collective_rpc(self, method: str, args: tuple[Any, ...] = ()) -> list[None]:
+        # No worker opens a KV connector channel.
+        return [None]
+
 
 def _run_engine_core_handshake(
     monkeypatch: pytest.MonkeyPatch,

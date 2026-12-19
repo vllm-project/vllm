@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -127,9 +127,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None",
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
-        take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
     ):
-        self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
         # the one where the tensors were created.
@@ -199,13 +197,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_event.record(self.copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
-        try:
-            self.copy_event.synchronize()
-        finally:
-            if self.take_kv_transfer_results is not None:
-                # Include transfers that finished while the GPU ran this step.
-                # On failure, they are reported with the step's KV output.
-                self.take_kv_transfer_results(self.model_runner_output)
+        self.copy_event.synchronize()
 
         # NOTE(woosuk): The following code is to ensure compatibility with
         # the existing model runner.
@@ -327,32 +319,6 @@ class KVChecksumCopy:
             copy_stream.wait_stream(main_stream)
             self.record = pending.enqueue_async_cpu_copy()
             self.copy_event.record(copy_stream)
-
-
-class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
-    """An output carrying the record of `kv_checksums`, which are copied to host
-    memory on their own event so that the output's own copy need not wait for
-    them."""
-
-    def __init__(
-        self,
-        output: ModelRunnerOutput | AsyncModelRunnerOutput,
-        kv_checksums: KVChecksumCopy,
-    ):
-        self.output = output
-        self.kv_checksums = kv_checksums
-
-    def get_output(self) -> ModelRunnerOutput:
-        try:
-            if isinstance(self.output, AsyncModelRunnerOutput):
-                return self.output.get_output()
-            return self.output
-        finally:
-            # Also on failure, as the KV output is then salvaged.
-            self.kv_checksums.copy_event.synchronize()
-
-    def get_kv_connector_output(self) -> KVConnectorOutput | None:
-        return self.output.get_kv_connector_output()
 
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:

@@ -236,7 +236,12 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
                 (
                     1,
                     WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                    KVConnectorOutput(finished_recving={"req1"}, invalid_block_ids={7}),
+                    (
+                        "device error",
+                        KVConnectorOutput(
+                            finished_recving={"req1"}, invalid_block_ids={7}
+                        ),
+                    ),
                 )
             ]
         ),
@@ -261,14 +266,17 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
 
 @pytest.mark.parametrize("enable_ft", [True, False])
 def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
-    """A worker failing with KV output must not lose KV progress (FT only)."""
+    """A worker failing with KV output must not lose KV progress (FT only),
+    and without fault tolerance the failure surfaces with the worker's error."""
     executor = _make_failed_step_executor(enable_ft)
     aggregator = KVOutputAggregator(expected_finished_count=2)
 
     future = executor.collective_rpc(
         "sample_tokens", non_block=True, kv_output_aggregator=aggregator
     )
-    with pytest.raises(RuntimeError, match="[Ww]orker"):
+    with pytest.raises(
+        RuntimeError, match="workers failed" if enable_ft else "device error"
+    ):
         future.result()
 
     if enable_ft:

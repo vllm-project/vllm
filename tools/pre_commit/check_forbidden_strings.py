@@ -58,6 +58,7 @@ CHECK_STRINGS = {
             "vllm/distributed/device_communicators/shm_broadcast.py",
             "vllm/distributed/device_communicators/shm_object_storage.py",
             "vllm/distributed/device_communicators/shm_tensor_arena.py",
+            "vllm/distributed/kv_transfer/kv_connector/channel.py",
             "vllm/distributed/weight_transfer/ipc_engine.py",
             "vllm/distributed/weight_transfer/clients.py",
             "examples/rl/rlhf_http_ipc_no_vllm.py",
