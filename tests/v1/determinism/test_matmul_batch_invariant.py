@@ -202,6 +202,32 @@ def test_hopper_generic_matmul_config_is_bf16_only_and_hopper_only(monkeypatch):
     )
 
 
+@skip_unsupported
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA/ROCm only")
+@pytest.mark.parametrize("compiled", [True, False], ids=["compile", "breakable"])
+def test_linear_looks_up_tiles_at_runtime(monkeypatch, compiled):
+    # Dynamo must not freeze the M-bucketed tile lookup (#54243).
+    seen = []
+    get_config = bi._get_matmul_config
+
+    def spy(m, *args):
+        seen.append((m, torch.compiler.is_compiling()))
+        return get_config(m, *args)
+
+    monkeypatch.setattr(bi, "_get_matmul_config", spy)
+    torch.manual_seed(0)
+    w = torch.randn(3840, 4096, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    x = torch.randn(256, 4096, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    linear = bi.linear_batch_invariant
+    if compiled:
+        linear = torch.compile(linear, fullgraph=True, dynamic=True)
+    full = linear(x, w)
+    for m in (1, 48, 256):
+        seen.clear()
+        assert torch.equal(linear(x[:m], w), full[:m])
+        assert seen == [(m, False)]
+
+
 @pytest.fixture
 def batch_invariant_mode():
     # The overrides are process-global: remove them so later tests compare

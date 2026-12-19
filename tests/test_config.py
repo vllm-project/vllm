@@ -52,7 +52,6 @@ from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
-from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
 from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
@@ -1677,83 +1676,6 @@ def test_breakable_cudagraph_platform_default(
         default_breakable_cudagraph_architectures.cache_clear()
 
 
-@pytest.mark.parametrize(
-    "case,hidden,heads,intermediate,tp,expected",
-    [
-        ("bf16", 2048, (16, 8), 6144, 1, True),
-        ("bi-off", 2048, (16, 8), 6144, 1, False),
-        ("opt-out", 2048, (16, 8), 6144, 1, False),
-        ("eager", 2048, (16, 8), 6144, 1, False),
-        ("fp16", 2048, (16, 8), 6144, 1, False),
-        ("quantized", 2048, (16, 8), 6144, 1, False),
-        ("mxfp4", 2048, (16, 8), 6144, 1, False),
-        ("gpt_oss_mxfp4", 2048, (16, 8), 6144, 1, True),
-        ("qcfg-linear", 2048, (16, 8), 6144, 1, False),
-        ("qcfg-linear-args", 2048, (16, 8), 6144, 1, False),
-        ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
-        ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
-        ("untuned", 4096, (32, 32), 11008, 1, False),
-        ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
-        ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
-        ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
-        ("no-table", 2048, None, 6144, 1, False),
-    ],
-)
-def test_batch_invariant_breakable_cudagraph(
-    monkeypatch, case, hidden, heads, intermediate, tp, expected
-):
-    from vllm.config.vllm import default_breakable_cudagraph_architectures
-    from vllm.model_executor.determinism import batch_invariant_configs as bi_configs
-
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0" if case == "bi-off" else "1")
-    monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
-    if case == "opt-out":
-        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "0")
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
-    table = None if case == "no-table" else {(12288, 2048): None, (6144, 4096): None}
-    monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    family = "hopper" if case == "hopper-untuned" else "test"
-    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: family)
-    monkeypatch.setattr(
-        bi_configs,
-        "_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS",
-        {family: table} if table else {},
-    )
-    default_breakable_cudagraph_architectures.cache_clear()
-    config = object.__new__(VllmConfig)
-    config.model_config = SimpleNamespace(
-        architectures=["Qwen3ForCausalLM"],
-        enforce_eager=case == "eager",
-        dtype=torch.float16 if case == "fp16" else torch.bfloat16,
-        quantization={
-            "quantized": "fp8",
-            "mxfp4": "mxfp4",
-            "gpt_oss_mxfp4": "gpt_oss_mxfp4",
-        }.get(case),
-        quantization_config={
-            "qcfg-linear": {"linear": "fp8_per_tensor"},
-            "qcfg-linear-args": QuantizationConfigArgs(linear="fp8_per_tensor"),
-            "qcfg-targets": {"targets": {"re:.*qkv_proj": "fp8_per_tensor"}},
-            "qcfg-moe": {"moe": "fp8_per_tensor"},
-        }.get(case),
-        hf_text_config=SimpleNamespace(intermediate_size=intermediate),
-        get_hidden_size=lambda: hidden,
-        get_head_size=lambda: 128,
-        get_num_attention_heads=lambda pc: heads[0],
-        get_num_kv_heads=lambda pc: heads[1],
-    )
-    config.parallel_config = SimpleNamespace(tensor_parallel_size=tp)
-    config.compilation_config = CompilationConfig()
-    try:
-        assert config._maybe_enable_breakable_cudagraph() is expected
-        assert config.compilation_config.use_breakable_cudagraph is expected
-        if expected:
-            assert config.compilation_config.mode == CompilationMode.NONE
-    finally:
-        default_breakable_cudagraph_architectures.cache_clear()
-
-
 def _breakable_resolution_stub(architecture: str):
     config = SimpleNamespace(
         model_config=SimpleNamespace(architectures=[architecture]),
@@ -1801,15 +1723,22 @@ def test_breakable_cudagraph_resolution_is_per_config(monkeypatch):
         # Explicit opt-in enables breakable graphs for any architecture.
         ("Qwen2_5_VLForConditionalGeneration", "1", True),
         ("Qwen2_5_VLForConditionalGeneration", "0", False),
+        # Batch invariance keeps torch.compile unless breakable graphs are asked for.
+        ("Qwen2_5_VLForConditionalGeneration", None, False),
     ],
 )
+@pytest.mark.parametrize("batch_invariant", ["0", "1"])
 def test_breakable_cudagraph_env_override(
-    monkeypatch, architecture, env_value, expected
+    monkeypatch, architecture, env_value, expected, batch_invariant
 ):
     from vllm.config.vllm import default_breakable_cudagraph_architectures
 
-    monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", env_value)
-    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    if env_value is None:
+        monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", env_value)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", batch_invariant)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     default_breakable_cudagraph_architectures.cache_clear()
 
