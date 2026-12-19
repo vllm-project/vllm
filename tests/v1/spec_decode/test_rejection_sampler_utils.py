@@ -1103,6 +1103,69 @@ def test_synthetic_rejection_of_only_target_token(
     assert (sampled[valid] == only_token).all()
 
 
+def test_standard_rejection_empty_residual_keeps_old_resample():
+    """Outside synthetic mode, an empty residual comes only from fp32 rounding
+    and must not emit the rejected draft token. Here the draft logsumexp rounds
+    to 20, so log_q(0) == log_p(0) == 0 and the residual is empty, while the
+    rejected draft token 1 is forbidden by the target.
+    """
+    num_trials = 64
+    target_logits_1d = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    target_logits_1d[0] = 0.0
+    draft_logits_1d = torch.full((VOCAB_SIZE,), -80.0, device=DEVICE)
+    draft_logits_1d[0] = 20.0
+    draft_logits_1d[1] = 6.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, draft_logits_1d, 1, temperature=1.0, num_trials=num_trials
+    )
+    inputs["draft_sampled"].view(num_trials, 2)[:, 1] = 1
+
+    sampled, num_sampled = _rejection_sample(**inputs, num_speculative_steps=1)
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert (sampled[:, 0] == 0).all()
+
+
+@pytest.mark.parametrize("target_fill", [float("nan"), float("-inf")])
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+@pytest.mark.parametrize("placeholder_step", [0, 1])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_synthetic_placeholder_on_empty_target_in_range(
+    target_fill: float,
+    has_draft_logits: bool,
+    placeholder_step: int,
+    temperature: float,
+):
+    """A rejected -1 placeholder draft on an all-NaN or fully masked target row
+    must not be written as the sampled token in synthetic mode."""
+    torch.manual_seed(0)
+    num_trials = 16
+    K = 2
+    vocab_size = 20000  # 3 vocab blocks of 8192, padded to 4
+    target_logits_1d = torch.full((vocab_size,), target_fill, device=DEVICE)
+    draft_logits_1d = torch.randn(vocab_size, device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d,
+        draft_logits_1d,
+        K,
+        temperature=temperature,
+        num_trials=num_trials,
+    )
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+    inputs["draft_sampled"].view(num_trials, K + 1)[:, 1 + placeholder_step :] = -1
+    # Rate 1 accepts every valid draft, so only the placeholder is rejected.
+    rates = torch.ones(K, device=DEVICE)
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs, num_speculative_steps=K, synthetic_conditional_rates=rates
+    )
+
+    assert (num_sampled == placeholder_step + 1).all()
+    recovered = sampled[:, placeholder_step]
+    assert ((recovered >= 0) & (recovered < vocab_size)).all()
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_all_nan_target_logits_in_range(temperature: float):
     """Regression test for NaN breaking tl.argmax index bounds.

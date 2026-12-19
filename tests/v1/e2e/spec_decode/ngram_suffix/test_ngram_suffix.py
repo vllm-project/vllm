@@ -5,7 +5,6 @@ import math
 
 import pytest
 
-from tests.models.utils import check_logprobs_close
 from tests.utils import single_gpu_only
 from vllm import SamplingParams
 from vllm.config import CompilationConfig
@@ -207,40 +206,52 @@ def test_ngram_verification_applies_logit_bias_and_min_p(
 
 
 @single_gpu_only
-def test_synthetic_rejection_keeps_only_top_p_token(vllm_runner):
-    """Synthetic acceptance rejects drafts without looking at the target. When
-    top-p keeps one token, a rejected draft must still be replaced by that
-    token, so the output must match greedy decoding."""
+def test_synthetic_rejection_keeps_only_top_p_token(
+    model_name: str,
+    vllm_runner,
+):
+    """Synthetic acceptance rejects drafts without looking at the target. With
+    top_p=1e-6 the target keeps only its argmax token, so a rejected draft must
+    be replaced by that token and the output must match greedy decoding. When
+    the n-gram draft is the argmax token, rejecting it empties the residual."""
     with vllm_runner(
-        "meta-llama/Llama-3.2-1B-Instruct",
-        # Random weights repeat one token, so n-gram drafts are the only token
-        # top-p keeps.
-        load_format="dummy",
+        model_name,
         speculative_config={
             "method": "ngram",
             "prompt_lookup_max": 5,
             "prompt_lookup_min": 2,
             "num_speculative_tokens": 3,
             "rejection_sample_method": "synthetic",
-            "synthetic_acceptance_length": 1.875,
+            # Reject every draft, so every step resamples from the residual.
+            "synthetic_acceptance_length": 1.0,
         },
         max_model_len=2048,
         enforce_eager=True,
+        # The second run would reuse cached prompt KV computed with different
+        # shapes, which can flip near-tied argmax tokens.
+        enable_prefix_caching=False,
+        disable_log_stats=False,
     ) as runner:
+        llm = runner.llm
         prompts = get_test_prompts(mm_enabled=False, num_prompts=10)
 
         def generate(**params):
-            outputs = runner.llm.chat(
-                prompts,
-                SamplingParams(max_tokens=64, logprobs=5, ignore_eos=True, **params),
-            )
-            return [
-                (o.outputs[0].token_ids, o.outputs[0].text, o.outputs[0].logprobs)
-                for o in outputs
-            ]
+            def metric(name: str) -> float:
+                return get_spec_decode_metric_value(llm.get_metrics(), name)
 
-        greedy = generate(temperature=0.0)
-        top_p = generate(temperature=1.0, top_p=1e-6)
-    check_logprobs_close(
-        outputs_0_lst=greedy, outputs_1_lst=top_p, name_0="greedy", name_1="top_p"
-    )
+            drafts = metric("vllm:spec_decode_num_draft_tokens")
+            accepted = metric("vllm:spec_decode_num_accepted_tokens")
+            outputs = llm.chat(
+                prompts, SamplingParams(max_tokens=64, ignore_eos=True, **params)
+            )
+            return (
+                [o.outputs[0].token_ids for o in outputs],
+                metric("vllm:spec_decode_num_draft_tokens") - drafts,
+                metric("vllm:spec_decode_num_accepted_tokens") - accepted,
+            )
+
+        greedy, _, _ = generate(temperature=0.0)
+        top_p, num_drafts, num_accepted = generate(temperature=1.0, top_p=1e-6)
+    assert num_drafts > 0
+    assert num_accepted == 0
+    assert top_p == greedy

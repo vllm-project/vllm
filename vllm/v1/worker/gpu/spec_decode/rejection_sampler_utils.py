@@ -1102,6 +1102,7 @@ def _insert_resampled_kernel(
     # [max_num_reqs]
     temp_ptr,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    SYNTHETIC_MODE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
@@ -1144,17 +1145,21 @@ def _insert_resampled_kernel(
         + req_idx * resampled_local_argmax_stride
         + resampled_max_block_idx,
     )
-    rejected_draft_token = tl.load(
-        draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=-1
-    )
-    # The residual is empty only if the target equals the draft distribution,
-    # e.g. when synthetic acceptance rejects the one token top-p kept. The
-    # rejected draft token is then a sample of the target.
-    resampled = tl.where(
-        (resampled_max == float("-inf")) & (rejected_draft_token >= 0),
-        rejected_draft_token,
-        resampled,
-    )
+    if SYNTHETIC_MODE:
+        # Synthetic acceptance rejects drafts without looking at the target, so
+        # it can reject the one token top-p kept, which empties the residual.
+        # In exact arithmetic an empty residual means the target equals the
+        # draft distribution, so the rejected draft token is a sample of the
+        # target. Standard rejection only rejects x when p(x) < q(x), so it
+        # keeps the old path.
+        rejected_draft_token = tl.load(
+            draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=-1
+        )
+        resampled = tl.where(
+            (resampled_max == float("-inf")) & (rejected_draft_token >= 0),
+            rejected_draft_token,
+            resampled,
+        )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         resampled,
@@ -1512,6 +1517,7 @@ def rejection_sample(
         draft_sampled,
         temperature,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        SYNTHETIC_MODE=synthetic_conditional_rates is not None,
         # The kernel reads and updates num_sampled in place. Multiple warps can
         # observe the increment before loading the original resampling index.
         num_warps=1,
