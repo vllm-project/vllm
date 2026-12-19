@@ -22,6 +22,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.gemma4_slot import Gemma4SlotDecisionModelState
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.platforms import current_platform
+from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
@@ -358,18 +359,18 @@ KV_CACHE_CONFIG = KVCacheConfig(
 )
 
 
-def new_request(req_id, prompt_len, prefix_len=None, image=False):
+def new_request(req_id, prompt_len, prefix_len=None, image=False, pooling=False):
     ids = list(range(prompt_len))
     image_feature = MultiModalFeatureSpec(
         None, "image", req_id, PlaceholderRange(offset=2, length=4)
     )
-    extra_args = None if prefix_len is None else {PREFIX_LM_LEN: prefix_len}
+    extra = None if prefix_len is None else {PREFIX_LM_LEN: prefix_len}
     return NewRequestData(
         req_id,
         ids,
         [image_feature] if image else [],
-        SamplingParams(extra_args=extra_args),
-        None,
+        None if pooling else SamplingParams(extra_args=extra),
+        PoolingParams(task="classify", extra_kwargs=extra) if pooling else None,
         ([], []),
         0,
         None,
@@ -406,6 +407,15 @@ def new_input_batch(req_ids, scheduled, computed) -> InputBatch:
             CUDAGraphMode.PIECEWISE,
             {0: [(0, 5), (6, 9)]},
             {0: [], 1: [(2, 5)], 2: []},
+        ),
+        # A classify request sends its prefix length in PoolingParams.
+        (
+            ["pool", "causal"],
+            [10, 4],
+            [0, 0],
+            CUDAGraphMode.PIECEWISE,
+            {0: [(0, 5), (6, 9)]},
+            {0: [], 1: []},
         ),
         (
             ["img", "causal"],
@@ -460,6 +470,7 @@ def prepare_slot_attn(tmp_path, req_ids, scheduled, computed, mode):
     state.add_request(0, new_request("plm", 10, prefix_len=6))
     state.add_request(1, new_request("img", 12, image=True))
     state.add_request(2, new_request("causal", 4))
+    state.add_request(3, new_request("pool", 10, prefix_len=6, pooling=True))
 
     batch = new_input_batch(req_ids, scheduled, computed)
     return state.prepare_attn(
