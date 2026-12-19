@@ -70,8 +70,6 @@ from vllm.model_executor.models.glm4_1v import (
     Glm4vVisionTransformer,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.utils.torch_utils import PIN_MEMORY
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .utils import (
     maybe_prefix,
@@ -269,8 +267,9 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
             prefix,
         )
 
-        del self.post_conv_layernorm
-        del self.embeddings
+        # GLM-OCR only uses rotary position embeddings
+        self.post_conv_layernorm = None
+        self.embeddings = None
 
         patch_size = vision_config.patch_size
         temporal_patch_size = vision_config.temporal_patch_size
@@ -334,77 +333,6 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
             dtype=torch.get_default_dtype(),
         )
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        grid_thw: torch.Tensor | list[list[int]],
-        encoder_metadata: dict[str, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        del encoder_metadata
-        if isinstance(grid_thw, list):
-            grid_thw = torch.tensor(grid_thw, dtype=torch.int32)
-
-        # patchify
-        x = self.input_norm(x.to(device=self.device), self.dtype)
-        x = self.patch_embed(x)
-
-        # compute position embedding
-        rotary_pos_emb_cos, rotary_pos_emb_sin, image_type_ids = self.rot_pos_emb(
-            grid_thw
-        )
-        # compute cu_seqlens
-        cu_seqlens = torch.repeat_interleave(
-            grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
-        ).cumsum(dim=0, dtype=torch.int32)
-        # cat straight into a pinned buffer so the H2D copy stays non-blocking.
-        cu_seqlens = torch.cat(
-            [cu_seqlens.new_zeros(1), cu_seqlens],
-            out=cu_seqlens.new_empty(cu_seqlens.numel() + 1, pin_memory=PIN_MEMORY),
-        )
-        sequence_lengths = None
-        if self.attn_backend == AttentionBackendEnum.FLASHINFER:
-            cu_seqlens_np = cu_seqlens.numpy()
-            sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
-                self.attn_backend, cu_seqlens_np, self.device
-            )
-            max_seqlen = torch.tensor(
-                MMEncoderAttention.compute_max_seqlen(self.attn_backend, cu_seqlens_np),
-                dtype=torch.int32,
-            )
-            cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
-                self.attn_backend,
-                cu_seqlens_np,
-                self.hidden_size,
-                self.tp_size,
-                self.device,
-            )
-        else:
-            cu_seqlens = cu_seqlens.to(self.device, non_blocking=True)
-            # pre-compute max_seqlen for attn mask to reduce cuMemcpy operations
-            max_seqlen = self.compute_attn_mask_seqlen(cu_seqlens)
-
-        # transformers
-        x = x.unsqueeze(1)
-        for blk in self.blocks:
-            x = blk(
-                x,
-                cu_seqlens=cu_seqlens,
-                rotary_pos_emb_cos=rotary_pos_emb_cos,
-                rotary_pos_emb_sin=rotary_pos_emb_sin,
-                max_seqlen=max_seqlen,
-                sequence_lengths=sequence_lengths,
-            )
-
-        # adapter
-        x = self.post_layernorm(x)
-
-        x = x.view(-1, self.spatial_merge_size, self.spatial_merge_size, x.shape[-1])
-        x = x.permute(0, 3, 1, 2)
-        x = self.downsample(x).view(-1, self.out_hidden_size)
-        x = self.merger(x)
-
-        return x
-
 
 @MULTIMODAL_REGISTRY.register_processor(
     Glm4vMultiModalProcessor,
@@ -426,3 +354,9 @@ class GlmOcrForConditionalGeneration(Glm4vForConditionalGeneration):
                 input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
+
+    def get_encoder_cudagraph_config(self):
+        # The vision tower has no absolute position embeddings.
+        config = super().get_encoder_cudagraph_config()
+        config.buffer_keys = [k for k in config.buffer_keys if k != "pos_embeds"]
+        return config
