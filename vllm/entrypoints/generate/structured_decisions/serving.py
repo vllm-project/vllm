@@ -13,7 +13,11 @@ from vllm.entrypoints.openai.decisions.question_types import (
     build_question,
 )
 from vllm.entrypoints.openai.decisions.serving import BaseServingDecisions
-from vllm.entrypoints.openai.decisions.strategies import DecisionLimits, state_text
+from vllm.entrypoints.openai.decisions.strategies import (
+    DecisionLimits,
+    logical_input_tokens,
+    state_text,
+)
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 
 from .protocol import (
@@ -151,6 +155,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
             answers=answers,
             usage=DecisionUsage(
                 input_tokens=sum(r.input_tokens for r in reads),
+                logical_input_tokens=logical_input_tokens(reads),
                 output_tokens=sum(r.output_tokens for r in reads),
             ),
             diagnostics=diagnostics,

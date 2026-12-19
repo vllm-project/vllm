@@ -324,8 +324,9 @@ def render_prompts(
     template_kwargs: Mapping[str, Any],
     twice_max_tokens: int,
     max_model_len: int | None = None,
-) -> list[list[int]]:
-    """Encode the questions in request order, counting the shared state once."""
+) -> tuple[list[list[int]], list[int]]:
+    """Encode the questions in request order, each with the length of its
+    once-layout prompt, which counts the shared state once."""
     prefix, _, ending = _scaffold(tokenizer, state, False, template_kwargs)
     state_tokens = len(tokenizer.encode(prefix, add_special_tokens=False))
     if max_model_len is not None and state_tokens + 1 > max_model_len:
@@ -338,9 +339,9 @@ def render_prompts(
         tokenizer.encode(prefix + block + ending + ANSWER, add_special_tokens=False)
         for block in blocks
     ]
-    once_tokens = state_tokens + sum(len(ids) - state_tokens for ids in once)
-    if once_tokens > twice_max_tokens:
-        return once
+    once_tokens = [len(ids) for ids in once]
+    if state_tokens + sum(n - state_tokens for n in once_tokens) > twice_max_tokens:
+        return once, once_tokens
     prefix, middle, ending = _scaffold(tokenizer, state, True, template_kwargs)
     assert middle is not None
     return [
@@ -348,7 +349,7 @@ def render_prompts(
             prefix + block + middle + block + ending + ANSWER, add_special_tokens=False
         )
         for block in blocks
-    ]
+    ], once_tokens
 
 
 def discover_labels(

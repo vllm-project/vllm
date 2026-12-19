@@ -176,6 +176,9 @@ class OutputTokensDetails(DecisionModel):
 
 class OpenAIDecisionUsage(DecisionModel):
     input_tokens: int
+    logical_input_tokens: int = Field(
+        description="Input tokens of the request without what the read layout repeats."
+    )
     input_tokens_details: InputTokensDetails
     output_tokens: int
     output_tokens_details: OutputTokensDetails

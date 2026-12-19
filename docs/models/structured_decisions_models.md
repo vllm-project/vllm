@@ -141,7 +141,7 @@ Response, with probabilities that depend on the model:
       "confidence": 0.65
     }
   },
-  "usage": {"input_tokens": 142, "output_tokens": 3},
+  "usage": {"input_tokens": 142, "logical_input_tokens": 142, "output_tokens": 3},
   "diagnostics": {
     "team": {"label_mass": 0.93, "argmax_is_label": true},
     "urgent": {"label_mass": 0.98, "argmax_is_label": true},
@@ -154,6 +154,11 @@ Response, with probabilities that depend on the model:
 its whole vocabulary. A low value means most of the probability went to tokens
 that are not labels. `confidence` is the chosen option's probability over the
 whole vocabulary: its share of the labels times `label_mass`.
+
+`usage.input_tokens` counts the prompt tokens of every read the engine made.
+`usage.logical_input_tokens` counts each question's prompt once, without input
+a read strategy repeats. The two are equal unless the model's read strategy
+reads a request more than once, as [KnowLine](#knowline) does.
 
 #### Labels
 
@@ -271,6 +276,8 @@ Use OpenAI Python SDK 3.26.0 or newer for `client.decisions.create`.
 `input_text` parts. Answers retain question order and echo `name`, including
 `null` for unnamed questions. Choice values preserve strings and booleans.
 Score questions use the model's native score prompt, as on `/v1/systemone`.
+`usage` adds `logical_input_tokens` beside `input_tokens`, with the same
+meaning as on `/v1/systemone`.
 Each level is rendered in request order as its label or `label - description`
 when a description is supplied. The returned score is the probability-weighted
 average of the zero-based level indices.
@@ -507,8 +514,10 @@ endpoints and the server logs the reason.
 
 Gen1.5 reads the state and question twice when the single-pass request fits
 `twice_max_tokens` (default 3000), including a request exactly at the bound.
-The cutoff counts the shared state once. Usage counts both copies in each
-doubled prompt. To use one pass for every request, set
+The cutoff counts the shared state once. `usage.input_tokens` counts both
+copies in each doubled prompt; `usage.logical_input_tokens` counts the
+single-pass request and stays the same on both sides of the cutoff. To use one
+pass for every request, set
 `--hf-overrides '{"knowline_config": {"twice_max_tokens": 0}}'`. Include any
 other checkpoint marker fields you need because the override replaces the
 whole object.

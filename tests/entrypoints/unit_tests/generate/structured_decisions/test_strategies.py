@@ -494,6 +494,8 @@ async def test_state_is_prefilled_once_before_the_reads(
     )
     response = await serving.create_decision(request, raw_request)
     assert isinstance(response, StructuredDecisionResponse)
+    # One read per question repeats nothing, so both input counts agree.
+    assert response.usage.logical_input_tokens == response.usage.input_tokens
     calls = engine.generate.call_args_list
     assert len(calls) == n_questions + warms
     assert all(call.kwargs.get("data_parallel_rank") == 1 for call in calls)
@@ -1751,7 +1753,29 @@ def render_knowline(tok, state, questions, cutoff=3000, **kwargs):
         questions,
         template_kwargs={**KNOWLINE_KW, **kwargs},
         twice_max_tokens=cutoff,
+    )[0]
+
+
+def test_knowline_once_lengths_ignore_the_read_twice_layout(knowline_tokenizer):
+    """Each once-layout prompt's length is returned, not the doubled one's."""
+    tok = knowline_tokenizer
+    questions = [
+        knowline_question("noul"),
+        knowline_question("choice", {"a": None, "b": "two"}, "Which?", qid="other"),
+    ]
+    once, once_lengths = knowline.render_prompts(
+        tok, "shared state", questions, template_kwargs=KNOWLINE_KW, twice_max_tokens=0
     )
+    twice, twice_lengths = knowline.render_prompts(
+        tok,
+        "shared state",
+        questions,
+        template_kwargs=KNOWLINE_KW,
+        twice_max_tokens=3000,
+    )
+    assert tok.decode(twice[0]).count("shared state") == 2
+    assert once_lengths == twice_lengths == list(map(len, once))
+    assert sum(once_lengths) < sum(map(len, twice))
 
 
 def test_knowline_prompt_matches_the_checkpoint(knowline_tokenizer):
@@ -2252,6 +2276,66 @@ async def test_knowline_decisions_prompt_with_single_pass_override(
     ):
         text = strategy.tokenizer.decode(call.args[0]["prompt_token_ids"])
         assert text.count(block) == 1 and "Read the same input again" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "knowline_context,reads_twice",
+    [({"twice_max_tokens": 0}, False), ({}, True)],
+    indirect=["knowline_context"],
+)
+async def test_knowline_usage_reports_the_once_layout_on_both_endpoints(
+    knowline_reader, knowline_tokenizer, reads_twice
+):
+    """`logical_input_tokens` counts each once-layout prompt; `input_tokens`
+    counts what the engine read."""
+    engine = knowline_reader.context.engine_client
+    state = "word " * 200
+    model = engine.model_config.model
+    once, _ = knowline.render_prompts(
+        knowline_tokenizer,
+        state,
+        [
+            knowline_question("noul", instructions="Refund?"),
+            knowline_question("noul", instructions="Urgent?", qid="other"),
+        ],
+        template_kwargs=KNOWLINE_KW,
+        twice_max_tokens=0,
+    )
+    systemone = await serving(engine, knowline_reader).create_decision(
+        StructuredDecisionRequest(
+            model=model,
+            state=state,
+            questions={
+                "q": {"type": "noul", "instructions": "Refund?"},
+                "other": {"type": "noul", "instructions": "Urgent?"},
+            },
+        )
+    )
+    decisions = OpenAIServingDecisions(
+        serving(engine, knowline_reader).models, knowline_reader
+    )
+    response = await decisions.create_decisions(
+        DecisionRequest(
+            model=model,
+            input=state,
+            questions=[
+                {"type": "predicate", "instructions": "Refund?"},
+                {"type": "predicate", "instructions": "Urgent?"},
+            ],
+        )
+    )
+    calls = engine.generate.call_args_list
+    assert len(calls) == 4
+    for reply, read in zip((systemone, response), (calls[:2], calls[2:]), strict=True):
+        assert not isinstance(reply, ErrorResponse), reply
+        assert reply.usage.logical_input_tokens == sum(map(len, once))
+        assert reply.usage.input_tokens == sum(
+            len(call.args[0]["prompt_token_ids"]) for call in read
+        )
+        assert (
+            reply.usage.input_tokens > reply.usage.logical_input_tokens
+        ) is reads_twice
 
 
 NEMOTRON_TEMPLATE = (

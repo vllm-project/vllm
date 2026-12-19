@@ -132,6 +132,19 @@ class QuestionRead:
     cache_write_tokens: int = 0
     #: Where a joint read found this answer. Usage sits on each canvas's first read.
     slot: JointSlot | None = None
+    #: This question's tokens in the request's canonical layout. None counts
+    #: `input_tokens`.
+    logical_input_tokens: int | None = None
+
+
+def logical_input_tokens(reads: list[QuestionRead]) -> int:
+    """The input tokens of a request without what its layout repeats."""
+    return sum(
+        read.input_tokens
+        if read.logical_input_tokens is None
+        else read.logical_input_tokens
+        for read in reads
+    )
 
 
 def _read_template_kwargs(kwargs: dict[str, Any] | None) -> dict[str, Any]:
@@ -3035,7 +3048,7 @@ class KnowLineStrategy(ReadStrategy):
                 "this model reads a fixed prompt, so it takes no instructions"
             )
         questions = [self._as_trained(q) for q in questions]
-        rendered = await self._render_prompts(
+        rendered, once_tokens = await self._render_prompts(
             self.tokenizer,
             state,
             questions,
@@ -3083,13 +3096,16 @@ class KnowLineStrategy(ReadStrategy):
             data_parallel_rank=data_parallel_rank,
         )
         return [
-            self._question_read(r.result, ids, r.logprobs)
-            for ids, r in zip(label_groups, reads)
+            self._question_read(r.result, ids, r.logprobs, n)
+            for ids, r, n in zip(label_groups, reads, once_tokens, strict=True)
         ]
 
     @staticmethod
     def _question_read(
-        result: RequestOutput, ids: list[int], logprobs: list[float]
+        result: RequestOutput,
+        ids: list[int],
+        logprobs: list[float],
+        logical_input_tokens: int,
     ) -> QuestionRead:
         if not any(math.isfinite(lp) for lp in logprobs):
             raise GenerationError("no finite label logprob")
@@ -3100,6 +3116,7 @@ class KnowLineStrategy(ReadStrategy):
             argmax_is_label=len(token_ids) > 0 and token_ids[0] in ids,
         )
         read.input_tokens = len(result.prompt_token_ids or ())
+        read.logical_input_tokens = logical_input_tokens
         read.output_tokens = len(token_ids)
         read.cached_tokens = result.num_cached_tokens or 0
         read.cache_write_tokens = result.num_cache_creation_tokens or 0

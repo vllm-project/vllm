@@ -87,6 +87,8 @@ def test_openai_decisions_text_questions(server):
     usage = body["usage"]
     assert usage["output_tokens"] == 3
     assert usage["total_tokens"] == usage["input_tokens"] + usage["output_tokens"]
+    # Next-token reads do not repeat input, so both input counts agree.
+    assert usage["logical_input_tokens"] == usage["input_tokens"]
 
 
 def test_openai_decisions_rejects_images(server):
