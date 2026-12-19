@@ -1119,7 +1119,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
 
     """
 
-    shard_ids: tuple[str, ...] = ("q", "k", "v")
+    shard_ids: tuple[str | int, ...] = ("q", "k", "v")
 
     def __init__(
         self,

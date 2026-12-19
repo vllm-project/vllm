@@ -56,8 +56,10 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
             replay_config, device, CUDAGraphMode.PIECEWISE, {1: scheduler.max_num_seqs}
         )
         self.layers = layers
-        self.breakable_cg_runner: BreakableCUDAGraphWrapper = BreakableCUDAGraphWrapper(
-            layers.run_layers, replay_config, runtime_mode=CUDAGraphMode.PIECEWISE
+        self.breakable_cg_runner: BreakableCUDAGraphWrapper | None = (
+            BreakableCUDAGraphWrapper(
+                layers.run_layers, replay_config, runtime_mode=CUDAGraphMode.PIECEWISE
+            )
         )
         config, act = vllm_config.model_config.hf_config, vllm_config.model_config.dtype
         assert isinstance(act, torch.dtype)
@@ -100,6 +102,7 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
                 with override_forward_context(
                     replace(context, cudagraph_runtime_mode=cg_mode)
                 ):
+                    assert self.breakable_cg_runner is not None
                     self.breakable_cg_runner(*inputs)
 
             return forward_fn
@@ -115,6 +118,7 @@ class DecoderReplayCudaGraphManager(CudaGraphManager):
         batch_descriptor = get_forward_context().batch_descriptor
         assert batch_descriptor is not None
         num_tokens = batch_descriptor.num_tokens
+        assert self.breakable_cg_runner is not None
         outputs = self.breakable_cg_runner(
             *(buf[:num_tokens] for buf in self.input_buffers)
         )

@@ -91,7 +91,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     allows_deferred_primary: ClassVar[bool] = True
-    medium: ClassVar[Medium] = Medium.STORAGE
+    medium: ClassVar[Medium | None] = Medium.STORAGE
 
     def __init__(
         self,
@@ -298,6 +298,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 store_keys = record.job.keys
                 self._lookup_manager.mark_present(store_keys)
                 if self.events is not None and store_keys:
+                    assert self.medium is not None
                     req_ctx = record.job.req_context
                     self.events.append(
                         OffloadingEvent(
