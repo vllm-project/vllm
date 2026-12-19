@@ -408,6 +408,25 @@ class BasilDecodeStates:
             self.is_commit[slots, None], 0.0, self.sigma_table[num_fixed]
         )
 
+    @torch.compile(dynamic=True)
+    def add_canvas_inputs(
+        self,
+        rows: torch.Tensor,
+        slots: torch.Tensor,
+        local_pos: torch.Tensor,
+        embeds: torch.Tensor,
+        sigma: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """Feed each canvas row of a pass its slot's loophole latent and noise
+        level. Every canvas holds the block at the block's positions; only its
+        KV slots differ."""
+        cl = self.canvas_length
+        canvas = local_pos // cl
+        embeds[rows] += self.loophole[slots, local_pos % cl]
+        sigma[rows] = self.canvas_sigma[slots, canvas]
+        positions[rows] -= canvas * cl
+
     def reset(self, slots: torch.Tensor) -> None:
         """Start a new block of uniform noise with no position frozen."""
         self.canvas[slots] = torch.randint_like(self.canvas[slots], self.vocab_size)
@@ -512,15 +531,14 @@ class BasilModelState(ModelState):
         if input_batch.num_draft_tokens:
             # The canvas tokens are exactly the logits rows.
             n = int(input_batch.cu_num_logits_np[input_batch.num_reqs])
-            rows = input_batch.logits_indices[:n]
-            slots = input_batch.expanded_idx_mapping[:n]
-            local_pos = input_batch.expanded_local_pos[:n]
-            canvas = local_pos // self.canvas_length
-            embeds[rows] += self.states.loophole[slots, local_pos % self.canvas_length]
-            sigma[rows] = self.states.canvas_sigma[slots, canvas]
-            # Every canvas holds the block at the block's positions; only its
-            # KV slots differ.
-            positions[rows] -= canvas * self.canvas_length
+            self.states.add_canvas_inputs(
+                input_batch.logits_indices[:n],
+                input_batch.expanded_idx_mapping[:n],
+                input_batch.expanded_local_pos[:n],
+                embeds,
+                sigma,
+                positions,
+            )
         return inputs
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
@@ -595,14 +613,6 @@ def block_ranges(
             else [(0, max_model_len - 1)]
         )
     return ranges
-
-
-@torch.compile(dynamic=True)
-def _top_logprobs(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Argmax token of each row and its log-probability."""
-    logits = logits.float()
-    top, token = logits.max(dim=-1)
-    return token, top - logits.logsumexp(dim=-1)
 
 
 _NO_PENALTIES_STATE = SimpleNamespace(output_bin_counts=None)
@@ -681,7 +691,7 @@ class BasilSampler:
         each request emits and how many.
         """
         states = self.states
-        cl, k = states.canvas_length, states.num_guesses
+        cl = states.canvas_length
         width = states.num_canvases * cl
         device = latents.device
         sampled = self._sampled[: len(slots_np)]
@@ -698,25 +708,46 @@ class BasilSampler:
         if not rows_np.size:
             return sampled, num_sampled
 
-        rows = async_tensor_h2d(rows_np.astype(np.int64), device=device)
-        slots = async_tensor_h2d(slots_np[rows_np].astype(np.int64), device=device)
         num_logits_np = num_logits_np[rows_np]
-        num_logits = async_tensor_h2d(num_logits_np.astype(np.int64), device=device)
-        valid_len = num_logits.clamp_max(cl)
-        pos = torch.arange(cl, device=device)
-        valid = pos < valid_len[:, None]
+        rows, slots, num_logits = async_tensor_h2d(
+            np.stack([rows_np, slots_np[rows_np], num_logits_np]),
+            device=device,
+            dtype=torch.int64,
+        )
         if num_logits_np.min() < width:
             # A pass cut short by max_model_len: pad its rows to the full width.
             starts = num_logits.cumsum(0) - num_logits
             index = starts[:, None] + torch.arange(width, device=device)
             latents = latents[index.clamp_max(latents.shape[0] - 1).flatten()]
         latents = latents.view(len(rows_np), states.num_canvases, cl, -1)
-
-        is_commit = states.is_commit[slots]
         sigma = states.canvas_sigma[slots].repeat_interleave(cl, dim=1)
-        token, score = _top_logprobs(
-            self.compute_logits(latents.flatten(0, 2), sigma.flatten())
-        )
+        logits = self.compute_logits(latents.flatten(0, 2), sigma.flatten())
+        self._advance(logits, latents, rows, slots, num_logits, sampled, num_sampled)
+        return sampled, num_sampled
+
+    @torch.compile(dynamic=True)
+    def _advance(
+        self,
+        logits: torch.Tensor,
+        latents: torch.Tensor,
+        rows: torch.Tensor,
+        slots: torch.Tensor,
+        num_logits: torch.Tensor,
+        sampled: torch.Tensor,
+        num_sampled: torch.Tensor,
+    ) -> None:
+        """Pick from the pass's logits and update the slots' state."""
+        states = self.states
+        cl, k = states.canvas_length, states.num_guesses
+        width = states.num_canvases * cl
+        device = latents.device
+        valid_len = num_logits.clamp_max(cl)
+        pos = torch.arange(cl, device=device)
+        valid = pos < valid_len[:, None]
+        is_commit = states.is_commit[slots]
+        logits = logits.float()
+        top, token = logits.max(dim=-1)
+        score = top - logits.logsumexp(dim=-1)
         token = token.view(-1, states.num_canvases, cl)
         canvases, filled = states.canvases(slots)
         frozen = states.frozen[slots, None] | filled
@@ -744,7 +775,7 @@ class BasilSampler:
 
         # Go on from the canvas that holds exactly the kept guesses: freeze its
         # most likely open position and guess the next ones in order.
-        r = torch.arange(len(rows_np), device=device)
+        r = torch.arange(slots.shape[0], device=device)
         canvas, frozen, is_open = canvases[r, cont], frozen[r, cont], is_open[r, cont]
         token, latents = token[r, cont], latents[r, cont]
         order = score[r, cont].argsort(dim=-1, descending=True, stable=True)
@@ -774,7 +805,6 @@ class BasilSampler:
             self.loophole_norm(latents) * keep_latent[:, None, None]
         )
         states.publish(slots, self.draft_tokens)
-        return sampled, num_sampled
 
     def profile_run(self, hidden_states: torch.Tensor) -> None:
         """Run a denoising pass over every slot to profile its peak memory."""
