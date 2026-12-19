@@ -1045,6 +1045,11 @@ struct MacheteCollectiveMma {
 
     constexpr int K_BLOCK_MAX = size<2>(tCrA_load);
 
+    if (k_tile_count == 0) {
+      cute::clear(accum);
+      return;
+    }
+
     ConsumerToken barrier_token = {BarrierStatus::WaitAgain};
     // first k tile
     {
@@ -1177,6 +1182,9 @@ struct MacheteCollectiveMma {
   CUTLASS_DEVICE void mma_tail(MainloopPipeline pipeline,
                                PipelineState smem_pipe_release,
                                int k_tile_count) {
+    if (k_tile_count == 0) {
+      return;
+    }
     // Prologue GMMAs
     int prologue_mma_count = 1;
     k_tile_count -= prologue_mma_count;
