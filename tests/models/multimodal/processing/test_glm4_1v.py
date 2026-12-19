@@ -9,6 +9,7 @@ import pytest
 import torch
 import transformers
 from packaging.version import Version
+from PIL import Image
 
 from vllm.assets.video import VideoAsset
 from vllm.model_executor.models.glm4_1v import (
@@ -17,6 +18,7 @@ from vllm.model_executor.models.glm4_1v import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.encoder_budget import get_mm_max_toks_per_item
 from vllm.multimodal.inputs import batched_tensors_equal
 from vllm.multimodal.video import DynamicVideoBackend, VideoBackend
 
@@ -69,6 +71,25 @@ def test_get_max_video_frames_matches_glm_resize(
     assert num_frames == expected_num_frames
     assert info._get_video_max_pixels.call_count == 1
     assert info._get_vision_info.call_count == 600
+
+
+def test_image_budget_covers_non_square_images():
+    """A 3:2 photo needs more tokens than the largest square image."""
+    ctx = build_model_context(
+        "zai-org/GLM-4.1V-9B-Thinking", limit_mm_per_prompt={"image": 1}
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    processed = processor(
+        processor.dummy_inputs.get_dummy_text({"image": 1}),
+        mm_items=processor.info.parse_mm_data(
+            {"image": Image.new("RGB", (6000, 4000))}
+        ),
+        hf_processor_mm_kwargs={},
+    )
+    (placeholder,) = processed["mm_placeholders"]["image"]
+    budget = get_mm_max_toks_per_item(processor, {"image": 1}, cache=None)
+
+    assert budget["image"] == placeholder.get_num_embeds() == 6144
 
 
 def test_encoder_cudagraph_uses_model_video_frame_limit():

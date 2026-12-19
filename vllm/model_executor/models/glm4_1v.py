@@ -1227,19 +1227,22 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
         return self._get_longest_edge(size, "GLM4V video processor size")
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        # Use num_frames=1 for single-image budget estimation.
-        # _get_vision_info defaults to num_frames=16 (video), which
-        # makes smart_resize constrain 16*H*W <= max_pixels, vastly
-        # underestimating the spatial budget for a single image and
-        # causing encoder cache overflow for large images
-        # (see https://github.com/vllm-project/vllm/issues/34040).
-        max_image_size, _ = self._get_vision_info(
-            image_width=9999999,
-            image_height=9999999,
-            num_frames=1,
-            max_image_pixels=self._get_image_max_pixels(),
-        )
-        return max_image_size
+        # A square is usually not the largest grid under the pixel limit.
+        vision_config = self.get_hf_config().vision_config
+        factor = vision_config.patch_size * vision_config.spatial_merge_size
+        pixels_per_token = vision_config.temporal_patch_size * factor**2
+        max_tokens = max(self._get_image_max_pixels() // pixels_per_token, 1)
+
+        rows = cols = 1
+        for num_tokens in range(max_tokens, 0, -1):
+            rows = math.isqrt(num_tokens)
+            while num_tokens % rows:
+                rows -= 1
+            cols = num_tokens // rows
+            if cols <= 200 * rows:  # The aspect ratio limit of `smart_resize`
+                break
+
+        return ImageSize(width=cols * factor, height=rows * factor)
 
     def get_num_image_tokens(
         self,
