@@ -136,6 +136,7 @@ class LightOnOCRMultiModalProcessor(BaseMultiModalProcessor[LightOnOCRProcessing
     dummy_inputs=Mistral3DummyInputsBuilder,
 )
 class LightOnOCRForConditionalGeneration(Mistral3ForConditionalGeneration):
+    supports_encoder_tp_data = True
     supports_mm_device_do_normalize = False
     supports_tower_connector_lora = False
 

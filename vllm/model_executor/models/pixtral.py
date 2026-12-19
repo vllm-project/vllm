@@ -432,7 +432,6 @@ class PixtralEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
             [spec.output_tokens for spec in specs],
             self.config.text_config.hidden_size,
             tower.patch_conv.weight.dtype,
-            tower.patch_conv.weight.device,
         )
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
@@ -1329,7 +1328,11 @@ class VisionTransformer(nn.Module):
             )
 
         if self._freqs_cis.device != self.device:
-            self._freqs_cis = self._freqs_cis.to(device=self.device)
+            self._freqs_cis = (
+                async_tensor_h2d(self._freqs_cis, device=self.device)
+                if self._freqs_cis.is_cpu
+                else self._freqs_cis.to(device=self.device)
+            )
 
         return self._freqs_cis
 
@@ -1354,9 +1357,7 @@ class VisionTransformer(nn.Module):
                 sequence_lengths,
                 self.attn_backend,
                 self.args.hidden_size,
-                1
-                if is_vit_use_data_parallel()
-                else get_tensor_model_parallel_world_size(),
+                1 if self.use_data_parallel else get_tensor_model_parallel_world_size(),
                 device,
                 num_sequences=num_sequences,
                 fp8_padded_hidden_size=self.fp8_padded_hidden_size,
