@@ -4,7 +4,7 @@
 
 It covers one delta-rule update per token (GDN) and several Householder updates
 per token (Gated DeltaProduct, `linear_num_householder > 1`): the linear-attention
-mixer of ML5 and of native trunks whose ragged_attention has GDP layers.
+mixer of Mistral 5 and of native trunks whose ragged_attention has GDP layers.
 KDA is in `mistral_kda_linear_attn`."""
 
 import functools
@@ -50,14 +50,14 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
+from vllm.models.mistral.mistral5.nvidia.gdp_decode_prep import (
     MAX_NUM_LOGITS,
     gdn_decode_prep,
 )
-from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
+from vllm.models.mistral.mistral5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
-from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
+from vllm.models.mistral.mistral5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
@@ -85,7 +85,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 logger = init_logger(__name__)
 
 # Largest decode batch whose decay/beta projection runs on ll_bf16_gemm rather
-# than cuBLAS (split-K wins up to 32 rows for ML5's K >= 2048 shapes).
+# than cuBLAS (split-K wins up to 32 rows for Mistral 5's K >= 2048 shapes).
 LL_BF16_DISPATCH_MAX_TOKENS = 32
 
 # Optional GPU-only kernels: CPU-only environments may lack cuDNN's frontend or
@@ -920,7 +920,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def _warm_up_ll_bf16_decay_beta(self) -> None:
         """Compile `w_decay_beta`'s ll_bf16 kernels in the profile run, not on
         first use. kernel_warmup warms only GateLinear's fp32-output shapes; this
-        GEMM outputs bf16. Only split-K shapes (K >= 2048, as in ML5) are warmed:
+        GEMM outputs bf16. Only split-K shapes (K >= 2048, as in Mistral 5) are warmed:
         dot-product shapes compile a kernel per M, which would add boot time for
         small test models, so they compile on first use."""
         if not self.ll_bf16_decay_beta:
@@ -1476,7 +1476,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         layer_name = _encode_layer_name(self.prefix)
         decay_beta = (
-            torch.ops.vllm.mistral_large5_gdp_decay_beta(
+            torch.ops.vllm.mistral5_gdp_decay_beta(
                 hidden_states,
                 layer_name=layer_name,
                 num_outputs=self.local_v_heads * (1 + self.num_householder),
@@ -1493,7 +1493,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output = hidden_states.new_empty(
             hidden_states.shape[0], self.output_dim // self.tp_size
         )
-        torch.ops.vllm.mistral_large5_gdp_attention(
+        torch.ops.vllm.mistral5_gdp_attention(
             mixed_qkv,
             decay,
             beta,
@@ -1507,7 +1507,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         return output
 
 
-def mistral_large5_gdp_decay_beta(
+def mistral5_gdp_decay_beta(
     hidden_states: torch.Tensor, layer_name: LayerNameType, num_outputs: int
 ) -> torch.Tensor:
     """A Gated DeltaNet layer's [tokens, num_outputs] decay and beta logits, in
@@ -1521,21 +1521,21 @@ def mistral_large5_gdp_decay_beta(
     return decay_beta
 
 
-def _mistral_large5_gdp_decay_beta_fake(
+def _mistral5_gdp_decay_beta_fake(
     hidden_states: torch.Tensor, layer_name: LayerNameType, num_outputs: int
 ) -> torch.Tensor:
     return hidden_states.new_empty(hidden_states.shape[0], num_outputs)
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_gdp_decay_beta",
-    op_func=mistral_large5_gdp_decay_beta,
-    fake_impl=_mistral_large5_gdp_decay_beta_fake,
+    op_name="mistral5_gdp_decay_beta",
+    op_func=mistral5_gdp_decay_beta,
+    fake_impl=_mistral5_gdp_decay_beta_fake,
 )
 
 
 @eager_break_during_capture
-def mistral_large5_gdp_attention(
+def mistral5_gdp_attention(
     mixed_qkv: torch.Tensor,
     decay: torch.Tensor,
     beta: torch.Tensor,
@@ -1550,8 +1550,8 @@ def mistral_large5_gdp_attention(
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_gdp_attention",
-    op_func=mistral_large5_gdp_attention,
+    op_name="mistral5_gdp_attention",
+    op_func=mistral5_gdp_attention,
     mutates_args=["output"],
 )
 

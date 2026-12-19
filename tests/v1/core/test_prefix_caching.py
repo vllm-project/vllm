@@ -1213,7 +1213,7 @@ def test_hisparse_deferred_free_retains_host_blocks_until_fence():
     blocks = manager.pop_blocks_for_free(request)
     assert host_pool.get_num_free_blocks() < host_free
     assert blocks and any(host_pool.blocks[b.block_id] is b for b in blocks)
-    manager.block_pool.free_blocks(reversed(blocks))
+    manager.block_pool.free_blocks(blocks)
     assert host_pool.get_num_free_blocks() == host_free
     assert manager.block_pool.get_num_free_blocks() == device_free
 
@@ -1242,7 +1242,7 @@ def test_hisparse_host_cow_copy_is_drained_without_a_gpu_pool():
     assert len(copies) == 1
     assert copies[0].src_block_id == source_block.block_id
     assert copies[0].dst_block_id == new_blocks[0].block_id
-    source_manager.free("cow")
+    source_manager.block_pool.free_blocks(source_manager.pop_blocks_for_free("cow"))
     assert source_block.ref_cnt > 0 and new_blocks[0].ref_cnt > 0
     assert coordinator.has_pending_work()
     connector.update_connector_output(
@@ -3685,6 +3685,53 @@ def test_evict():
     assert manager.block_pool.free_block_queue.num_free_blocks == 7
 
 
+def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit():
+    """Evicting half the cached blocks should preserve half the prefix."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(16, 28, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=16,
+    )
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, len(prompt)) is not None
+    manager.free(req)
+
+    # Five blocks per group consume one partial block and four cached blocks.
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 64
+
+
+def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
+    """A skipped SWA prefix must not shift its blocks relative to FA."""
+    config = make_kv_cache_config(block_size=32, num_blocks=16)
+    swa = _swa_layer(
+        block_size=16,
+        sliding_window=32,
+        num_kv_heads=2,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["swa"], swa))
+    manager = make_kv_cache_manager(config, max_model_len=8192, hash_block_size=16)
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, 64) is not None
+    req.num_computed_tokens = 64
+    # The second chunk releases the first two SWA blocks.
+    assert manager.allocate_slots(req, len(prompt) - 64) is not None
+    manager.free(req)
+
+    # Eight allocations consume one unused block, both partial blocks, the
+    # two skipped SWA blocks and the last 32 tokens (one FA and two SWA).
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 96
+
+
 def test_hash_block_correct_reuse():
     """This tests when a previously cached block is reused as a new block,
     its hash metadata should be correctly reset.
@@ -3849,6 +3896,19 @@ def test_prefix_cache_hit_limit(kwargs, expected_limit):
     )
     assert request.prefix_cache_hit_limit == expected_limit
     assert request.skip_reading_external_kv == (expected_limit is not None)
+
+
+def test_attention_free_request_has_no_blocks_to_release():
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
+        max_model_len=128,
+        enable_caching=False,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    req = make_request("0", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, req.num_tokens) is not None
+    assert manager.pop_blocks_for_free(req) == []
 
 
 def test_basic_prefix_caching_disabled():
@@ -8117,7 +8177,7 @@ def test_kv_cache_manager_encapsulation_helpers():
     # Deferred block return round-trip.
     popped = manager.pop_blocks_for_free(req)
     assert popped
-    manager.free_blocks(reversed(popped))
+    manager.free_blocks(popped)
     assert manager.get_num_free_blocks() == initial_free
 
     # Block-ID refcount pinning round-trip.
