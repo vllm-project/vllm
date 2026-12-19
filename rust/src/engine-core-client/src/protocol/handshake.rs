@@ -31,6 +31,9 @@ pub struct KvEventsConfig {
     pub publisher: String,
     pub endpoint: String,
     pub replay_endpoint: Option<String>,
+    /// Snapshot ROUTER address reported by EngineCore when snapshots are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_endpoint: Option<String>,
     pub buffer_steps: u32,
     pub hwm: u32,
     pub max_queue_size: u32,

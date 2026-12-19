@@ -80,6 +80,12 @@ pub enum Error {
     },
     #[error("the engine of data parallel rank {rank} does not publish KV cache events")]
     KvEventsNotPublished { rank: u32 },
+    #[error("the engine of data parallel rank {rank} has no KV snapshot endpoint configured")]
+    KvSnapshotsNotEnabled { rank: u32 },
+    #[error("KV snapshots are unavailable on data parallel rank {rank}")]
+    KvSnapshotUnavailable { rank: u32 },
+    #[error("KV snapshot stream lost continuity on data parallel rank {rank}: {message}")]
+    KvSnapshotDataLoss { rank: u32, message: String },
     #[error("engine-core output dispatcher closed: {message}")]
     DispatcherClosed { message: String },
     #[error("engine-core client is closed: {message}")]
