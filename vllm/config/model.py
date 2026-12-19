@@ -168,6 +168,11 @@ AttnTypeStr = Literal[
 ]
 
 
+# Fields the language model of a composite config reads from its text_config,
+# so a top-level override does not change the language model's value.
+_TEXT_CONFIG_ONLY_OVERRIDES = ("rope_parameters",)
+
+
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class ModelConfig:
     """Configuration for the model."""
@@ -621,6 +626,23 @@ class ModelConfig:
                 cls._update_nested(attr, value)
             else:
                 # It's a dict-valued parameter - set it directly
+                text_config = getattr(config, "text_config", None)
+                if (
+                    key in _TEXT_CONFIG_ONLY_OVERRIDES
+                    and attr is None
+                    and text_config is not config
+                    and hasattr(text_config, key)
+                ):
+                    logger.warning_once(
+                        "hf_overrides sets %r on the top-level %s. This does "
+                        "not update text_config.%s, which the language model "
+                        "reads. To change the text config, use hf_overrides="
+                        "{'text_config': {%r: ...}}.",
+                        key,
+                        type(config).__name__,
+                        key,
+                        key,
+                    )
                 setattr(config, key, value)
 
     def __post_init__(
