@@ -169,7 +169,7 @@ class OpenAIServingChat(GenerateBaseServing):
             tokenizer=self.renderer.tokenizer,
         )
         self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
-        # Only prefix caching on hybrid models reads `prior_reasoning`.
+        # Only prefix caching on hybrid models reads `reasoning_reuse`.
         self.template_reasoning: TemplateReasoning | None = None
         if (
             self.model_config.is_hybrid

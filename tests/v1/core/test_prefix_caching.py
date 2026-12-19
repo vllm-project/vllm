@@ -7695,7 +7695,7 @@ def test_mamba_deprioritize_superseded_state():
 
 
 def test_mamba_superseded_state_spares_chain_base():
-    """With `prior_reasoning="dropped_at_user"`, the superseded-state rule
+    """With `reasoning_reuse="within_tool_loop"`, the superseded-state rule
     spares the base of the chain of continuations (the first turn's state, each
     turn extends the previous one)."""
     block_size = 16
@@ -7836,7 +7836,7 @@ def _dau_request(
     prompt_token_ids: list[int],
     block_size: int,
     hash_fn: Callable,
-    prior_reasoning: str | None = "dropped_at_user",
+    reasoning_reuse: str | None = "within_tool_loop",
     tool_call_end_token_ids: list[int] | None = None,
 ) -> Request:
     """A request whose template drops reasoning at each new user message
@@ -7848,7 +7848,7 @@ def _dau_request(
         hash_fn,
         sampling_params=SamplingParams(
             max_tokens=17,
-            prior_reasoning=prior_reasoning,
+            reasoning_reuse=reasoning_reuse,
             tool_call_end_token_ids=tool_call_end_token_ids,
         ),
     )
@@ -8000,43 +8000,48 @@ _TOOL_END = 1031  # the last output token of `_run_mamba_finished_request(..., 3
 
 @pytest.mark.parametrize("deferred_free", [False, True])
 @pytest.mark.parametrize(
-    "prior_reasoning,end_ids,status,expected",
+    "reasoning_reuse,end_ids,status,expected",
     [
         # base, hit, own prompt state, decode state of the second request
         (None, None, "stopped", ("aged", "fresh", "fresh", "fresh")),
-        ("kept", None, "stopped", ("aged", "fresh", "fresh", "fresh")),
-        ("always_dropped", None, "stopped", ("aged", "fresh", "fresh", "demoted")),
+        ("always", None, "stopped", ("aged", "fresh", "fresh", "fresh")),
+        ("never", None, "stopped", ("aged", "fresh", "fresh", "demoted")),
         (
-            "dropped_at_user",
+            "within_tool_loop",
             [_TOOL_END],
             "stopped",
             ("fresh", "fresh", "demoted", "fresh"),
         ),
-        ("dropped_at_user", None, "stopped", ("fresh", "fresh", "demoted", "fresh")),
-        ("dropped_at_user", [], "stopped", ("fresh", "demoted", "demoted", "demoted")),
+        ("within_tool_loop", None, "stopped", ("fresh", "fresh", "demoted", "fresh")),
+        ("within_tool_loop", [], "stopped", ("fresh", "demoted", "demoted", "demoted")),
         # Aborted: no prediction.
-        ("dropped_at_user", [], "aborted", ("aged", "fresh", "fresh", "fresh")),
-        ("dropped_at_user", [7], "stopped", ("fresh", "demoted", "demoted", "demoted")),
+        ("within_tool_loop", [], "aborted", ("aged", "fresh", "fresh", "fresh")),
+        (
+            "within_tool_loop",
+            [7],
+            "stopped",
+            ("fresh", "demoted", "demoted", "demoted"),
+        ),
     ],
 )
 def test_mamba_finish_protects_predicted_resume_state(
-    prior_reasoning, end_ids, status, expected, deferred_free
+    reasoning_reuse, end_ids, status, expected, deferred_free
 ):
     """At a normal finish, the state the next request is predicted to resume
     from is refreshed and the request's other states are deprioritized, from
-    `prior_reasoning` and, for `dropped_at_user`, whether the output ends in a
+    `reasoning_reuse` and, for `within_tool_loop`, whether the output ends in a
     tool call. The second request continues the first (a tool loop): its base
     is the first prompt state, its hit the first decode state (freed by the
     second request, so fresh unless deprioritized)."""
     manager = _make_chain_base_manager()
     older = make_request("old", [8] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, older, [32, 40], 32) == 0
-    first = _dau_request("r1", [1] * 40, 16, sha256, prior_reasoning, [_TOOL_END])
+    first = _dau_request("r1", [1] * 40, 16, sha256, reasoning_reuse, [_TOOL_END])
     assert _run_mamba_finished_request(manager, first, [32, 40], 32) == 0
     other = make_request("o", [9] * 40, 16, sha256)
     assert _run_mamba_finished_request(manager, other, [32, 40], 32) == 0
     tokens = list(first.all_token_ids) + [2] * 16
-    second = _dau_request("r2", tokens, 16, sha256, prior_reasoning, end_ids)
+    second = _dau_request("r2", tokens, 16, sha256, reasoning_reuse, end_ids)
     status = (
         RequestStatus.FINISHED_STOPPED
         if status == "stopped"

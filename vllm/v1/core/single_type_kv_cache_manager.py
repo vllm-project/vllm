@@ -2939,10 +2939,10 @@ class MambaManager(SingleTypeKVCacheManager):
         finish, refresh the states the next request is predicted to resume from
         and deprioritize the request's other states.
 
-        The prediction comes from `SamplingParams.prior_reasoning` (how the chat
-        template renders this output in a follow-up prompt) and, when reasoning
-        is dropped at each new user message, from whether the output ends in a
-        tool call. Unset or `kept`: refresh the request's own prompt state.
+        The prediction comes from `SamplingParams.reasoning_reuse` (whether
+        later requests reuse this output verbatim) and, when reasoning is
+        dropped at each new user message, from whether the output ends in a
+        tool call. Unset or `always`: refresh the request's own prompt state.
         Only normal finishes apply the prediction: a preempted request resumes
         itself, and an aborted one has no follow-up to predict.
         """
@@ -2959,18 +2959,18 @@ class MambaManager(SingleTypeKVCacheManager):
             if request.is_finished():
                 params = request.sampling_params
                 policy = (
-                    params.prior_reasoning
+                    params.reasoning_reuse
                     if params is not None and request.status in _FINISHED_NORMALLY
                     else None
                 )
                 junction = self._junction_hash(request)
                 # Not this request's state if it resumed there unchanged.
                 own_is_new = own is not None and own not in (hit, junction)
-                if policy is None or policy == "kept":
+                if policy is None or policy == "always":
                     # Even when the template repeats the output, clients may
                     # rewrite it, and the next request resumes from the prompt.
                     self._refresh_state(own)
-                elif policy == "always_dropped":
+                elif policy == "never":
                     # The next prompt drops the output.
                     self._refresh_state(own)
                     if d_block is not None:

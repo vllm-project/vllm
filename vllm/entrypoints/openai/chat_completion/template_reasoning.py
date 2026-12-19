@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Find out how the chat template renders an earlier output in a follow-up
-prompt and pass it to the engine as `SamplingParams.prior_reasoning`.
+prompt and pass it to the engine as `SamplingParams.reasoning_reuse`.
 
 A follow-up prompt can resume from a cached state only where it repeats the
 earlier conversation verbatim. Many templates drop earlier reasoning at each
@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from vllm.logger import init_logger
 from vllm.renderers.params import ChatParams
-from vllm.sampling_params import PriorReasoning, SamplingParams
+from vllm.sampling_params import ReasoningReuse, SamplingParams
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -104,7 +104,7 @@ async def classify_template(
     decode: Callable[[Sequence[int]], str],
     markers: tuple[str, str] = ("<think>", "</think>"),
     parses_reasoning: bool = True,
-) -> PriorReasoning | None:
+) -> ReasoningReuse | None:
     """Render a short conversation and its follow-ups to find out whether the
     template repeats an assistant output verbatim after a user message, only
     after a tool result, or never. `None` if rendering fails."""
@@ -135,21 +135,21 @@ async def classify_template(
         logger.debug("Chat template check failed: %s", e)
         return None
     if reusable["user"]:
-        return "kept"
+        return "always"
     if reusable["tool"]:
-        return "dropped_at_user"
-    return "always_dropped"
+        return "within_tool_loop"
+    return "never"
 
 
 class TemplateReasoning:
-    """Sets `prior_reasoning` on chat requests from a cached check of the chat
+    """Sets `reasoning_reuse` on chat requests from a cached check of the chat
     template, unless the client set it."""
 
     _MAX_TEMPLATES = 32
 
     def __init__(self, renderer: "BaseRenderer") -> None:
         self._renderer = renderer
-        self._checks: dict[str, asyncio.Task[PriorReasoning | None]] = {}
+        self._checks: dict[str, asyncio.Task[ReasoningReuse | None]] = {}
         self._end_token_ids: list[int] | None = None
         self._end_token_resolved = False
 
@@ -195,7 +195,7 @@ class TemplateReasoning:
 
     def _check(
         self, request: "ChatCompletionRequest", parser: "Parser | None"
-    ) -> "asyncio.Task[PriorReasoning | None]":
+    ) -> "asyncio.Task[ReasoningReuse | None]":
         # Server defaults are fixed, so the request fields that pick the
         # render identify the check.
         key = json.dumps(
@@ -238,14 +238,14 @@ class TemplateReasoning:
     ) -> None:
         if not request.add_generation_prompt or request.continue_final_message:
             return
-        if request.prior_reasoning is None:
+        if request.reasoning_reuse is None:
             # Shielded: the check is shared, so one cancelled request must not
             # end it.
-            sampling_params.prior_reasoning = await asyncio.shield(
+            sampling_params.reasoning_reuse = await asyncio.shield(
                 self._check(request, parser)
             )
         if (
-            sampling_params.prior_reasoning == "dropped_at_user"
+            sampling_params.reasoning_reuse == "within_tool_loop"
             and request.tool_call_end_token_ids is None
         ):
             sampling_params.tool_call_end_token_ids = self.tool_call_end_token_ids(

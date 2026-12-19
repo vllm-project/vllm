@@ -36,8 +36,8 @@ MAX_LOGPROB_TOKEN_IDS = 256
 """Upper bound on `SamplingParams.logprob_token_ids` list length. Must match
 the per-request row width allocated by the sampler's `LogprobTokenIdsState`."""
 
-PriorReasoning = Literal["kept", "dropped_at_user", "always_dropped"]
-"""How a chat template renders an earlier output in a follow-up prompt."""
+ReasoningReuse = Literal["always", "within_tool_loop", "never"]
+"""Whether later prompts repeat a request's output, reasoning included."""
 
 MAX_STRUCTURED_OUTPUT_JSON_NESTING = 64
 """Upper bound on nested objects and arrays in a structured-output JSON schema
@@ -443,15 +443,14 @@ class SamplingParams(
     _detokenize_logprobs: bool = True
 
     skip_reading_prefix_cache: bool | None = None
-    prior_reasoning: PriorReasoning | None = None
-    """How the chat template renders this request's output in a follow-up
-    prompt: `kept` (repeated verbatim), `dropped_at_user` (reasoning dropped
-    at each new user message, kept after a tool result) or `always_dropped`.
-    `None` means unknown. Prefix caching on hybrid models uses it to keep the
-    states that follow-ups resume from."""
+    reasoning_reuse: ReasoningReuse | None = None
+    """Whether later requests reuse this request's output, reasoning included,
+    verbatim: `always`, `within_tool_loop` (until a new user message ends the
+    tool loop) or `never`. `None` means unknown. Prefix caching on hybrid
+    models uses it to keep the states that later requests resume from."""
     tool_call_end_token_ids: list[int] | None = None
-    """Token ids that close a tool call. With `prior_reasoning ==
-    "dropped_at_user"`, a finished output that has one of them among its last
+    """Token ids that close a tool call. With `reasoning_reuse ==
+    "within_tool_loop"`, a finished output that has one of them among its last
     tokens counts as a tool call, else as a final answer. `None` means unknown
     (treated as a tool call); an empty list means the request cannot call tools
     (a final answer)."""
@@ -516,7 +515,7 @@ class SamplingParams(
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
         routed_experts_prompt_start: int = 0,
-        prior_reasoning: PriorReasoning | None = None,
+        reasoning_reuse: ReasoningReuse | None = None,
         tool_call_end_token_ids: list[int] | None = None,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
@@ -586,7 +585,7 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
-            prior_reasoning=prior_reasoning,
+            reasoning_reuse=reasoning_reuse,
             tool_call_end_token_ids=tool_call_end_token_ids,
             trace_decode_token_ids=trace_decode_token_ids,
         )

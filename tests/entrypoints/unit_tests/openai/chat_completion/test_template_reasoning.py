@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Template check for `prior_reasoning`: hybrid prefix caching keeps a tool
-loop's first prompt state only for `dropped_at_user` and drops states the
+"""Template check for `reasoning_reuse`: hybrid prefix caching keeps a tool
+loop's first prompt state only for `within_tool_loop` and drops states the
 template will not repeat, so a wrong answer costs cache hits either way."""
 
 import asyncio
@@ -47,9 +47,9 @@ def _template(keep: str, gen: str = "<think>", past: str = "") -> str:
 
 
 TEMPLATES = {
-    "kept": _template("true"),
-    "dropped_at_user": _template("loop.index0 > ns.last_user"),
-    "always_dropped": _template("false"),
+    "always": _template("true"),
+    "within_tool_loop": _template("loop.index0 > ns.last_user"),
+    "never": _template("false"),
     None: "{{ raise_exception('unsupported') }}",
 }
 
@@ -79,22 +79,22 @@ def test_classify_template_closed_reasoning_checks_the_answer_alone():
     """With reasoning closed in the prompt the output is the answer alone, which
     this template repeats after a user message even though it drops reasoning."""
     template = _template("false", gen="<think></think>", past="<think></think>")
-    assert _classify(template) == "kept"
+    assert _classify(template) == "always"
 
 
 def test_classify_template_without_reasoning_parser_checks_the_answer_alone():
     """Without a reasoning parser or an open reasoning block in the prompt, the
     output is the answer alone."""
     template = _template("false", gen="")
-    assert _classify(template, parses_reasoning=False) == "kept"
-    assert _classify(template) == "always_dropped"
+    assert _classify(template, parses_reasoning=False) == "always"
+    assert _classify(template) == "never"
 
 
 def test_classify_template_without_reasoning_parser_sends_reasoning_inline():
     """Without a reasoning parser the reasoning comes back inside the content,
     which this template splits off at each new user message."""
-    template = TEMPLATES["dropped_at_user"]
-    assert _classify(template, parses_reasoning=False) == "dropped_at_user"
+    template = TEMPLATES["within_tool_loop"]
+    assert _classify(template, parses_reasoning=False) == "within_tool_loop"
 
 
 QWEN3 = "Qwen/Qwen3-0.6B"
@@ -130,9 +130,9 @@ def qwen3():
 @pytest.mark.parametrize(
     "fields,expected",
     [
-        ({"tools": [LOOKUP]}, "dropped_at_user"),
-        ({}, "dropped_at_user"),
-        ({"prior_reasoning": "kept"}, "kept"),
+        ({"tools": [LOOKUP]}, "within_tool_loop"),
+        ({}, "within_tool_loop"),
+        ({"reasoning_reuse": "always"}, "always"),
         ({"add_generation_prompt": False}, None),
     ],
 )
@@ -149,7 +149,7 @@ def test_apply_with_qwen3_template(qwen3, fields, expected):
 
     asyncio.run(check.apply(request, params, parser))
 
-    assert params.prior_reasoning == expected
+    assert params.reasoning_reuse == expected
 
 
 _FORCED = {"type": "function", "function": {"name": "lookup"}}
@@ -165,11 +165,11 @@ _FORCED = {"type": "function", "function": {"name": "lookup"}}
         ({"tools": [LOOKUP], "tool_choice": "required"}, None),
         ({"tools": [LOOKUP], "tool_choice": _FORCED}, None),
         ({"tools": [LOOKUP], "tool_call_end_token_ids": [5]}, [5]),
-        ({"tools": [LOOKUP], "prior_reasoning": "kept"}, None),
+        ({"tools": [LOOKUP], "reasoning_reuse": "always"}, None),
     ],
 )
 def test_apply_sets_tool_call_end_token_ids(qwen3, fields, expected):
-    """With `dropped_at_user`, the engine tells a tool call from a final answer
+    """With `within_tool_loop`, the engine tells a tool call from a final answer
     by the tool parser's end token; a request without tools is a final
     answer. A value the client set is kept."""
     renderer, parser = qwen3
@@ -205,7 +205,7 @@ def test_apply_survives_cancelling_the_request_that_started_the_check(qwen3):
         await check.apply(request, params, parser)
         return params
 
-    assert asyncio.run(run()).prior_reasoning == "dropped_at_user"
+    assert asyncio.run(run()).reasoning_reuse == "within_tool_loop"
 
 
 @pytest.mark.parametrize(
@@ -213,7 +213,7 @@ def test_apply_survives_cancelling_the_request_that_started_the_check(qwen3):
     [(True, True, True), (True, False, False), (False, True, False)],
 )
 def test_check_runs_only_for_hybrid_prefix_caching(is_hybrid, prefix_caching, checks):
-    """Only prefix caching on hybrid models reads `prior_reasoning`, so other
+    """Only prefix caching on hybrid models reads `reasoning_reuse`, so other
     servers skip the template check."""
     engine = _build_mock_engine()
     engine.model_config.is_hybrid = is_hybrid
