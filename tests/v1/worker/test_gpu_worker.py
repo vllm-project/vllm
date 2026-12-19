@@ -4,6 +4,7 @@
 import gc
 import json
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -12,6 +13,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm import LLM
+from vllm.device_allocator.alloc_conf import expandable_segments_enabled
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
@@ -351,6 +353,99 @@ def test_scoped_max_split_ignores_async_allocator(monkeypatch):
         pass
     snapshot.assert_not_called()
     set_settings.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "live_expandable,settings,limited",
+    [
+        (True, "expandable_segments:True", False),
+        (True, "expandable_segments:True,max_split_size_mb:128", False),
+        # Unreadable live state: fall back to the live settings string.
+        (None, "expandable_segments:True", False),
+        # The live state wins, as inside a sleep mode memory pool.
+        (False, "expandable_segments:True", True),
+        (None, "", True),
+    ],
+)
+def test_load_model_skips_max_split_under_expandable_segments(
+    monkeypatch, live_expandable, settings, limited
+):
+    """Weights load under the split limit only while expandable segments are
+    off; with them on, the user's allocator settings stay as they are."""
+    applied: list[str] = []
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(
+        torch._C, "_accelerator_getAllocatorSettings", lambda: settings, raising=False
+    )
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", applied.append)
+    live = {} if live_expandable is None else {"expandable_segments": live_expandable}
+    monkeypatch.setattr(
+        torch.cuda.memory, "_snapshot", lambda: {"allocator_settings": live}
+    )
+
+    def load_model(*, weights_allocation_context, **kwargs):
+        with weights_allocation_context:
+            pass
+
+    worker = _loading_worker(monkeypatch, load_model=load_model)
+    worker._scoped_allocator_max_split = partial(
+        gpu_worker.Worker._scoped_allocator_max_split, worker
+    )
+    gpu_worker.Worker.load_model(worker)
+
+    limit = f"max_split_size_mb:{gpu_worker._MAX_SPLIT_SIZE_MB}"
+    scoped = f"{settings},{limit}" if settings else limit
+    assert applied == ([scoped, settings] if limited else [])
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike()
+    or not torch.accelerator.is_available()
+    or torch.cuda.memory.get_allocator_backend() != "native",
+    reason="needs the native CUDA or ROCm allocator",
+)
+@create_new_process_for_each_test("spawn")
+def test_load_model_reuses_offloaded_weight_blocks_under_expandable_segments():
+    """Offloading frees each layer's expert weights while tensors created after
+    them stay on the device. Under the split limit, the next layer's experts
+    cannot reuse the freed block and map new memory."""
+    mib = 1024 * 1024
+    torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
+    if not expandable_segments_enabled():
+        pytest.skip("torch does not support expandable segments here")
+
+    def mapped_for_experts() -> list[int]:
+        torch.accelerator.empty_cache()
+        mapped, resident = [], []
+        for _ in range(6):
+            before = torch.accelerator.memory_reserved()
+            experts = [
+                torch.empty(size * mib, dtype=torch.uint8, device="cuda")
+                for size in (128, 64, 16, 8)
+            ]
+            mapped.append((torch.accelerator.memory_reserved() - before) // mib)
+            resident.append(torch.empty(2 * mib, dtype=torch.uint8, device="cuda"))
+            del experts
+        return mapped[1:]
+
+    mapped = {}
+
+    def load_model(*, weights_allocation_context, **kwargs):
+        with weights_allocation_context:
+            mapped["load_model"] = mapped_for_experts()
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        worker = _loading_worker(monkeypatch, load_model=load_model)
+        worker._scoped_allocator_max_split = partial(
+            gpu_worker.Worker._scoped_allocator_max_split, worker
+        )
+        with worker._scoped_allocator_max_split(gpu_worker._MAX_SPLIT_SIZE_MB):
+            mapped["limited"] = mapped_for_experts()
+        gpu_worker.Worker.load_model(worker)
+
+    assert all(grown > 0 for grown in mapped["limited"]), mapped
+    assert mapped["load_model"] == [0] * 5, mapped
 
 
 @pytest.mark.parametrize("kv_cache_memory_bytes", [None, 1])
@@ -1331,8 +1426,8 @@ def test_load_model_isolates_weights_and_runtime_contexts(monkeypatch):
     worker._maybe_get_memory_pool_context = lambda tag: _record_ctx(
         events, f"pool:{tag}"
     )
-    worker._scoped_allocator_max_split = lambda max_split_size_mb: _record_ctx(
-        events, "max_split"
+    worker._scoped_allocator_max_split = lambda max_split_size_mb, **kwargs: (
+        _record_ctx(events, "max_split")
     )
     worker._external_weight_charges = SimpleNamespace(
         track=lambda: _record_ctx(events, "ext_charges"), fallback_bytes=0
