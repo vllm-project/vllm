@@ -5,14 +5,13 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import product as iprod
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
 
 from vllm.config import CacheConfig
 from vllm.logger import init_logger
-from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.utils import warmup_rocm_skinny_gemm_workspaces
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
@@ -43,10 +42,6 @@ from vllm.v1.kv_cache_interface import (
     get_block_table_width,
 )
 
-if TYPE_CHECKING:
-    from vllm.v1.worker.cpu.input_batch import InputBatch as CPUInputBatch
-    from vllm.v1.worker.gpu.input_batch import InputBatch as GPUInputBatch
-
 logger = init_logger(__name__)
 
 
@@ -60,71 +55,6 @@ def raise_if_nan_logits(num_nans_in_logits: Mapping[str, int]) -> None:
         if num_nans > 0
     }
     raise RuntimeError(f"NaNs detected in logits: {corrupted_requests}")
-
-
-NO_LORA_ID = 0
-
-
-class LoraState:
-    def __init__(self, max_num_reqs: int):
-        self.lora_ids = np.zeros(max_num_reqs, dtype=np.int32)
-        self.lora_ids.fill(NO_LORA_ID)
-        # req_id -> lora_request
-        self.lora_requests: dict[str, LoRARequest] = {}
-
-    def add_request(
-        self, req_id: str, req_index: int, lora_request: LoRARequest | None
-    ) -> None:
-        if lora_request is not None:
-            self.lora_requests[req_id] = lora_request
-            self.lora_ids[req_index] = lora_request.lora_int_id
-        else:
-            self.lora_ids[req_index] = NO_LORA_ID
-
-    def remove_request(self, req_id: str) -> None:
-        self.lora_requests.pop(req_id, None)
-
-    def make_lora_inputs(
-        self,
-        req_ids: list[str],
-        idx_mapping: np.ndarray,
-        num_scheduled_tokens: np.ndarray,
-        num_logits: np.ndarray,
-    ) -> tuple[tuple[int, ...], tuple[int, ...], set[LoRARequest]]:
-        lora_ids = self.lora_ids[idx_mapping]
-        # One lm_head id per logits row: 1 + num_drafts rows per request
-        # under spec decode.
-        prompt_lora_mapping = tuple(lora_ids.repeat(num_logits))
-        token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
-        active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
-        return prompt_lora_mapping, token_lora_mapping, active_lora_requests
-
-    def get_activate_loras(self, req_ids: list[str]) -> set[LoRARequest]:
-        active_lora_requests: set[LoRARequest] = set()
-        for req_id in req_ids:
-            lora_request = self.lora_requests.get(req_id)
-            if lora_request is not None:
-                active_lora_requests.add(lora_request)
-        return active_lora_requests
-
-
-def compute_need_sampled_mask(
-    input_batch: "CPUInputBatch | GPUInputBatch",
-) -> np.ndarray | None:
-    """Return a bool array of shape `[input_batch.num_reqs]` marking requests
-    with outputs that might be needed in a subsequent (decode) step.
-    Returns None if no sampled outputs are needed in the requests' next step."""
-    old_computed = input_batch.num_computed_tokens_np
-    prefill_len = input_batch.prefill_len_np
-    # Exclude non-final prefill chunks (they don't produce a sample).
-    need_sampled_mask = old_computed + input_batch.num_scheduled_tokens >= prefill_len
-    if input_batch.max_seq_len_np is not None:
-        # Also exclude final prefill chunks whose single sampled token reaches
-        # the request's length cap.
-        finished_prefill = prefill_len + 1 >= input_batch.max_seq_len_np
-        finished_prefill &= input_batch.is_prefilling_np
-        need_sampled_mask &= ~finished_prefill
-    return need_sampled_mask if need_sampled_mask.any() else None
 
 
 @triton.jit
@@ -536,17 +466,6 @@ def groups_with_metadata_builders(
     """The groups that build attention metadata: groups made only of
     init_attn_backend's no_attn_metadata_layer_names have no builders."""
     return [group for group in groups if group.metadata_builders]
-
-
-def build_slot_mappings_by_layer(
-    slot_mappings: torch.Tensor, kv_cache_config: KVCacheConfig
-) -> dict[str, torch.Tensor]:
-    slot_mappings_by_layer: dict[str, torch.Tensor] = {}
-    kv_cache_groups = kv_cache_config.kv_cache_groups
-    for slot_mapping, kv_cache_group in zip(slot_mappings, kv_cache_groups):
-        for layer_name in kv_cache_group.layer_names:
-            slot_mappings_by_layer[layer_name] = slot_mapping
-    return slot_mappings_by_layer
 
 
 def map_kv_caches_to_kernel_blocks(

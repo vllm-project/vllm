@@ -4,6 +4,7 @@
 import copy
 import getpass
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -42,7 +43,7 @@ from .diffusion import DiffusionConfig
 from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
-from .engram import EngramConfig, model_has_engram_layers
+from .engram import EngramConfig, is_ple_engram_model, model_has_engram_layers
 from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
@@ -64,7 +65,7 @@ from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
-from .speculative import SpeculativeConfig
+from .speculative import SpeculativeConfig, build_dynamic_sd_schedule_lookup
 from .structured_outputs import StructuredOutputsConfig
 from .utils import (
     CompileFactors,
@@ -105,6 +106,16 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_QWEN4_EXP_ARCHITECTURES = frozenset(
+    {
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpMTP",
+        "Clef2ForJointSchema",
+    }
+)
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -139,14 +150,14 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
         "MistralLarge4ForCausalLM",
+        "Mistral5ForCausalLM",
+        "Mistral5ForConditionalGeneration",
+        "Mistral5MTP",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
+        *_QWEN4_EXP_ARCHITECTURES,
     }
 )
 
@@ -178,13 +189,10 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                    "Qwen4ExpMTP",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
+            | _QWEN4_EXP_ARCHITECTURES
         )
     if current_platform.is_cuda():
         # Qwen3.5 migrates to breakable CUDA graphs on NVIDIA and ROCm;
@@ -848,8 +856,6 @@ class VllmConfig:
             or num_new_sampled_tokens <= 0
         ):
             return {decode_query_len: max_num_seqs}
-        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-
         dense_schedule = build_dynamic_sd_schedule_lookup(
             speculative_config.num_speculative_tokens_per_batch_size,
             vllm_max_batch_size=max_num_seqs,
@@ -1428,6 +1434,9 @@ class VllmConfig:
         """Reject configurations unsupported by enabled auxiliary outputs."""
         if not self.aux_output_config.enabled:
             return
+        if self.model_config.runner_type == "draft":
+            self.aux_output_config = AuxOutputConfig()
+            return
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
         if (
@@ -1756,16 +1765,7 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
-        if (
-            self.engram_config.peer_group_size
-            and model_config is not None
-            and model_config.architecture
-            in (
-                "Qwen4ExpForCausalLM",
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4MoeForConditionalGeneration",
-            )
-        ):
+        if self.engram_config.peer_group_size and is_ple_engram_model(model_config):
             if self.parallel_config.use_ubatching:
                 raise ValueError(
                     "Qwen4Exp Engram pool does not support DBO or microbatching"
@@ -2251,6 +2251,14 @@ class VllmConfig:
                     "HiSparse requires --scheduler-reserve-full-isl; remove "
                     "--no-scheduler-reserve-full-isl."
                 )
+            if self.parallel_config.use_ubatching:
+                # Prefill steps stage host rows per step, not per microbatch,
+                # so only decode steps are microbatched.
+                logger.warning_once(
+                    "HiSparse microbatches only decode steps; ignoring "
+                    "dbo_prefill_token_threshold."
+                )
+                self.parallel_config.dbo_prefill_token_threshold = sys.maxsize
             if (
                 self.model_config is not None
                 and not hasattr(self.model_config.hf_text_config, "index_topk")
