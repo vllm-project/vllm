@@ -158,7 +158,7 @@ When batch invariance is enabled, vLLM:
 1. Uses deterministic kernel implementations for attention and other operations
 2. Ensures consistent numerical behavior across different batch sizes
 3. Disables certain optimizations that may introduce non-determinism
-4. Under tensor parallelism, keeps custom all-reduce on with a fixed reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), and disables FlashInfer, AITER and QuickReduce all-reduce
+4. Under tensor parallelism, keeps custom all-reduce on with a fixed reduction order (both custom kernels sum the ranks in the same order, and large inputs are reduced in fixed-size chunks), and disables FlashInfer, AITER and QuickReduce all-reduce. A TP group that spans nodes of one NVLink fabric (for example GB200 trays) runs the same kernel on torch symmetric memory buffers, with the same results as on one node; other multi-node TP groups use NCCL
 5. On CUDA, bf16 unquantized forward linears use tuned matmul table entries where available (Ada, Hopper, Blackwell). On Hopper,
    untuned shapes use a generic M-bucket config; tuned shapes keep their per-shape configs. These paths run without `torch.compile`
    using breakable CUDA graphs so tile configs follow the runtime batch size. Set `VLLM_USE_BREAKABLE_CUDAGRAPH=0` to opt out.
@@ -167,6 +167,7 @@ When batch invariance is enabled, vLLM:
 8. On CUDA, prefers a batch-invariant mixed-precision linear kernel (Humming) for weight-only quantized layers; when none is available, compressed-tensors WNA16 layers unpack the weight and use the batch-invariant matmul
 9. On CUDA, floating-point reduce-scatter routes through `reduce_scatter_batch_invariant` (all-to-all data movement followed by a fixed rank-order FP32 summation kernel), keeping the reduction independent of both destination rank and batch size.
 10. Computes logprobs returned by the autoregressive sampler, speculative decoding, and prompt logprobs (sampled, top-k, and prompt) from contiguous FP32 logits, so they equal `log_softmax(logits.float())` under the batch-invariant ops bit for bit (diffusion samplers such as DiffusionGemma and Nemotron dLLM compute logprobs on separate paths and are not covered). An RL trainer that recomputes logprobs this way, with the same forward kernels, gets zero sampler/trainer mismatch.
+11. On B200 (SM 10.0) at TP4 and TP8 within one node, runs the custom all-reduce on 148 blocks (one per SM) instead of 36, in 64 MiB chunks instead of 8 MiB, and sends inputs below 1.5 MiB to its 1-stage kernel. Its buffers take about 88 MiB (TP4) or 80 MiB (TP8) per GPU instead of 32 MiB. They are allocated at startup, before vLLM measures the memory that `--gpu-memory-utilization` budgets, so they come out of the headroom outside that budget, not the KV cache.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

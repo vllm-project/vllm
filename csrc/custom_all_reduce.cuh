@@ -231,38 +231,48 @@ class CustomAllreduce {
    *
    * Block and grid default configs are results after careful grid search.
    * Using 36 blocks give the best or close to the best runtime on the devices
-   * I tried: A100, A10, A30, T4, V100. You'll notice that NCCL kernels also
-   * only take a small amount of SMs. Not quite sure the underlying reason,
-   * but my guess is that too many SMs will cause contention on NVLink bus.
+   * I tried: A100, A10, A30, T4, V100. Large, bandwidth-bound inputs can use
+   * more: on B200 at 4 and 8 GPUs, one block per SM runs 16-64 MiB 2-stage
+   * all-reduces 2.2-2.7x faster, so batch invariance passes a larger
+   * block_limit there.
+   *
+   * On more than two fully connected GPUs, inputs below one_stage_max_bytes
+   * take the 1-stage kernel and larger ones the 2-stage kernel; a negative
+   * value keeps the default size rule below. Every rank must pass the same
+   * block_limit and one_stage_max_bytes.
    */
   template <typename T>
   void allreduce(cudaStream_t stream, T* input, T* output, int size,
-                 int threads = 512, int block_limit = defaultBlockLimit) {
+                 int threads = 512, int block_limit = defaultBlockLimit,
+                 int64_t one_stage_max_bytes = -1) {
     auto d = packed_t<T>::P::size;
     if (size % d != 0)
       throw std::runtime_error(
           "custom allreduce currently requires input length to be multiple "
           "of " +
           std::to_string(d));
-    if (block_limit > kMaxBlocks)
-      throw std::runtime_error("max supported block limit is " +
-                               std::to_string(kMaxBlocks) + ". Got " +
+    if (block_limit < 1 || block_limit > kMaxBlocks)
+      throw std::runtime_error("block limit must be in [1, " +
+                               std::to_string(kMaxBlocks) + "]. Got " +
                                std::to_string(block_limit));
 
     RankData* ptrs;
     cudaStreamCaptureStatus status;
     CUDACHECK(cudaStreamIsCapturing(stream, &status));
-    if (status == cudaStreamCaptureStatusActive) {
+    auto registered = buffers_.find(input);
+    if (registered != buffers_.end()) {
+      // Pre-registered buffers already hold every rank's pointer. Graphs
+      // must use them: peers mapped through symmetric memory on other nodes
+      // cannot be reached through CUDA IPC handles.
+      ptrs = registered->second;
+    } else if (status == cudaStreamCaptureStatusActive) {
       ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input);
     } else {
-      auto it = buffers_.find(input);
-      if (it == buffers_.end())
-        throw std::runtime_error(
-            "buffer address " +
-            std::to_string(reinterpret_cast<uint64_t>(input)) +
-            " is not registered!");
-      ptrs = it->second;
+      throw std::runtime_error(
+          "buffer address " +
+          std::to_string(reinterpret_cast<uint64_t>(input)) +
+          " is not registered!");
     }
 
     size /= d;
@@ -286,29 +296,32 @@ class CustomAllreduce {
             ". Valid values: 1stage, oneshot, 2stage, twoshot");
       }
     }
+    bool use_1stage = one_stage_max_bytes < 0
+                          ? (world_size_ <= 4 && bytes < 512 * 1024) ||
+                                (world_size_ <= 8 && bytes < 256 * 1024)
+                          : static_cast<int64_t>(bytes) < one_stage_max_bytes;
 
 #define KL(ngpus, name)                                                       \
   name<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, \
                                                  rank_, size);
-#define REDUCE_CASE(ngpus)                              \
-  case ngpus: {                                         \
-    if (force_1stage) {                                 \
-      KL(ngpus, cross_device_reduce_1stage);            \
-    } else if (force_2stage) {                          \
-      KL(ngpus, cross_device_reduce_2stage);            \
-    } else {                                            \
-      if (world_size_ == 2) {                           \
-        KL(ngpus, cross_device_reduce_1stage);          \
-      } else if (fully_connected_) {                    \
-        if ((world_size_ <= 4 && bytes < 512 * 1024) || \
-            (world_size_ <= 8 && bytes < 256 * 1024)) { \
-          KL(ngpus, cross_device_reduce_1stage);        \
-        } else {                                        \
-          KL(ngpus, cross_device_reduce_2stage);        \
-        }                                               \
-      }                                                 \
-    }                                                   \
-    break;                                              \
+#define REDUCE_CASE(ngpus)                       \
+  case ngpus: {                                  \
+    if (force_1stage) {                          \
+      KL(ngpus, cross_device_reduce_1stage);     \
+    } else if (force_2stage) {                   \
+      KL(ngpus, cross_device_reduce_2stage);     \
+    } else {                                     \
+      if (world_size_ == 2) {                    \
+        KL(ngpus, cross_device_reduce_1stage);   \
+      } else if (fully_connected_) {             \
+        if (use_1stage) {                        \
+          KL(ngpus, cross_device_reduce_1stage); \
+        } else {                                 \
+          KL(ngpus, cross_device_reduce_2stage); \
+        }                                        \
+      }                                          \
+    }                                            \
+    break;                                       \
   }
 
     switch (world_size_) {
@@ -359,6 +372,7 @@ class CustomAllreduce {
  * To inspect PTX/SASS, copy paste this header file to compiler explorer and
  * add a template instantiation:
  * template void vllm::CustomAllreduce::allreduce<half>(cudaStream_t, half *,
- *                                                       half *, int, int, int);
+ *                                                       half *, int, int, int,
+ *                                                       int64_t);
  */
 }  // namespace vllm

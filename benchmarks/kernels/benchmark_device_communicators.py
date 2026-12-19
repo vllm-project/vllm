@@ -17,6 +17,12 @@ Example:
     torchrun --nproc_per_node=2 benchmark_device_communicators.py
     --sequence-lengths 512 1024 2048 --num-warmup 10 --num-trials 100
 
+To compare the custom all-reduce's 1-stage and 2-stage kernels at several block
+limits, add e.g. the default and the batch-invariant limit on B200:
+    --custom-allreduce-block-limits 36 148
+The input is (sequence length, 8192) bf16, 16 KiB per token: 96 tokens is
+1.5 MiB and 4096 tokens a 64 MiB batch-invariant chunk.
+
 """
 
 import json
@@ -101,6 +107,17 @@ COLLECTIVE_BASELINE = {
 }
 
 
+def _custom_all_reduce_at(
+    comm: CustomAllreduce, tensor: torch.Tensor, block_limit: int
+) -> torch.Tensor | None:
+    """Custom all-reduce launched with `block_limit` blocks at most."""
+    saved, comm.block_limit = comm.block_limit, block_limit
+    try:
+        return comm.custom_all_reduce(tensor)
+    finally:
+        comm.block_limit = saved
+
+
 class CommunicatorBenchmark:
     """Benchmark class for testing device communicators."""
 
@@ -111,11 +128,13 @@ class CommunicatorBenchmark:
         device: torch.device,
         cpu_group: ProcessGroup,
         sequence_lengths: list[int],
+        custom_allreduce_block_limits: list[int] | None = None,
     ):
         self.rank = rank
         self.world_size = world_size
         self.device = device
         self.cpu_group = cpu_group
+        self.custom_allreduce_block_limits = custom_allreduce_block_limits or []
 
         # Calculate max_size_override based on largest sequence length
         max_seq_len = max(sequence_lengths)
@@ -293,6 +312,22 @@ class CommunicatorBenchmark:
                     None,  # no destroy function
                 )
             )
+            for block_limit in self.custom_allreduce_block_limits:
+                for algo in ("1stage", "2stage"):
+                    name = f"ca_{algo}_b{block_limit}"
+                    COMM_COLLECTIVE[name] = "all-reduce"
+                    communicators.append(
+                        (
+                            name,
+                            lambda t, c=comm, b=block_limit: _custom_all_reduce_at(
+                                c, t, b
+                            ),
+                            lambda t, c=comm: c.should_custom_ar(t),
+                            comm.capture(),
+                            {"VLLM_CUSTOM_ALLREDUCE_ALGO": algo},
+                            None,  # no destroy function
+                        )
+                    )
 
         if self.pynccl_comm is not None:
             comm = self.pynccl_comm
@@ -743,6 +778,15 @@ def main():
 
     parser.add_argument("--output-json", type=str, help="Output results to JSON file")
 
+    parser.add_argument(
+        "--custom-allreduce-block-limits",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Also time the custom all-reduce's 1-stage and 2-stage kernels "
+        "at each of these block limits (1 to 160)",
+    )
+
     args = parser.parse_args()
 
     # Initialize distributed
@@ -764,7 +808,12 @@ def main():
 
     # Initialize benchmark
     benchmark = CommunicatorBenchmark(
-        rank, world_size, device, cpu_group, args.sequence_lengths
+        rank,
+        world_size,
+        device,
+        cpu_group,
+        args.sequence_lengths,
+        args.custom_allreduce_block_limits,
     )
 
     # Run benchmarks
