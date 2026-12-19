@@ -359,22 +359,22 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "if they belong to the same role."
         ),
     )
-    add_generation_prompt: bool = Field(
-        default=True,
+    add_generation_prompt: bool | None = Field(
+        default=None,
         description=(
             "If true, the generation prompt will be added to the chat template. "
-            "This is a parameter used by chat template in tokenizer config of the "
-            "model."
+            "If omitted or null, inherit the template setting. "
+            "The default is true for generative models."
         ),
     )
-    continue_final_message: bool = Field(
-        default=False,
+    continue_final_message: bool | None = Field(
+        default=None,
         description=(
-            "If this is set, the chat will be formatted so that the final "
-            "message in the chat is open-ended, without any EOS tokens. The "
-            "model will continue this message rather than starting a new one. "
-            'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
+            "If true, leave the final message open without an EOS token, "
+            "allowing the model to continue a prefilled response. "
+            "If omitted or null, inherit the template setting. "
+            "The default is false. "
+            "Cannot be true when `add_generation_prompt` is true."
         ),
     )
     add_special_tokens: bool = Field(
@@ -673,17 +673,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return None
 
     def build_chat_params(self) -> RawChatParams:
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-        )
-
         return RawChatParams(
             chat_template=self.chat_template,
+            default_add_generation_prompt=True,
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
             chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
+                self.chat_template_kwargs, {"documents": self.documents}
             ),
             media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=self.reasoning_effort,
@@ -1194,8 +1190,24 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     early_stopping: bool = False
     structured_outputs: StructuredOutputsParams | None = None
     request_id: str | None = None
-    add_generation_prompt: bool = True
-    continue_final_message: bool = False
+    add_generation_prompt: bool | None = Field(
+        default=None,
+        description=(
+            "If true, the generation prompt will be added to the chat template. "
+            "If omitted or null, inherit the template setting. "
+            "The default is true for generative models."
+        ),
+    )
+    continue_final_message: bool | None = Field(
+        default=None,
+        description=(
+            "If true, leave the final message open without an EOS token, "
+            "allowing the model to continue a prefilled response. "
+            "If omitted or null, inherit the template setting. "
+            "The default is false. "
+            "Cannot be true when `add_generation_prompt` is true."
+        ),
+    )
     chat_template: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None

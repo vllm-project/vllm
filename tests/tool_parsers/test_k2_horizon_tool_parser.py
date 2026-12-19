@@ -199,7 +199,7 @@ def test_number_schema_preserves_large_integer(tokenizer, tool_format, streaming
 
 @pytest.mark.parametrize(
     "tool_format",
-    ["yaml", "python", "xml_untyped", "", None, 1],
+    ["yaml", "python", "xml_untyped", "", 1],
 )
 def test_invalid_request_format_rejected_before_generation(tokenizer, tool_format):
     parser = K2HorizonToolParser(tokenizer, _request().tools)
@@ -209,6 +209,40 @@ def test_invalid_request_format_rejected_before_generation(tokenizer, tool_forma
 
     with pytest.raises(ValueError, match="Unsupported tool_call_format"):
         parser.adjust_request(request)
+
+
+@pytest.mark.parametrize(
+    "value, default", [(None, "json"), ("auto", "json"), ("json", "xml")]
+)
+def test_resolved_format_through_delegating_parser(tokenizer, value, default):
+    request = _request()
+    request.chat_template_kwargs = {"tool_call_format": value}
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="k2_horizon", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    parser = parser_cls(
+        tokenizer, request.tools, chat_template_kwargs={"tool_call_format": default}
+    )
+    parser.adjust_request(request)
+    _, content, calls = parser.parse(
+        _group(_json_call("ping", {})), request, enable_auto_tools=True
+    )
+    assert content is None
+    assert calls and calls[0].name == "ping"
+
+
+@pytest.mark.parametrize("value", [None, "auto"])
+def test_unset_streaming_format_defaults_to_xml(tokenizer, value):
+    request = _request()
+    request.chat_template_kwargs = {"tool_call_format": value}
+    parser = K2HorizonToolParser(
+        tokenizer, request.tools, chat_template_kwargs=request.chat_template_kwargs
+    )
+    assert _collect_stream(parser, request, _group(_xml_call("ping", []))) == (
+        "",
+        [("ping", {})],
+    )
 
 
 @pytest.mark.parametrize(

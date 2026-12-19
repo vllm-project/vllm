@@ -21,6 +21,18 @@ from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
 from vllm.tool_parsers.structural_tag_registry import ToolChoice
 
 
+def test_legacy_parser_with_var_kwargs_does_not_receive_template_kwargs():
+    class LegacyToolParser(ToolParser):
+        def __init__(self, tokenizer, tools, **kwargs):
+            super().__init__(tokenizer, tools, **kwargs)
+
+    class LegacyParser(DelegatingParser):
+        tool_parser_cls = LegacyToolParser
+
+    parser = LegacyParser(None, chat_template_kwargs={"enable_thinking": False})
+    assert isinstance(parser.tool_parser, LegacyToolParser)
+
+
 class TestToolChoice_Plus_ResponseFormat:
     """Note(arpera):
     Test cases for tool_choice={auto,required} + response_format

@@ -6,6 +6,7 @@ import json
 from abc import abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
 from pydantic import TypeAdapter, ValidationError
@@ -60,6 +61,7 @@ from vllm.tool_parsers.structural_tag_registry import (
     resolve_tool_strictness,
 )
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
+from vllm.utils.func_utils import supports_kw
 
 logger = init_logger(__name__)
 
@@ -142,16 +144,16 @@ class Parser:
             self._reasoning_parser = self.__class__.reasoning_parser_cls(
                 tokenizer, *args, model_config=model_config, **kwargs
             )
-        if self.__class__.tool_parser_cls is not None:
-            # Engine-based adapters take the same construction kwargs as
-            # the reasoning parser (e.g. chat_template_kwargs for per-request
-            # thinking toggles); legacy ToolParser classes take none.
-            if issubclass(self.__class__.tool_parser_cls, ParserEngineToolAdapter):
-                self._tool_parser = self.__class__.tool_parser_cls(
-                    tokenizer, tools, model_config=model_config, **kwargs
-                )
-            else:
-                self._tool_parser = self.__class__.tool_parser_cls(tokenizer, tools)
+        tool_parser_cls = self.__class__.tool_parser_cls
+        if tool_parser_cls is not None:
+            tool_kwargs: dict[str, Any] = {}
+            if issubclass(tool_parser_cls, ParserEngineToolAdapter):
+                tool_kwargs = dict(model_config=model_config, **kwargs)
+            elif "chat_template_kwargs" in kwargs and supports_kw(
+                tool_parser_cls, "chat_template_kwargs", allow_var_kwargs=False
+            ):
+                tool_kwargs["chat_template_kwargs"] = kwargs["chat_template_kwargs"]
+            self._tool_parser = tool_parser_cls(tokenizer, tools, **tool_kwargs)
 
         self._engine_based = (
             self._reasoning_parser is None

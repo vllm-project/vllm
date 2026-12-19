@@ -36,6 +36,7 @@ from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
     use_media_request_budgets,
 )
+from vllm.renderers.params import ChatParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.async_utils import merge_async_iterators
 from vllm.utils.collection_utils import as_list
@@ -156,6 +157,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         max_model_len = self.model_config.max_model_len
 
         generators: list[AsyncGenerator[RequestOutput, None]] = []
+        prepared_requests = []
         for i, engine_prompt in enumerate(engine_prompts):
             sub_request_id = f"{request_id}_{i}"
             max_tokens = get_max_tokens(
@@ -186,11 +188,10 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
-            chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
-                single_request
-            )
+            chat_params = self.online_renderer.effective_chat_params(single_request)
+            prepared_requests.append((single_request, chat_params))
             parser = (
-                self._make_parser(single_request, tokenizer, chat_template_kwargs)
+                self._make_parser(single_request, tokenizer, chat_params)
                 if self.parser_cls is not None
                 else None
             )
@@ -207,14 +208,14 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     **self._engine_reasoning_kwargs(
                         single_request,
                         parser,
-                        chat_template_kwargs,
+                        chat_params,
                         self._extract_prompt_components(engine_prompt).token_ids,
                     ),
                 )
             )
 
         return await self.chat_completion_full_generator_batch(
-            request,  # type: ignore[arg-type]
+            prepared_requests,
             generators,
             request_id,
             model_name,
@@ -226,7 +227,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
 
     async def chat_completion_full_generator_batch(
         self,
-        request: BatchChatCompletionRequest,  # type: ignore[override]
+        prepared_requests: list[tuple[ChatCompletionRequest, ChatParams]],
         generators: list[AsyncGenerator[RequestOutput, None]],
         request_id: str,
         model_name: str,
@@ -279,6 +280,8 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             cached_tokens.append(final_res.num_cached_tokens)
             cache_creation_tokens.append(final_res.num_cache_creation_tokens)
 
+            request, chat_params = prepared_requests[prompt_idx]
+            role = self.get_chat_request_role(request, chat_params)
             for output in final_res.outputs:
                 self._raise_if_error(output.finish_reason, request_id)
 
@@ -296,17 +299,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                     logprobs = None
 
                 if self.parser_cls is not None:
-                    single_request = request.to_chat_completion_request(
-                        request.messages[prompt_idx]
-                    )
-                    kwargs = self.online_renderer.effective_chat_template_kwargs(
-                        single_request
-                    )
-                    parser = self._make_parser(single_request, tokenizer, kwargs)
+                    parser = self._make_parser(request, tokenizer, chat_params)
                     parser.set_prompt_token_ids(final_res.prompt_token_ids)
                     reasoning, content, _ = parser.parse(
                         output.text,
-                        request=single_request,
+                        request=request,
                         model_output_token_ids=output.token_ids,
                     )
                     total_reasoning_tokens += parser.count_reasoning_tokens(
@@ -317,12 +314,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else:
                     reasoning = None
                     content = output.text
-
-                role = (
-                    self.response_role
-                    if request.add_generation_prompt
-                    else request.messages[prompt_idx][-1]["role"]
-                )
 
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 

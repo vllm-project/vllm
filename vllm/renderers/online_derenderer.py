@@ -55,6 +55,7 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import CompletionOutput
 from vllm.parser import Parser
+from vllm.renderers.params import ChatParams
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import (
     INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET,
@@ -134,10 +135,20 @@ class OnlineDerenderer:
             generate_response, chat_request, prompt_token_ids
         )
 
-    def _response_role(self, request: ChatCompletionRequest | None) -> str:
+    def _response_role(
+        self,
+        request: ChatCompletionRequest | None,
+        chat_params: ChatParams | None = None,
+    ) -> str:
         if request is None:
             return self.response_role
-        return get_chat_response_role(request, self.response_role)
+        return get_chat_response_role(
+            request,
+            self.response_role,
+            continues_message=self.online_renderer.continues_chat_message(
+                request, chat_params
+            ),
+        )
 
     def _echo_content(self, request: ChatCompletionRequest | None, role: str) -> str:
         if request is None or not request.echo:
@@ -285,10 +296,10 @@ class OnlineDerenderer:
             skip_special_tokens=skip_special,
         )
 
-        chat_template_kwargs = (
-            self.online_renderer.effective_chat_template_kwargs(chat_request)
-            if has_parser and chat_request is not None
-            else {}
+        chat_params = (
+            self.online_renderer.effective_chat_params(chat_request)
+            if chat_request is not None
+            else None
         )
         # Like the coupled chat endpoint, hide per-token metadata (logprobs,
         # token ids) when a parser is configured and reasoning is hidden:
@@ -305,7 +316,7 @@ class OnlineDerenderer:
         )
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
-        role = self._response_role(chat_request)
+        role = self._response_role(chat_request, chat_params)
 
         for choice in generate_response.choices:
             if not choice.token_ids:
@@ -338,13 +349,13 @@ class OnlineDerenderer:
             )
 
             if has_parser:
-                assert chat_request is not None
+                assert chat_request is not None and chat_params is not None
                 message, choice_reasoning_tokens = self._parse_and_assemble(
                     tokenizer,
                     decoded_text,
                     choice.token_ids,
                     chat_request,
-                    chat_template_kwargs,
+                    chat_params.chat_template_kwargs,
                     # The engine's ids are the full prompt; the caller's may
                     # be a suffix.
                     generate_response.prompt_token_ids or prompt_token_ids,
@@ -868,12 +879,11 @@ class OnlineDerenderer:
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
 
+        chat_params = self.online_renderer.effective_chat_params(chat_request)
         parser = parser_cls(
             tokenizer,
             chat_request.tools,
-            chat_template_kwargs=self.online_renderer.effective_chat_template_kwargs(
-                chat_request
-            ),
+            chat_template_kwargs=chat_params.chat_template_kwargs,
             model_config=self.model_config,
         )
         processor = ChatStreamProcessor(
@@ -998,7 +1008,7 @@ class OnlineDerenderer:
                         last_tool_call_ids.append(tc.id)
 
             if not role_sent:
-                delta_message.role = self._response_role(chat_request)
+                delta_message.role = self._response_role(chat_request, chat_params)
                 if echo := self._echo_content(chat_request, delta_message.role):
                     delta_message.content = echo + (delta_message.content or "")
                 role_sent = True

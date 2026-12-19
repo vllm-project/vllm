@@ -52,8 +52,8 @@ class NemotronV3Parser(Qwen3Parser):
         tools: list[Tool] | None = None,
         **kwargs,
     ) -> None:
-        chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
-        thinking = chat_kwargs.get("enable_thinking", True)
+        self._chat_template_kwargs = kwargs.get("chat_template_kwargs")
+        thinking = (self._chat_template_kwargs or {}).get("enable_thinking", True)
         super().__init__(
             tokenizer,
             tools,
@@ -76,11 +76,13 @@ class NemotronV3Parser(Qwen3Parser):
             self._streamed_reasoning.append(delta.reasoning)
         return delta
 
-    @staticmethod
     def _should_force_content(
+        self,
         request: ChatCompletionRequest | ResponsesRequest,
     ) -> bool:
-        chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
+        chat_template_kwargs = self._chat_template_kwargs
+        if chat_template_kwargs is None:
+            chat_template_kwargs = getattr(request, "chat_template_kwargs", None)
         return bool(
             chat_template_kwargs
             and (

@@ -289,6 +289,23 @@ class CohereEmbedRequest(MultimodalRequestMixin):
     embedding_types: list[CohereEmbeddingType] | None = None
     truncate: CohereTruncate = "END"
     max_tokens: int | None = None
+    add_generation_prompt: bool | None = Field(
+        default=None,
+        description=(
+            "If true, the generation prompt will be added to the chat template. "
+            "If omitted or null, inherit the template setting. "
+            "The default is false for pooling models and true for generative models."
+        ),
+    )
+    continue_final_message: bool | None = Field(
+        default=None,
+        description=(
+            "If true, leave the final message open without an EOS token. "
+            "If omitted or null, inherit the template setting. "
+            "The default is false. "
+            "Cannot be true when `add_generation_prompt` is true."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_input_fields(self):

@@ -8,6 +8,7 @@ import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
+from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.renderers.chat_utils import ChatTemplateContentFormatOption
+    from vllm.renderers.types import ChatTemplateConfig
 else:
     torch = LazyLoader("torch", globals(), "torch")
 
@@ -164,10 +166,116 @@ class RawChatParams(_BaseChatParams):
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
+    # Entrypoint grouping:
+    # - Generation: OpenAI Chat Completions, chat render, chat tokenize,
+    #   Anthropic Messages, and offline LLM.chat.
+    # - Pooling: embedding, scoring, and pooling APIs.
+    # - Responses: OpenAI Responses.
+    #
+    # Flag rules:
+    # - Explicit request flags override template settings, then task defaults.
+    # - Generation defaults to adding a prompt unless continuing the final
+    #   message. Pooling defaults to omitting the prompt.
+    # - Both tasks default to continue_final_message=False.
+    # - Responses uses should_continue_final_message to set continue_final_message
+    #   and sets add_generation_prompt to its inverse.
+    add_generation_prompt: bool | None = None
+    """Add a generation prompt to start a new assistant message."""
+
+    continue_final_message: bool | None = None
+    """Leave the final message open without an EOS token. Defaults to False."""
+
+    default_add_generation_prompt: bool | None = None
+    """True for generation and False for pooling. None omits implicit flags."""
+
+    def resolve(
+        self,
+        *,
+        template_config: "ChatTemplateConfig | None" = None,
+        template_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+    ) -> "ChatParams":
+        """Resolve request parameters before rendering.
+
+        Merge template defaults and request kwargs, resolve reasoning effort,
+        and validate the effective generation flags. Pass the resulting
+        `ChatParams` to `render_chat` or `render_chat_async`.
+        """
+        template = self.chat_template
+        content_format = self.chat_template_content_format
+        effort = self.reasoning_effort
+        template_defaults = None
+        if template_config is not None:
+            template = template or template_config.chat_template
+            content_format = template_config.resolve_content_format(content_format)
+            effort = template_config.resolve_reasoning_effort(effort)
+            template_defaults = template_config.default_chat_template_kwargs
+        if template_kwargs:
+            template_defaults = merge_kwargs(template_defaults, template_kwargs)
+
+        # Drop unset values even without defaults so templates and parsers agree.
+        kwargs = filter_unset_kwargs(self.chat_template_kwargs)
+        if effort is not None:
+            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
+            kwargs.setdefault("enable_thinking", effort != "none")
+        if template_defaults:
+            kwargs = template_defaults | kwargs
+        self._apply_generation_flags(kwargs)
+
+        resolved_mm_kwargs = self.mm_processor_kwargs
+        if mm_processor_kwargs:
+            resolved_mm_kwargs = recursively_merge_kwargs(
+                mm_processor_kwargs, resolved_mm_kwargs
+            )
+
+        return ChatParams(
+            chat_template=template,
+            chat_template_content_format=content_format,
+            chat_template_kwargs=kwargs,
+            media_io_kwargs=(
+                merge_media_io_kwargs(default_media_io_kwargs, self.media_io_kwargs)
+                if self.media_io_kwargs
+                else None
+            ),
+            mm_processor_kwargs=resolved_mm_kwargs,
+            tool_choice=self.tool_choice,
+            parallel_tool_calls=self.parallel_tool_calls,
+            response_format=self.response_format,
+        )
+
+    def _apply_generation_flags(self, kwargs: dict[str, Any]) -> None:
+        for name, override in (
+            ("add_generation_prompt", self.add_generation_prompt),
+            ("continue_final_message", self.continue_final_message),
+        ):
+            value = kwargs.get(name) if override is None else override
+            if value is None or (isinstance(value, str) and value == "auto"):
+                kwargs.pop(name, None)
+            elif isinstance(value, bool):
+                kwargs[name] = value
+            else:
+                raise VLLMValidationError(
+                    f"{name} must be a boolean, null, or 'auto'.", parameter=name
+                )
+
+        if kwargs.get("continue_final_message"):
+            if kwargs.get("add_generation_prompt"):
+                raise VLLMValidationError(
+                    "Cannot set both `continue_final_message` and "
+                    "`add_generation_prompt` to True."
+                )
+            kwargs["add_generation_prompt"] = False
+        if self.default_add_generation_prompt is not None:
+            kwargs.setdefault("continue_final_message", False)
+            kwargs.setdefault(
+                "add_generation_prompt", self.default_add_generation_prompt
+            )
+
 
 @dataclass(frozen=True, slots=True)
 class ChatParams(_BaseChatParams):
-    """Effective chat parameters without injecting defaults into template kwargs."""
+    """Effective chat parameters after applying template and task defaults."""
 
     chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
     """The kwargs to pass to the chat template."""

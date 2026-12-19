@@ -30,6 +30,7 @@ from vllm.entrypoints.pooling.scoring.io_processor import (
     LateInteractionIOProcessor,
     _apply_post_tokenization_to_token_type_ids,
 )
+from vllm.entrypoints.pooling.scoring.protocol import RerankRequest
 from vllm.entrypoints.pooling.scoring.types import (
     ScoreContentPartParam,
     ScoreData,
@@ -43,6 +44,7 @@ from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
     OfflineScoringInputsContext,
     PoolingEngineInput,
+    PoolingServeContext,
     ScoringRenderParams,
 )
 from vllm.exceptions import VLLMValidationError
@@ -268,6 +270,30 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     assert text == expected
 
 
+@pytest.mark.parametrize("instruction", [None, "auto"])
+def test_jina_ranking_instruction(llm_reranker_processor, instruction):
+    config = ChatTemplateConfig(default_chat_template_kwargs={"instruction": "default"})
+    processor = JinaRankingIOProcessor(
+        llm_reranker_processor.vllm_config, llm_reranker_processor.renderer, config
+    )
+    request = RerankRequest(query="a", documents=["bc"], instruction=instruction)
+    ctx = PoolingServeContext(
+        request=request,
+        model_name="test-model",
+        request_id="test",
+        pooling_params=processor.create_pooling_params(request),
+        lora_request=None,
+        priorities=None,
+        prompt_extras=None,
+    )
+    (params,) = processor.get_request_factory_online(ctx)
+    prompt = cast(EncodeCMPLRenderParams, params)["prompts"]
+    assert isinstance(prompt, dict) and "prompt" in prompt
+    assert isinstance(prompt["prompt"], str)
+    expected = instruction or "default"
+    assert f"<instruct>\n{expected}\n</instruct>" in prompt["prompt"]
+
+
 @pytest.mark.parametrize(
     "truncate_prompt_tokens,max_total_tokens,truncation_side",
     [(4, 32, None), (-1, 8, None), (4, 32, "right")],
@@ -456,7 +482,9 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
     config_cls(architectures=[architecture], use_sep_token=False).save_pretrained(
         tmp_path
     )
-    scoring_tokenizer.chat_template = _BLOCK_TEMPLATE
+    scoring_tokenizer.chat_template = (
+        _BLOCK_TEMPLATE + "{% if add_generation_prompt %}assistant:{% endif %}"
+    )
     scoring_tokenizer.save_pretrained(tmp_path)
     for filename, data in {
         "config_sentence_transformers.json": {"model_type": "CrossEncoder"},
@@ -466,6 +494,7 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         "sentence_bert_config.json": {
             "transformer_task": "sequence-classification",
             "modality_config": {"message": {"format": "flat"}},
+            "processing_kwargs": {"chat_template": {"add_generation_prompt": True}},
         },
     }.items():
         (tmp_path / filename).write_text(json.dumps(data))
@@ -610,6 +639,19 @@ def test_scoring_auto_uses_configured_content_format(llm_reranker_processor):
     assert prompt == "openai"
 
 
+def test_scoring_generation_prompt_precedence(multimodal_reranker_processor):
+    processor = multimodal_reranker_processor
+    processor.chat_template_config.default_chat_template_kwargs = {
+        "add_generation_prompt": False
+    }
+    prompt, _ = processor.get_score_prompt("a", "bc", {})
+    assert prompt == "query:adocument:bc"
+    prompt, _ = processor.get_score_prompt(
+        "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": True}
+    )
+    assert prompt == "query:adocument:bcassistant:"
+
+
 def test_scoring_detects_structured_content_with_saved_template(
     multimodal_reranker_processor,
 ):
@@ -618,7 +660,7 @@ def test_scoring_detects_structured_content_with_saved_template(
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_content_format="auto"
     )
-    assert prompt == "query:adocument:bc"
+    assert prompt == "query:adocument:bcassistant:"
 
     document = "bc"
     max_chars = 2 * processor.model_config.max_model_len

@@ -675,6 +675,31 @@ def render_inkling2_text(messages, **kwargs):
 
 
 class TestInkling2Rendering:
+    @pytest.mark.parametrize(
+        "message, expected",
+        [
+            ({"role": "assistant", "content": ""}, True),
+            ({"role": "assistant", "content": "prefix"}, True),
+            ({"role": "assistant", "content": "text", "reasoning": "plan"}, False),
+            ({"role": "user", "content": "question"}, False),
+        ],
+    )
+    def test_continuation_matches_prefix(self, make_renderer, message, expected):
+        config = make_renderer().config
+        config.model_config.hf_config.model_type = "inkling2"
+        renderer = InklingRenderer(config, FakeInkling2HfTokenizer())
+        try:
+            assert renderer.continues_chat_message(
+                [message],
+                ChatParams(chat_template_kwargs={"continue_final_message": True}),
+            ) is expected
+            assert not renderer.continues_chat_message(
+                [message],
+                ChatParams(chat_template_kwargs={"add_generation_prompt": False}),
+            )
+        finally:
+            renderer.shutdown()
+
     def test_system_and_user_without_generation_prefix(self):
         assert render_inkling2_text(
             [

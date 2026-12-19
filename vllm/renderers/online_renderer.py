@@ -52,7 +52,7 @@ from vllm.inputs import (
 )
 from vllm.logger import init_logger
 from vllm.parser import Parser, ParserManager
-from vllm.renderers import BaseRenderer, TokenizeParams
+from vllm.renderers import BaseRenderer, ChatParams, TokenizeParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -252,15 +252,28 @@ class OnlineRenderer:
     def warmup(self) -> None:
         self.renderer.warmup()
 
+    def effective_chat_params(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatParams:
+        if self.use_harmony:
+            return ChatParams()
+        return self.renderer.resolve_chat_params(request.build_chat_params())
+
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
-        if self.use_harmony:
-            return {}
-        parser_chat_params = self.renderer.resolve_chat_params(
-            request.build_chat_params()
+        return self.effective_chat_params(request).chat_template_kwargs
+
+    def continues_chat_message(
+        self,
+        request: ChatCompletionRequest,
+        chat_params: ChatParams | None = None,
+    ) -> bool:
+        if self.use_harmony or not request.messages:
+            return False
+        return self.renderer.continues_chat_message(
+            request.messages, chat_params or self.effective_chat_params(request)
         )
-        return parser_chat_params.chat_template_kwargs
 
     async def render_chat(
         self,

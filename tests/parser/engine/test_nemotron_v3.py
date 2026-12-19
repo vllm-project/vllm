@@ -54,6 +54,42 @@ def parser():
 
 
 class TestNemotronSwap:
+    def test_resolved_thinking_disabled_keeps_think_tags_as_content(self):
+        parser = NemotronV3Parser(
+            make_mock_tokenizer(_VOCAB), chat_template_kwargs={"enable_thinking": False}
+        )
+        request = ChatCompletionRequest(messages=[{"role": "user", "content": "Hi"}])
+        text = "Literal </think> marker"
+        assert parser.extract_reasoning(text, request) == (None, text)
+
+    @pytest.mark.parametrize("force", [True, False])
+    @pytest.mark.parametrize("stream", [True, False])
+    def test_resolved_force_content_takes_precedence(self, force, stream):
+        parser = NemotronV3Parser(
+            make_mock_tokenizer(_VOCAB),
+            chat_template_kwargs={"force_nonempty_content": force},
+        )
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "Test"}],
+            chat_template_kwargs={"force_nonempty_content": not force},
+        )
+        text = "The answer is 42."
+        if not stream:
+            assert parser.extract_reasoning(text, request) == (
+                (None, text) if force else (text, None)
+            )
+            return
+        parser.parse_delta(
+            delta_text=text,
+            delta_token_ids=[_TEXT_ID],
+            request=request,
+            prompt_token_ids=[],
+            finished=True,
+        )
+        assert parser.get_streaming_fallback_content(text, request) == (
+            text if force else None
+        )
+
     def test_enable_thinking_false_swaps(self, parser):
         """When enable_thinking=False, model output without think tags
         should have reasoning swapped to content."""

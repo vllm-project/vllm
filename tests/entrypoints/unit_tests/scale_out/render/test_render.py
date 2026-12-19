@@ -91,6 +91,9 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
         renderer=renderer, chat_template_config=config, use_harmony=False
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    serving.online_renderer.effective_chat_params = (
+        OnlineRenderer.effective_chat_params.__get__(serving.online_renderer)
+    )
     serving.online_renderer.effective_chat_template_kwargs = (
         OnlineRenderer.effective_chat_template_kwargs.__get__(serving.online_renderer)
     )
