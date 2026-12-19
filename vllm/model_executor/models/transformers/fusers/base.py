@@ -35,8 +35,9 @@ class BaseFuser(ABC):
     """
 
     redefines_forward: ClassVar[bool] = True
-    """Whether `fuse` gives the module a different forward,
-    by rewriting its source or by returning a different module in its place."""
+    """Whether `fuse` redefines the forward from a trace of the module, by rewriting
+    its source or by returning a different module in its place. Only one such fuser
+    applies to a module."""
 
     @abstractmethod
     def info(self, name: str) -> str:
