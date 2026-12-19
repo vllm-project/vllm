@@ -5,9 +5,15 @@ import pytest
 import torch.cuda
 
 from vllm import LLM, SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+    ExampleConnector,
+)
+from vllm.exceptions import VLLMValidationError
 from vllm.platforms import current_platform
-from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.core_client import SyncMPClient
+from vllm.v1.request import Request
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
@@ -60,3 +66,58 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
     assert len(outputs) == 1
     assert len(outputs[0].outputs[0].token_ids) > 0
     assert outputs[0].outputs[0].finish_reason in ("stop", "length")
+
+
+class RejectCleanupConnector(ExampleConnector):
+    def validate_request(self, request: Request) -> None:
+        if request.abort_immediately:
+            raise VLLMValidationError("Test connector cannot clean up the request.")
+
+
+def test_paused_request_preserves_retryable_response(
+    vllm_runner, monkeypatch, tmp_path
+):
+    """Cleanup validation failure preserves the paused response and engine."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    with vllm_runner(
+        MODEL_NAME,
+        enforce_eager=True,
+        kv_transfer_config={
+            "kv_connector": "RejectCleanupConnector",
+            "kv_role": "kv_both",
+            "kv_connector_module_path": __name__,
+            "kv_connector_extra_config": {"shared_storage_path": str(tmp_path)},
+        },
+    ) as model:
+        client = model.get_llm().llm_engine.engine_core
+        assert isinstance(client, SyncMPClient)
+        client.call_utility("pause_generation", "abort", False)
+        request = EngineCoreRequest(
+            request_id="paused-request",
+            external_req_id="paused-request",
+            prompt_token_ids=[1],
+            mm_features=None,
+            sampling_params=SamplingParams(
+                max_tokens=1, extra_args={"kv_transfer_params": {"test": True}}
+            ),
+            pooling_params=None,
+            arrival_time=0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        for _ in range(2):
+            client.add_request(request)
+            outputs = client.outputs_queue.get(timeout=30)
+            assert isinstance(outputs, EngineCoreOutputs)
+            [output] = outputs.outputs
+            assert output.request_id == request.request_id
+            assert output.finish_reason == FinishReason.ERROR
+            assert output.error is not None
+            assert output.error.code == "engine_paused"
+            assert output.error.retryable
+
+        client.call_utility("resume_scheduler")
+        [result] = model.get_llm().generate("Hello", SamplingParams(max_tokens=1))
+        assert result.finished
+        assert len(result.outputs[0].token_ids) == 1

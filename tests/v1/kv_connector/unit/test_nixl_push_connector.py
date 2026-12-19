@@ -1945,6 +1945,8 @@ class TestPushPrefixCaching:
                 0: (
                     np.array([0], dtype=np.int32),
                     np.array([0], dtype=np.int32),
+                    1024,
+                    1024,
                 )
             }
         }
