@@ -38,7 +38,13 @@ from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
 from ..configs import Inkling2DSparkConfig
 from ..speculator_config import Inkling2DSparkSpeculatorConfig
-from .ops.attention import block_decode_attention, plan_decode_attention
+from .ops import use_sm100_kernels
+from .ops.attention import (
+    block_decode_attention,
+    plan_decode_attention,
+    rel_decode_combine,
+)
+from .ops.attention_sm90 import rel_attention
 from .ops.dspark import (
     add_softcap,
     markov_gate,
@@ -178,6 +184,23 @@ class Inkling2DraftSelfAttention(nn.Module):
             torch.arange(max_num_seqs + 1, dtype=torch.int32) * self.block,
             persistent=False,
         )
+        if vllm_config.kernel_config.enable_jit_warmup:
+            decode = dict(
+                vllm_config=vllm_config,
+                is_local=is_local,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                rel_extent=self.window,
+                block=self.block,
+            )
+            rel_decode_combine.register_warmup(**decode)
+            if not use_sm100_kernels():
+                rel_attention.register_warmup(
+                    **decode,
+                    kv_cache=lambda: self.attn.kv_cache,
+                    kv_dtype=self.attn.kv_cache_torch_dtype,
+                )
 
     def _metadata(self) -> FlashAttentionMetadata | None:
         attn_metadata = get_forward_context().attn_metadata
