@@ -168,6 +168,7 @@ def layer_norm_gated_fwd_kernel(
     T,  # number of rows in x
     H: tl.constexpr,  # number of heads
     g_stride_n: tl.constexpr,
+    g_stride_h: tl.constexpr,  # stride between heads of the gate
     D: tl.constexpr,  # number of columns in x
     BT: tl.constexpr,
     BD: tl.constexpr,
@@ -222,7 +223,7 @@ def layer_norm_gated_fwd_kernel(
         b_y = b_y + b_b[None, :]
 
     # swish/sigmoid output gate
-    o_g = (o_t // H) * g_stride_n + (o_t % H) * D
+    o_g = (o_t // H) * g_stride_n + (o_t % H) * g_stride_h
     b_g = tl.load(
         g + o_g[:, None] + o_d[None, :],
         mask=(o_t[:, None] < T) & m_d[None, :],
@@ -327,12 +328,15 @@ def layer_norm_gated_fwd(
     is_rms_norm: bool = False,
     H: int = 1,
     g_stride_n: int | None = None,
+    g_stride_h: int | None = None,
 ):
     if residual is not None:
         residual_dtype = residual.dtype
     T, D = x.shape
     if g_stride_n is None:
-        g_stride_n = D
+        g_stride_n = H * D
+    if g_stride_h is None:
+        g_stride_h = D
     assert T % H == 0
     if residual is not None:
         assert residual.shape == (T, D)
@@ -375,6 +379,7 @@ def layer_norm_gated_fwd(
             T=T,
             H=H,
             g_stride_n=g_stride_n,
+            g_stride_h=g_stride_h,
             D=D,
             BD=BD,
             BT=BT,
@@ -423,11 +428,15 @@ def rms_norm_gated(
     if D <= 512:
         H = 1 if g.ndim == 2 else g.shape[-2]
         g = g.view(-1, H, D)
+        if g.stride(-1) != 1:
+            g = g.contiguous()
         g_stride_n = g.stride(0)
+        g_stride_h = g.stride(1)
     else:
         g = g.contiguous()
         H = 1
         g_stride_n = D
+        g_stride_h = D
     if residual is not None:
         assert residual.shape == x_shape_og
         residual = residual.contiguous().reshape(-1, residual.shape[-1])
@@ -448,6 +457,10 @@ def rms_norm_gated(
         is_rms_norm=True,
         H=H,
         g_stride_n=g_stride_n,
+        g_stride_h=g_stride_h,
+        # Keep the normalized output out of the caller's buffer when the
+        # pre-norm input has to be returned as the residual.
+        out_dtype=x.dtype if prenorm and residual is None else None,
     )
     y = y.reshape(x_shape_og)
     return y if not prenorm else (y, residual_out.reshape(x_shape_og))
