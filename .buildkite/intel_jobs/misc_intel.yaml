@@ -139,7 +139,7 @@ steps:
   source_file_dependencies:
     - vllm/config/
     - vllm/v1/metrics/
-    - vllm/v1/spec_decode/metrics.py
+    - vllm/v1/metrics/spec_decode.py
     - tests/v1/metrics
     - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   commands:
@@ -381,7 +381,8 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - tests/v1/kv_connector/nixl_integration/
     - vllm/platforms/xpu.py
   commands:
