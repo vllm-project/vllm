@@ -119,6 +119,9 @@ _QWEN4_EXP_ARCHITECTURES = frozenset(
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3MTPModel",
+        "BailingMoeV3VLForConditionalGeneration",
         "BeamForCausalLM",
         "DeepseekV32MTPModel",
         "DeepseekV32ForCausalLM",
@@ -183,6 +186,9 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return (
             frozenset(
                 {
+                    "BailingMoeV3ForCausalLM",
+                    "BailingMoeV3MTPModel",
+                    "BailingMoeV3VLForConditionalGeneration",
                     "DeepseekV41ForCausalLM",
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",

@@ -810,17 +810,25 @@ steps:
   - csrc/gdn/
   - csrc/mamba/
   - tests/kernels/mamba
+  - tests/models/bailing_v3/
+  - vllm/models/bailing_v3/common/kda.py
+  - vllm/models/bailing_v3/common/ops/
+  - vllm/models/bailing_v3/nvidia/ops/
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/model_executor/layers/mamba/gdn
   - vllm/models/qwen3_5/
   - vllm/model_executor/layers/mamba/ops
   - vllm/third_party/flash_linear_attention/ops/fused_recurrent_replayssm.py
+  - vllm/third_party/flash_linear_attention/ops/kda.py
   - vllm/triton_utils/allocation.py
   - vllm/triton_utils/tensor_descriptor.py
   - vllm/v1/attention/backends/gdn_attn.py
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/kernels/mamba
+    - >-
+      pytest -v -s
+      tests/kernels/mamba
+      tests/models/bailing_v3
   mirror:
     amd:
       label: ":amd: (MI250) Mamba Kernels"
@@ -1015,6 +1023,10 @@ steps:
   - tests/kernels/quantization/nvfp4_utils.py
   - tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
   - tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+  - tests/models/bailing_v3/
+  - vllm/models/bailing_v3/common/kda.py
+  - vllm/models/bailing_v3/common/ops/
+  - vllm/models/bailing_v3/nvidia/ops/
   - tests/kernels/test_bf16x3_router_gemm_cutedsl.py
   - tests/kernels/test_top_k_per_row.py
   - csrc/attention/dsa/fused_mqa_topk/
@@ -1066,6 +1078,7 @@ steps:
     - pytest -v -s tests/kernels/moe/test_flashinfer.py
     - pytest -v -s tests/kernels/moe/test_trtllm_nvfp4_moe.py
     - pytest -v -s tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+    - pytest -v -s tests/models/bailing_v3/test_kda.py -k flashinfer
   mirror:
     amd:
       automatic_shard: true
