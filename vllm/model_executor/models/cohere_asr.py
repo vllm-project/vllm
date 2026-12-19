@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import Any, ClassVar, cast
 
 import numpy as np
@@ -80,9 +80,18 @@ from vllm.v1.attention.backend import (
     AttentionType,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG,
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsTranscription,
 )
@@ -906,51 +915,16 @@ class MaskedConvSequential(nn.Sequential):
         lengths: torch.Tensor,
         lengths_cpu: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x = x.unsqueeze(1)  # (batch, 1, time, features)
-        if lengths_cpu is not None:
-            return self._forward_host_lengths(x, lengths, lengths_cpu)
-        current_lengths = lengths.clone().float()
-        mask = self._create_mask(x, current_lengths.long())
-
-        # Process through each layer with mask propagation
-        for layer in self:
-            # Apply current mask before layer
-            x = self.apply_channel_mask(x, mask)
-
-            # Apply layer
-            x = layer(x)
-
-            # Update lengths for stride operations with proper padding
-            if hasattr(layer, "stride") and layer.stride != (1, 1):
-                if hasattr(layer, "_left_padding"):
-                    padding = (
-                        layer._left_padding,
-                        layer._right_padding,
-                    )  # CausalConv2D
-                else:
-                    padding = layer.padding
-                current_lengths = self.calculate_conv_output_size(
-                    current_lengths, layer.kernel_size[0], layer.stride[0], padding
-                )
-                mask = self._create_mask(x, current_lengths.long())
-
-        # Final masking
-        x = self.apply_channel_mask(x, mask)
-        return x, current_lengths.long()
-
-    def _forward_host_lengths(
-        self, x: torch.Tensor, lengths: torch.Tensor, lengths_cpu: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """`forward` with host-side lengths: the same output, cheaper.
-
-        The layers run channels-last, where the padded frames of a clip are
+        """The layers run channels-last, where the padded frames of a clip are
         one contiguous block, zeroed in place instead of multiplied by a mask.
         Only layers that mix frames (time kernel > 1) need zeros at the
         padding; activations and 1x1 convolutions leave the valid frames as
         they are, so they are not masked before. The output is masked once.
+        Without `lengths_cpu` (CUDA graphs), the padding is zeroed by a mask
+        built from the device lengths.
         """
-        x = x.contiguous(memory_format=torch.channels_last)
-        current_lengths = lengths_cpu.clone().float()
+        x = x.unsqueeze(1).contiguous(memory_format=torch.channels_last)
+        current_lengths = (lengths if lengths_cpu is None else lengths_cpu).float()
         for layer in self:
             if isinstance(layer, nn.Conv2d):
                 if layer.kernel_size[0] > 1:
@@ -1004,11 +978,15 @@ class MaskedConvSequential(nn.Sequential):
         return layer(x)
 
     @staticmethod
-    def _zero_padding(x: torch.Tensor, lengths_cpu: torch.Tensor) -> None:
+    def _zero_padding(x: torch.Tensor, lengths: torch.Tensor) -> None:
         """Zero the frames of `x` (batch, C, time, F) past each clip's
-        host-side length."""
+        length, by a mask if the lengths are on the device (no host sync)."""
         time = x.shape[2]
-        for i, length in enumerate(lengths_cpu.long().tolist()):
+        if not lengths.is_cpu:
+            pad = torch.arange(time, device=x.device) >= lengths.unsqueeze(1)
+            x.masked_fill_(pad[:, None, :, None], 0.0)
+            return
+        for i, length in enumerate(lengths.long().tolist()):
             if length < time:
                 x[i, :, max(length, 0) :].zero_()
 
@@ -1026,28 +1004,6 @@ class MaskedConvSequential(nn.Sequential):
                     current_lengths, layer.kernel_size[0], layer.stride[0], padding
                 )
         return current_lengths.long()
-
-    def _create_mask(self, tensor: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        """Create broadcastable mask from per-sample lengths.
-
-        Returns a (B, 1, T, 1) mask that broadcasts over channels and
-        features without materializing a full (B, C, T, F) tensor.
-        """
-        batch_size, channels, time, features = tensor.shape
-        time_mask = torch.arange(time, device=tensor.device).expand(
-            batch_size, time
-        ) < lengths.unsqueeze(1)
-        return time_mask.to(tensor.dtype).unsqueeze(1).unsqueeze(-1)
-
-    def apply_channel_mask(
-        self, tensor: torch.Tensor, mask: torch.Tensor
-    ) -> torch.Tensor:
-        """Apply mask in-place via broadcasting.
-
-        tensor: (B, C, T, F),  mask: (B, 1, T, 1)
-        """
-        tensor.mul_(mask)
-        return tensor
 
     def calculate_conv_output_size(
         self,
@@ -2004,6 +1960,38 @@ class PackedFrames:
         return out.view(self.batch, self.time, *x.shape[1:])
 
 
+class GridFrames(PackedFrames):
+    """`PackedFrames` with device-side lengths, for CUDA graphs: the layers
+    run on all `batch * time` frames, each row attending as two sequences
+    (the clip, then its padding), and the padding is zeroed before the
+    depthwise convolution. The valid frames match `PackedFrames`."""
+
+    def __init__(self, lengths: torch.Tensor, max_length: int) -> None:
+        self.lengths = lengths
+        self.batch = lengths.numel()
+        self.time = max_length
+        steps = torch.arange(max_length, device=lengths.device)
+        self.padding = (steps >= lengths.unsqueeze(1)).unsqueeze(-1)
+        self.positions = steps.repeat(self.batch)
+        starts = torch.arange(self.batch, device=lengths.device) * max_length
+        bounds = torch.stack((starts, starts + lengths), 1).flatten()
+        self.cu_seqlens = F.pad(bounds, (0, 1), value=self.batch * max_length).to(
+            torch.int32
+        )
+        self.max_seqlen = torch.tensor(max_length, dtype=torch.int32)
+        self._rope = {}
+
+    def unpack_padded(self, x: torch.Tensor, left: int, right: int) -> torch.Tensor:
+        x = x.view(self.batch, self.time, -1).masked_fill(self.padding, 0.0)
+        return F.pad(x, (0, 0, left, right))
+
+    def pack(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(self.batch * self.time, *x.shape[2:])
+
+    def unpack(self, x: torch.Tensor) -> torch.Tensor:
+        return x.view(self.batch, self.time, *x.shape[1:])
+
+
 _ROPE_MHA_BACKENDS = (
     AttentionBackendEnum.FLASH_ATTN,
     AttentionBackendEnum.ROCM_AITER_FA,
@@ -2462,11 +2450,14 @@ class ConformerEncoder(nn.Module):
         packed_output: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`length_cpu` is `length` on the host. With it, nothing here waits
-        for the device. `packed_output` (version 2 only) returns the valid
-        frames as `(n_valid, d)` and their host-side lengths instead of the
-        padded `(batch, d, time)` output and device-side lengths."""
-        if packed_output and self.arch_version != 2:
-            raise ValueError("packed_output requires the version-2 encoder.")
+        for the device; without it, the version-2 layers run on the padded
+        frames (see `GridFrames`). `packed_output` (version 2 only) returns
+        the valid frames as `(n_valid, d)` and their host-side lengths instead
+        of the padded `(batch, d, time)` output and device-side lengths."""
+        if packed_output and (self.arch_version != 2 or length_cpu is None):
+            raise ValueError(
+                "packed_output requires the version-2 encoder and length_cpu."
+            )
         if length is None:
             length = audio_signal.new_full(
                 (audio_signal.size(0),),
@@ -2494,16 +2485,17 @@ class ConformerEncoder(nn.Module):
         else:
             audio_signal, pos_emb = self.pos_enc(x=audio_signal, cache_len=0)
 
-        host_lengths: torch.Tensor | None = None
-        if length_cpu is not None:
-            host_lengths = self.pre_encode.output_lengths(length_cpu)
-        elif self.arch_version == 2:
-            host_lengths = length.cpu()
         frames = None
         layer_kwargs: dict[str, Any]
         if self.arch_version == 2:
-            assert host_lengths is not None
-            frames = PackedFrames(host_lengths, max_audio_length, audio_signal.device)
+            if length_cpu is None:
+                frames = GridFrames(length, max_audio_length)
+            else:
+                frames = PackedFrames(
+                    self.pre_encode.output_lengths(length_cpu),
+                    max_audio_length,
+                    audio_signal.device,
+                )
             audio_signal = frames.pack(audio_signal)
             layer_kwargs = {"frames": frames}
         else:
@@ -3090,8 +3082,9 @@ class CohereASRMultiModalProcessor(EncDecMultiModalProcessor[CohereASRProcessing
     dummy_inputs=CohereASRDummyInputsBuilder,
 )
 class CohereAsrForConditionalGeneration(
-    nn.Module, SupportsTranscription, SupportsMultiModal
+    nn.Module, SupportsTranscription, SupportsMultiModal, SupportsEncoderCudaGraph
 ):
+    _encoder_graph_time_buckets = (64, 128, 192, 256, 320, 384, 448, 512)
     packed_modules_mapping = {
         "self_attn.qkv_proj": [
             "self_attn.q_proj",
@@ -3348,6 +3341,8 @@ class CohereAsrForConditionalGeneration(
         quant_config = vllm_config.quant_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype
+        self._encoder_graph_config = vllm_config.compilation_config
+        self._encoder_graph_has_lora = vllm_config.lora_config is not None
 
         with self._mark_composite_model(
             vllm_config,
@@ -3472,6 +3467,185 @@ class CohereAsrForConditionalGeneration(
             features, _ = forward(module, audio, lengths)
         features = _finite_features(features).to(self.dtype)
         return features, module.get_seq_len(num_samples_cpu)
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        encoder = self.model.encoder
+        if self._encoder_graph_has_lora or encoder.att_context_size != [-1, -1]:
+            raise ValueError(
+                "Cohere encoder graphs require an encoder with full context and no LoRA"
+            )
+        budgets = self._encoder_graph_config.encoder_cudagraph_token_budgets
+        max_budget = max(budgets) if budgets else self._encoder_graph_max_tokens
+        return EncoderCudaGraphConfig(
+            modalities=["audio"],
+            buffer_keys=["input_features", "length"],
+            out_hidden_size=self.model.decoder.hidden_size,
+            padding_logics={"input_features": self._copy_encoder_graph_features},
+            paths={"default": EncoderCudaGraphPathConfig(min_token_budget=max_budget)},
+            capture_axes=(
+                self._encoder_graph_batch_buckets,
+                self._encoder_graph_time_buckets,
+            ),
+        )
+
+    @property
+    def _encoder_graph_batch_buckets(self) -> tuple[int, ...]:
+        # A replay must not split the subsampling pass (see
+        # ConformerEncoder._pre_encode_bounded), which reads lengths on the host,
+        # and the graph budget must fit the token budget cap.
+        config = self._encoder_graph_config
+        frame_cap = self.model.encoder.encoder_frame_cap
+        if config.encoder_cudagraph_max_token_budget and not (
+            config.encoder_cudagraph_token_budgets
+        ):
+            frame_cap = min(frame_cap, config.encoder_cudagraph_max_token_budget)
+        max_items = min(
+            config.encoder_cudagraph_max_vision_items_per_batch or 8,
+            max(1, frame_cap // 512),
+        )
+        buckets = [1]
+        while buckets[-1] < max_items:
+            buckets.append(min(buckets[-1] * 2, max_items))
+        return tuple(buckets)
+
+    @property
+    def _encoder_graph_max_tokens(self) -> int:
+        return 512 * self._encoder_graph_batch_buckets[-1]
+
+    @staticmethod
+    def _copy_encoder_graph_features(dst: torch.Tensor, src: torch.Tensor) -> None:
+        # The log-mel front end pads past the last valid frame.
+        frames = min(src.shape[-1], dst.shape[-1])
+        dst.zero_()
+        dst[: src.shape[0], :, :frames].copy_(src[..., :frames])
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        return "audio"
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        return 512, self._encoder_graph_max_tokens
+
+    def _encoder_graph_frames(self, mm_kwargs: dict[str, Any]) -> torch.Tensor:
+        """Host-side log-mel frame counts of the batch's clips."""
+        num_samples = mm_kwargs["audio_num_samples"].reshape(-1).to("cpu", torch.long)
+        return self._log_mel_module(self.proj_out.weight.device).get_seq_len(
+            num_samples
+        )
+
+    def get_encoder_cudagraph_item_specs(
+        self, mm_kwargs: dict[str, Any]
+    ) -> list[EncoderItemSpec]:
+        factor = self.model.encoder.subsampling_factor
+        return [
+            EncoderItemSpec(
+                input_size=frames,
+                output_tokens=math.ceil(frames / factor),
+                batch_key="cohere_audio",
+            )
+            for frames in self._encoder_graph_frames(mm_kwargs).tolist()
+        ]
+
+    def select_encoder_cudagraph_items(
+        self, mm_kwargs: dict[str, Any], indices: list[int]
+    ) -> dict[str, Any]:
+        audio_pcm = mm_kwargs["audio_pcm"]
+        selected_pcm: torch.Tensor | list[torch.Tensor]
+        if isinstance(audio_pcm, torch.Tensor):
+            selected_pcm = audio_pcm.index_select(
+                0, async_tensor_h2d(indices, device=audio_pcm.device, dtype=torch.long)
+            )
+        else:
+            selected_pcm = [audio_pcm[i] for i in indices]
+        num_samples = mm_kwargs["audio_num_samples"].reshape(-1)[indices]
+        selected = {"audio_pcm": selected_pcm, "audio_num_samples": num_samples}
+        frames = int(self._encoder_graph_frames(selected).max())
+        batch = next(
+            (b for b in self._encoder_graph_batch_buckets if b >= len(indices)),
+            len(indices),
+        )
+        time = math.ceil(frames / self.model.encoder.subsampling_factor)
+        time = next((t for t in self._encoder_graph_time_buckets if t >= time), time)
+        selected[ENCODER_CUDAGRAPH_AXIS_KEYS_KWARG] = (batch, time)
+        return selected
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        assert axis_keys is not None and len(axis_keys) == 2
+        batch, time = axis_keys
+        assert isinstance(batch, int) and isinstance(time, int)
+        frames = time * self.model.encoder.subsampling_factor
+        return EncoderCudaGraphCaptureInputs(
+            values={
+                "input_features": torch.zeros(
+                    batch,
+                    self.model.encoder._feat_in,
+                    frames,
+                    device=device,
+                    dtype=dtype,
+                ),
+                "length": torch.full((batch,), frames, device=device, dtype=torch.long),
+            }
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        features, frames = self._parse_and_validate_audio_input(**mm_kwargs)
+        length = async_tensor_h2d(frames, device=features.device, dtype=torch.long)
+        return EncoderCudaGraphReplayBuffers(
+            values={"input_features": features, "length": length}
+        )
+
+    def encoder_cudagraph_forward(
+        self, values: dict[str, torch.Tensor], path: str = "default"
+    ) -> torch.Tensor:
+        return self._project_encoder_output(
+            self.model.encoder(values["input_features"], length=values["length"])[0]
+        )
+
+    def encoder_eager_forward(
+        self, mm_kwargs: dict[str, Any], path: str = "default"
+    ) -> torch.Tensor:
+        features, frames = self._parse_and_validate_audio_input(**mm_kwargs)
+        length = async_tensor_h2d(frames, device=features.device, dtype=torch.long)
+        out, _ = self.model.encoder(features, length=length, length_cpu=frames)
+        return self._project_encoder_output(out)
+
+    def _project_encoder_output(self, out: torch.Tensor) -> torch.Tensor:
+        out = out.transpose(1, 2)
+        if hasattr(self.model, "encoder_decoder_proj"):
+            out = self.model.encoder_decoder_proj(out)
+        return out
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        for row, index in enumerate(indices):
+            output = outputs["default"][row, : per_item_out_tokens[index]]
+            dest[index] = output.clone() if clone else output
 
     def _parse_and_validate_audio_input(
         self, **kwargs: object
