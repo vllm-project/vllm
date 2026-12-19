@@ -85,9 +85,10 @@ class TileGemm224<c10::BFloat16, kv_cache_t> {
       std::is_same_v<kv_cache_t, c10::Float8_e5m2>;
 
   static constexpr int64_t tile_elems = AMX_TILE_BYTES / sizeof(c10::BFloat16);
+  static constexpr int32_t k_strip = fp8_kv ? 8 : 1;
   // BF16 path: scratch_elems=1 so the scratch array is eliminated by the
   // compiler.
-  static constexpr int64_t scratch_elems = fp8_kv ? tile_elems : 1;
+  static constexpr int64_t scratch_elems = fp8_kv ? k_strip * tile_elems : 1;
 
  public:
   template <AttentionGemmPhase phase, int32_t k_size>
@@ -154,33 +155,52 @@ class TileGemm224<c10::BFloat16, kv_cache_t> {
 
     alignas(64) c10::BFloat16 scratch_2[scratch_elems];
     alignas(64) c10::BFloat16 scratch_3[scratch_elems];
-    for (int32_t k = 0; k < k_times; ++k) {
-      const c10::BFloat16* load_2 = prepare_b_tile(b_tile_2, scratch_2);
-      const c10::BFloat16* load_3 = prepare_b_tile(b_tile_3, scratch_3);
-
-      _tile_loadd(0, a_tile_0, a_tile_stride);
-      _tile_stream_loadd(2, const_cast<c10::BFloat16*>(load_2), b_tile_stride);
-      _tile_dpbf16ps(4, 0, 2);
-      _tile_stream_loadd(3, const_cast<c10::BFloat16*>(load_3), b_tile_stride);
-      _tile_dpbf16ps(5, 0, 3);
-      _tile_loadd(1, a_tile_1, a_tile_stride);
-      _tile_dpbf16ps(6, 1, 2);
-      _tile_dpbf16ps(7, 1, 3);
-
-      // update ptrs
-      if constexpr (phase == AttentionGemmPhase::QK) {
-        // Q buffer is prepacked
-        a_tile_0 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
-        a_tile_1 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
-      } else if constexpr (phase == AttentionGemmPhase::PV) {
-        // P buffer is not prepacked
-        a_tile_0 += AMX_TILE_ROW_BYTES / sizeof(c10::BFloat16);
-        a_tile_1 += AMX_TILE_ROW_BYTES / sizeof(c10::BFloat16);
-      } else {
-        TORCH_CHECK(false, "Unreachable");
+    for (int32_t k0 = 0; k0 < k_times; k0 += k_strip) {
+      const int32_t kc = std::min(k_strip, k_times - k0);
+      if constexpr (fp8_kv) {
+        for (int32_t k = 0; k < kc; ++k) {
+          deq_tile_amx<kv_cache_t>(
+              reinterpret_cast<const uint8_t*>(b_tile_2 + k * tile_elems),
+              scratch_2 + k * tile_elems);
+          deq_tile_amx<kv_cache_t>(
+              reinterpret_cast<const uint8_t*>(b_tile_3 + k * tile_elems),
+              scratch_3 + k * tile_elems);
+        }
       }
-      b_tile_2 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
-      b_tile_3 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
+      for (int32_t k = 0; k < kc; ++k) {
+        const c10::BFloat16* load_2 =
+            fp8_kv ? (scratch_2 + k * tile_elems)
+                   : reinterpret_cast<const c10::BFloat16*>(b_tile_2);
+        const c10::BFloat16* load_3 =
+            fp8_kv ? (scratch_3 + k * tile_elems)
+                   : reinterpret_cast<const c10::BFloat16*>(b_tile_3);
+
+        _tile_loadd(0, a_tile_0, a_tile_stride);
+        _tile_stream_loadd(2, const_cast<c10::BFloat16*>(load_2),
+                           b_tile_stride);
+        _tile_dpbf16ps(4, 0, 2);
+        _tile_stream_loadd(3, const_cast<c10::BFloat16*>(load_3),
+                           b_tile_stride);
+        _tile_dpbf16ps(5, 0, 3);
+        _tile_loadd(1, a_tile_1, a_tile_stride);
+        _tile_dpbf16ps(6, 1, 2);
+        _tile_dpbf16ps(7, 1, 3);
+
+        // update ptrs
+        if constexpr (phase == AttentionGemmPhase::QK) {
+          // Q buffer is prepacked
+          a_tile_0 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
+          a_tile_1 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
+        } else if constexpr (phase == AttentionGemmPhase::PV) {
+          // P buffer is not prepacked
+          a_tile_0 += AMX_TILE_ROW_BYTES / sizeof(c10::BFloat16);
+          a_tile_1 += AMX_TILE_ROW_BYTES / sizeof(c10::BFloat16);
+        } else {
+          TORCH_CHECK(false, "Unreachable");
+        }
+        b_tile_2 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
+        b_tile_3 += AMX_TILE_BYTES / sizeof(c10::BFloat16);
+      }
     }
 
     _tile_stored(4, c_tile_4, c_tile_stride);
