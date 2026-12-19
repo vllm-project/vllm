@@ -466,6 +466,7 @@ def test_engine_core_concurrent_batches():
 def _mock_batch_queue_core() -> MagicMock:
     """A mock EngineCore for step_with_batch_queue, without PP admission."""
     core = MagicMock()
+    core.model_executor.is_sleeping = False
     core.batch_queue = deque()
     core.batch_queue_size = 2
     core.deferred_step = None
@@ -919,6 +920,7 @@ def _pausable_engine_core_proc() -> tuple[EngineCoreProc, MagicMock]:
     core._startup_kv_engine_id = None
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()
+    core.model_executor.is_sleeping = False
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
     scheduler = MagicMock()
     core.scheduler = scheduler
@@ -1406,6 +1408,7 @@ def test_inproc_sleep_drains_before_keeping_connector_cache(reset_connector):
     core._checkpoint_state = CheckpointState.RUNNING
     core._kv_cache_reclaimable = False
     core.model_executor = MagicMock()
+    core.model_executor.is_sleeping = False
     core.model_executor.vllm_config.cache_config.enable_extensible_kv_cache = False
     core.scheduler = MagicMock()
     core.scheduler.has_requests.side_effect = [True, True, False]
