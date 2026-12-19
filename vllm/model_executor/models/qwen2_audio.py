@@ -38,10 +38,12 @@ from transformers.models.qwen2_audio import (
 )
 from transformers.models.whisper import WhisperFeatureExtractor
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -68,9 +70,12 @@ from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     BaseProcessingInfo,
+    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
+    TimingContext,
 )
+from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -79,6 +84,12 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
+from .qwen_audio_utils import (
+    audio_lengths,
+    audio_padding,
+    audio_prompt_update,
+    prepare_audio_budget_inputs,
+)
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -613,6 +624,63 @@ class Qwen2AudioDummyInputsBuilder(BaseDummyInputsBuilder[Qwen2AudioProcessingIn
 
 
 class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessingInfo]):
+    def apply(
+        self, inputs: ProcessorInputs, timing_ctx: TimingContext
+    ) -> MultiModalInput:
+        inputs, lengths = prepare_audio_budget_inputs(self.info, inputs, timing_ctx)
+        if lengths:
+            self._validate_audio_preprocessing_budget(
+                lengths,
+                dict(inputs.hf_processor_mm_kwargs, truncation=True),
+            )
+        return super().apply(inputs, timing_ctx)
+
+    def _validate_audio_preprocessing_budget(
+        self, lengths: list[int], hf_kwargs: Mapping[str, object]
+    ) -> None:
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if limit <= 0 or is_profiling_media():
+            return
+
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        extractor = processor.feature_extractor
+        options = self.info.ctx.get_hf_processor_kwargs(
+            processor, hf_kwargs, scope="audio_kwargs"
+        )
+        # Qwen2-Audio always pads the batch to max_length.
+        padded_samples, _ = audio_padding(options, extractor.n_samples)
+        if not options.get("truncation", True):
+            padded_samples = max(padded_samples, max(lengths, default=0))
+        frames = padded_samples // extractor.hop_length
+        bins = extractor.n_fft // 2 + 1
+        fixed_bytes = (extractor.n_fft + bins * extractor.feature_size) * 4
+        feature_bytes = frames * extractor.feature_size * 4
+        spectrum_bytes = (frames + 1) * bins * 16
+        # The HF extractor computes the spectrogram for the full batch.
+        estimated_bytes = (
+            fixed_bytes
+            + sum(lengths) * 4
+            + len(lengths) * (padded_samples * 8 + spectrum_bytes + 3 * feature_bytes)
+        )
+        if estimated_bytes > limit:
+            raise VLLMValidationError(
+                "Qwen2-Audio preprocessing exceeds "
+                f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                parameter="audio",
+            )
+
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        audios = hf_data.get("audio")
+        if audios:
+            assert isinstance(audios, list)
+            self._validate_audio_preprocessing_budget(audio_lengths(audios), hf_kwargs)
+
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
@@ -682,7 +750,9 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
                     "to be represented inside the model"
                 )
 
-            return [audio_token_id] * num_features
+            return audio_prompt_update(
+                mm_items, item_idx, [audio_token_id] * num_features
+            )
 
         return [
             PromptReplacement(

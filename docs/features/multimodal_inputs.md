@@ -32,6 +32,16 @@ this checkpoint. For Python text-only inference, set
 
 ## Offline Inference
 
+Qwen2-Audio and Qwen3-ASR estimate audio feature extraction memory before
+processing a prompt. Qwen2-Audio pads the batch to the configured maximum
+length by default. Qwen3-ASR processes clips individually, so its default
+padding depends on each clip's length. The estimate includes padding and
+truncation settings from the processor options.
+Set `VLLM_MAX_MEDIA_PREPROCESSING_BYTES` to change the per-prompt byte limit
+from the default of 715,827,880 bytes. Set it to `0` to disable the check.
+Audio item counts continue to use `limit_mm_per_prompt` in `LLM` or
+`--limit-mm-per-prompt.audio` when serving.
+
 To input multi-modal data, follow this schema in [vllm.inputs.PromptType][]:
 
 - `prompt`: The prompt should follow the format that is documented on HuggingFace.
