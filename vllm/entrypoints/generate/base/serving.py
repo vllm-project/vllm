@@ -28,7 +28,10 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.tokenizers import TokenizerLike
-from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+from vllm.tokenizers.detokenizer_utils import (
+    convert_ids_list_to_tokens,
+    get_token_bytes,
+)
 from vllm.v1.metrics.stats import RequestStateStats
 
 logger = init_logger(__name__)
@@ -307,6 +310,16 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
 
         return tokenizer.decode([token_id])
 
+    @staticmethod
+    def _get_logprob_bytes(
+        logprob: Logprob, token_id: int, tokenizer: TokenizerLike | None
+    ) -> list[int] | None:
+        """The token's raw bytes, also when `token` is a `token_id:N` placeholder."""
+        if tokenizer is None:
+            return None
+        text = GenerateBaseServing._get_decoded_token(logprob, token_id, tokenizer)
+        return get_token_bytes(tokenizer, token_id, text)
+
 
 def format_token_id_placeholder(token_id: int) -> str:
     return f"token_id:{token_id}"
@@ -315,7 +328,7 @@ def format_token_id_placeholder(token_id: int) -> str:
 def decode_token_ids(
     token_ids: list[int], tokenizer: TokenizerLike
 ) -> list[tuple[str, list[int] | None]]:
-    """Decode token ids individually to their token strings and UTF-8 bytes.
+    """Decode token ids individually to their token strings and raw bytes.
 
     Uses the engine's per-token detokenization, which restores the
     SentencePiece leading space that `convert_tokens_to_string` drops, so the
@@ -337,7 +350,7 @@ def decode_token_ids(
             out.append(("", None))
             continue
         token_str = next(decoded)
-        out.append((token_str, list(token_str.encode("utf-8", errors="replace"))))
+        out.append((token_str, get_token_bytes(tokenizer, tid, token_str)))
     return out
 
 

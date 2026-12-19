@@ -214,9 +214,11 @@ def test_final_output_carries_logprobs(channel):
 def test_token_bytes_rejoin_split_character():
     serving = object.__new__(OpenAIServingResponses)
     serving.use_harmony = True
-    serving.return_tokens_as_token_ids = False
     token_ids = encode("🪿")
     assert len(token_ids) > 1
     # Each token alone decodes to U+FFFD, but its raw bytes join back.
-    joined = b"".join(bytes(serving._token_bytes(t, "\ufffd")) for t in token_ids)
+    joined = b"".join(
+        bytes(serving._token_bytes(Logprob(-1.0, decoded_token="\ufffd"), t, None))
+        for t in token_ids
+    )
     assert joined.decode("utf-8") == "🪿"

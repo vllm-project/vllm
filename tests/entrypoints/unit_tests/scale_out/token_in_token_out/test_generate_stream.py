@@ -1500,15 +1500,16 @@ async def test_text_mode_rejected_without_tokenizer(no_tokenizer: str):
 @pytest.mark.asyncio
 async def test_text_mode_logprobs_have_decoded_tokens_and_bytes():
     engine = _mock_engine()
+    # `bytes` come from the vocabulary, where gpt2 has é at 2634.
 
     async def mock_generate(*args, **kwargs):
         yield _make_request_output(
             "req-1",
-            token_ids=[10],
+            token_ids=[2634],
             text="é",
             logprobs=[
                 {
-                    10: Logprob(logprob=-0.5, decoded_token="é"),
+                    2634: Logprob(logprob=-0.5, decoded_token="é"),
                     11: Logprob(logprob=-1.5, decoded_token="e"),
                 }
             ],
@@ -2013,17 +2014,18 @@ async def test_stream_derender_chunk_has_no_null_delta_keys():
 @pytest.mark.parametrize("override", [None, False, True])
 async def test_stream_derender_logprob_request_override(server_flag, override):
     engine = _mock_engine()
+    # `bytes` come from the vocabulary, where gpt2 has é at 2634.
 
     async def mock_generate(*args, **kwargs):
         yield _make_request_output(
             "req-1",
-            token_ids=[10],
+            token_ids=[2634],
             text="é",
             finish_reason="length",
             finished=True,
             logprobs=[
                 {
-                    10: Logprob(logprob=-0.5, decoded_token="é"),
+                    2634: Logprob(logprob=-0.5, decoded_token="é"),
                     11: Logprob(logprob=-1.5, decoded_token="e"),
                 }
             ],
@@ -2042,10 +2044,10 @@ async def test_stream_derender_logprob_request_override(server_flag, override):
     entry = choice["logprobs"]["content"][0]
     placeholders = server_flag if override is None else override
     assert (entry["token"], entry["bytes"]) == (
-        ("token_id:10", None) if placeholders else ("é", [195, 169])
+        ("token_id:2634", None) if placeholders else ("é", [195, 169])
     )
     assert [(top["token"], top["bytes"]) for top in entry["top_logprobs"]] == (
-        [("token_id:10", None), ("token_id:11", None)]
+        [("token_id:2634", None), ("token_id:11", None)]
         if placeholders
         else [("é", [195, 169]), ("e", [101])]
     )
