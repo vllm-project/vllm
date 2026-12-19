@@ -21,6 +21,36 @@ RunnerType = Literal["generate", "pooling", "draft"]
 SchedulerPolicy = Literal["fcfs", "priority"]
 
 
+# Default mappings. Scores are (name, weight) tuples.
+_DEFAULT_POLICIES: dict[
+    SchedulerPolicy,
+    tuple[str, tuple[str, ...], tuple[tuple[str, float], ...]],
+] = {
+    "fcfs": ("last_admitted", (), ()),
+    "priority": ("lowest_priority", (), ()),
+}
+
+
+@config
+class SchedulerPolicies:
+    """QueueSort, Preemption, Filter, and Score policy names."""
+
+    queue_sort: SchedulerPolicy | None = None
+    """Queue order. Unset uses `SchedulerConfig.policy`."""
+
+    preemption: str | None = None
+    """Preemption policy name."""
+
+    filters: list[str] = Field(default_factory=list)
+    """Filter policy names; all must allow a request."""
+
+    scores: list[tuple[str, float]] = Field(default_factory=list)
+    """Score policies as (name, weight); soft preferences among allowed requests."""
+
+    candidate_window: int = Field(default=5, ge=1)
+    """Max requests Filter/Score may reorder among."""
+
+
 @config
 class SchedulerConfig:
     """Scheduler configuration."""
@@ -319,6 +349,9 @@ class SchedulerConfig:
     while a larger value (e.g., 10) reduces host overhead and may increase throughput
     by batching multiple tokens before sending."""
 
+    scheduler_policies: SchedulerPolicies = Field(default_factory=SchedulerPolicies)
+    """Optional scheduler policies. Empty by default."""
+
     @staticmethod
     def default_factory(**kwargs):
         """Create a `SchedulerConfig` with default values for its `InitVar`s."""
@@ -385,6 +418,7 @@ class SchedulerConfig:
             "max_num_encoder_input_tokens",
             "encoder_cache_size",
             "policy",
+            "scheduler_policies",
             "disable_chunked_mm_input",
             "scheduler_cls",
             "disable_hybrid_kv_cache_manager",
@@ -431,6 +465,22 @@ class SchedulerConfig:
                 "enable_prefill_hold cannot be combined with "
                 "prefill_schedule_interval > 1."
             )
+
+        # Fill scheduler policies the caller left empty. queue_sort falls
+        # back to `--scheduling-policy`. "fcfs" then preempts the last
+        # admitted request; "priority" preempts the lowest-priority one.
+        policies = self.scheduler_policies
+        if policies.queue_sort is None:
+            policies.queue_sort = self.policy
+        default_preemption, default_filters, default_scores = _DEFAULT_POLICIES[
+            policies.queue_sort
+        ]
+        if policies.preemption is None:
+            policies.preemption = default_preemption
+        if not policies.filters:
+            policies.filters = list(default_filters)
+        if not policies.scores:
+            policies.scores = list(default_scores)
 
         self.verify_max_model_len(max_model_len)
 
