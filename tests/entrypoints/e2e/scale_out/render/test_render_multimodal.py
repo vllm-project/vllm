@@ -29,6 +29,8 @@ def vision_server():
         "--limit-mm-per-prompt.video",
         "0",
         "--enable-scale-out",
+        "--allowed-media-domains",
+        "LocalHost",
     ]
 
     with RemoteOpenAIServer(VISION_MODEL_NAME, args) as remote_server:
@@ -104,6 +106,38 @@ async def test_chat_completion_render_with_base64_image_url(
         assert isinstance(p["offset"], int)
         assert isinstance(p["length"], int)
         assert p["length"] > 0
+
+
+@pytest.mark.asyncio
+async def test_chat_completion_render_allowed_media_domains_ignore_case(
+    vision_client,
+    local_asset_server,
+):
+    """`--allowed-media-domains LocalHost` admits a `localhost` image URL."""
+    response = await vision_client.post(
+        "/v1/chat/completions/render",
+        json={
+            "model": VISION_MODEL_NAME,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"http://localhost:{local_asset_server.port}"
+                                "/RGBA_comp.png"
+                            },
+                        },
+                        {"type": "text", "text": "What's in this image?"},
+                    ],
+                }
+            ],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["features"]["mm_hashes"]["image"]
 
 
 @pytest.mark.asyncio
