@@ -923,13 +923,14 @@ def create_eplb_communicator(
         group_coordinator: Process-group coordinator that provides the
             device and CPU communication groups.
         backend: Communicator backend name (`"torch_nccl"`,
-            `"torch_gloo"`, `"pynccl"`, `"nixl"`, or `"symm_mem"`).
-            Falls back to `"torch_nccl"` when *None*.
+            `"torch_gloo"`, `"torch_xccl"`, `"pynccl"`, `"nixl"`, or
+            `"symm_mem"`). Required; `EPLBConfig.communicator = None` is
+            resolved earlier by `Platform.check_and_update_eplb_config()`.
             Stateless (elastic EP) groups support `"torch_nccl"`,
             `"pynccl"`, and `"nixl"`; `"torch_nccl"` is silently
-            promoted to `"pynccl"`.  When tensors reside on CPU,
-            `"torch_gloo"` or
-            `"torch_nccl"` are used via the CPU process group.
+            promoted to `"pynccl"`. When tensors reside on CPU,
+            `"torch_gloo"` or `"torch_nccl"` are used via the CPU
+            process group.
         expert_weights: Expert weight tensors for *all* MoE layers.
             Shape `(num_layers)(num_tensors_per_layer)`.
             NixlEplbCommunicator registers all layers with NIXL for
