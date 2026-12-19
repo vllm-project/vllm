@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The folded q_b_proj + W_UK decode-query weight of the AMD Kimi-K3 MLA wrapper."""
+"""The folded q_b_proj + W_UK decode-query weight: Kimi-K3 MLA and K3.1 DSA."""
 
 import pytest
 import torch
@@ -130,3 +130,69 @@ def test_rebuild_refills_fold_in_place(monkeypatch) -> None:
     assert attn._w_fold is first and attn._w_fold.data_ptr() == ptr
     expect = compute_w_fold(attn.q_b_proj.weight, kv_b["w_uk"], num_heads, P, R)
     torch.testing.assert_close(attn._w_fold, expect, rtol=0, atol=0)
+
+
+def _dsa_wrapper(w_qb: torch.Tensor, w_uk: torch.Tensor, num_heads: int, **kw):
+    """The fields KimiK31DSAMultiHeadLatentAttentionWrapper's post-load hook
+    reads, for a Kimi-K3.1 DSA layer."""
+    from types import SimpleNamespace
+
+    from vllm.models.kimi_k3.amd.mla import KimiK31DSAMultiHeadLatentAttentionWrapper
+
+    fields = dict(
+        _fold_qb_uk=True,
+        _w_fold=None,
+        _compute_w_fold=KimiK31DSAMultiHeadLatentAttentionWrapper._compute_w_fold,
+        q_b_proj=SimpleNamespace(weight=w_qb),
+        kv_b_proj=SimpleNamespace(),
+        mla_attn=SimpleNamespace(W_UK_T=w_uk.permute(1, 2, 0)),
+        num_heads=num_heads,
+        qk_nope_head_dim=P,
+        qk_rope_head_dim=R,
+    )
+    fields.update(kw)
+    return SimpleNamespace(**fields)
+
+
+def _dsa_build(wrapper) -> None:
+    from vllm.models.kimi_k3.amd.mla import KimiK31DSAMultiHeadLatentAttentionWrapper
+
+    KimiK31DSAMultiHeadLatentAttentionWrapper.process_weights_after_loading(wrapper)
+
+
+@pytest.mark.parametrize("num_heads", [12, 96])
+@pytest.mark.parametrize("num_tokens", [1, 40, 2048])
+def test_dsa_fold_matches_unfused_query(num_heads: int, num_tokens: int) -> None:
+    """The DSA fold writes the token-major [B, N, L + R] MQA query directly."""
+    w_qb, w_uk = _weights(num_heads)
+    wrapper = _dsa_wrapper(w_qb, w_uk, num_heads)
+    _dsa_build(wrapper)
+    assert wrapper._w_fold.shape == (num_heads * (L + R), LQ)
+    x = torch.randn(num_tokens, LQ, device="cuda").to(torch.bfloat16)
+    q = (x.float() @ wrapper._w_fold.float().T).view(-1, num_heads, L + R)
+    ql_nope_ref, q_pe_ref = _reference(x, w_qb, w_uk, num_heads)
+    torch.testing.assert_close(q[..., :L], ql_nope_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(q[..., L:], q_pe_ref, rtol=1e-4, atol=1e-4)
+
+
+def test_dsa_fold_skips_without_w_uk_t() -> None:
+    """A W_UK variant without W_UK_T (fp8/fp4 bmm) keeps the generic path."""
+    w_qb, w_uk = _weights(12)
+    wrapper = _dsa_wrapper(w_qb, w_uk, 12)
+    wrapper.mla_attn.W_UK_T = None
+    _dsa_build(wrapper)
+    assert not wrapper._fold_qb_uk and wrapper._w_fold is None
+
+
+def test_dsa_fold_rebuild_refills_in_place() -> None:
+    w_qb, w_uk = _weights(12)
+    wrapper = _dsa_wrapper(w_qb.clone(), w_uk, 12)
+    _dsa_build(wrapper)
+    first = wrapper._w_fold
+    ptr = first.data_ptr()
+    wrapper.q_b_proj.weight.mul_(-2)
+    _dsa_build(wrapper)
+    assert wrapper._w_fold is first and first.data_ptr() == ptr
+    expect = _dsa_wrapper(wrapper.q_b_proj.weight, w_uk, 12)
+    _dsa_build(expect)
+    torch.testing.assert_close(first, expect._w_fold, rtol=0, atol=0)
