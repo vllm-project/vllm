@@ -10,6 +10,7 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -36,7 +37,7 @@ from vllm.distributed.eplb.eplb_state import (
     compute_logical_maps,
 )
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
-from vllm.distributed.eplb.policy import DefaultEplbPolicy
+from vllm.distributed.eplb.policy import CovarianceEplbPolicy, DefaultEplbPolicy
 from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcess,
     EplbPolicyProcessError,
@@ -249,7 +250,8 @@ class _State(EplbState):
 
 def _make_model_state(cpu_group, mapping):
     model = _ExpertModel()
-    logical, replicas = compute_logical_maps(mapping, 4)
+    model.num_logical_experts = int(mapping.max()) + 1
+    logical, replicas = compute_logical_maps(mapping, model.num_logical_experts)
     loads = torch.zeros(1, 4, dtype=torch.int64)
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
@@ -259,7 +261,7 @@ def _make_model_state(cpu_group, mapping):
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
         expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
-        last_expert_load=torch.ones(1, 4, dtype=torch.int64),
+        last_expert_load=torch.ones_like(replicas),
         model_name="expert-test",
         model=model,
         expert_buffer=[torch.empty_like(model.weight)],
@@ -276,7 +278,9 @@ def model_state(cpu_group):
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_async):
+def test_policy_receives_extended_stats_without_losing_inputs(
+    model_state, use_async, cpu_group
+):
     """Custom inputs survive direct calls and async subprocess planning."""
     worker_pid = os.getpid()
 
@@ -303,7 +307,7 @@ def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_a
     if use_async:
         model_state.eplb_stats = published_stats
         with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
-            result = run_rebalance_experts(model_state, state, current, None)
+            result = run_rebalance_experts(model_state, state, current, None, cpu_group)
     else:
         result = state.policy.rebalance_experts(published_stats, current)
     default_state = EplbState(ParallelConfig(), torch.device("cpu"))
@@ -348,6 +352,66 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
         torch.testing.assert_close(model_state.committed_maps[0], target)
         assert model_state.pending_result is None
         assert result.consumed_event._recorded.is_set()
+
+
+@pytest.fixture(params=[False, True], ids=["sync", "async"])
+def covariance_state(cpu_group, monkeypatch, request):
+    # CPU has no device event implementation. Keep the real host handoff.
+    monkeypatch.setattr(torch, "Event", MagicMock())
+    state = _State(CovarianceEplbPolicy())
+    state.is_async = request.param
+    state.expert_load_window_size = 4
+    state.expert_rearrangement_step_interval = 2
+    if state.is_async:
+        state.policy_process = EplbPolicyProcess(state.policy)
+        state.async_worker = threading.Thread(
+            target=transfer_run_periodically, args=(state, None)
+        )
+        state.async_worker.start()
+    try:
+        yield state
+    finally:
+        state.stop_async_loop()
+
+
+def test_covariance_publishes_logical_load_without_moves(covariance_state, cpu_group):
+    state = covariance_state
+    model = _make_model_state(cpu_group, torch.tensor([[2, 0, 3, 1]]))
+    state.model_states["draft"] = model
+    for hits in (3, 17):
+        model.expert_load_window.fill_(0)
+        model.expert_load_window[:, 0, 0] = hits
+        # A dummy must overwrite a stale slot and advance past it.
+        with torch.inference_mode():
+            model.expert_load_pass.fill_(99)
+            state.step(is_dummy=True)
+            model.expert_load_pass[0, 0] = hits
+            state.step()
+        if state.is_async:
+            _wait_for(lambda: model.pending_result is not None)
+            model._move_to_workspace(ep_rank=0)
+        torch.testing.assert_close(
+            model.last_expert_load, torch.tensor([[0, 0, 3 * hits, 0]])
+        )
+
+
+def test_covariance_preserves_fallback_window(covariance_state, cpu_group, model_state):
+    state = covariance_state
+    # The extra replica sends this model through the aggregate-load fallback.
+    fallback = _make_model_state(cpu_group, torch.tensor([[0, 1, 2, 0]]))
+    state.model_states["draft"] = fallback
+    if not state.is_async:
+        state.model_states["target"] = model_state
+    for hits in range(1, 6 if state.is_async else 5):
+        fallback.expert_load_pass.fill_(hits)
+        state.step()
+        if state.is_async and hits == 2:
+            _wait_for(lambda: fallback.pending_result is not None)
+
+    expected = [5, 2, 3, 4] if state.is_async else [1, 2, 3, 4]
+    assert fallback.expert_load_window[:, 0, 0].tolist() == expected
+    total = sum(expected)
+    assert fallback.last_expert_load.tolist() == [[2 * total, total, total]]
 
 
 def test_sync_commit_updates_maps_before_device_work(model_state):

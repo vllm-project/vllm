@@ -294,7 +294,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
-| `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
+| `policy` | The policy type for expert parallel load balancing: `"default"`, [`"lpt_2d"`](#decode-and-prefill-aware-incremental-policy), or [`"covariance"`](#covariance-policy) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
@@ -329,6 +329,24 @@ vllm serve <target-moe-model> \
   --eplb-config '{"num_redundant_experts":2,"draft_num_redundant_experts":2}' \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
 ```
+
+### Covariance policy
+
+Use `--eplb-config '{"policy":"covariance","num_redundant_experts":0}'` with
+`--enable-expert-parallel --enable-eplb` to spread experts that are busy
+in the same steps across ranks. The planner estimates the cost of each
+step from the occupied expert tiles. It keeps a swap only if the reduction in
+imbalance exceeds the sampling threshold.
+
+The expert count must be divisible by the EP size. Multi-node deployments
+require a single expert group and a shared NVLink domain verified by
+`symm_mem`. Other layouts and models with redundant replicas use the default
+policy. Target and draft models are evaluated independently.
+
+During asynchronous planning on a shared NVLink domain, Gloo assigns layers
+to ranks and gathers their placements and logical loads. Fault-tolerant and
+elastic deployments use replicated planning. The first solve can include
+Numba compilation time.
 
 ### Decode and prefill aware incremental policy
 

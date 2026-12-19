@@ -12,6 +12,7 @@ from vllm.config.parallel import ExpertPlacementStrategy
 from vllm.distributed import (
     get_ep_group,
     get_pcp_group,
+    get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
 )
 from vllm.distributed.eplb.eplb_state import EplbLayerState
@@ -1107,6 +1108,26 @@ class MoERunner(MoERunnerInterface):
     #
     # EPLB
     #
+
+    @property
+    def eplb_tile_m_hint(self) -> int | None:
+        kernel = self._quant_method.moe_kernel
+        return kernel.fused_experts.eplb_tile_m_hint if kernel is not None else None
+
+    @property
+    def eplb_route_copies(self) -> int:
+        # Pre-gathered routes use local valid lengths, so there is no uniform
+        # duplication factor. Sequence-parallel ranks route distinct tokens.
+        if (
+            self.moe_config.is_sequence_parallel
+            or self.do_naive_dispatch_combine
+            or (
+                self.moe_config.pcp_size > 1
+                and not self.moe_config.moe_parallel_config.use_all2all_kernels
+            )
+        ):
+            return 1
+        return get_tensor_model_parallel_world_size()
 
     @property
     def eplb_state(self) -> EplbLayerState | None:
