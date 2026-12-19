@@ -637,7 +637,9 @@ def test_keep_alive_on_engine_death(serve_parser, cli_args, expected):
     assert args.keep_alive_on_engine_death is expected
 
 
-def test_keep_alive_on_engine_death_env_fallback(monkeypatch, caplog_vllm):
+def test_keep_alive_on_engine_death_env_fallback(
+    monkeypatch, caplog_vllm, disable_log_dedup
+):
     monkeypatch.setenv("VLLM_KEEP_ALIVE_ON_ENGINE_DEATH", "1")
 
     assert resolve_keep_alive_on_engine_death(False) is True
