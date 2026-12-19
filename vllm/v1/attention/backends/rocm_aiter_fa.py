@@ -504,8 +504,8 @@ class AiterFlashAttentionExtendKernel(
     AITER builds a module per variant on first use, which otherwise stalls the
     first request that needs one.
 
-    Sliding-window layers are skipped: their extend step runs the same
-    windowed, LSE-free call as a new prompt.
+    Sliding-window layers on the default kernel are skipped: their extend step
+    runs the same windowed, LSE-free call as a new prompt.
     """
 
     # AITER treats `max_seqlen_q == 1` as decode and drops `causal`, so the
@@ -522,6 +522,7 @@ class AiterFlashAttentionExtendKernel(
         causal: bool
         has_alibi: bool
         has_sinks: bool
+        opus: bool
 
     def get_warmup_keys(  # type: ignore[override]
         self,
@@ -533,8 +534,9 @@ class AiterFlashAttentionExtendKernel(
         sliding_window: tuple[int, int],
         has_alibi: bool,
         has_sinks: bool,
+        opus: bool,
     ) -> list[CompileKey]:
-        if sliding_window[0] != -1:
+        if sliding_window[0] != -1 and not opus:
             return []
 
         def key(causal: bool, has_sinks: bool):
@@ -545,6 +547,7 @@ class AiterFlashAttentionExtendKernel(
                 causal=causal,
                 has_alibi=has_alibi,
                 has_sinks=has_sinks,
+                opus=opus,
             )
 
         # `extend_forward` passes the sinks to the causal call only, so each
@@ -600,6 +603,7 @@ class AiterFlashAttentionExtendKernel(
                 if compile_key.has_sinks
                 else None
             ),
+            use_opus=compile_key.opus,
         )
         torch.accelerator.synchronize()
         self._compiled_cache[compile_key] = True
@@ -668,6 +672,7 @@ class AiterFlashAttentionMetadataBuilder(
                     sliding_window=layer.impl.sliding_window,
                     has_alibi=layer.impl.alibi_slopes is not None,
                     has_sinks=layer.impl.sinks is not None,
+                    opus=layer.impl.use_opus_prefill,
                 )
             if layer.impl._fast_verify and layer.impl.sliding_window[0] == -1:
                 self._verify_kv_heads = layer.impl.num_kv_heads
@@ -1300,6 +1305,27 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 "layers with a sliding window, ALiBi, sinks or soft cap; it "
                 "needs gfx942 or gfx950 and an FP8 KV cache in the default layout."
             )
+        # Decided per layer, so that the parts of a merged extend share a kernel.
+        self.use_opus_prefill = (
+            vllm_config is not None
+            and vllm_config.attention_config.rocm_aiter_fa_opus_prefill
+            and vllm_config.model_config.dtype == torch.bfloat16
+            and head_size == 128
+            and alibi_slopes is None
+            and sinks is None
+            and get_cdna_version() == 4
+            and rocm_aiter_ops.is_opus_varlen_available()
+        )
+        if (
+            not self.use_opus_prefill
+            and vllm_config is not None
+            and vllm_config.attention_config.rocm_aiter_fa_opus_prefill
+        ):
+            logger.info_once(
+                "AITER FA: rocm_aiter_fa_opus_prefill is not used for layers "
+                "with ALiBi, sinks or a head size other than 128; it needs "
+                "gfx950, a BF16 model and an AITER with the OPUS varlen kernel."
+            )
 
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(
@@ -1384,6 +1410,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             return_lse=False,
             out=output,
             sink_ptr=self.sinks,
+            use_opus=self.use_opus_prefill,
         )
 
     def extend_forward(
@@ -1466,6 +1493,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             alibi_slopes=self.alibi_slopes,
             return_lse=True,
             sink_ptr=self.sinks,
+            use_opus=self.use_opus_prefill,
         )
         assert attn_metadata.extend_metadata is not None
         chunk_context_metadata = attn_metadata.extend_metadata.chunk_context_metadata
@@ -1517,6 +1545,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                 # The causal call above already adds the sink to each query's
                 # LSE; adding it per context chunk would overcount it on merge.
                 sink_ptr=None,
+                use_opus=self.use_opus_prefill,
             )
             if chunked_output is None:
                 chunked_output = suf_out
@@ -1651,6 +1680,9 @@ class AiterFlashAttentionImpl(AttentionImpl):
             prefill_value = value[num_decode_tokens + num_extend_tokens :]
 
             prefill_rows = slice(num_decodes + num_extends, None)
+            # New prompts take OPUS on sliding-window layers only; the helper keeps
+            # the default kernel where the window does not bound the KV.
+            opus = self.use_opus_prefill and self.sliding_window[0] >= 0
             if not (
                 self.akr_prefill is not None
                 and attn_metadata.causal
@@ -1685,6 +1717,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     alibi_slopes=self.alibi_slopes,
                     out=output_actual_tokens[num_decode_tokens + num_extend_tokens :],
                     sink_ptr=self.sinks,
+                    use_opus=opus,
                 )
 
         # calculate for extends
