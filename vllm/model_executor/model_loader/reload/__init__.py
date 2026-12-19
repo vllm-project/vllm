@@ -31,6 +31,7 @@ __all__ = [
     "maybe_rewrap_lora",
     "maybe_unwrap_lora",
     "start_reload",
+    "validate_weight_reload",
     "weight_update_active",
 ]
 
@@ -55,3 +56,4 @@ from .plan import (
     load_planned,
     plan_loads,
 )
+from .types import validate_weight_reload
