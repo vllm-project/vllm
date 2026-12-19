@@ -16,6 +16,7 @@ const STEP5_CONFIG: QwenCoderConfig = QwenCoderConfig {
     next_tool_call_framing: "",
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: true,
+    allow_json_tool_body: false,
     structural_tag_builder: Some(&Model::Qwen3Coder),
 };
 
