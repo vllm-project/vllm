@@ -324,13 +324,27 @@ def _qsa_mqa_paged_reference(
     page_table: torch.Tensor,
     token_to_req: torch.Tensor,
     visible_lengths: torch.Tensor,
+    chunk_size: int = 64,
 ) -> torch.Tensor:
-    pages = page_table.index_select(0, token_to_req.long()).long()
-    keys = k_cache[pages, :, 0, :].flatten(1, 2)
-    scores = torch.einsum("rhd,rnd->rnh", q.float(), keys.float())
-    logits = torch.relu(scores).sum(dim=-1) / math.sqrt(q.shape[-1])
-    positions = torch.arange(keys.shape[1], device=q.device).unsqueeze(0)
-    return logits.masked_fill(positions >= visible_lengths.unsqueeze(1), -torch.inf)
+    num_rows = q.shape[0]
+    num_positions = page_table.shape[1] * k_cache.shape[1]
+    scale = math.sqrt(q.shape[-1])
+    positions = torch.arange(num_positions, device=q.device).unsqueeze(0)
+    if num_rows == 0:
+        return torch.empty((0, num_positions), dtype=torch.float32, device=q.device)
+    chunks = []
+    for start in range(0, num_rows, chunk_size):
+        end = min(start + chunk_size, num_rows)
+        pages = page_table.index_select(0, token_to_req[start:end].long()).long()
+        keys = k_cache[pages, :, 0, :].flatten(1, 2)
+        scores = torch.einsum("rhd,rnd->rnh", q[start:end].float(), keys.float())
+        logits = torch.relu(scores).sum(dim=-1) / scale
+        chunks.append(
+            logits.masked_fill(
+                positions >= visible_lengths[start:end].unsqueeze(1), -torch.inf
+            )
+        )
+    return torch.cat(chunks, dim=0)
 
 
 def _qsa_relative_topk_reference(
