@@ -539,6 +539,20 @@ def _use_k3_situ_aiter(moe: FusedMoEConfig) -> bool:
     )
 
 
+def _check_w2_not_in_column_blocks(w2: torch.Tensor, w2_scale: torch.Tensor) -> None:
+    """Refuse to dequantize a w2 that AITER's GEMM2 by column blocks rearranged
+    in place (see `AiterMxfp4Experts.process_weights_after_loading`)."""
+    num_blocks = getattr(w2, "gemm2_column_blocks", 0) or getattr(
+        w2_scale, "gemm2_column_blocks", 0
+    )
+    if num_blocks:
+        raise RuntimeError(
+            f"The MXFP4 MoE w2 and its scale are rearranged into {num_blocks} "
+            "column blocks for AITER (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS) "
+            "and cannot be dequantized."
+        )
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     """MXFP4 MoE quantization method."""
 
@@ -892,6 +906,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
     ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
         """Yield `(experts, w13, w2)` dequantized MXFP4 experts, for online
         requantization."""
+        _check_w2_not_in_column_blocks(layer.w2_weight, layer.w2_weight_scale)
         return dequantize_mxfp4_moe_weights(
             layer.w13_weight,
             layer.w13_weight_scale,
@@ -1049,6 +1064,7 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
     def dequantize_weight(
         self, layer: torch.nn.Module
     ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        _check_w2_not_in_column_blocks(layer.w2_weight_packed, layer.w2_weight_scale)
         return dequantize_mxfp4_moe_weights(
             layer.w13_weight_packed,
             layer.w13_weight_scale,

@@ -357,6 +357,23 @@ class DeviceCommunicatorBase:
         output.copy_(self.reduce_scatterv(input_, dim, sizes))
         return output
 
+    def moe_combine(
+        self,
+        input_: torch.Tensor,
+        sizes: list[int],
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Reduce-scatter of MoE expert outputs along dim 0, into `output` if
+        given. Backends may use a lossy transport here when opted in."""
+        if output is None:
+            return self.reduce_scatterv(input_, 0, sizes)
+        return self.reduce_scatterv_into_output(input_, output, 0, sizes)
+
+    def moe_combine_uses_fp8(self, input_: torch.Tensor, sizes: list[int]) -> bool:
+        """Whether `moe_combine(input_, sizes)` takes the FP8 combine of
+        `fp8_combine.py`. `input_` may be on the meta device."""
+        return False
+
     def get_symmetric_memory_buffer(
         self,
         role: str,

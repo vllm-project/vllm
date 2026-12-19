@@ -1,14 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Callable
 from enum import IntEnum
-from functools import lru_cache
+from functools import cache, lru_cache, partial
 from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
+from vllm.distributed.device_communicators.fp8_combine import (
+    GROUP_SIZE,
+    column_combine_stream,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -343,6 +349,8 @@ def _assert_topk1_for_router_weight_on_input(topk_weights: torch.Tensor) -> None
 
 
 def _write_moe_output(output: torch.Tensor, result: torch.Tensor) -> None:
+    if result is output:
+        return
     # avoid redundant copy when output is a view of the result
     if (
         output.shape == result.shape
@@ -428,6 +436,7 @@ def rocm_aiter_fused_experts(
     shared_w1_scale: torch.Tensor | None = None,
     shared_w2_scale: torch.Tensor | None = None,
     shared_expert_id: int = -1,
+    stage2_override: Callable | None = None,
 ) -> torch.Tensor:
     """ROCm AITER fused MoE expert computation."""
     if quant_config is None:
@@ -534,7 +543,145 @@ def rocm_aiter_fused_experts(
         shared_w2_scale=shared_w2_scale,
         shared_expert_id=shared_expert_id,
         q_dtype_a=q_dtype_a,
+        stage2_override=stage2_override,
     )
+
+
+def rearrange_column_blocks_(
+    t: torch.Tensor, num_experts: int, num_blocks: int
+) -> None:
+    """Reorder the bytes of `t`, viewed as [num_experts, num_blocks, B], to
+    [num_blocks, num_experts, B] in place, with one B-byte row of scratch."""
+    rows = t.detach().view(torch.uint8).view(num_experts * num_blocks, -1)
+
+    def source(row: int) -> int:
+        """The row that moves to `row`: block `row // E` of expert `row % E`."""
+        return (row % num_experts) * num_blocks + row // num_experts
+
+    moved = [False] * rows.shape[0]
+    scratch = torch.empty_like(rows[0])
+    for start in range(rows.shape[0]):
+        if moved[start] or source(start) == start:
+            continue
+        scratch.copy_(rows[start])
+        row = start
+        while (src := source(row)) != start:
+            rows[row].copy_(rows[src])
+            moved[row] = True
+            row = src
+        rows[row].copy_(scratch)
+        moved[row] = True
+
+
+def column_blocks(t: torch.Tensor, num_blocks: int) -> list[torch.Tensor]:
+    """Views of the column blocks of a shuffled w2 [E, H, I / 2] or of its
+    scale [E * H, S] after `rearrange_column_blocks_(t, E, num_blocks)`: block
+    `i` holds the output columns `i * H / num_blocks:(i + 1) * H / num_blocks`
+    of every expert, as AITER's shuffle lays out those columns of the
+    unshuffled tensor."""
+    if t.dim() == 3:
+        shape = (t.shape[0], t.shape[1] // num_blocks, *t.shape[2:])
+    else:
+        shape = (t.shape[0] // num_blocks, *t.shape[1:])
+    flat = t.view(torch.uint8).view(num_blocks, -1)
+    blocks = [flat[i].view(t.dtype).view(shape) for i in range(num_blocks)]
+    for name in ("is_shuffled", "inter_real"):
+        if hasattr(t, name):
+            for block in blocks:
+                setattr(block, name, getattr(t, name))
+    return blocks
+
+
+@cache
+def _takes_model_dim(func: Callable) -> bool:
+    import inspect
+
+    try:
+        return "model_dim" in inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+
+
+def _checked_stage2_args(
+    stage2_args: tuple, stage2_kwargs: dict, output: torch.Tensor
+) -> tuple:
+    """AITER's positional stage 2 arguments (a2, w1, w2, sorted_ids,
+    sorted_expert_ids, num_valid_ids, moe_out, topk), if they are what
+    `_gemm2_in_column_blocks` takes them for: AITER's `_stage2_override` is
+    private and may change."""
+    if not (
+        len(stage2_args) == 8
+        and isinstance(w2 := stage2_args[2], torch.Tensor)
+        and w2.dim() == 3
+        and w2.shape[1] == output.shape[1]
+        and isinstance(moe_out := stage2_args[6], torch.Tensor)
+        and moe_out.shape == output.shape
+        and moe_out.is_contiguous()
+        and stage2_kwargs.get("w2_scale") is not None
+    ):
+        got = [
+            tuple(arg.shape) if isinstance(arg, torch.Tensor) else type(arg).__name__
+            for arg in stage2_args
+        ]
+        raise RuntimeError(
+            "GEMM2 by column blocks (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS) "
+            "does not support this AITER's _stage2_override: it expects (a2, w1, "
+            f"w2 [E, {output.shape[1]}, *], sorted_ids, sorted_expert_ids, "
+            f"num_valid_ids, moe_out {tuple(output.shape)}, topk) and a w2_scale, "
+            f"got {got} and {sorted(stage2_kwargs)}."
+        )
+    return stage2_args
+
+
+def _gemm2_in_column_blocks(
+    ordinary_stage2: Callable,
+    stage2_args: tuple,
+    stage2_kwargs: dict,
+    *,
+    num_blocks: int,
+    output: torch.Tensor,
+    combine: mk.ColumnCombine | None,
+    stream: torch.cuda.Stream | None,
+) -> torch.Tensor:
+    """AITER `_stage2_override` for w2 and its scale rearranged into column
+    blocks: GEMM2 one column block at a time, each into its own contiguous
+    [M, H / num_blocks] slice of AITER's output. Each block goes to `combine`,
+    which combines it on `stream` while the next block is computed; without
+    `combine` the blocks are copied into `output` [M, H]. Returns `output`."""
+    a2, w1, w2, sorted_ids, sorted_expert_ids, num_valid_ids, moe_out, topk = (
+        _checked_stage2_args(stage2_args, stage2_kwargs, output)
+    )
+    assert stage2_kwargs.get("bias2") is None
+    num_rows, hidden = moe_out.shape
+    width = hidden // num_blocks
+    blocks = moe_out.view(num_blocks, num_rows, width)
+    kwargs = dict(stage2_kwargs)
+    # AITER may bind the full hidden size as `model_dim`.
+    if "model_dim" in getattr(ordinary_stage2, "keywords", {}) or _takes_model_dim(
+        getattr(ordinary_stage2, "func", ordinary_stage2)
+    ):
+        kwargs["model_dim"] = width
+    w2_blocks = column_blocks(w2, num_blocks)
+    scale_blocks = column_blocks(stage2_kwargs["w2_scale"], num_blocks)
+    for i in range(num_blocks):
+        kwargs["w2_scale"] = scale_blocks[i]
+        ordinary_stage2(
+            a2,
+            w1,
+            w2_blocks[i],
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+            blocks[i],
+            topk,
+            **kwargs,
+        )
+        if combine is not None:
+            assert stream is not None
+            combine.add(i, blocks[i], stream)
+    if combine is None:
+        output.view(num_rows, num_blocks, width).copy_(blocks.transpose(0, 1))
+    return output
 
 
 class AiterExperts(mk.FusedMoEExpertsModular):
@@ -561,6 +708,10 @@ class AiterExperts(mk.FusedMoEExpertsModular):
     def _extra_fused_moe_kwargs(self) -> dict:
         """Leaf-specific extra kwargs for `rocm_aiter_fused_experts`."""
         return {}
+
+    def _stage2_override(self, output: torch.Tensor) -> Callable | None:
+        """AITER `_stage2_override` for one `apply` into `output`, if any."""
+        return None
 
     @property
     def expects_unquantized_inputs(self) -> bool:
@@ -704,6 +855,7 @@ class AiterExperts(mk.FusedMoEExpertsModular):
             num_local_tokens=num_local_tokens,
             output_dtype=output.dtype,
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
+            stage2_override=self._stage2_override(output),
             **self._extra_fused_moe_kwargs(),
         )
         _write_moe_output(output, result)
@@ -856,6 +1008,8 @@ class AiterMxfp4Experts(AiterExperts):
     """MXFP4 weights with AITER's default activation policy, or separated
     MXFP4 activations. gfx950-only (not gfx1250)."""
 
+    _overlap_stream: torch.cuda.Stream | None = None
+
     @staticmethod
     def prepare_mxfp4_weights(
         layer: torch.nn.Module,
@@ -969,6 +1123,9 @@ class AiterMxfp4Experts(AiterExperts):
 
         w13_weight.is_shuffled = True
         w2_weight.is_shuffled = True
+        # Fresh bytes. A reload keeps the parameter objects and their attributes
+        # (`replace_parameter`), including a `gemm2_column_blocks` from before.
+        w2_weight.gemm2_column_blocks = shuffled_w2_scale.gemm2_column_blocks = 0
 
         return (
             w13_weight,
@@ -1055,6 +1212,104 @@ class AiterMxfp4Experts(AiterExperts):
 
     def _extra_fused_moe_kwargs(self) -> dict:
         return mxfp4_w4a16_extra_kwargs(self.quant_config, self.moe_config)
+
+    def _gemm2_column_blocks_unsupported(
+        self, w2: torch.Tensor, w2_scale: torch.Tensor | None, num_blocks: int
+    ) -> str | None:
+        moe_config = self.moe_config
+        parallel_config = moe_config.moe_parallel_config
+        if not moe_config.use_mxfp4_w4a4_dsv4 or (
+            moe_config.activation == MoEActivation.SITU
+        ):
+            return "only DeepSeek-V4.1 a4w4 experts are supported"
+        if (
+            parallel_config.dp_size == 1
+            or parallel_config.use_ep
+            or moe_config.is_lora_enabled
+            or moe_config.is_fused_shared_expert_requested
+            or self.quant_config.w2_bias is not None
+        ):
+            return (
+                "needs data parallelism without expert parallelism, LoRA, "
+                "fused shared experts or w2 bias"
+            )
+        if not envs.VLLM_MOE_AG_RS_FP8_COMBINE or envs.VLLM_BATCH_INVARIANT:
+            return "needs VLLM_MOE_AG_RS_FP8_COMBINE=1"
+        num_experts, hidden = w2.shape[:2]
+        if (
+            w2_scale is None
+            or not (w2.is_contiguous() and w2_scale.is_contiguous())
+            or hidden != moe_config.hidden_dim_unpadded
+            or hidden % (num_blocks * GROUP_SIZE) != 0
+            or w2_scale.dim() != 2
+            or w2_scale.shape[0] != num_experts * hidden
+            # AITER's shuffle_scale pads the scale rows to a multiple of 256.
+            or num_experts * (hidden // num_blocks) % 256 != 0
+        ):
+            return (
+                f"w2 {tuple(w2.shape)} with scale "
+                f"{None if w2_scale is None else tuple(w2_scale.shape)} does not "
+                f"split into {num_blocks} blocks"
+            )
+        if not rocm_aiter_ops.fused_moe_supports_stage2_override():
+            return "needs an AITER whose _fused_moe_impl takes _stage2_override"
+        return None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Rearrange w2 and its scale into column blocks for
+        `_gemm2_in_column_blocks` (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS)
+        and mark both with `gemm2_column_blocks`; marked tensors are not
+        rearranged again. The layer then computes GEMM2 by column blocks on
+        every call."""
+        num_blocks = envs.VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS
+        w2, w2_scale = layer.w2_weight, self.quant_config.w2_scale
+        rearranged = getattr(w2, "gemm2_column_blocks", 0)
+        scale_rearranged = getattr(w2_scale, "gemm2_column_blocks", 0)
+        assert rearranged == scale_rearranged and rearranged in (0, num_blocks), (
+            f"w2 and its scale are already rearranged into {rearranged} and "
+            f"{scale_rearranged} column blocks, but "
+            f"VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS={num_blocks}."
+        )
+        if not num_blocks:
+            return
+        if not rearranged:
+            reason = self._gemm2_column_blocks_unsupported(w2, w2_scale, num_blocks)
+            if reason is not None:
+                # Expected for layers of other models, e.g. a draft model's.
+                log_once = (
+                    logger.warning_once
+                    if self.moe_config.use_mxfp4_w4a4_dsv4
+                    else logger.info_once
+                )
+                log_once(
+                    "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS=%d is not used for "
+                    "an MoE layer: %s.",
+                    num_blocks,
+                    reason,
+                )
+                return
+            assert w2_scale is not None
+            rearrange_column_blocks_(w2, w2.shape[0], num_blocks)
+            rearrange_column_blocks_(w2_scale, w2.shape[0], num_blocks)
+            w2.gemm2_column_blocks = w2_scale.gemm2_column_blocks = num_blocks
+        self.gemm2_column_blocks = num_blocks
+        self._overlap_stream = column_combine_stream(w2.device)
+        logger.info_once(
+            "AITER MoE computes GEMM2 in %d column blocks and FP8-combines "
+            "each block as soon as it is computed.",
+            num_blocks,
+        )
+
+    def _stage2_override(self, output: torch.Tensor) -> Callable | None:
+        if not self.gemm2_column_blocks:
+            return None
+        return partial(
+            _gemm2_in_column_blocks,
+            num_blocks=self.gemm2_column_blocks,
+            output=output,
+            combine=self.column_combine,
+            stream=self._overlap_stream,
+        )
 
 
 class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
