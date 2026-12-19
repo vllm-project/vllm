@@ -127,7 +127,7 @@ def test_checkpoint_restore_sets_kv_engine_id_before_the_connector(monkeypatch):
 
 
 def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
-    """A namespace that `Worker.load_model` can run on without a device."""
+    """A Worker with a recording model runner and no device initialization."""
     from vllm.preload.utils import ExternalWeightCharges
 
     # No PP group here to set up a PP transport over.
@@ -138,22 +138,29 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
     monkeypatch.setattr(
         gpu_worker, "set_current_vllm_config", lambda config: nullcontext()
     )
-    return SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            load_config=SimpleNamespace(
-                release_weight_page_cache=release_weight_page_cache
-            ),
-            weight_transfer_config=None,
-            model_share_config=None,
+    worker = object.__new__(gpu_worker.Worker)
+    worker.vllm_config = SimpleNamespace(
+        load_config=SimpleNamespace(
+            load_format="auto", release_weight_page_cache=release_weight_page_cache
         ),
-        model_runner=SimpleNamespace(
-            load_model=load_model, intermediate_tensors=None, pp_handler=None
-        ),
-        _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
-        _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
-        _external_weight_charges=ExternalWeightCharges(),
-        _pp_transport=None,
+        weight_transfer_config=None,
+        model_share_config=None,
+        parallel_config=SimpleNamespace(enable_eplb=False),
+        engram_config=None,
     )
+    worker.model_runner = SimpleNamespace(
+        load_model=load_model, intermediate_tensors=None, pp_handler=None
+    )
+    worker.parallel_config = worker.vllm_config.parallel_config
+    worker._weight_update_active = False
+    worker._weight_update_attempt_id = None
+    worker._loaded_with_ipc_cache = False
+    worker._incomplete_weight_updates = set()
+    worker._maybe_get_memory_pool_context = lambda **kwargs: nullcontext()
+    worker._scoped_allocator_max_split = lambda **kwargs: nullcontext()
+    worker._external_weight_charges = ExternalWeightCharges()
+    worker._pp_transport = None
+    return worker
 
 
 def test_load_model_preserves_compiled_graphs_at_runtime(monkeypatch):
@@ -211,6 +218,33 @@ def test_page_cache_release_waits_for_every_rank(
     assert log == expected
 
 
+def test_load_model_runtime_init_failure_keeps_generation_unavailable(monkeypatch):
+    events: list[str] = []
+
+    def fail_runtime_init(
+        *,
+        load_dummy_weights=False,
+        weights_allocation_context=None,
+        runtime_allocation_context=None,
+    ):
+        assert weights_allocation_context is not None
+        assert runtime_allocation_context is not None
+        with weights_allocation_context:
+            events.append("load_weights")
+        with runtime_allocation_context:
+            events.append("init_runtime")
+            raise RuntimeError("runtime init failed")
+
+    worker = _loading_worker(monkeypatch, load_model=fail_runtime_init)
+    worker._weight_update_attempt_id = "previous"
+
+    with pytest.raises(RuntimeError, match="runtime init failed"):
+        gpu_worker.Worker.load_model(worker)
+
+    assert events == ["load_weights", "init_runtime"]
+    assert worker.get_weight_update_attempt_id() is None
+
+
 def test_weight_reload_releases_the_checkpoint_page_cache(monkeypatch):
     """A reload from disk records the files it reads; they are released after
     the reload instead of staying cached for the life of the process."""
@@ -219,8 +253,15 @@ def test_weight_reload_releases_the_checkpoint_page_cache(monkeypatch):
         gpu_worker, "release_checkpoint_page_cache", lambda: log.append("release")
     )
     worker = object.__new__(gpu_worker.Worker)
+    worker.parallel_config = SimpleNamespace(enable_eplb=False)
+    worker._weight_update_active = False
+    worker._weight_update_attempt_id = "previous"
+    worker._loaded_with_ipc_cache = False
+    worker._incomplete_weight_updates = set()
+    worker._kv_cache_reclaimable = False
     worker.vllm_config = SimpleNamespace(
-        load_config=SimpleNamespace(release_weight_page_cache=True)
+        load_config=SimpleNamespace(load_format="auto", release_weight_page_cache=True),
+        engram_config=None,
     )
     worker.model_runner = SimpleNamespace(
         reload_weights=lambda *args: log.append("reload")
@@ -1111,6 +1152,8 @@ def _weight_update_worker(
         load_config=SimpleNamespace(release_weight_page_cache=False)
     )
     worker.model_runner = runner
+    worker._weight_update_active = False
+    worker._weight_update_attempt_id = None
     worker._kv_cache_reclaimable = reclaimable
     return worker
 
@@ -1213,18 +1256,19 @@ def test_weight_reload_leaves_a_released_kv_cache_released(
 def test_discarding_the_kv_cache_releases_an_extensible_one(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    from vllm.v1.worker.gpu_worker import Worker
-
     log: list[str] = []
     monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: False)
     kv_cache = SimpleNamespace(release_physical=lambda: log.append("release"))
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(extensible_kv_cache=kv_cache),
-        sleep_mode_backend=SimpleNamespace(discard=lambda tags: log.append("pool")),
+    worker = object.__new__(gpu_worker.Worker)
+    worker._weight_update_active = False
+    worker._weight_update_attempt_id = "previous"
+    worker.model_runner = SimpleNamespace(extensible_kv_cache=kv_cache)
+    worker._sleep_mode_backend = SimpleNamespace(
+        discard=lambda tags: log.append("pool")
     )
-    Worker.discard(worker, ("kv_cache",))
+    gpu_worker.Worker.discard(worker, ("kv_cache",))
     assert log == ["release", "pool"]
-    Worker.discard(worker, ("weights",))
+    gpu_worker.Worker.discard(worker, ("weights",))
     assert log == ["release", "pool", "pool"]
 
 
@@ -1290,6 +1334,9 @@ def test_probe_forward_leaves_serving_state(fails):
         connector.set_disabled(False)
 
     worker = object.__new__(gpu_worker.Worker)
+    worker._weight_update_active = False
+    worker._weight_update_attempt_id = "previous"
+    worker._loaded_with_ipc_cache = False
     worker.model_runner = SimpleNamespace(
         decode_query_len=1, kv_connector=connector, _dummy_run=dummy_run
     )
