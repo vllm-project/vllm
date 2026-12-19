@@ -79,6 +79,7 @@ class MooncakeWorkerConfig(_Snapshot):
     num_workers: int | None
     bootstrap_server_address: str | None
     bootstrap_port: int | None
+    bootstrap_server_bind_host: str | None
     connector_timeout: float
     abort_request_timeout: int
     transfer_timeout_s: float | None
@@ -283,10 +284,12 @@ def resolve_worker_config(
     else:
         r.inactive("bootstrap_server_address")
     name = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
-    port = None
+    port = bind_host = None
     if needs_bootstrap_registration and address is None:
         port = env("bootstrap_port", name)
+        bind_host = r.resolve("bootstrap_server_bind_host", "0.0.0.0")
     else:
+        r.inactive("bootstrap_server_bind_host")
         raw = get_raw(name)
         r.inactive(
             "bootstrap_port",
@@ -314,6 +317,7 @@ def resolve_worker_config(
         num_workers=workers,
         bootstrap_server_address=address,
         bootstrap_port=port,
+        bootstrap_server_bind_host=bind_host,
         connector_timeout=env("connector_timeout", "VLLM_MOONCAKE_CONNECTOR_TIMEOUT"),
         abort_request_timeout=env(
             "abort_request_timeout", "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT"
