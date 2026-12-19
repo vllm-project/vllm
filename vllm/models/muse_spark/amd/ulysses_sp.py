@@ -201,13 +201,22 @@ def warmup(worker: "Worker") -> None:
 _PREQUANT_ATTR = "_muse_ulysses_prequant"
 
 
-def attach_prequant(x: torch.Tensor, a1: torch.Tensor, scale: torch.Tensor) -> None:
+def attach_prequant(
+    x: torch.Tensor,
+    a1: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    local_index: torch.Tensor | None = None,
+) -> None:
     """Attach one pre-quantized MXFP4 row per row of `x` (FP4 `a1`, E8M0 `scale`)
-    for the experts, which take it instead of quantizing `x` (`take_prequant`)."""
-    setattr(x, _PREQUANT_ATTR, (a1, scale))
+    for the experts, which take it instead of quantizing `x` (`take_prequant`).
+    `local_index`: the layer's `[E]` global-to-local expert map under EP."""
+    setattr(x, _PREQUANT_ATTR, (a1, scale, local_index))
 
 
-def take_prequant(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+def take_prequant(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
     """Detach the pre-quantized rows attached to `x` (None when there are none)."""
     prequant = x.__dict__.pop(_PREQUANT_ATTR, None)
     if prequant is not None and prequant[0].shape[0] != x.shape[0]:
@@ -285,6 +294,21 @@ def a2a_tokens_to_heads(
     return recv.view(shard.rows * shard.world, cols)[: shard.num_tokens]
 
 
+def a2a_heads_to_tokens_packed(
+    y: torch.Tensor, shard: "TokenShard", head_dim: int
+) -> torch.Tensor:
+    """`a2a_heads_to_tokens` with an FP8 payload, before unpacking: the received
+    `[W, rows, row_bytes]` buffer (`fp8_a2a.quant_pack` layout, one group per
+    source rank)."""
+    send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
+    recv = torch.empty_like(send)
+    # torch >= 2.14 requires dim 0 to split evenly across the group.
+    dist.all_to_all_single(
+        recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
+    )
+    return recv.view(shard.world, shard.rows, -1)
+
+
 def a2a_heads_to_tokens(
     y: torch.Tensor, shard: "TokenShard", head_dim: int | None = None
 ) -> torch.Tensor:
@@ -292,15 +316,8 @@ def a2a_heads_to_tokens(
     With `head_dim`, the payload is FP8 with one scale per token and head."""
     cols = y.shape[1]
     if head_dim is not None:
-        send = fp8_a2a.quant_pack(y, 1, shard.rows * shard.world, head_dim)
-        recv = torch.empty_like(send)
-        # torch >= 2.14 requires dim 0 to split evenly across the group.
-        dist.all_to_all_single(
-            recv.view(shard.world, -1), send.view(shard.world, -1), group=_group()
-        )
-        return fp8_a2a.dequant_unpack(
-            recv.view(shard.world, shard.rows, -1), shard.rows, cols, head_dim, y.dtype
-        )
+        packed = a2a_heads_to_tokens_packed(y, shard, head_dim)
+        return fp8_a2a.dequant_unpack(packed, shard.rows, cols, head_dim, y.dtype)
     send = _pad(y, shard).contiguous()
     recv = torch.empty_like(send)
     dist.all_to_all_single(recv, send, group=_group())

@@ -362,11 +362,13 @@ def prequant_routes_experts(
     w2: torch.Tensor,
     quant_config: FusedMoEQuantConfig,
     expert_mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor] | None:
+    local_index: torch.Tensor,
+) -> torch.Tensor | None:
     """This rank's unweighted per-(token, slot) expert outputs `[T, top_k, H]` of T
-    pre-quantized MXFP4 rows (`a1`, token order; E8M0 scales `a1_scale`), and the
-    `[E]` local expert index for the finalize. None when AITER lacks the kernels or
-    picks others for these routes."""
+    pre-quantized MXFP4 rows (`a1`, token order; E8M0 scales `a1_scale`), with
+    `local_index`, the layer's `[E]` global-to-local expert map matching
+    `expert_mask`. None when AITER lacks the kernels or picks others for these
+    routes."""
     num_tokens, top_k = topk_ids.shape
     hidden = a1.shape[1] * 2
     if not _prequant_kernels_available():
@@ -380,11 +382,7 @@ def prequant_routes_experts(
         kernels.stage1,
         kernels.block_m,
     )
-    # AITER's 0/1 `[E + 1]` EP mask as the `[E]` local expert index (-1: other
-    # ranks' experts).
-    mask = expert_mask[:-1].to(torch.int32)
-    local_index = torch.where(mask > 0, mask.cumsum(0, dtype=torch.int32) - 1, -1)
-    routes = _native_routes_experts(
+    return _native_routes_experts(
         a1,
         topk_ids,
         w1,
@@ -396,7 +394,6 @@ def prequant_routes_experts(
         kernels,
         prequant_scale=a1_scale,
     )
-    return routes, local_index
 
 
 def native_routes_token_counts(moe: "MuseSparkMoE", first: int, last: int) -> list[int]:
