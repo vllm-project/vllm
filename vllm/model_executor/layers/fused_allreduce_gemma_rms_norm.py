@@ -119,6 +119,15 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
 def _can_use_aiter_fused_ar_rms(hidden_states: torch.Tensor) -> bool:
     if not current_platform.is_rocm():
         return False
+    from vllm.platforms.rocm import on_gfx1250
+
+    if on_gfx1250():
+        # AITER takes the fused op only inside its one-stage window (see
+        # use_1stage_fused_ar_rms below), i.e. at decode sizes. There, on
+        # gfx1250, its ar_rmsnorm_gfx1250 kernel is slower than the plain
+        # one-shot custom all-reduce plus the Triton GemmaRMSNorm (18.3 us vs
+        # 7.4 + 3.1 us for 8 x 6144 bf16 at TP4), so keep the unfused path.
+        return False
     from vllm._aiter_ops import rocm_aiter_ops
 
     if not rocm_aiter_ops.is_custom_all_reduce_enabled():
