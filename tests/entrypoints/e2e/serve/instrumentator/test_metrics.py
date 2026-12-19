@@ -201,7 +201,6 @@ class FailingKVConnector(example_connector.LoadRecoveryExampleConnector):
         return True
 
 
-@pytest.mark.skip_rust_frontend("exercises Python OutputProcessor metrics")
 def test_cache_load_failure_metrics(tmp_path: Path):
     model = "Qwen/Qwen3-0.6B"
     kv_transfer_config = {

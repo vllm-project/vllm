@@ -196,6 +196,7 @@ impl RequestError {
     /// `VLLMValidationError` for it.
     pub const VALIDATION_ERROR: &str = "validation_error";
 
+    pub const ENGINE_PAUSED: &str = "engine_paused";
     pub const CACHE_LOAD_FAILED: &str = "cache_load_failed";
 
     /// Whether the request itself is invalid, so frontends report a client
