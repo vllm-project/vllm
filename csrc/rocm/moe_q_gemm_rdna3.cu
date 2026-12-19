@@ -638,12 +638,13 @@ void moe_gptq_gemm_rdna3(
   // the kernel then applies SiLU-and-mul as it loads it.
   int size_k = (int)b_q_weight.size(1) * 8;
   const bool a_silu_mul = a.size(1) == 2 * size_k;
-  TORCH_CHECK(a.size(1) == size_k || a_silu_mul,
-              "a must have K or 2*K columns, K = ", size_k);
-  TORCH_CHECK(a.stride(1) == 1, "a must be contiguous in its last dim");
-  TORCH_CHECK(
-      !a_silu_mul || a.scalar_type() == torch::kHalf || block_size_m > 1,
-      "SiLU-and-mul on load needs fp16 or block_size_m > 1");
+  STD_TORCH_CHECK(a.size(1) == size_k || a_silu_mul,
+                  "a must have K or 2*K columns, K = ", size_k);
+  STD_TORCH_CHECK(a.stride(1) == 1, "a must be contiguous in its last dim");
+  STD_TORCH_CHECK(!a_silu_mul ||
+                      a.scalar_type() == torch::headeronly::ScalarType::Half ||
+                      block_size_m > 1,
+                  "SiLU-and-mul on load needs fp16 or block_size_m > 1");
   int size_n = (int)b_q_weight.size(2);
   int groups = (int)b_scales.size(1);
   STD_TORCH_CHECK(size_k % (groups * 32) == 0,
