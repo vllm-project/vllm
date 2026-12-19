@@ -23,7 +23,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import init_logger
-from vllm.v1.core.sched.request_queue import SchedulingPolicy
+from vllm.v1.core.sched.request_queue import SchedulingPolicy, SJFRequestQueue
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -624,13 +624,14 @@ class PrefillHold:
         then `waiting` and `async_kv_waiting` merged as `_next_waiting_queue`
         picks."""
         sched = self._scheduler
-        merged = heapq.merge(
-            sched.waiting,
-            sched.async_kv_waiting,
-            key=None
-            if sched.policy == SchedulingPolicy.PRIORITY
-            else lambda r: r.arrival_time,
-        )
+        if sched.policy == SchedulingPolicy.SJF:
+            merged = SJFRequestQueue.merge(sched.waiting, sched.async_kv_waiting)
+        elif sched.policy == SchedulingPolicy.PRIORITY:
+            merged = heapq.merge(sched.waiting, sched.async_kv_waiting)
+        else:
+            merged = heapq.merge(
+                sched.waiting, sched.async_kv_waiting, key=lambda r: r.arrival_time
+            )
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
         )
