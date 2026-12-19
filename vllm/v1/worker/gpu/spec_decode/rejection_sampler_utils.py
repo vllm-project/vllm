@@ -486,9 +486,23 @@ def _compute_local_residual_mass_kernel(
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     if temp == 0.0:
         return
-    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     block_idx = tl.program_id(1)
+    log_p_prev = tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32)
+    block_target_max = tl.load(
+        target_local_max_ptr + logit_idx * target_local_max_stride + block_idx
+    ).to(tl.float32)
+    if (log_p_prev == float("-inf")) | (block_target_max == float("-inf")):
+        # p == 0 or all target logits in this block are -inf, so residual mass is 0.
+        tl.store(
+            local_residual_mass_ptr
+            + logit_idx * local_residual_mass_stride
+            + block_idx,
+            0.0,
+        )
+        return
+
+    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block_offsets < vocab_size
     target_log_probs, draft_log_probs, _, _ = _compute_global_logprobs_and_logsumexp(
@@ -519,7 +533,7 @@ def _compute_local_residual_mass_kernel(
     )
 
     # Compute the residual mass: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0)
-    p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
+    p = tl.exp(log_p_prev)
     m_b = tl.exp(target_log_probs)
     m_s = tl.exp(draft_log_probs)
     partial = tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0)
