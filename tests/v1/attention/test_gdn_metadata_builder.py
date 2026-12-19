@@ -709,7 +709,12 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         )
     vllm_config.cache_config.enable_prefix_caching = True
     vllm_config.cache_config.prefix_match_unit = block_size
-    register_mamba_layers(vllm_config, ["layer.0"], block_size)
+    register_mamba_layers(
+        vllm_config,
+        ["layer.0"],
+        block_size,
+        uses_flashinfer_kda_checkpoints=is_kda,
+    )
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=MambaSpec(
             block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
@@ -759,6 +764,50 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
     assert plan.slots is not None
     assert plan.slots.dtype == (torch.int32 if is_kda else torch.int64)
     assert plan.slots.tolist() == [-1, -1, 0, -1, -1, -1, 1]
+
+
+def test_gdn_layer_ignores_kda_prefill_backend_for_checkpoint_plan():
+    """A GDN layer keeps the GDN checkpoint plan (prefill rows only) even when
+    `additional_config["kda_prefill_backend"] == "flashinfer"` is set."""
+    block_size = 64
+    vllm_config = create_vllm_config(
+        model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
+    )
+    vllm_config.additional_config = {"kda_prefill_backend": "flashinfer"}
+    vllm_config.cache_config.enable_prefix_caching = True
+    vllm_config.cache_config.prefix_match_unit = block_size
+    register_mamba_layers(vllm_config, ["layer.0"], block_size)
+    builder = GDNAttentionMetadataBuilder(
+        kv_cache_spec=MambaSpec(
+            block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
+        ),
+        layer_names=["layer.0"],
+        vllm_config=vllm_config,
+        device=DEVICE,
+    )
+    if builder.gdn_prefill_backend == "flashinfer":
+        assert builder.plan_flashinfer_checkpoints
+    else:
+        builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
+
+    vllm_config.cache_config.hash_block_size = block_size
+    vllm_config.cache_config.cache_hit_alignment_tokens = block_size
+    batch = BatchSpec(seq_lens=[80, 200, 260, 50], query_lens=[1, 200, 260, 50])
+    common = create_common_attn_metadata(
+        batch, block_size, DEVICE, arange_block_indices=True
+    )
+    common = common.replace(
+        block_table_tensor=common.block_table_tensor + 1,
+        mamba_prefill_checkpoints={1: (3 * block_size, 41), 2: (4 * block_size, 42)},
+    )
+
+    plan = builder.build(0, common).flashinfer_checkpoint_plan
+
+    assert plan is not None
+    assert plan.cu_starts.tolist() == [0, 3, 7, 7]
+    assert not builder.plan_flashinfer_kda_checkpoints
+    assert plan.rows.dtype == torch.int64
+    assert plan.slots is not None and plan.slots.dtype == torch.int64
 
 
 def test_plan_flashinfer_checkpoints_writes_only_used_states():

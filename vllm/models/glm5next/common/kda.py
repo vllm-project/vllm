@@ -644,6 +644,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
         elif self.kda_prefill_backend == "flashinfer":
             assert self.kda_lower_bound is not None
+            self.uses_flashinfer_kda_checkpoints = True
             state_dtype = self.get_state_dtype()[1]
             enable_prefix_caching = vllm_config.cache_config.enable_prefix_caching
             if enable_prefix_caching:

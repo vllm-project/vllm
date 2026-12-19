@@ -43,6 +43,7 @@ class MambaBase(AttentionLayerBase):
     use_replayssm_trackers: bool = False
     replayssm_buffer_len: int | None = None
     requires_grid_checkpoint_alignment: bool = False
+    uses_flashinfer_kda_checkpoints: bool = False
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         """View a raw `[B, 1, 1, C]` int8 page view as the layer's states

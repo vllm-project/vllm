@@ -1112,7 +1112,9 @@ def test_flashinfer_kda_checkpoint_plan():
     vllm_config.cache_config.prefix_match_unit = block_size
     vllm_config.cache_config.hash_block_size = block_size
     vllm_config.cache_config.cache_hit_alignment_tokens = block_size
-    register_mamba_layers(vllm_config, ["layer.0"], 32)
+    register_mamba_layers(
+        vllm_config, ["layer.0"], 32, uses_flashinfer_kda_checkpoints=True
+    )
     builder = KimiK3KDAMetadataBuilder(
         kv_cache_spec=MambaSpec(
             block_size=block_size, shapes=((16, 64),), dtypes=(torch.float16,)
