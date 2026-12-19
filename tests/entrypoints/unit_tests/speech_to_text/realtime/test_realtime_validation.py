@@ -5,21 +5,187 @@ import asyncio
 import json
 import signal
 import threading
+from functools import partial
 from types import SimpleNamespace
 
 import numpy as np
+import pybase64 as base64
 import pytest
 import websockets
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from vllm.entrypoints.launchers.launcher import create_server_socket, serve_http
+from vllm.entrypoints.openai.models.serving import BaseModelPath, OpenAIServingModels
+from vllm.entrypoints.speech_to_text.realtime import connection as realtime_connection
 from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.entrypoints.speech_to_text.realtime.serving import OpenAIServingRealtime
+from vllm.entrypoints.speech_to_text.realtime.turn_detection import (
+    FRAME_SAMPLES,
+    TurnDetector,
+)
+from vllm.model_executor import model_loader
+from vllm.model_executor.models.qwen3_asr_realtime import Qwen3ASRRealtimeGeneration
 from vllm.outputs import CompletionOutput, RequestOutput
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+
+VAD_TEST_MODEL = "Qwen/Qwen3-ASR-0.6B"
+
+
+@pytest.fixture
+def realtime_websocket(monkeypatch):
+    """Run the WebSocket route without a transcription engine."""
+
+    class EngineClient:
+        model_config = None
+        renderer = None
+        input_processor = None
+
+    engine = EngineClient()
+    models = OpenAIServingModels(
+        engine, [BaseModelPath(VAD_TEST_MODEL, VAD_TEST_MODEL)]
+    )
+    monkeypatch.setattr(
+        model_loader, "get_model_cls", lambda _: Qwen3ASRRealtimeGeneration
+    )
+    serving = OpenAIServingRealtime(engine, models, request_logger=None)
+    app = FastAPI()
+    app.include_router(realtime_router)
+    app.state.openai_serving_realtime = serving
+    try:
+        with TestClient(app) as client, client.websocket_connect("/v1/realtime") as ws:
+            assert ws.receive_json()["type"] == "session.created"
+            yield ws
+    finally:
+        serving.turn_detection_executor.shutdown(wait=True)
+
+
+def _use_frame_scores(monkeypatch, scores):
+    scores = iter(scores)
+
+    def score(_frame):
+        probability = next(scores, None)
+        if probability is None:
+            raise RuntimeError("Silero failed")
+        return probability
+
+    monkeypatch.setattr(
+        realtime_connection,
+        "TurnDetector",
+        partial(
+            TurnDetector, new_frame_scorer=lambda: score, turn_scorer=lambda _: 0.9
+        ),
+    )
+
+
+def _session_update(turn_detection):
+    return {
+        "type": "session.update",
+        "model": VAD_TEST_MODEL,
+        "turn_detection": turn_detection,
+    }
+
+
+def _append_frames(ws, count):
+    audio = base64.b64encode(bytes(2 * count * FRAME_SAMPLES)).decode()
+    ws.send_json({"type": "input_audio_buffer.append", "audio": audio})
+
+
+@pytest.mark.parametrize("vad_type", ["server_vad", "semantic_vad"])
+@pytest.mark.timeout(15)
+def test_ignored_turn_detection_flags_preserve_active_turn(
+    realtime_websocket, monkeypatch, vad_type
+):
+    _use_frame_scores(monkeypatch, [0.9] * 4)
+    ws = realtime_websocket
+    ws.send_json(_session_update({"type": vad_type, "create_response": False}))
+    _append_frames(ws, 3)
+    assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+
+    ws.send_json(_session_update({"type": vad_type, "create_response": True}))
+    # The extra frame distinguishes a stop on the flag change from the
+    # expected stop when the client disables detection.
+    _append_frames(ws, 1)
+    ws.send_json(_session_update(None))
+    assert ws.receive_json() == {
+        "type": "input_audio_buffer.speech_stopped",
+        "audio_end_ms": 128,
+    }
+
+
+@pytest.mark.parametrize("client_saw_start", [False, True])
+@pytest.mark.timeout(15)
+def test_turn_detection_failure_closes_only_a_reported_start(
+    realtime_websocket, monkeypatch, client_saw_start
+):
+    ws = realtime_websocket
+    scores = [0.9] * 3 + ([0.0] if client_saw_start else [])
+    _use_frame_scores(monkeypatch, scores)
+    ws.send_json(_session_update({"type": "server_vad", "silence_duration_ms": 0}))
+
+    if client_saw_start:
+        _append_frames(ws, 3)
+        assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+        _append_frames(ws, 2)
+        assert ws.receive_json() == {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 160,
+        }
+    else:
+        _append_frames(ws, 4)
+    event = ws.receive_json()
+    assert event.get("code") == "turn_detection_failed", event
+
+
+@pytest.mark.parametrize(
+    ("threshold", "error"),
+    [(7, "invalid_turn_detection"), (0.5, "turn_detection_unavailable")],
+)
+@pytest.mark.timeout(15)
+def test_rejected_initial_turn_detection_update_does_not_enable_commit(
+    realtime_websocket, monkeypatch, threshold, error
+):
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("model could not load")
+
+    monkeypatch.setattr(realtime_connection, "TurnDetector", unavailable)
+    ws = realtime_websocket
+    ws.send_json(_session_update({"type": "server_vad", "threshold": threshold}))
+    assert ws.receive_json()["code"] == error
+
+    ws.send_json({"type": "input_audio_buffer.commit", "final": True})
+    # The following error shows the commit was processed even if it was
+    # incorrectly accepted without a response.
+    ws.send_json({"type": "unused"})
+    assert ws.receive_json()["code"] == "model_not_validated"
+
+
+@pytest.mark.timeout(15)
+def test_invalid_language_update_preserves_active_turn(realtime_websocket, monkeypatch):
+    _use_frame_scores(monkeypatch, [0.9] * 4)
+    ws = realtime_websocket
+    ws.send_json(
+        {
+            **_session_update({"type": "server_vad"}),
+            "language": "en",
+            "prompt": "Edison's phonograph.",
+        }
+    )
+    _append_frames(ws, 3)
+    assert ws.receive_json()["type"] == "input_audio_buffer.speech_started"
+
+    ws.send_json({**_session_update(None), "language": "invalid"})
+    assert ws.receive_json()["code"] == "invalid_language"
+    _append_frames(ws, 1)
+    ws.send_json(_session_update(None))
+    assert ws.receive_json() == {
+        "type": "input_audio_buffer.speech_stopped",
+        "audio_end_ms": 128,
+    }
 
 
 def test_realtime_generation_preserves_watermarking(monkeypatch):

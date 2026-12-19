@@ -4,14 +4,16 @@
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
+from functools import partial
 from http import HTTPStatus
-from typing import cast
+from typing import TypeVar, cast
 from uuid import uuid4
 
 import numpy as np
 import pybase64 as base64
 from fastapi import WebSocket
+from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from vllm import envs
@@ -25,14 +27,21 @@ from .protocol import (
     ErrorEvent,
     InputAudioBufferAppend,
     InputAudioBufferCommit,
+    InputAudioBufferSpeechStarted,
+    InputAudioBufferSpeechStopped,
+    SemanticVad,
+    ServerVad,
     SessionCreated,
     SessionUpdate,
     TranscriptionDelta,
     TranscriptionDone,
 )
 from .serving import OpenAIServingRealtime
+from .turn_detection import SAMPLE_RATE_HZ, TurnDetector, TurnEvent
 
 logger = init_logger(__name__)
+
+T = TypeVar("T")
 
 
 class RealtimeConnection:
@@ -58,6 +67,11 @@ class RealtimeConnection:
         self._is_model_validated = False
         self._language: str | None = None
         self._prompt = ""
+
+        self.turn_detector: TurnDetector | None = None
+        self._speech_active = False
+        #: Samples appended so far: turn detection's clock.
+        self._audio_samples = 0
 
         self._max_audio_filesize_mb = envs.VLLM_MAX_AUDIO_CLIP_FILESIZE_MB
 
@@ -104,26 +118,41 @@ class RealtimeConnection:
         """Route events to handlers.
 
         Supported event types:
-        - session.update: Configure model, language and prompt
+        - session.update: Configure model, language, prompt and turn detection
         - input_audio_buffer.append: Add audio chunk to queue
         - input_audio_buffer.commit: Start transcription generation
         """
         event_type = event.get("type")
         if event_type == "session.update":
             logger.debug("Session updated: %s", event)
-            session_update = SessionUpdate(**event)
-            if session_update.model is None:
+            model = event.get("model")
+            if model is None:
                 await self.send_error("Missing required field: model", "invalid_event")
                 return
-            err = self._check_model(session_update.model)
+            err = self._check_model(model)
             if err is not None:
                 await self.send_error(err.error.message, "model_not_found")
+                return
+            try:
+                session_update = SessionUpdate(**event)
+            except ValidationError as e:
+                if not any(
+                    error["loc"][:1] == ("turn_detection",) for error in e.errors()
+                ):
+                    raise
+                await self.send_error(
+                    sanitize_message(str(e)), "invalid_turn_detection"
+                )
                 return
             model_cls = cast(type[SupportsTranscription], self.serving.model_cls)
             try:
                 language = model_cls.validate_language(session_update.language)
             except ValueError as e:
                 await self.send_error(str(e), "invalid_language")
+                return
+            if "turn_detection" in event and not await self.configure_turn_detection(
+                session_update.turn_detection
+            ):
                 return
             self._language = language
             self._prompt = session_update.prompt
@@ -153,6 +182,11 @@ class RealtimeConnection:
             except Exception as e:
                 logger.error("Failed to decode audio: %s", e)
                 await self.send_error("Invalid audio data", "invalid_audio")
+                return
+
+            self._audio_samples += len(audio_array)
+            if self.turn_detector is not None:
+                await self.detect_turns(audio_array)
 
         elif event_type == "input_audio_buffer.commit":
             if not self._is_model_validated:
@@ -174,6 +208,78 @@ class RealtimeConnection:
                 await self.start_generation()
         else:
             await self.send_error(f"Unknown event type: {event_type}", "unknown_event")
+
+    async def configure_turn_detection(
+        self, config: ServerVad | SemanticVad | None
+    ) -> bool:
+        """Apply the session's turn detection setting and report success.
+
+        The same setting again keeps the running detector. Otherwise a turn in
+        progress is closed with `speech_stopped` at the current position, and
+        the new detector starts listening there.
+        """
+        current = self.turn_detector
+        if current is not None and current.config == config:
+            return True
+        detector = None
+        if config is not None:
+            try:
+                # Not on the detection pool: the first session to ask downloads
+                # and loads the models, which must not hold up other sessions.
+                detector = await asyncio.to_thread(
+                    TurnDetector, config, start_sample=self._audio_samples
+                )
+            except Exception as e:
+                logger.warning("Turn detection is unavailable: %s", e)
+                await self.send_error(
+                    f"turn_detection is unavailable: {sanitize_message(str(e))}",
+                    "turn_detection_unavailable",
+                )
+                return False
+        await self._close_turn()
+        self.turn_detector = detector
+        return True
+
+    async def detect_turns(self, audio: np.ndarray) -> None:
+        """Run turn detection on appended audio and send its events."""
+        assert self.turn_detector is not None
+        try:
+            events: list[TurnEvent] = await self._run_off_loop(
+                partial(self.turn_detector.process, audio)
+            )
+        except Exception as e:
+            # A detector that failed mid-append is out of step with the audio.
+            logger.exception("Turn detection failed: %s", e)
+            self.turn_detector = None
+            await self._close_turn()
+            await self.send_error(
+                f"turn detection failed and is now off: {sanitize_message(str(e))}",
+                "turn_detection_failed",
+            )
+            return
+        for event in events:
+            if event.kind == "speech_started":
+                await self.send(
+                    InputAudioBufferSpeechStarted(audio_start_ms=event.audio_ms)
+                )
+                self._speech_active = True
+            else:
+                await self.send(
+                    InputAudioBufferSpeechStopped(audio_end_ms=event.audio_ms)
+                )
+                self._speech_active = False
+
+    async def _close_turn(self) -> None:
+        # An append can fail after its detector state advances, before any
+        # events from that append are sent.
+        if self._speech_active:
+            end_ms = round(self._audio_samples * 1000 / SAMPLE_RATE_HZ)
+            await self.send(InputAudioBufferSpeechStopped(audio_end_ms=end_ms))
+            self._speech_active = False
+
+    async def _run_off_loop(self, fn: Callable[[], T]) -> T:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.serving.turn_detection_executor, fn)
 
     async def audio_stream_generator(self) -> AsyncGenerator[np.ndarray, None]:
         """Generator that yields audio chunks from the queue."""
@@ -287,7 +393,12 @@ class RealtimeConnection:
                 await self.send_error(sanitize_message(str(e)), "processing_error")
 
     async def send(
-        self, event: SessionCreated | TranscriptionDelta | TranscriptionDone
+        self,
+        event: SessionCreated
+        | TranscriptionDelta
+        | TranscriptionDone
+        | InputAudioBufferSpeechStarted
+        | InputAudioBufferSpeechStopped,
     ):
         """Send event to client."""
         data = event.model_dump_json()
