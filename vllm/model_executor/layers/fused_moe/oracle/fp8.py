@@ -667,6 +667,16 @@ def make_fp8_moe_quant_config(
             g2_alphas=g2_alphas,
             gemm1_clamp_limit=swiglu_limit,
         )
+    # When VLLM_XPU_BLOCK_FP8_AS_MXFP8 requantized a block-FP8 MoE layer to
+    # MXFP8 at load time, layer.weight_block_size was updated to [1, 32] while
+    # the quant method still passes its original block_shape (e.g. [128, 128]).
+    if (
+        fp8_backend == Fp8MoeBackend.XPU
+        and layer is not None
+        and getattr(layer, "weight_block_size", None) == [1, 32]
+    ):
+        block_shape = [1, 32]
+
     # MXFP8 (block [1, 32]) dispatches to the mxfp8 activation quant. Scales are
     # the non-swizzled (num_tokens, hidden_dim // 32) uint8 UE8M0 layout for all
     # backends; the DeepGEMM expert permute repacks them for the grouped GEMM.
@@ -720,6 +730,15 @@ def make_fp8_moe_kernel(
         from vllm.utils.deep_gemm import get_mk_alignment_for_contiguous_layout
 
         expert_input_alignment = get_mk_alignment_for_contiguous_layout()[0]
+
+    if fp8_backend == Fp8MoeBackend.XPU and moe_quant_config.quant_dtype == "mxfp8":
+        from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
+            XPUExpertsBlockFp8,
+            XPUExpertsMxFp8,
+        )
+
+        if experts_cls is XPUExpertsBlockFp8:
+            experts_cls = XPUExpertsMxFp8
 
     return make_moe_kernel(
         moe_quant_config,
