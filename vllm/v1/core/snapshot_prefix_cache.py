@@ -396,6 +396,24 @@ class SnapshotLayout:
     def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
 
+    def prefix_bound(self, hashes: Sequence[BlockHash], limit: int) -> int:
+        """A missing full-attention block rules out all snapshots past it.
+
+        Positive probes never imply a hit. Even if the pool has holes, we
+        only prune at an observed miss, retaining possible partial tails.
+        """
+        gid = self.kv_group_ids[0]
+        size = self.block_sizes[gid]
+        lo, hi = 0, limit // size + 1
+        probe = 1
+        while lo + 1 < hi:
+            if self.pool.get_cached_block(self.key(hashes, probe * size), [gid]):
+                lo = probe
+            else:
+                hi = probe
+            probe = (lo + hi) // 2
+        return min(limit, hi * size - 1)
+
     def held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
         """The pool's copy of `key` if a snapshot holds it (a block cached by
         a running request alone is its own to commit)."""
@@ -695,7 +713,10 @@ class SnapshotCache:
         while True:
             node = None
             for _, candidate in layout.lookup.candidates(
-                block_hashes, min(limit, self._max_position), self.nodes
+                block_hashes,
+                min(limit, self._max_position),
+                self.nodes,
+                layout.prefix_bound,
             ):
                 if self.hybrid and candidate.state is None:
                     continue
@@ -1070,16 +1091,20 @@ class SnapshotCache:
         return self._take_released()
 
     def on_uncached(
-        self, block: KVCacheBlock, key: BlockHashWithGroupId
+        self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> list[list[KVCacheBlock]]:
-        """Repair or invalidate snapshots after an external block loss."""
-        self._invalidate({block.block_id: (block, key)})
+        """Repair or invalidate snapshots after external block losses."""
+        self._invalidate(lost, ordered=True)
         return self._take_released()
 
     def _invalidate(
-        self, lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
+        self,
+        lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]],
+        ordered: bool = False,
     ) -> None:
-        """Only forced eviction needs to find owners. Scan once for the batch."""
+        """Only forced eviction needs to find owners. Scan once for the batch.
+        `ordered` handles the losses in the order of `lost`, as if each came
+        alone."""
         affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
         for node in self.nodes.values():
             for block in node.all_blocks():
@@ -1091,17 +1116,24 @@ class SnapshotCache:
                     key = make_block_hash_with_group_id(node.key, gid)
                 affected.setdefault((block.block_id, key), []).append(node)
 
-        for (block_id, key), nodes in affected.items():
+        items = list(affected.items())
+        if ordered:
+            rank = {block_id: i for i, block_id in enumerate(lost)}
+            items.sort(key=lambda item: rank[item[0][0]])
+        for (block_id, key), nodes in items:
             gid = get_group_id(key)
-            # An earlier loss can already have invalidated the whole branch.
+            block, _ = lost[block_id]
+            # A previous loss may have removed the branch, or dropped its
+            # checkpoint and released just the partial tail.
             nodes = [
                 node
                 for node in nodes
-                if node.alive and node.group_blocks(self.layout, gid) is not None
+                if node.alive
+                and (group := node.group_blocks(self.layout, gid)) is not None
+                and (node.state is not None or not self.sub_block or block in group)
             ]
             if not nodes:
                 continue
-            block, _ = lost[block_id]
             # Only an active copy is guaranteed to survive the eviction batch.
             copies = self.pool.cached_copies(key)
             copy = next(

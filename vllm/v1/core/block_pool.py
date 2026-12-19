@@ -53,8 +53,11 @@ class BlockHashListener(Protocol):
 
     sub_block: bool
 
-    def on_uncached(self, block: KVCacheBlock, key: BlockHashWithGroupId) -> Released:
-        """`block` lost its keys (`key`: its primary key before)."""
+    def on_uncached(
+        self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
+    ) -> Released:
+        """Each block of `lost` (by id) lost its keys (with its primary key
+        before)."""
         ...
 
     def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> Released:
@@ -700,12 +703,13 @@ class BlockPool:
         self,
         block: KVCacheBlock,
         rekey: bool = False,
+        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None = None,
     ) -> list[BlockHashWithGroupId]:
         # A block only has secondary hashes alongside a primary one.
         if block.block_hash is None:
             return []
         if block.cache_ref_cnt:
-            return self._uncache_held_block(block, rekey)
+            return self._uncache_held_block(block, rekey, lost)
 
         block_hashes = [block.block_hash]
         block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
@@ -721,14 +725,18 @@ class BlockPool:
         return removed_hashes
 
     def _uncache_held_block(
-        self, block: KVCacheBlock, rekey: bool
+        self,
+        block: KVCacheBlock,
+        rekey: bool,
+        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None,
     ) -> list[BlockHashWithGroupId]:
         """`_remove_cached_block_hashes` for a block the eviction source
         holds, which then repairs or drops its holders. Re-keyed to a longer
         prefix (`rekey`), the block may keep the keys its holders resume from
         (`kept_keys`); then no holder loses one and the source is not
         called, so a key the source itself adds (`cache_partial_block`) never
-        calls back into it."""
+        calls back into it. Given `lost`, the block joins it for one call
+        over the batch instead."""
         listener = self._hash_listener
         assert listener is not None and block.block_hash is not None
         primary = block.block_hash
@@ -743,8 +751,12 @@ class BlockPool:
         block.reset_hash()
         if kept := keep.intersection(keys):
             self.cached_block_hashes_by_block[block.block_id] = kept
+        elif lost is not None:
+            lost[block.block_id] = (block, primary)
         else:
-            self.release_cache_held(listener.on_uncached(block, primary))
+            self.release_cache_held(
+                listener.on_uncached({block.block_id: (block, primary)})
+            )
         return removed
 
     def retain_block_hashes(
@@ -976,12 +988,18 @@ class BlockPool:
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
 
-    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+    def _maybe_evict_cached_block(
+        self,
+        block: KVCacheBlock,
+        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None = None,
+    ) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
         metadata and evict it from the cache.
 
         Args:
             block: The block to evict.
+            lost: If given, collects a block the eviction source holds instead
+                of handing it over at once.
 
         Returns:
             True if the block is evicted, False otherwise.
@@ -991,7 +1009,7 @@ class BlockPool:
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
 
-        evicted_hashes = self._remove_cached_block_hashes(block)
+        evicted_hashes = self._remove_cached_block_hashes(block, lost=lost)
         if not evicted_hashes:
             # The block doesn't have hash, eviction is not needed
             return False
@@ -1079,6 +1097,9 @@ class BlockPool:
             block_ids: Set of block IDs to evict from cache.
 
         """
+        # Held blocks go to the eviction source in one call, which finds
+        # their holders in one pass.
+        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] = {}
         for block_id in block_ids:
             assert block_id < len(self.blocks), (
                 f"Invalid block_id {block_id} >= {len(self.blocks)}. "
@@ -1086,7 +1107,10 @@ class BlockPool:
                 f"only report block IDs that were allocated by the scheduler."
             )
             block = self.blocks[block_id]
-            self._maybe_evict_cached_block(block)
+            self._maybe_evict_cached_block(block, lost)
+        if lost:
+            assert self._hash_listener is not None
+            self.release_cache_held(self._hash_listener.on_uncached(lost))
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
