@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import Any
 from weakref import WeakValueDictionary
@@ -108,6 +108,18 @@ class All2AllManagerBase:
         # - implement handling for extra_tensors, or
         # - raise a clear error if extra_tensors is not supported.
         raise NotImplementedError
+
+    def dispatch_packed(
+        self,
+        pack: Callable[[], torch.Tensor],
+        num_tokens: int,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        """Gather the per-token rows `pack()` builds (`num_tokens` on this
+        rank) from all ranks in one collective, when that saves collectives
+        over dispatching the tensors separately; otherwise return None without
+        calling `pack`."""
+        return None
 
     def query_active_mask(self) -> torch.Tensor:
         """Return the all2all liveness mask for the EP ranks.
@@ -486,6 +498,20 @@ class DeviceCommunicatorBase:
         if extra_tensors is not None:
             return hidden_states, topk_weights, topk_ids, extra_tensors
         return hidden_states, topk_weights, topk_ids
+
+    def dispatch_packed(
+        self,
+        pack: Callable[[], torch.Tensor],
+        num_tokens: int,
+        is_sequence_parallel: bool = False,
+    ) -> torch.Tensor | None:
+        """See `All2AllManagerBase.dispatch_packed`; None in the base class."""
+        return None
+
+    def all_gatherv_is_per_tensor(self, sizes: list[int] | None) -> bool:
+        """Whether `all_gatherv` of a tensor list runs one collective per
+        tensor, rather than one grouped collective, for these per-rank sizes."""
+        return False
 
     def combine(
         self, hidden_states: torch.Tensor, is_sequence_parallel: bool = False
