@@ -114,6 +114,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode Eagle"
   key: spec-decode-eagle-nightly-b200
+  gpu_memory_gib: 24
   automatic_shard: true
   timeout_in_minutes: 25
   device: b200-k8s
@@ -310,6 +311,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode Speculators + MTP"
   key: spec-decode-speculators-mtp-nightly-b200
+  gpu_memory_gib: 89
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s
@@ -422,6 +424,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode Draft Model"
   key: spec-decode-draft-model-nightly-b200
+  gpu_memory_gib: 26
   automatic_shard: true
   timeout_in_minutes: 40
   device: b200-k8s
@@ -465,6 +468,7 @@ steps:
 
 - label: ":nvidia: (H100) [Nightly] Speculators Correctness"
   key: speculators-correctness
+  gpu_memory_gib: 39
   automatic_shard: true
   timeout_in_minutes: 30
   device: h100
@@ -495,6 +499,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode DeepSeek MTP Parallel Load"
   key: spec-decode-deepseek-mtp-parallel-load-2xb200-2xmi300
+  gpu_memory_gib: 27
   automatic_shard: true
   timeout_in_minutes: 30
   device: b200-k8s
@@ -587,6 +592,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode AL DFlash2"
   key: spec-decode-dflash2-nightly-b200
+  gpu_memory_gib: 89
   automatic_shard: true
   timeout_in_minutes: 60
   device: b200-k8s
