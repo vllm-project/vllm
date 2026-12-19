@@ -148,6 +148,8 @@ def _tiny_looped_llm(
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
         gpu_memory_utilization=0.035,
+        # A fixed KV cache keeps the test's memory the same on any GPU size.
+        kv_cache_memory_bytes=1 << 30,
         # These cache comparisons use at most 216 tokens in a single prefill.
         max_num_batched_tokens=256,
         max_model_len=2048,
@@ -451,6 +453,8 @@ def test_tiny_model_generates(
         kv_cache_dtype=kv_cache_dtype,
         kernel_config={"moe_backend": moe_backend},
         gpu_memory_utilization=0.10 if looped else 0.035,
+        # A fixed KV cache keeps the test's memory the same on any GPU size.
+        kv_cache_memory_bytes=1 << 30,
         # Bound warmup memory and exercise chunking of the 298-token prompt.
         max_num_batched_tokens=256,
         max_model_len=2048,
@@ -548,6 +552,8 @@ def test_tiny_model_routed_experts(tmp_path, enable_pickle, looped):
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
         gpu_memory_utilization=0.035,
+        # A fixed KV cache keeps the test's memory the same on any GPU size.
+        kv_cache_memory_bytes=1 << 30,
         max_model_len=2048,
         max_num_seqs=4,
         enforce_eager=True,
@@ -592,6 +598,8 @@ def _tiny_loop_objects_llm(tmp_path, monkeypatch, async_scheduling):
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
         gpu_memory_utilization=0.035,
+        # A fixed KV cache keeps the test's memory the same on any GPU size.
+        kv_cache_memory_bytes=1 << 30,
         max_model_len=2048,
         max_num_seqs=4,
         enforce_eager=True,
@@ -662,6 +670,8 @@ def _chunked_mixed_run(model: str, enforce_eager: bool) -> list[list[float]]:
         skip_tokenizer_init=True,
         tokenizer_mode="hf",
         gpu_memory_utilization=0.035,
+        # A fixed KV cache keeps the test's memory the same on any GPU size.
+        kv_cache_memory_bytes=1 << 30,
         max_model_len=2048,
         max_num_seqs=16,
         max_num_batched_tokens=256,
