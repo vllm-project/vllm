@@ -12,6 +12,7 @@ from torch import nn
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.config import VllmConfig
 from vllm.config.quantization import user_activation_override
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -50,7 +51,10 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kMxfp8Dynamic,
+)
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
@@ -60,6 +64,11 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
+from .ops.column_sharded import (
+    ErgoColumnShardedDownWeights,
+    finalize_colshard_routes,
+    rocm_aiter_relu2_mxfp4_routes_colshard,
+)
 from .ops.moe import (
     ROUTES,
     AkrExperts,
@@ -161,9 +170,70 @@ class ErgoMLP(nn.Module):
         return output
 
 
+def _is_colshard_layer(moe_config) -> bool:
+    p = moe_config.moe_parallel_config
+    return p.tp_size > 1 and not p.use_ep
+
+
 class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
-    post-GEMM2 hook."""
+    post-GEMM2 hook. For TP-only (non-EP) serving, re-shards W2 column-wise."""
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        if layer.moe_config.activation == MoEActivation.RELU2_NO_MUL and (
+            _is_colshard_layer(layer.moe_config)
+        ):
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            tp_size = layer.moe_config.moe_parallel_config.tp_size
+            logger.info_once(
+                "Re-sharding Ergo W2 column-wise across TP=%d (non-EP).",
+                tp_size,
+            )
+            num_experts = w13_weight.shape[0]
+            if w13_bias is not None:
+                w13_bias = w13_bias.data.to(torch.float32)
+            if w2_bias is not None:
+                w2_bias = w2_bias.data.to(torch.float32)
+
+            fp4_dtype = torch.float4_e2m1fn_x2
+            e8m0_dtype = torch.float8_e8m0fnu
+            w13 = rocm_aiter_ops.shuffle_weight_a16w4(
+                w13_weight.data.view(fp4_dtype), 16, False
+            )
+            w13_scale_raw = w13_weight_scale.data.view(e8m0_dtype)
+            w13_scale = rocm_aiter_ops.shuffle_scale_a16w4(
+                w13_scale_raw.reshape(-1, w13_scale_raw.shape[-1]),
+                num_experts,
+                False,
+            )
+            w13.is_shuffled = True
+
+            col_w2 = ErgoColumnShardedDownWeights.from_raw_ksharded(
+                w2_weight.data, w2_weight_scale.data
+            )
+            return (w13, col_w2.w2, w13_scale, col_w2.w2_scale, w13_bias, w2_bias)
+
+        return AiterMxfp4Experts.prepare_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            activation_key,
+        )
 
     def apply(
         self,
@@ -184,6 +254,9 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         apply_router_weight_on_input: bool,
     ):
         num_tokens, top_k = topk_ids.shape
+        is_colshard = _is_colshard_layer(self.moe_config)
+        if is_colshard and num_tokens == 0:
+            return
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
                 output,
@@ -203,7 +276,29 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
                 apply_router_weight_on_input,
             )
         assert not apply_router_weight_on_input
-        if self._splits_routes(hidden_states, a1q_scale, expert_tokens_meta):
+        if is_colshard:
+            assert self._splits_routes(hidden_states, a1q_scale, expert_tokens_meta), (
+                "Ergo column-sharded W2 requires split AITER stages (BF16, unpadded)."
+            )
+            logger.info_once(
+                "Running ReLU² MXFP4 routes as column-sharded AITER stages (non-EP)."
+            )
+            assert self.quant_config.w1_scale is not None
+            assert self.quant_config.w2_scale is not None
+            col_w2 = ErgoColumnShardedDownWeights(
+                w2=w2,
+                w2_scale=self.quant_config.w2_scale,
+                hidden_size_full=output.shape[-1],
+                inter_dim_full=w2.shape[-1] * 2,
+            )
+            routes = rocm_aiter_relu2_mxfp4_routes_colshard(
+                hidden_states,
+                w1,
+                self.quant_config.w1_scale,
+                col_w2,
+                topk_ids,
+            )
+        elif self._splits_routes(hidden_states, a1q_scale, expert_tokens_meta):
             logger.info_once("Running ReLU² MXFP4 routes as split AITER stages.")
             assert self.quant_config.w1_scale is not None
             assert self.quant_config.w2_scale is not None
@@ -377,9 +472,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
-        # Without EP the experts are TP-sharded and their rows partial: the
-        # hook all-reduces them with the shared expert's before the norm.
+        # Without EP the experts are TP-sharded: AITER MXFP4 re-shards W2
+        # column-wise (zero extra VRAM), while other backends pack partial
+        # routes with the shared expert's row for a single all-reduce.
         self.tp_experts = moe_parallel.tp_size > 1
+        self.use_colshard = (
+            self.tp_experts
+            and getattr(quant_method, "experts_cls", None) is ErgoAiterMxfp4Experts
+        )
         if self.tp_experts:
             if moe_parallel.dp_size > 1 or self.is_sequence_parallel:
                 raise NotImplementedError(
@@ -388,6 +488,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
+        self._norm_scale_col: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -434,7 +535,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             config.shared_intermediate_size,
             hidden_size,
             bias=False,
-            reduce_results=not self.tp_experts,
+            reduce_results=not (self.tp_experts and not self.use_colshard),
             quant_config=linear_quant_config,
             prefix=f"{prefix}.shared_down_proj",
         )
@@ -489,20 +590,38 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         if isinstance(experts, ErgoAiterMxfp4Experts):
-            if self.tp_experts:
-                raise NotImplementedError(
-                    "Ergo's AITER MXFP4 experts must use expert parallelism "
-                    "when serving on multiple ranks."
-                )
             if not experts.quant_config.use_mxfp4_w4a16:
                 raise NotImplementedError(
                     "Ergo's AITER MXFP4 experts only run on BF16 activations."
                 )
+            if self.use_colshard:
+                tp_size = (
+                    self.experts.routed_experts.moe_config.moe_parallel_config.tp_size
+                )
+                if self.hidden_size % tp_size != 0:
+                    raise NotImplementedError(
+                        f"Ergo column-sharded W2 requires hidden_size "
+                        f"({self.hidden_size}) divisible by tp_size ({tp_size})."
+                    )
+                tp_rank = get_tensor_model_parallel_rank()
+                h_local = self.hidden_size // tp_size
+                scale = self.experts.routed_experts.expert_output_norm_scale
+                self._norm_scale_col = scale[
+                    :, tp_rank * h_local : (tp_rank + 1) * h_local
+                ].contiguous()
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
 
     def _prepare_amd_kernels(self, experts) -> None:
-        if self.tp_experts or self.is_sequence_parallel:
+        if self.is_sequence_parallel:
+            return
+        if self.tp_experts:
+            if self.use_colshard:
+                if self.akr_shared_weights:
+                    self.akr_shared = AkrRelu2Mlp.prepare(
+                        "shared_ffn", self.shared_up_proj, self.shared_down_proj
+                    )
+                self.overlap_shared = ROUTES.on("shared_overlap")
             return
         if self.akr_shared_weights:
             self.akr_shared = AkrRelu2Mlp.prepare(
@@ -555,6 +674,17 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
     ) -> None:
         routed_experts = self.experts.routed_experts
         routed = unfinalized.gemm2_permuted
+        if self.use_colshard:
+            finalize_colshard_routes(
+                routed.view(unfinalized.topk_ids.shape[0], -1, routed.shape[-1]),
+                routed_experts.expert_output_norm_scale,
+                unfinalized.expert_weights,
+                unfinalized.topk_ids,
+                self.eps,
+                output,
+                norm_scale_col=self._norm_scale_col,
+            )
+            return
         permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
         if self.tp_experts:
             assert self._tp_shared is not None
@@ -710,15 +840,29 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
+        if self.use_colshard and self.overlap_shared and not self.is_sequence_parallel:
+            stream = aux_stream()
+            assert stream is not None
+            stream.wait_stream(torch.cuda.current_stream())
+            router_logits, _ = self.gate(x)
+            routed = self.experts(hidden_states=x, router_logits=router_logits)
+            with torch.cuda.stream(stream):
+                shared = self._shared_partial(x)
+            torch.cuda.current_stream().wait_stream(stream)
+            if self.shared_down_proj.reduce_results:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return routed, shared
         shared = self._shared_expert(x)
-        # The hook swaps the partial shared row for the reduced one.
-        self._tp_shared = shared if self.tp_experts else None
+        # In K-sharded TP mode the hook swaps the partial shared row for the
+        # reduced one; in column-sharded mode shared_down_proj reduces itself.
+        pack_shared = self.tp_experts and not self.use_colshard
+        self._tp_shared = shared if pack_shared else None
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
         if self.is_sequence_parallel:
             routed = tensor_model_parallel_all_gather(routed, 0)[:num_tokens]
-        if self.tp_experts:
+        if pack_shared:
             shared, self._tp_shared = self._tp_shared, None
         return routed, shared

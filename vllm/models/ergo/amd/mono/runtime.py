@@ -120,8 +120,8 @@ def config_refusals(vllm_config) -> list[str]:
     pc = vllm_config.parallel_config
     hf = vllm_config.model_config.hf_config
     reasons = _device_refusals()
-    if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
-        reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
+    if pc.tensor_parallel_size not in L.SUPPORTED_TPS:
+        reasons.append(f"needs TP in {L.SUPPORTED_TPS}")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
@@ -152,7 +152,11 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
-    if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
+    if (
+        pc.enable_expert_parallel
+        and vllm_config.kernel_config.monokernel_tp_experts
+        and pc.tensor_parallel_size < 8
+    ):
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves
         reasons.append(
@@ -306,7 +310,9 @@ def _bf16_weight(linear) -> torch.Tensor:
     return linear.quant_method.apply(linear, eye).t().contiguous()
 
 
-def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
+def _weight_refusals(
+    model, tp_size: int, mx: tuple[bool, bool], use_ep: bool = True
+) -> list[str]:
     from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
@@ -318,11 +324,14 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
         if not isinstance(moe, ErgoMoE):
             continue
         slots = moe.experts.routed_experts._expert_map
-        first = rank * local
-        if slots is None or slots.tolist() != (
-            [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
-        ):
-            reasons.append(f"layer {i}: experts not contiguous by rank")
+        if use_ep:
+            first = rank * local
+            if slots is None or slots.tolist() != (
+                [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
+            ):
+                reasons.append(f"layer {i}: experts not contiguous by rank")
+        elif not moe.use_colshard:
+            reasons.append(f"layer {i}: non-EP monokernel requires column-sharded W2")
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
@@ -336,6 +345,15 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             reasons.append(
                 f"layer {i}: routed experts are not AITER's MXFP4 experts "
                 "(VLLM_ROCM_USE_AITER=1 --moe-backend aiter)"
+            )
+        if not use_ep and (
+            t["w2"].ndim < 2
+            or t["w2"].shape[0] != L.EXPERTS
+            or t["w2"].shape[1] != L.HIDDEN // tp_size
+            or t["enorm"].shape != (L.EXPERTS, L.HIDDEN)
+        ):
+            reasons.append(
+                f"layer {i}: non-EP weights not in column-sharded TPX layout"
             )
         if t["w_o"].dtype != torch.bfloat16 or any(
             not m and t[n].dtype != torch.bfloat16 for m, n in zip(mx, ("w_su", "w_sd"))
@@ -403,10 +421,11 @@ class ErgoMono:
 
         tp = get_tp_group()
         self.tp_size = tp.world_size
+        self.use_ep = vllm_config.parallel_config.enable_expert_parallel
         self.kvh = L.kvh(self.tp_size)
         mx = _shared_mxfp8(model, vllm_config)
         self.mx = next(iter(mx), (False, False))
-        reasons = _weight_refusals(model, self.tp_size, self.mx)
+        reasons = _weight_refusals(model, self.tp_size, self.mx, self.use_ep)
         if len(mx) > 1:
             reasons.append("the shared expert's online quantization differs by layer")
         moe = [
@@ -446,21 +465,30 @@ class ErgoMono:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        self.widths = launch_widths(vllm_config, decode_query_len)
+        all_widths = launch_widths(vllm_config, decode_query_len)
+        self.widths = (
+            all_widths
+            if self.use_ep
+            else tuple(s for s in all_widths if s <= L.TPX_MAX_TOKENS)
+        )
         if not self.widths:
             logger.warning(
                 "Ergo monokernel: vLLM captures no FULL decode graph of at most "
                 "%d tokens; every step runs the regular layers",
-                MAX_ROWS,
+                MAX_ROWS if self.use_ep else L.TPX_MAX_TOKENS,
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        # TP-sharded routed experts (`KernelConfig.monokernel_tp_experts`) at
-        # every width they are built for
+        # TP-sharded routed experts (`KernelConfig.monokernel_tp_experts` in EP,
+        # or zero-copy in-place in non-EP column-sharded mode)
         tpx = (
-            {s for s in self.widths if s <= L.TPX_MAX_TOKENS}
-            if vllm_config.kernel_config.monokernel_tp_experts
-            else set()
+            set(self.widths)
+            if not self.use_ep
+            else (
+                {s for s in self.widths if s <= L.TPX_MAX_TOKENS}
+                if vllm_config.kernel_config.monokernel_tp_experts
+                else set()
+            )
         )
         self.keys = {
             s: LayerBuild(
@@ -504,15 +532,19 @@ class ErgoMono:
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
         self.tpx_tensors = {
-            i: _tpx_tensors(t, self.tp_size) if tpx else {}
+            i: _tpx_tensors(t, self.tp_size) if (tpx and self.use_ep) else {}
             for i, t in self.tensors.items()
         }
         if tpx:
-            logger.info(
-                "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
-                sorted(tpx),
+            extra_gib = (
                 sum(v.nbytes for t in self.tpx_tensors.values() for v in t.values())
-                / 2**30,
+                / 2**30
+            )
+            logger.info(
+                "Ergo monokernel: TP-sharded experts (%s) at widths %s, %.2f GiB extra",
+                "zero-copy non-EP" if not self.use_ep else "EP copy",
+                sorted(tpx),
+                extra_gib,
             )
         # the next layer's q, k, v from the launch when that layer is a launch
         # too
