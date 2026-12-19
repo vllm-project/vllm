@@ -374,8 +374,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         return input_len
 
+    @staticmethod
     def _get_verbose_segments(
-        self,
+        tokenizer: PreTrainedTokenizerBase,
         tokens: tuple,
         log_probs: FlatLogprobs | list[dict[int, Logprob]],
         request: SpeechToTextRequest,
@@ -393,8 +394,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         in this implementation and will be None. See docs for details.
         """
         BASE_OFFSET = 0.02
-        init_token = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)[0]
-        if tokens[-1] == self.tokenizer.eos_token_id:
+        init_token = tokenizer.encode("<|0.00|>", add_special_tokens=False)[0]
+        if tokens[-1] == tokenizer.eos_token_id:
             tokens = tokens[:-1]
 
         tokens_with_start = (init_token,) + tokens
@@ -403,7 +404,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         if tokens_with_start[-2] < init_token and tokens_with_start[-1] >= init_token:
             tokens_with_start = tokens_with_start + (tokens_with_start[-1],)
-        avg_logprob = 0.0
+        logprob_sum = 0.0
+        num_logprobs = 0
         for idx in range(1, len(tokens_with_start)):
             # Timestamp tokens (e.g., <|0.00|>) are assumed to be sorted.
             # If the ordering is violated, this slicing may produce incorrect results.
@@ -412,7 +414,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 sliced_timestamp_tokens = tokens_with_start[last_timestamp_start:idx]
                 start_timestamp = sliced_timestamp_tokens[0] - init_token
                 end_timestamp = sliced_timestamp_tokens[-1] - init_token
-                text = self.tokenizer.decode(sliced_timestamp_tokens[1:-1])
+                text = tokenizer.decode(sliced_timestamp_tokens[1:-1])
                 text_bytes = text.encode("utf-8")
 
                 casting_segment = segment_class(
@@ -428,13 +430,16 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     # which is a strong sign of hallucination in outputs.
                     compression_ratio=len(text_bytes) / len(zlib.compress(text_bytes)),
                     tokens=sliced_timestamp_tokens[1:-1],
-                    avg_logprob=avg_logprob / (idx - last_timestamp_start),
+                    avg_logprob=logprob_sum / num_logprobs if num_logprobs else 0.0,
                 )
                 segments.append(casting_segment)
                 last_timestamp_start = idx
-                avg_logprob = 0
+                logprob_sum = 0.0
+                num_logprobs = 0
             else:
-                avg_logprob += log_probs[idx - 1][token].logprob
+                # Count the text and closing timestamp, skipping the opening boundary.
+                logprob_sum += log_probs[idx - 1][token].logprob
+                num_logprobs += 1
         return segments
 
     async def _create_speech_to_text(
@@ -659,6 +664,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 if request.response_format == "verbose_json":
                     assert op.outputs[0].logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
+                        tokenizer=self.tokenizer,
                         tokens=tuple(op.outputs[0].token_ids),
                         segment_class=segment_class,
                         request=request,
