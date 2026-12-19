@@ -2401,6 +2401,37 @@ def test_parity_beam_shaped_fresh_request_defaults_to_prompt_boundary(
     assert torch.equal(contexts, torch.tensor([[-1, -1, -1, -1]]))
 
 
+def test_parity_context_start_reset_on_slot_reuse(make_parity_samplers):
+    """A slot that ran a beam-shaped request must reset its context start
+    when an ordinary request (null start) is admitted next.
+
+    The stale beam boundary cuts generated tokens out of the PRF context:
+    with the bug the recycled slot computes [[-1, -1, 9, 10]] instead of
+    [[7, 8, 9, 10]] for the second request.
+    """
+    watermarker = SBWWatermarker(key=42, context_width=4)
+    gpu_sampler, cpu_sampler = make_parity_samplers(watermarker, num_slots=1, width=8)
+    tokens = [100, 101, 102, 103, 7, 8, 9, 10]
+    # First admission: beam-shaped (context start marks the prompt end).
+    _seed(gpu_sampler, 0, tokens, prompt_len=8, context_start=4)
+    _seed(cpu_sampler, 0, tokens, prompt_len=8, context_start=4)
+    gpu_sampler.apply_staged_writes()
+    assert torch.equal(
+        gpu_sampler._get_contexts(torch.tensor([0])),
+        torch.tensor([[7, 8, 9, 10]]),
+    )
+
+    # Second admission: same slot, ordinary request; prompt_len=2 makes the
+    # stale start (4) and the correct boundary (2) visibly diverge.
+    tokens2 = [100, 101, 7, 8, 9, 10]
+    _seed(gpu_sampler, 0, tokens2, prompt_len=2)
+    _seed(cpu_sampler, 0, tokens2, prompt_len=2)
+    gpu_sampler.apply_staged_writes()
+
+    contexts = _assert_parity(gpu_sampler, cpu_sampler, rows=torch.tensor([0]))
+    assert torch.equal(contexts, torch.tensor([[7, 8, 9, 10]]))
+
+
 def test_parity_padding_row(make_parity_samplers):
     """Padding rows (-1 slot) report not repeated on both backends."""
     watermarker = SBWWatermarker(key=42, context_width=4)
