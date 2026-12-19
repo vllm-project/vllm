@@ -479,6 +479,40 @@ def test_dummy_fp8_weight_keeps_explicit_range():
 
 
 @pytest.mark.parametrize(
+    "kwargs",
+    [{"name": "weight"}, {"low": -0.5, "high": 0.5}],
+    ids=["random_codes", "explicit_range"],
+)
+def test_dummy_fp8_weight_bounds_scratch_memory(monkeypatch, kwargs):
+    """Large FP8 params are filled in chunks, so the scratch allocation does
+    not grow with the parameter size."""
+    chunk = 1 << 20
+    monkeypatch.setattr(weight_utils, "_DUMMY_FP8_CHUNK_ELEMS", chunk, raising=False)
+    param = torch.empty(4 * chunk + 1, dtype=torch.float8_e4m3fn, device="cpu")
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU], profile_memory=True
+    ) as prof:
+        initialize_single_dummy_weight(param, **kwargs)
+    peak = max(event.self_cpu_memory_usage for event in prof.events())
+    assert 0 < peak <= 3 * chunk
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"name": "weight"}, {"low": -0.5, "high": 0.5}],
+    ids=["random_codes", "explicit_range"],
+)
+def test_dummy_fp8_weight_fills_partial_last_chunk(monkeypatch, kwargs):
+    """Every element, including the partial tail chunk, gets a value."""
+    chunk = 1 << 20
+    monkeypatch.setattr(weight_utils, "_DUMMY_FP8_CHUNK_ELEMS", chunk, raising=False)
+    param = torch.empty(chunk + 17, dtype=torch.float8_e4m3fn, device="cpu")
+    param.view(torch.uint8).fill_(127)  # NaN in e4m3fn
+    initialize_single_dummy_weight(param, **kwargs)
+    assert param.float().isfinite().all()
+
+
+@pytest.mark.parametrize(
     ("dtype", "name"),
     [(torch.float8_e8m0fnu, "weight_scale_inv"), (torch.uint8, "w13_weight_scale")],
 )
