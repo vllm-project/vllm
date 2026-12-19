@@ -14,7 +14,12 @@ import dataclasses
 import functools
 from typing import TYPE_CHECKING
 
-from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
+from vllm.parser.engine.events import EventType
+from vllm.parser.engine.parser_engine_config import (
+    ParserEngineConfig,
+    ParserState,
+    Transition,
+)
 from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
 
 if TYPE_CHECKING:
@@ -33,9 +38,20 @@ def qwen4_config(thinking: bool) -> ParserEngineConfig:
         name=Qwen4Parser.CONFIG_NAME,
         turn_boundary_tokens=Qwen4Parser.TURN_BOUNDARIES,
     )
-    # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
+    # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block,
+    # and end calls on `</tool_call>` (or the next `<tool_call>`) instead of
+    # `</function>` so literal `</function>` inside parameter values stays text.
     transitions = dict(config.transitions)
     del transitions[(ParserState.CONTENT, "FUNC_PREFIX")]
+    del transitions[(ParserState.TOOL_ARGS, "FUNC_END")]
+    transitions[(ParserState.TOOL_ARGS, "TOOL_END")] = Transition(
+        ParserState.CONTENT,
+        (EventType.TOOL_CALL_END,),
+    )
+    transitions[(ParserState.TOOL_ARGS, "TOOL_START")] = Transition(
+        ParserState.TOOL_PREAMBLE,
+        (EventType.TOOL_CALL_END, EventType.TOOL_CALL_START),
+    )
     return dataclasses.replace(config, transitions=transitions)
 
 
