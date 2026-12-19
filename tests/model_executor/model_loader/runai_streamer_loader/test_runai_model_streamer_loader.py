@@ -249,6 +249,43 @@ def test_runai_invalid_extra_config_leaves_environ_untouched():
         assert "RUNAI_STREAMER_CONCURRENCY" not in os.environ
 
 
+class _TwoParamModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.a = torch.nn.Parameter(torch.zeros(1))
+        self.b = torch.nn.Parameter(torch.zeros(1))
+
+    def load_weights(self, weights):
+        params = dict(self.named_parameters())
+        loaded = set()
+        for name, tensor in weights:
+            params[name].data.copy_(tensor)
+            loaded.add(name)
+        return loaded
+
+
+@pytest.mark.parametrize(
+    "checkpoint, quantization, raises",
+    [
+        (["a", "b"], None, False),
+        (["a"], None, True),
+        # Quantized models keep the opt-in behavior of DefaultModelLoader.
+        (["a"], "fp8", False),
+    ],
+    ids=["complete", "missing", "missing_quantized"],
+)
+def test_runai_load_weights_rejects_missing_weights(checkpoint, quantization, raises):
+    loader = _runai_loader({})
+    weights = [(name, torch.ones(1)) for name in checkpoint]
+    model_config = types.SimpleNamespace(quantization=quantization)
+    with patch.object(loader, "get_all_weights", return_value=iter(weights)):
+        if raises:
+            with pytest.raises(ValueError, match="not initialized from checkpoint"):
+                loader.load_weights(_TwoParamModel(), model_config)
+        else:
+            loader.load_weights(_TwoParamModel(), model_config)
+
+
 @pytest.mark.parametrize(
     "model_config,expected_source",
     [
