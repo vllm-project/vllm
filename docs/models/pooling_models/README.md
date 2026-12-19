@@ -190,7 +190,9 @@ Our online Server provides endpoints that correspond to the offline APIs:
 
 Completion-style input batches to `/v1/embeddings`, `/pooling`, and
 `/classify` are limited to 1,024 items by default. The same limit applies to
-each input list in scoring and reranking requests. Split larger batches
+batched chat conversations in `/v1/embeddings`, to the `texts`, `images`, and
+`inputs` lists in `/v2/embed`, and to each input list in scoring and reranking
+requests. Split larger batches
 across requests or set `VLLM_MAX_COMPLETION_PROMPTS` when starting the server
 to use a different limit. IO processor plugins define and validate their
 own `data` payloads.
