@@ -3121,6 +3121,8 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
+    "Qwen4ExpForConditionalGeneration": NextTokenStrategy,
+    "Qwen4MoeForConditionalGeneration": NextTokenStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
     "NemotronForDecision": NemotronDecisionStrategy,
 }
