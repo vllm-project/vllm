@@ -229,6 +229,9 @@ class WorkerLoRAManager:
         if mapping is not None:
             self._adapter_manager.set_adapter_mapping(mapping)
 
+    def set_adapter_mapping_from_requests(self, *args, **kwargs) -> None:
+        self._adapter_manager.set_adapter_mapping_from_requests(*args, **kwargs)
+
     def supports_tower_connector_lora(self) -> bool:
         return (
             self._adapter_manager.supports_mm

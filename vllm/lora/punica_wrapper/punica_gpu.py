@@ -8,6 +8,7 @@ https://arxiv.org/abs/2310.18547
 
 from typing import Any, final
 
+import numpy as np
 import torch
 
 from vllm.lora.layers import LoRAMapping
@@ -17,6 +18,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import async_tensor_h2d
 
 if HAS_TRITON:
     from vllm.lora.ops.triton_ops import (
@@ -94,6 +96,49 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             # Prepare cuda kernel metadata tensors
             self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
             self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+
+    def update_metadata_from_requests(
+        self,
+        req_lora_indices: np.ndarray,
+        query_start_loc: torch.Tensor,
+        num_tokens: int,
+        cu_num_logits: torch.Tensor,
+        num_logits: int,
+        vocab_size: int,
+    ) -> None:
+        num_reqs = len(req_lora_indices)
+        lora_ids = np.unique(req_lora_indices)
+        req_lora_indices_gpu = async_tensor_h2d(
+            req_lora_indices, dtype=torch.long, device=self.device
+        )
+
+        def lora_indices_by_row(cu_num_rows: torch.Tensor, num_rows: int):
+            rows = torch.arange(num_rows, dtype=cu_num_rows.dtype, device=self.device)
+            reqs = torch.searchsorted(cu_num_rows[1 : num_reqs + 1], rows, right=True)
+            return req_lora_indices_gpu[reqs]
+
+        token_lora_indices = lora_indices_by_row(query_start_loc, num_tokens)
+        sampler_indices = lora_indices_by_row(cu_num_logits, num_logits)
+        sampler_indices_padded = torch.where(
+            sampler_indices == -1, self.max_loras, sampler_indices
+        )
+        self.is_prefill = True
+        self._token_lora_indices[:num_tokens].copy_(token_lora_indices)
+        self._embeddings_indices[:num_tokens].copy_(
+            token_lora_indices.clamp(min=0) * vocab_size
+        )
+        self._sampler_indices[:num_logits].copy_(sampler_indices)
+        self._sampler_indices_padded[:num_logits].copy_(
+            torch.arange(num_logits, device=self.device)
+            + sampler_indices_padded * num_logits
+        )
+        self.indices_len[:] = [num_tokens, num_logits, num_logits, num_tokens]
+        self.token_mapping_meta.prepare_tensors_with_lora_ids(
+            token_lora_indices, lora_ids
+        )
+        self.prompt_mapping_meta.prepare_tensors_with_lora_ids(
+            sampler_indices, lora_ids
+        )
 
     def add_shrink(
         self,
