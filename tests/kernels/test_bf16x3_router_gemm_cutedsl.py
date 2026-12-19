@@ -146,6 +146,24 @@ def test_sm90_bf16x3_router_gemm_partial_tiles(num_tokens, hidden_size, num_expe
     torch.testing.assert_close(out.double(), ref, rtol=0, atol=1e-5)
 
 
+@pytest.mark.parametrize("num_tokens", [160, 224, 352])
+def test_sm90_muse_router_cached_suffix(num_tokens):
+    """Changing the token tile must preserve router logits for the same suffix."""
+    _requires_sm90_cutedsl()
+    from vllm.model_executor.layers.fused_moe.router import (
+        bf16x3_router_gemm_sm90 as sm90,
+    )
+
+    sms = current_platform.num_compute_units(torch.accelerator.current_device_index())
+    if sm90._pick_config(num_tokens, 8192, 256, sms)[3] != 8:
+        pytest.skip("This device does not use eight-way split-K for this batch")
+
+    x, w = _sm90_inputs(num_tokens, 8192, 256)
+    full = sm90.bf16x3_router_gemm(x, w)
+    cached = sm90.bf16x3_router_gemm(x[-32:], w)
+    torch.testing.assert_close(cached, full[-32:], rtol=0, atol=0)
+
+
 def test_sm90_bf16x3_weight_split_is_exact():
     """One-hot activations select single weights, so the three bf16 terms of
     each weight must sum back to it bit for bit."""
