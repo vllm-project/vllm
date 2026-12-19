@@ -437,3 +437,59 @@ def test_silu_mul_fp8_quant_deep_gemm(
                     y_s[e, :nt],
                     ref_y_s[e, :nt],
                 )
+
+
+@pytest.mark.parametrize("H", [64, 192])
+def test_silu_mul_fp8_quant_deep_gemm_triton_partial_group(H: int):
+    """Verify the Triton fallback kernel handles H not divisible by GROUP_SIZE=128
+    without OOB expert indexing (e = pid // G) or out-of-range tail loads/stores."""
+    set_random_seed(0)
+    E, T, group_size = 2, 4, 128
+    G = cdiv(H, group_size)
+    y = torch.randn((E, T, 2 * H), dtype=torch.bfloat16, device=DEVICE)
+    tokens_per_expert = torch.tensor([T, T], dtype=torch.int32, device=DEVICE)
+    y_q = torch.empty((E, T, H), dtype=fp8_dtype, device=DEVICE)
+    ys_shape, ys_strides, ys_dtype = scales_shape_stride_dtype(
+        E, T, G, DeepGemmQuantScaleFMT.FLOAT32
+    )
+    y_s = torch.empty_strided(ys_shape, ys_strides, dtype=ys_dtype, device=DEVICE)
+    y_s.zero_()
+
+    fp8_min, fp8_max = get_fp8_min_max()
+    _silu_mul_fp8_quant_deep_gemm[(E * G,)](
+        y,
+        y_q,
+        y_s,
+        tokens_per_expert,
+        H,
+        group_size,
+        *y.stride(),
+        *y_q.stride(),
+        *y_s.stride(),
+        tokens_per_expert.stride()[0],
+        1e-10,
+        fp8_min,
+        fp8_max,
+        False,
+        False,
+        None,
+        BLOCK=group_size,
+        NUM_STAGES=4,
+        num_warps=1,
+    )
+
+    gate = y[..., :H].float()
+    up = y[..., H:].float()
+    act = (gate * torch.sigmoid(gate)) * up
+    pad = G * group_size - H
+    act_padded = torch.nn.functional.pad(act, (0, pad))
+    act_grp = act_padded.view(E, T, G, group_size)
+    ref_s = act_grp.abs().amax(dim=-1).clamp(min=1e-10) * (1.0 / fp8_max)
+    ref_q = (
+        (act_grp / ref_s.unsqueeze(-1))
+        .clamp(fp8_min, fp8_max)
+        .view(E, T, G * group_size)[..., :H]
+        .to(fp8_dtype)
+    )
+    torch.testing.assert_close(y_s, ref_s, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(y_q.float(), ref_q.float(), rtol=0.15, atol=1e-2)
