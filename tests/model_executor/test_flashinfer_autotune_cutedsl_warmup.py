@@ -103,7 +103,7 @@ def replay(monkeypatch):
             (fi_utils, "flashinfer_get_hybrid_num_tokens_buckets", lambda _: buckets),
             (fi_utils, "flashinfer_map_to_hybrid_bucket_uncapped", map_bucket),
             (warmup, "resolve_rank_flashinfer_autotune_file", lambda _: cache_path),
-            (warmup, "_flashinfer_autotune_skip_ops", lambda _: None),
+            (warmup, "flashinfer_autotune_skip_ops", lambda _: None),
             (warmup, "replayssm_autotune_warmup", lambda _: None),
             (warmup, "_autotune_kimi_k3_kda_qkvg", lambda _: None),
             (
