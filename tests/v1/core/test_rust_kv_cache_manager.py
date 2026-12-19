@@ -4729,3 +4729,76 @@ def test_rust_auto_mode_falls_back_when_extension_missing(monkeypatch):
             scheduler_block_size=16,
             hash_block_size=16,
         )
+
+
+@pytest.mark.cpu_test
+def test_rust_import_succeeds_when_native_extension_missing():
+    """Importing rust_kv_cache_manager must not fail at class-definition time
+    when vllm._rust_kv_cache is absent (e.g. None | None annotation evaluation)."""
+    import subprocess
+    import sys
+
+    code = """
+import sys
+from importlib.abc import MetaPathFinder
+
+class _BlockRustExt(MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "vllm._rust_kv_cache":
+            raise ModuleNotFoundError("blocked vllm._rust_kv_cache for test")
+        return None
+
+sys.meta_path.insert(0, _BlockRustExt())
+
+import torch
+from tests.v1.core.utils import new_kv_cache_group
+from vllm.v1.core import rust_kv_cache_manager as rkvm
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+
+assert rkvm._RUST_IMPORT_ERROR is not None
+assert rkvm._NativeKVCacheManagerCore is None
+
+cfg = KVCacheConfig(
+    num_blocks=32,
+    kv_cache_tensors=[],
+    kv_cache_groups=[
+        new_kv_cache_group(
+            ["layer"],
+            AttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float16,
+            ),
+        )
+    ],
+)
+assert rkvm.RustKVCacheManager.is_supported(cfg) is False
+mgr = rkvm.create_rust_kv_cache_manager(
+    kv_cache_config=cfg,
+    max_model_len=256,
+    scheduler_block_size=16,
+    hash_block_size=16,
+)
+assert type(mgr) is KVCacheManager
+
+try:
+    rkvm.RustKVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=256,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+except ImportError as exc:
+    assert "vllm._rust_kv_cache" in str(exc)
+else:
+    raise AssertionError("Expected ImportError when Rust extension is missing")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

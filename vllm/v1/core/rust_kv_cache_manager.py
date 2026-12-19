@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Python orchestration for the self-contained Rust KV cache engine."""
 
+from __future__ import annotations
+
 from array import array
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -161,7 +163,7 @@ def _select_groups(
     return selected
 
 
-def _unpack_to_arrays(raw: bytes, lens: Sequence[int]) -> "tuple[array[int], ...]":
+def _unpack_to_arrays(raw: bytes, lens: Sequence[int]) -> tuple[array[int], ...]:
     if len(lens) == 1:
         arr: array[int] = array("i")
         if raw:
@@ -209,7 +211,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         cls,
         groups: tuple[list[int], ...],
         block_lookup: Sequence[KVCacheBlock] | None = None,
-    ) -> "KVCacheBlockIds":
+    ) -> KVCacheBlockIds:
         inst = cls.__new__(cls)
         inst._num_groups = len(groups)
         inst._groups = groups
@@ -277,7 +279,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         *,
         group_ids: Sequence[int] | None = None,
         packed: Literal[True],
-    ) -> "tuple[array[int], ...]": ...
+    ) -> tuple[array[int], ...]: ...
 
     @overload
     def get_block_ids(
@@ -286,7 +288,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         *,
         group_ids: Sequence[int] | None = None,
         packed: Literal[True],
-    ) -> "tuple[array[int], ...] | None": ...
+    ) -> tuple[array[int], ...] | None: ...
 
     def get_block_ids(
         self,
@@ -294,7 +296,7 @@ class KVCacheBlockIds(KVCacheBlocks):
         *,
         group_ids: Sequence[int] | None = None,
         packed: bool = False,
-    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
+    ) -> tuple[list[int], ...] | tuple[array[int], ...] | None:
         if allow_none and self._is_empty:
             return None
         selected = _select_groups(self._groups, group_ids, allow_none)
@@ -330,7 +332,7 @@ class KVCacheBlockIds(KVCacheBlocks):
 class _ReqToBlocksProxy:
     """Lazy mapping proxy exposing a group's per-request block table."""
 
-    def __init__(self, manager: "RustKVCacheManager", group_id: int) -> None:
+    def __init__(self, manager: RustKVCacheManager, group_id: int) -> None:
         self._manager = manager
         self._group_id = group_id
 
@@ -370,7 +372,7 @@ class _ReqToBlocksProxy:
 class _NumCachedBlockProxy:
     """Lazy mapping proxy exposing a group's per-request cached block counts."""
 
-    def __init__(self, manager: "RustKVCacheManager", group_id: int) -> None:
+    def __init__(self, manager: RustKVCacheManager, group_id: int) -> None:
         self._manager = manager
         self._group_id = group_id
 
@@ -396,7 +398,7 @@ class _NumCachedBlockProxy:
 
 
 class _PendingCowCopiesProxy:
-    def __init__(self, manager: "RustKVCacheManager") -> None:
+    def __init__(self, manager: RustKVCacheManager) -> None:
         self._manager = manager
 
     def append(self, pair: tuple[KVCacheBlock, KVCacheBlock]) -> None:
@@ -405,7 +407,7 @@ class _PendingCowCopiesProxy:
 
 
 class _FreeBlockQueueProxy:
-    def __init__(self, manager: "RustKVCacheManager") -> None:
+    def __init__(self, manager: RustKVCacheManager) -> None:
         self._manager = manager
 
     @property
@@ -457,7 +459,7 @@ class _SecondaryBlockHashesProxy:
 def _init_group_descriptor(
     self: Any,
     *,
-    manager: "RustKVCacheManager",
+    manager: RustKVCacheManager,
     group: KVCacheGroup,
     group_id: int,
     effective_block_size: int,
@@ -571,7 +573,7 @@ class _LazyBlockList(Sequence[KVCacheBlock]):
 class _CoordinatorFacade:
     def __init__(
         self,
-        manager: "RustKVCacheManager",
+        manager: RustKVCacheManager,
         kv_cache_groups: Sequence[KVCacheGroup],
         effective_block_sizes: Sequence[int],
         group_dcp_world_sizes: Sequence[int],
@@ -675,7 +677,7 @@ class _CoordinatorFacade:
 class _BlockPoolFacade:
     def __init__(
         self,
-        manager: "RustKVCacheManager",
+        manager: RustKVCacheManager,
         num_gpu_blocks: int,
         hash_block_size: int,
         num_hash_lookahead_tokens: int,
@@ -974,7 +976,7 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         *,
         group_ids: Sequence[int] | None = None,
         packed: Literal[True],
-    ) -> "tuple[array[int], ...]": ...
+    ) -> tuple[array[int], ...]: ...
 
     @overload
     def get_block_ids(
@@ -983,7 +985,7 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         *,
         group_ids: Sequence[int] | None = None,
         packed: Literal[True],
-    ) -> "tuple[array[int], ...] | None": ...
+    ) -> tuple[array[int], ...] | None: ...
 
     def get_block_ids(
         self,
@@ -991,7 +993,7 @@ class _NativeKVCacheBlocks(KVCacheBlockIds):
         *,
         group_ids: Sequence[int] | None = None,
         packed: bool = False,
-    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
+    ) -> tuple[list[int], ...] | tuple[array[int], ...] | None:
         if allow_none and self._view.is_empty():
             return None
         if packed:
@@ -1124,7 +1126,7 @@ class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
         *,
         group_ids: Sequence[int] | None = None,
         packed: Literal[True],
-    ) -> "tuple[array[int], ...]": ...
+    ) -> tuple[array[int], ...]: ...
 
     @overload
     def get_block_ids(
@@ -1133,7 +1135,7 @@ class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
         *,
         group_ids: Sequence[int] | None = None,
         packed: Literal[True],
-    ) -> "tuple[array[int], ...] | None": ...
+    ) -> tuple[array[int], ...] | None: ...
 
     def get_block_ids(
         self,
@@ -1141,7 +1143,7 @@ class _LiveRequestKVCacheBlocks(KVCacheBlockIds):
         *,
         group_ids: Sequence[int] | None = None,
         packed: bool = False,
-    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
+    ) -> tuple[list[int], ...] | tuple[array[int], ...] | None:
         if packed:
             raw, lens = self._core.export_request_blocks(self._request_id)
             if allow_none and not raw:
@@ -1321,6 +1323,7 @@ class RustKVCacheManager:
             enable_partial_hash_hits,
             kv_cache_config.prefix_cache_retention_interval,
         )
+        logger.info_once("Using Rust KV cache manager.")
 
     @staticmethod
     def _build_group_configs(
