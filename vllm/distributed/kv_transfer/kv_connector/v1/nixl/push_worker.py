@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vllm.distributed import nixl_utils
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
@@ -662,6 +663,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             with self._sending_transfers_lock:
                 self._sending_transfers[req_id].extend(handles)
 
+    def _can_retry_write(self, request_id: str) -> bool:
+        deadline = self._reqs_to_send.get(request_id)
+        return (
+            not self._push_writer_stop.is_set()
+            and deadline is not None
+            and time.perf_counter() < deadline
+        )
+
     def _xfer_blocks(
         self,
         remote_rank: int,
@@ -672,11 +681,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         remote_request_id: str,
         stage: _RemoteStage,
     ) -> int | None:
-        """Post a WRITE point-to-point xfer request.
-
-        Returns the in-flight transfer handle (so the caller can track all of
-        a request's handles atomically), or `None` if nothing was submitted.
-        """
+        """Post one rank's WRITE and return any handle that still needs tracking."""
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(dst_engine_id)
         # The notif D receives when the WRITE completes, with the request's KV
@@ -723,14 +728,28 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         handle = None
         try:
-            handle = self.nixl_wrapper.make_prepped_xfer(
-                "WRITE",
-                stage.local_descs.handle,
-                local_block_descs_ids,
-                stage.xfer_side_handles[remote_rank],
-                remote_block_descs_ids,
-                notif_msg=notif_id,
-            )
+            # transfer() can raise after posting data, so retry only preparation.
+            for retry in (False, True):
+                try:
+                    handle = self.nixl_wrapper.make_prepped_xfer(
+                        "WRITE",
+                        stage.local_descs.handle,
+                        local_block_descs_ids,
+                        stage.xfer_side_handles[remote_rank],
+                        remote_block_descs_ids,
+                        notif_msg=notif_id,
+                    )
+                    break
+                except Exception as e:
+                    if (
+                        retry
+                        or nixl_utils.nixlBackendError is None
+                        or not isinstance(e, nixl_utils.nixlBackendError)
+                        or not self._can_retry_write(request_id)
+                    ):
+                        raise
+            if retry and not self._can_retry_write(request_id):
+                raise RuntimeError("Lease expired or writer stopped during WRITE retry")
             self.nixl_wrapper.transfer(handle)
             # Caller tracks the handle (atomically with the request's other
             # writes) so P can free blocks once all of them are done.
@@ -739,15 +758,11 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._log_failure(
                 failure_type="transfer_setup_failed",
                 req_id=request_id,
-                msg="Push WRITE submission failed; releasing handle",
+                msg="Push WRITE submission failed",
                 error=e,
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
             )
-            # On the P side this WRITE failure is purely outbound; we
-            # don't have a ``_recving_metadata`` entry to invalidate, so
-            # we just release the handle and let the engine reschedule
-            # via the lease / watchdog.
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
             if not self._handle_failed_transfer(request_id, handle):
