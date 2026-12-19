@@ -9,6 +9,7 @@ import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any
+from urllib.parse import urlparse
 
 from vllm.tracing.utils import TRACE_HEADERS, LoadingSpanAttributes
 
@@ -91,7 +92,21 @@ def init_otel_tracer(
 def get_span_exporter(endpoint):
     protocol = os.environ.get(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "grpc")
     if protocol == "grpc":
-        exporter = OTLPGrpcExporter(endpoint=endpoint, insecure=True)
+        # Let the SDK resolve TLS from the endpoint scheme and the standard
+        # OTEL_EXPORTER_OTLP_[TRACES_]INSECURE variables. Keep the previous
+        # plaintext default only for scheme-less endpoints with no explicit
+        # setting, so existing "host:port" deployments do not silently switch
+        # to TLS.
+        insecure = None
+        if urlparse(endpoint).scheme not in ("http", "https", "grpcs") and not any(
+            k in os.environ
+            for k in (
+                "OTEL_EXPORTER_OTLP_TRACES_INSECURE",
+                "OTEL_EXPORTER_OTLP_INSECURE",
+            )
+        ):
+            insecure = True
+        exporter = OTLPGrpcExporter(endpoint=endpoint, insecure=insecure)
     elif protocol == "http/protobuf":
         exporter = OTLPHttpExporter(endpoint=endpoint)
     else:
