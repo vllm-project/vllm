@@ -349,17 +349,46 @@ def create_composite_attention_backend(
         # Forward the optional workspace protocol so that a wrapped builder
         # which allocates one (FlashInfer) still joins the runner's cross-group
         # sharing instead of allocating a second buffer behind the composite.
+        def _get_workspace_buffer_size(self) -> int:
+            return max(
+                (
+                    builder._get_workspace_buffer_size()
+                    for builder in self._builders
+                    if hasattr(builder, "_get_workspace_buffer_size")
+                ),
+                default=0,
+            )
+
         def _get_workspace_buffer(self):
-            for builder in self._builders:
-                if hasattr(builder, "_get_workspace_buffer"):
-                    workspace = builder._get_workspace_buffer()
-                    # The runner only calls the getter for the group that
-                    # provides the buffer, so hand it to the sibling here.
-                    self.set_workspace_buffer(workspace)
-                    return workspace
+            builders = sorted(
+                (
+                    builder
+                    for builder in self._builders
+                    if hasattr(builder, "_get_workspace_buffer")
+                ),
+                key=lambda builder: (
+                    -(
+                        builder._get_workspace_buffer_size()
+                        if hasattr(builder, "_get_workspace_buffer_size")
+                        else 0
+                    )
+                ),
+            )
+            for builder in builders:
+                workspace = builder._get_workspace_buffer()
+                # A sub-builder may have no buffer to offer (e.g. an image-mask
+                # general builder); keep looking for the larger sibling.
+                if workspace is None:
+                    continue
+                # The runner only calls the getter for the group that provides
+                # the buffer, so hand it to the sibling here.
+                self.set_workspace_buffer(workspace)
+                return workspace
             return None
 
         def set_workspace_buffer(self, workspace_buffer):
+            if workspace_buffer is None:
+                return
             for builder in self._builders:
                 if hasattr(builder, "set_workspace_buffer"):
                     builder.set_workspace_buffer(workspace_buffer)

@@ -304,7 +304,6 @@ def init_attn_backend(
         kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
 
     # Phase 3: create metadata builders and determine cudagraph support.
-    attn_backend_workspace: torch.Tensor | None = None
     for kv_cache_group_id, groups in enumerate(attn_groups):
         kernel_block_size: int | None = None
         if kv_cache_group_id < len(kernel_block_sizes):
@@ -326,15 +325,48 @@ def init_attn_backend(
                     else get_num_ubatches(vllm_config.parallel_config)
                 ),
             )
-            # The microbatches' builders share the workspace: they all issue
-            # attention on the one compute stream the threads hand off, so the
-            # buffer is written serially, as it already is across steps.
-            for builder in group.metadata_builders:
-                if attn_backend_workspace is None:
-                    if hasattr(builder, "_get_workspace_buffer"):
-                        attn_backend_workspace = builder._get_workspace_buffer()
-                elif hasattr(builder, "set_workspace_buffer"):
-                    builder.set_workspace_buffer(attn_backend_workspace)
+
+    # The microbatches' builders share the workspace: they all issue attention
+    # on the one compute stream the threads hand off, so the buffer is written
+    # serially, as it already is across steps. Groups may need different
+    # capacities (heterogeneous query-head counts or head sizes), so let the
+    # largest provider allocate and have every other builder adopt its buffer;
+    # handing a group the first group's smaller buffer makes plan() exceed
+    # capacity. Ties keep group order, and a provider with nothing to offer is
+    # skipped for the next one.
+    all_builders: list[Any] = [
+        builder
+        for groups in attn_groups
+        for group in groups
+        for builder in group.metadata_builders
+    ]
+    providers: list[Any] = sorted(
+        (
+            builder
+            for builder in all_builders
+            if hasattr(builder, "_get_workspace_buffer")
+        ),
+        key=lambda builder: (
+            -(
+                builder._get_workspace_buffer_size()
+                if hasattr(builder, "_get_workspace_buffer_size")
+                else 0
+            )
+        ),
+    )
+    attn_backend_workspace: torch.Tensor | None = None
+    workspace_owner = None
+    for provider in providers:
+        attn_backend_workspace = provider._get_workspace_buffer()
+        if attn_backend_workspace is not None:
+            workspace_owner = provider
+            break
+    if attn_backend_workspace is not None:
+        for builder in all_builders:
+            if builder is not workspace_owner and hasattr(
+                builder, "set_workspace_buffer"
+            ):
+                builder.set_workspace_buffer(attn_backend_workspace)
     attn_cg_support_info = get_attn_cg_support(attn_groups, vllm_config)
     return attn_groups, attn_cg_support_info, kernel_block_sizes
 

@@ -1549,32 +1549,43 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
         # Longer requests are split off as prefills.
         return max_decode_query_len(vllm_config)
 
+    def _get_workspace_buffer_size(self) -> int:
+        if envs.VLLM_BATCH_INVARIANT:
+            return FLASHINFER_WORKSPACE_BUFFER_SIZE_BATCH_INVARIANT
+        # FlashInfer prefill temp buffers (batch_prefill_tmp_v, ...) scale with
+        # the prefill chunk and query-head footprint, NOT context length. The
+        # fixed ~394 MiB default is too small for wide-head models at the
+        # default 8192-token chunk on some archs (e.g. sm_120), where FlashInfer
+        # hard-errors instead of growing. Size to the batch's head footprint;
+        # never shrink below the configured default.
+        est = (
+            self.max_num_batched_tokens
+            * self.num_qo_heads
+            * self.head_dim
+            * FLASHINFER_PREFILL_WORKSPACE_BYTES_PER_ELEM
+        )
+        return max(envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE, est)
+
     def _get_workspace_buffer(self):
         if self._workspace_buffer is None:
-            buffer_size = envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE
-            if envs.VLLM_BATCH_INVARIANT:
-                buffer_size = FLASHINFER_WORKSPACE_BUFFER_SIZE_BATCH_INVARIANT
-            else:
-                # FlashInfer prefill temp buffers (batch_prefill_tmp_v, ...)
-                # scale with the prefill chunk and query-head footprint, NOT
-                # context length. The fixed ~394 MiB default is too small for
-                # wide-head models at the default 8192-token chunk on some
-                # archs (e.g. sm_120), where FlashInfer hard-errors instead of
-                # growing. Size to the batch's head footprint; never shrink
-                # below the configured default.
-                est = (
-                    self.max_num_batched_tokens
-                    * self.num_qo_heads
-                    * self.head_dim
-                    * FLASHINFER_PREFILL_WORKSPACE_BYTES_PER_ELEM
-                )
-                buffer_size = max(buffer_size, est)
             self._workspace_buffer = torch.zeros(
-                buffer_size, dtype=torch.uint8, device=self.device
+                self._get_workspace_buffer_size(),
+                dtype=torch.uint8,
+                device=self.device,
             )
         return self._workspace_buffer
 
     def set_workspace_buffer(self, workspace_buffer: torch.Tensor):
+        required_size = self._get_workspace_buffer_size()
+        if workspace_buffer.nbytes < required_size:
+            raise ValueError(
+                "FlashInfer workspace buffer is too small: "
+                f"workspace_buffer.nbytes={workspace_buffer.nbytes} < "
+                f"required_size={required_size} "
+                f"(num_qo_heads={self.num_qo_heads}, "
+                f"head_dim={self.head_dim}, "
+                f"max_num_batched_tokens={self.max_num_batched_tokens})"
+            )
         self._workspace_buffer = workspace_buffer
 
     @staticmethod

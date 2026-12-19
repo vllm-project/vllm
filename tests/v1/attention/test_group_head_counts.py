@@ -462,3 +462,237 @@ def test_flashinfer_cudagraph_support_ignores_model_heads(monkeypatch, spec_kv_h
     )
     support = backend.FlashInferMetadataBuilder.get_cudagraph_support(config, spec)
     assert support == backend.AttentionCGSupport.UNIFORM_BATCH
+
+
+def _init_flashinfer_groups(monkeypatch, chunk, specs, layers, device):
+    import vllm.v1.attention.backends.utils as backend_utils
+    from tests.v1.core.utils import full_layer
+    from vllm.config import (
+        ModelConfig,
+        SchedulerConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
+    from vllm.v1.worker.gpu import attn_utils
+
+    cfg = VllmConfig(
+        model_config=ModelConfig(max_model_len=8192),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=chunk,
+            max_num_seqs=64,
+            max_model_len=8192,
+            is_encoder_decoder=False,
+        ),
+    )
+
+    def lookup(_cfg, _ty, names=None):
+        return dict(layers) if names is None else {n: layers[n] for n in names}
+
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lookup)
+    monkeypatch.setattr(backend_utils, "get_layers_from_vllm_config", lookup)
+    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _c: {})
+    monkeypatch.setattr(
+        attn_utils,
+        "get_kv_sharing_fast_prefill_eligible_layers",
+        lambda *a, **kw: set(),
+    )
+    cfg.compilation_config.static_forward_context.update(layers)
+    kv_cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({k: full_layer(v) for k, v in specs.items()})
+        ],
+    )
+    with set_current_vllm_config(cfg):
+        attn_groups, _, _ = attn_utils.init_attn_backend(kv_cfg, cfg, device)
+    return attn_groups
+
+
+def _assert_shared_workspace(attn_groups, expected_bytes: int):
+    leaves = [
+        leaf
+        for groups in attn_groups
+        for g in groups
+        for b in g.metadata_builders
+        for leaf in (
+            (b.general_builder, b.causal_builder)
+            if hasattr(b, "general_builder")
+            else (b,)
+        )
+    ]
+    ptrs = {
+        b._workspace_buffer.data_ptr(): b._workspace_buffer
+        for b in leaves
+        if getattr(b, "_workspace_buffer", None) is not None
+    }
+    assert len(ptrs) == 1
+    (shared,) = ptrs.values()
+    assert shared.nbytes == expected_bytes
+    for b in leaves:
+        ws = b._get_workspace_buffer()
+        assert ws is not None and ws.data_ptr() == shared.data_ptr()
+
+
+@pytest.mark.parametrize("chunk", [4096, 8192])
+def test_flashinfer_shared_workspace_uses_largest_group(monkeypatch, chunk):
+    pytest.importorskip("flashinfer")
+    from tests.v1.core.utils import new_kv_cache_spec
+    from vllm import envs
+    from vllm.v1.attention.backends.composite import (
+        MMPrefixAttentionRouting,
+        create_composite_attention_backend,
+    )
+    from vllm.v1.attention.backends.flashinfer import (
+        FLASHINFER_PREFILL_WORKSPACE_BYTES_PER_ELEM,
+        FlashInferBackend,
+        FlashInferImpl,
+    )
+
+    def spec(d):
+        return new_kv_cache_spec(
+            block_size=16, num_kv_heads=8, head_size=d, dtype=torch.bfloat16
+        )
+
+    class _Impl(FlashInferImpl):
+        def __init__(self, heads: int) -> None:
+            self.num_heads = heads
+            self.head_size = 128
+            self.scale = 128**-0.5
+            self.sliding_window = None
+            self.sinks = None
+
+    def fi_layer(heads, backend):
+        return SimpleNamespace(
+            num_heads=heads,
+            impl=_Impl(heads),
+            kv_sharing_target_layer_name=None,
+            sliding_window=None,
+            mm_prefix_clamp_sliding_window=False,
+            get_attn_backend=lambda: backend,
+        )
+
+    def expected(h, d):
+        return max(
+            envs.VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE,
+            chunk * h * d * FLASHINFER_PREFILL_WORKSPACE_BYTES_PER_ELEM,
+        )
+
+    device = torch.device(
+        "cuda" if chunk >= 8192 and torch.cuda.is_available() else "cpu"
+    )
+    for heads in ((64, 96), (96, 64)):
+        attn_groups = _init_flashinfer_groups(
+            monkeypatch,
+            chunk,
+            {f"layers.{i}": spec(128) for i in range(2)},
+            {f"layers.{i}": fi_layer(heads[i], FlashInferBackend) for i in range(2)},
+            device,
+        )
+        assert len(attn_groups[0]) == 2
+        _assert_shared_workspace(attn_groups, expected(96, 128))
+
+    if chunk == 4096:
+        general_cls = type("_CompositeGeneralBackend", (FlashInferBackend,), {})
+        composite = create_composite_attention_backend(
+            general_cls,
+            FlashInferBackend,
+            name="CompositeFlashInferTest",
+            backend_name="CompositeFlashInferTest",
+            module=__name__,
+            routing_policy=MMPrefixAttentionRouting,
+        )
+        attn_groups = _init_flashinfer_groups(
+            monkeypatch,
+            chunk,
+            {"g.0": spec(256), "g.1": spec(512)},
+            {"g.0": fi_layer(16, composite), "g.1": fi_layer(16, FlashInferBackend)},
+            torch.device("cpu"),
+        )
+        assert attn_groups[0][0].backend is composite
+        _assert_shared_workspace(attn_groups, expected(16, 512))
+        wide_builder = attn_groups[0][1].metadata_builders[0]
+        with pytest.raises(ValueError, match="too small"):
+            wide_builder.set_workspace_buffer(
+                torch.zeros(expected(16, 512) - 1, dtype=torch.uint8)
+            )
+
+
+@pytest.mark.parametrize(
+    ("general_size", "general_provide", "causal_size", "expected"),
+    [
+        (800, True, 400, 800),
+        (400, True, 800, 800),
+        (800, False, 400, 400),
+        (400, False, 800, 800),
+    ],
+)
+def test_composite_picks_largest_available_workspace(
+    general_size, general_provide, causal_size, expected
+):
+    pytest.importorskip("flashinfer")
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.attention.backends.composite import create_composite_attention_backend
+    from vllm.v1.attention.backends.flashinfer import FlashInferBackend
+
+    def stub_backend(size: int, provide: bool, name: str):
+        def make_builder(*_a):
+            b = SimpleNamespace(
+                _workspace_buffer=None,
+                requires_block_table_width=False,
+                reorder_batch_threshold=None,
+                _get_workspace_buffer_size=lambda: size,
+            )
+
+            def get_buf():
+                if not provide:
+                    return None
+                if b._workspace_buffer is None:
+                    b._workspace_buffer = torch.zeros(size, dtype=torch.uint8)
+                return b._workspace_buffer
+
+            b._get_workspace_buffer = get_buf
+            b.set_workspace_buffer = lambda buf: setattr(b, "_workspace_buffer", buf)
+            return b
+
+        cls = MagicMock(
+            side_effect=make_builder,
+            requires_block_table_width=False,
+            get_cudagraph_support=lambda *_a: AttentionCGSupport.ALWAYS,
+        )
+        return type(
+            name,
+            (FlashInferBackend,),
+            {
+                "get_builder_cls": staticmethod(lambda: cls),
+                "get_name": staticmethod(lambda: name),
+            },
+        )
+
+    routing_cls = MagicMock(
+        capture_variant=0,
+        get_cudagraph_support=lambda *_a: AttentionCGSupport.ALWAYS,
+        variant_uses_mm_prefix=lambda _v: False,
+    )
+    composite = create_composite_attention_backend(
+        stub_backend(general_size, general_provide, "StubGeneralBackend"),
+        stub_backend(causal_size, True, "StubCausalBackend"),
+        name="StubCompositeBackend",
+        backend_name="StubCompositeBackend",
+        module=__name__,
+        routing_policy=routing_cls,
+    )
+    builder = composite.get_builder_cls()(
+        AttentionSpec(
+            block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+        ),
+        ["stub"],
+        MagicMock(),
+        torch.device("cpu"),
+    )
+    ws = builder._get_workspace_buffer()
+    assert ws is not None and ws.nbytes == expected
+    assert builder._get_workspace_buffer_size() == max(general_size, causal_size)
+    assert builder.general_builder._workspace_buffer.data_ptr() == ws.data_ptr()
+    assert builder.causal_builder._workspace_buffer.data_ptr() == ws.data_ptr()
