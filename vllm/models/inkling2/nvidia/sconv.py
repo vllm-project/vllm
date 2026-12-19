@@ -105,7 +105,7 @@ class Inkling2ShortConv(nn.Module):
             4,
         ):
             return linear_k_groups(x.contiguous(), self.weight_proj, x.dtype)
-        if use_sm12x_bf16_ll_gemm(x, self.weight_proj):
+        if use_sm12x_bf16_ll_gemm(x, self.weight_proj, short_conv=True):
             return sm12x_bf16_ll_gemm(x, self.weight_proj)
         return nn.functional.linear(x, self.weight_proj)
 
