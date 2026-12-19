@@ -103,6 +103,16 @@ pub enum Error {
          contain only letters, numbers, '.', '_', or '-'"
     )]
     InvalidProfilePrefix,
+    /// A worker's `stage_weights` failed; the next weight update must stage
+    /// again first.
+    #[error(
+        "stage_weights failed on {failed_workers} worker(s): {first_error}. \
+         Call stage_weights again before the next update."
+    )]
+    StagingFailed {
+        failed_workers: usize,
+        first_error: String,
+    },
     #[error("utility call `{method}` failed (call_id={call_id}): {message}")]
     UtilityCallFailed {
         method: String,
