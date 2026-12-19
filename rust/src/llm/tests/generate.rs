@@ -315,6 +315,86 @@ async fn generate_streams_outputs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_n_gives_each_sample_its_kv_transfer_index() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-kv-index".to_vec(),
+        |dealer, push| {
+            Box::pin(async move {
+                let mut children = Vec::new();
+                for _ in 0..2 {
+                    let add = recv_engine_message(dealer).await;
+                    assert_eq!(add[0].as_ref(), &[0x00]);
+                    let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    let params = (request.sampling_params.as_ref())
+                        .and_then(|params| params.extra_args.as_ref())
+                        .and_then(|extra_args| extra_args.get("kv_transfer_params"))
+                        .cloned();
+                    children.push((request.request_id, params));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                // A KV connector pairs the P and D copies of a sample by this index.
+                for (index, (request_id, params)) in children.iter().enumerate() {
+                    assert!(request_id.starts_with(&format!("{index}_")), "{request_id}");
+                    assert_eq!(
+                        params.as_ref(),
+                        Some(&serde_json::json!({
+                            "transfer_id": "dispatch-1",
+                            "sampling_index": index,
+                        }))
+                    );
+                }
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: children
+                            .iter()
+                            .map(|(request_id, _)| {
+                                request_output(
+                                    request_id,
+                                    vec![1],
+                                    Some(EngineCoreFinishReason::Length),
+                                )
+                            })
+                            .collect(),
+                        finished_requests: Some(
+                            children.iter().map(|(request_id, _)| request_id.clone()).collect(),
+                        ),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc).await;
+    let mut request = sample_generate_request("req-kv-index", 1);
+    request.sampling_params.extra_args = Some(
+        [(
+            "kv_transfer_params".to_string(),
+            serde_json::json!({"transfer_id": "dispatch-1"}),
+        )]
+        .into(),
+    );
+    let streams = llm.generate_n(request, NonZeroU32::new(2).unwrap()).await.unwrap();
+    assert_eq!(streams.len(), 2);
+    for mut stream in streams {
+        let output = stream.next().await.unwrap().unwrap();
+        assert_eq!(output.finish_reason, Some(FinishReason::Length));
+    }
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generate_merges_outputs_by_stream_interval() {
     init_tracing();
     // Each combination resolves to an effective interval of three tokens.
