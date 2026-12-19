@@ -478,16 +478,18 @@ def apply_alibi_to_score(
 @triton.jit
 def load_qq_bias_tile(
     qq_bias_row_ptrs,
+    query_pos,
     seq_offset,
     context_len,
     qq_bias_stride_0,
 ):
-    """Load the qq-bias slice for keys that correspond to query rows."""
+    """Load the qq-bias slice for keys that correspond to query rows; the
+    square bias covers the first `qq_bias_stride_0` query positions only."""
     key_rel_pos = seq_offset - context_len
     is_query_key = key_rel_pos >= 0 and key_rel_pos < qq_bias_stride_0
     return tl.load(
         qq_bias_row_ptrs + key_rel_pos[None, :],
-        mask=is_query_key[None, :],
+        mask=(query_pos < qq_bias_stride_0)[:, None] & is_query_key[None, :],
         other=0.0,
     )
 
