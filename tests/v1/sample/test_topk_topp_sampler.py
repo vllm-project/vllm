@@ -850,6 +850,23 @@ class TestTritonTopkTopp:
         num_kept_ties = kept_ties.sum(dim=-1, keepdim=True)
         assert torch.equal(kept_ties, torch.arange(num_ties) < num_kept_ties)
 
+    def test_half_mass_tied_leaders_with_finite_tail(self):
+        from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 8192
+        source = torch.full((6, vocab), -torch.inf)
+        source[:, [13, 34]] = 0.0
+        source[:5, 70] = -30.0
+        k = torch.tensor([1, 2, 3, vocab, vocab, vocab], dtype=torch.int32)
+        p = torch.tensor([0.5, 0.5, 0.5, 0.5, 0.25, 0.5])
+
+        # A third allowed finite weight makes each leader strictly less than half.
+        expected = torch.zeros_like(source, dtype=torch.bool)
+        expected[:, 13] = True
+        expected[2:4, 34] = True
+        actual = apply_top_k_top_p_triton(source, k, p)
+        assert torch.equal(torch.isfinite(actual), expected)
+
     # Exact selection on every kernel path: the 32 to 256 logit tiers, the
     # histogram path with a shared gather or refinement (large k, huge nuclei,
     # ties at the cut), and the radix last resort (heavy ties).
