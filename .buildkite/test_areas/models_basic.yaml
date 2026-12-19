@@ -92,6 +92,7 @@ steps:
   - tests/models/transformers/test_layer_registry_e2e.py
   - tests/models/test_deepseek_v41_replay_start.py
   - tests/models/test_muse_spark_rocm_loading.py
+  - tests/models/test_muse_spark_router_loading.py
   - tests/models/test_muse_spark_nvidia_shared_rope.py
   - tests/models/test_muse_spark_logits_local.py
   - tests/models/test_muse_spark_rocm_shared_rope.py
@@ -121,6 +122,7 @@ steps:
       tests/models/test_deepseek_v41_pipeline.py
       tests/models/deepseek_v41/nvidia/test_fused_markov.py
       tests/models/test_muse_spark_rocm_loading.py
+      tests/models/test_muse_spark_router_loading.py
       tests/models/test_muse_spark_nvidia_shared_rope.py
       tests/models/test_muse_spark_logits_local.py
       tests/models/test_muse_spark_rocm_shared_rope.py
@@ -166,6 +168,7 @@ steps:
       - tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
       - tests/models/test_dsv41_mono_decode.py
       - tests/models/test_muse_spark_rocm_loading.py
+      - tests/models/test_muse_spark_router_loading.py
       - tests/models/test_muse_spark_nvidia_shared_rope.py
       - tests/models/test_dsv4_mono_decode.py
       - tests/models/test_utils.py
@@ -234,6 +237,7 @@ steps:
         tests/models/test_deepseek_v4_rocm_compressor_gemm_fusion.py
         tests/models/test_dsv41_mono_decode.py
         tests/models/test_muse_spark_rocm_loading.py
+        tests/models/test_muse_spark_router_loading.py
         tests/models/test_muse_spark_nvidia_shared_rope.py
         tests/models/test_muse_spark_logits_local.py
         tests/models/test_muse_spark_rocm_shared_rope.py
