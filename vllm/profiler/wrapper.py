@@ -168,7 +168,8 @@ class WorkerProfiler(ABC):
 
         Returns:
             True if the step was an active profiling step (data recorded),
-            False if the step was a warmup step (data discarded).
+            False if the step was a warmup step (data discarded) or the
+            schedule's active window has ended.
 
         """
         return True
@@ -319,6 +320,7 @@ class TorchProfilerWrapper(WorkerProfiler):
             0,
         )
         self._warmup_steps_remaining = self._initial_warmup_steps_remaining
+        self._active_steps_remaining = profiler_config.active_iterations
         self._version_metadata_added = False
 
     @override
@@ -405,6 +407,7 @@ class TorchProfilerWrapper(WorkerProfiler):
     def _start(self) -> None:
         self.profiler = torch.profiler.profile(**self._profiler_kwargs)
         self._warmup_steps_remaining = self._initial_warmup_steps_remaining
+        self._active_steps_remaining = self.profiler_config.active_iterations
         self._version_metadata_added = False
         self.profiler.start()
         # No-schedule case: Kineto is live immediately. With a schedule this
@@ -440,7 +443,8 @@ class TorchProfilerWrapper(WorkerProfiler):
 
         Returns:
             True if the step was an active profiling step (data recorded),
-            False if the step was a warmup step (data discarded).
+            False if the step was a warmup step (data discarded) or the
+            schedule's active window has ended.
 
         """
         if self._uses_schedule:
@@ -451,6 +455,12 @@ class TorchProfilerWrapper(WorkerProfiler):
             if self._warmup_steps_remaining > 0:
                 self._warmup_steps_remaining -= 1
                 return False
+            if self._active_steps_remaining > 0:
+                self._active_steps_remaining -= 1
+                return True
+            # repeat=1: the schedule has saved its trace and stays at NONE.
+            self.stop()
+            return False
         return True
 
     @property
