@@ -438,3 +438,91 @@ def test_count_warmup_iterations_counts_each_fp8_einsum_shape_once(
     model = SimpleNamespace(modules=lambda: iter(layers))
 
     assert deep_gemm_warmup._count_warmup_iterations(model, 3) == 3
+
+
+@pytest.mark.parametrize("size", [1, 2, 8])
+@pytest.mark.parametrize("n", [0, 3, 615])
+def test_select_warmup_shard_partitions_items(size, n) -> None:
+    items = list(range(n))
+    slices = []
+    for slot in range(size):
+        own = deep_gemm_warmup._select_warmup_shard(items, slot, size, False)
+        rest = deep_gemm_warmup._select_warmup_shard(items, slot, size, True)
+        assert sorted(own + rest) == items
+        slices.append(own)
+    assert sorted(sum(slices, [])) == items
+    if n >= size * size > 1:
+        # Small M values switch tile configs most often, so their slice is smaller.
+        assert len(slices[0]) < len(slices[-1])
+
+
+@pytest.mark.parametrize(
+    ("pp_size", "world_size", "tp_size", "expected"),
+    [(1, 8, 4, "world"), (2, 8, 4, "tp"), (1, 1, 1, None), (2, 2, 1, None)],
+)
+def test_warmup_shard_group_spans_ranks_with_same_layer_shapes(
+    monkeypatch, pp_size, world_size, tp_size, expected
+) -> None:
+    groups = {
+        "world": SimpleNamespace(world_size=world_size),
+        "tp": SimpleNamespace(world_size=tp_size),
+    }
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(deep_gemm_warmup, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(
+        deep_gemm_warmup, "get_pp_group", lambda: SimpleNamespace(world_size=pp_size)
+    )
+    monkeypatch.setattr(deep_gemm_warmup, "get_world_group", lambda: groups["world"])
+    monkeypatch.setattr(deep_gemm_warmup, "get_tp_group", lambda: groups["tp"])
+
+    group = deep_gemm_warmup._get_warmup_shard_group()
+    assert group is (groups[expected] if expected else None)
+
+
+def test_sharded_warmup_compiles_each_m_once_across_ranks(monkeypatch) -> None:
+    """Before the barrier, ranks compile disjoint slices. After it, each rank runs
+    the rest, so its in-process cache holds every kernel before serving."""
+    monkeypatch.setattr(deep_gemm_warmup, "FP8_GEMM_NT_WARMUP_CACHE", set())
+    monkeypatch.setattr(deep_gemm_warmup, "is_global_first_rank", lambda: False)
+    monkeypatch.setattr(
+        deep_gemm_warmup, "get_mk_alignment_for_contiguous_layout", lambda: [128, 128]
+    )
+    monkeypatch.setattr(
+        deep_gemm_warmup,
+        "_get_fp8_gemm_nt_m_values",
+        lambda w, max_tokens: [1, 2, 4, 8],
+    )
+    events: list[int | str] = []
+    monkeypatch.setattr(
+        deep_gemm_warmup, "fp8_gemm_nt", lambda a, b, out: events.append(len(a[0]))
+    )
+    mega_calls: list[int] = []
+    monkeypatch.setattr(
+        deep_gemm_warmup,
+        "deepgemm_fp8_fp4_mega_moe_warmup",
+        lambda *args: mega_calls.append(1),
+    )
+    layers = [_block_fp8_layer(256, 128), _block_fp8_layer(256, 128)]
+    model = SimpleNamespace(modules=lambda: iter(layers))
+
+    compiled: list[int | str] = []
+    for rank in range(4):
+        deep_gemm_warmup.FP8_GEMM_NT_WARMUP_CACHE.clear()
+        events.clear()
+        group = SimpleNamespace(
+            rank_in_group=rank,
+            world_size=4,
+            barrier=lambda: events.append("barrier"),
+        )
+        monkeypatch.setattr(
+            deep_gemm_warmup, "_get_warmup_shard_group", lambda g=group: g
+        )
+        deep_gemm_warmup.deep_gemm_warmup(model, max_tokens=8)
+
+        barrier = events.index("barrier")
+        assert sorted(events[:barrier] + events[barrier + 1 :]) == [1, 2, 4, 8]
+        assert torch.Size((256, 128)) in deep_gemm_warmup.FP8_GEMM_NT_WARMUP_CACHE
+        compiled += events[:barrier]
+
+    assert sorted(compiled) == [1, 2, 4, 8]
+    assert len(mega_calls) == 4
