@@ -1564,6 +1564,9 @@ def test_weight_cache_key_distinguishes_dp_ranks():
     assert key.mismatched_fields(replace(key, engram_dp_shared_memory=True)) == [
         "engram_dp_shared_memory"
     ]
+    assert key.mismatched_fields(replace(key, engram_span_nodes=True)) == [
+        "engram_span_nodes"
+    ]
 
 
 @pytest.mark.parametrize("hf_quant_config", [None, {"quant_algo": "NVFP4"}])

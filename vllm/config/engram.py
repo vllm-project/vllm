@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Literal, Self
 from pydantic import Field, model_validator
 
 from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.config.model import ModelConfig
@@ -40,6 +41,25 @@ def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
     return bool(getattr(model_config.hf_text_config, field, None))
 
 
+def _engram_heads_fill_shards(heads: int, num_shards: int) -> bool:
+    """Whether every shard gets a hash head when DeepSeek V4.1's
+    ParallelEngramEmbedding splits a table's heads into contiguous blocks."""
+    return (num_shards - 1) * cdiv(heads, num_shards) < heads
+
+
+@config
+class EngramAcrossDPConfig:
+    """`EngramConfig.embedding_across_dp` given as an object, which turns it on
+    as `true` does and sets these options."""
+
+    span_nodes: bool = False
+    """Split DeepSeek V4.1's CPU-offloaded tables over all DP ranks, so that DP
+    replicas on different nodes share one copy instead of keeping separate ones.
+    Every step then exchanges the hash ids and the looked-up rows across nodes.
+    Requires `cpu_offload` without `dp_shared_memory`, and a hash head for every
+    TP x DP rank."""
+
+
 @config
 class EngramConfig:
     """Configuration for Engram embedding storage and sharding."""
@@ -53,9 +73,13 @@ class EngramConfig:
     rows on the host instead of allocating the table. Takes precedence over
     cpu_offload."""
 
-    embedding_across_dp: bool = False
-    """Shard embeddings across TP and all DP ranks when enabled.
-    Otherwise, each DP rank has a separate TP-sharded embedding replica."""
+    embedding_across_dp: bool | EngramAcrossDPConfig = False
+    """Shard embeddings across TP and all DP ranks when enabled: `true`, or an
+    object of options such as `{"span_nodes": true}`.
+    Otherwise, each DP rank has a separate TP-sharded embedding replica.
+    For DeepSeek V4.1, the DP sharding spans nodes only for GPU tables at TP=1
+    and, with `span_nodes`, for CPU-offloaded tables; otherwise it stays within
+    a node."""
 
     dp_shared_memory: bool | None = None
     """Share CPU-offloaded embedding weights between co-located
@@ -116,6 +140,11 @@ class EngramConfig:
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
+        if self.span_nodes and not (self.cpu_offload and not self.dp_shared_memory):
+            raise ValueError(
+                "embedding_across_dp.span_nodes requires cpu_offload=True and "
+                "dp_shared_memory=False"
+            )
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
             raise ValueError(
                 "use_thp requires cpu_offload=True and dp_shared_memory=False"
@@ -142,6 +171,12 @@ class EngramConfig:
                 "peer_group_size does not support dp_shared_memory or use_thp"
             )
         return self
+
+    @property
+    def span_nodes(self) -> bool:
+        """Whether `embedding_across_dp` sets `span_nodes`."""
+        across_dp = self.embedding_across_dp
+        return isinstance(across_dp, EngramAcrossDPConfig) and across_dp.span_nodes
 
     def verify_model_config(self, model_config: "ModelConfig | None") -> None:
         """Reject Engram configuration for models without n-gram embeddings."""
@@ -198,6 +233,7 @@ class EngramConfig:
                 self.cpu_offload
                 and not self.use_thp
                 and not self.peer_group_size
+                and not self.span_nodes
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
                 and (
@@ -206,7 +242,11 @@ class EngramConfig:
                 )
             )
 
-    def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:
+    def verify_parallel_config(
+        self,
+        parallel_config: "ParallelConfig",
+        model_config: "ModelConfig | None" = None,
+    ) -> None:
         """Reject unsupported embedding parallel topologies."""
         if self.dp_shared_memory:
             if parallel_config.data_parallel_size <= 1:
@@ -221,6 +261,28 @@ class EngramConfig:
             raise ValueError(
                 "Engram embedding_across_dp is not supported with elastic EP yet."
             )
+        if (
+            self.span_nodes
+            and parallel_config.data_parallel_size > 1
+            and model_config is not None
+            and model_config.architecture == "DeepseekV41ForCausalLM"
+        ):
+            text_config = model_config.hf_text_config
+            heads = (text_config.engram_max_ngram_size - 1) * text_config.engram_n_heads
+            tp = parallel_config.tensor_parallel_size
+            dp = parallel_config.data_parallel_size
+            if not _engram_heads_fill_shards(heads, tp * dp):
+                sizes = [
+                    n
+                    for n in range(1, heads + 1)
+                    if _engram_heads_fill_shards(heads, n)
+                ]
+                raise ValueError(
+                    "embedding_across_dp.span_nodes needs a hash head on every TP x DP "
+                    f"rank, but {heads} Engram heads over TP={tp} x DP={dp} leave "
+                    "some ranks without one; TP x DP must be one of "
+                    + ", ".join(map(str, sizes))
+                )
         if self.disk_offload and parallel_config.enable_elastic_ep:
             raise ValueError("disk_offload is not supported with elastic EP.")
         if self.peer_group_size:

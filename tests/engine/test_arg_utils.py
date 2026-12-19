@@ -170,6 +170,21 @@ def test_engram_config_cli(options):
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        ["--engram-config", '{"embedding_across_dp": {"span_nodes": true}}'],
+        ["--engram-config.embedding_across_dp.span_nodes", "true"],
+    ],
+)
+def test_engram_config_cli_takes_across_dp_options(options):
+    """`embedding_across_dp` also takes an object of options."""
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = EngineArgs.from_cli_args(parser.parse_args(options))
+    assert args.engram_config is not None
+    assert args.engram_config.span_nodes is True
+
+
+@pytest.mark.parametrize(
     "options,provided,dp_shared_memory",
     [
         ([], False, False),

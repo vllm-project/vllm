@@ -1665,7 +1665,9 @@ def get_engram_dp_group() -> GroupCoordinator | None:
     """Return the DP replicas that share one engram embedding table.
 
     None when every replica holds a full (TP-sharded) copy, which is the case
-    for models without engram layers and for replicas that span nodes.
+    for models without engram layers and for replicas that span nodes, unless
+    the tables are split across all DP ranks (GPU tables at TP=1 with
+    `embedding_across_dp`, host tables with its `span_nodes`).
     """
     return _ENGRAM_DP
 
@@ -2297,7 +2299,7 @@ def initialize_model_parallel(
             group_name="etp",
         )
 
-    # Build the node-local DP group used to shard or share an Engram table.
+    # Build the DP group used to shard or share an Engram table.
     global _ENGRAM_DP
     assert _ENGRAM_DP is None, "engram data parallel group is already initialized"
     engram_dp_size = 1
@@ -2322,13 +2324,14 @@ def initialize_model_parallel(
         )
         and not enable_elastic_ep
     ):
-        if (
-            not engram_config.cpu_offload
-            and engram_config.embedding_across_dp
-            and tensor_model_parallel_size == 1
-        ):
+        if engram_config.embedding_across_dp and (
             # GPU tables are read from peers' HBM, so every DP rank must share
             # one NVLink domain (e.g. GB200 NVL72).
+            (not engram_config.cpu_offload and tensor_model_parallel_size == 1)
+            # Host tables exchange hash ids and rows over the group, so it can
+            # span nodes; span_nodes opts in to that traffic.
+            or engram_config.span_nodes
+        ):
             engram_dp_size = data_parallel_size
         else:
             engram_dp_size = _engram_dp_shard_size(

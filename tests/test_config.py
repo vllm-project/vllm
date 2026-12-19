@@ -2739,6 +2739,73 @@ def test_engram_dp_shared_memory_defaults_when_supported(
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "options", [{"cpu_offload": False}, {"dp_shared_memory": True}]
+)
+def test_engram_span_nodes_requires_private_host_tables(options):
+    with pytest.raises(
+        ValueError,
+        match="embedding_across_dp.span_nodes requires cpu_offload=True and "
+        "dp_shared_memory=False",
+    ):
+        EngramConfig(embedding_across_dp={"span_nodes": True}, **options)
+
+
+@pytest.mark.skip_global_cleanup
+def test_engram_span_nodes_turns_off_shared_default():
+    """A host copy shared per node cannot span nodes."""
+    config = EngramConfig(embedding_across_dp={"span_nodes": True})
+    config.resolve_dp_shared_memory(ParallelConfig(data_parallel_size=2))
+    assert config.dp_shared_memory is False
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "tp_size,dp_size,heads,span_nodes,error",
+    [
+        (8, 2, 24, True, "24 Engram heads over TP=8 x DP=2"),
+        (1, 16, 24, True, "24 Engram heads over TP=1 x DP=16"),
+        (4, 2, 24, True, None),
+        (8, 2, 48, True, None),
+        # Without the opt-in the group stays within a node.
+        (8, 2, 24, False, None),
+        # Nothing is split at DP=1.
+        (16, 1, 24, True, None),
+    ],
+)
+def test_engram_span_nodes_requires_a_head_on_every_rank(
+    tp_size, dp_size, heads, span_nodes, error
+):
+    options = {"embedding_across_dp": True, "dp_shared_memory": False}
+    if span_nodes:
+        options = {"embedding_across_dp": {"span_nodes": True}}
+    config = cast(
+        VllmConfig,
+        SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture="DeepseekV41ForCausalLM",
+                # Three n-gram orders.
+                hf_text_config=SimpleNamespace(
+                    engram_layer_ids=[1],
+                    engram_max_ngram_size=4,
+                    engram_n_heads=heads // 3,
+                ),
+            ),
+            speculative_config=None,
+            engram_config=EngramConfig(**options),
+            parallel_config=ParallelConfig(
+                tensor_parallel_size=tp_size,
+                data_parallel_size=dp_size,
+                distributed_executor_backend="mp",
+            ),
+            load_config=LoadConfig(load_format="dummy"),
+        ),
+    )
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        VllmConfig._resolve_and_verify_engram_config(config)
+
+
+@pytest.mark.skip_global_cleanup
 def test_engram_thp_rejects_explicit_shared_memory():
     with pytest.raises(
         ValueError, match="use_thp requires cpu_offload=True and dp_shared_memory=False"
@@ -3123,6 +3190,7 @@ def test_engram_hash_tracks_execution_options():
         EngramConfig(cpu_offload=True),
         EngramConfig(cpu_offload=False),
         EngramConfig(cpu_offload=True, embedding_across_dp=True),
+        EngramConfig(embedding_across_dp={"span_nodes": True}),
         EngramConfig(cpu_offload=True, dp_shared_memory=True),
         EngramConfig(disk_offload=True),
     ]
