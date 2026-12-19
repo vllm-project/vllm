@@ -1142,6 +1142,16 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
             checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
                 checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
             )
+            # The GDN builder precomputes FLA chunk metadata on the CPU. In a
+            # mixed batch without spec decodes it is built from the rebased
+            # prefill-only cu_seqlens, while this path runs chunk_kda over all
+            # non-spec rows, so only reuse it when both cover the same rows.
+            chunk_indices = chunk_offsets = None
+            if attn_metadata.chunk_indices is not None and (
+                spec_sequence_masks is not None or attn_metadata.num_decodes == 0
+            ):
+                chunk_indices = attn_metadata.chunk_indices
+                chunk_offsets = attn_metadata.chunk_offsets
             out, last_state = chunk_kda(
                 q=q,
                 k=k,
@@ -1156,6 +1166,8 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
                 cu_seqlens=query_start_loc,
                 checkpoint_state=checkpoint_state,
                 checkpoint_offsets=checkpoint_offsets,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
             )
             if checkpoint is not None:
                 # Q, K and V keep separate inputs and conv states, so export

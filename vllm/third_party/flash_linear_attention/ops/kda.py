@@ -1250,6 +1250,7 @@ def _chunk_kda_fwd_with_cumulative_g(
     chunk_size: int = FLA_CHUNK_SIZE,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ):
     # `g` must already be chunk-local cumulatively-summed AND scaled by
     # RCP_LN2 (so the downstream exp2-based kernels reproduce exp(g)).
@@ -1268,7 +1269,9 @@ def _chunk_kda_fwd_with_cumulative_g(
         chunk_size=chunk_size,
         output_dtype=torch.float32,
     )
-    A = solve_tril(A=A, cu_seqlens=cu_seqlens, output_dtype=k.dtype)
+    A = solve_tril(
+        A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
+    )
     w, u, _, kg = recompute_w_u_fwd(
         k=k,
         v=v,
@@ -1288,6 +1291,7 @@ def _chunk_kda_fwd_with_cumulative_g(
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
         use_exp2=True,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
@@ -1321,13 +1325,14 @@ def chunk_kda_fwd(
     cu_seqlens: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
 ):
     chunk_size = FLA_CHUNK_SIZE
-    chunk_indices = (
-        prepare_chunk_indices(cu_seqlens, chunk_size)
-        if cu_seqlens is not None
-        else None
-    )
+    # Precomputed on the CPU by the attention metadata builder when available;
+    # deriving them here needs a GPU->CPU sync, which graph capture rejects.
+    if chunk_indices is None and cu_seqlens is not None:
+        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     g = chunk_local_cumsum(
         g,
         chunk_size=chunk_size,
@@ -1351,6 +1356,7 @@ def chunk_kda_fwd(
         chunk_size=chunk_size,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        chunk_offsets=chunk_offsets,
     )
 
 
@@ -1411,6 +1417,8 @@ def chunk_kda(
     cu_seqlens: torch.Tensor | None = None,
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
+    chunk_indices: torch.Tensor | None = None,
+    chunk_offsets: torch.Tensor | None = None,
     **kwargs,
 ):
     if scale is None:
@@ -1432,6 +1440,8 @@ def chunk_kda(
         cu_seqlens=cu_seqlens,
         checkpoint_state=checkpoint_state,
         checkpoint_offsets=checkpoint_offsets,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
     )
     return o, final_state
 
