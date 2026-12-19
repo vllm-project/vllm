@@ -123,11 +123,6 @@ if current_platform.is_cuda_alike():
     if has_mori():
         from .prepare_finalize.mori import MoriPrepareAndFinalize
         from .prepare_finalize.mori_epv2 import MoriEPv2PrepareAndFinalize
-    if has_mooncake_ep():
-        from .prepare_finalize.mooncake_ep import (
-            MOONCAKE_EP_QUANT_BLOCK_SHAPE,
-            MooncakeEPPrepareAndFinalize,
-        )
     if has_nixl_ep():
         from .prepare_finalize.nixl_ep import (
             NIXL_EP_QUANT_BLOCK_SHAPE,
@@ -140,6 +135,14 @@ if current_platform.is_cuda_alike():
             MOONEP_DEFAULT_TOKEN_PADDING,
             MoonEPPrepareAndFinalize,
         )
+
+if (
+    current_platform.is_cuda_alike() or current_platform.is_xpu()
+) and has_mooncake_ep():
+    from .prepare_finalize.mooncake_ep import (
+        MOONCAKE_EP_QUANT_BLOCK_SHAPE,
+        MooncakeEPPrepareAndFinalize,
+    )
 
 
 def get_ep_all2all_manager(
