@@ -72,6 +72,56 @@ FORCE_INLINE const c10::BFloat16* prepare_b_tile(const kv_cache_t* src,
   }
 }
 
+FORCE_INLINE float softmax_exp_and_store_bf16_row(const float* src,
+                                                  c10::BFloat16* dst,
+                                                  int32_t cols,
+                                                  float logit_scale,
+                                                  float new_max_val) {
+  if (new_max_val == std::numeric_limits<float>::lowest()) {
+    std::memset(dst, 0, cols * sizeof(*dst));
+    return 0.0f;
+  }
+  DEFINE_FAST_EXP
+  const __m512 vscale_log2e = _mm512_set1_ps(logit_scale * 1.4426950408889634f);
+  const __m512 vneg_max_log2e =
+      _mm512_set1_ps(-new_max_val * 1.4426950408889634f);
+  __m512 sum0 = _mm512_setzero_ps();
+  __m512 sum1 = _mm512_setzero_ps();
+  __m512 sum2 = _mm512_setzero_ps();
+  __m512 sum3 = _mm512_setzero_ps();
+  int32_t col = 0;
+  for (; col + 64 <= cols; col += 64) {
+    __m512 x0 = _mm512_loadu_ps(src + col);
+    __m512 x1 = _mm512_loadu_ps(src + col + 16);
+    __m512 x2 = _mm512_loadu_ps(src + col + 32);
+    __m512 x3 = _mm512_loadu_ps(src + col + 48);
+    __m512 e0 =
+        fast_exp2_vec(_mm512_fmadd_ps(x0, vscale_log2e, vneg_max_log2e));
+    __m512 e1 =
+        fast_exp2_vec(_mm512_fmadd_ps(x1, vscale_log2e, vneg_max_log2e));
+    __m512 e2 =
+        fast_exp2_vec(_mm512_fmadd_ps(x2, vscale_log2e, vneg_max_log2e));
+    __m512 e3 =
+        fast_exp2_vec(_mm512_fmadd_ps(x3, vscale_log2e, vneg_max_log2e));
+    sum0 = _mm512_add_ps(sum0, e0);
+    sum1 = _mm512_add_ps(sum1, e1);
+    sum2 = _mm512_add_ps(sum2, e2);
+    sum3 = _mm512_add_ps(sum3, e3);
+    _mm512_storeu_si512(dst + col, (__m512i)_mm512_cvtne2ps_pbh(e1, e0));
+    _mm512_storeu_si512(dst + col + 32, (__m512i)_mm512_cvtne2ps_pbh(e3, e2));
+  }
+  for (; col < cols; col += 16) {
+    __m512 x0 = _mm512_loadu_ps(src + col);
+    __m512 e0 =
+        fast_exp2_vec(_mm512_fmadd_ps(x0, vscale_log2e, vneg_max_log2e));
+    sum0 = _mm512_add_ps(sum0, e0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + col),
+                        (__m256i)_mm512_cvtneps_pbh(e0));
+  }
+  return _mm512_reduce_add_ps(
+      _mm512_add_ps(_mm512_add_ps(sum0, sum1), _mm512_add_ps(sum2, sum3)));
+}
+
 // Handles both BF16 and FP8 KV cache (2-2-4 pattern).
 template <typename kv_cache_t>
 class TileGemm224<c10::BFloat16, kv_cache_t> {
@@ -201,6 +251,15 @@ class TileGemm224<c10::BFloat16, kv_cache_t> {
     config.rows[6] = m_1;
     config.rows[7] = m_1;
     _tile_loadconfig(&config);
+  }
+
+  FORCE_INLINE static float softmax_exp_and_store_row(const float* src,
+                                                      c10::BFloat16* dst,
+                                                      int32_t cols,
+                                                      float logit_scale,
+                                                      float new_max_val) {
+    return softmax_exp_and_store_bf16_row(src, dst, cols, logit_scale,
+                                          new_max_val);
   }
 };
 
@@ -374,6 +433,15 @@ class TileGemm122<c10::BFloat16, kv_cache_t> {
     config.rows[6] = m;
     config.rows[7] = m;
     _tile_loadconfig(&config);
+  }
+
+  FORCE_INLINE static float softmax_exp_and_store_row(const float* src,
+                                                      c10::BFloat16* dst,
+                                                      int32_t cols,
+                                                      float logit_scale,
+                                                      float new_max_val) {
+    return softmax_exp_and_store_bf16_row(src, dst, cols, logit_scale,
+                                          new_max_val);
   }
 };
 

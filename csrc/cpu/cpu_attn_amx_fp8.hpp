@@ -96,23 +96,97 @@ inline void reshape_and_cache_k_amx_fp8_impl(
 }
 
 template <typename fp8_t>
-__attribute__((target("avx10.2"), noinline)) void quantize_probability_row(
-    const float* __restrict__ src, uint8_t* __restrict__ dst, int32_t cols) {
+__attribute__((target("avx10.2"), noinline)) float softmax_exp_and_quant_row(
+    const float* src, uint8_t* dst, int32_t cols, float logit_scale,
+    float new_max_val) {
+  if (new_max_val == std::numeric_limits<float>::lowest()) {
+    std::memset(dst, 0, cols * sizeof(*dst));
+    return 0.0f;
+  }
   constexpr float fp8_max =
       std::is_same_v<fp8_t, c10::Float8_e4m3fn> ? 448.0f : 57344.0f;
-  const __m512 scale = _mm512_set1_ps(fp8_max);
-  for (int32_t col = 0; col < cols; col += 16) {
-    const __m512 scaled = _mm512_mul_ps(_mm512_loadu_ps(src + col), scale);
-    const __m256h fp16 = (__m256h)_mm512_cvtps_ph(
-        scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  constexpr float log2_fp8_max =
+      std::is_same_v<fp8_t, c10::Float8_e4m3fn> ? 8.807354922f : 15.807354922f;
+  constexpr float inv_fp8_max = 1.0f / fp8_max;
+  constexpr float log2e = 1.4426950408889634f;
+  const __m512 y_max = _mm512_set1_ps(log2_fp8_max);
+  const __m512 c3 = _mm512_set1_ps(5.5008091582e-02f);
+  const __m512 c2 = _mm512_set1_ps(2.4220916826e-01f);
+  const __m512 c1 = _mm512_set1_ps(6.9328282089e-01f);
+  const __m512 one = _mm512_set1_ps(1.f);
+  const __m512 y_min = _mm512_set1_ps(-120.f);
+  // Degree-3 minimax 2^y on [-120, log2(fp8_max)] (max rel err ~1.0e-4;
+  // 2^-120 underflows to 0.0 in FP16/FP8).
+  auto fast_exp2_deg3 = [&](const __m512 y_in)
+                            __attribute__((always_inline)) -> __m512 {
+    __m512 y = _mm512_max_ps(_mm512_min_ps(y_in, y_max), y_min);
+    __m512 n =
+        _mm512_roundscale_ps(y, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 f = _mm512_sub_ps(y, n);
+    __m512 p = _mm512_fmadd_ps(f, c3, c2);
+    p = _mm512_fmadd_ps(f, p, c1);
+    p = _mm512_fmadd_ps(f, p, one);
+    return _mm512_scalef_ps(p, n);
+  };
+  const __m512 vscale = _mm512_set1_ps(logit_scale * log2e);
+  const __m512 vbias = _mm512_set1_ps(-new_max_val * log2e + log2_fp8_max);
+
+  __m512 sum0 = _mm512_setzero_ps();
+  __m512 sum1 = _mm512_setzero_ps();
+  __m512 sum2 = _mm512_setzero_ps();
+  __m512 sum3 = _mm512_setzero_ps();
+  int32_t col = 0;
+  for (; col + 64 <= cols; col += 64) {
+    __m512 e0 = fast_exp2_deg3(
+        _mm512_fmadd_ps(_mm512_loadu_ps(src + col), vscale, vbias));
+    __m512 e1 = fast_exp2_deg3(
+        _mm512_fmadd_ps(_mm512_loadu_ps(src + col + 16), vscale, vbias));
+    __m512 e2 = fast_exp2_deg3(
+        _mm512_fmadd_ps(_mm512_loadu_ps(src + col + 32), vscale, vbias));
+    __m512 e3 = fast_exp2_deg3(
+        _mm512_fmadd_ps(_mm512_loadu_ps(src + col + 48), vscale, vbias));
+    sum0 = _mm512_add_ps(sum0, e0);
+    sum1 = _mm512_add_ps(sum1, e1);
+    sum2 = _mm512_add_ps(sum2, e2);
+    sum3 = _mm512_add_ps(sum3, e3);
+
+    const __m256h h0 = (__m256h)_mm512_cvtps_ph(
+        e0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256h h1 = (__m256h)_mm512_cvtps_ph(
+        e1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256h h2 = (__m256h)_mm512_cvtps_ph(
+        e2, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256h h3 = (__m256h)_mm512_cvtps_ph(
+        e3, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     if constexpr (std::is_same_v<fp8_t, c10::Float8_e4m3fn>) {
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + col),
-                       _mm256_cvtph_hf8(fp16));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + col),
+                          _mm256_cvts_2ph_hf8(h1, h0));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + col + 32),
+                          _mm256_cvts_2ph_hf8(h3, h2));
     } else {
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + col),
-                       _mm256_cvtph_bf8(fp16));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + col),
+                          _mm256_cvts_2ph_bf8(h1, h0));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + col + 32),
+                          _mm256_cvts_2ph_bf8(h3, h2));
     }
   }
+  for (; col < cols; col += 16) {
+    __m512 e0 = fast_exp2_deg3(
+        _mm512_fmadd_ps(_mm512_loadu_ps(src + col), vscale, vbias));
+    sum0 = _mm512_add_ps(sum0, e0);
+    const __m256h h0 = (__m256h)_mm512_cvtps_ph(
+        e0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    if constexpr (std::is_same_v<fp8_t, c10::Float8_e4m3fn>) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + col),
+                       _mm256_cvts_ph_hf8(h0));
+    } else {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + col),
+                       _mm256_cvts_ph_bf8(h0));
+    }
+  }
+  return _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(sum0, sum1),
+                                            _mm512_add_ps(sum2, sum3))) *
+         inv_fp8_max;
 }
 
 template <typename fp8_t>
@@ -185,10 +259,13 @@ class TileGemm224<uint8_t, kv_cache_t> {
  public:
   static constexpr bool prequantize_probabilities = true;
 
-  FORCE_INLINE static void quantize_probability_row(const float* src,
-                                                    uint8_t* dst,
-                                                    int32_t cols) {
-    cpu_attention::quantize_probability_row<kv_cache_t>(src, dst, cols);
+  FORCE_INLINE static float softmax_exp_and_store_row(const float* src,
+                                                      uint8_t* dst,
+                                                      int32_t cols,
+                                                      float logit_scale,
+                                                      float new_max_val) {
+    return cpu_attention::softmax_exp_and_quant_row<kv_cache_t>(
+        src, dst, cols, logit_scale, new_max_val);
   }
 
   // ------------------------------------------------------------------
@@ -393,10 +470,13 @@ class TileGemm122<uint8_t, kv_cache_t> {
  public:
   static constexpr bool prequantize_probabilities = true;
 
-  FORCE_INLINE static void quantize_probability_row(const float* src,
-                                                    uint8_t* dst,
-                                                    int32_t cols) {
-    cpu_attention::quantize_probability_row<kv_cache_t>(src, dst, cols);
+  FORCE_INLINE static float softmax_exp_and_store_row(const float* src,
+                                                      uint8_t* dst,
+                                                      int32_t cols,
+                                                      float logit_scale,
+                                                      float new_max_val) {
+    return cpu_attention::softmax_exp_and_quant_row<kv_cache_t>(
+        src, dst, cols, logit_scale, new_max_val);
   }
 
   template <AttentionGemmPhase phase, int32_t k_size>
