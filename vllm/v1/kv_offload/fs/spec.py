@@ -61,6 +61,8 @@ class FSOffloadingSpec(OffloadingSpec):
             blocks_per_file=self.blocks_per_chunk,
             parallel_agnostic=True,
         )
+        # Replicated ranks share one file.
+        self.replicated_layout = self.file_mapper.ranks_share_one_file
 
         self._manager: OffloadingManager | None = None
         self._worker: OffloadingWorker | None = None

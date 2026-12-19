@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for FSOffloadingSpec's access_mode configuration."""
+"""Tests for FSOffloadingSpec."""
 
 import dataclasses
 
@@ -104,3 +104,29 @@ def test_backend_declares_its_kv_cache_access(tmp_path, fs_backend, access):
     )
 
     assert config.kv_cache_access() is access
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+def test_replicated_ranks_share_one_file(tmp_path, world_size):
+    """Each rank builds a real FS spec. Replicated MLA maps them all to _r0
+    and the spec records that shared file."""
+    key = make_offload_key(b"mla-chunk", 0)
+    specs = [
+        FSOffloadingSpec(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                rank=rank,
+                world_size=world_size,
+                tp_size=world_size,
+                replicated_layout=True,
+                extra_config={"root_dir": str(tmp_path)},
+            )
+        )
+        for rank in range(world_size)
+    ]
+
+    paths = [spec.file_mapper.get_file_name(key) for spec in specs]
+    assert len(set(paths)) == 1
+    assert "_r0/" in paths[0]
+    assert all(spec.replicated_layout for spec in specs)
