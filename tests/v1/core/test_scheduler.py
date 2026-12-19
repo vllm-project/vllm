@@ -81,6 +81,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.engine import CheckpointState, FinishReason
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_cache_interface import (
@@ -3179,7 +3180,7 @@ def test_redo_prompt_logprobs_keeps_prefix_hit_before_scoring_start():
     assert first.num_scheduled_tokens["B"] == 16
 
     scheduler.reset_prefix_cache(reset_running_requests=True)
-    scheduler.update_from_output(
+    dropped = scheduler.update_from_output(
         first,
         ModelRunnerOutput(
             req_ids=["A", "B"],
@@ -3190,9 +3191,58 @@ def test_redo_prompt_logprobs_keeps_prefix_hit_before_scoring_start():
         ),
     )
     assert scoring.prompt_logprobs_dropped
+    assert not any(
+        output.request_id == "B"
+        for client_output in dropped.values()
+        for output in client_output.outputs
+    )
 
     resumed = scheduler.schedule()
     assert resumed.num_scheduled_tokens["B"] == 16
+
+    # A full prompt emits rows for positions 49..63 after its 49 None
+    # placeholders; the resumed scoring request must feed the output
+    # processor exactly that one block, not a second copy.
+    rows = resumed.num_scheduled_tokens["B"] - 1
+    token_ids = torch.arange(rows * 2, dtype=torch.int64).reshape(rows, 2) + 100
+    scores = LogprobsTensors(
+        logprob_token_ids=token_ids,
+        logprobs=torch.full((rows, 2), -1.0, dtype=torch.float32),
+        selected_token_ranks=torch.ones(rows, dtype=torch.int64),
+    )
+    emitted = scheduler.update_from_output(
+        resumed,
+        ModelRunnerOutput(
+            req_ids=["A", "B"],
+            sampled_token_ids=[[1000], [2000]],
+            logprobs=None,
+            prompt_logprobs_dict={"B": scores},
+            pooler_output=[],
+        ),
+    )
+    emitted_scoring = [
+        output
+        for client_output in emitted.values()
+        for output in client_output.outputs
+        if output.request_id == "B"
+    ]
+    assert [output.new_prompt_logprobs_tensors for output in emitted_scoring] == [
+        scores
+    ]
+    processor = LogprobsProcessor.from_new_request(
+        None, SimpleNamespace(sampling_params=scoring.sampling_params)
+    )
+    processor.update_from_output(emitted_scoring[0])
+    prompt_logprobs = processor.pop_prompt_logprobs()
+    assert prompt_logprobs is not None
+    assert len(prompt_logprobs) == scoring.num_prompt_tokens
+    assert all(entry is None for entry in prompt_logprobs[:49])
+    assert [next(iter(entry)) for entry in prompt_logprobs[49:]] == token_ids[
+        :, 0
+    ].tolist()
+    assert all(
+        next(iter(entry.values())).logprob == -1.0 for entry in prompt_logprobs[49:]
+    )
 
 
 def test_reset_arms_redo_before_mid_prefill_output_returns():
