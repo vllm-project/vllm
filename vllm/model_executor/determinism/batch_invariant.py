@@ -1080,12 +1080,22 @@ def _addmm_fused_bias(bias, beta, alpha, n):
 
 def _addmm_impl(bias, a, b, beta, alpha, out):
     fused_bias = _addmm_fused_bias(bias, beta, alpha, b.shape[1])
-    result = mm_batch_invariant(a, b, bias=fused_bias)
-    if fused_bias is None:
+    if fused_bias is not None or (alpha == 1 and beta == 0):
+        result = mm_batch_invariant(a, b, bias=fused_bias)
+    else:
+        upcast = a.dtype in (torch.float16, torch.bfloat16) and a.device.type != "xpu"
+        result = (
+            matmul_persistent(a, b, out_dtype=torch.float32)
+            if upcast
+            else mm_batch_invariant(a, b)
+        )
         if alpha != 1:
             result = result * alpha
         if beta != 0:
-            result = result + (bias if beta == 1 else beta * bias)
+            bias_term = bias.float() if upcast else bias
+            result = result + (bias_term if beta == 1 else beta * bias_term)
+        if upcast:
+            result = result.to(a.dtype)
     if out is None:
         return result
     return out.copy_(result)
