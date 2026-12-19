@@ -253,17 +253,15 @@ def test_top_level_effort_overrides_template_effort(renderer):
 
 
 def test_encode_uses_one_bos_and_forwards_truncation():
-    tokenizer = get_deepseek_v41_tokenizer(FakeHfTokenizer())
-    tokenizer.apply_chat_template(
-        [{"role": "user", "content": "question"}],
-        thinking=False,
-        truncation=True,
-        max_length=16,
+    messages = [{"role": "user", "content": "question"}]
+    ids = _TOK.apply_chat_template(messages, thinking=False)
+    bos = _ID["<｜begin▁of▁sentence｜>"]
+    assert ids[0] == bos
+    assert ids.count(bos) == 1
+    cut = _TOK.apply_chat_template(
+        messages, thinking=False, truncation=True, max_length=4
     )
-    text, add_special_tokens, kwargs = tokenizer.last_encode
-    assert text.startswith("<｜begin▁of▁sentence｜>")
-    assert add_special_tokens is False
-    assert kwargs == {"truncation": True, "max_length": 16}
+    assert cut == ids[:4]
 
 
 @pytest.mark.parametrize(
@@ -851,6 +849,26 @@ def test_truncation_does_not_carry_over_to_escaped_prompts():
     tokenizer.apply_chat_template([_USER], tokenize=True, truncation=True, max_length=3)
     messages = [{"role": "user", "content": "a <think> b c d e f"}]
     assert tokenizer.apply_chat_template(messages, tokenize=True) == _tokenize(messages)
+
+
+def test_clean_prompt_ids_match_the_one_string_encoding():
+    """A prompt with nothing escaped is encoded in spans between its added
+    tokens, with the ids of encoding the whole rendered text at once."""
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "x a<b y\nz"},
+        {
+            "role": "assistant",
+            "content": "done",
+            "reasoning_content": "think",
+            "tool_calls": [tool_call("f", json.dumps({"q": "a b"}))],
+        },
+        {"role": "tool", "tool_call_id": "f", "content": "ok"},
+        {"role": "user", "content": "again"},
+    ]
+    text = _TOK.apply_chat_template(messages, tokenize=False)
+    expected = _tiny_tokenizer().encode(text, add_special_tokens=False)
+    assert _TOK.apply_chat_template(messages, tokenize=True) == expected
 
 
 def test_added_tokens_pattern_prefers_the_longest_token():

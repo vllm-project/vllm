@@ -315,17 +315,20 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
                 for key in ("truncation", "max_length")
                 if key in kwargs
             }
+            # A prompt with nothing escaped is encoded in spans too, since
+            # encoding it as one string runs on a single thread.
             if nonce not in prompt:
                 if not kwargs.get("tokenize", True):
                     return prompt
-                return self.encode(prompt, add_special_tokens=False, **tokenizer_kwargs)
-
-            sentinel_re = re.compile(
-                f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
-            )
-            # Tokenizing this text again would make the escaped tokens special.
-            if not kwargs.get("tokenize", True):
-                return sentinel_re.sub(lambda m: m.group(1), prompt)
+                parts = [prompt]
+            else:
+                sentinel_re = re.compile(
+                    f"{_ESCAPE_OPEN}{nonce}:(.*?){_ESCAPE_CLOSE}", re.DOTALL
+                )
+                # Tokenizing this text again would make the escaped tokens special.
+                if not kwargs.get("tokenize", True):
+                    return sentinel_re.sub(lambda m: m.group(1), prompt)
+                parts = sentinel_re.split(prompt)
 
             # Added tokens outside the sentinels (even split parts) are special;
             # the text between two of them is encoded whole, as in deepseek-recipe.
@@ -333,7 +336,7 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             regions: list[str] = []
             special_ids: list[int] = []
             run: list[str] = []
-            for index, part in enumerate(sentinel_re.split(prompt)):
+            for index, part in enumerate(parts):
                 if index % 2:
                     run.append(part)
                     continue
