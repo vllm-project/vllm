@@ -42,8 +42,9 @@ pub type Result<T> = std::result::Result<T, UnifiedParserError>;
 /// One parsed event emitted by a unified parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnifiedParserEvent {
-    /// Normal assistant-visible text.
-    Text(String),
+    /// Normal assistant-visible text, with the attributions of the generated
+    /// tokens that produced it.
+    Text(DecodedText),
     /// Reasoning text hidden from the normal content stream.
     ///
     /// Carries the attributions of the generated tokens that produced it, so
@@ -62,16 +63,16 @@ pub struct UnifiedParserOutput {
 }
 
 impl UnifiedParserOutput {
-    /// Append one visible text event if `delta` is non-empty.
-    pub fn push_text(&mut self, delta: impl AsRef<str> + Into<String>) {
-        if delta.as_ref().is_empty() {
+    /// Append one visible text event if its text is non-empty.
+    pub fn push_text(&mut self, delta: DecodedText) {
+        if delta.text.is_empty() {
             return;
         }
         if let Some(UnifiedParserEvent::Text(last_text)) = self.events.last_mut() {
-            last_text.push_str(delta.as_ref());
+            last_text.append(delta);
             return;
         }
-        self.events.push(UnifiedParserEvent::Text(delta.into()));
+        self.events.push(UnifiedParserEvent::Text(delta));
     }
 
     /// Append one reasoning text event if `delta` is non-empty.
@@ -79,7 +80,7 @@ impl UnifiedParserOutput {
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens count as reasoning.
     pub fn push_reasoning(&mut self, delta: DecodedText) {
-        if delta.is_empty() {
+        if delta.is_fully_empty() {
             return;
         }
         if let Some(UnifiedParserEvent::Reasoning(last_text)) = self.events.last_mut() {
@@ -126,9 +127,9 @@ mod tests {
     #[test]
     fn unified_parser_output_coalesces_adjacent_text_events() {
         let mut output = UnifiedParserOutput::default();
-        output.push_text("hello");
-        output.push_text(" ");
-        output.push_text("world");
+        output.push_text(DecodedText::unattributed("hello"));
+        output.push_text(DecodedText::unattributed(" "));
+        output.push_text(DecodedText::unattributed("world"));
         output.push_reasoning(DecodedText::unattributed("think"));
         output.push_reasoning(DecodedText::unattributed("ing"));
         output.push_call(ToolCallDelta {
@@ -136,19 +137,19 @@ mod tests {
             name: Some("lookup".to_string()),
             arguments: "{}".to_string(),
         });
-        output.push_text("!");
+        output.push_text(DecodedText::unattributed("!"));
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Text("hello world".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("hello world")),
                 UnifiedParserEvent::Reasoning(DecodedText::unattributed("thinking")),
                 UnifiedParserEvent::ToolCall(ToolCallDelta {
                     tool_index: 0,
                     name: Some("lookup".to_string()),
                     arguments: "{}".to_string(),
                 }),
-                UnifiedParserEvent::Text("!".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("!")),
             ]
         );
     }
@@ -156,25 +157,25 @@ mod tests {
     #[test]
     fn unified_parser_output_append_coalesces_adjacent_events() {
         let mut output = UnifiedParserOutput::default();
-        output.push_text("hello");
+        output.push_text(DecodedText::unattributed("hello"));
 
         let mut other = UnifiedParserOutput::default();
-        other.push_text(" ");
-        other.push_text("world");
+        other.push_text(DecodedText::unattributed(" "));
+        other.push_text(DecodedText::unattributed("world"));
         other.push_reasoning(DecodedText::unattributed("think"));
         output.append(other);
 
         let mut after_reasoning = UnifiedParserOutput::default();
         after_reasoning.push_reasoning(DecodedText::unattributed("ing"));
-        after_reasoning.push_text("!");
+        after_reasoning.push_text(DecodedText::unattributed("!"));
         output.append(after_reasoning);
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Text("hello world".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("hello world")),
                 UnifiedParserEvent::Reasoning(DecodedText::unattributed("thinking")),
-                UnifiedParserEvent::Text("!".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("!")),
             ]
         );
     }
@@ -186,6 +187,7 @@ mod tests {
             text: "think".to_string(),
             attributions: [TokenAttribution {
                 token_id: 1,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -195,6 +197,7 @@ mod tests {
             text: "ing".to_string(),
             attributions: [TokenAttribution {
                 token_id: 2,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -205,6 +208,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id: 3,
+                position: 0,
                 anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
             }]
             .into_iter()
@@ -218,14 +222,17 @@ mod tests {
                 attributions: [
                     TokenAttribution {
                         token_id: 1,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 0 },
                     },
                     TokenAttribution {
                         token_id: 2,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 5 },
                     },
                     TokenAttribution {
                         token_id: 3,
+                        position: 0,
                         anchor: TokenAnchor::ZeroWidth { byte_offset: 8 },
                     },
                 ]
@@ -302,8 +309,8 @@ pub trait UnifiedParser: Send {
     }
 
     /// Clear parser state and return currently uncommitted buffered text.
-    fn reset(&mut self) -> String {
-        String::new()
+    fn reset(&mut self) -> DecodedText {
+        DecodedText::default()
     }
 }
 

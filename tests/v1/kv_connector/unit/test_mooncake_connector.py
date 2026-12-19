@@ -1870,10 +1870,6 @@ async def test_request_rejects_invalid_pcp_before_recording_transfer(size, rank)
 
 
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 async def test_kv_producer(monkeypatch):
     """Simulates a Producer Worker (Prefiller) receiving a transfer request
     from a Consumer (Decoder).
@@ -4182,11 +4178,6 @@ async def test_packed_matching_layers_coalesce_to_one_copy():
 
 
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-    "mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 @pytest.mark.parametrize("d_tp_size", [1, 4], ids=["p_tp2_d_tp1", "p_tp2_d_tp4"])
 async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
     """Tests heterogeneous TP support in the producer transfer path.
