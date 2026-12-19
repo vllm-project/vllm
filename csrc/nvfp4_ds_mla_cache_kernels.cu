@@ -147,11 +147,11 @@ __global__ void concat_and_cache_nvfp4_ds_mla_kernel(
     const int entry_stride,                    //
     const int kv_c_stride,                     //
     const int k_pe_stride,                     //
-    const int block_size) {
+    const int block_size, const int64_t num_slots) {
   const int64_t token_idx = blockIdx.x;
   const int64_t slot_idx = slot_mapping[token_idx];
   // NOTE: slot_idx can be -1 if the token is padded
-  if (slot_idx < 0) {
+  if (slot_idx < 0 || slot_idx >= num_slots) {
     return;
   }
   const int64_t block_idx = slot_idx / block_size;
@@ -203,9 +203,9 @@ __global__ void cp_gather_and_upconvert_nvfp4_kv_cache_kernel(
     const int32_t* __restrict__ seq_starts,        // [num_reqs] or nullptr
     const float* __restrict__ scale,               // [1] or nullptr
     const int32_t num_reqs, const int32_t block_size,
-    const int32_t total_tokens, const int64_t block_table_stride,
-    const int64_t cache_block_stride, const int64_t cache_entry_stride,
-    const int64_t dst_entry_stride) {
+    const int32_t num_cache_blocks, const int32_t total_tokens,
+    const int64_t block_table_stride, const int64_t cache_block_stride,
+    const int64_t cache_entry_stride, const int64_t dst_entry_stride) {
   const int flat_warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (flat_warp_id >= total_tokens) return;
   const int lane_id = threadIdx.x & 31;
@@ -230,6 +230,7 @@ __global__ void cp_gather_and_upconvert_nvfp4_kv_cache_kernel(
   const int offset_in_block = token_offset % block_size;
   const int physical_block =
       block_table[req_id * block_table_stride + cache_block_idx];
+  if (physical_block < 0 || physical_block >= num_cache_blocks) return;
 
   const uint8_t* token_ptr = src_cache + physical_block * cache_block_stride +
                              offset_in_block * cache_entry_stride;
@@ -260,13 +261,11 @@ __global__ void cp_gather_and_upconvert_nvfp4_kv_cache_kernel(
   }
 }
 
-void launch_concat_and_cache_nvfp4_ds_mla(const void* kv_c, const void* k_pe,
-                                          void* kv_cache,
-                                          const int64_t* slot_mapping,
-                                          const float* scale, int block_stride,
-                                          int entry_stride, int kv_c_stride,
-                                          int k_pe_stride, int block_size,
-                                          int num_tokens, cudaStream_t stream) {
+void launch_concat_and_cache_nvfp4_ds_mla(
+    const void* kv_c, const void* k_pe, void* kv_cache,
+    const int64_t* slot_mapping, const float* scale, int block_stride,
+    int entry_stride, int kv_c_stride, int k_pe_stride, int block_size,
+    int64_t num_slots, int num_tokens, cudaStream_t stream) {
   dim3 grid(num_tokens);
   dim3 block(64);  // warp 0: 32 NoPE tiles; warp 1: 4 RoPE tiles
   auto kernel = scale == nullptr ? concat_and_cache_nvfp4_ds_mla_kernel<true>
@@ -275,14 +274,14 @@ void launch_concat_and_cache_nvfp4_ds_mla(const void* kv_c, const void* k_pe,
       reinterpret_cast<const __nv_bfloat16*>(kv_c),
       reinterpret_cast<const __nv_bfloat16*>(k_pe),
       reinterpret_cast<uint8_t*>(kv_cache), slot_mapping, scale, block_stride,
-      entry_stride, kv_c_stride, k_pe_stride, block_size);
+      entry_stride, kv_c_stride, k_pe_stride, block_size, num_slots);
 }
 
 void launch_cp_gather_and_upconvert_nvfp4_kv_cache(
     const uint8_t* src_cache, void* dst, const int32_t* block_table,
     const int32_t* workspace_starts, const int32_t* seq_starts,
     const float* scale, int32_t num_reqs, int32_t block_size,
-    int32_t total_tokens, int64_t block_table_stride,
+    int32_t num_cache_blocks, int32_t total_tokens, int64_t block_table_stride,
     int64_t cache_block_stride, int64_t cache_entry_stride,
     int64_t dst_entry_stride, cudaStream_t stream) {
   constexpr int warps_per_block = 8;
@@ -293,9 +292,9 @@ void launch_cp_gather_and_upconvert_nvfp4_kv_cache(
                     : cp_gather_and_upconvert_nvfp4_kv_cache_kernel<false>;
   kernel<<<grid_size, block_size_threads, 0, stream>>>(
       src_cache, reinterpret_cast<__nv_bfloat16*>(dst), block_table,
-      workspace_starts, seq_starts, scale, num_reqs, block_size, total_tokens,
-      block_table_stride, cache_block_stride, cache_entry_stride,
-      dst_entry_stride);
+      workspace_starts, seq_starts, scale, num_reqs, block_size,
+      num_cache_blocks, total_tokens, block_table_stride, cache_block_stride,
+      cache_entry_stride, dst_entry_stride);
 }
 
 }  // namespace vllm
