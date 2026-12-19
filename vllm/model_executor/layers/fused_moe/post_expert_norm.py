@@ -33,7 +33,7 @@ def _post_expert_finalize_kernel(
     HAS_WEIGHT: tl.constexpr,
     WEIGHT_FIRST: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     k = tl.arange(0, BLOCK_K)
     offs = tl.arange(0, BLOCK_H)
     k_mask = k < K
@@ -50,7 +50,9 @@ def _post_expert_finalize_kernel(
         local = local & (row >= 0)
         x_ptrs = x_ptr + row.to(tl.int64)[:, None] * stride_xt + offs[None, :]
     else:
-        x_ptrs = x_ptr + t * stride_xt + k[:, None] * stride_xk + offs[None, :]
+        x_ptrs = (
+            x_ptr + t * stride_xt + k.to(tl.int64)[:, None] * stride_xk + offs[None, :]
+        )
     x = tl.load(
         x_ptrs,
         mask=local[:, None] & h_mask[None, :],
@@ -97,7 +99,7 @@ def _post_expert_finalize_loop_kernel(
     PER_EXPERT_WEIGHT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_H)
     mask = offs < H
     if HAS_WEIGHT and not PER_EXPERT_WEIGHT:
@@ -116,7 +118,7 @@ def _post_expert_finalize_loop_kernel(
             local = local & (row >= 0)
             x_k = x_ptr + row.to(tl.int64) * stride_xt
         else:
-            x_k = x_row + k * stride_xk
+            x_k = x_row + tl.cast(k, tl.int64) * stride_xk
         x = tl.load(x_k + offs, mask=mask & local, other=0.0).to(tl.float32)
         if PER_EXPERT_WEIGHT:
             w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
