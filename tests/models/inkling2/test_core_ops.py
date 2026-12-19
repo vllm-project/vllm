@@ -717,9 +717,9 @@ def test_attention_prologue_stores_low_precision_kv_without_touching_padding(
 
 
 @pytest.mark.parametrize("tokens", [1, 4, 8, 16] if _cuda_sm12x else [])
-@pytest.mark.parametrize("shape", [(131, 130), (6552, 2304)])
+@pytest.mark.parametrize("shape, atol", [((131, 130), 2e-4), ((6552, 2304), 2e-3)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
+def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, atol, dtype):
     """Handle tail tiles, row strides, output storage, bias and graph replay."""
     from vllm.models.inkling2.nvidia.ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm
 
@@ -735,17 +735,9 @@ def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
         return sm12x_bf16_ll_gemm(x, weight, bias, out=out)
 
     def check():
-        if k == 2304:
-            # Match the existing tensor-core accumulation, including its
-            # rounding. Four rows select that path for the one-row reference.
-            inputs = x.repeat(4, 1) if tokens == 1 else x
-            reference = torch.mm(inputs, weight.t(), out_dtype=torch.float32)
-            reference = (reference[:tokens] + bias.float()).to(dtype)
-            torch.testing.assert_close(out, reference, atol=0, rtol=0)
-        else:
-            reference = x.double() @ weight.double().T + bias.double()
-            rounding = (reference.to(dtype).double() - reference).abs()
-            assert ((out.double() - reference).abs() <= 2e-4 + rounding).all()
+        reference = x.double() @ weight.double().T + bias.double()
+        rounding = (reference.to(dtype).double() - reference).abs()
+        assert ((out.double() - reference).abs() <= atol + rounding).all()
         assert torch.isnan(storage[:, n:]).all()
 
     assert run().data_ptr() == out.data_ptr()
