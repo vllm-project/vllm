@@ -44,6 +44,11 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # True when unpadded DP token counts differ by >2x across live ranks, so
+    # barrier waits reflect peer latency rather than this rank's own work.
+    peer_skewed: bool = False
+    # Largest unpadded token count across live DP ranks (for live AV timing).
+    max_unpadded_tokens: int = 0
 
 
 def sync_cudagraph_and_dp_padding(
@@ -125,6 +130,8 @@ def sync_cudagraph_and_dp_padding(
         return synced_desc, None
 
     synced_num_reqs = int(num_reqs_across_dp.max())
+    max_unpadded_tokens = int(num_tokens_across_dp.max())
+    peer_skewed = max_unpadded_tokens > 2 * max(1, int(num_tokens_across_dp.min()))
     if torch.all(allow_ubatching_across_dp == 1):
         # This rank voted too, so its caller passed a config.
         assert parallel_config is not None
@@ -181,6 +188,8 @@ def sync_cudagraph_and_dp_padding(
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                peer_skewed=peer_skewed,
+                max_unpadded_tokens=max_unpadded_tokens,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -208,6 +217,8 @@ def sync_cudagraph_and_dp_padding(
                 eager=False,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                peer_skewed=peer_skewed,
+                max_unpadded_tokens=max_unpadded_tokens,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -225,6 +236,8 @@ def sync_cudagraph_and_dp_padding(
             eager=True,
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
+            peer_skewed=peer_skewed,
+            max_unpadded_tokens=max_unpadded_tokens,
         ),
     )
 

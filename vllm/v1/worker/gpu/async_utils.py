@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -34,6 +35,8 @@ class StepTimingSample:
     num_target_tokens: int
     num_reqs: int
     full_cudagraph: bool
+    context_len: int = 0
+    skip_drafts: bool = False
 
 
 def _timing_event() -> torch.Event:
@@ -46,6 +49,8 @@ class StepTimingEvents:
     forward_end: torch.Event = field(default_factory=_timing_event)
     drafter_start: torch.Event = field(default_factory=_timing_event)
     drafter_end: torch.Event = field(default_factory=_timing_event)
+    forward_wall_ms: float = 0.0
+    drafter_wall_ms: float = 0.0
 
 
 class StepTimingCollector:
@@ -58,8 +63,11 @@ class StepTimingCollector:
     def __init__(self):
         self._collecting = False
         self._step: StepTimingEvents | None = None
-        self._batch = (False, 0, 0)
-        self._timed: list[tuple[StepTimingEvents, tuple[bool, int, int]]] = []
+        self._wall_start = 0.0
+        self._batch = (False, 0, 0, 0, False)
+        self._timed: list[
+            tuple[StepTimingEvents, tuple[bool, int, int, int, bool]]
+        ] = []
 
     @contextlib.contextmanager
     def collect(self) -> Generator[list[StepTimingSample]]:
@@ -79,38 +87,66 @@ class StepTimingCollector:
             return
         # Same stream, issue order: once the last step is done, so are the rest.
         timed[-1][0].drafter_end.synchronize()
-        samples.extend(
-            StepTimingSample(
-                events.forward_start.elapsed_time(events.forward_end),
-                events.drafter_start.elapsed_time(events.drafter_end),
-                num_target_tokens,
-                num_reqs,
-                full_cudagraph,
+        for ev, (full_cg, num_toks, num_reqs, ctx_len, skip_drafts) in timed:
+            fwd_ms = ev.forward_start.elapsed_time(ev.forward_end)
+            samples.append(
+                StepTimingSample(
+                    fwd_ms if full_cg else max(fwd_ms, ev.forward_wall_ms),
+                    max(
+                        ev.drafter_start.elapsed_time(ev.drafter_end),
+                        ev.drafter_wall_ms,
+                    ),
+                    num_toks,
+                    num_reqs,
+                    full_cg,
+                    context_len=ctx_len,
+                    skip_drafts=skip_drafts,
+                )
             )
-            for events, (full_cudagraph, num_target_tokens, num_reqs) in timed
-        )
 
-    def record_batch(self, input_batch: "InputBatch", full_cudagraph: bool) -> None:
+    @property
+    def is_collecting(self) -> bool:
+        return self._collecting
+
+    def record_batch(
+        self,
+        input_batch: "InputBatch",
+        full_cudagraph: bool,
+        *,
+        context_len: int = 0,
+        skip_drafts: bool = False,
+    ) -> None:
         """Costs from different execution modes must not share a cost curve."""
-        self._batch = (full_cudagraph, input_batch.num_tokens, input_batch.num_reqs)
+        if self._collecting:
+            self._batch = (
+                full_cudagraph,
+                input_batch.num_tokens,
+                input_batch.num_reqs,
+                context_len,
+                skip_drafts,
+            )
 
     def forward_start(self) -> None:
         if self._collecting:
             self._step = StepTimingEvents()
+            self._wall_start = time.perf_counter()
             self._step.forward_start.record()
 
     def forward_end(self) -> None:
         if self._step is not None:
             self._step.forward_end.record()
+            self._step.forward_wall_ms = (time.perf_counter() - self._wall_start) * 1e3
 
     def drafter_start(self) -> None:
         if self._step is not None:
+            self._wall_start = time.perf_counter()
             self._step.drafter_start.record()
 
     def drafter_end(self) -> None:
         """Ends the step: only steps that reach here have a draft cost."""
         if self._step is not None:
             self._step.drafter_end.record()
+            self._step.drafter_wall_ms = (time.perf_counter() - self._wall_start) * 1e3
             self._timed.append((self._step, self._batch))
             self._step = None
 

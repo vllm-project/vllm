@@ -605,14 +605,22 @@ def test_capture_model_excludes_adaptive_verification_profiling_cache(
     from the KV cache. The memory-profiling pass skips them entirely: it runs
     on a throwaway KV cache and the real capture recalibrates."""
     runner = _make_capture_runner(monkeypatch, captured=True)
+    runner.extensible_kv_cache = None
+    runner.kv_cache_config = SimpleNamespace(num_blocks=16, kv_cache_groups=())
+    runner.max_model_len = 2048
+    runner.max_num_reqs = 8
+    runner.parallel_config = SimpleNamespace(data_parallel_size=1)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.speculative_config = None
     monkeypatch.setattr(
         runner.cudagraph_manager, "captured_token_counts", lambda: [1, 2], raising=False
     )
     runner.step_timing = SimpleNamespace(collect=lambda: contextlib.nullcontext([]))
     curves: list[list] = []
     runner.adaptive_verification = SimpleNamespace(
-        batches_to_profile=lambda sizes: [{"num_tokens": n} for n in sizes],
-        set_initial_cost_curves=curves.append,
+        supports_skip_drafts=False,
+        batches_to_profile=lambda sizes, **kwargs: [{"num_tokens": n} for n in sizes],
+        set_initial_cost_curves=lambda timings, **kwargs: curves.append(timings),
     )
     total, cached = 16 << 30, [0]
 
