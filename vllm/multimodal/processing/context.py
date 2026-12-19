@@ -34,13 +34,14 @@ if TYPE_CHECKING:
     from transformers.feature_extraction_utils import BatchFeature
     from transformers.processing_utils import ProcessorMixin
 
-    from vllm.config import ModelConfig
+    from vllm.config import LoRAConfig, ModelConfig
     from vllm.renderers import TokenizeParams
 else:
     PreTrainedConfig = object
     BatchFeature = object
     ProcessorMixin = object
 
+    LoRAConfig = object
     ModelConfig = object
     TokenizeParams = object
 
@@ -290,6 +291,9 @@ class InputProcessingContext:
 
     tokenizer: TokenizerLike | None
     """The tokenizer used to tokenize the inputs."""
+
+    lora_config: LoRAConfig | None = None
+    """The LoRA configuration, if set where requests are validated."""
 
     def get_tokenizer(self) -> TokenizerLike:
         if self.tokenizer is None:
