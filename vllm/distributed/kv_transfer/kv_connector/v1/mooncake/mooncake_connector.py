@@ -2390,7 +2390,10 @@ class MooncakeConnectorWorker:
             # Start bootstrap server on global rank 0.
             if should_launch_bootstrap_server(vllm_config):
                 _, port = get_mooncake_bootstrap_addr(vllm_config)
-                self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
+                host = kv_transfer_config.get_from_extra_config(
+                    "bootstrap_server_bind_host", "0.0.0.0"
+                )
+                self.bootstrap_server = MooncakeBootstrapServer(host, port)
                 self.bootstrap_server.start()
 
         if not self.is_kv_producer:
@@ -2478,10 +2481,8 @@ class MooncakeConnectorWorker:
                 self._stop_loop(self.sender_loop, self._sender_listener_t)
                 and loops_stopped
             )
-            if hasattr(self, "bootstrap_server") and should_launch_bootstrap_server(
-                self.vllm_config
-            ):
-                self.bootstrap_server.shutdown()
+            if (bootstrap := getattr(self, "bootstrap_server", None)) is not None:
+                bootstrap.shutdown()
         if not self.is_kv_producer:
             loops_stopped = (
                 self._stop_loop(self.receiver_loop, self._mooncake_receiver_t)

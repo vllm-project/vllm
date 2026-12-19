@@ -1245,6 +1245,29 @@ def test_get_mooncake_bootstrap_addr_rejects_invalid_external_address(address):
         get_mooncake_bootstrap_addr(config)
 
 
+@pytest.mark.parametrize(
+    "extra_config, expected_host",
+    [({}, "0.0.0.0"), ({"bootstrap_server_bind_host": "127.0.0.1"}, "127.0.0.1")],
+)
+def test_embedded_bootstrap_server_listens_on_bind_host(
+    monkeypatch, extra_config, expected_host
+):
+    """Operators can keep the embedded server's listen socket off the network."""
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "0")
+    vllm_config = _make_worker_vllm_config("kv_producer", extra_config)
+    with (
+        set_current_vllm_config(vllm_config),
+        patch_worker_dependencies(),
+        patch.object(
+            mooncake_connector, "should_launch_bootstrap_server", return_value=True
+        ),
+    ):
+        worker = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert worker.bootstrap_server._socket.getsockname()[0] == expected_host
+
+
 def test_scheduler_request_finished():
     """Tests the scheduler-side logic when a request finishes.
 
