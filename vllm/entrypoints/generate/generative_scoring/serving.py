@@ -11,11 +11,12 @@ logits (task="generate").
 import asyncio
 import math
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import Request
 from pydantic import Field, model_validator
 
+import vllm.envs as envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
@@ -30,7 +31,7 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import GenerationError
 from vllm.inputs import EngineInput, tokens_input
 from vllm.logger import init_logger
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
 
@@ -64,12 +65,20 @@ class GenerativeScoringRequest(OpenAIBaseModel):
         ...,
         description="The query text or pre-tokenized query token IDs.",
     )
-    items: list[str] | list[list[int]] = Field(
+    items: (
+        Annotated[
+            list[str], Field(max_length=envs.VLLM_MAX_COMPLETION_PROMPTS)
+        ]
+        | Annotated[
+            list[list[int]], Field(max_length=envs.VLLM_MAX_COMPLETION_PROMPTS)
+        ]
+    ) = Field(
         ...,
         description="List of item texts or pre-tokenized item token IDs.",
     )
     label_token_ids: list[int] = Field(
         ...,
+        max_length=MAX_LOGPROB_TOKEN_IDS,
         description="List of token IDs to compute probabilities for.",
     )
     apply_softmax: bool = Field(

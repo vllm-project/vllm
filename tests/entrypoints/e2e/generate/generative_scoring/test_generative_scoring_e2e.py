@@ -165,6 +165,52 @@ class TestGenerativeScoringAPI:
         )
         assert response.status_code == expected_status
 
+    @pytest.mark.skip_rust_frontend("items/label_token_ids caps not yet in Rust frontend")
+    def test_oversized_request_rejected_then_valid_succeeds(
+        self, server: RemoteOpenAIServer
+    ):
+        """Oversized items/labels are rejected with 400 before fan-out.
+
+        Regression test: a single request with an unbounded number of
+        items fanned out into one engine request per item and stalled
+        the server. After rejection, a normal request must still succeed.
+        """
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": "q",
+                "items": ["a"] * 1025,
+                "label_token_ids": [9454, 2753],
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert "items" in response.json()["error"]["param"]
+
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": "q",
+                "items": ["Paris"],
+                "label_token_ids": list(range(257)),
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert "label_token_ids" in response.json()["error"]["param"]
+
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": "Is Paris a city?",
+                "items": ["Paris"],
+                "label_token_ids": [9454, 2753],
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert len(response.json()["data"]) == 1
+
     @pytest.mark.asyncio
     async def test_score_consistency(self, server: RemoteOpenAIServer):
         """Test that scores are deterministic across identical requests."""

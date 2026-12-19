@@ -6,7 +6,8 @@ This endpoint is automatically available when the server is started with a gener
 
 **Requirements:**
 
-- The `label_token_ids` parameter is **required** and must contain **at least 1 token ID**.
+- The `label_token_ids` parameter is **required** and must contain **at least 1 token ID** and at most 256 token IDs; the effective limit can be lower when the server's `max_logprobs` is set below that.
+- The `items` list must contain at most 1024 items by default; raise the limit with the `VLLM_MAX_COMPLETION_PROMPTS` environment variable.
 - When 2 label tokens are provided, the score equals `P(label_token_ids[0]) / (P(label_token_ids[0]) + P(label_token_ids[1]))` (softmax over the two labels).
 - When more labels are provided, the score is the softmax-normalized probability of the first label token across all label tokens.
 
