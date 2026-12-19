@@ -284,9 +284,13 @@ def mxfp8_e4m3_quant_dequant(
 def _flashinfer_mxfp8_quantize():
     """FlashInfer's MXFP8 quantize when this device uses it, else None."""
     from vllm.platforms import current_platform
-    from vllm.utils.flashinfer import has_flashinfer
+    from vllm.utils.flashinfer import has_flashinfer_cutedsl
 
-    if current_platform.has_device_capability(100) and has_flashinfer():
+    if (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(100)
+        and has_flashinfer_cutedsl()
+    ):
         from flashinfer import mxfp8_quantize
 
         return mxfp8_quantize
