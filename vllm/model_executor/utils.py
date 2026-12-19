@@ -81,8 +81,10 @@ _BYTE_CONTAINERS = frozenset(
 )
 
 
-def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
-    """`dst.copy_(src)` for weight loaders.
+def copy_weight_(
+    dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False
+) -> torch.Tensor:
+    """`dst.copy_(src, non_blocking)` for weight loaders.
 
     Model-specific weight loaders should call this instead of `.copy_()` when
     copying a checkpoint tensor to the device. Off integrated GPUs it is a
@@ -114,7 +116,7 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         flat = src.reshape(-1).view(torch.uint8)
         flat[:: mmap.PAGESIZE].sum()
         flat[-1:].sum()
-    return dst.copy_(src)
+    return dst.copy_(src, non_blocking=non_blocking)
 
 
 def _extent(t: torch.Tensor) -> int:
