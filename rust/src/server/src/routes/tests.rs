@@ -14796,10 +14796,77 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "frobnicate"}),
         json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
+        json!({"action": "reset", "canonical": true}),
+        json!({"action": "checksum", "baseline": {"k": "1"}}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_checker_route_supports_canonical_checksum_and_compare() {
+    let (mut app, engine_task) =
+        test_admin_app_with_engine_script(|dealer, push| {
+            boxed_test_future(async move {
+                let workers = Value::Array(vec![Value::Map(vec![(
+                    Value::from("tp0:proj.weight"),
+                    Value::from("abc"),
+                )])]);
+                for _ in 0..2 {
+                    let utility = recv_engine_message(dealer).await;
+                    let payload = decode_value(&utility[1]).expect("decode utility payload");
+                    let array = payload.as_array().expect("utility payload array");
+                    assert_eq!(array[2], Value::from("collective_rpc"));
+                    let rpc_args = array[3].as_array().expect("rpc args");
+                    assert_eq!(rpc_args[0], Value::from("compute_weight_checksums"));
+                    let kwargs = rpc_args[3].as_map().expect("rpc kwargs map");
+                    assert!(
+                        kwargs.iter().any(|(key, val)| key == &Value::from("canonical")
+                            && val == &Value::from(true)),
+                        "missing kwarg canonical=true in {kwargs:?}"
+                    );
+                    let call_id = array[1].as_u64().expect("call id");
+                    let envelope = UtilityResultEnvelope::without_type_info(workers.clone());
+                    send_outputs(push, utility_outputs(call_id, envelope)).await;
+                }
+            })
+        })
+        .await;
+
+    let (status, body) = post_json(
+        &mut app,
+        "/weight_checker",
+        json!({"action": "checksum", "canonical": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"checksums": {"tp0:proj.weight": "abc"}, "canonical": true})
+    );
+
+    let (status, body) = post_json(
+        &mut app,
+        "/weight_checker",
+        json!({
+            "action": "compare",
+            "baseline": {"tp0:proj.weight": "def"},
+            "canonical": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "match": false,
+            "mismatches": ["tp0:proj.weight"],
+            "canonical": true
+        })
+    );
     engine_task.abort_and_join().await;
 }
 

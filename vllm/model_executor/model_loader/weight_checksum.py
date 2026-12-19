@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-parameter weight digests and reset, for verifying weight updates."""
+"""Per-parameter weight digests and reset for verifying weight updates."""
 
 import hashlib
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 
 import torch
@@ -12,6 +12,11 @@ import torch.nn as nn
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader.weight_comparator import (
+    ComparableWeight,
+    build_check_entries,
+    build_quantized_plan,
+)
 from vllm.model_executor.parameter import SharedWeightParameter
 from vllm.utils.platform_utils import is_pin_memory_available
 
@@ -43,10 +48,7 @@ def _digest_sync(weight: torch.Tensor) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
-    # Same per-tensor sha256 as hashing each tensor's bytes serially; copies and
-    # hashlib release the GIL, so tensors are hashed in parallel threads.
-    weights = dict(_weights(model))
+def _digest_raw_weights(weights: Mapping[str, torch.Tensor]) -> dict[str, str]:
     if not weights:
         return {}
 
@@ -135,6 +137,59 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 
     with ThreadPoolExecutor(max_workers=min(_NUM_THREADS, len(weights))) as pool:
         return dict(zip(weights, pool.map(digest, weights.values())))
+
+
+def _digest_canonical_comparable(comparable: ComparableWeight) -> str:
+    h = hashlib.sha256()
+    for chunk in comparable.iter_canonical_chunks(comparable.device):
+        data = chunk.detach().cpu().contiguous().view(-1).view(torch.uint8).numpy()
+        h.update(data)
+    return h.hexdigest()
+
+
+def compute_tensor_digests(
+    model: nn.Module, *, canonical: bool = False
+) -> dict[str, str]:
+    """Return per-parameter SHA-256 digests.
+
+    When `canonical=True`, supported low-precision weights (such as block-FP8
+    with FP32, E8M0, or packed DeepGEMM UE8M0 scales) are streamed through
+    their canonical dequantized BF16 representation so mathematically equivalent
+    encodings produce identical digests; unsupported packed formats raise
+    `NotImplementedError` rather than silently hashing raw bytes.
+    """
+    # Same per-tensor sha256 as hashing each tensor's bytes serially; copies and
+    # hashlib release the GIL, so tensors are hashed in parallel threads.
+    weights = dict(_weights(model))
+    if not weights:
+        return {}
+    if not canonical:
+        return _digest_raw_weights(weights)
+
+    quantized_plan = build_quantized_plan(model)
+    if not quantized_plan:
+        return _digest_raw_weights(weights)
+
+    active_plan = {
+        name: qw
+        for name, qw in quantized_plan.items()
+        if name in weights and qw.scale_name in weights
+    }
+    scale_names = {qw.scale_name for qw in active_plan.values()}
+    raw_weights = {
+        name: tensor
+        for name, tensor in weights.items()
+        if name not in active_plan and name not in scale_names
+    }
+    raw_digests = _digest_raw_weights(raw_weights)
+
+    digests: dict[str, str] = {}
+    for entry in build_check_entries(weights, active_plan):
+        if entry.name in raw_digests:
+            digests[entry.name] = raw_digests[entry.name]
+        else:
+            digests[entry.name] = _digest_canonical_comparable(entry.comparable)
+    return digests
 
 
 def zero_weights(model: nn.Module) -> None:
