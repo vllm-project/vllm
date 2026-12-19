@@ -316,6 +316,29 @@ def test_speculator_config_selection(method, declared, multi_module, expected):
     assert config_cls.__name__ == expected
 
 
+def test_speculator_config_selection_litetree():
+    # A LiLiCorr draft checkpoint that ships a tree head selects LiteTree.
+    spec = _checkpoint_spec("dflash", "org/draft", _LILICORR)
+    spec.draft_model_config.hf_config.dflash_config = {"litetree_enabled": True}
+
+    config_cls = speculator_config_module.get_speculator_config_class(spec)
+
+    assert config_cls.__name__ == "LiteTreeSpeculatorConfig"
+
+
+def test_litetree_does_not_support_draft_temperature_scale():
+    # `SpeculativeConfig` refuses a method-specific option that the config
+    # class of its speculator does not list. LiLiCorr inherits this one;
+    # LiteTree, whose tree head drafts at the request's temperature, drops it.
+    spec = _checkpoint_spec("dflash", "org/draft", _LILICORR)
+    lilicorr_cls = speculator_config_module.get_speculator_config_class(spec)
+    spec.draft_model_config.hf_config.dflash_config = {"litetree_enabled": True}
+    litetree_cls = speculator_config_module.get_speculator_config_class(spec)
+
+    assert "draft_temperature_scale" in lilicorr_cls.supported_options
+    assert "draft_temperature_scale" not in litetree_cls.supported_options
+
+
 @pytest.mark.parametrize(
     ("architecture", "expected"),
     [
