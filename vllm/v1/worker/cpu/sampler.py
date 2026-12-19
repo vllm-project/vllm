@@ -876,8 +876,9 @@ class CPUWatermarkSampler(CPUSampler):
         super().add_request(req_idx, sampling_params)
         self.watermarking_np[req_idx] = sampling_params.watermarking
         context_start = sampling_params._watermark_context_start
-        if context_start is not None:
-            self.watermark_context_start[req_idx] = context_start
+        self.watermark_context_start[req_idx] = (
+            -1 if context_start is None else context_start
+        )
         if (
             sampling_params.watermarking
             and sampling_params.temperature == 0
