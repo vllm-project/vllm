@@ -404,7 +404,7 @@ def test_hisparse_builds_dma_row_mirrors_across_pages():
 def test_hisparse_async_speculation_mirrors_uncertain_position_range():
     """Unresolved drafts must not leave gaps in the eager host mirror."""
     coordinator = MagicMock(host_group_id=0)
-    coordinator.take_residency_updates.return_value = {}
+    coordinator.prepare_residency.return_value = (True, {})
     coordinator.build_transfer_command.return_value = None
     coordinator.build_row_mirrors.return_value = ()
     scheduler = HiSparseConnectorScheduler(
@@ -440,6 +440,27 @@ def test_hisparse_async_speculation_mirrors_uncertain_position_range():
     assert not scheduler.requests
 
 
+@pytest.mark.parametrize("num_device_groups", [1, 2])
+def test_hisparse_first_residency_update_matches_separate_scans(num_device_groups):
+    def schedule(combined):
+        manager = make_hisparse_kv_cache_manager(
+            32, 16, num_device_groups=num_device_groups
+        )
+        tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+        request = make_request("request", tokens, HISPARSE_BLOCK_SIZE, sha256)
+        assert _allocate_scheduled(manager, request, len(tokens))
+        coordinator = get_hisparse_coordinator(manager)
+        scheduled = ((request.request_id, len(tokens) - 1, 1),)
+        if combined:
+            return coordinator.prepare_residency(scheduled)
+        return (
+            coordinator.all_context_pages_on_device(scheduled),
+            coordinator.take_residency_updates([request.request_id]),
+        )
+
+    assert schedule(True) == schedule(False)
+
+
 def test_hisparse_reports_when_context_is_fully_on_device():
     """A page the pool evicts under a host-reading request stops being on device."""
     manager = make_hisparse_kv_cache_manager(32, 16)
@@ -448,7 +469,13 @@ def test_hisparse_reports_when_context_is_fully_on_device():
     assert _allocate_scheduled(manager, request, num_new_tokens=len(tokens)) is not None
     coordinator = get_hisparse_coordinator(manager)
     scheduled = ((request.request_id, len(tokens) - 1, 1),)
-    assert coordinator.all_context_pages_on_device(scheduled)
+    on_device, updates = coordinator.prepare_residency(scheduled)
+    assert on_device
+    assert updates[request.request_id].pages == [0, 1, 2, 3]
+    assert updates[request.request_id].block_ids == (
+        _device_block_ids(manager, request.request_id),
+    )
+    assert coordinator.prepare_residency(scheduled) == (True, {})
 
     for hot_manager in coordinator.hot_managers:
         hot_manager.request_hot_buffer(request.request_id)
@@ -459,14 +486,14 @@ def test_hisparse_reports_when_context_is_fully_on_device():
     pool = manager.block_pool
     pool.get_new_blocks(pool.get_num_free_blocks())
 
-    assert not coordinator.all_context_pages_on_device(scheduled)
+    on_device, update = coordinator.prepare_residency(scheduled)
+    assert not on_device
     # The block-table row stays append-only; the worker learns of the lost
     # pages from the residency update instead.
     assert manager.get_block_ids(request.request_id)[2] == core_row
     device_ids = _device_block_ids(manager, request.request_id)
     lost = [page for page, block_id in enumerate(device_ids) if block_id == 0]
     assert lost
-    update = coordinator.take_residency_updates([request.request_id])
     assert update[request.request_id].pages == lost
     assert update[request.request_id].block_ids[0] == [0] * len(lost)
 

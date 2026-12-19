@@ -190,15 +190,14 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        on_device, updates = self.coordinator.prepare_residency(scheduled_requests)
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
             tuple(host_block_ids),
             row_mirrors,
-            self.coordinator.all_context_pages_on_device(scheduled_requests),
-            self.coordinator.take_residency_updates(
-                scheduler_output.num_scheduled_tokens
-            ),
+            on_device,
+            updates,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
