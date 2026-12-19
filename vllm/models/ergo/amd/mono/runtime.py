@@ -23,6 +23,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
+from vllm.models.ergo.amd.ring_policy import pool_slots, ring_refusals
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
@@ -32,6 +33,8 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
 MAX_ROWS = 16
+# the routed-expert tensors the ring copies (`RingPool`)
+RING_TENSORS = ("w13", "w13s", "w2", "w2s", "enorm")
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -152,6 +155,7 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
+    reasons += ring_refusals(vllm_config)
     if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
         # the copy is the routed experts' size over the TP size, as large as the
         # expert-parallel weights themselves
@@ -227,8 +231,6 @@ def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
 def _layer_tensors(layer, next_norm) -> dict:
     """The launch's weights of decoder layer `layer` (vLLM's, in place)."""
     moe = layer.feed_forward
-    routed = moe.experts.routed_experts
-    experts = routed.quant_method.moe_kernel.fused_experts
     return {
         "w_o": layer.attention.wo.weight,
         "post_attn_w": layer.post_attention_norm.weight,
@@ -239,11 +241,7 @@ def _layer_tensors(layer, next_norm) -> dict:
         "router_bias": moe.router_bias,
         "w_su": moe.shared_up_proj.weight,
         "w_sd": moe.shared_down_proj.weight,
-        "w13": routed.w13_weight,
-        "w13s": experts.quant_config.w1_scale,
-        "w2": routed.w2_weight,
-        "w2s": experts.quant_config.w2_scale,
-        "enorm": routed.expert_output_norm_scale,
+        **moe.routed_expert_tensors(),
         "shared_scale": moe.shared_expert_output_norm.scale,
         "post_ffn_w": layer.post_ffn_norm.weight,
         "ffn_bc": layer.post_ffn_residual.branch_coefficient,
@@ -462,6 +460,9 @@ class ErgoMono:
             if vllm_config.kernel_config.monokernel_tp_experts
             else set()
         )
+        # the ring placement (`ergo.amd.ring_policy`) at every width
+        hot = vllm_config.kernel_config.ring_expert_copies
+        ring = pool_slots(hot, L.local(self.tp_size)) if hot else 0
         self.keys = {
             s: LayerBuild(
                 tokens=s,
@@ -473,6 +474,7 @@ class ErgoMono:
                 shared_down_mxfp8=self.mx[1],
                 wo_packed=self.packed[0],
                 wqkv_packed=self.packed[1],
+                ring=ring,
             )
             for s in self.widths
         }
@@ -503,10 +505,26 @@ class ErgoMono:
                 for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
                     if m:
                         t[name] = pack_mxfp8(_bf16_weight(lin))
+        # the next MoE layer's wo, which a launch with a next layer touches
+        for i, t in self.tensors.items():
+            if i + 1 in self.tensors:
+                t["w_o_next"] = self.tensors[i + 1]["w_o"]
         self.tpx_tensors = {
             i: _tpx_tensors(t, self.tp_size) if tpx else {}
             for i, t in self.tensors.items()
         }
+        # the model's ring pool (`ErgoModel.ring`), which sets each step's half
+        self.ring = model.ring if ring else None
+        if self.ring is not None:
+            for i, t in self.tensors.items():
+                t |= self.ring.ext[i] | {"ring_tables": self.ring.tables}
+            logger.info(
+                "Ergo monokernel: ring, %d copies a block of rank r - 1's routed "
+                "experts (%d slots), %.1f GiB",
+                hot, ring,
+                sum(v.nbytes * ring // (ring + L.local(self.tp_size))
+                    for d in self.ring.ext.values() for v in d.values()) / 2**30,
+            )  # fmt: skip
         if tpx:
             logger.info(
                 "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
@@ -637,6 +655,8 @@ class ErgoMono:
         return res_out, out
 
     def close(self) -> None:
+        if self.ring is not None:
+            self.ring.close()
         self.peer.close()
 
 
