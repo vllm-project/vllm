@@ -163,6 +163,7 @@ from .qwen2_vl import (
 from .qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM, Qwen3Model
 from .utils import (
     AutoWeightsLoader,
+    DeepStackEmbeddingMixin,
     PPMissingLayer,
     StageMissingLayer,
     WeightsMapper,
@@ -1744,6 +1745,7 @@ class Qwen3VLForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     Qwen2VLEncoderCudaGraphMixin,
+    DeepStackEmbeddingMixin,
     SupportsLoRA,
     SupportsPP,
     SupportsMRoPE,
@@ -1799,12 +1801,17 @@ class Qwen3VLForConditionalGeneration(
             multimodal_config.is_multimodal_pruning_enabled()
         )
 
-    def _init_marker_embed_tokens(self, vllm_config: VllmConfig, prefix: str) -> None:
+    def _init_marker_embed_tokens(
+        self, vllm_config: VllmConfig, prefix: str, *, use_quant_config: bool = True
+    ) -> None:
         """Keep the token embedding on an encoder-only instance that prunes.
 
         Pruned video outputs include the embeddings of the timestamp and
         vision marker tokens, which `--mm-encoder-only` otherwise leaves
         unloaded with the rest of the language model.
+
+        Set `use_quant_config` to False when the full model uses an
+        unquantized token embedding table.
         """
         multimodal_config = vllm_config.model_config.get_multimodal_config()
         if not (
@@ -1817,7 +1824,7 @@ class Qwen3VLForConditionalGeneration(
         self.marker_embed_tokens = VocabParallelEmbedding(
             text_config.vocab_size,
             text_config.hidden_size,
-            quant_config=vllm_config.quant_config,
+            quant_config=vllm_config.quant_config if use_quant_config else None,
             prefix=maybe_prefix(prefix, "language_model.model.embed_tokens"),
         )
         self.hf_to_vllm_mapper = self._get_marker_embed_weights_mapper()
@@ -2624,6 +2631,10 @@ class Qwen3VLForConditionalGeneration(
         # Strip position information from embeddings (last 5 channels)
         # For Qwen3 VL, handle potentially empty frames (from unpacking)
         for mm in multimodal_embeddings:
+            if getattr(mm, "modality", None) == "prompt_embeds":
+                # Passthrough text has no appended visual position channels.
+                mm_embeddings_out.append(mm)
+                continue
             if mm.shape[0] > 0:  # Only process non-empty frames
                 mm_embeddings_out.append(mm[:, :-5])
                 mm_embeddings_pos.append(mm[:, -5:].permute(1, 0).long())
@@ -2677,47 +2688,6 @@ class Qwen3VLForConditionalGeneration(
 
         embeddings_tuple = tuple(multimodal_embeddings)
         return embeddings_tuple
-
-    def _compute_deepstack_embeds(
-        self,
-        inputs_embeds: torch.Tensor,
-        multimodal_embeddings: MultiModalEmbeddings,
-        is_multimodal: torch.Tensor,
-    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
-        visual_lens = [len(x) for x in multimodal_embeddings]
-        multimodal_embeddings_cat = torch.cat(multimodal_embeddings, dim=0)
-
-        (
-            multimodal_embeddings_main,
-            multimodal_embeddings_multiscale,
-        ) = torch.split(
-            multimodal_embeddings_cat,
-            [self.visual_dim, self.multiscale_dim],
-            dim=-1,
-        )
-
-        multimodal_embeddings = torch.split(
-            multimodal_embeddings_main, visual_lens, dim=0
-        )
-        multimodal_embeddings_multiscale = torch.split(
-            multimodal_embeddings_multiscale, visual_lens, dim=0
-        )
-
-        deepstack_input_embeds = inputs_embeds.new_zeros(
-            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
-        )
-
-        deepstack_input_embeds = _merge_multimodal_embeddings(
-            inputs_embeds=deepstack_input_embeds,
-            multimodal_embeddings=multimodal_embeddings_multiscale,
-            is_multimodal=is_multimodal,
-        )
-        deepstack_input_embeds = deepstack_input_embeds.view(
-            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
-        )
-        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
-
-        return deepstack_input_embeds, multimodal_embeddings
 
     def embed_input_ids(
         self,
