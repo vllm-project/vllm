@@ -78,6 +78,27 @@ def test_cohere_request_template_rejected_with_server_template():
         assert invalid_responses.json()["error"]["param"] == "chat_template"
 
 
+def test_cohere_non_string_grounding_is_rejected_as_bad_request():
+    """A cmd4 grounding option of the wrong type is a client error, like an
+    unrecognized string, not a server error."""
+    pytest.importorskip("cohere_melody")
+    model = "facebook/opt-125m"
+    args = ["--tokenizer-mode", "cohere", "--served-model-name", model]
+    with RemoteLaunchRenderServer(model, args) as cohere_server:
+        for kwargs in ({"grounding": True}, {"citation_options": {"mode": 123}}):
+            response = httpx.post(
+                cohere_server.url_for("v1/chat/completions/render"),
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "chat_template_kwargs": kwargs,
+                },
+                timeout=10,
+            )
+            assert response.status_code == 400, response.text
+            assert "Unrecognized cmd4 grounding" in response.json()["error"]["message"]
+
+
 @pytest_asyncio.fixture
 async def client(server):
     async with httpx.AsyncClient(
