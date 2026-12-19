@@ -1188,6 +1188,52 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         else:
             self._mtp_hidden_buffer = None
 
+    def process_weights_after_loading(self) -> None:
+        buffers = (
+            self.topk_indices_buffer,
+            self.candidate_block_buffer,
+            self._mtp_hidden_buffer,
+        )
+        engrams = [
+            layer.engram
+            for layer in islice(self.layers, self.start_layer, self.end_layer)
+            if getattr(layer, "engram", None) is not None
+        ]
+        has_meta_engram = any(engram.staged_rows.is_meta for engram in engrams)
+        if all(b is None or not b.is_meta for b in buffers) and not has_meta_engram:
+            return
+        # A PP stage may have no resident weights. Offloaded Engram tables live on CPU.
+        device = next((p.device for p in self.parameters() if p.is_cuda), None)
+        if device is None:
+            device = next(
+                (
+                    p.device
+                    for name, p in self.named_parameters()
+                    if not p.is_meta and ".engram.embed_tokens." not in name
+                ),
+                None,
+            )
+        if device is None:
+            return
+        for buffer in buffers:
+            if buffer is not None and buffer.is_meta:
+                torch.utils.swap_tensors(
+                    buffer, torch.empty_like(buffer, device=device)
+                )
+        if not has_meta_engram:
+            return
+        max_tokens = self.vllm_config.scheduler_config.max_num_batched_tokens
+        prefetch_stream = (
+            torch.cuda.Stream(device=device)
+            if device.type == "cuda"
+            and any(engram.embed_tokens.cpu_offload for engram in engrams)
+            else None
+        )
+        with torch.device(device):
+            for engram in engrams:
+                engram.materialize_staging(max_tokens, device, prefetch_stream)
+            self.engram_batch = EngramBatch.create(engrams, max_tokens)
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         if not self.embed_tokens.reduce_results:

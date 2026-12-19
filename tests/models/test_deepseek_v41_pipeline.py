@@ -141,3 +141,131 @@ def test_stage_entry_injects_engram_before_mhc_pre(monkeypatch):
     mhc_residual, mhc_pre_mix = mhc_pre_calls[0]
     torch.testing.assert_close(mhc_residual, hidden + 10)
     assert mhc_pre_mix is pre_mix
+
+
+@pytest.mark.skip_global_cleanup
+def test_deepseek_v41_finalize_materializes_meta_scratch_and_engram(monkeypatch):
+    """finalize_model_weights materializes meta scratch buffers and Engram staging
+    in place so model_share / ipc_cache models leave no meta tensors behind."""
+    from transformers import PreTrainedConfig
+
+    from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+    from vllm.config import (
+        EngramConfig,
+        KernelConfig,
+        SchedulerConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+    from vllm.models.deepseek_v41.common.engram import Engram, EngramLayout
+
+    model_module = import_module("vllm.models.deepseek_v41.nvidia.model")
+    config = PreTrainedConfig(
+        hidden_size=16,
+        hc_mult=1,
+        rms_norm_eps=1e-6,
+        engram_layer_ids=[0],
+        engram_num_embeddings=[32],
+        engram_max_ngram_size=2,
+        engram_n_heads=1,
+        engram_head_dim=32,
+        engram_compressed_vocab_size=4,
+        engram_pad_token_id=0,
+        engram_vocab_size=31,
+    )
+    vllm_config = SimpleNamespace(
+        scheduler_config=SchedulerConfig(
+            max_model_len=8,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=8,
+            max_num_seqs=1,
+        ),
+        engram_config=EngramConfig(cpu_offload=False),
+        kernel_config=KernelConfig(),
+        lora_config=None,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(multi_processor_count=1),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+        torch.device("meta"),
+    ):
+        engram = Engram(config, None, EngramLayout(config), 0, False, "engram")
+        topk = torch.empty(8, 4, dtype=torch.int32)
+        candidate = torch.empty(8, 2, dtype=torch.int32)
+        mtp_hidden = torch.empty(8, 16, dtype=torch.bfloat16)
+
+    layer = torch.nn.Module()
+    layer.engram = engram
+    layer.topk_indices_buffer = topk
+    layer.candidate_block_buffer = candidate
+
+    model = model_module.DeepseekV4Model.__new__(model_module.DeepseekV4Model)
+    torch.nn.Module.__init__(model)
+    model.vllm_config = vllm_config
+    model.start_layer = 0
+    model.end_layer = 1
+    model.layers = torch.nn.ModuleList([layer])
+    model.topk_indices_buffer = topk
+    model.candidate_block_buffer = candidate
+    model._mtp_hidden_buffer = mtp_hidden
+    model.engram_batch = None
+    model.norm = torch.nn.Module()
+    model.norm.weight = torch.nn.Parameter(torch.ones(16), requires_grad=False)
+
+    staged = engram.staged_rows
+    assert topk.is_meta and candidate.is_meta and mtp_hidden.is_meta and staged.is_meta
+
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+    ):
+        finalize_model_weights(model)
+
+    for buf, expected_shape in (
+        (topk, (8, 4)),
+        (candidate, (8, 2)),
+        (mtp_hidden, (8, 16)),
+        (staged, (8, 1, 32)),
+    ):
+        assert not buf.is_meta
+        assert buf.device == torch.device("cpu")
+        assert buf.shape == expected_shape
+    # External references keep the same tensor objects after in-place swap.
+    assert layer.topk_indices_buffer is topk
+    assert layer.candidate_block_buffer is candidate
+    assert engram.staged_rows is staged
+
+    # Second finalize (steady-state reload) is a no-op and keeps addresses stable.
+    ptrs = (
+        topk.data_ptr(),
+        candidate.data_ptr(),
+        mtp_hidden.data_ptr(),
+        staged.data_ptr(),
+    )
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+    ):
+        finalize_model_weights(model)
+    assert (
+        topk.data_ptr(),
+        candidate.data_ptr(),
+        mtp_hidden.data_ptr(),
+        staged.data_ptr(),
+    ) == ptrs
+
+    # Peer-row symmetric-memory Engram tables cannot be rebuilt from meta.
+    engram.embed_tokens.peer_rows = 4
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(vllm_config),
+        pytest.raises(RuntimeError, match="symmetric-memory Engram peer tables"),
+    ):
+        finalize_model_weights(model)
