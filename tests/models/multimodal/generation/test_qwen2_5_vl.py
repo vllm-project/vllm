@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.assets.image import ImageAsset
+from vllm.multimodal.utils import encode_video_url, fetch_video
 from vllm.platforms import current_platform
 
 from ....conftest import VIDEO_ASSETS
@@ -245,15 +246,10 @@ def test_qwen2_5_vl_evs_pipeline_parallel(vllm_runner, video_assets, model) -> N
 @pytest.mark.parametrize("model", models)
 def test_qwen2_5_vl_video_fits_max_model_len(vllm_runner, model) -> None:
     num_frames = 60
-    video = np.zeros((num_frames, 504, 896, 3), dtype=np.uint8)
-    metadata = {
-        "fps": 2.0,
-        "duration": num_frames / 2.0,
-        "total_num_frames": num_frames,
-        "frames_indices": list(range(num_frames)),
-        "video_backend": "opencv",
-        "do_sample_frames": False,
-    }
+    frames = np.zeros((num_frames, 504, 896, 3), dtype=np.uint8)
+    video = fetch_video(
+        encode_video_url(frames), video_io_kwargs={"num_frames": num_frames, "fps": 2.0}
+    )
     prompt = qwen2_5_vl_chat_template(VIDEO_PLACEHOLDER, "Describe the video.")
 
     with vllm_runner(
@@ -265,7 +261,7 @@ def test_qwen2_5_vl_video_fits_max_model_len(vllm_runner, model) -> None:
         dtype=target_dtype,
         limit_mm_per_prompt={"image": 0, "video": {"count": 1, "num_frames": 2}},
     ) as vllm_model:
-        outputs = vllm_model.generate_greedy([prompt], 8, videos=[(video, metadata)])
+        outputs = vllm_model.generate_greedy([prompt], 8, videos=[video])
 
     output_ids, output_text = outputs[0]
     assert len(output_ids) > 17280

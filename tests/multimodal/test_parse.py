@@ -17,6 +17,7 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
     VideoProcessorItems,
 )
+from vllm.multimodal.utils import encode_video_url, fetch_video
 
 H, W = 480, 640
 
@@ -325,6 +326,29 @@ def test_frame_size_hwc_chw(frame):
     items = VideoProcessorItems([[frame]])
 
     assert items.get_frame_size(0) == (W, H)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("needs_metadata", [False, True])
+def test_parse_fetched_video_as_single_item(needs_metadata):
+    """A fetched video and a one-element batch have the same frames and key."""
+    video = fetch_video(encode_video_url(np.zeros((4, 16, 24, 3), dtype=np.uint8)))
+    parser = MultiModalDataParser(video_needs_metadata=needs_metadata)
+    items = parser.parse_mm_data({"video": video})["video"]
+    batch = parser.parse_mm_data({"video": [video]})["video"]
+
+    assert isinstance(items, VideoProcessorItems)
+    assert len(items) == 1
+    assert items.get_num_frames(0) == 4
+    assert items.get_frame_size(0) == (24, 16)
+    frames = items.get(0)
+    if needs_metadata:
+        frames, metadata = frames
+        assert metadata == video.media[1]
+    assert frames is video.media[0]
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", video=items.get_item_for_hash(0)
+    ) == MultiModalHasher.hash_kwargs("blake3", video=batch.get_item_for_hash(0))
 
 
 def test_video_with_metadata_tensor_passthrough():

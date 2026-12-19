@@ -419,15 +419,19 @@ class VideoProcessorItems(ProcessorBatchItems[HfVideoItem | None]):
         metadata = self.metadata[index]
         return item if metadata is None else (item, metadata)
 
-    def get_num_frames(self, item_idx: int) -> int:
+    def _get_frames(self, item_idx: int) -> HfVideoItem | None:
         video = self.get(item_idx)
+        return video[0] if isinstance(video, tuple) else video
+
+    def get_num_frames(self, item_idx: int) -> int:
+        video = self._get_frames(item_idx)
         if video is None:
             raise ValueError(f"Cannot get length of cached video at {item_idx}")
 
         return len(video)
 
     def get_frame_size(self, item_idx: int) -> ImageSize:
-        video = self.get(item_idx)
+        video = self._get_frames(item_idx)
         if video is None:
             raise ValueError(f"Cannot get size of cached video at {item_idx}")
         if len(video) == 0:
@@ -883,7 +887,8 @@ class MultiModalDataParser:
 
         data_items: list[VideoItem]
         if (
-            (is_list_of(data, PILImage.Image) and len(data) > 0)
+            isinstance(data, MediaWithBytes)
+            or (is_list_of(data, PILImage.Image) and len(data) > 0)
             or (
                 is_list_of(data, (np.ndarray, torch.Tensor), check="all")
                 and len(data) > 0

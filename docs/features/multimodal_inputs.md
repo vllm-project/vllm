@@ -298,6 +298,10 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
+For a single video, pass the result of `vllm.multimodal.utils.fetch_video(video_url)`
+directly as `multi_modal_data["video"]`. This keeps the decoded frames together
+with their metadata, including the frame rate and sampled frame indices.
+
 Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
 
 ??? code
