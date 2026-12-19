@@ -450,6 +450,10 @@ class Qwen4ExpPLENf4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
     through the lookup and the ETP reduction and are decoded after it.
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._levels: dict[torch.device, torch.Tensor] = {}
+
     @staticmethod
     def row_bytes(embedding_dim: int) -> int:
         return embedding_dim // 2 + 4
@@ -494,9 +498,14 @@ class Qwen4ExpPLENf4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         codes = rows[:, : dim // 2]
         codes = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2)
         scale = rows[:, dim // 2 : dim // 2 + 2].contiguous().view(torch.float16)
-        levels = torch.tensor(
-            NF4_PLE_LEVELS, dtype=torch.float32, device=embeddings.device
-        )
+        # Built once per device, by the eager profile run: a host-to-device
+        # copy is not allowed inside CUDA graph capture.
+        levels = self._levels.get(embeddings.device)
+        if levels is None:
+            levels = torch.tensor(
+                NF4_PLE_LEVELS, dtype=torch.float32, device=embeddings.device
+            )
+            self._levels[embeddings.device] = levels
         values = levels[codes.long()] * scale.float()
         return values.reshape(*embeddings.shape[:-1], -1).to(output_dtype)
 
