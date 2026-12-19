@@ -27,9 +27,9 @@ from vllm.parser.deepseek_v4 import (
     DSML_INVOKE_PREFIX,
     DSML_PARAM_CLOSE,
     DSML_PARAM_START,
+    _convert_dsml_slot_args,
     _dsml_arg_converter,
     _dsml_arg_value_extender,
-    _unwrap_wrapper_args,
 )
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
@@ -40,6 +40,7 @@ from vllm.parser.engine.parser_engine_config import (
 )
 
 if TYPE_CHECKING:
+    from vllm.parser.engine.parser_engine import ToolCallSlot
     from vllm.tokenizers import TokenizerLike
     from vllm.tool_parsers.abstract_tool_parser import Tool
 
@@ -136,11 +137,10 @@ class DeepSeekV32Parser(ParserEngine):
             parser_engine_config=deepseek_v32_config(),
             **kwargs,
         )
-        self._arg_converter = self._convert_args
 
-    def _convert_args(self, raw_args: str, partial: bool) -> str:
-        result = _dsml_arg_converter(raw_args, partial)
-        if not self._tools:
-            return result
-        func_name = next((s.name for s in self._tool_slots if s.args == raw_args), None)
-        return _unwrap_wrapper_args(result, self._tools, func_name)
+    def _convert_slot_args(
+        self, slot: ToolCallSlot, raw_args: str, partial: bool
+    ) -> str:
+        return _convert_dsml_slot_args(
+            self.parser_engine_config, self._tools, slot.name, raw_args, partial
+        )

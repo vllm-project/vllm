@@ -253,3 +253,54 @@ class TestStreaming:
 def test_adjust_request_keeps_special_tokens_skipped(parser, mock_request):
     mock_request.skip_special_tokens = True
     assert parser.adjust_request(mock_request).skip_special_tokens is True
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("tool_obj", "tool_arr", [{"data": {}}, {"data": []}]),
+        ("tool_arr", "tool_obj", [{"data": []}, {"data": {}}]),
+    ],
+)
+def test_parallel_calls_with_identical_raw_args_use_own_schema(
+    mock_request, first, second, expected
+):
+    tools = [
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="tool_obj",
+                parameters={
+                    "type": "object",
+                    "properties": {"data": {"type": "object"}},
+                },
+            )
+        ),
+        ChatCompletionToolsParam(
+            function=FunctionDefinition(
+                name="tool_arr",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "data": {"type": "array", "items": {"type": "string"}}
+                    },
+                },
+            )
+        ),
+    ]
+    mock_request.tools = tools
+    text = tool_block((first, element("data", "")), (second, element("data", "")))
+
+    m3 = MinimaxM3Parser(make_mock_tokenizer({}), tools=tools)
+    res = m3.extract_tool_calls(text, mock_request)
+    assert [tc.function.name for tc in res.tool_calls] == [first, second]
+    assert [json.loads(tc.function.arguments) for tc in res.tool_calls] == expected
+
+    stream_parser = MinimaxM3Parser(make_mock_tokenizer({}), tools=tools)
+    deltas = simulate_tool_streaming(stream_parser, mock_request, list(text))
+    by_idx: dict[int, list[str]] = {}
+    for delta, _ in deltas:
+        if delta and delta.tool_calls:
+            for tc in delta.tool_calls:
+                if tc.function and tc.function.arguments:
+                    by_idx.setdefault(tc.index, []).append(tc.function.arguments)
+    assert [json.loads("".join(by_idx[i])) for i in sorted(by_idx)] == expected
