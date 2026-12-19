@@ -1860,7 +1860,7 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
                 f"unsupported decision_config.json pooling {decision['pooling']!r}"
             )
         attention_mode = decision.get("attention_mode", "causal")
-        if attention_mode not in ("causal", "noncausal_full_attention"):
+        if attention_mode not in ("causal", "noncausal_full_attention", "prefix_bidir"):
             raise ValueError(
                 f"unsupported decision_config.json attention_mode {attention_mode!r}"
             )
@@ -1872,14 +1872,23 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             )
 
         # The full attention layers read the whole prompt in both directions;
-        # the Gated DeltaNet layers stay causal.
-        is_causal = attention_mode == "causal"
+        # the Gated DeltaNet layers stay causal. prefix_bidir reads its blocks
+        # through PrefixLM ranges instead.
+        is_causal = attention_mode != "noncausal_full_attention"
         for config in {
             id(config): config for config in (hf_config, model_config.hf_text_config)
         }.values():
             config.is_causal = is_causal
         # One readout row per answer code.
         hf_config.id2label = dict(enumerate(codes))
+        # Default to the length the checkpoint was validated at.
+        validated = decision.get("validated_length")
+        if validated and model_config.original_max_model_len is None:
+            model_config.max_model_len = min(model_config.max_model_len, validated)
+            logger.info(
+                "Using max model len %d, the checkpoint's validated length",
+                model_config.max_model_len,
+            )
 
         # Probabilities only exist over a question's own options, so the head
         # returns raw code logits unless activation is requested.
@@ -1887,6 +1896,15 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
         assert pooler_config is not None
         if pooler_config.use_activation is None:
             pooler_config.use_activation = False
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        decision = vllm_config.model_config.hf_config.decision_config
+        if decision.get("attention_mode") == "prefix_bidir":
+            # Served as the Qwen3.5 slot-decision models are.
+            Qwen3_5ForSlotDecisionConfig.verify_and_update_config(vllm_config)
+        else:
+            Qwen3_5ForConditionalGenerationConfig.verify_and_update_config(vllm_config)
 
 
 def _verify_slot_overrides(

@@ -1278,7 +1278,6 @@ class D3Strategy(ReadStrategy):
     #: What a noul question's false and true options say without a description.
     NOUL_DESCRIPTIONS = ("No / false", "Yes / true")
     MAX_SCORE_LEVELS = 10
-    VISION_END = "<|vision_end|>"
     #: The runtime reads videos at 2 frames per second, 4 to 32 frames each.
     VIDEO_FPS = 2
     VIDEO_MAX_FRAMES = 32
@@ -1291,6 +1290,10 @@ class D3Strategy(ReadStrategy):
             raise ValueError(f"unknown decision prompt {decision['prompt']!r}")
         self.codes: list[str] = decision["codes"]
         self.temperature = float(decision.get("temperature", 1.0))
+        self.prefix_bidir = decision.get("attention_mode") == "prefix_bidir"
+        if self.prefix_bidir:
+            # Media would need the PrefixLM cache salt to cover them.
+            self.modalities = frozenset()
         self.max_model_len = model_config.max_model_len
         self.tokenizer = context.online_renderer.renderer.get_tokenizer()
 
@@ -1369,6 +1372,20 @@ class D3Strategy(ReadStrategy):
     def _tokens(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False)
 
+    def _prefix_bidir_tokens(self, prompt: str, state: str) -> tuple[list[int], int]:
+        """The prompt's tokens and its state block's length: the tokens that
+        end by the end of the state, as in the runtime."""
+        end = prompt.index("State:\n") + len(f"State:\n{state}")
+        encoded = self.tokenizer(
+            prompt,
+            add_special_tokens=False,
+            return_offsets_mapping=True,  # ty: ignore[unknown-argument]
+        )
+        offsets = encoded["offset_mapping"]
+        return encoded["input_ids"], next(
+            (i for i, (_, stop) in enumerate(offsets) if stop > end), len(offsets)
+        )
+
     async def _render_media(
         self, prefix: str, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
@@ -1446,10 +1463,11 @@ class D3Strategy(ReadStrategy):
 
         engine_inputs: list[EngineInput] = []
         prompt_ids: list[list[int]] = []
+        prefix_lens: list[int] = []
         if placeholders:
             # The media come first, so every prompt starts with the same
-            # prefix, which ends at the last media placeholder.
-            split = prompts[0].rindex(self.VISION_END) + len(self.VISION_END)
+            # prefix, which ends where the state starts.
+            split = prompts[0].index("State:\n")
             prefix = prompts[0][:split]
             if any(not p.startswith(prefix) for p in prompts):
                 raise StructuredDecisionError(
@@ -1461,10 +1479,14 @@ class D3Strategy(ReadStrategy):
                 engine_inputs.append({**media_input, "prompt_token_ids": ids})
                 prompt_ids.append(ids)
         else:
-            prompt_ids = [self._tokens(p) for p in prompts]
-            engine_inputs = [
-                tokens_input(ids, cache_salt=cache_salt) for ids in prompt_ids
-            ]
+            for p in prompts:
+                if self.prefix_bidir:
+                    ids, prefix_len = self._prefix_bidir_tokens(p, state)
+                    prefix_lens.append(prefix_len)
+                else:
+                    ids = self._tokens(p)
+                engine_inputs.append(tokens_input(ids, cache_salt=cache_salt))
+                prompt_ids.append(ids)
         for q, ids in zip(questions, prompt_ids):
             if len(ids) > self.max_model_len:
                 raise StructuredDecisionError(
@@ -1473,10 +1495,14 @@ class D3Strategy(ReadStrategy):
                 )
 
         async def read_one(n: int, engine_input: EngineInput) -> list[float]:
+            extra = {PREFIX_LM_LEN: prefix_lens[n]} if prefix_lens else None
+            params = PoolingParams(
+                task="classify", use_activation=False, extra_kwargs=extra
+            )
             result = None
             async for result in self.context.engine_client.encode(  # noqa: B007
                 engine_input,
-                PoolingParams(task="classify", use_activation=False),
+                params,
                 f"{request_id}-{n}",
                 lora_request=lora_request,
                 trace_headers=trace_headers,

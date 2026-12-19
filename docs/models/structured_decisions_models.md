@@ -372,6 +372,18 @@ serves it as a classification model. All six sizes take the same command:
 vllm serve vllm-sr/d3
 ```
 
+[`vllm-sr/d3-turbo`](https://huggingface.co/vllm-sr/d3-turbo) (27B) takes the
+same command. Its checkpoint declares `prefix_bidir` attention: the full
+attention layers read the state block (the system turn, `State:` and the state)
+and the question block each in both directions, and the question block also
+reads the state block. It reads up to 32,768 tokens per question by default,
+its validated length. On one H200, raise the limit, as long prompts can run out
+of memory at the default:
+
+```bash
+vllm serve vllm-sr/d3-turbo --max-model-len 131072
+```
+
 - Each question is one read of the prompt the checkpoint's `d3_format.py`
   writes: the state, the question and one line per option under an answer
   code. A question's probabilities are the softmax of its options' code
@@ -381,7 +393,9 @@ vllm serve vllm-sr/d3
 - A choice can have up to 255 options. A JSON state is written as JSON text,
   and an empty state as `(empty)`.
 - The full attention layers read the whole prompt in both directions, as the
-  checkpoint declares, so chunked prefill and prefix caching are off.
+  checkpoint declares, so chunked prefill and prefix caching are off. Under
+  `prefix_bidir`, chunked prefill is off, the state block is prefix-cached,
+  and `images` and `videos` return 400.
 - `instructions` returns 400, since the prompt is fixed.
   `chat_template_kwargs` has no effect.
 - `images` and `videos` are placed before the text, images read at up to
@@ -389,7 +403,9 @@ vllm serve vllm-sr/d3
   0.2 megapixels each, as the checkpoint's runtime does. The media are read
   once and shared by every question of the request.
 - `/classify` and `/pooling` return the raw logits of all 255 codes; only the
-  first codes, one per option, belong to a question.
+  first codes, one per option, belong to a question. A `prefix_bidir` prompt
+  sent there is read causally unless it carries its state block's token count,
+  as `PoolingParams(extra_kwargs={"prefix_lm_len": n})` in `LLM.classify`.
 
 ### Kanana-2-v-decide
 
