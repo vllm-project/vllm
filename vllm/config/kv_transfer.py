@@ -124,6 +124,11 @@ class KVTransferConfig:
     consumer once loaded. Must be set on both sides; applies to requests with
     do_remote_decode (producer) or do_remote_prefill (consumer) set."""
 
+    kv_connector_api_version: Literal[1, 2] = 1
+    """KV connector API: 1 runs the connector's worker half on the model thread
+    with each step's metadata; 2 runs it on its own thread, with transfer jobs
+    and results on a channel independent of model steps (prototype)."""
+
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 
@@ -152,6 +157,10 @@ class KVTransferConfig:
     @property
     def is_kv_transfer_instance(self) -> bool:
         return self.kv_connector is not None and self.kv_role in get_args(KVRole)
+
+    @property
+    def uses_api_v2(self) -> bool:
+        return self.is_kv_transfer_instance and self.kv_connector_api_version == 2
 
     @property
     def is_kv_producer(self) -> bool:

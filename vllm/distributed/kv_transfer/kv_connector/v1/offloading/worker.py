@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingSpec,
@@ -77,6 +78,15 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+
+    @property
+    def is_store_writer(self) -> bool:
+        """Whether this worker copies store jobs; the others only report them."""
+        return self._is_store_writer
+
+    def device_pointers(self, spec: GPULoadStoreSpec) -> DevicePointers:
+        """The device pointers of the GPU blocks of `spec`."""
+        return resolve_device_pointers(spec, self._kv_caches)
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches

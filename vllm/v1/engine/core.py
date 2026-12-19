@@ -10,6 +10,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Sequence, Sized
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from dataclasses import asdict
 from enum import IntEnum
 from functools import partial
@@ -36,6 +37,7 @@ from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.kv_transfer.kv_connector.v2.channel import EngineChannel
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -120,7 +122,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -215,8 +217,13 @@ class EngineCore:
         self.check_for_draft_tokens = (
             self.use_spec_decode or vllm_config.model_config.is_diffusion
         )
-        if self.scheduler.connector is not None:
-            self.model_executor.init_kv_output_aggregator(self.scheduler.connector)
+        # KV connector API V2: transfer jobs and results use their own channel.
+        self.kv_channel: EngineChannel | None = None
+        if (kv_transfer := self.scheduler.kv_transfer) is not None:
+            self.kv_channel = EngineChannel.connect(self.model_executor)
+            kv_transfer.bind(self.kv_channel)
+        elif (connector := self.scheduler.get_kv_connector()) is not None:
+            self.model_executor.init_kv_output_aggregator(connector)
         if self.scheduler.ec_connector is not None:
             self.model_executor.init_ec_output_aggregator()
 
@@ -716,13 +723,43 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
+        """Pass a step's output to the scheduler, with the KV transfer results
+        that arrived since the last one (KV connector API V2)."""
+        if self.kv_channel is not None:
+            model_output = self._add_kv_transfer_results(model_output)
+        return self.scheduler.update_from_output(scheduler_output, model_output)
+
+    def _add_kv_transfer_results(
+        self, model_output: ModelRunnerOutput
+    ) -> ModelRunnerOutput:
+        assert self.kv_channel is not None and self.scheduler.kv_transfer is not None
+        results = self.scheduler.kv_transfer.apply(self.kv_channel.take())
+        if results is None:
+            return model_output
+        assert model_output.kv_connector_output is None
+        model_output = copy(model_output)
+        model_output.kv_connector_output = results
+        return model_output
+
+    def apply_kv_transfer_results(self) -> dict[int, EngineCoreOutputs]:
+        """Apply the KV transfer results that arrived, outside a step."""
+        if self.kv_channel is None:
+            return {}
+        model_output = self._add_kv_transfer_results(EMPTY_MODEL_RUNNER_OUTPUT)
+        if model_output is EMPTY_MODEL_RUNNER_OUTPUT:
+            return {}
+        return self.scheduler.update_from_output(
+            SchedulerOutput.make_empty(), model_output
+        )
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
@@ -849,9 +886,7 @@ class EngineCore:
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        engine_core_outputs = self.update_from_output(scheduler_output, model_output)
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -900,6 +935,9 @@ class EngineCore:
         self.structured_output_manager.clear_backend()
         if self.model_executor:
             self.model_executor.shutdown()
+        # After the workers, which may still send results while shutting down.
+        if self.kv_channel is not None:
+            self.kv_channel.close()
         if self.scheduler:
             self.scheduler.shutdown()
 
@@ -1980,10 +2018,31 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        if (
+            not model_executed
+            and self.scheduler.has_requests()
+            and not self._wait_for_kv_transfers()
+        ):
             time.sleep(0.001)
 
         return model_executed
+
+    def _wait_for_kv_transfers(self) -> bool:
+        """KV connector API V2: when nothing can progress until a transfer job
+        reports, sleep until a report or a client request arrives, then apply
+        the reports."""
+        if self.kv_channel is None or not self.scheduler.waits_only_for_kv_transfers():
+            return False
+        wake = partial(
+            self.input_queue.put_nowait, (EngineCoreRequestType.WAKEUP, None)
+        )
+        if self.kv_channel.wake_on_report(wake):
+            with get_watch_dog().disable():
+                request = self.input_queue.get()
+            self._handle_client_request(*request)
+        for output in self.apply_kv_transfer_results().items():
+            self.output_queue.put_nowait(output)
+        return True
 
     def _notify_idle_state_callbacks(self) -> None:
         while self._idle_state_callbacks:

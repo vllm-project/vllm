@@ -181,6 +181,9 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
+    # The last scheduled step when the block was last freed: a step that may
+    # still access its previous contents (KV connector API V2).
+    freed_step: int = 0
 
     def set_block_hash(
         self,

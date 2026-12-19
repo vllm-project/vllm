@@ -160,6 +160,17 @@ class WorkerBase:
         """Basic health check (override for device-specific checks)."""
         return
 
+    def init_kv_connector_v2(
+        self, engine_id: bytes, local_only: bool, command_address: str
+    ) -> tuple[str, bytes]:
+        """KV connector API V2: open this worker's end of the connector
+        channel to the engine core whose routing id is `engine_id`. Returns the
+        address the engine core reads reports from and the routing id it sends
+        commands to."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support KV connector API V2."
+        )
+
     def next_kv_transfer_poll_time(self) -> float | None:
         """When `poll_kv_transfers()` is next due between RPCs
         (`time.monotonic()`), or None if it isn't needed."""

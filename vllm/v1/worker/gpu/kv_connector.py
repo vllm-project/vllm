@@ -38,6 +38,9 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorTransferResults,
     )
+    from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
+        KVConnectorWorkerRuntime,
+    )
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -132,6 +135,39 @@ class KVConnector:
 
     def reset_capture_state(self) -> None:
         pass
+
+    def shutdown(self) -> None:
+        pass
+
+
+class V2KVConnector(KVConnector):
+    """KV connector API V2: the model thread makes no connector calls. It only
+    records, after each step's GPU work, that the step is enqueued, so the
+    worker's connector thread can order transfers after it."""
+
+    def __init__(self, runtime: "KVConnectorWorkerRuntime"):
+        self.runtime = runtime
+        self._step = 0
+
+    def handle_preemptions(self, scheduler_output: "SchedulerOutput") -> None:
+        self._step = scheduler_output.kv_step
+
+    def post_forward(
+        self, finished_req_ids: set[str], defer_finalize: bool = False
+    ) -> KVConnectorOutput | None:
+        if not defer_finalize:
+            self.runtime.record_step(self._step)
+        return None
+
+    def finalize_step(self) -> None:
+        self.runtime.record_step(self._step)
+
+    def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
+        self.runtime.record_step(scheduler_output.kv_step)
+        return EMPTY_MODEL_RUNNER_OUTPUT
+
+    def shutdown(self) -> None:
+        self.runtime.shutdown()
 
 
 class ActiveKVConnector(KVConnector):
@@ -485,6 +521,17 @@ def get_kv_connector(
     kv_caches_dict: KVCacheViews,
     output_copy_stream: torch.Stream,
 ) -> KVConnector:
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is not None and kv_transfer_config.uses_api_v2:
+        from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
+            KVConnectorWorkerRuntime,
+        )
+
+        return V2KVConnector(
+            KVConnectorWorkerRuntime.from_config(
+                vllm_config, kv_cache_config, kv_caches_dict
+            )
+        )
     if not has_kv_transfer_group():
         # No-op connector.
         return NO_OP_KV_CONNECTOR

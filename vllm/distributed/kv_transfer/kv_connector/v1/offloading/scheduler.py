@@ -2207,6 +2207,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         return stats
 
+    def has_stores_to_make(self, req_id: ReqId) -> bool:
+        """Whether store jobs not yet made will read the GPU blocks of the
+        finished request `req_id`."""
+        req_status = self._req_status.get(req_id)
+        return req_status is not None and any(
+            handler.offers_more(req_status) for handler in self._store_handlers.values()
+        )
+
     def request_finished(
         self,
         request: Request,
