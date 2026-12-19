@@ -245,6 +245,12 @@ class EngineCore:
             and parallel_config.pipeline_parallel_size > 1
             and parallel_config.data_parallel_size == 1
         )
+        self._drain_kv_producer = (
+            self.batch_queue_size > 1
+            and parallel_config.pipeline_parallel_size == 1
+            and kv_connector is not None
+            and kv_connector.requires_kv_delivery
+        )
 
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
@@ -724,6 +730,13 @@ class EngineCore:
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
+    def _should_drain_kv_producer(self, batch_queue: deque) -> bool:
+        """PP=1 KV producer: drain a step finishing a KV hand-off before
+        scheduling and launching the next batch behind it."""
+        return self._drain_kv_producer and any(
+            so.has_finishing_kv_producer_req for _, so, _ in batch_queue
+        )
+
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
         as soon as a request is added, to schedule it into the slot."""
@@ -780,7 +793,11 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if (
+            self.deferred_step is None
+            and not self._should_drain_kv_producer(batch_queue)
+            and self.scheduler.should_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -818,11 +835,14 @@ class EngineCore:
             if self.deferred_step is None:
                 # Add this step's future to the queue.
                 batch_queue.appendleft((future, scheduler_output, exec_future))
-                if len(batch_queue) < self.batch_queue_size and (
-                    model_executed or self.scheduler.should_schedule()
+                if (
+                    len(batch_queue) < self.batch_queue_size
+                    and not self._should_drain_kv_producer(batch_queue)
+                    and (model_executed or self.scheduler.should_schedule())
                 ):
-                    # Don't block on next worker response unless the queue is full
-                    # or there are no more requests to schedule.
+                    # Don't block on next worker response unless the queue is full,
+                    # a finishing KV-producer step needs draining, or there are no
+                    # more requests to schedule.
                     return None, model_executed
 
         elif not batch_queue:
@@ -1977,10 +1997,11 @@ class EngineCoreProc(EngineCore):
         # Post-step hook.
         self.post_step(model_executed)
 
-        # If no model execution happened but there is still scheduler work
-        # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
-        # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        # If no model execution happened (and no batch output was drained) but
+        # there is still scheduler work (e.g. WAITING_FOR_REMOTE_KVS or delayed
+        # KV connector frees), yield the GIL briefly to allow background
+        # transfer threads to make progress.
+        if not model_executed and not outputs and self.scheduler.has_requests():
             time.sleep(0.001)
 
         return model_executed
@@ -2976,7 +2997,17 @@ class DPEngineCoreProc(EngineCoreProc):
                 elif not state.commit_requested and state.is_ready_for_switch():
                     self.process_input_queue_block = True
 
+            drained_kv_producer = (
+                self.batch_queue is not None
+                and self._should_drain_kv_producer(self.batch_queue)
+            )
             executed = self._process_engine_step()
+            if drained_kv_producer:
+                assert self.batch_queue is not None
+                while self._should_drain_kv_producer(self.batch_queue):
+                    self._process_engine_step()
+                if self.scheduler.should_schedule():
+                    executed = self._process_engine_step()
             # Submit deferred sampling before a dummy forward can overwrite
             # the worker's pending execution state.
             while self.deferred_step is not None:
