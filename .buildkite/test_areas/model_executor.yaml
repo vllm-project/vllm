@@ -110,6 +110,8 @@ steps:
   - vllm/distributed/weight_transfer/
   - vllm/model_executor/utils.py
   - vllm/model_executor/parameter.py
+  - vllm/preload/model_share.py
+  - vllm/preload/utils.py
   - vllm/v1/worker/extensible_kv_cache.py
   - vllm/v1/worker/gpu_worker.py
   - vllm/v1/worker/weight_checker.py
@@ -118,6 +120,7 @@ steps:
   - tests/model_executor/model_loader/test_direct_reload.py
   - tests/model_executor/model_loader/test_load_plan.py
   - tests/model_executor/model_loader/test_expert_substitution.py
+  - tests/model_executor/model_loader/test_model_share_deferrable.py
   - tests/model_executor/model_loader/test_reload_refit.py
   - tests/model_executor/model_loader/test_weight_checksum.py
   working_dir: "/vllm-workspace/"
@@ -129,6 +132,7 @@ steps:
     tests/model_executor/model_loader/test_direct_reload.py
     tests/model_executor/model_loader/test_load_plan.py
     tests/model_executor/model_loader/test_expert_substitution.py
+    tests/model_executor/model_loader/test_model_share_deferrable.py
     tests/model_executor/model_loader/test_weight_checksum.py
   - >-
     pytest -v -s tests/model_executor/model_loader/test_reload_refit.py

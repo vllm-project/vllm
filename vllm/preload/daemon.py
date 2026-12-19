@@ -146,6 +146,7 @@ from vllm.preload.utils import (
     exported_weight_bytes,
     format_daemon_role,
     is_draft_model_cacheable,
+    track_post_load_param_access,
     warmup_runner,
 )
 from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
@@ -400,15 +401,16 @@ class WeightCacheDaemon:
         # Attention backends may take workspace at construction, like in the
         # engine's worker init.
         init_workspace_manager(target_device)
-        if self.d2d.seeds_weights:
-            return self.model_share.load_model()
-        loader = get_model_loader(load_config)
-        with set_default_torch_dtype(model_config.dtype):
-            with target_device:
-                model = loader.create_model(vllm_config, model_config)
-            check_ipc_quant_support(model)
-            loader.load_weights(model, model_config)
-            process_weights_after_loading(model, model_config, target_device)
+        with track_post_load_param_access():
+            if self.d2d.seeds_weights:
+                return self.model_share.load_model()
+            loader = get_model_loader(load_config)
+            with set_default_torch_dtype(model_config.dtype):
+                with target_device:
+                    model = loader.create_model(vllm_config, model_config)
+                check_ipc_quant_support(model)
+                loader.load_weights(model, model_config)
+                process_weights_after_loading(model, model_config, target_device)
         return model.eval()
 
     def serve_forever(self, ready_callback: Callable[[], None] | None = None) -> None:
