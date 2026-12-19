@@ -41,6 +41,9 @@ def get_mm_max_toks_per_item(
     }
 
 
+_MAX_ACCEPTED_ITEM_EMBEDS: dict[tuple, int] = {}
+
+
 class MultiModalBudget:
     """Helper class to calculate budget information for multi-modal models."""
 
@@ -118,9 +121,33 @@ class MultiModalBudget:
 
         # Encoder budget is computed from all active modalities (including
         # embedding-only ones that need encoder cache space).
+        # With a server frame limit (video `max_num_frames`), size the budget for
+        # the largest item the server accepts rather than the processor's
+        # declared maximum, which can be a context-length video. Items above it
+        # are rejected at admission (InputProcessor).
+        # Profiling size hints in limit_mm_per_prompt shrink the dummy items but
+        # are not enforced on requests, so the measurement would be too small.
+        max_accepted_item_embeds = None
+        mm_config = model_config.get_multimodal_config()
+        has_size_hints = any(
+            getattr(options, hint, None) is not None
+            for options in mm_config.limit_per_prompt.values()
+            for hint in ("width", "height", "num_frames", "length")
+        )
+        if (
+            mm_config.media_io_kwargs.get("video", {}).get("max_num_frames")
+            and not has_size_hints
+            and active_mm_max_toks_per_item.keys() == tower_mm_max_toks_per_item.keys()
+            and max(active_mm_max_toks_per_item.values(), default=0)
+            > scheduler_config.max_num_batched_tokens
+        ):
+            max_accepted_item_embeds = self._max_accepted_item_embeds(
+                tower_mm_max_toks_per_item
+            )
         encoder_compute_budget, encoder_cache_size = compute_mm_encoder_budget(
             scheduler_config,
             active_mm_max_toks_per_item,
+            max_accepted_item_embeds,
         )
 
         self.encoder_compute_budget = encoder_compute_budget
@@ -140,6 +167,33 @@ class MultiModalBudget:
         self.mm_max_toks_per_item = tower_mm_max_toks_per_item
         self.mm_max_items_per_prompt: Mapping[str, int] = mm_max_items_per_prompt
         self.mm_max_items_per_batch: Mapping[str, int] = mm_max_items_per_batch
+
+    def _max_accepted_item_embeds(self, max_toks_per_item: Mapping[str, int]) -> int:
+        """Embeddings of the largest item the server accepts: one processed dummy
+        item per modality, built at the server's media limits. Computed once per
+        process, since several components build a MultiModalBudget."""
+        key = (
+            self.model_config.model,
+            self.max_model_len,
+            repr(sorted(max_toks_per_item)),
+            repr(self.model_config.get_multimodal_config()),
+        )
+        if key not in _MAX_ACCEPTED_ITEM_EMBEDS:
+            largest = 0
+            for modality in max_toks_per_item:
+                with set_default_torch_num_threads():
+                    dummy = self.processor.get_dummy_mm_inputs(
+                        mm_counts={modality: 1}, seq_len=self.max_model_len
+                    )
+                largest = max(
+                    largest,
+                    sum(
+                        p.get_num_embeds()
+                        for p in dummy["mm_placeholders"].get(modality, ())
+                    ),
+                )
+            _MAX_ACCEPTED_ITEM_EMBEDS[key] = largest
+        return _MAX_ACCEPTED_ITEM_EMBEDS[key]
 
     def _get_max_items(
         self,

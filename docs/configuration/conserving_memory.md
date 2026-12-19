@@ -187,6 +187,19 @@ For backward compatibility, passing an integer works as before and is interprete
 !!! warning
     These size hints currently only affect activation memory profiling. Encoder cache size is determined by the actual inputs at runtime and is not limited by these hints.
 
+## Multi-modal encoder budget
+
+At startup, vLLM reserves vision-encoder memory for one scheduler step's worth of encoder work. That work is at least `max_num_batched_tokens`, raised to fit the largest item the model's processor declares. Some models, such as Nemotron VL, declare a video as long as the whole context. For them the reservation covers dozens of real videos, and that memory comes out of the KV cache.
+
+Setting a frame limit with `max_num_frames` in the video `--media-io-kwargs` lets vLLM size the reservation for the largest item the server actually accepts instead. vLLM measures that size at startup and logs it. Items larger than it are rejected with a 400 error.
+
+```bash
+vllm serve nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4 \
+  --media-io-kwargs '{"video": {"fps": 2, "num_frames": 128, "max_num_frames": 128}}'
+```
+
+Without `max_num_frames`, or when `--limit-mm-per-prompt` sets profiling size hints (such as `width`, `height` or `num_frames`), the reservation is unchanged. See [Limiting frames per video](../features/multimodal_inputs.md#limiting-frames-per-video).
+
 ## Multi-modal processor arguments
 
 For certain models, you can adjust the multi-modal processor arguments to

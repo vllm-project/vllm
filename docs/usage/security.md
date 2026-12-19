@@ -386,6 +386,9 @@ configuration.
 Only deployments whose API clients are trusted should start the server with
 `--trust-request-mm-kwargs` to restore per-request overrides. Do not enable
 this option on an endpoint exposed to untrusted clients.
+When you do enable it, set `max_num_frames` in the server's video
+`--media-io-kwargs` to bound how many frames a request can ask for; see
+[Limiting frames per video](../features/multimodal_inputs.md#limiting-frames-per-video).
 
 The Rust frontend's gRPC `GenerateRequest` accepts `media_io_kwargs` without
 this option, because the [gRPC interface](#grpc-interface) serves only trusted

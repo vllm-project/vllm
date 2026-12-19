@@ -854,3 +854,94 @@ def test_video_jpeg_budget_charges_stacked_output(
     assert metadata["video_backend"] == "jpeg_sequence"
     # Per-frame decodes plus the stacked output.
     assert budget.used == side * side * 4 * count + frames.nbytes
+
+
+# ------------------ server video frame limit (max_num_frames) ------------------ #
+FRAME_LIMIT = {"num_frames": 128, "fps": 2, "max_num_frames": 128}
+
+
+@pytest.mark.parametrize("num_frames", [129, 1024])
+def test_video_frame_limit_rejects_requests_above_it(num_frames):
+    from vllm.exceptions import VLLMValidationError
+
+    with pytest.raises(VLLMValidationError, match="exceeds the maximum"):
+        VideoMediaIO.merge_kwargs(FRAME_LIMIT, {"num_frames": num_frames})
+
+
+def test_video_frame_limit_accepts_all_frames_requests():
+    """All frames (num_frames=-1) is checked against the video's real count."""
+    merged = VideoMediaIO.merge_kwargs(FRAME_LIMIT, {"num_frames": -1})
+    video_io = VideoMediaIO(ImageMediaIO(), **merged)
+    assert video_io.num_frames == -1
+    assert video_io.max_num_frames == 128
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_frame_limit_all_frames_served_when_video_fits(tmp_path):
+    data = _write_opencv_test_video(tmp_path, side=32, num_frames=8)
+    video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=8)
+
+    frames, _ = video_io.load_bytes(data).media
+
+    assert frames.shape[0] == 8
+
+
+@pytest.mark.skip_global_cleanup
+def test_video_frame_limit_all_frames_rejected_before_decoding(tmp_path):
+    from vllm.exceptions import VLLMValidationError
+
+    data = _write_opencv_test_video(tmp_path, side=512, num_frames=8)
+    frame_bytes = 512 * 512 * 3
+    video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=4)
+
+    tracemalloc.start()
+    try:
+        with pytest.raises(VLLMValidationError, match="has 8 frames"):
+            video_io.load_bytes(data)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert peak < 2 * frame_bytes
+
+
+def test_video_frame_limit_all_frames_base64_jpeg():
+    from vllm.exceptions import VLLMValidationError
+
+    data = ",".join(_make_jpeg_b64_frames(6))
+    within = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=6)
+    frames, _ = within.load_base64("video/jpeg", data)
+    assert frames.shape[0] == 6
+
+    above = VideoMediaIO(ImageMediaIO(), num_frames=-1, max_num_frames=4)
+    with pytest.raises(VLLMValidationError, match="has 6 frames"):
+        above.load_base64("video/jpeg", data)
+
+
+def test_video_frame_limit_accepts_requests_within_it_unchanged():
+    merged = VideoMediaIO.merge_kwargs(FRAME_LIMIT, {"num_frames": 64})
+    video_io = VideoMediaIO(ImageMediaIO(), **merged)
+    # Served exactly as asked: no clamping, and fps is not forced on it.
+    assert video_io.num_frames == 64
+    assert "fps" not in video_io.kwargs
+    assert "max_num_frames" not in video_io.kwargs
+    # fps only lowers the sampled frame count, so any fps is accepted.
+    merged = VideoMediaIO.merge_kwargs(FRAME_LIMIT, {"fps": 30})
+    assert VideoMediaIO(ImageMediaIO(), **merged).kwargs["fps"] == 30
+
+
+def test_video_frame_limit_cannot_be_raised_by_a_request():
+    merged = VideoMediaIO.merge_kwargs(
+        FRAME_LIMIT, {"num_frames": 100, "max_num_frames": 4096}
+    )
+    assert merged["max_num_frames"] == 128
+
+
+def test_video_server_default_must_respect_frame_limit():
+    with pytest.raises(ValueError, match="max_num_frames"):
+        VideoMediaIO(ImageMediaIO(), num_frames=256, max_num_frames=128)
+
+
+def test_video_without_frame_limit_is_unchanged():
+    merged = VideoMediaIO.merge_kwargs({"num_frames": 32}, {"num_frames": 1024})
+    assert VideoMediaIO(ImageMediaIO(), **merged).num_frames == 1024

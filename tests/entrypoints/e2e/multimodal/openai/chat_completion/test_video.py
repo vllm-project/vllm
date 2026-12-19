@@ -35,7 +35,7 @@ def server():
         "--limit-mm-per-prompt",
         json.dumps({"video": MAXIMUM_VIDEOS}),
         "--media-io-kwargs",
-        json.dumps({"video": {"num_frames": 32}}),
+        json.dumps({"video": {"num_frames": 32, "max_num_frames": 32}}),
         "--trust-request-mm-kwargs",
     ]
 
@@ -229,6 +229,36 @@ async def test_request_media_io_kwargs_override_uses_fewer_video_frames(
     assert default_resp.usage is not None
     assert override_resp.usage is not None
     assert override_resp.usage.prompt_tokens < default_resp.usage.prompt_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_name", [MODEL_NAME])
+@pytest.mark.parametrize("video_url", [TEST_VIDEO_URLS[0]])
+async def test_max_num_frames_rejects_larger_requests(
+    client: openai.AsyncOpenAI, model_name: str, video_url: str
+):
+    """A request cannot be silently served with fewer frames than it asked
+    for: above the server's max_num_frames it is rejected, and an all-frames
+    request is checked against the video's sampled frame count."""
+    messages = dummy_messages_from_video_url(video_url)
+
+    async def chat(video_kwargs: dict):
+        return await client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            max_completion_tokens=1,
+            temperature=0.0,
+            extra_body={"media_io_kwargs": {"video": video_kwargs}},
+        )
+
+    with pytest.raises(openai.BadRequestError, match="maximum of 32 frames"):
+        await chat({"num_frames": 64})
+    with pytest.raises(openai.BadRequestError, match="maximum of 32 frames"):
+        await chat({"num_frames": -1})
+
+    # All frames at 1 fps fits the limit for this short clip.
+    resp = await chat({"num_frames": -1, "fps": 1})
+    assert resp.usage is not None and resp.usage.prompt_tokens > 0
 
 
 @pytest.mark.asyncio

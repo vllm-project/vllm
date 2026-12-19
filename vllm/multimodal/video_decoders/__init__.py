@@ -13,6 +13,7 @@ from .base import (
     charge_sampled_frames,
     charging_sampled_frames,
     check_frame_pixel_limit,
+    check_sampled_num_frames,
 )
 
 VideoDecoderBackend = Literal["opencv", "torchcodec", "pynvvideocodec", "deepstream"]
@@ -121,6 +122,7 @@ __all__ = [
     "VideoTargetMetadata",
     "charge_frame_copies",
     "charge_sampled_frames",
+    "check_sampled_num_frames",
     "charging_sampled_frames",
     "check_frame_pixel_limit",
     "decode_video",

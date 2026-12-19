@@ -1092,6 +1092,22 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   --media-io-kwargs '{"video": {"backend": "deepstream", "pool_size": 12}}'
 ```
 
+#### Limiting frames per video
+
+Set `max_num_frames` in the server's video `--media-io-kwargs` to cap how many frames one video may contribute:
+
+```bash
+vllm serve <model> --trust-request-mm-kwargs \
+  --media-io-kwargs '{"video": {"fps": 2, "num_frames": 128, "max_num_frames": 128}}'
+```
+
+- A request can't raise the limit.
+- A request asking for more frames (`media_io_kwargs={"video": {"num_frames": 1024}}`) is rejected with a 400 error. It is never served with fewer frames than it asked for.
+- A request for all frames (`num_frames: -1`) is accepted when the video's sampled frame count, after `fps`, is within the limit. Otherwise it is rejected before any frame is decoded.
+- `fps` needs no limit of its own, because it only lowers the sampled frame count.
+
+The limit has no default. When it is set, vLLM also sizes its encoder memory reservation for the largest item the server accepts; see [Multi-modal encoder budget](../configuration/conserving_memory.md#multi-modal-encoder-budget).
+
 #### Pre-extracted Frame Sequences with `media_io_kwargs`
 
 When you extract video frames on the client side and send them as `video/jpeg` (base64-concatenated JPEG frames), you can preserve the original video metadata by using `media_io_kwargs` in your request. This enables more accurate video understanding by preserving temporal information that would otherwise be lost during client-side frame extraction.

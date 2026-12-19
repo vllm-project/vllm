@@ -893,7 +893,10 @@ class NanoNemotronVLDummyInputsBuilder(
                 seq_len, mm_counts.get("video", 0)
             )
             mm_config = self.info.ctx.get_mm_config()
-            if num_frames := mm_config.media_io_kwargs.get("video", {}).get(
+            # The largest video the server accepts: its max_num_frames ceiling
+            # when set, else its default num_frames.
+            video_io = mm_config.media_io_kwargs.get("video", {})
+            if num_frames := video_io.get("max_num_frames") or video_io.get(
                 "num_frames"
             ):
                 assert num_frames > 0

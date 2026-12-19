@@ -64,12 +64,17 @@ def _reset_decode_pool() -> None:
 atexit.register(_reset_decode_pool)
 
 
-def _decode_with_budget(conn: Connection, fn, /, *args, **kwargs):
+def _decode_with_budget(
+    conn: Connection, max_num_frames: int | None, fn, /, *args, **kwargs
+):
     def charge(num_bytes: int) -> None:
         conn.send_bytes(str(num_bytes).encode())
         conn.recv_bytes()  # Wait for the request's budget before allocating frames.
 
-    with conn, charging_sampled_frames(SampledFramesCharge(charge)):
+    with (
+        conn,
+        charging_sampled_frames(SampledFramesCharge(charge, max_num_frames)),
+    ):
         return fn(*args, **kwargs)
 
 
@@ -88,7 +93,14 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
 
         parent, worker = multiprocessing.Pipe()
         with parent, worker:
-            future = pool.submit(_decode_with_budget, worker, fn, *args, **kwargs)
+            future = pool.submit(
+                _decode_with_budget,
+                worker,
+                charge.max_num_frames,
+                fn,
+                *args,
+                **kwargs,
+            )
             # Opening the video can fail before the worker requests a charge.
             while not future.done():
                 if parent.poll(0.1):

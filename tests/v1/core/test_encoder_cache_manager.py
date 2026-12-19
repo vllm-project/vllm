@@ -644,3 +644,32 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+# ---------- budget from the largest item the server accepts ---------- #
+@pytest.mark.parametrize("measured", [None, 200_000])
+def test_encoder_budget_uses_declared_maximum_without_a_smaller_measured_item(
+    measured,
+):
+    config = _scheduler_config(max_num_batched_tokens=16384)
+    budget = compute_mm_encoder_budget(config, {"video": 131072}, measured)
+    assert budget == (131072, 131072)
+
+
+@pytest.mark.parametrize(
+    ("measured", "expected"),
+    # whole items covering one step, or one item larger than a step
+    [(10173, 2 * 10173), (8192, 16384), (66948, 66948)],
+)
+def test_encoder_budget_sized_from_the_largest_accepted_item(measured, expected):
+    config = _scheduler_config(max_num_batched_tokens=16384)
+    budget = compute_mm_encoder_budget(config, {"video": 1048576}, measured)
+    assert budget == (expected, expected)
+
+
+def test_encoder_budget_keeps_a_larger_requested_cache():
+    config = _scheduler_config(max_num_batched_tokens=16384, encoder_cache_size=48000)
+    assert compute_mm_encoder_budget(config, {"video": 1048576}, 10173) == (
+        2 * 10173,
+        48000,
+    )

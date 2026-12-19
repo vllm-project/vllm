@@ -44,3 +44,37 @@ def test_profile_items_follow_processed_dummy(
 
     assert budget.mm_max_toks_per_item["image"] == 16384
     assert len(budget.get_dummy_encoder_profile_inputs()) == num_profile_items
+
+
+def test_measured_budget_ignores_profiling_size_hints():
+    """Profiling size hints in limit_mm_per_prompt are not enforced on
+    requests, so they must not shrink the budget sized from max_num_frames."""
+
+    def budget(video_limit: dict[str, int] | int) -> tuple[int, int]:
+        ctx = build_model_context(
+            MODEL,
+            model_config_kwargs={
+                "max_model_len": 32768,
+                "media_io_kwargs": {"video": {"num_frames": -1, "max_num_frames": 128}},
+            },
+            limit_mm_per_prompt={"image": 0, "video": video_limit},
+        )
+        vllm_config = VllmConfig(
+            model_config=ctx.model_config,
+            scheduler_config=SchedulerConfig(
+                max_num_batched_tokens=4096,
+                max_model_len=32768,
+                is_encoder_decoder=False,
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+        mm_budget = MultiModalBudget(
+            vllm_config, MULTIMODAL_REGISTRY, enable_cache=False
+        )
+        return mm_budget.encoder_compute_budget, mm_budget.encoder_cache_size
+
+    hinted = budget({"count": 1, "width": 224, "height": 224, "num_frames": 2})
+
+    assert hinted == budget(1)
+    # A 64-frame 448x448 video, within the frame limit, has 8192 embeddings.
+    assert min(hinted) >= 8192
