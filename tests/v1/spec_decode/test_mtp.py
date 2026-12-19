@@ -11,6 +11,7 @@ from transformers import AutoConfig, PreTrainedConfig
 
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import (
+    CacheConfig,
     ModelConfig,
     ParallelConfig,
     SpeculativeConfig,
@@ -186,3 +187,36 @@ def test_deepseek_v4_mtp_hidden_buffer_skips_aux_drafters(method, expected):
             draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
         )
     assert needs_mtp_hidden_buffer(spec_config) is expected
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "skip_layers"),
+    [
+        # NVFP4 full attention + FP8 sliding window, target layer 0 kept in
+        # BF16: MTP layer 0 must not match the "0" meant for target layer 0.
+        ("nvfp4_swa_fp8", ["0"]),
+        # Layer-wise checkpoint KV cache dtypes: "auto" resolves per layer.
+        ("auto", []),
+    ],
+)
+def test_gemma4_mtp_takes_target_kv_cache_dtype(cache_dtype, skip_layers):
+    """Gemma4 MTP layers read their target layer's KV cache, so they take its
+    resolved KV cache dtype instead of resolving their own."""
+    from vllm.model_executor.models.gemma4_mtp import _kv_sharing_cache_config
+
+    cache_config = CacheConfig(
+        cache_dtype=cache_dtype, kv_cache_dtype_skip_layers=skip_layers
+    )
+    target_layer = SimpleNamespace(kv_cache_dtype="fp8")
+    draft_config = _kv_sharing_cache_config(cache_config, target_layer)
+    assert draft_config.cache_dtype == "fp8"
+    assert draft_config.kv_cache_dtype_skip_layers == []
+    assert cache_config.kv_cache_dtype_skip_layers == skip_layers
+
+
+def test_gemma4_mtp_keeps_cache_config_for_uniform_kv_cache_dtype():
+    from vllm.model_executor.models.gemma4_mtp import _kv_sharing_cache_config
+
+    cache_config = CacheConfig(cache_dtype="nvfp4")
+    target_layer = SimpleNamespace(kv_cache_dtype="nvfp4")
+    assert _kv_sharing_cache_config(cache_config, target_layer) is cache_config

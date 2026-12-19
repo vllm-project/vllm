@@ -1417,7 +1417,9 @@ def plan_kv_cache(
     )
     # Every worker receives the scheduler's new_block_ids_to_zero.
     needs_zeroing = any(
-        stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
+        stage.has_mamba_layers
+        or stage.has_mixed_precision_kv_cache
+        or stage.has_mixed_layout_nvfp4_kv_cache
         for stage in stage_configs
     )
     for config in (scheduler_config, *stage_configs):
