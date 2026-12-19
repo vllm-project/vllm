@@ -19,6 +19,7 @@ from tests.v1.engine.utils import (
     MockEngineCore,
 )
 from vllm import PoolingParams
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.exceptions import RetryableRequestError, VLLMValidationError
 from vllm.logprobs import FlatLogprobs, Logprob, PromptLogprobs, SampleLogprobs
@@ -257,23 +258,16 @@ def test_request_lists_are_untracked():
     assert not gc.is_tracked(state.detokenizer.token_ids)
 
 
-@pytest.mark.parametrize("do_remote_prefill", [True, False])
-def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
-    """P/D disaggregation: num_cached_tokens should report the P worker's
-    cache hits (passed via kv_transfer_params) instead of the local count,
-    which sees the KVs pulled from the remote prefill as a ~100% hit.
-    """
-    output_processor = OutputProcessor(tokenizer=None, collect_stats=False)
-
-    prompt_tokens = [1, 2, 3, 4, 5, 6, 7, 8]
-    kv_transfer_params = {
-        "do_remote_prefill": do_remote_prefill,
-        "remote_prefill_cached_tokens": 5,
-    }
-    request = EngineCoreRequest(
+def _make_prefill_request(
+    do_remote_prefill: bool, remote_cached_tokens: int | None
+) -> EngineCoreRequest:
+    kv_transfer_params: dict[str, bool | int] = {"do_remote_prefill": do_remote_prefill}
+    if remote_cached_tokens is not None:
+        kv_transfer_params["remote_prefill_cached_tokens"] = remote_cached_tokens
+    return EngineCoreRequest(
         request_id="request-0-int",
         external_req_id="request-0",
-        prompt_token_ids=prompt_tokens,
+        prompt_token_ids=[1, 2, 3, 4, 5, 6, 7, 8],
         mm_features=None,
         arrival_time=0,
         lora_request=None,
@@ -285,28 +279,77 @@ def test_remote_prefill_cached_tokens_override(do_remote_prefill: bool):
         ),
         pooling_params=None,
     )
+
+
+@pytest.mark.parametrize(
+    ("do_remote_prefill", "remote_cached_tokens", "expected_usage"),
+    [(True, 5, 5), (True, 0, 0), (True, None, 7), (False, 5, 7)],
+)
+def test_remote_prefill_cached_tokens_override(
+    do_remote_prefill: bool, remote_cached_tokens: int | None, expected_usage: int
+):
+    """Report Prefill hits in usage and Decode hits in request metrics."""
+    output_processor = OutputProcessor(tokenizer=None, collect_stats=True)
+    request = _make_prefill_request(do_remote_prefill, remote_cached_tokens)
     output_processor.add_request(request, prompt=None)
 
     prefill_stats = PrefillStats()
     prefill_stats.set(
-        num_prompt_tokens=len(prompt_tokens),
+        num_prompt_tokens=8,
         num_local_cached_tokens=0,
-        num_external_cached_tokens=len(prompt_tokens) - 1,
+        num_external_cached_tokens=7,
     )
+    iteration_stats = IterationStats()
     processed = output_processor.process_outputs(
         [
             EngineCoreOutput(
-                request_id="request-0-int",
+                request_id=request.request_id,
                 new_token_ids=[42],
                 prefill_stats=prefill_stats,
+                finish_reason=FinishReason.LENGTH,
             )
-        ]
+        ],
+        engine_core_timestamp=1.0,
+        iteration_stats=iteration_stats,
     )
-    request_output = processed.request_outputs[0]
-    if do_remote_prefill:
-        assert request_output.num_cached_tokens == 5
-    else:
-        assert request_output.num_cached_tokens == len(prompt_tokens) - 1
+    assert processed.request_outputs[0].num_cached_tokens == expected_usage
+    [finished] = iteration_stats.finished_requests
+    assert finished.num_cached_tokens == 7
+
+
+@pytest.mark.parametrize(
+    ("decode_cached", "expected_compute"), [(None, 0), (7, 1), (0, 8)]
+)
+def test_remote_prefill_error_metrics(decode_cached: int | None, expected_compute: int):
+    """Count work reported before an error, including a real cache miss."""
+    processor = OutputProcessor(tokenizer=None, collect_stats=True)
+    request = _make_prefill_request(do_remote_prefill=True, remote_cached_tokens=5)
+    processor.add_request(request, prompt=None)
+
+    if decode_cached is not None:
+        prefill = PrefillStats()
+        prefill.set(
+            num_prompt_tokens=8,
+            num_local_cached_tokens=0,
+            num_external_cached_tokens=decode_cached,
+        )
+        first = EngineCoreOutput(request.request_id, [42], prefill_stats=prefill)
+        processor.process_outputs([first], 1.0, IterationStats())
+
+    error = EngineCoreOutput(request.request_id, [], finish_reason=FinishReason.ERROR)
+    stats = IterationStats()
+    processor.process_outputs([error], 2.0, stats)
+
+    config = VllmConfig(model_config=ModelConfig(), device_config=DeviceConfig("cpu"))
+    labels = {"model_name": config.model_config.served_model_name, "engine": "0"}
+    metric = "vllm:request_prefill_kv_computed_tokens"
+    try:
+        PrometheusStatLogger(config).record(None, stats)
+        registry = prometheus_client.REGISTRY
+        assert registry.get_sample_value(f"{metric}_count", labels) == 1
+        assert registry.get_sample_value(f"{metric}_sum", labels) == expected_compute
+    finally:
+        unregister_vllm_metrics()
 
 
 def test_request_stream_interval_raises_but_not_below_engine_default(

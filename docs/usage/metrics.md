@@ -37,6 +37,15 @@ The following metrics are exposed:
 
 --8<-- "gen:metrics-general"
 
+In [disaggregated prefill](../features/disagg_prefill.md),
+`vllm:request_prefill_kv_computed_tokens` reports the work done by the worker that
+exports the metric. If a KV transfer error ends a request before Decode runs,
+the Decode histogram records one observation of zero tokens.
+
+With `--enable-prompt-tokens-details`, Decode reports the Prefill worker's cache
+hits in `usage.prompt_tokens_details.cached_tokens` when the P/D proxy forwards
+the count.
+
 ## Speculative Decoding Metrics
 
 --8<-- "gen:metrics-spec-decode"
