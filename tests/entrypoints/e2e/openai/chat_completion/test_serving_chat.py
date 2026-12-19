@@ -8,8 +8,6 @@ from openai import OpenAI
 from tests.utils import RemoteOpenAIServer
 from vllm._aiter_ops import is_aiter_found_and_supported
 
-pytestmark = pytest.mark.skip_rust_frontend("not triaged yet")
-
 GPT_OSS_MODEL_NAME = "openai/gpt-oss-20b"
 GPT_OSS_SPECULATOR_NAME = "RedHatAI/gpt-oss-20b-speculator.eagle3"
 
@@ -25,7 +23,15 @@ def monkeypatch_module():
 
 @pytest.fixture(
     scope="module",
-    params=[True, False],
+    params=[
+        True,
+        pytest.param(
+            False,
+            marks=pytest.mark.skip_rust_frontend(
+                "requires the gpt-oss tool and reasoning parsers to be set together"
+            ),
+        ),
+    ],
     ids=["with_tool_parser", "without_tool_parser"],
 )
 def with_tool_parser(request) -> bool:
@@ -282,7 +288,11 @@ class TestGPTOSSChat:
                     }
                 ],
             },
-            {"role": "tool", "content": "The weather in Paris, TX is sunny, 22°C"},
+            {
+                "role": "tool",
+                "tool_call_id": "call_123",
+                "content": "The weather in Paris, TX is sunny, 22°C",
+            },
         ]
 
         response_string = await gptoss_client.chat.completions.create(
@@ -313,6 +323,7 @@ class TestGPTOSSChat:
             },
             {
                 "role": "tool",
+                "tool_call_id": "call_456",
                 "content": [
                     {"type": "text", "text": "f2e897a7-2705-4337-8193-2a8f57b81618"}
                 ],
@@ -347,6 +358,7 @@ class TestGPTOSSChat:
             },
             {
                 "role": "tool",
+                "tool_call_id": "call_789",
                 "content": [
                     {"type": "text", "text": "Weather data: "},
                     {"type": "text", "text": "Austin, TX - Partly cloudy, 25°C"},

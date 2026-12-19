@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from copy import deepcopy
-from typing import Any, Literal
+from typing import Any
 
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 from typing_extensions import TypedDict
@@ -17,8 +17,8 @@ class ServerConfig(TypedDict, total=False):
     supports_parallel: bool | None
     supports_rocm: bool | None
     extended: bool | None  # tests do not run in CI automatically
-    # Tests that run against the Rust frontend: all of them, or the listed ones.
-    rust_frontend_tests: Literal["all"] | list[str]
+    # Why the Rust frontend skips this config's tests.
+    rust_frontend_skip: str
 
 
 def patch_system_prompt(
@@ -70,10 +70,6 @@ CONFIGS: dict[str, ServerConfig] = {
         "call the tool. Otherwise, answer the user's query directly "
         "without calling a tool. DO NOT CALL A TOOL THAT IS IRRELEVANT "
         "to the user's question - just respond to it normally.",
-        "rust_frontend_tests": [
-            "test_chat_completion_without_tools",
-            "test_chat_completion_with_empty_tools",
-        ],
     },
     "llama": {
         "model": "meta-llama/Meta-Llama-3.1-8B-Instruct",
@@ -98,7 +94,6 @@ CONFIGS: dict[str, ServerConfig] = {
             str(VLLM_PATH / "examples/tool_chat_template_llama3.2_json.jinja"),
         ],
         "supports_parallel": False,
-        "rust_frontend_tests": "all",
     },
     "llama4": {
         "model": "meta-llama/Llama-4-Scout-17B-16E-Instruct",
@@ -114,6 +109,7 @@ CONFIGS: dict[str, ServerConfig] = {
         ],
         "supports_parallel": False,
         "extended": True,
+        "rust_frontend_skip": "has no `llama4_pythonic` tool parser",
     },
     "llama4_json": {
         "model": "meta-llama/Llama-4-Scout-17B-16E-Instruct",
@@ -131,6 +127,7 @@ CONFIGS: dict[str, ServerConfig] = {
         ],
         "supports_parallel": True,
         "extended": True,
+        "rust_frontend_skip": "not triaged yet with this model",
     },
     "mistral-7b": {
         "model": "mistralai/Mistral-7B-Instruct-v0.3",
@@ -180,6 +177,7 @@ CONFIGS: dict[str, ServerConfig] = {
         "to the user's question - just respond to it normally.",
         "supports_parallel": True,
         "extended": True,
+        "rust_frontend_skip": "has no `mistral` tokenizer mode or renderer",
     },
     # FIXME: This test currently fails, need to debug why.
     # "granite20b": {
@@ -212,6 +210,7 @@ CONFIGS: dict[str, ServerConfig] = {
         "Use two-letter US state abbreviations in weather tool arguments. "
         "When a tool is required to answer the user query, respond with "
         "<|tool_call|> followed by a JSON list of tools used.",
+        "rust_frontend_skip": "has no `granite` tool parser",
     },
     "granite-3.1-8b": {
         "model": "ibm-granite/granite-3.1-8b-instruct",
@@ -222,6 +221,7 @@ CONFIGS: dict[str, ServerConfig] = {
             "granite",
         ],
         "supports_parallel": True,
+        "rust_frontend_skip": "has no `granite` tool parser",
     },
     "internlm": {
         "model": "internlm/internlm2_5-7b-chat",
@@ -235,6 +235,7 @@ CONFIGS: dict[str, ServerConfig] = {
             "--trust_remote_code",
         ],
         "supports_parallel": False,
+        "rust_frontend_skip": "loads no tokenizer without a tokenizer.json",
     },
     "toolACE": {
         "model": "Team-ACE/ToolACE-8B",
@@ -247,6 +248,7 @@ CONFIGS: dict[str, ServerConfig] = {
             str(VLLM_PATH / "examples/tool_chat_template_toolace.jinja"),
         ],
         "supports_parallel": True,
+        "rust_frontend_skip": "has no `pythonic` tool parser",
     },
 }
 
