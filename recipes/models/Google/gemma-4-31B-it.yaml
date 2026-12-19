@@ -4,7 +4,7 @@ meta:
   provider: "Google"
   description: "Google's unified multimodal Gemma 4 dense model (31B) with native text, image, and audio, plus thinking mode and tool-use protocol."
   date_added: 2026-04-02
-  date_updated: 2026-09-09
+  date_updated: 2026-11-30
   tasks:
     - multimodal
     - text
@@ -19,6 +19,7 @@ meta:
     ironwood: verified
     arc_pro_b60: verified
     arc_pro_b70: verified
+    rtx_pro_6000: verified
 
 model:
   model_id: "google/gemma-4-31B-it"
@@ -161,6 +162,13 @@ hardware_overrides:
 strategy_overrides:
   single_node_tp:
     tp: 1
+
+troubleshooting:
+  - title: "To serve at least one request with the model's max seq len (262144), (33.33 GiB KV cache is needed, which is larger than the available KV cache memory"
+    when:
+      hardware: [rtx_pro_6000]
+      variants: [default]
+    body: "On one RTX PRO 6000, the BF16 weights leave about 31 GiB for KV cache, short of the full 262,144-token context. Add `--max-model-len 131072`, or use the NVFP4 variant, which serves the full context on this GPU."
 
 guide: |
   ## Overview
@@ -392,9 +400,21 @@ guide: |
   Two pre-quantized checkpoints are available:
 
   - [`RedHatAI/gemma-4-31B-it-FP8-dynamic`](https://huggingface.co/RedHatAI/gemma-4-31B-it-FP8-dynamic) — FP8 (E4M3) linear weights with dynamic per-token activation quantization (vision tower stays BF16); runs on Hopper and Blackwell.
-  - [`nvidia/gemma-4-31B-it-NVFP4`](https://huggingface.co/nvidia/gemma-4-31B-it-NVFP4) — NVFP4 (4-bit) weights; requires Blackwell (B200/B300).
+  - [`nvidia/gemma-4-31B-it-NVFP4`](https://huggingface.co/nvidia/gemma-4-31B-it-NVFP4) — NVFP4 (4-bit) weights; requires Blackwell (B200/B300, RTX PRO 6000).
 
   Pick them from the **Variant** dropdown above, or pass the repo id directly to `vllm serve`.
+
+  ### RTX PRO 6000
+
+  Verified on one RTX PRO 6000 (96 GB) with `vllm/vllm-openai:v0.34.0`:
+
+  - **NVFP4** (`nvidia/gemma-4-31B-it-NVFP4`): the full 262,144-token context,
+    with tool calling, reasoning, text-only mode and MTP drafting against
+    [`google/gemma-4-31B-it-assistant`](https://huggingface.co/google/gemma-4-31B-it-assistant).
+  - **BF16** (`google/gemma-4-31B-it`): with `--max-model-len 131072`. The full
+    context does not fit next to the BF16 weights; see Troubleshooting.
+
+  The other variants have not been tested on this GPU.
 
   ## Throughput vs Latency
 
@@ -408,7 +428,7 @@ guide: |
 
   Enable the **Spec Decoding** feature toggle (above) or add `--speculative-config` manually to use MTP drafting with the [assistant model](https://huggingface.co/google/gemma-4-31B-it-assistant). Recommended `num_speculative_tokens`: 4–8 for this model. See the [Gemma 4 usage guide](../../Google/Gemma4) for details and benchmarks.
 
-  > **Note:** MTP speculative decoding for Gemma 4 is only available on the vLLM nightly build — it has not yet landed in a stable release. Install via the nightly wheel (`uv pip install -U vllm --pre --extra-index-url https://wheels.vllm.ai/nightly/cu129 …`) or use the `vllm/vllm-openai:gemma4-0505-cu129` / `vllm/vllm-openai:gemma4-0505-cu130` images above; the standard `:latest` stable tag does not include this feature.
+  > **Note:** MTP speculative decoding for Gemma 4 is available in stable releases; it has been run on `vllm/vllm-openai:v0.34.0`.
 
   ## References
 
