@@ -7,7 +7,7 @@ extraction with a single `StreamingParserEngine`.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -30,7 +30,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
 )
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.utils import JsonMemberScan
+from vllm.parser.utils import JsonMemberScan, extract_json_member_object
 from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
 from vllm.tool_parsers.utils import (
     coerce_to_schema_type,
@@ -1173,14 +1173,34 @@ class ParserEngine(Parser):
         scan.feed(text)
         return scan
 
+    def _extract_json_envelope_args(self, raw_args: str, partial: bool) -> str:
+        for key in ("arguments", "parameters"):
+            try:
+                span = extract_json_member_object(raw_args, key)
+            except ValueError:
+                return "" if partial else self._extract_args_json(raw_args, "")
+            if span is not None:
+                return span
+        return "" if partial else self._extract_args_json(raw_args, "")
+
+    def _slot_arg_converter(
+        self, slot: ToolCallSlot
+    ) -> Callable[[str, bool], str] | None:
+        if self._arg_converter is not None:
+            return self._arg_converter
+        if slot._json_name is not None:
+            return self._extract_json_envelope_args
+        return None
+
     def _streaming_args_json(self, slot: ToolCallSlot) -> tuple[str, bool]:
         """The converted args of a streaming call, and False when they are
         known to be incomplete JSON (so type coercion cannot apply)."""
         scan = self._arg_scan(slot)
         if scan is not None:
             return scan.span(slot.args) or "", scan.end >= 0
-        assert self._arg_converter is not None
-        return self._arg_converter(slot.args, True), True
+        converter = self._slot_arg_converter(slot)
+        assert converter is not None
+        return converter(slot.args, True), True
 
     def _safe_streaming_prefix(
         self, slot: ToolCallSlot, current_json: str
@@ -1207,14 +1227,14 @@ class ParserEngine(Parser):
             slot.open_value_streams = False
 
     def _compute_arg_delta(self, idx: int, raw_delta: str) -> str | None:
-        converter = self._arg_converter
+        slot = self._tool_slots[idx]
+        converter = self._slot_arg_converter(slot)
         if converter is None:
             return raw_delta
 
         if not self._stream_arg_deltas:
             return None
 
-        slot = self._tool_slots[idx]
         structural = self._arg_structural_chars
         if slot.extend_open_value is not None:
             diff = slot.extend_open_value(raw_delta)
@@ -1264,11 +1284,11 @@ class ParserEngine(Parser):
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
-        converter = self._arg_converter
+        slot = self._tool_slots[idx]
+        converter = self._slot_arg_converter(slot)
         if converter is None:
             return None
 
-        slot = self._tool_slots[idx]
         try:
             final_json = converter(slot.args, False)
         except (json.JSONDecodeError, ValueError, TypeError):
