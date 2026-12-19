@@ -86,6 +86,14 @@ MOE_ON_EVERY_STAGE: dict[str, dict[str, object]] = {
     "Step3p5ForCausalLM": {"mlp_layer_types": ["sparse"] * max(NUM_LAYERS.values())},
 }
 
+# Smaller configs for models whose reduced config still overflows one 24 GB GPU
+# in the PP=1 reference run.
+SMALL_CONFIGS: dict[str, dict[str, object]] = {
+    # The fp32 embedding of the full vocabulary takes 8 GiB, and as much again
+    # while it is seeded.
+    "ErgoForCausalLM": {"vocab_size": 32768},
+}
+
 # Architectures whose layers read the KV cache of an earlier layer, which must be
 # on the same stage: the layer count and a `VLLM_PP_LAYER_PARTITION` that puts a
 # reader on another stage than its source. Even splits keep them together.
@@ -200,7 +208,11 @@ def _hf_overrides(hf_config, *, arch: str, info: _HfExamplesInfo, num_layers: in
     hf_config = dummy_hf_overrides(
         hf_config,
         model_arch=arch,
-        exist_overrides={**info.hf_overrides, **MOE_ON_EVERY_STAGE.get(arch, {})},
+        exist_overrides={
+            **info.hf_overrides,
+            **MOE_ON_EVERY_STAGE.get(arch, {}),
+            **SMALL_CONFIGS.get(arch, {}),
+        },
         num_hidden_layers=num_layers,
     )
     if arch not in hf_config.architectures:
