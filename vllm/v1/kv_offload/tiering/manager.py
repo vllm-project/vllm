@@ -733,7 +733,13 @@ class TieringOffloadingManager(OffloadingManager):
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
             for key in failed_keys:
                 if state.plan_sources.get(key) == source:
-                    del state.plan_sources[key]
+                    if key in state.commit_pins:
+                        # Pinned, so it landed in the primary tier another way
+                        # and the load reads it there. Keeping it in the plan
+                        # keeps every commit pin in plan_sources.
+                        state.plan_sources[key] = CacheHitSource.HOST
+                    else:
+                        del state.plan_sources[key]
 
     def _complete_promotion(
         self, job_metadata: JobMetadata, completed_job: JobResult
@@ -767,8 +773,8 @@ class TieringOffloadingManager(OffloadingManager):
         failed_keys = set(transfer_job.keys) - set(successful_keys)
 
         # Keys the promotion skipped because they were already in the
-        # primary and were not fetched from the tier for this request; drop
-        # their entries so they are reported as host hits.
+        # primary and were not fetched from the tier for this request are
+        # host hits (see _maybe_update_plan_sources).
         already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
         self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
 

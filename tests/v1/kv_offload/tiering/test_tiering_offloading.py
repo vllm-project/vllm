@@ -2237,6 +2237,43 @@ class TestTieringOffloadingManager:
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
 
+    def test_unscheduled_plan_keeps_pin_its_promotion_skipped(self, manager_setup):
+        """Another request's store takes the slot of a key whose promotion a
+        plan committed, so the promotion skips the key, and the store's landing
+        pins it for the plan. The key stays in the plan, so the unscheduled
+        plan keeps that pin while its other key is still being written."""
+        promoted, in_flight = to_keys([60, 61])
+        self.secondary_tier1.chunks[promoted] = True
+        writer, other = ReqContext(req_id="writer"), ReqContext(req_id="other")
+        for req_context in (writer, other, _CTX):
+            self._start_request(req_context)
+        trigger = StoreTrigger.ON_COMPUTE
+        not_live = ScheduleEndContext(
+            new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
+        )
+
+        assert self.manager.prepare_store([in_flight], writer, trigger=trigger)
+        assert self.manager.lookup(promoted, _CTX) is LookupResult.HIT_PENDING
+        assert self.manager.commit_hits([promoted, in_flight], _CTX) is not None
+        assert self.manager.prepare_store([promoted], other, trigger=trigger)
+        # The step end submits the promotion, which finds the key's slot taken.
+        self.manager.on_schedule_end(not_live)
+        self.manager.complete_store([promoted], other, trigger=trigger)
+        state = self.manager._req_state[_CTX.req_id]
+        assert state.commit_pins == {promoted}
+
+        # The next step's first lookup reaps the promotion.
+        assert self.manager.lookup(promoted, other) is LookupResult.HIT
+        assert state.commit_pins <= state.plan_sources.keys()
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == {promoted}
+        assert self.primary_tier.is_evictable(promoted) is False
+
+        # Once the write lands nothing is pending, and the pins go.
+        self.manager.complete_store([in_flight], writer, trigger=trigger)
+        self.manager.on_schedule_end(not_live)
+        assert state.commit_pins == set()
+
     def test_unscheduled_plan_releases_relanded_pin_with_nothing_pending(
         self, manager_setup
     ):
