@@ -15,6 +15,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
@@ -522,6 +523,16 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=self.quant_config,
             prefix=f"{prefix}.g_b_proj",
         )
+        # LoRA wraps f_b_proj and g_b_proj, so it keeps the two calls.
+        self._batch_gate_b = False
+        if current_platform.is_rocm() and vllm_config.lora_config is None:
+            from vllm.platforms.rocm import get_cdna_version
+
+            self._batch_gate_b = get_cdna_version() == 3 and all(
+                isinstance(proj.quant_method, UnquantizedLinearMethod)
+                for proj in (self.f_b_proj, self.g_b_proj)
+            )
+        self._gate_b_weight: torch.Tensor | None = None
         self.o_norm = FusedRMSNormGated(
             self.head_dim,
             activation="sigmoid",
@@ -844,10 +855,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
+        if self._gate_b_weight is None:
+            g1 = self.f_b_proj(f_a)[0]
+            g_proj_states = self.g_b_proj(g_a)[0]
+        else:
+            gate_a = projected[:, -2 * self.head_dim :].unflatten(1, (2, self.head_dim))
+            g1, g_proj_states = torch.bmm(
+                gate_a.transpose(0, 1), self._gate_b_weight.transpose(1, 2)
+            )
         g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
-
-        g_proj_states = self.g_b_proj(g_a)[0]
         # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
         g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
@@ -879,8 +895,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         return self.kda_decode_backend == "flashinfer"
 
     def process_weights_after_loading(self) -> None:
-        """Build FlashInfer's conv and norm weights from the loaded weights;
-        reloads refill them in place."""
+        """Stack the f_b and g_b weights and build FlashInfer's conv and norm
+        weights from the loaded weights; reloads refill them in place."""
+        if self._batch_gate_b:
+            refill_derived(
+                self,
+                "_gate_b_weight",
+                torch.stack((self.f_b_proj.weight, self.g_b_proj.weight)),
+            )
         if not self._norm_in_forward:
             return
         conv_weight = self.conv1d.weight.view(
