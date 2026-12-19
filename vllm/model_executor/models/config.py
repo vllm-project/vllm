@@ -254,14 +254,29 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention_config = vllm_config.attention_config
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(86)
+            and attention_config.backend is None
+            and not attention_config.backend_per_kind
+            and attention_config.flash_attn_version is None
+            and vllm_config.speculative_config is None
+            and vllm_config.parallel_config.decode_context_parallel_size == 1
+        ):
+            # With a sliding window, FA2 reads the KV cache once per query head
+            # (16 per KV head here). Triton reads it once per KV head.
+            attention_config.backend_per_kind["sliding_window"] = (
+                AttentionBackendEnum.TRITON_ATTN
+            )
 
         if not current_platform.is_rocm():
             return
 
         from vllm._aiter_ops import rocm_aiter_ops
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-        attention_config = vllm_config.attention_config
         if (
             rocm_aiter_ops.is_mha_enabled()
             and attention_config.backend is None
