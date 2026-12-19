@@ -488,7 +488,7 @@ class ZayaSingleForwardHead(nn.Module):
             quantize_markov_w1,
         )
 
-        w1 = quantize_markov_w1(self.markov_w1.data)
+        w1 = quantize_markov_w1(self.markov_w1.data, self._fp8[1].kernel.quant_fp8)
         # The FP8 rows the loop's Markov bias multiplies, not a copy
         w2 = self._fp8[1].rows
         vocab, rank = w2[0].shape

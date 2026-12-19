@@ -111,7 +111,7 @@ def m1_reasons(vllm_config) -> list[str]:
     """Why the MLA layers cannot run M1 (empty: they can). Not a refusal for
     ordinary decode or at DCP8: those layers run vLLM's attention ops, then K2.
     Speculative DCP1 requires M1 (`step_reasons`)."""
-    import vllm.envs as envs
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     cc = vllm_config.cache_config
@@ -121,7 +121,7 @@ def m1_reasons(vllm_config) -> list[str]:
         # asm_decode_num_heads); the loaded layers' backend is checked too
         # (``guards.mla_weight_reasons``)
         (
-            not (envs.VLLM_ROCM_USE_AITER and envs.VLLM_ROCM_USE_AITER_MLA)
+            not rocm_aiter_ops.is_mla_enabled()
             or backend not in (None, AttentionBackendEnum.ROCM_AITER_MLA),
             "the ROCM_AITER_MLA attention backend",
         ),
@@ -129,7 +129,7 @@ def m1_reasons(vllm_config) -> list[str]:
         (cc.cache_dtype not in FP8_KV, "an fp8 (E4M3) KV cache"),
         # M1 runs W_UK / W_UV as AITER's MXFP4 bmms
         (
-            not (envs.VLLM_ROCM_USE_AITER and envs.VLLM_ROCM_USE_AITER_FP4BMM),
+            not rocm_aiter_ops.is_fp4bmm_enabled(),
             "AITER's MXFP4 bmms (VLLM_ROCM_USE_AITER_FP4BMM=1)",
         ),
     )
@@ -141,7 +141,7 @@ def unsupported(vllm_config) -> list[str]:
     can). Config only: the loaded weights are checked when the executor is built.
     Default-deny: every feature below is refused, the kernels serve none of them.
     What only M1 needs is not refused at DCP8 (`m1_reasons`)."""
-    import vllm.envs as envs
+    from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import CompilationMode
     from vllm.model_executor.layers.mamba.mamba_utils import (
         MambaStateDtypeCalculator,
@@ -171,7 +171,7 @@ def unsupported(vllm_config) -> list[str]:
         # K2 runs the MoE vLLM loads for AITER's SiTU MXFP4 MoE
         # (``guards.weight_reasons``), M1 AITER's MLA metadata and bmms
         (
-            not (envs.VLLM_ROCM_USE_AITER and envs.VLLM_ROCM_USE_AITER_MOE),
+            not rocm_aiter_ops.is_fused_moe_enabled(),
             "AITER off (set VLLM_ROCM_USE_AITER=1, VLLM_ROCM_USE_AITER_MOE=1)",
         ),
         # MoRIIO and Mooncake consumers finish loads before execution, without

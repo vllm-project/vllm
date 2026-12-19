@@ -472,6 +472,7 @@ def test_fp8_aiter_env_selection(
         monkeypatch.delenv("VLLM_ROCM_USE_AITER_MOE", raising=False)
     else:
         monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", use_aiter_moe)
+    monkeypatch.setattr(rocm_aiter_ops, "is_enabled", lambda: use_aiter == "1")
     monkeypatch.setattr(rocm_aiter_ops, "is_rdna_aiter_enabled", lambda: False)
     monkeypatch.setattr(
         "vllm.model_executor.layers.fused_moe.oracle.fp8._get_priority_backends",

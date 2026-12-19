@@ -2242,10 +2242,12 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
             compilation.fast_moe_cold_start = False
 
         if attention.backend is None and current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
             # vLLM's ROCm default (ROCM_ATTN) decodes much slower here.
             attention.backend = (
                 AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
-                if envs.VLLM_ROCM_USE_AITER
+                if rocm_aiter_ops.is_enabled()
                 else AttentionBackendEnum.TRITON_ATTN
             )
         elif attention.backend is None and single_forward:
