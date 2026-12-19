@@ -97,17 +97,19 @@ def test_kernel_registers_itself_as_warmup_provider(is_bmm) -> None:
 
 def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> None:
     """Without the MegaMoE model modules loaded, nothing matches and nothing is
-    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3 and
-    GLM-5.3-Flash MegaMoE layers match."""
+    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3,
+    GLM-5.3-Flash and Inkling2 MegaMoE layers match."""
     name = "vllm.models.deepseek_v4.nvidia.model"
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
     glm_name = "vllm.models.glm5next.common.model"
-    for model_module in (name, kimi_name, minimax_name, glm_name):
+    ink_name = "vllm.models.inkling2.nvidia.moe"
+    model_modules = {name, kimi_name, minimax_name, glm_name, ink_name}
+    for model_module in model_modules:
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
-    assert not {name, kimi_name, minimax_name, glm_name} & set(sys.modules)
+    assert not model_modules & set(sys.modules)
 
     moe_cls = type("DeepseekV4MoE", (), {})
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(DeepseekV4MoE=moe_cls))
@@ -139,6 +141,12 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     glm_mega.use_mega_moe, glm_fused.use_mega_moe = True, False
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_mega)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_fused)
+
+    ink_cls = type("Inkling2MoE", (SimpleNamespace,), {})
+    monkeypatch.setitem(sys.modules, ink_name, SimpleNamespace(Inkling2MoE=ink_cls))
+    ink_mega, ink_other = ink_cls(use_mega_moe=True), ink_cls(use_mega_moe=False)
+    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(ink_mega)
+    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(ink_other)
 
 
 @pytest.mark.parametrize(
