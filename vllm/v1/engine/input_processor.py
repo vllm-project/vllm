@@ -690,6 +690,23 @@ class InputProcessor:
                     parameter="prompt_is_token_ids",
                 )
 
+            # Hash-MoE would route each embedding-only position as token zero.
+            mlp_types = getattr(
+                self.model_config.hf_text_config, "mlp_layer_types", None
+            )
+            if isinstance(mlp_types, (list, tuple)) and "hash_moe" in mlp_types:
+                # Include routing IDs in the vocabulary check below.
+                prompt_ids = prompt_input.get("prompt_token_ids")
+                if (
+                    prompt_ids is None
+                    or len(prompt_ids) != prompt_len
+                    or (is_token_ids is not None and not all(is_token_ids))
+                ):
+                    raise VLLMValidationError(
+                        "Hash-MoE requires a token ID for every prompt position.",
+                        parameter="prompt_embeds",
+                    )
+
         if prompt_input["type"] == "multimodal":
             decoder_mm_positions = prompt_input["mm_placeholders"]
             mm_hashes = prompt_input["mm_hashes"]
