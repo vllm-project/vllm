@@ -16,7 +16,7 @@ PCP and DCP address complementary sides of this problem:
 | Dimension | Primary Goal | Extra GPUs | KV Cache Ownership | Best For |
 | --- | --- | --- | --- | --- |
 | **PCP** | Parallelize long-prompt compute (lower TTFT) | Multiplies GPUs by `PCP` | Full KV replica per rank when `DCP = 1` | Compute-bound long prompts |
-| **DCP** | Expand KV capacity and shard decode KV reads (higher concurrency, lower TPOT) | Zero — reuses existing `TP` and/or `PCP` ranks | Sequence-sharded within each `DCP` group | Memory-bound long-context decode |
+| **DCP** | Expand KV capacity and shard decode KV reads (higher concurrency, lower TPOT on long sequences) | Zero — reuses existing `TP` and/or `PCP` ranks | Sequence-sharded within each `DCP` group | Memory-bound long-context decode |
 | **PCP + DCP** | Lower TTFT while eliminating KV duplication within each DCP group—and across both axes when `DCP = PCP * TP` | Multiplies GPUs by `PCP`; `DCP` overlays `PCP` or `PCP x TP` | Sequence-sharded within each `DCP` group | Ultra-long prompts needing fast prefill and high capacity |
 
 vLLM arranges workers in a five-dimensional logical mesh:
@@ -125,7 +125,7 @@ With $B = 8$, `DCP = 4`, and $I = 2$, a single Virtual Block covers 32 tokens as
 
 ### Sharded Attention and LSE Merge
 
-Gathering a long KV cache over the network during decode would defeat sequence sharding. Instead, DCP **exchanges the much smaller queries and partial attention outputs while keeping KV shards local**.
+Gathering a long KV cache over the network during decode would defeat sequence sharding. Instead, DCP **exchanges the much smaller queries and partial attention outputs while keeping KV shards local**. On long sequences where KV cache reads dominate decode latency, splitting those reads across GPUs lowers TPOT; on short sequences, however, the extra cross-GPU collective overhead can outweigh those bandwidth savings and increase TPOT.
 
 In the typical full-context sharded MLA decode path, each rank first obtains the full query heads of its DCP group—either via a DCP `all_gather` along the head dimension, or, for MLA with small query projections, by optionally replicating the query projection weights at load time to skip that collective. Every rank then runs local paged attention against its own $L_{\text{local}}$ KV shard, producing a partial output $O_r$ and per-head softmax $\text{LSE}_r$.
 
