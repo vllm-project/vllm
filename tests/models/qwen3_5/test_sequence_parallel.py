@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for dense Qwen3.5 sequence parallelism (`VLLM_RESIDUAL_SP_MIN_TOKENS`)."""
+"""Tests for Qwen3.5 sequence parallelism (`VLLM_RESIDUAL_SP_MIN_TOKENS`)."""
 
+import json
 import os
 
 import pytest
@@ -18,16 +19,26 @@ from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
 MODEL_ID = "vllm/Qwen3.5-0.8B-text-only"
+MOE_MODEL_ID = "vllm/Qwen3.5-35B-A3B-text-only"
+MOE_HF_OVERRIDES = {
+    "num_hidden_layers": 4,
+    "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+    "num_experts": 16,
+    "num_experts_per_tok": 4,
+}
 
 
-@pytest.mark.skipif(
-    not current_platform.is_xpu(), reason="Dense Qwen3.5 SP is XPU-only."
-)
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Qwen3.5 SP is XPU-only.")
 @multi_gpu_test(num_gpus=2)
-def test_sp_matches_tp_generation():
+@pytest.mark.parametrize(
+    "model_id, hf_overrides",
+    [(MODEL_ID, {}), (MOE_MODEL_ID, MOE_HF_OVERRIDES)],
+    ids=["dense", "moe"],
+)
+def test_sp_matches_tp_generation(model_id: str, hf_overrides: dict):
     """TP+SP matches TP. Chunked prefill splits the prompt into a chunk long
     enough for the fused AG+GEMM and a shorter, odd-length one that is not."""
-    model_info = _HfExamplesInfo(MODEL_ID)
+    model_info = _HfExamplesInfo(model_id)
     model_info.check_transformers_version(on_fail="skip")
     model_info.check_available_online(on_fail="skip")
 
@@ -41,13 +52,16 @@ def test_sp_matches_tp_generation():
         "--max-num-seqs",
         "8",
         "--enforce-eager",
+        "--gpu-memory-utilization",
+        "0.5",
         "--tensor-parallel-size",
         "2",
         "--distributed-executor-backend",
         "mp",
+        *(["--hf-overrides", json.dumps(hf_overrides)] if hf_overrides else []),
     ]
     compare_all_settings(
-        MODEL_ID,
+        model_id,
         [args, args],
         [
             {"VLLM_RESIDUAL_SP_MIN_TOKENS": "0"},
