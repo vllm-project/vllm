@@ -48,6 +48,8 @@ pub struct GenerateSamplingParams {
     /// Decode token IDs to replay instead of sampling, gated by
     /// `--enable-trace-replay` in Python. Not supported.
     pub trace_decode_token_ids: Option<Vec<u32>>,
+    /// Require batch-invariant output bits. Not supported.
+    pub reproducible: Option<bool>,
     /// The supported sampling parameters, lowered to the engine.
     #[serde(flatten)]
     pub inner: SamplingParams,

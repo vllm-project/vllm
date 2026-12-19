@@ -236,6 +236,9 @@ pub struct CompletionRequest {
     /// Salt for prefix cache isolation in multi-user environments
     pub cache_salt: Option<String>,
 
+    /// Require batch-invariant output bits. Not supported by this frontend.
+    pub reproducible: Option<bool>,
+
     /// KV transfer parameters for disaggregated serving
     pub kv_transfer_params: Option<HashMap<String, Value>>,
 

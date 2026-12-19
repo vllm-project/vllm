@@ -119,6 +119,18 @@ for output in outputs:
     print(f"Generated: {generated_text!r}\n")
 ```
 
+### Requiring Reproducibility per Request
+
+A request can set `reproducible=True` (`SamplingParams(reproducible=True)`, or
+`extra_body={"reproducible": True}` with the OpenAI client) to require batch
+invariance instead of assuming it. A server without `VLLM_BATCH_INVARIANT=1`
+rejects such a request with a 400 instead of answering without the guarantee.
+Any server also rejects it when it samples (`temperature > 0`, including a
+temperature taken from the model's generation config) without a `seed` or with
+`top_p < 1` or `top_k > 0`, including values from the generation config (the
+top-k/top-p kernel is not batch-invariant yet), or uses beam search. Requests
+without `reproducible` are unchanged.
+
 ## Tested Models
 
 Batch invariance has been tested and verified on the following models:

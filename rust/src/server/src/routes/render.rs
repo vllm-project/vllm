@@ -156,6 +156,7 @@ fn lower_render_request(
             detokenize: None,
             skip_special_tokens: text_request.decode_options.skip_special_tokens,
             trace_decode_token_ids: None,
+            reproducible: None,
             inner: text_request.sampling_params,
         },
         stream,
