@@ -1524,6 +1524,9 @@ class BeamSearchParams(
     skip_special_tokens: bool = True
     watermarking: bool | None = None
     allowed_token_ids: list[int] | None = None
+    stop_token_ids: list[int] | None = None
+    """Token ids that finish a beam in addition to EOS. As in sampling, they
+    still apply when `ignore_eos` is set."""
 
     def __post_init__(self) -> None:
         _verify_num_sequences(self.beam_width, "beam_width")
