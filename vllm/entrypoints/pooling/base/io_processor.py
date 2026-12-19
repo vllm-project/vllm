@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 from collections.abc import Sequence
 from concurrent.futures import Executor
 from typing import cast
@@ -149,6 +150,13 @@ class PoolingIOProcessor:
             return requests
         else:
             raise ValueError(f"Invalid {self.name} request type")
+
+    async def render_online(
+        self, requests: Sequence[AnyRenderParam], budgets: MediaRequestBudgets
+    ) -> list[PoolingEngineInput]:
+        return await asyncio.gather(
+            *(self.render_async(request, budgets) for request in requests)
+        )
 
     def post_process_online(
         self,
