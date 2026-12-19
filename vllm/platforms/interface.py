@@ -1494,6 +1494,15 @@ class Platform:
         return False
 
     @classmethod
+    def supports_prompt_logprobs(cls) -> bool:
+        """Whether this platform's model runner computes prompt logprobs.
+
+        When False, both frontends reject `prompt_logprobs` and
+        `prompt_logprob_token_ids` with a client error.
+        """
+        return True
+
+    @classmethod
     def validate_request(
         cls,
         processed_inputs: "EngineInput",
