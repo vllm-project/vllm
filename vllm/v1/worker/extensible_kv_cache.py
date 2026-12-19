@@ -211,17 +211,23 @@ class ExtensibleKVCache:
         kv_cache_config: KVCacheConfig,
         layout: KVCacheLayout,
         kernel_block_sizes: list[int] | None = None,
+        reserved: bool = False,
     ) -> dict[str, torch.Tensor] | None:
         """Per-layer views whose storage spans exactly the committed blocks.
 
         `kv_cache_config.num_blocks` must equal the committed count. Connectors
         derive extents from `untyped_storage().nbytes()`, so they must not see the
-        reservation. Host-resident layers are omitted. None for layouts whose
-        layers span several segments.
+        reservation. With `reserved`, the views span each segment's capacity and
+        `num_blocks` must equal the capacity; their storage shares the committed
+        views' size class (e.g. Triton's 2 GiB pointer range on ROCm) unless the
+        commit crosses it. Host-resident layers are omitted. None for layouts
+        whose layers span several segments.
         """
         if not layout.is_block_compact:
             return None
-        assert kv_cache_config.num_blocks == self.num_committed_blocks
+        assert kv_cache_config.num_blocks == (
+            self.capacity_blocks if reserved else self.num_committed_blocks
+        )
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
@@ -230,10 +236,9 @@ class ExtensibleKVCache:
             group_id = kv_cache_config.group_id_by_layer[first_layer]
             spec = kv_cache_config.kv_cache_groups[group_id].kv_cache_specs[first_layer]
             if not spec.has_layer_views:
-                # Laid out by the layer itself over the raw buffer, as at
-                # allocation, now over just the committed blocks.
+                # Laid out by the layer itself over the raw segment, as at allocation.
                 assert layout.is_block_outermost
-                raw_view = self.buffer.segment_view(0)
+                raw_view = self.buffer.segment_view(0, reserved)
                 kv_caches.update((name, raw_view) for name in tensor.layers)
                 continue
             kernel_block_size = layer_kernel_block_size(group_id, kernel_block_sizes)
@@ -242,7 +247,7 @@ class ExtensibleKVCache:
                     tensor.offset + layer_idx * tensor.layer_stride
                 )
                 (view,) = create_kv_cache_views(
-                    self.buffer.segment_view(segment),
+                    self.buffer.segment_view(segment, reserved),
                     spec,
                     kv_cache_config.num_blocks,
                     layout,
@@ -563,10 +568,29 @@ def extend_kv_cache(
         kv_cache.num_committed_blocks,
         kv_cache.physical_bytes / (1 << 30),
     )
+    bind_layer_views(runner)
+    runner.kv_connector = get_kv_connector(
+        runner.vllm_config,
+        runner.kv_cache_config,
+        runner.kv_caches_by_layer,
+        runner.output_copy_stream,
+    )
+
+
+def bind_layer_views(runner: "GPUModelRunner", reserved: bool = False) -> None:
+    """Rebind the layers to `committed_views`. Before warmup, bind them `reserved`
+    so its kernels see the storage size class the committed views will have."""
+    kv_cache = runner.extensible_kv_cache
+    assert kv_cache is not None
     forward_context = runner.compilation_config.static_forward_context
-    memory = kv_cache.committed_memory(runner.kv_caches_by_layer.memory)
+    memory = runner.kv_caches_by_layer.memory
+    if not reserved:
+        memory = kv_cache.committed_memory(memory)
     committed = kv_cache.committed_views(
-        runner.kv_cache_config, layout, runner.kernel_block_sizes
+        runner.kv_cache_config,
+        runner.cache_config.get_resolved_kv_cache_layout(),
+        runner.kernel_block_sizes,
+        reserved,
     )
     views: dict[str, torch.Tensor] = runner.kv_caches_by_layer
     if committed is not None:
@@ -606,12 +630,6 @@ def extend_kv_cache(
         ]
     kernel_block_sizes = runner.kv_caches_by_layer.kernel_block_sizes
     runner.kv_caches_by_layer = KVCacheViews(views, memory, kernel_block_sizes)
-    runner.kv_connector = get_kv_connector(
-        runner.vllm_config,
-        runner.kv_cache_config,
-        runner.kv_caches_by_layer,
-        runner.output_copy_stream,
-    )
 
 
 def measure_kv_cache_bytes(

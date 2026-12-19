@@ -325,7 +325,6 @@ vllm/usage/usage_lib.py:unused-function:set_runtime_usage_data
 vllm/utils/argparse_utils.py:unused-attribute:FlexibleArgumentParser.add_json_tip
 vllm/utils/b12x.py:unused-function:has_b12x
 vllm/utils/cache.py:unused-method:CacheInfo.hit_ratio
-vllm/utils/extensible_tensor.py:unused-method:ExtensibleTensor.segment_capacities
 vllm/utils/flashinfer.py:unused-variable:flashinfer_trtllm_bf16_moe
 vllm/utils/flashinfer.py:unused-variable:flashinfer_trtllm_fp8_per_tensor_scale_moe
 vllm/utils/flashinfer.py:unused-variable:nvfp4_batched_quantize

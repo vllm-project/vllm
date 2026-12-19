@@ -801,7 +801,8 @@ def test_shrinking_commit_remaps_to_the_smaller_prefix(vmm, layout):
 def test_committed_views_cover_exactly_the_committed_bytes(vmm, layout):
     """After the final commit, per-layer views are rebuilt over storages that
     span only the committed blocks, at the same addresses as the capacity
-    views, so connectors deriving extents from storage size see backed memory."""
+    views, so connectors deriving extents from storage size see backed memory.
+    Before it, reserved views span each segment's capacity."""
     config, spec = _make_config(layout)
     device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
@@ -809,6 +810,13 @@ def test_committed_views_cover_exactly_the_committed_bytes(vmm, layout):
         capacity_views = allocate_kv_cache(
             config, device, layout, allocate=kv_cache.allocate
         )
+        reserved = kv_cache.committed_views(config, layout, reserved=True)
+        assert reserved is not None and reserved.keys() == capacity_views.keys()
+        for name, view in reserved.items():
+            assert view.shape == capacity_views[name].shape
+            assert view.data_ptr() == capacity_views[name].data_ptr()
+            assert view.untyped_storage().nbytes() in kv_cache.buffer.segment_capacities
+
         committed = 5
         kv_cache.commit(committed)
         for i, view in enumerate(capacity_views.values()):

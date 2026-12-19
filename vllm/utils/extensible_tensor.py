@@ -311,13 +311,15 @@ class ExtensibleTensor:
             self._buffer.base_ptr, self._max_num_bytes, self._device_index
         )
 
-    def segment_view(self, index: int) -> torch.Tensor:
-        """Uint8 tensor over one segment's committed prefix, sized exactly to it."""
+    def segment_view(self, index: int, reserved: bool = False) -> torch.Tensor:
+        """Uint8 tensor over one segment's committed prefix, sized exactly to it,
+        or over its whole reserved capacity."""
         if not 0 <= index < self.num_segments:
             raise IndexError(f"Segment {index} out of range ({self.num_segments}).")
+        sizes = self._segment_capacities if reserved else self._committed
         return uint8_tensor_from_ptr(
             self._buffer.base_ptr + self._segment_offsets[index],
-            self._committed[index],
+            sizes[index],
             self._device_index,
         )
 
