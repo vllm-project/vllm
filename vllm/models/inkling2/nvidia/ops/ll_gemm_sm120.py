@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Low-M BF16 tensor-core projections for SM120/SM121: batched `x @ w.T` with
-deterministic split-K for narrow outputs, and a grouped q/k/v projection."""
+"""Low-M BF16 tensor-core projections for SM120/SM121 (and the loop
+controllers on SM8x and SM90): batched `x @ w.T` with deterministic split-K
+for narrow outputs, and a grouped q/k/v projection."""
 
 import functools
 from typing import NamedTuple
@@ -35,21 +36,27 @@ def _ll_gemm_kernel(
     SWN,
     SYB,
     SYM,
+    ROW_BLOCKS,
     BN: tl.constexpr,
     BK: tl.constexpr,
     K_PER_SPLIT: tl.constexpr,
     SPLIT: tl.constexpr,
     MP: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
-    """Program `(n, b, s)` computes column tile `n` of batch `b` over K range
-    `s`. With `SPLIT > 1` it writes fp32 partials to `P` `[SPLIT, B, MP, N]`;
-    the last of the tile's programs to finish (counted in `C`, reset to 0
-    after) sums them in split order, so results are deterministic."""
-    tl.extra.cuda.gdc_wait()
+    """Program `(n, b * ROW_BLOCKS + r, s)` computes column tile `n` of row
+    block `r` of batch `b` over K range `s`. With `SPLIT > 1` it writes fp32
+    partials to `P` `[SPLIT, B * ROW_BLOCKS, MP, N]`; the last of the tile's
+    programs to finish (counted in `C`, reset to 0 after) sums them in split
+    order, so results are deterministic."""
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     pid_n = tl.program_id(0)
-    b = tl.program_id(1)
+    pid_m = tl.program_id(1)
+    b = pid_m // ROW_BLOCKS
     s = tl.program_id(2)
-    rows = tl.arange(0, MP)
+    tile_rows = tl.arange(0, MP)
+    rows = pid_m % ROW_BLOCKS * MP + tile_rows
     cols = pid_n * BN + tl.arange(0, BN)
     ks = s * K_PER_SPLIT + tl.arange(0, BK)
     x_ptrs = X + (b * SXB + rows[:, None] * SXM + ks[None, :])
@@ -66,18 +73,18 @@ def _ll_gemm_kernel(
 
     is_last = True
     if SPLIT > 1:
-        num_b = tl.num_programs(1)
-        tile = b * tl.num_programs(0) + pid_n
-        offs = rows[:, None] * N + cols[None, :]
+        num_m = tl.num_programs(1)
+        tile = pid_m * tl.num_programs(0) + pid_n
+        offs = tile_rows[:, None] * N + cols[None, :]
         mask = (rows[:, None] < M) & (cols < N)[None, :]
-        tl.store(P + ((s * num_b + b) * MP * N + offs), acc, mask)
+        tl.store(P + ((s * num_m + pid_m) * MP * N + offs), acc, mask)
         tl.debug_barrier()
         is_last = tl.atomic_add(C + tile, 1, sem="acq_rel", scope="gpu") == SPLIT - 1
         if is_last:
             acc = tl.zeros((MP, BN), tl.float32)
             for i in tl.static_range(SPLIT):
                 acc += tl.load(
-                    P + ((i * num_b + b) * MP * N + offs),
+                    P + ((i * num_m + pid_m) * MP * N + offs),
                     mask,
                     cache_modifier=".cg",
                 )
@@ -90,7 +97,8 @@ def _ll_gemm_kernel(
             acc.to(Y.dtype.element_ty),
             (rows[:, None] < M) & (cols[None, :] < N),
         )
-    tl.extra.cuda.gdc_launch_dependents()
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -172,10 +180,11 @@ class _Config(NamedTuple):
 
 
 @functools.cache
-def _config(nb: int, n: int, k: int) -> _Config:
+def _config(nb: int, n: int, k: int, many_rows: bool = False) -> _Config:
     """Split K into about one wave of programs when that gives at least 3
     splits, preferring 16-column tiles; otherwise one 32-column tile over all
-    of K."""
+    of K. Over 16 rows the split stays (a row's sums never depend on M) and
+    the tiles widen to 32 columns with 3 stages (measured on A100 and H100)."""
     num_sms = num_compute_units()
     bk = min(128, max(16, triton.next_power_of_2(k)))
     k_tiles = triton.cdiv(k, bk)
@@ -184,6 +193,8 @@ def _config(nb: int, n: int, k: int) -> _Config:
         if split >= 3:
             tiles_per_split = triton.cdiv(k_tiles, split)
             split = triton.cdiv(k_tiles, tiles_per_split)
+            if many_rows:
+                return _Config(32, bk, split, tiles_per_split * bk, 4, 3)
             return _Config(bn, bk, split, tiles_per_split * bk, 4, 4)
     bk = min(256, max(16, triton.next_power_of_2(k)))
     return _Config(32, bk, 1, triton.cdiv(k, bk) * bk, 4, 3)
@@ -200,21 +211,22 @@ def _ll_gemm(
 ) -> None:
     nb, m, k = x.shape
     n = w.shape[1]
-    assert 0 < m <= MAX_M and w.shape == (nb, n, k)
+    assert m > 0 and w.shape == (nb, n, k)
     assert x.stride(2) == w.stride(2) == 1
     assert bias is None or (bias.shape == (n,) and bias.stride(0) == 1)
     assert out.shape == (nb, m, n) and out.stride(2) == 1
     assert max(nb * w.stride(0), nb * x.stride(0), nb * out.stride(0)) < 2**31
-    cfg = _config(nb, n, k)
+    row_blocks = triton.cdiv(m, _MP)
+    cfg = _config(nb, n, k, row_blocks > 1)
     n_tiles = triton.cdiv(n, cfg.bn)
     partials = counter = None
     if cfg.split > 1:
-        assert nb * n_tiles <= _MAX_TILES
+        assert nb * row_blocks * n_tiles <= _MAX_TILES
         partials = torch.empty(
-            (cfg.split, nb, _MP, n), dtype=torch.float32, device=x.device
+            (cfg.split, nb * row_blocks, _MP, n), dtype=torch.float32, device=x.device
         )
         counter = _counter(current_stream().cuda_stream)
-    _ll_gemm_kernel[(n_tiles, nb, cfg.split)](
+    _ll_gemm_kernel[(n_tiles, nb * row_blocks, cfg.split)](
         x,
         w,
         bias,
@@ -230,6 +242,7 @@ def _ll_gemm(
         w.stride(1),
         out.stride(0),
         out.stride(1),
+        row_blocks,
         BN=cfg.bn,
         BK=cfg.bk,
         K_PER_SPLIT=cfg.k_per_split,
@@ -237,7 +250,7 @@ def _ll_gemm(
         MP=_MP,
         num_warps=cfg.num_warps,
         num_stages=cfg.num_stages,
-        launch_pdl=True,
+        launch_pdl=current_platform.is_arch_support_pdl(),
     )
 
 
@@ -313,10 +326,10 @@ def sm12x_bf16_ll_gemm(
     out_dtype: torch.dtype | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Low-latency `x @ weight.T` (+ `bias` `[N]`) for at most `MAX_M` rows,
-    with fp32 accumulation, into `out` if given. `weight` `[N, K]` takes `x`
-    `[..., K]` -> `[..., N]`; `weight` `[B, N, K]` takes `x` `[B, M, K]` ->
-    `[B, M, N]`."""
+    """Low-latency `x @ weight.T` (+ `bias` `[N]`) in 16-row blocks, with fp32
+    accumulation, into `out` if given; `use_sm12x_bf16_ll_gemm` serves up to
+    `MAX_M` rows. `weight` `[N, K]` takes `x` `[..., K]` -> `[..., N]`;
+    `weight` `[B, N, K]` takes `x` `[B, M, K]` -> `[B, M, N]`."""
     n = weight.shape[-2]
     if weight.ndim == 3:
         if out is None:
