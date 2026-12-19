@@ -434,7 +434,7 @@ def test_gate_linear_uses_ll_fp32w_for_fp32_weight_fast_path(monkeypatch, x_dtyp
     assert out.shape == (4, 64)
     assert out.dtype == torch.float32
     assert len(calls) == 1
-    assert calls[0][0] is x
+    assert calls[0][0].data_ptr() == x.data_ptr()
     assert calls[0][1] is gate.weight
 
 
@@ -472,10 +472,20 @@ def test_gate_linear_uses_ll_fp32w_when_cpp_tier_disabled(
         fake_ll_fp32w_gemm,
     )
     out, _ = gate(x)
-    assert len(calls) == 1
-    assert calls[0][0] is x
-    assert calls[0][1] is gate.weight
-    assert torch.all(out == 2.0)
+    expected_max = (
+        gate.SM120_LL_FP32W_MAX_TOKENS
+        if current_platform.is_device_capability_family(120)
+        else gate.LL_FP32W_MAX_TOKENS
+    )
+    if expected_max >= M:
+        assert len(calls) == 1
+        assert calls[0][0].data_ptr() == x.data_ptr()
+        assert calls[0][1] is gate.weight
+        assert torch.all(out == 2.0)
+    else:
+        assert calls == []
+        assert out.shape == (M, output_size)
+        assert out.dtype == torch.float32
 
 
 @pytest.mark.parametrize("M", [8, 16, 32])
@@ -486,8 +496,41 @@ def test_gate_linear_uses_cpp_fp32_router_for_supported_cpp_shape(monkeypatch, M
         input_size=3072,
         output_size=256,
     )
-    assert gate.allow_fp32_router_gemm
     x = torch.randn(M, 3072, dtype=torch.bfloat16, device="cuda")
+    if not gate.allow_fp32_router_gemm and current_platform.is_device_capability_family(
+        120
+    ):
+        # C++ fp32_router_gemm tier is SM90/SM100-only; SM12x routes through
+        # ll_fp32w up to SM120_LL_FP32W_MAX_TOKENS and falls back above it.
+        assert gate.allow_ll_fp32w_gemm
+        calls = []
+
+        def fake_ll_fp32w_gemm(hidden_states, router_weight):
+            calls.append((hidden_states, router_weight))
+            return torch.full(
+                (hidden_states.shape[0], router_weight.shape[0]),
+                3.0,
+                dtype=torch.float32,
+                device=hidden_states.device,
+            )
+
+        monkeypatch.setattr(
+            "vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w.LL_FP32W_GEMM_KERNEL",
+            fake_ll_fp32w_gemm,
+        )
+        out, _ = gate(x)
+        if M <= gate.SM120_LL_FP32W_MAX_TOKENS:
+            assert len(calls) == 1
+            assert calls[0][0].data_ptr() == x.data_ptr()
+            assert calls[0][1] is gate.weight
+            assert torch.all(out == 3.0)
+        else:
+            assert calls == []
+            assert out.shape == (M, 256)
+            assert out.dtype == torch.float32
+        return
+
+    assert gate.allow_fp32_router_gemm
 
     def fail_ll_fp32w_gemm(hidden_states, router_weight):
         raise AssertionError(
@@ -551,6 +594,80 @@ def test_gate_linear_m_gt_32_skips_ll_fp32w(monkeypatch):
     out, _ = gate(x)
     assert out.shape == (33, 64)
     assert out.dtype == torch.float32
+
+
+def test_gate_linear_ll_fp32w_torch_compile_and_edge_cases(monkeypatch):
+    """Unmocked GateLinear works under torch.compile(fullgraph=True) with
+    dynamic M, non-contiguous slices, empty batches, and 3D inputs."""
+    gate = _make_gate_linear_fp32w(
+        monkeypatch, params_dtype=torch.float32, input_size=2048, output_size=64
+    )
+    gate.allow_fp32_router_gemm = False
+    assert gate.allow_ll_fp32w_gemm
+
+    torch.manual_seed(42)
+    gate.weight.data.normal_(0.0, 0.02)
+    compiled_gate = torch.compile(gate, fullgraph=True, dynamic=True)
+
+    # Trace first with M > 32 (mirrors vLLM profile_run tracing at large M),
+    # then run small M to confirm dynamic-M dispatch stays intact.
+    for M in (33, 16, 8, 1):
+        x = torch.randn(M, 2048, dtype=torch.bfloat16, device="cuda")
+        out, _ = compiled_gate(x)
+        assert out.dtype == torch.float32
+        assert out.shape == (M, 64)
+        _assert_close(out, _ref(x, gate.weight), context=f"compiled M={M}")
+
+    # Verify a compiled gate traced at M=33 still dispatches ll_fp32w at M=4.
+    calls = []
+
+    def fake_ll_fp32w(hidden_states, router_weight):
+        calls.append(hidden_states.shape[0])
+        return torch.full(
+            (hidden_states.shape[0], router_weight.shape[0]),
+            7.0,
+            dtype=torch.float32,
+            device=hidden_states.device,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "vllm.model_executor.kernels.linear.cute_dsl.ll_fp32w.LL_FP32W_GEMM_KERNEL",
+            fake_ll_fp32w,
+        )
+        out_large, _ = compiled_gate(
+            torch.randn(33, 2048, dtype=torch.bfloat16, device="cuda")
+        )
+        assert out_large.shape == (33, 64)
+        assert calls == []
+        out_small, _ = compiled_gate(
+            torch.randn(4, 2048, dtype=torch.bfloat16, device="cuda")
+        )
+        assert torch.all(out_small == 7.0)
+        assert calls == [4]
+
+    # Empty batch (M=0), non-contiguous slice, and 3D input (eager & compiled).
+    x_empty = torch.empty(0, 2048, dtype=torch.bfloat16, device="cuda")
+    x_nc = torch.randn(4, 4096, dtype=torch.bfloat16, device="cuda")[:, ::2]
+    assert not x_nc.is_contiguous()
+    x_3d = torch.randn(2, 3, 2048, dtype=torch.bfloat16, device="cuda")
+
+    for label, mod in (("eager", gate), ("compiled", compiled_gate)):
+        out_empty, _ = mod(x_empty)
+        assert out_empty.shape == (0, 64)
+        assert out_empty.dtype == torch.float32
+
+        out_nc, _ = mod(x_nc)
+        _assert_close(out_nc, _ref(x_nc, gate.weight), context=f"{label} non-contig")
+
+        out_3d, _ = mod(x_3d)
+        assert out_3d.shape == (2, 3, 64)
+        assert out_3d.dtype == torch.float32
+        _assert_close(
+            out_3d.reshape(-1, 64),
+            _ref(x_3d.reshape(-1, 2048), gate.weight),
+            context=f"{label} 3D input",
+        )
 
 
 if __name__ == "__main__":

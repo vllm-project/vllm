@@ -475,6 +475,7 @@ steps:
         --ignore=tests/kernels/test_bf16x3_router_gemm_rocm.py
         --ignore=tests/kernels/test_ll_bf16_gemm.py
         --ignore=tests/kernels/test_ll_fp32w_gemm.py
+        --ignore=tests/kernels/test_ll_fp32w_router_dispatch.py
         --ignore=tests/kernels/test_shuffle_rows.py
     # BROKEN on main, pending kernel fixes (B200):
     #   test_shuffle_rows.py (1: test_shuffle_rows_edge_cases)
@@ -1159,10 +1160,12 @@ steps:
   - vllm/model_executor/kernels/linear/cute_dsl/ll_fp32w.py
   - vllm/model_executor/kernels/linear/cute_dsl/_ll_fp32w_dotprod.py
   - tests/kernels/test_ll_fp32w_gemm.py
+  - tests/kernels/test_ll_fp32w_router_dispatch.py
   commands:
     - nvidia-smi
     - pytest -v -s tests/kernels/test_ll_bf16_gemm.py
     - pytest -v -s tests/kernels/test_ll_fp32w_gemm.py
+    - pytest -v -s tests/kernels/test_ll_fp32w_router_dispatch.py
   mirror:
     amd:
       automatic_shard: true
