@@ -9,15 +9,24 @@ Both GEMMs read one copy of the weights in the skinny layout shared with
   - Symmetric (uint4b8) only
 
 Decode (M <= MAX_SKINNY_BATCH_SIZE) runs the `fused_moe_wvSplitK_int4_gemm`
-HIP kernel; prefill runs the Triton `fused_moe_kernel_gptq_awq` with
-`use_shuffle_w4a16`.
+HIP kernel; prefill runs the FlyDSL grouped GEMM of `flydsl_rdna_w4a16_moe`
+when FlyDSL is installed (`KernelConfig.rdna_hybrid_w4a16_moe_prefill`), else
+the Triton `fused_moe_kernel_gptq_awq` with `use_shuffle_w4a16`.
 """
+
+import functools
 
 import torch
 
 import vllm._custom_ops as ops
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.config import get_current_vllm_config
+from vllm.logger import init_logger
+from vllm.model_executor.layers.fused_moe import flydsl_rdna_w4a16_moe as fly_moe
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -41,6 +50,8 @@ from vllm.triton_utils import tl
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import num_compute_units
 
+logger = init_logger(__name__)
+
 SUPPORTED_GROUP_SIZES = (128,)
 
 
@@ -61,10 +72,29 @@ def rdna_hybrid_w4a16_moe_kernel_available() -> bool:
     )
 
 
-class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
-    """W4A16 experts: HIP skinny GEMM for decode, Triton for prefill."""
+@functools.cache
+def flydsl_available() -> bool:
+    """Whether FlyDSL 0.5.5+ (the API the kernels use) is installed and
+    compiles for the current GPU."""
+    from packaging.version import Version
 
-    # Above this many tokens the Triton prefill kernel is used.
+    try:
+        import flydsl
+        from flydsl.runtime.device import get_rocm_arch
+
+        if Version(flydsl.__version__) < Version("0.5.5"):
+            return False
+        target = get_rocm_arch()
+    except (ImportError, RuntimeError):
+        return False
+    return target == torch.cuda.get_device_properties().gcnArchName.split(":")[0]
+
+
+class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
+    """W4A16 experts: HIP skinny GEMM for decode, FlyDSL or Triton for
+    prefill."""
+
+    # Above this many tokens the prefill kernels are used.
     MAX_SKINNY_BATCH_SIZE = 5
 
     # Alignment block size for moe_align_block_size and the Triton BLOCK_M;
@@ -94,6 +124,13 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         self._group_size = block_shape[1]
         assert self._group_size in SUPPORTED_GROUP_SIZES
         self._cu_count = num_compute_units()
+        prefill = get_current_vllm_config().kernel_config.rdna_hybrid_w4a16_moe_prefill
+        self._flydsl = prefill == "flydsl" and flydsl_available()
+        if prefill == "flydsl" and not self._flydsl:
+            logger.info_once(
+                "FlyDSL 0.5.5+ is not installed or does not support this GPU; "
+                "rdna_hybrid MoE prefill runs on Triton."
+            )
         self._cached_arange: torch.Tensor | None = None
         self._cached_inv_perm_buf: torch.Tensor | None = None
 
@@ -235,7 +272,16 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         activation_out_dim = self.adjust_N_for_activation(N, activation)
         block_size_m = self._select_block_size_m(num_tokens, top_k, global_num_experts)
         P = num_tokens * top_k
-        use_triton = num_tokens > self.MAX_SKINNY_BATCH_SIZE
+        prefill = num_tokens > self.MAX_SKINNY_BATCH_SIZE
+        use_flydsl = (
+            prefill
+            and self._flydsl
+            and fly_moe.fits_int32_offsets(
+                P * max(N, K) * hidden_states.element_size(), w1, w2
+            )
+        )
+        if use_flydsl:
+            block_size_m = fly_moe.BLOCK_M
         scattered = block_size_m == 1
         device = hidden_states.device
 
@@ -253,9 +299,11 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 global_num_experts,
                 expert_map,
                 ignore_invalid_experts=True,
+                # Whole blocks: the FlyDSL GEMM reads every row of a block.
+                pad_sorted_ids=True,
             )
             num_slots = sorted_token_ids.size(0)
-            if scattered or use_triton:
+            if scattered or prefill:
                 # The Triton kernel gathers rows via sorted_token_ids // top_k.
                 gemm1_in = hidden_states
             else:
@@ -267,7 +315,26 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
         act_out = _resize_cache(workspace13, (num_slots, activation_out_dim))
         gemm2_out = _resize_cache(workspace2, (num_slots, K))
 
-        if use_triton:
+        if use_flydsl:
+            self._prefill_flydsl(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                activation,
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
+                act_out[:P],
+                gemm1_out[:P],
+                gemm2_out[:P],
+                apply_router_weight_on_input,
+            )
+            return
+
+        if prefill:
             from vllm.model_executor.layers.fused_moe.fused_moe import (
                 invoke_fused_moe_kernel_hybrid_triton,
             )
@@ -341,9 +408,10 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
                 1,
             )
 
-        if use_triton:
+        if prefill:
             # GEMM2 applied the router weights; outputs are in slot order.
-            ops.moe_sum(gemm2_out[:P].view(num_tokens, top_k, K), output)
+            # Rows of routes with expert -1 are not written.
+            ops.moe_sum(gemm2_out[:P].view(num_tokens, top_k, K), output, topk_ids)
             return
 
         if scattered:
@@ -375,6 +443,48 @@ class RDNAHybridW4A16Experts(mk.FusedMoEExpertsModular):
             topk_ids=topk_ids,
             apply_router_weight_on_input=apply_router_weight_on_input,
         )
+
+    def _prefill_flydsl(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        sorted_token_ids: torch.Tensor,
+        expert_ids: torch.Tensor,
+        num_tokens_post_padded: torch.Tensor | None,
+        act_out: torch.Tensor,
+        gemm1_out: torch.Tensor,
+        gemm2_out: torch.Tensor,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        """Both GEMMs on the FlyDSL grouped GEMM; outputs are in routed-row
+        order. `gemm2_out` must not alias `output`."""
+        assert num_tokens_post_padded is not None
+        route = (sorted_token_ids, expert_ids, num_tokens_post_padded)
+        top_k = topk_ids.size(1)
+        group = self._group_size
+        if (
+            activation == MoEActivation.SILU
+            and self.activation_config == ApplyMoEActivationConfig()
+        ):
+            fly_moe.moe_gemm(
+                act_out, hidden_states, w1, self.w1_scale, *route, top_k, group, True
+            )
+        else:
+            fly_moe.moe_gemm(
+                gemm1_out, hidden_states, w1, self.w1_scale, *route, top_k, group, False
+            )
+            self.activation(activation, act_out, gemm1_out)
+        fly_moe.moe_gemm(gemm2_out, act_out, w2, self.w2_scale, *route, 1, group, False)
+        if apply_router_weight_on_input:
+            ops.moe_sum(gemm2_out.view(-1, top_k, gemm2_out.size(1)), output, topk_ids)
+        else:
+            ids = topk_ids.to(torch.int32).contiguous()
+            fly_moe.topk_sum(output, gemm2_out, topk_weights, ids)
 
 
 def _pad_rows_off_cache_cliff(w: torch.Tensor) -> torch.Tensor:

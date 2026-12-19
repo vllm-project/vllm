@@ -323,6 +323,7 @@ LinearBackend = Literal[
 
 
 RDNAHybridW4A16PrefillDequantMode = Literal["enable", "disable"]
+RDNAHybridW4A16MoEPrefill = Literal["flydsl", "triton"]
 
 
 @config
@@ -664,6 +665,15 @@ class KernelConfig:
     - "disable": Keep prefill on the int4 path (default)
     - "enable": Cache every layer's copy; startup fails if they do not fit in
       the budget
+    """
+
+    rdna_hybrid_w4a16_moe_prefill: RDNAHybridW4A16MoEPrefill = "flydsl"
+    """Prefill GEMMs of the `rdna_hybrid` W4A16 MoE backend (ROCm gfx115x);
+    decode stays on its HIP kernel. Available options:
+
+    - "flydsl": FlyDSL grouped GEMM, or Triton when the `flydsl` package is
+      not installed or does not support the GPU (default)
+    - "triton": Triton `fused_moe_kernel_gptq_awq`
     """
 
     b12x_moe_uncompressed_scales: bool = False
