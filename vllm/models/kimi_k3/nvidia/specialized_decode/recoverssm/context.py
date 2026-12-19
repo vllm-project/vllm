@@ -120,6 +120,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         num_computed_tokens: torch.Tensor | None = None,
         mamba_block_size: int | None = None,
         record_rows: torch.Tensor | None = None,
+        idx_mapping: torch.Tensor | None = None,
         pending: torch.Tensor | None = None,
         eager: torch.Tensor | None = None,
     ) -> None:
@@ -139,6 +140,8 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
                 block_table=block_table,
                 num_computed_tokens=num_computed_tokens,
                 mamba_block_size=mamba_block_size,
+                record_rows=record_rows,
+                idx_mapping=idx_mapping,
             )
             return
         batch = state_indices.shape[0]
@@ -191,6 +194,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             query_start_loc,
             block_table,
             num_computed_tokens,
+            idx_mapping,
             self.commit_lens,
             self.final_state_indices,
             self.boundary_state_indices,
@@ -205,7 +209,9 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             block_table_stride[0],
             block_table_stride[1],
             num_computed_stride,
+            idx_mapping.stride(0) if idx_mapping is not None else 0,
             SPEC_QUERY_LEN=self.spec_query_len,
+            HAS_IDX_MAPPING=idx_mapping is not None,
             num_warps=1,
         )
         if pending is not None:
@@ -311,6 +317,10 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
         _, num_heads, value_dim, key_dim = state_ref.shape
         block_k = triton.next_power_of_2(key_dim)
         block_v = min(triton.next_power_of_2(value_dim), 32)
+        if record_rows is None:
+            record_rows = torch.arange(
+                batch, dtype=torch.int32, device=state_ref.device
+            )
         grid = (
             triton.cdiv(value_dim, block_v),
             batch,
@@ -329,6 +339,7 @@ class KDADeferredCommitContext(KDARecoverSSMCommitContext):
             self.A_log,
             self.dt_bias,
             state_indices,
+            record_rows,
             self.commit_lens,
             self.final_state_indices,
             self.boundary_state_indices,

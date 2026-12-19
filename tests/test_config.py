@@ -539,6 +539,7 @@ def test_kda_recoverssm_derivation_is_revalidated():
         ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
             use_ubatching=False,
         ),
         kv_transfer_config=None,
@@ -560,7 +561,9 @@ def test_kda_recoverssm_derivation_is_revalidated():
     config.model_config.architecture = "KimiLinearForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.TRITON
     config.parallel_config.pipeline_parallel_size = 2
-    with pytest.raises(ValueError, match="pipeline_parallel_size=1"):
+    validate_mamba_cached_kernel(config)
+    config.parallel_config.prefill_context_parallel_size = 2
+    with pytest.raises(ValueError, match="prefill context parallelism"):
         validate_mamba_cached_kernel(config)
 
     # Ordinary Triton ReplaySSM keeps its pre-existing PP support surface.

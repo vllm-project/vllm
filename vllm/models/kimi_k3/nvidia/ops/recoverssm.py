@@ -75,6 +75,7 @@ def _kda_recoverssm_verify_kernel(
     out_ptr,
     query_start_loc_ptr,
     state_indices_ptr,
+    record_rows_ptr,
     lower_bound,
     null_block_id,
     stride_q_token,
@@ -114,6 +115,7 @@ def _kda_recoverssm_verify_kernel(
     )
     query_len = eos - bos
     state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
+    record_row = tl.load(record_rows_ptr + pid_b).to(tl.int64)
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
@@ -196,7 +198,7 @@ def _kda_recoverssm_verify_kernel(
 
         correction_ptr = (
             correction_cache_ptr
-            + pid_b * stride_correction_row
+            + record_row * stride_correction_row
             + pid_h * stride_correction_head
             + token_offset * stride_correction_pos
         )
@@ -208,7 +210,7 @@ def _kda_recoverssm_verify_kernel(
         if pid_v == 0:
             kg_ptr = (
                 kg_cache_ptr
-                + pid_b * stride_kg_row
+                + record_row * stride_kg_row
                 + pid_h * stride_kg_head
                 + token_offset * stride_kg_pos
             )
@@ -238,6 +240,7 @@ def _prepare_commit_plan_kernel(
     query_start_loc_ptr,
     block_table_ptr,
     num_computed_ptr,
+    idx_mapping_ptr,
     commit_lens_ptr,
     final_state_indices_ptr,
     boundary_state_indices_ptr,
@@ -252,8 +255,10 @@ def _prepare_commit_plan_kernel(
     stride_block_table_row,
     stride_block_table_col,
     stride_num_computed,
+    stride_idx_mapping,
     SPEC_QUERY_LEN: tl.constexpr,
     HAS_REQUEST_INDICES: tl.constexpr,
+    HAS_IDX_MAPPING: tl.constexpr,
     ALIGN_MODE: tl.constexpr,
 ):
     spec_idx = tl.program_id(0)
@@ -303,7 +308,10 @@ def _prepare_commit_plan_kernel(
             mask=crosses_boundary,
             other=null_block_id,
         ).to(tl.int64)
-    valid = (source_state_idx > null_block_id) & (commit_len > 0)
+    req_state_idx = request_idx
+    if HAS_IDX_MAPPING:
+        req_state_idx = tl.load(idx_mapping_ptr + request_idx * stride_idx_mapping)
+    valid = (source_state_idx > null_block_id) & (commit_len > 0) & (req_state_idx >= 0)
     tl.store(commit_lens_ptr + spec_idx, tl.where(valid, commit_len, 0))
     tl.store(
         final_state_indices_ptr + spec_idx,
@@ -411,6 +419,7 @@ def _commit_kda_state_kernel(
     A_log_ptr,
     dt_bias_ptr,
     state_indices_ptr,
+    record_rows_ptr,
     commit_lens_ptr,
     final_state_indices_ptr,
     boundary_state_indices_ptr,
@@ -445,6 +454,7 @@ def _commit_kda_state_kernel(
     pid_lh = tl.program_id(2)
     pid_l = pid_lh // NUM_HEADS
     pid_h = pid_lh % NUM_HEADS
+    record_row = tl.load(record_rows_ptr + pid_b).to(tl.int64)
 
     source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(
         tl.int64
@@ -475,14 +485,15 @@ def _commit_kda_state_kernel(
     )
     # The records are those of request pid_b of the step.
     correction_cache_ptr += (
-        pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
+        record_row * correction_cache_block_stride
+        + pid_h * stride_correction_cache_head
     )
     kg_cache_base_addr = tl.load(kg_cache_base_addrs_ptr + pid_l)
     kg_cache_block_stride = tl.load(kg_cache_block_strides_ptr + pid_l)
     kg_cache_ptr = kg_cache_base_addr.to(
         tl.pointer_type(kg_cache_ref_ptr.dtype.element_ty)
     )
-    kg_cache_ptr += pid_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
+    kg_cache_ptr += record_row * kg_cache_block_stride + pid_h * stride_kg_cache_head
 
     offs_k = tl.arange(0, BK)
     offs_v = pid_v * BV + tl.arange(0, BV)
@@ -627,9 +638,9 @@ def kda_recoverssm_verify(
     state_indices: torch.Tensor,
     spec_query_len: int,
     out: torch.Tensor | None = None,
+    record_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Verify a KDA speculative window without modifying its checkpoint. Request
-    `b` writes its verify records to row `b` of `records`."""
+    """Verify a KDA speculative window without modifying its checkpoint."""
     if q.ndim != 4 or q.shape[0] != 1:
         raise ValueError("KDA RecoverSSM q must have shape [1, tokens, heads, dim]")
     _, total_tokens, num_heads, key_dim = q.shape
@@ -687,6 +698,10 @@ def kda_recoverssm_verify(
         raise ValueError("KDA RecoverSSM inputs must be on the same device")
     if total_tokens == 0:
         return out
+    if record_rows is None:
+        record_rows = torch.arange(batch, dtype=torch.int32, device=device)
+    if record_rows.shape[0] < batch or record_rows.device != device:
+        raise ValueError("KDA RecoverSSM record rows are incompatible")
 
     block_k = triton.next_power_of_2(key_dim)
     block_v = min(triton.next_power_of_2(value_dim), 32)
@@ -705,6 +720,7 @@ def kda_recoverssm_verify(
         out,
         query_start_loc,
         state_indices,
+        record_rows,
         lower_bound or 0.0,
         NULL_BLOCK_ID,
         q.stride(1),
@@ -895,6 +911,8 @@ class KDARecoverSSMCommitContext:
         block_table: torch.Tensor | None = None,
         num_computed_tokens: torch.Tensor | None = None,
         mamba_block_size: int | None = None,
+        record_rows: torch.Tensor | None = None,
+        idx_mapping: torch.Tensor | None = None,
     ) -> None:
         """Fold accepted KDA and convolution inputs into every layer."""
         batch = state_indices.shape[0]
@@ -928,6 +946,8 @@ class KDARecoverSSMCommitContext:
                 )
             )
             or (request_indices is not None and request_indices.device != device)
+            or (record_rows is not None and record_rows.device != device)
+            or (idx_mapping is not None and idx_mapping.device != device)
             or (block_table is not None and block_table.device != device)
             or (
                 num_computed_tokens is not None and num_computed_tokens.device != device
@@ -944,6 +964,10 @@ class KDARecoverSSMCommitContext:
         conv_ref = self.conv_states[0]
         conv_dim = conv_ref.shape[1]
         block_history = triton.next_power_of_2(self.conv_history_len)
+        if record_rows is None:
+            record_rows = torch.arange(batch, dtype=torch.int32, device=device)
+        if record_rows.shape[0] < batch:
+            raise ValueError("KDA RecoverSSM record rows are incompatible")
         _prepare_commit_plan_kernel[(batch,)](
             num_accepted_tokens,
             request_indices,
@@ -951,6 +975,7 @@ class KDARecoverSSMCommitContext:
             query_start_loc,
             block_table,
             num_computed_tokens,
+            idx_mapping,
             self.commit_lens,
             self.final_state_indices,
             self.boundary_state_indices,
@@ -965,7 +990,9 @@ class KDARecoverSSMCommitContext:
             block_table_stride[0],
             block_table_stride[1],
             num_computed_stride,
+            idx_mapping.stride(0) if idx_mapping is not None else 0,
             SPEC_QUERY_LEN=self.spec_query_len,
+            HAS_IDX_MAPPING=idx_mapping is not None,
             num_warps=1,
         )
         _compact_conv_state_kernel[(triton.cdiv(conv_dim, 256), batch, num_layers)](
@@ -991,7 +1018,11 @@ class KDARecoverSSMCommitContext:
 
         if self.backend == "cute":
             cute_recoverssm_commit(
-                self, state_indices, batch, align=block_table is not None
+                self,
+                state_indices,
+                batch,
+                align=block_table is not None,
+                record_rows=record_rows,
             )
             return
         state_ref = self.checkpoints[0]
@@ -1016,6 +1047,7 @@ class KDARecoverSSMCommitContext:
             self.A_log,
             self.dt_bias,
             state_indices,
+            record_rows,
             self.commit_lens,
             self.final_state_indices,
             self.boundary_state_indices,

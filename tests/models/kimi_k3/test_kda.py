@@ -60,6 +60,9 @@ from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
 from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
     fused_recurrent_kda as fused_recurrent_kda_nvidia,
 )
+from vllm.models.kimi_k3.nvidia.specialized_decode.recoverssm.context import (
+    KDADeferredCommitContext,
+)
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda as fla_chunk_kda
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
@@ -820,6 +823,7 @@ def test_kda_recoverssm_verify_and_group_commit(
             query_start_loc=query_start_loc,
             state_indices=state_indices,
             spec_query_len=query_len,
+            record_rows=(request_indices if use_request_indices else None),
         )
 
         normalized_q = q.float() * torch.rsqrt(
@@ -906,6 +910,7 @@ def test_kda_recoverssm_verify_and_group_commit(
         block_table=block_table,
         num_computed_tokens=num_computed_tokens,
         mamba_block_size=mamba_block_size,
+        record_rows=request_indices,
     )
 
     for layer_idx, layer in enumerate(layers):
@@ -954,6 +959,228 @@ def test_kda_recoverssm_verify_and_group_commit(
                         state_indices[seq_idx], 3 : 3 + history_len
                     ]
                 torch.testing.assert_close(actual_boundary_conv, expected_boundary_conv)
+
+
+@torch.inference_mode()
+def test_recoverssm_commit_skips_freed_pp_request(monkeypatch):
+    monkeypatch.setattr(recoverssm_ops, "is_conv_state_dim_first", lambda: True)
+    heads, dim, window = 2, 128, 3
+    conv = torch.randn(3, 3 * heads * dim, window + 2, device=DEVICE).bfloat16()
+    state = torch.randn(3, heads, dim, dim, device=DEVICE) * 0.1
+    records = KDARecoverSSMRecords.allocate(
+        4, heads, window, dim, torch.bfloat16, DEVICE
+    )
+    records.correction.normal_()
+    records.key_gate.normal_()
+    layer = SimpleNamespace(
+        kv_cache=(conv, state),
+        recoverssm_records=records,
+        A_log=torch.randn(heads, device=DEVICE),
+        dt_bias=torch.randn(heads, dim, device=DEVICE),
+        local_num_heads=heads,
+        head_dim=dim,
+        gate_lower_bound=-5.0,
+    )
+    before_conv, before_state = conv.clone(), state.clone()
+    context = KDARecoverSSMCommitContext.create(
+        [layer], spec_query_len=window, max_num_reqs=4
+    )
+    context.commit(
+        torch.tensor([2, 3], dtype=torch.int32, device=DEVICE),
+        torch.tensor([1, 2], dtype=torch.int32, device=DEVICE),
+        torch.tensor([0, window, 2 * window], dtype=torch.int32, device=DEVICE),
+        record_rows=torch.tensor([0, 1], dtype=torch.int32, device=DEVICE),
+        idx_mapping=torch.tensor([0, -1], dtype=torch.int32, device=DEVICE),
+    )
+    assert context.commit_lens[:2].tolist() == [2, 0]
+    assert not torch.equal(state[1], before_state[1])
+    torch.testing.assert_close(state[2], before_state[2], atol=0, rtol=0)
+    torch.testing.assert_close(conv[2], before_conv[2], atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_recoverssm_deferred_triton_fold_uses_indexed_records(monkeypatch):
+    monkeypatch.setattr(recoverssm_ops, "is_conv_state_dim_first", lambda: True)
+    heads, dim, window = 2, 128, 2
+    state = 0.01 * torch.randn(3, heads, dim, dim, device=DEVICE)
+    records = KDARecoverSSMRecords.allocate(
+        4, heads, window, dim, torch.bfloat16, DEVICE
+    )
+    records.correction.normal_()
+    records.key_gate.normal_()
+    layer = SimpleNamespace(
+        kv_cache=(
+            torch.randn(3, 3 * heads * dim, window + 2, device=DEVICE),
+            state,
+        ),
+        recoverssm_records=records,
+        A_log=torch.randn(heads, device=DEVICE),
+        dt_bias=torch.randn(heads, dim, device=DEVICE),
+        local_num_heads=heads,
+        head_dim=dim,
+        gate_lower_bound=None,
+    )
+    context = KDADeferredCommitContext.create(
+        [layer], spec_query_len=window, max_num_reqs=4
+    )
+    assert context.backend == "triton"
+    state_indices = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+    query_start_loc = torch.tensor([0, window], dtype=torch.int32, device=DEVICE)
+    accepted = torch.full((1,), window, dtype=torch.int32, device=DEVICE)
+    reference_layer = SimpleNamespace(**vars(layer))
+    reference_layer.kv_cache = tuple(t.clone() for t in layer.kv_cache)
+    reference_context = KDARecoverSSMCommitContext.create(
+        [reference_layer], spec_query_len=window, max_num_reqs=4
+    )
+    reference_context.commit(accepted, state_indices, query_start_loc)
+    expected = reference_layer.kv_cache[1].clone()
+
+    records.correction[3].copy_(records.correction[0])
+    records.key_gate[3].copy_(records.key_gate[0])
+    records.correction[0].zero_()
+    records.key_gate[0].zero_()
+    context.commit_lens[0] = window
+    context.final_state_indices[0] = state_indices[0]
+    context.boundary_state_indices[0] = NULL_BLOCK_ID
+    context.boundary_recovery_lens[0] = 0
+    before = state.clone()
+    context._fold(
+        state_indices,
+        1,
+        False,
+        torch.tensor([3], dtype=torch.int32, device=DEVICE),
+    )
+    torch.testing.assert_close(state, expected, atol=3e-3, rtol=3e-3)
+    assert not torch.equal(state[1], before[1])
+
+
+@torch.inference_mode()
+def test_recoverssm_full_graph_replays_high_record_rows(monkeypatch):
+    monkeypatch.setattr(recoverssm_ops, "is_conv_state_dim_first", lambda: True)
+    torch.manual_seed(20261215)
+    heads, window, dim = 2, 2, 128
+    total_tokens = 2 * window
+    q, k, v, raw_g = [
+        torch.randn(1, total_tokens, heads, dim, dtype=torch.bfloat16, device=DEVICE)
+        for _ in range(4)
+    ]
+    raw_beta = torch.randn(1, total_tokens, heads, dtype=torch.bfloat16, device=DEVICE)
+    query_start_loc = torch.tensor(
+        [0, window, total_tokens], dtype=torch.int32, device=DEVICE
+    )
+    padded_state_indices = torch.tensor(
+        [1, 2, NULL_BLOCK_ID, NULL_BLOCK_ID], dtype=torch.int32, device=DEVICE
+    )
+    padded_query_start_loc = torch.tensor(
+        [0, window, total_tokens, total_tokens, total_tokens],
+        dtype=torch.int32,
+        device=DEVICE,
+    )
+    padded_record_rows = torch.tensor([5, 7, 0, 0], dtype=torch.int32, device=DEVICE)
+    state_indices = padded_state_indices[:2]
+    record_rows = padded_record_rows
+
+    def make_layer():
+        return SimpleNamespace(
+            kv_cache=(
+                torch.randn(3, 3 * heads * dim, window + 2, device=DEVICE).bfloat16(),
+                torch.randn(3, heads, dim, dim, device=DEVICE) * 0.1,
+            ),
+            A_log=torch.randn(heads, device=DEVICE),
+            dt_bias=torch.randn(heads, dim, device=DEVICE),
+            local_num_heads=heads,
+            head_dim=dim,
+            gate_lower_bound=-5.0,
+        )
+
+    layer = make_layer()
+    reference_layer = SimpleNamespace(**vars(layer))
+    reference_layer.kv_cache = tuple(t.clone() for t in layer.kv_cache)
+    layer.recoverssm_records = KDARecoverSSMRecords.allocate(
+        8, heads, window, dim, torch.bfloat16, DEVICE
+    )
+    layer.recoverssm_records.correction.fill_(17)
+    layer.recoverssm_records.key_gate.fill_(17)
+    initial_checkpoint = layer.kv_cache[1].clone()
+    reference_layer.recoverssm_records = KDARecoverSSMRecords.allocate(
+        8, heads, window, dim, torch.bfloat16, DEVICE
+    )
+    verify_args = dict(
+        q=q,
+        k=k,
+        v=v,
+        raw_g=raw_g,
+        raw_beta=raw_beta,
+        A_log=layer.A_log,
+        dt_bias=layer.dt_bias,
+        lower_bound=-5.0,
+        query_start_loc=padded_query_start_loc,
+        state_indices=padded_state_indices,
+        spec_query_len=window,
+    )
+    reference_verify_checkpoint = initial_checkpoint.clone()
+    kda_recoverssm_verify(
+        **verify_args,
+        checkpoint_state=reference_verify_checkpoint,
+        records=reference_layer.recoverssm_records,
+    )
+    graph_verify_checkpoint = initial_checkpoint.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        kda_recoverssm_verify(
+            **verify_args,
+            checkpoint_state=graph_verify_checkpoint,
+            records=layer.recoverssm_records,
+            record_rows=record_rows,
+        )
+    graph.replay()
+    torch.accelerator.synchronize()
+    records = layer.recoverssm_records
+    reference_records = reference_layer.recoverssm_records
+    torch.testing.assert_close(
+        records.correction[[5, 7]], reference_records.correction[:2]
+    )
+    torch.testing.assert_close(records.key_gate[[5, 7]], reference_records.key_gate[:2])
+    assert records.correction[:5].eq(17).all()
+    assert records.correction[6].eq(17).all()
+    assert not torch.equal(records.correction[:2], reference_records.correction[:2])
+
+    record_rows[:2].copy_(torch.tensor([4, 6], device=DEVICE))
+    graph.replay()
+    torch.accelerator.synchronize()
+    reference_records = reference_layer.recoverssm_records
+    torch.testing.assert_close(
+        records.correction[[4, 6]], reference_records.correction[:2]
+    )
+    torch.testing.assert_close(records.key_gate[[4, 6]], reference_records.key_gate[:2])
+    layer.recoverssm_records = records
+    commit_layer = make_layer()
+    reference_layer = SimpleNamespace(**vars(commit_layer))
+    reference_layer.kv_cache = tuple(t.clone() for t in commit_layer.kv_cache)
+    reference_layer.recoverssm_records = KDARecoverSSMRecords.allocate(
+        8, heads, window, dim, torch.bfloat16, DEVICE
+    )
+    reference_layer.recoverssm_records.correction[:2].copy_(records.correction[[4, 6]])
+    reference_layer.recoverssm_records.key_gate[:2].copy_(records.key_gate[[4, 6]])
+    layer = commit_layer
+    layer.recoverssm_records = records
+    context = KDARecoverSSMCommitContext.create(
+        [layer], spec_query_len=window, max_num_reqs=8
+    )
+    reference_context = KDARecoverSSMCommitContext.create(
+        [reference_layer], spec_query_len=window, max_num_reqs=8
+    )
+    accepted = torch.ones(2, dtype=torch.int32, device=DEVICE)
+    context.commit(
+        accepted,
+        state_indices,
+        query_start_loc,
+        record_rows=record_rows[:2],
+        idx_mapping=torch.tensor([4, 6], dtype=torch.int32, device=DEVICE),
+    )
+    reference_context.commit(accepted, state_indices, query_start_loc)
+    for actual, expected in zip(layer.kv_cache, reference_layer.kv_cache):
+        torch.testing.assert_close(actual, expected, atol=3e-3, rtol=3e-3)
 
 
 @pytest.mark.parametrize(

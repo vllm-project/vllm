@@ -4302,15 +4302,19 @@ class VllmConfig:
                 "FlashInfer ReplaySSM requires --replayssm-buffer-len <= 16"
             )
         if self.cache_config.use_kda_recoverssm:
+            if (
+                self.parallel_config.pipeline_parallel_size > 1
+                and self.parallel_config.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "KDA RecoverSSM does not support pipeline parallelism with "
+                    "prefill context parallelism"
+                )
             if self.mamba_config.enable_stochastic_rounding:
                 raise ValueError(
                     "RecoverSSM supports bfloat16/float32 "
                     "SSM state caches, not --enable-mamba-cache-stochastic-"
                     "rounding, which requires an explicit float16 cache"
-                )
-            if self.parallel_config.pipeline_parallel_size > 1:
-                raise ValueError(
-                    "RecoverSSM currently requires pipeline_parallel_size=1"
                 )
             if self.mamba_config.backend != MambaBackendEnum.TRITON:
                 raise ValueError("RecoverSSM requires --mamba-backend triton")

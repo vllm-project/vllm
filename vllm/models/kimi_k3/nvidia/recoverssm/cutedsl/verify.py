@@ -154,8 +154,9 @@ def bf16_split(value: Float32):
 class KdaTcVerify:
     """Args: qkv [T, 3HK], raw_g [T, HK], raw_beta [T, H], a_log [H], dt_bias [HK],
     state [slots, H, V, K], corr [rows, H, Q, V], kg [rows, H, Q, 2K] (request b's
-    records in row b), out [T, HV],
-    query_start [B + 1], request slots [B], (conv state [slots, Q + 2, 3HK] token
+    records in row `record_rows[b]`), out [T, HV],
+    query_start [B + 1], request slots [B], record rows [B], (conv state
+    [slots, Q + 2, 3HK] token
     major, or [slots, 3HK, Q + 2] with `conv_dim_first`, conv weight [3HK, 4]
     (BF16, or FP32 with `conv_weight_f32`: the stock conv1d parameter),
     accepted tokens [B] when `conv`; qkv is then the raw projection), a zeroed
@@ -224,7 +225,7 @@ class KdaTcVerify:
     @cute.kernel
     def kernel(self, args, tma_atom: cute.CopyAtom, tma_tensor: cute.Tensor):
         qkv, raw_g, raw_beta, a_log, dt_bias, state, corr, kg, out = args[:9]
-        query_start, slots = args[9:11]
+        query_start, slots, record_rows = args[9:12]
         counter, lower_bound, null_slot = args[-3], args[-2], args[-1]
         Q: cutlass.Constexpr = self.window
         H: cutlass.Constexpr = self.heads
@@ -290,6 +291,7 @@ class KdaTcVerify:
                 next_item[0] = ticket + ctas
             request, head = item // H, item % H
             slot = Int64(slots[request])
+            record = Int64(record_rows[request])
             valid = slot > Int64(null_slot)
             bos = query_start[request]
             qlen = query_start[request + 1] - bos
@@ -303,7 +305,7 @@ class KdaTcVerify:
                 bias = dt_bias[head * K + c].to(Float32)
                 a = cute.math.exp(a_log[head].to(Float32))
                 if cutlass.const_expr(self.conv):
-                    conv_state, conv_w, accepted = args[11:14]
+                    conv_state, conv_w, accepted = args[12:15]
                     hist = cute.make_rmem_tensor((3, 3), cutlass.BFloat16)
                     taps = cute.make_rmem_tensor((3, 2), Uint32)
                     taps32 = cute.make_rmem_tensor((3, 4), Float32)
@@ -369,8 +371,8 @@ class KdaTcVerify:
                     vv[t] = raw[2, t].to(Float32)
                     qv[t], kv[t] = Float32(0), Float32(0)
                     if t < qlen:
-                        kg[request, head, t, c] = raw[1, t]
-                        kg[request, head, t, K + c] = g_raw[t]
+                        kg[record, head, t, c] = raw[1, t]
+                        kg[record, head, t, K + c] = g_raw[t]
                         qv[t], kv[t] = raw[0, t].to(Float32), raw[1, t].to(Float32)
                         gate = sigmoid(a * (g_raw[t].to(Float32) + bias), True)
                         cum = cum + lower_bound * gate
@@ -505,7 +507,7 @@ class KdaTcVerify:
                         o = fma(coef[Q * Q + t * Q + i], u[i], o)
                     if t < qlen:
                         out[bos + t, head * K + r] = o.to(out.element_type)
-                        corr[request, head, t, r] = u[t]
+                        corr[record, head, t, r] = u[t]
             if slot <= Int64(null_slot):
                 for t in cutlass.range_constexpr(Q):
                     if t < qlen:
