@@ -1395,6 +1395,82 @@ def test_dynamic_spec_decode_shared_token_count_stays_reachable(monkeypatch):
         ), desc
 
 
+@pytest.mark.parametrize("use_pcp", [False, True])
+def test_draft_prefill_graphs_are_not_captured_under_pcp(monkeypatch, use_pcp):
+    """Under PCP the draft prefill runs eagerly; draft decode keeps its graphs."""
+    target = _make_spec_decode_manager(
+        monkeypatch, decode_query_len=4, capture_sizes=[4, 8, 16]
+    )
+    vllm_config = target.vllm_config
+    monkeypatch.setattr(
+        vllm_config, "get_draft_decode_cudagraph_request_sizes", lambda: [2, 4, 8]
+    )
+    captured = []
+
+    def capture(manager, *args, **kwargs):
+        captured.append(manager)
+        manager._graphs_captured = True
+
+    monkeypatch.setattr(SpeculatorCudaGraphManager, "capture", capture)
+
+    class _Speculator(spec_module.TargetDependentARSpeculator):
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            raise NotImplementedError
+
+    speculator = object.__new__(_Speculator)
+    speculator.__dict__.update(
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        num_speculative_steps=3,
+        enable_adaptive_verification=False,
+        supports_decode_metadata_update=False,
+        can_reuse_target_attn_metadata=True,
+        max_num_reqs=8,
+        pcp_manager=object() if use_pcp else None,
+        early_exit=None,
+        last_token_indices=torch.zeros(8, dtype=torch.int64),
+        idx_mapping=torch.zeros(8, dtype=torch.int32),
+        current_draft_step=torch.tensor(0),
+        model=None,
+        model_state=None,
+        input_buffers=None,
+        target_input_buffers=None,
+        block_tables=None,
+        attn_groups=[],
+        target_attn_groups=[],
+        kv_cache_config=None,
+    )
+    speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+    prefill = speculator.prefill_cudagraph_manager
+    decode = speculator.decode_cudagraph_manager
+    assert prefill is not None and decode is not None
+    # Breakable graphs would wrap the draft model, which this test does not build.
+    prefill.use_breakable_cg = False
+
+    speculator.capture()
+
+    assert captured == ([decode] if use_pcp else [prefill, decode])
+
+    def cg_mode(manager, num_tokens, uniform_token_count):
+        desc, _ = dispatch_cg_and_sync_dp(
+            manager,
+            num_reqs=2,
+            num_tokens=num_tokens,
+            uniform_token_count=uniform_token_count,
+            dp_size=1,
+            dp_rank=0,
+        )
+        return desc.cg_mode
+
+    mixed, uniform = cg_mode(prefill, 16, None), cg_mode(prefill, 8, 4)
+    if use_pcp:
+        assert mixed == uniform == CUDAGraphMode.NONE
+    else:
+        assert mixed == CUDAGraphMode.PIECEWISE
+        assert uniform == CUDAGraphMode.FULL
+    assert cg_mode(decode, 2, 1) == CUDAGraphMode.FULL
+
+
 @pytest.mark.parametrize("specialize", [False, True])
 def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
     """Equal batch shapes must replay the graph captured for the selected K."""
