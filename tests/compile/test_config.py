@@ -697,6 +697,7 @@ def test_platform_capture_grid_cannot_exceed_its_limit(capture_platform_config):
         capture_platform_config(InvalidGridPlatform())
 
 
+@pytest.mark.usefixtures("off_sm100")
 def test_sm100_capture_defaults_are_cuda_only(capture_platform_config):
     """Capability 10 on ROCm must not select NVIDIA SM100 capture defaults."""
     from vllm.platforms.interface import DeviceCapability
@@ -820,11 +821,13 @@ def _resolve_capture_sizes(
 
 @pytest.fixture
 def off_sm100(monkeypatch):
-    """The default sizes these tests pin are the ones kept off SM100; model
-    runner V2 defaults to wider graphs on SM100."""
+    """The default sizes these tests pin are the ones kept off SM100 and CDNA3+,
+    which default to wider graphs."""
     monkeypatch.setattr(
         current_platform, "is_device_capability_family", lambda *args, **kw: False
     )
+    if current_platform.is_rocm():
+        monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: 0)
 
 
 def test_sm100_defaults_cover_max_num_seqs_within_the_decode_budget(monkeypatch):
@@ -838,6 +841,36 @@ def test_sm100_defaults_cover_max_num_seqs_within_the_decode_budget(monkeypatch)
     # The 8192-token decode budget stops K=15 (q=16) at 512 requests.
     assert _widest_covered_request_count(compilation_config, 16, 1024) == 512
     assert compilation_config.max_cudagraph_capture_size == 8192
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm platform hook")
+@pytest.mark.parametrize(
+    ("cdna", "max_size"), [(3, 8192), (4, 8192), (5, 8192), (2, 512)]
+)
+def test_cdna3_and_newer_default_to_8192_token_graphs(monkeypatch, cdna, max_size):
+    """CDNA3 and newer default to 8192-token prefill and decode graphs; older
+    GPUs (gfx90a) keep the shared 512-token grid."""
+    from vllm.platforms.rocm import RocmPlatform
+
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: cdna)
+    monkeypatch.setattr("vllm.config.vllm.current_platform", RocmPlatform())
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    config = _mock_config_for_cudagraph_sizes(
+        max_num_seqs=1024,
+        num_speculative_tokens=7,
+        max_num_batched_tokens=16384,
+        compilation_config=compilation_config,
+    )
+    VllmConfig._set_cudagraph_sizes(config)
+
+    assert compilation_config.max_prefill_cudagraph_capture_tokens == max_size
+    assert compilation_config.max_decode_cudagraph_capture_tokens == (
+        8192 if max_size == 8192 else None
+    )
+    assert _widest_covered_request_count(compilation_config, 8, 1024) == max_size // 8
+    assert compilation_config.max_cudagraph_capture_size == max_size
 
 
 def test_full_decode_only_records_no_prefill_sizes(monkeypatch):
@@ -1287,6 +1320,7 @@ def test_default_cudagraph_capture_sizes_keep_all_sizes_bounded():
     )
 
 
+@pytest.mark.usefixtures("off_sm100")
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Only test CUDA/ROCm")
 def test_real_vllm_config_caps_widest_ngram_decode_batch():
     """Real config post-init preserves the default capture ceiling."""
@@ -1305,17 +1339,12 @@ def test_real_vllm_config_caps_widest_ngram_decode_batch():
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
     )
 
-    with patch.object(
-        current_platform,
-        "is_device_capability_family",
-        return_value=False,
-    ):
-        config = VllmConfig(
-            model_config=model_config,
-            speculative_config=speculative_config,
-            scheduler_config=scheduler_config,
-            compilation_config=compilation_config,
-        )
+    config = VllmConfig(
+        model_config=model_config,
+        speculative_config=speculative_config,
+        scheduler_config=scheduler_config,
+        compilation_config=compilation_config,
+    )
 
     assert 544 not in config.compilation_config.cudagraph_capture_sizes
     assert (
