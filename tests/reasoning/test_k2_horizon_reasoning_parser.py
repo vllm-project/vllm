@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
 from vllm.reasoning.k2_horizon_reasoning_parser import K2HorizonReasoningParser
@@ -183,6 +184,31 @@ def test_latest_boundary_controls_reasoning_state():
 
     assert parser.is_reasoning_end([vocab["<ifm|think>"], vocab[TOOL_CALLS_START]])
     assert not parser.is_reasoning_end([vocab[TOOL_CALLS_START], vocab["<ifm|think>"]])
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["</ifm|think>answer", f"{TOOL_CALLS_START}<ifm|tool_call>ping</ifm|tool_call>"],
+)
+def test_end_detection_matches_extraction(boundary: str):
+    """The structured-output gate must see reasoning end where extraction
+    splits, on a parser that never streamed (as the gate's own instance)."""
+    tokenizer = _k2_tokenizer()
+    output = f"<ifm|think>plan{boundary}"
+    parser = K2HorizonReasoningParser(tokenizer)
+    reasoning, content = parser.extract_reasoning(output, _request())
+    assert content is not None
+    ids = tokenizer.encode(output)
+    end = len(tokenizer.encode(f"<ifm|think>{reasoning}"))
+    implicit = boundary.startswith(TOOL_CALLS_START)
+
+    assert not parser.is_reasoning_end(ids[:end])
+    assert parser.is_reasoning_end(ids[: end + 1])
+    assert not parser.is_reasoning_end_streaming(ids[:end], ids[end - 1 : end])
+    assert parser.is_reasoning_end_streaming(ids[: end + 1], ids[end : end + 1])
+    assert parser.find_reasoning_end(ids) == ReasoningEnd(end, implicit)
+    assert (ids[end] in parser.implicit_reasoning_end_token_ids) == implicit
+    assert parser.extract_content_ids(ids) == tokenizer.encode(content)
 
 
 def _composed_parser(tokenizer: TokenizerLike):
