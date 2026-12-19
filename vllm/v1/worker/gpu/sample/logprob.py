@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
@@ -115,6 +116,14 @@ def compute_token_logprobs(
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
     # max + logsumexp per row and only emits logprobs at `token_ids`.
     batch_size, vocab_size = logits.shape
+    if envs.VLLM_BATCH_INVARIANT and (
+        logits.dtype != torch.float32 or logits.stride() != (vocab_size, 1)
+    ):
+        # The kernel's reduction order follows input dtype and row-stride
+        # divisibility, so always run on contiguous FP32 logits.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
@@ -174,6 +183,23 @@ def _drop_sampled_token_from_topk(
     )
 
 
+def _topk_token_ids(logits: torch.Tensor, k: int) -> torch.Tensor:
+    """Ids of the `k` largest logits in each row, largest first.
+
+    `k` is the largest number of logprobs any request in the batch asks for,
+    and `torch.topk` orders tied logits differently for different `k`. With
+    batch invariance on, order tied logits by token id, so that a request's top
+    logprobs don't depend on what the rest of the batch asks for.
+    """
+    values, token_ids = torch.topk(logits, k, dim=-1)
+    if envs.VLLM_BATCH_INVARIANT:
+        token_ids, order = token_ids.sort(dim=-1)
+        values = values.gather(-1, order)
+        order = values.sort(dim=-1, descending=True, stable=True).indices
+        token_ids = token_ids.gather(-1, order)
+    return token_ids
+
+
 def compute_topk_scores(
     logits: torch.Tensor,
     num_logprobs: int,
@@ -203,10 +229,10 @@ def compute_topk_scores(
     def topk() -> torch.Tensor:
         nonlocal topk_ranks
         if not drop_sampled_from_topk:
-            return torch.topk(logits, num_logprobs, dim=-1).indices
+            return _topk_token_ids(logits, num_logprobs)
         k = min(num_logprobs + 1, vocab_size)
         indices, topk_ranks = _drop_sampled_token_from_topk(
-            torch.topk(logits, k, dim=-1).indices,
+            _topk_token_ids(logits, k),
             sampled_token_ids if dedup_token_ids is None else dedup_token_ids,
             num_logprobs,
         )
