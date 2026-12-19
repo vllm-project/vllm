@@ -547,7 +547,10 @@ class Worker(WorkerBase):
             if assigned_physical_gpu_ids is not None:
                 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-                set_assigned_physical_gpu_ids(assigned_physical_gpu_ids)
+                set_assigned_physical_gpu_ids(
+                    assigned_physical_gpu_ids,
+                    parallel_config.assigned_visible_device_ids,
+                )
                 assert self.local_rank < len(assigned_physical_gpu_ids), (
                     f"local_rank {self.local_rank} is out of bounds for "
                     f"assigned_physical_gpu_ids {assigned_physical_gpu_ids}"
@@ -572,6 +575,8 @@ class Worker(WorkerBase):
                         f"({len(assigned_physical_gpu_ids)})"
                     )
             else:
+                # Before initialization, unnamed MIG devices count as one GPU.
+                torch.cuda.init()
                 assert self.local_rank < torch.accelerator.device_count(), (
                     f"DP adjusted local rank {self.local_rank} is out of "
                     f"bounds for {torch.accelerator.device_count()} devices."

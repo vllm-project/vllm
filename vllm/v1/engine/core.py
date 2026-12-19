@@ -3269,6 +3269,7 @@ class EngineCoreActorMixin:
                 ),
             )
             vllm_config.parallel_config.assigned_physical_gpu_ids = physical_gpu_ids
+            vllm_config.parallel_config.assigned_visible_device_ids = None
         except IndexError as e:
             raise Exception(
                 f"Error computing assigned_physical_gpu_ids: "
