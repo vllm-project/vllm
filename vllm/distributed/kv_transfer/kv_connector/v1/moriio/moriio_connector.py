@@ -429,7 +429,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -702,12 +702,18 @@ def _validate_mamba_specs(specs: Collection[MambaSpec]) -> MambaSpec | None:
     return reference
 
 
+def _write_admission(kv_transfer_config: KVTransferConfig, mode: MoRIIOMode) -> bool:
+    extra = kv_transfer_config.kv_connector_extra_config
+    return mode == MoRIIOMode.WRITE and bool(extra.get("write_admission", False))
+
+
 class MoRIIOConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
     # Prompt tokens the decode computes itself instead of loading in non-Mamba
     # WRITE mode (0 or 1); set in __init__, see the comment there.
     _write_load_backoff: int = 0
+    _write_admission = False
 
     def __init__(
         self,
@@ -940,6 +946,10 @@ class MoRIIOConnectorScheduler:
                 "defer_timeout", MoRIIOConstants.DEFAULT_DEFER_TIMEOUT
             )
         )
+        # WRITE: P prefills a request only once D has allocated its blocks, so
+        # computed KV never waits on P for D blocks (and times out).
+        self._write_admission = _write_admission(self.kv_transfer_config, self.mode)
+        self._allocated_transfer_ids: set[TransferId] = set()
         # Buffer for early ACKs that arrive before request_finished.
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
@@ -1028,7 +1038,7 @@ class MoRIIOConnectorScheduler:
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
@@ -1047,6 +1057,13 @@ class MoRIIOConnectorScheduler:
             # The P-side prompt truncation for hybrid models happens in
             # on_new_request, before the scheduler looks the request up in the
             # prefix cache.
+            params = request.kv_transfer_params or {}
+            if (
+                self._write_admission
+                and params.get("do_remote_decode")
+                and params.get("transfer_id") not in self._allocated_transfer_ids
+            ):
+                return None, False
             return 0, False
 
         num_prompt_tokens = request.num_prompt_tokens
@@ -2009,6 +2026,8 @@ class MoRIIOConnectorScheduler:
         """
         request_id = request.request_id
         params = request.kv_transfer_params
+        if self._write_admission and params:
+            self._allocated_transfer_ids.discard(params.get("transfer_id"))
         if (
             self.is_producer
             and request.status == RequestStatus.FINISHED_ABORTED
@@ -2242,6 +2261,10 @@ class MoRIIOConnectorScheduler:
                 self._failed_read_block_ids_to_zero |= worker_meta.blocks_to_zero
             return
 
+        if self._write_admission:
+            worker_meta = connector_output.kv_connector_worker_meta
+            if isinstance(worker_meta, MoRIIOConnectorWorkerMetadata):
+                self._allocated_transfer_ids |= worker_meta.allocated_transfer_ids
         incoming = set(connector_output.finished_sending or ())
         now = time.monotonic()
 
@@ -2297,6 +2320,8 @@ class MoRIIOConnectorScheduler:
 
 class MoRIIOConnectorWorker:
     """Implementation of Worker side methods."""
+
+    _write_admission = False
 
     def __init__(
         self,
@@ -2458,6 +2483,9 @@ class MoRIIOConnectorWorker:
             num_workers=self.moriio_config.num_workers,
         )
         self.moriio_wrapper.notify_port = self.moriio_config.notify_port
+        self._write_admission = _write_admission(self.kv_transfer_config, self.mode)
+        if self._write_admission:
+            self.moriio_wrapper.new_allocated_transfer_ids = []
         # The decode notifies the first stage only, as it would a pipeline-free
         # producer, and the first stage hands each message to the later ones.
         self.moriio_wrapper.stage_notify_ports = (
@@ -3771,11 +3799,17 @@ class MoRIIOConnectorWorker:
         return invalid
 
     def build_connector_worker_meta(self) -> MoRIIOConnectorWorkerMetadata | None:
-        if not self._failed_read_block_ids_to_zero:
+        allocated: set[TransferId] = set()
+        if self._write_admission:
+            wrapper = self.moriio_wrapper
+            with wrapper.lock:
+                allocated = set(wrapper.new_allocated_transfer_ids or ())
+                wrapper.new_allocated_transfer_ids = []
+        if not self._failed_read_block_ids_to_zero and not allocated:
             return None
         blocks_to_zero = self._failed_read_block_ids_to_zero
         self._failed_read_block_ids_to_zero = set()
-        return MoRIIOConnectorWorkerMetadata(blocks_to_zero)
+        return MoRIIOConnectorWorkerMetadata(blocks_to_zero, allocated)
 
     def save_kv_layer(
         self,
