@@ -889,6 +889,46 @@ def test_eager_store_preserves_secondary_block_hashes() -> None:
     )
 
 
+@pytest.mark.parametrize("recache", [False, True])
+def test_eager_store_skips_block_whose_hash_changed(recache: bool) -> None:
+    """Do not cache a store copy whose GPU block lost or changed its hash."""
+    fix = make_scheduler(num_cpu_blocks=8, num_gpu_blocks=16, lazy=False)
+    sched = fix.scheduler
+    pool = fix.gpu_block_pool
+    num_free_cpu_blocks = get_cpu_free_blocks(sched)
+    req = make_request(num_blocks=2)
+    kv_blocks = _alloc_and_register(fix, req, num_blocks=2)
+    sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
+    meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {req.request_id: 2 * BLOCK_SIZE},
+            new_reqs={req.request_id: kv_blocks.get_block_ids()},
+        )
+    )
+    kept, changed = kv_blocks.blocks[0]
+    old_hash = changed.block_hash
+    pool.move_block_hashes(changed, pool.get_new_blocks(1)[0])
+    if recache:
+        pool.cache_full_blocks(
+            request=make_request(num_blocks=1),
+            blocks=[changed],
+            num_cached_blocks=0,
+            num_full_blocks=1,
+            block_size=BLOCK_SIZE,
+            kv_cache_group_id=0,
+        )
+        assert changed.block_hash not in (None, old_hash)
+
+    simulate_store_completion(sched, meta.store_event)
+
+    cpu_cache = sched.cpu_block_pool.cached_block_hash_to_block
+    assert cpu_cache.get_one_block(kept.block_hash) is not None
+    assert cpu_cache.get_one_block(old_hash) is None
+    if recache:
+        assert cpu_cache.get_one_block(changed.block_hash) is None
+    assert get_cpu_free_blocks(sched) == num_free_cpu_blocks
+
+
 # ---------------------------------------------------------------------------
 # Test 1b: Finished eager stores
 # ---------------------------------------------------------------------------

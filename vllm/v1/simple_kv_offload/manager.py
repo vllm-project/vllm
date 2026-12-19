@@ -88,6 +88,7 @@ class TransferMeta:
     gpu_block_ids: list[int]
     cpu_block_ids: list[int]
     block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None
+    block_hashes: list[BlockHashWithGroupId | None] | None = None
 
 
 @dataclass(slots=True)
@@ -550,8 +551,13 @@ class SimpleCPUOffloadScheduler:
         if store_gpu:
             store_event = self._store_event_counter
             self._store_event_counter += 1
+            assert self._gpu_block_pool is not None
+            gpu_blocks = self._gpu_block_pool.blocks
             self._store_event_to_blocks[store_event] = TransferMeta(
-                store_gpu, store_cpu, store_meta
+                store_gpu,
+                store_cpu,
+                store_meta,
+                [gpu_blocks[bid].block_hash for bid in store_gpu],
             )
             if store_req_ids:  # For eager mode only, track req->blocks mapping
                 self._store_event_to_reqs[store_event] = store_req_ids
@@ -1082,6 +1088,7 @@ class SimpleCPUOffloadScheduler:
             transfer.gpu_block_ids,
             transfer.cpu_block_ids,
             transfer.block_meta,
+            transfer.block_hashes,
         )
         logger.debug(
             "Store event %d completed: cached %d blocks to CPU",
@@ -1109,6 +1116,7 @@ class SimpleCPUOffloadScheduler:
         gpu_block_ids: list[int],
         cpu_block_ids: list[int],
         block_meta: list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None = None,
+        block_hashes: list[BlockHashWithGroupId | None] | None = None,
     ) -> None:
         """Register copied blocks in the CPU prefix cache and release refs."""
         assert len(cpu_block_ids) == len(gpu_block_ids)
@@ -1120,7 +1128,13 @@ class SimpleCPUOffloadScheduler:
         for i, (gpu_block_id, cpu_block) in enumerate(zip(gpu_block_ids, cpu_blocks)):
             gpu_block = self._gpu_block_pool.blocks[gpu_block_id]
             primary_hash = gpu_block.block_hash
-            assert primary_hash is not None
+            # The GPU block can lose or change its hash while the copy is in
+            # flight (copy-on-write move, eviction or promotion). The copy no
+            # longer matches a key, so do not cache it.
+            if primary_hash is None or (
+                block_hashes is not None and primary_hash != block_hashes[i]
+            ):
+                continue
             self.cpu_block_pool._insert_block_hash(
                 primary_hash,
                 cpu_block,
