@@ -141,16 +141,45 @@ class FlashSWABackend(FlashSparseBackend):
         return True
 
 
-def window_indices(positions: torch.Tensor, window: int, width: int) -> torch.Tensor:
-    """Causal window indices packed to the front of each row."""
-    if window < 1 or width < window:
-        raise ValueError("SWA index width must cover its causal window")
-    columns = torch.arange(width, device=positions.device)
-    first = (positions - window + 1).clamp_min(0)
-    count = (positions + 1).clamp(0, window)
-    indices = first[:, None] + columns
-    live = (positions[:, None] >= 0) & (columns < count[:, None])
-    return torch.where(live, indices, -1).int()
+@triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens"])
+def _window_rows_kernel(
+    out_ptr,
+    seq_lens_ptr,
+    query_start_loc_ptr,
+    num_reqs,
+    num_actual_tokens,
+    out_stride,
+    WINDOW: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    # One program per token row: find its request, derive its logical
+    # position, then write the causal window packed to the front of the row.
+    row = tl.program_id(0).to(tl.int64)
+    count = tl.sum(tl.zeros((BLOCK_R,), dtype=tl.int64), axis=0)
+    for base in range(0, num_reqs, BLOCK_R):
+        r = base + tl.arange(0, BLOCK_R)
+        inside = r < num_reqs
+        ends = tl.load(query_start_loc_ptr + 1 + r, mask=inside, other=0).to(tl.int64)
+        count += tl.sum((inside & (ends <= row)).to(tl.int64), axis=0)
+    request = tl.minimum(count, num_reqs - 1)
+    start = tl.load(query_start_loc_ptr + request).to(tl.int64)
+    end = tl.load(query_start_loc_ptr + request + 1).to(tl.int64)
+    seq_len = tl.load(seq_lens_ptr + request).to(tl.int64)
+    logical = seq_len - (end - start) + row - start
+    total = tl.load(query_start_loc_ptr + num_reqs).to(tl.int64)
+    live = (row < num_actual_tokens) & (row < total)
+    position = tl.where(live, logical, -1)
+    columns = tl.arange(0, BLOCK_W).to(tl.int64)
+    first = tl.maximum(position - WINDOW + 1, 0)
+    count = tl.minimum(tl.maximum(position + 1, 0), WINDOW)
+    keep = (position >= 0) & (columns < count)
+    tl.store(
+        out_ptr + row * out_stride + columns,
+        tl.where(keep, first + columns, -1).to(tl.int32),
+        mask=columns < WIDTH,
+    )
 
 
 class FlashWindowIndexer(nn.Module):
@@ -178,14 +207,17 @@ class FlashWindowIndexer(nn.Module):
         meta: Any = metadata[self.attention_prefix]
         if meta.num_actual_tokens == 0 or meta.seq_lens.numel() == 0:
             return output.fill_(-1)
-        rows = torch.arange(output.shape[0], device=output.device)
-        starts = meta.query_start_loc
-        requests = torch.searchsorted(starts[1:], rows, right=True)
-        requests = requests.clamp_max(starts.numel() - 2).long()
-        logical = meta.seq_lens[requests] - (starts[requests + 1] - starts[requests])
-        logical = logical + rows - starts[requests]
-        live = (rows < meta.num_actual_tokens) & (rows < starts[-1])
-        output.copy_(
-            window_indices(torch.where(live, logical, -1), self.window, output.shape[1])
+        num_reqs = meta.query_start_loc.numel() - 1
+        _window_rows_kernel[(output.shape[0],)](
+            output,
+            meta.seq_lens,
+            meta.query_start_loc,
+            num_reqs,
+            meta.num_actual_tokens,
+            output.stride(0),
+            WINDOW=self.window,
+            WIDTH=output.shape[1],
+            BLOCK_W=triton.next_power_of_2(output.shape[1]),
+            BLOCK_R=min(1024, triton.next_power_of_2(max(num_reqs, 16))),
         )
         return output
