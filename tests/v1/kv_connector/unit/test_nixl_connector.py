@@ -4502,8 +4502,9 @@ def test_handshake_failure_returns_finished(default_vllm_config, dist_init):
 )
 @pytest.mark.parametrize("is_hma", [False, True])
 @pytest.mark.parametrize("multiple_kv_cache_groups", [False, True])
+@pytest.mark.parametrize("block_mismatch", [False, True])
 def test_transfer_setup_failure_returns_finished(
-    default_vllm_config, dist_init, is_hma, multiple_kv_cache_groups
+    default_vllm_config, dist_init, is_hma, multiple_kv_cache_groups, block_mismatch
 ):
     """Setup failures report the request; block IDs only with one group."""
     block_size = maybe_update_block_size(16)
@@ -4531,7 +4532,7 @@ def test_transfer_setup_failure_returns_finished(
         hand_shake_latency=0,
         kv_cache_config=kv_cache_config,
     )
-    connector.connector_worker.nixl_wrapper.fail_transfer_setup = True
+    connector.connector_worker.nixl_wrapper.fail_transfer_setup = not block_mismatch
     if is_hma:
         connector.connector_worker._is_hma_required = True
         connector.connector_worker._report_invalid_block_ids = False
@@ -4542,7 +4543,7 @@ def test_transfer_setup_failure_returns_finished(
         request_id=request_id,
         local_block_ids=([7, 8, 9],),
         kv_transfer_params={
-            "remote_block_ids": ([10, 11, 12],),
+            "remote_block_ids": ([10, 11] if block_mismatch else [10, 11, 12],),
             "remote_engine_id": FakeNixlConnectorWorker.REMOTE_ENGINE_ID,
             "remote_request_id": f"prefill-{request_id}",
             "remote_host": "localhost",

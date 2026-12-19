@@ -1471,11 +1471,17 @@ def test_non_integer_logprobs_rejected(field_name, value):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("prompt", "expected_ids"),
-    [("Test prompt", ["xfer-1"]), (["A", "B"], ["xfer-1-0", "xfer-1-1"])],
+    ("prompt", "remote_blocks", "expected_ids"),
+    [
+        ("Test prompt", [[1]], ["xfer-1"]),
+        (["A", "B"], None, ["xfer-1-0", "xfer-1-1"]),
+        (["A", "B"], [[1]], []),
+    ],
 )
-async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids):
-    """P must not pair prompt 1 of a batch with prompt 0 on D."""
+async def test_completion_batch_gets_per_prompt_transfer_id(
+    prompt, remote_blocks, expected_ids
+):
+    """Push can pair prompts by ID, but a pull block list belongs to one prompt."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
@@ -1487,18 +1493,25 @@ async def test_completion_batch_gets_per_prompt_transfer_id(prompt, expected_ids
         yield _make_metrics_request_output()
 
     mock_engine.generate = MagicMock(side_effect=mock_generate)
+    params = {"transfer_id": "xfer-1"}
+    if remote_blocks:
+        params["remote_block_ids"] = remote_blocks
     request = CompletionRequest(
         model=MODEL_NAME,
         prompt=prompt,
         max_tokens=1,
-        kv_transfer_params={"transfer_id": "xfer-1"},
+        kv_transfer_params=params.copy(),
     )
 
-    await serving_completion.create_completion(request)
+    result = await serving_completion.create_completion(request)
+    if not expected_ids:
+        assert isinstance(result, ErrorResponse)
+        assert result.error.code == 400
+        assert "remote_block_ids" in result.error.message
 
     transfer_ids = [
         call.args[1].extra_args["kv_transfer_params"]["transfer_id"]
         for call in mock_engine.generate.call_args_list
     ]
     assert transfer_ids == expected_ids
-    assert request.kv_transfer_params == {"transfer_id": "xfer-1"}
+    assert request.kv_transfer_params == params
