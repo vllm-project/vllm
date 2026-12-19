@@ -1,12 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+
+def find_waiting_prefix(
+    request: Request,
+    waiting: Iterable[Request],
+    block_size: int,
+    hash_block_size: int,
+    prefill_chunk_alignment: int,
+) -> int:
+    """Find a whole-page fork not yet passed by this chunked prefill."""
+    first = request.num_computed_tokens // block_size + 1
+    stride = block_size // hash_block_size
+    hashes = request.block_hashes
+    last = min(len(hashes) // stride, (request.num_prompt_tokens - 1) // block_size)
+    if first >= last:
+        return 0
+
+    # Aligned prefill cannot leave just one uncached token at admission.
+    min_tail = 2 if prefill_chunk_alignment > 1 else 1
+    for peer in waiting:
+        if (
+            peer.status != RequestStatus.WAITING
+            or peer.num_computed_tokens
+            or peer.prefix_cache_hit_limit is not None
+        ):
+            continue
+        other = peer.block_hashes
+        end = (peer.num_prompt_tokens - min_tail) // block_size
+        hi = min(last, len(other) // stride, end)
+        if hi < first or hashes[first * stride - 1] != other[first * stride - 1]:
+            continue
+        # Hashes include all preceding blocks, including the cache salt.
+        lo = first
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if hashes[mid * stride - 1] == other[mid * stride - 1]:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo < last:  # The prompt's own last checkpoint is already retained.
+            return lo * block_size
+    return 0
 
 
 class WaitingPrefillEstimator:
