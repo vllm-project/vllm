@@ -543,6 +543,7 @@ steps:
   device: h200_35gb
   optional: true
   source_file_dependencies:
+    - vllm/v1/attention/ops/batched_kv_cache.py
     - vllm/v1/metrics/spec_decode.py
     - vllm/config/speculative.py
     - vllm/v1/worker/gpu/spec_decode/
@@ -592,6 +593,7 @@ steps:
   device: b200-k8s
   optional: true
   source_file_dependencies:
+    - vllm/v1/attention/ops/batched_kv_cache.py
     - vllm/v1/metrics/spec_decode.py
     - vllm/v1/worker/gpu/spec_decode/
     - vllm/model_executor/models/qwen3_dflash.py
