@@ -3,6 +3,7 @@
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from typing import Any
 
 import torch
 from torch.distributed import ProcessGroup
@@ -62,6 +63,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_pcie_butterfly = False
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -76,6 +78,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
+            use_pcie_butterfly = (
+                envs.VLLM_PCIE_BUTTERFLY_ENABLE
+                and not envs.VLLM_BATCH_INVARIANT
+            )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
                 use_custom_allreduce
@@ -87,6 +93,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_torch_symm_mem = use_torch_symm_mem
         self.use_flashinfer_allreduce = use_flashinfer_allreduce
         self.use_flashinfer_pcie_ipc_allreduce = use_flashinfer_pcie_ipc_allreduce
+        self.use_pcie_butterfly = use_pcie_butterfly
         self.use_aiter_allreduce = use_aiter_allreduce
 
         # lazy import to avoid documentation build error
@@ -126,6 +133,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.pcie_butterfly_comm: Any = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -163,6 +171,31 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+            )
+
+        if (
+            self.use_pcie_butterfly
+            and self.world_size in (4, 8)
+            and self.pynccl_comm is not None
+            and not self.pynccl_comm.disabled
+            and self.device is not None
+        ):
+            from .pcie_butterfly_communicator import (
+                PcieButterflyCommunicator,
+            )
+
+            self.pcie_butterfly_comm = PcieButterflyCommunicator(
+                group=(
+                    self.cpu_group
+                    if tcp_store_group is None
+                    else tcp_store_group
+                ),
+                pynccl_comm=self.pynccl_comm,
+                device=self.device,
+                rank_in_group=self.rank_in_group,
+                world_size=self.world_size,
+                min_bytes=envs.VLLM_PCIE_BUTTERFLY_MIN_BYTES,
+                enable_tp4_ag_rs=envs.VLLM_PCIE_BUTTERFLY_TP4_AG_RS,
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -346,6 +379,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         """
         all_potential_ar_backends = [
             "FLASHINFER_PCIE_IPC",
+            "PCIE_BUTTERFLY",
             "FLASHINFER",
             "NCCL_SYMM_MEM",
             "QUICK_REDUCE",
@@ -360,6 +394,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             and not self.fi_pcie_ipc_ar_comm.disabled
         ):
             enabled_ar_backends.append("FLASHINFER_PCIE_IPC")
+        if (
+            self.pcie_butterfly_comm is not None
+            and not self.pcie_butterfly_comm.disabled
+        ):
+            enabled_ar_backends.append("PCIE_BUTTERFLY")
         if self.fi_ar_comm is not None and not self.fi_ar_comm.disabled:
             enabled_ar_backends.append("FLASHINFER")
         # Mirror the static preconditions of `should_nccl_symm_mem_allreduce`:
@@ -444,6 +483,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
+        pcie_bf_comm = self.pcie_butterfly_comm
+        if pcie_bf_comm is not None and pcie_bf_comm.should_all_reduce(input_):
+            return pcie_bf_comm.all_reduce(input_)
         if use_fi_ar:
             assert fi_ar_comm is not None
             out = fi_ar_comm.all_reduce(input_)
@@ -547,6 +589,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             dim += input_.dim()
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
+        pcie_bf_comm = self.pcie_butterfly_comm
+        if pcie_bf_comm is not None and pcie_bf_comm.should_tp4_all_gather(
+            input_, dim
+        ):
+            return pcie_bf_comm.tp4_all_gather_dim0(input_)
 
         pynccl_comm = self.pynccl_comm
         if pynccl_comm is None or pynccl_comm.disabled:
@@ -620,6 +667,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim < 0:
             # Convert negative dim to positive.
             dim += input_.dim()
+        pcie_bf_comm = self.pcie_butterfly_comm
+        if pcie_bf_comm is not None and pcie_bf_comm.should_tp4_reduce_scatter(
+            input_, dim
+        ):
+            return pcie_bf_comm.tp4_reduce_scatter_dim0(input_)
 
         # Note: This will produce an incorrect answer if we don't make
         # the input_tensor contiguous. Possible bug in reduce_scatter_tensor?
