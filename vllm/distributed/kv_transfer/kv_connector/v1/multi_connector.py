@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -264,10 +265,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._async_load_connectors_to_send: dict[str, tuple[int, ...]] = {}
         self._async_load_progress: dict[str, AsyncLoadProgress] = {}
 
-        # Keeps track of *additional* remaining async saves (beyond 1) to be
-        # finished per request. Propagated from scheduler to worker side via
-        # the connector metadata.
+        # Keeps track of the remaining async saves to be finished per request.
+        # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        # Worker side: finished sends whose request's save count has not
+        # arrived yet.
+        self._early_sends: Counter[str] = Counter()
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -560,19 +563,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     elif req_id in child_results.failed_recving:
                         results.failed_recving.add(req_id)
                     results.finished_recving.add(req_id)
-            # Aggregate finished sending request ids - only include
-            # once we've drained the "extra" count (for cases where
-            # more than one connector is async-saving the same request).
-            for req_id in child_results.finished_sending:
-                extra_pending = self._extra_async_saves.get(req_id)
-                if extra_pending is None:
-                    results.finished_sending.add(req_id)
-                else:
-                    assert extra_pending > 0
-                    if extra_pending == 1:
-                        del self._extra_async_saves[req_id]
-                    else:
-                        self._extra_async_saves[req_id] = extra_pending - 1
+            self._early_sends.update(child_results.finished_sending)
+        for req_id in self._early_sends.keys() & self._extra_async_saves.keys():
+            pending = self._extra_async_saves.pop(req_id)
+            pending -= self._early_sends.pop(req_id)
+            if pending:
+                self._extra_async_saves[req_id] = pending
+            else:
+                results.finished_sending.add(req_id)
         # Keep completed entries through this poll to suppress duplicate notices.
         for req_id in completed_loads:
             del self._async_load_progress[req_id]
@@ -1060,8 +1058,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_txfer_params.update(txfer_params)
                 else:
                     kv_txfer_params = txfer_params
-        if async_saves > 1:
-            self._extra_async_saves[request.request_id] = async_saves - 1
+        if async_saves:
+            self._extra_async_saves[request.request_id] = async_saves
 
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
