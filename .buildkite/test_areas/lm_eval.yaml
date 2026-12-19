@@ -1796,6 +1796,7 @@ steps:
 
 - label: ":nvidia: (H100) LM Eval KV-Offload Medium"
   key: kv-offload-medium
+  gpu_memory_gib: 26
   automatic_shard: true
   timeout_in_minutes: 45
   device: h100
