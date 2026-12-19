@@ -335,6 +335,20 @@ q_fp8, q_scale, kv_normed = fused_mla_dual_rms_norm_per_token_quant(
 - Custom op: [`vllm/_aiter_ops.py`](https://github.com/vllm-project/vllm/blob/main/vllm/_aiter_ops.py) (`fused_mla_dual_rms_norm`, `fused_mla_dual_rms_norm_per_token_quant`)
 - AITER kernels: [`fused_qk_rmsnorm`](https://github.com/ROCm/aiter/pull/2442), `fused_qk_rmsnorm_per_token_quant`
 
+## Manual DeepSeek V4 Query Fusion
+
+DeepSeek V4 CUDA attention can fuse query/KV normalization with dynamic
+group-128 FP8 query quantization. The attention projection and sparse indexer
+then share the quantized query. This model-level fusion does not require a
+`PassConfig` flag or full-model compilation.
+
+Selection requires both projections to advertise compatible prequantized-input
+support through `input_quant_key()`, using the same DeepGEMM or FlashInfer/DeepGEMM
+kernel family. Otherwise, the model keeps the existing unquantized-input path.
+The FlashInfer/DeepGEMM path also requires its FP8-input consumer support;
+installing the producer alone does not enable it. Benchmark the serving workload
+before enabling a new consumer configuration.
+
 ## See Also
 
 - [Optimization Levels](optimization_levels.md) — high-level presets that set

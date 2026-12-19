@@ -4,6 +4,7 @@
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
@@ -520,9 +521,18 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             device=hidden_states.device,
         )
 
+    @cached_property
+    def _query_quant_backend(self) -> str | None:
+        from vllm.models.deepseek_v4.common.ops.query_quant import query_quant_backend
+
+        linears = [self.wq_b]
+        if self.indexer is not None:
+            linears.append(self.indexer.wq_b)
+        return query_quant_backend(linears)
+
     def _split_qkv_and_norm(
         self, qr_kv: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    ) -> tuple[torch.Tensor | QuantizedActivation, torch.Tensor | None, torch.Tensor]:
         """Split the fused q-lora / kv projection and RMSNorm both halves.
 
         `qr_scale` is None on the shared path. The ROCm subclass returns
@@ -530,6 +540,32 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         which the downstream wq_b projections consume directly.
         """
         qr, kv = qr_kv.split([self.q_lora_rank, self.head_dim], dim=-1)
+        if self.q_lora_rank % 128 == 0 and self._query_quant_backend is not None:
+            from vllm.models.deepseek_v4.common.ops.query_quant import (
+                fused_q_kv_rmsnorm_quant,
+            )
+            from vllm.utils.deep_gemm import (
+                DeepGemmQuantScaleFMT,
+                is_deep_gemm_e8m0_used,
+            )
+
+            flashinfer = (
+                self._query_quant_backend == "flashinfer"
+                and qr.shape[0] < 32
+                and not envs.VLLM_BATCH_INVARIANT
+            )
+            qr_quant, kv = fused_q_kv_rmsnorm_quant(
+                qr,
+                kv,
+                self.q_norm.weight.data,
+                self.kv_norm.weight.data,
+                self.eps,
+                use_ue8m0=not flashinfer and is_deep_gemm_e8m0_used(),
+                packed=not flashinfer
+                and DeepGemmQuantScaleFMT.from_oracle() == DeepGemmQuantScaleFMT.UE8M0,
+                flashinfer=flashinfer,
+            )
+            return qr_quant, None, kv
         qr, kv = fused_q_kv_rmsnorm(
             qr,
             kv,
@@ -542,7 +578,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     def _prepare_and_attn(
         self,
         hidden_states: torch.Tensor,
-        qr: torch.Tensor,
+        qr: torch.Tensor | QuantizedActivation,
         kv: torch.Tensor,
         qr_scale: torch.Tensor | None,
         kv_score: torch.Tensor,
@@ -626,7 +662,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         return qr_kv
 
     def _wq_b_proj(
-        self, qr: torch.Tensor, qr_scale: torch.Tensor | None = None
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Project the q-lora input to the query heads.
 
@@ -1069,7 +1107,7 @@ class DeepseekV4Indexer(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        qr: torch.Tensor,
+        qr: torch.Tensor | QuantizedActivation,
         compressed_kv_score: torch.Tensor | None,
         indexer_weights: torch.Tensor,
         positions: torch.Tensor,
@@ -1130,7 +1168,9 @@ class DeepseekV4Indexer(nn.Module):
         return q, q_scale, weights
 
     def _wq_b_proj(
-        self, qr: torch.Tensor, qr_scale: torch.Tensor | None = None
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Project the q-lora input to the indexer query heads.
 
