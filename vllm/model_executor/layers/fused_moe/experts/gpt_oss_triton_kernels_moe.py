@@ -652,6 +652,7 @@ def triton_kernel_moe_forward(
     unpadded_N_w2=None,
     unpadded_K_w2=None,
     routing_replay_out: torch.Tensor | None = None,
+    rdna_scales: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     sm_first = not renormalize
 
@@ -714,6 +715,32 @@ def triton_kernel_moe_forward(
                 routing_data, gather_idx, scatter_idx = routing_data_from_sparse_topk(
                     topk_result, gating_output.shape[-1]
                 )
+                if (
+                    rdna_scales is not None
+                    and not apply_router_weight_on_input
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.is_contiguous()
+                    and hidden_states.shape[1:] == (3072,)
+                    and gating_output.shape[-1] == 32
+                    and topk == 4
+                    and (
+                        0 < hidden_states.shape[0] <= 32
+                        or hidden_states.shape[0] >= 129
+                    )
+                ):
+                    from .rdna4_mxfp4_kernels import rdna4_mxfp4_moe
+
+                    assert quant_config is not None
+                    return rdna4_mxfp4_moe(
+                        hidden_states,
+                        w1,
+                        w2,
+                        rdna_scales,
+                        quant_config.w1_bias,
+                        quant_config.w2_bias,
+                        routing_data,
+                        topk_result.mask_metadata.row_sorted_indx,
+                    )
             else:
                 topk_ids = topk_ids_raw.to(torch.long)
                 routing_data, gather_idx, scatter_idx = make_routing_data(
@@ -1620,6 +1647,19 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     """Monolithic Triton MXFP4 expert. Wraps triton_kernel_moe_forward()."""
 
     prepare_mxfp4_weights = staticmethod(OAITritonExperts.prepare_mxfp4_weights)
+    _rdna_scales: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not _TK38_SCATTER_COMBINE:
+            return
+        from vllm.platforms.rocm import on_gfx1201
+
+        if on_gfx1201():
+            from .rdna4_mxfp4_kernels import prepare_rdna4_scales
+
+            self._rdna_scales = prepare_rdna4_scales(
+                layer, self.moe_config, self.quant_config
+            )
 
     def __init__(
         self,
@@ -1728,4 +1768,5 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             quant_config=self.quant_config,
             apply_router_weight_on_input=apply_router_weight_on_input,
             routing_replay_out=routing_replay_out,
+            rdna_scales=self._rdna_scales,
         )
