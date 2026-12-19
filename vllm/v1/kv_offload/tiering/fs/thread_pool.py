@@ -25,12 +25,16 @@ class FinishedJob(NamedTuple):
     transfer_time: float
     # `time.monotonic()` when the job's last task finished.
     finished_at: float
+    # errno of the job's first failing task (None if it succeeded, or the
+    # failure carried no errno).
+    error_errno: int | None = None
 
 
 class JobState:
     """Thread-safe completion tracker for a set of per-block I/O tasks.
 
-    Each task calls task_done(success) when it finishes.
+    Each task calls task_done(success) when it finishes. The errno of the
+    first failing task, if any, is kept for the job's result.
     """
 
     __slots__ = (
@@ -38,6 +42,7 @@ class JobState:
         "_n_tasks",
         "_completed",
         "_success",
+        "_error_errno",
         "_transfer_time",
         "_lock",
     )
@@ -47,6 +52,7 @@ class JobState:
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
+        self._error_errno: int | None = None
         self._transfer_time = 0.0
         self._lock = threading.Lock()
 
@@ -55,15 +61,24 @@ class JobState:
         return self._job_id
 
     def task_done(
-        self, success: bool, transfer_time: float
-    ) -> tuple[bool, bool, float]:
-        """Returns if job completed and success flag."""
+        self, success: bool, transfer_time: float, error_errno: int | None = None
+    ) -> tuple[bool, bool, float, int | None]:
+        """Returns if job completed, success flag, total transfer time and the
+        errno of the first failed task (None if none failed or it is unknown).
+        """
         with self._lock:
             self._completed += 1
             self._transfer_time += transfer_time
             if not success:
+                if self._success:
+                    self._error_errno = error_errno
                 self._success = False
-            return self._completed == self._n_tasks, self._success, self._transfer_time
+            return (
+                self._completed == self._n_tasks,
+                self._success,
+                self._transfer_time,
+                self._error_errno,
+            )
 
 
 class DualQueueThreadPool:
@@ -188,7 +203,9 @@ class DualQueueThreadPool:
                 start_time = time.monotonic()
                 task()
                 transfer_time = time.monotonic() - start_time
-                job_finished, success, total_time = state.task_done(True, transfer_time)
+                job_finished, success, total_time, error_errno = state.task_done(
+                    True, transfer_time
+                )
             except Exception as exc:
                 transfer_time = time.monotonic() - start_time
                 logger.error(
@@ -196,13 +213,19 @@ class DualQueueThreadPool:
                     state.job_id,
                     exc,
                 )
-                job_finished, success, total_time = state.task_done(
-                    False, transfer_time
+                job_finished, success, total_time, error_errno = state.task_done(
+                    False,
+                    transfer_time,
+                    exc.errno if isinstance(exc, OSError) else None,
                 )
 
             if job_finished:
                 finished = FinishedJob(
-                    state.job_id, success, total_time, start_time + transfer_time
+                    state.job_id,
+                    success,
+                    total_time,
+                    start_time + transfer_time,
+                    error_errno,
                 )
                 with self._condition:
                     self._finished_q.append(finished)
