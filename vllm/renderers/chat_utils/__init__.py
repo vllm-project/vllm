@@ -8,6 +8,7 @@ from .chat_message import (
     parse_chat_message_content_parts,
     parse_chat_messages,
     parse_chat_messages_async,
+    strip_claude_code_billing_header,
 )
 from .chat_template import (
     load_chat_template,
@@ -38,5 +39,6 @@ __all__ = [
     "parse_chat_message_content_parts",
     "parse_chat_messages",
     "parse_chat_messages_async",
+    "strip_claude_code_billing_header",
     "PROMPT_EMBEDS_PLACEHOLDER_TOKEN",
 ]
