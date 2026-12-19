@@ -1211,6 +1211,21 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            pad_spec_tokens = self.num_spec_tokens
+            if self.dynamic_sd_lookup is not None:
+                # Verify the running batch's drafts. The next bucket determines
+                # the number of drafts to generate, not the current query width.
+                pad_spec_tokens = 0
+                if (
+                    num_waiting
+                    and scheduled_spec_decode_tokens
+                    and len(scheduled_spec_decode_tokens) == len(scheduled_running_reqs)
+                ):
+                    widths = iter(scheduled_spec_decode_tokens.values())
+                    first = len(next(widths))
+                    if all(len(tokens) == first for tokens in widths):
+                        pad_spec_tokens = first
+
             num_async_kv_loads = 0
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
@@ -1517,13 +1532,13 @@ class Scheduler(SchedulerInterface):
                     # preserve full cudagraph for this step.
                     # Not for diffusion where draft tokens can't be padded.
                     if (
-                        (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                        pad_spec_tokens > 0
                         and self.num_sampled_tokens_per_step > 0
                         and num_new_tokens == 1
                         and not prefill_scheduled
                         and (scheduled_running_reqs or num_computed_tokens > 0)
                     ):
-                        padded_num_tokens = 1 + self.num_spec_tokens
+                        padded_num_tokens = 1 + pad_spec_tokens
                         # Pad only when there is room for the sampled token(s).
                         if (
                             num_computed_tokens
@@ -1564,14 +1579,11 @@ class Scheduler(SchedulerInterface):
                         )
                         if num_new_tokens == 0:
                             break
-                        if (
-                            pad_spec_decode
-                            and num_new_tokens != 1 + self.num_spec_tokens
-                        ):
+                        if pad_spec_decode and num_new_tokens != 1 + pad_spec_tokens:
                             # Alignment clipped the placeholder rows. The split
                             # aligns prefill chunks, but the padded tail rows are
                             # speculative positions, not prefill tokens. A padded
-                            # request must keep all 1 + num_spec rows or the
+                            # request must keep all 1 + K rows or the
                             # sampler's row count stops matching its query rows,
                             # so drop the padding instead of shortening it.
                             num_new_tokens = 1
@@ -1815,10 +1827,8 @@ class Scheduler(SchedulerInterface):
                     request, num_computed_tokens, num_new_tokens
                 )
                 if pad_spec_decode:
-                    assert num_new_tokens == 1 + self.num_spec_tokens
-                    scheduled_spec_decode_tokens[request_id] = [
-                        -1
-                    ] * self.num_spec_tokens
+                    assert num_new_tokens == 1 + pad_spec_tokens
+                    scheduled_spec_decode_tokens[request_id] = [-1] * pad_spec_tokens
                 # Track requests still prefilling after this chunk. A promoted load
                 # also stays tracked until _update_after_schedule drops it.
                 if (
