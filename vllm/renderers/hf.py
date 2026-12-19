@@ -6,6 +6,7 @@ import asyncio
 import copy
 import inspect
 import itertools
+import types
 import weakref
 from collections import defaultdict, deque
 from collections.abc import Sequence
@@ -1094,6 +1095,20 @@ def tokenize_prompt(
     kwargs = params.get_encode_kwargs()
     if explicit:
         kwargs["return_offsets_mapping"] = True
+    if (
+        not want_special_tokens_mask
+        and not want_offsets
+        and isinstance(
+            encode_ids := vars(type(tokenizer)).get("_encode_input_ids_only"),
+            types.FunctionType,
+        )
+    ):
+        return cast(
+            HfTokensPrompt,
+            BaseRenderer._build_tokens_prompt(
+                encode_ids(tokenizer, text, **kwargs), prompt, offset_mapping=None
+            ),
+        )
     if want_special_tokens_mask:
         encoding = encode_with_special_tokens_mask(
             tokenizer, text, allow_value_error=want_offsets and not explicit, **kwargs
