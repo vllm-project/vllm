@@ -22,6 +22,7 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
 )
 from vllm.entrypoints.serve.utils.api_utils import (
+    FastJsonAPIRoute,
     load_aware_call,
     validate_json_request,
     with_cancellation,
@@ -30,7 +31,7 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-router = APIRouter()
+router = APIRouter(route_class=FastJsonAPIRoute)
 
 
 def messages(request: Request) -> AnthropicServingMessages:
