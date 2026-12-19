@@ -85,6 +85,8 @@ def initialize_model(
     model_config: ModelConfig | None = None,
 ) -> nn.Module:
     """Initialize a model with the given configurations."""
+    from vllm.model_executor.layers.rotation import prepare_rotation_transforms
+
     if model_config is None:
         model_config = vllm_config.model_config
     if model_class is None:
@@ -108,6 +110,7 @@ def initialize_model(
             model = model_class(vllm_config=vllm_config, prefix=prefix)
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
+            prepare_rotation_transforms(model, vllm_config, model_config)
             record_metadata_for_reloading(model)
             return model
 
@@ -141,6 +144,7 @@ def initialize_model(
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
         maybe_offload_embeddings(model, prefix)
+        prepare_rotation_transforms(model, vllm_config, model_config)
         record_metadata_for_reloading(model)
 
     return model
