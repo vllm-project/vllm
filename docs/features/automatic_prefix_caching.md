@@ -12,6 +12,12 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## DeepSeek-V4.1
+
+By default, a local prefix-cache hit reuses the sliding-window KV from the original prefill. With `--swa-bounded-replay`, vLLM saves cache space by recomputing the last window of a hit. Deeper layers depend on tokens before that window, so replay can change logprobs and greedy output. Use `--no-swa-bounded-replay` to explicitly select cached windows, for example when comparing rollout logprobs.
+
+Prefill context parallelism with prefix caching requires bounded replay. A KV connector that requests sliding-window replay also enables it by default.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
