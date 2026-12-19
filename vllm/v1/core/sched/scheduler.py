@@ -468,6 +468,8 @@ class Scheduler(SchedulerInterface):
         self.cache_aware_threshold = (
             self.scheduler_config.cache_aware_admission_threshold
         )
+        self.cache_aware_key = self.scheduler_config.cache_aware_admission_key
+        self.cache_aware_max_wait = self.scheduler_config.cache_aware_admission_max_wait
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -3258,10 +3260,19 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
 
-        # Deepest cached prefix first, arrival order breaking ties.
-        get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-        cached = {i: get_num_cached(head[i]) for i in slots}
-        order = sorted(slots, key=lambda i: (-cached[i], i))
+        # Requests past the max wait go first, oldest first; then the key.
+        deadline = time.time() - self.cache_aware_max_wait
+        uncached_key = self.cache_aware_key == "uncached"
+
+        def sort_key(i: int) -> tuple[bool, float]:
+            request = head[i]
+            if self.cache_aware_max_wait and request.arrival_time < deadline:
+                return False, request.arrival_time
+            if uncached_key:
+                return True, self._num_uncached_prompt_tokens(request)
+            return True, -self.kv_cache_manager.get_num_cached_tokens(request)
+
+        order = sorted(slots, key=lambda i: (sort_key(i), i))
         if order == slots:
             return
 
@@ -3273,6 +3284,17 @@ class Scheduler(SchedulerInterface):
         self.waiting.remove_requests(head)
         for request in reversed(reordered):
             self.waiting.prepend_request(request)
+
+    def _num_uncached_prompt_tokens(self, request: Request) -> int:
+        """Prompt tokens neither the GPU prefix cache nor the connector has."""
+        num_cached = self.kv_cache_manager.get_num_cached_tokens(request)
+        if self.connector is not None:
+            # Admission loads external tokens from a block boundary, and takes
+            # them over a local sub-block tail only if that reaches further.
+            aligned = num_cached - num_cached % self.block_size
+            external = self.connector.get_num_ready_matched_tokens(request, aligned)
+            num_cached = max(num_cached, aligned + external)
+        return request.num_prompt_tokens - num_cached
 
     def _next_waiting_queue(self, take_async_kv: bool) -> RequestQueue:
         """self.waiting or self.async_kv_waiting, whichever head goes first."""

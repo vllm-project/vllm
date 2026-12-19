@@ -724,6 +724,12 @@ class EngineArgs:
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
     )
+    cache_aware_admission_key: Literal["deepest", "uncached"] = (
+        SchedulerConfig.cache_aware_admission_key
+    )
+    cache_aware_admission_max_wait: float = (
+        SchedulerConfig.cache_aware_admission_max_wait
+    )
 
     watermark: float = SchedulerConfig.watermark
 
@@ -1897,6 +1903,14 @@ class EngineArgs:
             **scheduler_kwargs["cache_aware_admission_threshold"],
         )
         scheduler_group.add_argument(
+            "--cache-aware-admission-key",
+            **scheduler_kwargs["cache_aware_admission_key"],
+        )
+        scheduler_group.add_argument(
+            "--cache-aware-admission-max-wait",
+            **scheduler_kwargs["cache_aware_admission_max_wait"],
+        )
+        scheduler_group.add_argument(
             "--disable-hybrid-kv-cache-manager",
             **scheduler_kwargs["disable_hybrid_kv_cache_manager"],
         )
@@ -2832,6 +2846,8 @@ class EngineArgs:
             prefill_hold_max_wait=self.prefill_hold_max_wait,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
+            cache_aware_admission_key=self.cache_aware_admission_key,
+            cache_aware_admission_max_wait=self.cache_aware_admission_max_wait,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,
             async_scheduling_depth=self.async_scheduling_depth,

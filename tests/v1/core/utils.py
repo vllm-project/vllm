@@ -97,6 +97,8 @@ def create_scheduler(
     per_request_spec_decode_metrics: str = "none",
     cache_aware_admission_window: int = 0,
     cache_aware_admission_threshold: float = 0.5,
+    cache_aware_admission_key: str = "deepest",
+    cache_aware_admission_max_wait: float = 0.0,
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
     scheduling_policy: SchedulerPolicy = "fcfs",
@@ -162,6 +164,8 @@ def create_scheduler(
         is_encoder_decoder=model_config.is_encoder_decoder,
         cache_aware_admission_window=cache_aware_admission_window,
         cache_aware_admission_threshold=cache_aware_admission_threshold,
+        cache_aware_admission_key=cache_aware_admission_key,
+        cache_aware_admission_max_wait=cache_aware_admission_max_wait,
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
         # Ensure admission/preemption mechanics are deterministic
@@ -186,6 +190,7 @@ def create_scheduler(
                 "num_defers_before_matching": (
                     use_kv_connector.num_defers_before_matching
                 ),
+                "ready_tokens": use_kv_connector.ready_tokens,
             },
         )
     elif isinstance(use_kv_connector, str):

@@ -380,6 +380,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
             self.options.get("async", True),
         )
 
+    def get_num_ready_matched_tokens(self, request, num_computed_tokens):
+        return max(0, self.options.get("endpoint", 0) - num_computed_tokens)
+
     def get_loaded_kv_cache_group_ids(self, request):
         return tuple(self.options.get("groups", [0]))
 
@@ -2677,3 +2680,16 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("policy", "endpoints", "expected"),
+    [(None, [0, 32, 64], 32), (None, [0, 0], 0), ("range_aware", [32, 64, 0], 64)],
+)
+@pytest.mark.cpu_test
+def test_multi_connector_ready_matched_tokens(policy, endpoints, expected):
+    """The first connector with a ready hit counts, as at admission; with
+    range loads the largest hit is a lower bound of the combined one."""
+    connector = _range_connector([{"endpoint": e} for e in endpoints], policy)
+    request = create_request(num_tokens=160)
+    assert connector.get_num_ready_matched_tokens(request, 0) == expected

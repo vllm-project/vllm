@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import MockKVConfig, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -1759,6 +1759,64 @@ def test_cache_aware_admission_is_safe_on_a_mamba_spec():
     )
     scheduler._reorder_waiting_by_cached_prefix()
     assert [r.request_id for r in scheduler.waiting] == ["a", "b", "c"]
+
+
+def _setup_uncached_key(**kwargs):
+    """`long` has a cached 48-token prefix of a 160-token prompt (112 to
+    compute), `short` a 16-token prompt with nothing cached (16 to compute).
+    Both are queued, `long` first."""
+    scheduler, _, _ = _setup_cache_aware(cache_aware_admission_window=4, **kwargs)
+    (long,) = create_requests(
+        num_requests=1, num_tokens=160, same_prompt=True, req_ids=["long"]
+    )
+    short = create_requests(
+        num_requests=3, num_tokens=16, req_ids=["u0", "u1", "short"]
+    )[2]
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(long) == 48
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(short) == 0
+    return scheduler, long, short
+
+
+@pytest.mark.parametrize(
+    ("key", "expected"),
+    [("deepest", ["long", "short"]), ("uncached", ["short", "long"])],
+)
+def test_cache_aware_admission_key(key: str, expected: list[str]):
+    """The default key ranks by the cached prefix, "uncached" by the prompt
+    tokens left to compute: a long prompt with a hit can cost more than a short
+    one without."""
+    scheduler, _, _ = _setup_uncached_key(cache_aware_admission_key=key)
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == expected
+
+
+def test_cache_aware_admission_uncached_key_counts_connector_hits():
+    """Tokens the KV connector could load now count as cached: with `long`'s
+    remaining 112 tokens ready externally, it has nothing left to compute."""
+    scheduler, _, _ = _setup_uncached_key(
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(ready_tokens=112),
+    )
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["long", "short"]
+
+
+def test_cache_aware_admission_max_wait_goes_first():
+    """A request waiting longer than the max wait is not passed over."""
+    scheduler, long, short = _setup_uncached_key(
+        cache_aware_admission_key="uncached", cache_aware_admission_max_wait=10
+    )
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
+    long.arrival_time -= 60
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["long", "short"]
+    # Among aged requests the oldest goes first, whatever the queue order.
+    short.arrival_time = long.arrival_time - 1
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
 
 
 @pytest.mark.parametrize(

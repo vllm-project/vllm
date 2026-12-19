@@ -10233,3 +10233,39 @@ def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
         assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
     finally:
         engine.shutdown()
+
+
+def _cpu_tier_with_ready_prefix(complete: bool = True):
+    """A connector scheduler over a real CPU tier holding the first two chunks
+    (32 tokens) of a 48-token request; with `complete=False` the store is still
+    in flight."""
+    vllm_config = _make_vllm_config()
+    kv_cache_config = _make_kv_cache_config()
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    manager = spec.manager = CPUOffloadingManager(num_chunks=8)
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    request = create_request(num_tokens=48)
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    keys = list(req_status.group_states[0].offload_keys[:2])
+    ctx = req_status.make_req_context()
+    stored = manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert stored is not None and stored.keys_to_store == keys
+    if complete:
+        manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+    return scheduler, manager, request
+
+
+def test_ready_matched_tokens_leaves_the_real_lookup_unchanged():
+    peeked, _, request = _cpu_tier_with_ready_prefix()
+    assert peeked.get_num_ready_matched_tokens(request, 0) == 32
+    assert peeked.get_num_ready_matched_tokens(request, 16) == 16
+    untouched, _, other = _cpu_tier_with_ready_prefix()
+    assert peeked.get_num_new_matched_tokens(
+        request, 0
+    ) == untouched.get_num_new_matched_tokens(other, 0)
+
+
+def test_ready_matched_tokens_skips_chunks_still_being_stored():
+    scheduler, _, request = _cpu_tier_with_ready_prefix(complete=False)
+    assert scheduler.get_num_ready_matched_tokens(request, 0) == 0

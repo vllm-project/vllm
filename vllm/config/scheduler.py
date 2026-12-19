@@ -298,6 +298,17 @@ class SchedulerConfig:
     no benefit. It also means the per-request cache probe is skipped entirely
     while the cache is roomy. Set to 0.0 to reorder on every step."""
 
+    cache_aware_admission_key: Literal["deepest", "uncached"] = "deepest"
+    """What cache-aware admission ranks the window by: "deepest" (the default),
+    the longest GPU-cached prefix first; "uncached", the fewest prompt tokens
+    left to compute first, after the GPU hit and the hit the KV connector can
+    load right away."""
+
+    cache_aware_admission_max_wait: float = Field(default=0.0, ge=0.0)
+    """Seconds after arrival from which a request in the cache-aware admission
+    window goes first, oldest first, so a large uncached prompt is not passed
+    over indefinitely. 0 (the default) disables it."""
+
     async_scheduling: bool | None = None
     """If set to False, disable async scheduling. Async scheduling helps to
     avoid gaps in GPU utilization, leading to better latency and throughput.
