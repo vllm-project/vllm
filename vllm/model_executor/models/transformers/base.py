@@ -568,12 +568,6 @@ class Base(
                 # attrsetter in case the module is nested (e.g. "text_model.norm")
                 attrsetter(name)(module, PPMissingLayer())
 
-        # Multi-stream decoders collapse streams only on the last rank, even
-        # when their PP plan omits the (possibly parameter-free) head.
-        decoder = self.model.get_decoder()
-        if not self.pp_group.is_last_rank and hasattr(decoder, "hc_head"):
-            decoder.hc_head = PPMissingLayer()
-
     @cached_property
     def _pp_split(self) -> tuple[nn.Module, list[str]]:
         """The module the pipeline parallel split is applied to, and the names (in
