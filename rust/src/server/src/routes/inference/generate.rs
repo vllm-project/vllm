@@ -40,7 +40,9 @@ use crate::error::{ApiError, engine_error, server_error, text_request_error};
 use crate::routes::openai::utils::choices::{
     ChoiceChunk, ChoiceResponse, merge_choice_chunk_streams, merge_choice_responses,
 };
-use crate::routes::openai::utils::logprobs::{clamp_logprob, decoded_logprobs_to_openai_chat};
+use crate::routes::openai::utils::logprobs::{
+    TopLogprobSource, clamp_logprob, decoded_logprobs_to_openai_chat,
+};
 use crate::routes::openai::utils::metrics::{
     SpeculativeDecodingMetrics, StreamingSpeculativeDecodingMetrics,
 };
@@ -591,7 +593,12 @@ fn text_logprobs(
     logprobs: &DecodedLogprobs,
     return_tokens_as_token_ids: bool,
 ) -> Result<ChatLogProbs, ApiError> {
-    let mut logprobs = decoded_logprobs_to_openai_chat(logprobs, -1, return_tokens_as_token_ids)?;
+    let mut logprobs = decoded_logprobs_to_openai_chat(
+        logprobs,
+        -1,
+        return_tokens_as_token_ids,
+        TopLogprobSource::SampledFirst,
+    )?;
     if return_tokens_as_token_ids {
         for content in logprobs.content.iter_mut().flatten() {
             content.bytes = None;
