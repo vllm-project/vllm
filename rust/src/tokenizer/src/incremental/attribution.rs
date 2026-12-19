@@ -21,6 +21,16 @@ impl TokenAnchor {
         }
     }
 
+    /// Whether the token belongs to the prefix `[0, len)`: a visible token
+    /// whose first byte lies inside it, or a zero-width token at or before
+    /// `len`.
+    fn is_before(self, len: u32) -> bool {
+        match self {
+            Self::Visible { byte_offset } => byte_offset < len,
+            Self::ZeroWidth { byte_offset } => byte_offset <= len,
+        }
+    }
+
     /// Return a new anchor offset by `delta` bytes.
     #[must_use]
     pub(super) fn offset_by(self, delta: i64) -> Self {
@@ -40,6 +50,9 @@ impl TokenAnchor {
 pub struct TokenAttribution {
     /// Token ID passed to [`super::IncrementalDecoder::push_token`].
     pub token_id: u32,
+    /// Index of this token among the tokens pushed to the decoder, which is
+    /// also the index of its sampled row.
+    pub position: u32,
     /// Position of the token in the decoded text.
     pub anchor: TokenAnchor,
 }
@@ -68,7 +81,10 @@ impl DecodedText {
     }
 
     /// Return true when both the text and the attributions are empty.
-    pub fn is_empty(&self) -> bool {
+    ///
+    /// A piece that holds only zero-width tokens has no text and is not fully
+    /// empty; test `text.is_empty()` to ask whether there is text.
+    pub fn is_fully_empty(&self) -> bool {
         self.text.is_empty() && self.attributions.is_empty()
     }
 
@@ -94,10 +110,15 @@ impl DecodedText {
     /// `drain_prefix(text.len())` take trailing zero-width tokens. Relative
     /// order across anchor kinds is preserved.
     ///
-    /// Panics if `len` is not a char boundary, via `String::drain`.
+    /// Panics if `len` is not a char boundary.
     #[must_use]
     pub fn drain_prefix(&mut self, len: usize) -> DecodedText {
-        let text: String = self.text.drain(..len).collect();
+        // Every record lies before the end of the text.
+        if len == self.text.len() {
+            return self.take();
+        }
+        let text = self.text[..len].to_owned();
+        self.text.drain(..len);
         let len = offset_as_u32(len);
 
         let mut prefix = DecodedText {
@@ -105,25 +126,69 @@ impl DecodedText {
             attributions: SmallVec::new(),
         };
         for attribution in take(&mut self.attributions) {
-            let in_prefix = match attribution.anchor {
-                TokenAnchor::Visible { byte_offset } => byte_offset < len,
-                TokenAnchor::ZeroWidth { byte_offset } => byte_offset <= len,
-            };
-            if in_prefix {
+            if attribution.anchor.is_before(len) {
                 prefix.attributions.push(attribution);
             } else {
                 self.attributions.push(TokenAttribution {
-                    token_id: attribution.token_id,
                     anchor: attribution.anchor.offset_by(-i64::from(len)),
+                    ..attribution
                 });
             }
         }
         prefix
     }
 
+    /// Drop the prefix `[0, len)`, leaving the suffix as
+    /// [`Self::drain_prefix`] would.
+    pub fn discard_prefix(&mut self, len: usize) {
+        if len == self.text.len() {
+            self.clear();
+            return;
+        }
+        self.text.drain(..len);
+        let len = offset_as_u32(len);
+        self.attributions.retain(|attribution| {
+            if attribution.anchor.is_before(len) {
+                return false;
+            }
+            attribution.anchor = attribution.anchor.offset_by(-i64::from(len));
+            true
+        });
+    }
+
+    /// Return a copy of the prefix `[0, len)` with the attributions
+    /// [`Self::drain_prefix`] would move into it, leaving `self` unchanged.
+    #[must_use]
+    pub fn prefix(&self, len: usize) -> DecodedText {
+        let mut prefix = DecodedText::default();
+        prefix.append_prefix(self, len);
+        prefix
+    }
+
+    /// Append a copy of the prefix `[0, len)` of `source` with the
+    /// attributions [`Self::drain_prefix`] would move into it, rebasing their
+    /// anchors.
+    pub fn append_prefix(&mut self, source: &DecodedText, len: usize) {
+        let byte_offset = offset_as_u32(self.text.len());
+        let _combined_len =
+            byte_offset.checked_add(offset_as_u32(len)).expect("decoded text exceeds 4 GiB");
+        self.text.push_str(&source.text[..len]);
+        let len = offset_as_u32(len);
+        self.attributions.extend(
+            source
+                .attributions
+                .iter()
+                .filter(|attribution| attribution.anchor.is_before(len))
+                .map(|attribution| TokenAttribution {
+                    anchor: attribution.anchor.offset_by(i64::from(byte_offset)),
+                    ..*attribution
+                }),
+        );
+    }
+
     /// Append another decoded fragment, rebasing its token anchors.
     pub fn append(&mut self, other: Self) {
-        if self.is_empty() {
+        if self.is_fully_empty() {
             *self = other;
             return;
         }
@@ -135,8 +200,8 @@ impl DecodedText {
         self.text.push_str(&other.text);
         self.attributions.extend(other.attributions.into_iter().map(|attribution| {
             TokenAttribution {
-                token_id: attribution.token_id,
                 anchor: attribution.anchor.offset_by(i64::from(byte_offset)),
+                ..attribution
             }
         }));
     }
@@ -264,12 +329,14 @@ impl AttributedTextBuffer {
         let chunk_start_u32 = offset_as_u32(chunk_start);
         let attributions = self.attributions[self.emitted_attribution_count..attribution_end]
             .iter()
-            .map(|attribution| {
+            .zip(self.emitted_attribution_count..)
+            .map(|(attribution, position)| {
                 let PendingAnchor::Resolved(anchor) = attribution.anchor else {
                     unreachable!("ready attributions must be resolved")
                 };
                 TokenAttribution {
                     token_id: attribution.token_id,
+                    position: offset_as_u32(position),
                     anchor: anchor.offset_by(-i64::from(chunk_start_u32)),
                 }
             })
@@ -286,12 +353,14 @@ impl AttributedTextBuffer {
         let last_chunk = self.take_ready(self.text.len());
         let attributions = take(&mut self.attributions)
             .into_iter()
-            .map(|attribution| {
+            .zip(0..)
+            .map(|(attribution, position)| {
                 let PendingAnchor::Resolved(anchor) = attribution.anchor else {
                     unreachable!("finish requires every attribution to be resolved")
                 };
                 TokenAttribution {
                     token_id: attribution.token_id,
+                    position,
                     anchor,
                 }
             })

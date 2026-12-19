@@ -177,6 +177,14 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.mistral.mistral_large4",
         "MistralLarge4ForCausalLM",
     ),
+    "Mistral5ForCausalLM": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForCausalLM",
+    ),
+    "Mistral5MTP": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5MTP",
+    ),
     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
@@ -249,9 +257,14 @@ _EMBEDDING_MODELS = {
         "llava_next",
         "LlavaNextForConditionalGeneration",
     ),
+    "MistralContrastiveModel": (
+        "vllm.models.mistral.clipstral",
+        "MistralContrastiveEmbeddingModel",
+    ),
     "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Qwen2VLForConditionalGeneration": ("qwen2_vl", "Qwen2VLForConditionalGeneration"),
     "SiglipModel": ("siglip", "SiglipEmbeddingModel"),
+    "Siglip2Model": ("siglip2", "Siglip2EmbeddingModel"),
     # Technically Terratorch models work on images, both in
     # input and output. I am adding it here because it piggy-backs on embedding
     # models for the time being.
@@ -277,7 +290,7 @@ _LATE_INTERACTION_MODELS = {
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
     "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
-    "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
+    "Qwen3VLNemotronEmbedModel": ("colqwen3", "Qwen3VLNemotronEmbedModel"),
 }
 
 _REWARD_MODELS = {
@@ -288,6 +301,7 @@ _REWARD_MODELS = {
 
 _TOKEN_CLASSIFICATION_MODELS = {
     "BertForTokenClassification": ("bert", "BertForTokenClassification"),
+    "Clef2ForJointSchema": ("clef2", "Clef2ForJointSchema"),
     "ClefFlashForJointSchema": ("clef_flash", "ClefFlashForJointSchema"),
     "ClefOmniForJointSchema": ("clef_omni", "ClefOmniForJointSchema"),
     "ModernBertForTokenClassification": (
@@ -566,6 +580,10 @@ _MULTIMODAL_MODELS = {
         "Mistral3ForConditionalGeneration",
     ),
     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
+    "Mistral5ForConditionalGeneration": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForConditionalGeneration",
+    ),
     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
     "Molmo3ForConditionalGeneration": ("molmo3", "Molmo3ForConditionalGeneration"),
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
@@ -729,6 +747,7 @@ _SPECULATIVE_DECODING_MODELS = {
         "MiniMaxM3DSparkForCausalLM",
     ),
     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
+    "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
     # Serving under method="dflash" means EAGLEConfig rewrites the draft
     # architecture to DFlash{arch}, so that is the name the registry is asked
@@ -1137,8 +1156,13 @@ class _LazyRegisteredModel(_BaseRegisteredModel):
         return Path(envs.VLLM_CACHE_ROOT) / "modelinfos"
 
     def _get_cache_filename(self) -> str:
-        cls_name = f"{self.module_name}-{self.class_name}".replace(".", "-")
-        return f"{cls_name}.json"
+        from vllm.platforms import current_platform
+
+        # A `vllm.models.<name>` package can export a different class per
+        # platform, and hosts on different platforms can share one cache dir.
+        platform = getattr(current_platform, "device_name", "") or "unspecified"
+        cls_name = f"{self.module_name}-{self.class_name}-{platform}"
+        return f"{cls_name.replace('.', '-')}.json"
 
     @staticmethod
     def _get_modelinfo_module_hash(model_path: Path) -> str:
@@ -1656,14 +1680,6 @@ class _ModelRegistry:
     ) -> bool:
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_multimodal
-
-    def is_multimodal_raw_input_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_multimodal_raw_input_only
 
     def is_pp_supported_model(
         self,

@@ -232,6 +232,8 @@ _build/
 # ZAYA gfx950 kernel sources and their C launch APIs (*_api.hip), built with hipcc
 !vllm/models/zaya/amd/*.hip
 *_hip*
+!vllm/**/*_hip*.py
+!tests/**/*_hip*.py
 hip_compat.h
 
 # Benchmark dataset

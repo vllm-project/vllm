@@ -1105,7 +1105,7 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
 
     req_status = SimpleNamespace(
         req=req,
-        make_req_context=lambda: ctx,
+        make_req_context=lambda *_: ctx,
         register_boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
@@ -1178,7 +1178,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
 
     req_status = SimpleNamespace(
         req=req,
-        make_req_context=lambda: ctx,
+        make_req_context=lambda *_: ctx,
         register_boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
@@ -1213,7 +1213,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
     )
     req_status = SimpleNamespace(
         req=req,
-        make_req_context=lambda: ctx,
+        make_req_context=lambda *_: ctx,
         num_locally_computed_tokens=0,
         max_load_tokens=None,
         partial_tail_boundary=None,
@@ -1275,7 +1275,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
             fail_scheduler,
             SimpleNamespace(
                 req=req,
-                make_req_context=lambda: fail_ctx,
+                make_req_context=lambda *_: fail_ctx,
                 num_locally_computed_tokens=0,
                 max_load_tokens=None,
                 partial_tail_boundary=None,
@@ -1337,7 +1337,7 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
 
     req_status = SimpleNamespace(
         req=req,
-        make_req_context=lambda: ctx,
+        make_req_context=lambda *_: ctx,
         register_boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
     )
     scheduler = SimpleNamespace(
