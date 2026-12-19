@@ -7,7 +7,7 @@ import itertools
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 
 import numpy as np
@@ -451,9 +451,11 @@ class NixlEplbCommunicator(EplbCommunicator):
         return False
 
     @staticmethod
-    def _init_step(name: str, fn: object, *args: object, **kwargs: object) -> None:
+    def _init_step(
+        name: str, fn: Callable[..., object], *args: object, **kwargs: object
+    ) -> None:
         try:
-            fn(*args, **kwargs)  # type: ignore[operator]
+            fn(*args, **kwargs)
         except Exception as exc:
             raise RuntimeError(f"NIXL EPLB init failed: {name}") from exc
 
