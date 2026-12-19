@@ -15,7 +15,6 @@ from vllm.model_executor.layers.fused_moe.runner import moe_runner  # noqa: F401
 from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
     MoERunnerInterface,
 )
-from vllm.model_executor.layers.quantization.utils import flashinfer_fp4_moe
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_nvfp4_moe_layer_for_fi_or_cutlass,
 )
@@ -23,13 +22,37 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     align_fp4_moe_hidden_dim_for_fi,
     align_fp4_moe_weights_for_fi,
 )
+from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+    swizzle_blockscale,
+)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import _USE_LAYERNAME, LayerName
 
 
-def test_shared_nvfp4_input_scales_have_writable_storage(monkeypatch):
-    monkeypatch.setattr(flashinfer_fp4_moe, "swizzle_blockscale", lambda x: x)
+def _assert_swizzled_blockscale(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    expected_shape: tuple[int, ...],
+) -> None:
+    assert actual.device == expected.device
+    assert actual.dtype == torch.float8_e4m3fn
+    assert actual.shape == expected_shape
+    assert actual.is_contiguous()
+    s3 = expected.unsqueeze(0) if expected.ndim == 2 else expected
+    o3 = actual.unsqueeze(0) if actual.ndim == 2 else actual
+    b, m, k = s3.shape
+    _, m_pad, k_pad = o3.shape
+    unswizzled = (
+        o3.view(b, m_pad // 128, k_pad // 4, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .reshape(b, m_pad, k_pad)
+    )
+    assert torch.equal(unswizzled[:, :m, :k].view(torch.uint8), s3.view(torch.uint8))
+    assert torch.count_nonzero(unswizzled[:, m:, :].view(torch.uint8)) == 0
+    assert torch.count_nonzero(unswizzled[:, :, k:].view(torch.uint8)) == 0
 
+
+def test_shared_nvfp4_input_scales_have_writable_storage():
     num_experts = 3
     layer = SimpleNamespace(
         activation=SimpleNamespace(is_gated=False),
@@ -37,34 +60,78 @@ def test_shared_nvfp4_input_scales_have_writable_storage(monkeypatch):
             moe_parallel_config=SimpleNamespace(enable_eplb=False)
         ),
     )
-    w13 = torch.zeros((num_experts, 2, 1), dtype=torch.uint8)
-    w2 = torch.zeros((num_experts, 2, 1), dtype=torch.uint8)
-    w13_scale = torch.zeros((num_experts, 2, 1), dtype=torch.float8_e4m3fn)
-    w2_scale = torch.zeros((num_experts, 2, 1), dtype=torch.float8_e4m3fn)
-    weight_scale = torch.ones(num_experts)
+    w13 = torch.zeros((num_experts, 2, 1), dtype=torch.uint8, device="cpu")
+    w2 = torch.zeros((num_experts, 2, 1), dtype=torch.uint8, device="cpu")
+    w13_scale = (
+        torch.arange(1, num_experts * 2 + 1, dtype=torch.uint8, device="cpu")
+        .reshape(num_experts, 2, 1)
+        .view(torch.float8_e4m3fn)
+    )
+    w2_scale = (
+        torch.arange(21, 21 + num_experts * 2, dtype=torch.uint8, device="cpu")
+        .reshape(num_experts, 2, 1)
+        .view(torch.float8_e4m3fn)
+    )
+    weight_scale = torch.ones(num_experts, device="cpu")
 
     outputs = prepare_nvfp4_moe_layer_for_fi_or_cutlass(
         backend=NvFp4MoeBackend.FLASHINFER_CUTLASS,
         layer=layer,
         w13=w13,
-        w13_scale=w13_scale,
+        w13_scale=w13_scale.clone(),
         w13_scale_2=weight_scale,
-        a13_scale=torch.tensor([1.0, 2.0, 3.0]),
+        a13_scale=torch.tensor([1.0, 2.0, 3.0], device="cpu"),
         w2=w2,
-        w2_scale=w2_scale,
+        w2_scale=w2_scale.clone(),
         w2_scale_2=weight_scale,
-        a2_scale=torch.tensor([4.0, 5.0, 6.0]),
+        a2_scale=torch.tensor([4.0, 5.0, 6.0], device="cpu"),
         is_act_and_mul=False,
     )
+    w13_scale_out, w2_scale_out = outputs[1], outputs[5]
     a13_scale, a2_scale = outputs[3], outputs[7]
 
-    torch.testing.assert_close(a13_scale, torch.full((num_experts,), 3.0))
-    torch.testing.assert_close(a2_scale, torch.full((num_experts,), 6.0))
-    distinct_values = torch.arange(num_experts, dtype=torch.float32)
+    _assert_swizzled_blockscale(w13_scale_out, w13_scale, (num_experts, 128, 4))
+    _assert_swizzled_blockscale(w2_scale_out, w2_scale, (num_experts, 128, 8))
+
+    torch.testing.assert_close(a13_scale, torch.full((num_experts,), 3.0, device="cpu"))
+    torch.testing.assert_close(a2_scale, torch.full((num_experts,), 6.0, device="cpu"))
+    distinct_values = torch.arange(num_experts, dtype=torch.float32, device="cpu")
     a13_scale.copy_(distinct_values)
     a2_scale.copy_(distinct_values)
     torch.testing.assert_close(a13_scale, distinct_values)
     torch.testing.assert_close(a2_scale, distinct_values)
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected_shape"),
+    [
+        pytest.param((3, 5), (128, 8), id="2d-unaligned"),
+        pytest.param((128, 4), (128, 4), id="2d-exact-aligned"),
+        pytest.param((1, 129, 5), (1, 256, 8), id="3d-singleton-boundary"),
+        pytest.param((2, 130, 5), (2, 256, 8), id="3d-multi-tile"),
+    ],
+)
+def test_swizzle_blockscale_preserves_device_and_layout(shape, expected_shape):
+    """Verify `swizzle_blockscale` preserves `scale.device`, input immutability,
+    and exact 128x4 block-interleaved layout with zero padding."""
+    idx = torch.arange(torch.Size(shape).numel(), dtype=torch.int64, device="cpu")
+    # Two complementary encodings make every uint8 byte position unique.
+    for raw in ((idx % 120 + 1).to(torch.uint8), (idx // 120 + 1).to(torch.uint8)):
+        scale = raw.reshape(shape).view(torch.float8_e4m3fn)
+        expected_scale = scale.clone()
+
+        out = swizzle_blockscale(scale)
+
+        assert torch.equal(scale.view(torch.uint8), expected_scale.view(torch.uint8))
+        _assert_swizzled_blockscale(out, expected_scale, expected_shape)
+
+    meta_out = swizzle_blockscale(
+        torch.empty(shape, dtype=torch.float8_e4m3fn, device="meta")
+    )
+    assert meta_out.device.type == "meta"
+    assert meta_out.dtype == torch.float8_e4m3fn
+    assert meta_out.shape == expected_shape
+    assert meta_out.is_contiguous()
 
 
 def test_align_trtllm_fp4_moe_hidden_dim_noop():
