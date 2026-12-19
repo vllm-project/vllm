@@ -163,6 +163,9 @@ class Parser:
         self._reasoning_engine_streams_all = self._tool_parser is None and getattr(
             self._reasoning_parser, "opens_reasoning_in_content", False
         )
+        self._non_content_specials: dict[int, str] = getattr(
+            self._reasoning_parser, "non_content_special_tokens", {}
+        )
         if (
             self._reasoning_parser is None
             and self._tool_parser is not None
@@ -794,6 +797,19 @@ class DelegatingParser(Parser):
             return input_ids
         return self._reasoning_parser.extract_content_ids(input_ids)
 
+    def _strip_non_content_specials(
+        self, text: str, delta_token_ids: Sequence[int]
+    ) -> str:
+        """Remove special tokens the engine would not emit in content,
+        matched by token id so literal spellings survive."""
+        counts: dict[int, int] = {}
+        for tid in delta_token_ids:
+            if tid in self._non_content_specials:
+                counts[tid] = counts.get(tid, 0) + 1
+        for tid, count in counts.items():
+            text = text.replace(self._non_content_specials[tid], "", count)
+        return text
+
     def _in_reasoning_phase(self, state: StreamState) -> bool:
         if self._reasoning_parser is None:
             return False
@@ -966,6 +982,13 @@ class DelegatingParser(Parser):
                 )
             )
 
+            # The engine is not fed on the legacy tool-parser path either;
+            # keep its special tokens out of the passed-through content.
+            if delta_message and delta_message.content:
+                delta_message.content = self._strip_non_content_specials(
+                    delta_message.content, delta_token_ids
+                )
+
             if reasoning_from_this_batch is not None:
                 if delta_message is None:
                     delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
@@ -990,7 +1013,11 @@ class DelegatingParser(Parser):
             and not self._in_reasoning_phase(state)
             and not self._in_tool_call_phase(state)
         ):
-            delta_message = DeltaMessage(content=delta_text)
+            # The engine is no longer fed here; strip the special tokens it
+            # keeps out of content, matched by token id like the engine.
+            delta_text = self._strip_non_content_specials(delta_text, delta_token_ids)
+            if delta_text:
+                delta_message = DeltaMessage(content=delta_text)
 
         state.commit(current_text, current_token_ids)
 

@@ -348,6 +348,12 @@ THINKING_DISABLED_CASES = [
         "I need to read the file.\n\n" + TOOL_CALL_BODY,
         id="thinking_disabled_with_tool_call",
     ),
+    pytest.param(
+        "The sea is vast.<|im_end|>",
+        None,
+        "The sea is vast.",
+        id="thinking_disabled_strips_turn_boundary",
+    ),
 ]
 
 

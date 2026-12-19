@@ -141,6 +141,26 @@ class ParserEngineReasoningAdapter(ReasoningParser):
         )
         return start is not None and start.next_state is ParserState.REASONING
 
+    @property
+    def non_content_special_tokens(self) -> dict[int, str]:
+        """Ids and texts of special tokens that never appear in content:
+        turn boundaries (consumed as markup) plus specials outside the
+        configured terminals (dropped by the engine)."""
+        engine = self._parser_engine
+        config = engine.parser_engine_config
+        configured = (
+            set(config.token_id_terminals.values())
+            | config.terminal_literals
+            | config.preserve_tokens
+        )
+        boundaries = config.turn_boundary_tokens
+        tokenizer = engine.model_tokenizer
+        out: dict[int, str] = {}
+        for text, tid in zip(tokenizer.all_special_tokens, tokenizer.all_special_ids):
+            if text and (text in boundaries or text not in configured):
+                out[tid] = text
+        return out
+
     def finish_streaming(self) -> DeltaMessage | None:
         with self._skip_tool_parsing():
             return self._parser_engine.finish_streaming()
