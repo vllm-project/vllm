@@ -64,6 +64,9 @@ _ROPE_HF_OVERRIDE_KEYS = frozenset(
         "partial_rotary_factor",
     }
 )
+# Dict ``hf_overrides`` keys forwarded to the draft config: rope parameters
+# plus draft-consumed auxiliary hidden state source selection.
+_DRAFT_HF_OVERRIDE_KEYS = _ROPE_HF_OVERRIDE_KEYS | frozenset({"aux_hidden_state"})
 # Nested HF configs that commonly wrap those rope fields (VL / hybrid).
 _NESTED_HF_CONFIG_KEYS = frozenset(
     {
@@ -104,6 +107,7 @@ MTPModelTypes = Literal[
     "gemma4_mtp",
     "inkling_mtp",
     "glm5_next_mtp",
+    "mistral_large5_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -543,11 +547,11 @@ class SpeculativeConfig:
     `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
     `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
-    use_local_argmax_reduction: bool = False
+    use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
-    non-tree speculation."""
+    non-tree speculation. Unset lets the model choose."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -876,6 +880,14 @@ class SpeculativeConfig:
             )
 
             return get_mistral_large_4_dspark_config(text_config)
+        if getattr(text_config, "model_type", None) == "mistral_large5" and getattr(
+            text_config, "mtp_config", None
+        ):
+            from vllm.transformers_utils.configs.mistral import (
+                get_mistral_large_5_mtp_config,
+            )
+
+            return get_mistral_large_5_mtp_config(text_config)
         use_v32_mtp = hf_config.model_type in ("deepseek_v32", "glm_moe_dsa")
         if hf_config.model_type == "dots3_note":
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
@@ -1401,10 +1413,10 @@ class SpeculativeConfig:
     def _select_draft_hf_overrides(
         overrides: Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Keep rope-relevant keys, including those nested under VL wrappers."""
+        """Keep draft-relevant keys, including those nested under VL wrappers."""
         selected: dict[str, Any] = {}
         for key, value in overrides.items():
-            if key in _ROPE_HF_OVERRIDE_KEYS:
+            if key in _DRAFT_HF_OVERRIDE_KEYS:
                 selected[key] = copy.deepcopy(value)
             elif key in _NESTED_HF_CONFIG_KEYS and isinstance(value, Mapping):
                 nested = SpeculativeConfig._select_draft_hf_overrides(value)
@@ -1448,12 +1460,9 @@ class SpeculativeConfig:
         reach the draft config — otherwise a draft belonging to a large
         target is instantiated at full size even when the target is shrunk.
 
-        Dict overrides are mostly target-specific key patches, but
-        rope-relevant keys (`rope_parameters` / `rope_theta`, including nested
-        `text_config`) must reach the draft or a YaRN-style target override
-        leaves the draft on native rope (#58080). `max_position_embeddings`
-        stays target-only so the draft max-model-len clamp keeps holding
-        (#63909).
+        Dict overrides are target-specific by default. Only keys in
+        `_DRAFT_HF_OVERRIDE_KEYS` are forwarded to the draft, including those
+        nested under supported HF config wrappers.
 
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
