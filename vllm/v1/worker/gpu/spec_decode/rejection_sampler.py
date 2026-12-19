@@ -104,6 +104,10 @@ def _gather_draft_sampled_kernel(
     prefill_len_ptr,
     # [max_num_reqs]
     num_drafts_ptr,
+    # [max_num_reqs, num_speculative_steps] or None
+    draft_tokens_ptr,
+    draft_tokens_stride,
+    num_draft_cols,
     num_logits,
     HAS_NUM_DRAFTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -119,12 +123,27 @@ def _gather_draft_sampled_kernel(
     # Drafts are only proposed after sampling past the prefill, so any draft
     # slots in a step starting within the prefill are placeholders (e.g. the
     # padded first step after a P/D remote KV load).
-    is_placeholder = (local_pos > 0) & (pos - local_pos < prefill_len)
+    is_draft = local_pos > 0
+    is_placeholder = is_draft & (pos - local_pos < prefill_len)
     if HAS_NUM_DRAFTS:
         # So are the slots past the drafts a drafter that stopped early made:
         # draft i sits at local position i + 1.
         num_drafts = tl.load(num_drafts_ptr + req_state_idx, mask=mask)
         is_placeholder |= local_pos > num_drafts
+    if draft_tokens_ptr is not None:
+        # combine_sampled_and_draft_tokens clamps -1 draft sentinels to 0 in
+        # input_ids for embedding safety; check req_states.draft_tokens so
+        # unproposed (-1) draft slots past prefill are also rejected.
+        draft_slot = tl.maximum(local_pos - 1, 0)
+        in_bounds = mask & is_draft & (draft_slot < num_draft_cols)
+        raw_draft = tl.load(
+            draft_tokens_ptr
+            + req_state_idx.to(tl.int64) * draft_tokens_stride
+            + draft_slot,
+            mask=in_bounds,
+            other=0,
+        )
+        is_placeholder = is_placeholder | (in_bounds & (raw_draft < 0))
     token_id = tl.where(is_placeholder, -1, token_id)
     tl.store(draft_sampled_ptr + block, token_id, mask=mask)
     tl.store(pos_ptr + block, pos, mask=mask)
@@ -138,16 +157,23 @@ def gather_draft_sampled(
     expanded_local_pos: torch.Tensor,
     prefill_len: torch.Tensor,
     num_drafts: torch.Tensor | None = None,
+    draft_tokens: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Gather the input token and position of each logits row.
 
-    Draft rows of requests that have not yet sampled past their prefill are
-    set to -1 so that the rejection kernels reject them, and with `num_drafts`
-    (per request state), so are the draft rows past each request's count.
+    Draft rows of requests that have not yet sampled past their prefill, or
+    whose draft slot in `draft_tokens` carries the `-1` unproposed sentinel,
+    are set to -1 so that the rejection kernels reject them, and with
+    `num_drafts` (per request state), so are the draft rows past each
+    request's count.
     """
     num_logits = logits_indices.shape[0]
     draft_sampled = input_ids.new_empty(num_logits)
     pos = positions.new_empty(num_logits)
+    has_draft_tokens = draft_tokens is not None and draft_tokens.shape[-1] > 0
+    draft_tokens_ptr = draft_tokens if has_draft_tokens else None
+    draft_tokens_stride = draft_tokens.stride(0) if has_draft_tokens else 0
+    num_draft_cols = draft_tokens.shape[-1] if has_draft_tokens else 0
     BLOCK_SIZE = 1024
     _gather_draft_sampled_kernel[(triton.cdiv(num_logits, BLOCK_SIZE),)](
         draft_sampled,
@@ -159,6 +185,9 @@ def gather_draft_sampled(
         expanded_local_pos,
         prefill_len,
         num_drafts if num_drafts is not None else prefill_len,
+        draft_tokens_ptr,
+        draft_tokens_stride,
+        num_draft_cols,
         num_logits,
         HAS_NUM_DRAFTS=num_drafts is not None,
         BLOCK_SIZE=BLOCK_SIZE,
@@ -488,6 +517,7 @@ class RejectionSampler:
             input_batch.expanded_local_pos,
             self.sampler.req_states.prefill_len.gpu,
             num_drafts,
+            getattr(self.sampler.req_states, "draft_tokens", None),
         )
 
         logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)

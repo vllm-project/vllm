@@ -486,12 +486,15 @@ def _combine_sampled_and_draft_tokens_kernel(
         tl.store(input_ids_ptr + logits_start, last_token_id)
 
     # Write the draft tokens (if any) to input_ids.
+    # Unproposed draft slots carry the -1 sentinel in req_states.draft_tokens;
+    # clamp to 0 so model embedding lookups never index a negative token ID.
     if num_draft_tokens > 0:
         mask = block < num_draft_tokens
         draft_tokens = tl.load(
             draft_tokens_ptr + req_state_idx * draft_tokens_stride + block,
             mask=mask,
         )
+        draft_tokens = tl.maximum(draft_tokens, 0)
         tl.store(
             input_ids_ptr + query_end - num_draft_tokens + block,
             draft_tokens,
