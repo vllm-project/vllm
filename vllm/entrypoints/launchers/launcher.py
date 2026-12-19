@@ -12,10 +12,10 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 
-from vllm import envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import (
     init_parser_plugin,
+    resolve_keep_alive_on_engine_death,
     validate_api_server_args,
 )
 from vllm.entrypoints.common.startup import (
@@ -281,8 +281,15 @@ async def serve_http(
     app.state.request_shutdown = request_shutdown
 
     engine_client = app.state.engine_client
+    keep_alive_on_engine_death = getattr(app.state, "keep_alive_on_engine_death", None)
+    if keep_alive_on_engine_death is None:
+        # Apps built without init_app_state keep env-only control, like
+        # the pre-flag watchdog read.
+        keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(False)
     watchdog_task = (
-        loop.create_task(watchdog_loop(server, engine_client))
+        loop.create_task(
+            watchdog_loop(server, engine_client, keep_alive_on_engine_death)
+        )
         if engine_client is not None
         else None
     )
@@ -382,7 +389,9 @@ async def serve_http(
             ssl_cert_refresher.stop()
 
 
-async def watchdog_loop(server: NoSignalServer, engine: EngineClient):
+async def watchdog_loop(
+    server: NoSignalServer, engine: EngineClient, keep_alive_on_engine_death: bool
+):
     """# Watchdog task that runs in the background, checking
     # for error state in the engine. Needed to trigger shutdown
     # if an exception arises is StreamingResponse() generator.
@@ -390,11 +399,15 @@ async def watchdog_loop(server: NoSignalServer, engine: EngineClient):
     VLLM_WATCHDOG_TIME_S = 5.0
     while True:
         await asyncio.sleep(VLLM_WATCHDOG_TIME_S)
-        terminate_if_errored(server, engine)
+        terminate_if_errored(server, engine, keep_alive_on_engine_death)
 
 
 def terminate_if_errored(
-    server: uvicorn.Server, engine: EngineClient, *, error: BaseException | None = None
+    server: uvicorn.Server,
+    engine: EngineClient,
+    keep_alive_on_engine_death: bool = False,
+    *,
+    error: BaseException | None = None,
 ):
     """See discussions here on shutting down a uvicorn server
     https://github.com/encode/uvicorn/discussions/1103
@@ -402,9 +415,7 @@ def terminate_if_errored(
     because handler must first return to close the connection
     for this request.
     """
-    keep_alive = (
-        envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH or engine.should_keep_api_server_alive
-    )
+    keep_alive = keep_alive_on_engine_death or engine.should_keep_api_server_alive
     if keep_alive or (isinstance(server, NoSignalServer) and server.shutdown_requested):
         return
     if error is None and not (engine.errored and not engine.is_running):
