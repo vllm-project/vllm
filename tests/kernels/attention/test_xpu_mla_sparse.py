@@ -167,10 +167,10 @@ def test_bf16_triton_sparse_mla_masked_chunks(device_str, dtype):
     assert torch.allclose(out[:2], ref_out[:2], atol=1e-2, rtol=1e-2)
     assert torch.allclose(max_logits[:2], ref_max_logits[:2], atol=1e-3, rtol=1e-3)
     assert torch.allclose(lse[:2], ref_lse[:2], atol=1e-3, rtol=1e-3)
-    # A row with no valid key yields zeros (the reference's convention); its
-    # lse/max_logits are large-negative finite rather than the reference's
-    # +inf/-inf placeholders, so only the output is compared here.
-    assert torch.allclose(out[2], torch.zeros_like(out[2]))
+    # A row with no valid key yields zeros (the reference's convention) and
+    # -inf lse (since masked weights are zeroed, e_sum == 0 -> log2(0) == -inf).
+    assert torch.equal(out[2], torch.zeros_like(out[2]))
+    assert torch.isneginf(lse[2]).all()
 
 
 requires_xpu = pytest.mark.skipif(
@@ -244,7 +244,7 @@ def test_bf16_triton_sparse_mla_attn_sink_empty_row(h_q):
     q, kv, indices, sm_scale = _dsv4_inputs(4, h_q, 16)
     indices[0] = -1
     attn_sink = torch.rand(h_q, device=q.device) * 4.7 - 2.2
-    out, _, _ = triton_bf16_mla_sparse_interface(
+    out, _, lse = triton_bf16_mla_sparse_interface(
         q, kv, indices, sm_scale, 512, block_dpe=0, attn_sink=attn_sink
     )
     ref_out, _, _, _ = reference_mla_sparse_prefill(
@@ -252,6 +252,7 @@ def test_bf16_triton_sparse_mla_attn_sink_empty_row(h_q):
     )
     assert out.isfinite().all()
     assert torch.equal(out[0], torch.zeros_like(out[0]))
+    assert torch.isneginf(lse[0]).all()
     assert _rel_l2(out[1:], ref_out[1:]) < 1e-2
 
 
@@ -262,10 +263,11 @@ def test_bf16_triton_sparse_mla_attn_sink_all_neg_inf_empty_row(h_q):
     q, kv, indices, sm_scale = _dsv4_inputs(4, h_q, 16)
     indices[0] = -1
     sink = torch.full((h_q,), float("-inf"), device=q.device)
-    out, _, _ = triton_bf16_mla_sparse_interface(
+    out, _, lse = triton_bf16_mla_sparse_interface(
         q, kv, indices, sm_scale, 512, block_dpe=0, attn_sink=sink
     )
     assert torch.equal(out[0], torch.zeros_like(out[0]))
+    assert torch.isneginf(lse[0]).all()
     assert out[1:].isfinite().all()
 
 
