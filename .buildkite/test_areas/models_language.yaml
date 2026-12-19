@@ -11,11 +11,12 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/language
+  working_dir: "/vllm-workspace/"
   commands:
     # Test standard language models, excluding a subset of slow tests.
     # The exclusion sits in -k so the shard planner reads -m as picking tests.
     - pip freeze | grep -E 'torch'
-    - pytest -v -s models/language -m core_model -k 'not slow_test'
+    - pytest -v -s tests/models/language -m core_model -k 'not slow_test'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Language Models (Standard)"
@@ -36,11 +37,12 @@ steps:
   - tests/models/language/pooling/test_embedding.py
   - tests/models/language/generation/test_common.py
   - tests/models/language/pooling/test_classification.py
+  working_dir: "/vllm-workspace/"
   commands:
     # Shard slow subset of standard language models tests. Only run when model
     # source is modified, or when specified test files are modified
     - pip freeze | grep -E 'torch'
-    - pytest -v -s models/language -m 'core_model and slow_test'
+    - pytest -v -s tests/models/language -m 'core_model and slow_test'
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Language Models (Extra Standard)"
@@ -61,9 +63,10 @@ steps:
       - tests/models/language/pooling/test_classification.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
-- label: ":nvidia: (H200 MIG 35GB) Language Models (Hybrid) Shard %N"
+- label: ":nvidia: (H200 MIG 35GB) Language Models (Hybrid)"
   device: h200_35gb
   key: language-models-tests-hybrid
+  automatic_shard: true
   timeout_in_minutes: 65
   source_file_dependencies:
   - vllm/
@@ -72,28 +75,30 @@ steps:
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
   - requirements/build/hybrid-test-deps.txt
+  working_dir: "/vllm-workspace/"
   commands:
     # docker/Dockerfile prebuilds these exact CUDA extensions in the test image.
-    - python3 ../.buildkite/scripts/check-hybrid-test-deps.py
+    - python3 .buildkite/scripts/check-hybrid-test-deps.py
     # Shard the hybrid language model tests that are numerically stable on Hopper.
-    - pytest -v -s models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
-  parallelism: 2
+    - pytest -v -s tests/models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview'
   mirror:
     amd:
-      label: ":amd: (MI355 DPX) Language Models (Hybrid) Shard %N"
+      automatic_shard: true
+      label: ":amd: (MI355 DPX) Language Models (Hybrid)"
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 65
       depends_on:
       - image-build-amd
       commands:
-      - pytest -v -s models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+      - pytest -v -s tests/models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview'
 
 # Granite 4 hybrid generation is sensitive to hardware-specific Triton SSD
 # autotuning (https://github.com/vllm-project/vllm/issues/25194). Keep this one
 # correctness test on L4 until its H200 output matches the Transformers reference.
 - label: ":nvidia: (L4) Granite Language Model Compatibility"
   key: language-models-tests-granite-l4-compatibility
+  automatic_shard: true
   device: l4
   num_devices: 1
   timeout_in_minutes: 65
@@ -104,18 +109,20 @@ steps:
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
   - requirements/build/hybrid-test-deps.txt
+  working_dir: "/vllm-workspace/"
   commands:
     # docker/Dockerfile prebuilds these exact CUDA extensions in the test image.
-    - python3 ../.buildkite/scripts/check-hybrid-test-deps.py
-    - pytest -v -s models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
+    - python3 .buildkite/scripts/check-hybrid-test-deps.py
+    - pytest -v -s tests/models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
   mirror:
     amd:
+      automatic_shard: true
       label: ":amd: (MI355 DPX) Granite Language Model Compatibility"
       dind: false
       device: mi355_dpx
       num_devices: 1
       timeout_in_minutes: 80
-      working_dir: /vllm-workspace/tests
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -123,11 +130,12 @@ steps:
       - "!vllm/distributed/kv_transfer/"
       - tests/models/language/generation
       commands:
-      - pytest -v -s models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
+      - pytest -v -s tests/models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
 
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Language Models (Extended Generation)"
   device: h200_35gb
   key: language-models-test-extended-generation
+  automatic_shard: true
   timeout_in_minutes: 80
   optional: true
   source_file_dependencies:
@@ -137,12 +145,20 @@ steps:
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
   - requirements/build/hybrid-test-deps.txt
+  working_dir: "/vllm-workspace/"
   commands:
     # docker/Dockerfile prebuilds these exact CUDA extensions in the test image.
-    - python3 ../.buildkite/scripts/check-hybrid-test-deps.py
-    - pytest -v -s models/language/generation -m '(not core_model) and (not hybrid_model)'
+    - python3 .buildkite/scripts/check-hybrid-test-deps.py
+    # Every test in the ignored files is hybrid_model; without --ignore the shard planner counts them as untimed work.
+    - >-
+      pytest -v -s
+      tests/models/language/generation
+      -m '(not core_model) and (not hybrid_model)'
+      --ignore=tests/models/language/generation/test_hybrid.py
+      --ignore=tests/models/language/generation/test_gdn_sleep_wake.py
   mirror:
     amd:
+      automatic_shard: true
       label: ":amd: (MI355 DPX) Language Models (Extended Generation)"
       dind: false
       device: mi355_dpx
@@ -150,7 +166,12 @@ steps:
       depends_on:
       - image-build-amd
       commands:
-      - pytest -v -s models/language/generation -m '(not core_model) and (not hybrid_model)'
+      - >-
+        pytest -v -s
+        tests/models/language/generation
+        -m '(not core_model) and (not hybrid_model)'
+        --ignore=tests/models/language/generation/test_hybrid.py
+        --ignore=tests/models/language/generation/test_gdn_sleep_wake.py
 
 - label: ":nvidia: (H200 MIG 18GB) [Nightly] Language Models (PPL)"
   key: language-models-test-ppl
@@ -162,8 +183,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/language/generation_ppl_test
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/language/generation_ppl_test
+    - pytest -v -s tests/models/language/generation_ppl_test
   mirror:
     amd:
       label: ":amd: (MI250) Language Models (PPL)"
@@ -177,7 +199,6 @@ steps:
       - vllm/models/qwen3_5/
       - vllm/model_executor/models/qwen3_5.py
       - vllm/model_executor/models/qwen3_5_mtp.py
-      - vllm/model_executor/models/qwen2.py
       - vllm/model_executor/models/qwen3.py
       - vllm/model_executor/models/qwen3_next.py
       - vllm/model_executor/models/qwen3_next_mtp.py
@@ -202,16 +223,17 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/language/pooling
+  working_dir: "/vllm-workspace/"
   commands:
     # Per-test timeout: a hung test fails with a stack dump instead of holding
     # the job until Buildkite cancels it, which also blocks the full run's
     # coverage collection. A whole shard takes 12-21 minutes.
-    - pytest -v -s models/language/pooling -m 'not core_model' --timeout=900 --timeout-method=thread
+    - pytest -v -s tests/models/language/pooling -m 'not core_model' --timeout=900 --timeout-method=thread
   mirror:
     amd:
       automatic_shard: true
       commands:
-        - "pytest -v -s models/language/pooling -m 'not core_model'"
+        - "pytest -v -s tests/models/language/pooling -m 'not core_model'"
       label: ":amd: (MI355 DPX) Language Models (Extended Pooling)"
       dind: false
       device: mi355_dpx
@@ -229,8 +251,9 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/models/language/pooling_mteb_test
+  working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s models/language/pooling_mteb_test
+    - pytest -v -s tests/models/language/pooling_mteb_test
   mirror:
     amd:
       label: ":amd: (MI250) Language Models (MTEB)"

@@ -17,7 +17,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class PEFTHelper:
     """A helper class for PEFT configurations, specifically designed for LoRA.
     This class handles configuration validation, compatibility checks for
@@ -114,9 +114,12 @@ class PEFTHelper:
         # PEFT adds the classification head to modules_to_save whenever it
         # loads a SEQ_CLS or TOKEN_CLS adapter, even if the config omits it.
         if self.task_type in ("SEQ_CLS", "TOKEN_CLS"):
-            self.modules_to_save = list(
-                dict.fromkeys([*(self.modules_to_save or []), "classifier", "score"])
+            heads = dict.fromkeys(
+                [*(self.modules_to_save or []), "classifier", "score"]
             )
+            # PEFT adds pre_classifier even if the model has no such layer, so skip it.
+            heads.pop("pre_classifier", None)
+            self.modules_to_save = list(heads)
         if self.use_rslora:
             logger.info_once("Loading LoRA weights trained with rsLoRA.")
         self.vllm_lora_scaling_factor = self._scaling(self.r, self.lora_alpha)

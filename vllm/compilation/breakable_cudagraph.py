@@ -244,7 +244,7 @@ class BreakableCUDAGraphCapture:
 # ---------------------------------------------------------------------------
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(slots=True)
 class _BreakableEntry:
     batch_descriptor: BatchDescriptor
     capture: BreakableCUDAGraphCapture | None = None
@@ -313,10 +313,6 @@ class BreakableCUDAGraphWrapper:
         # Recurse through nested wrappers to reach the original runnable.
         runnable = self.runnable
         return runnable.unwrap() if hasattr(runnable, "unwrap") else runnable
-
-    @property
-    def cudagraph_wrapper(self) -> BreakableCUDAGraphWrapper:
-        return self
 
     def clear_graphs(self) -> None:
         self.entries.clear()
