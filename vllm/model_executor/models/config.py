@@ -1645,6 +1645,22 @@ class Qwen2ForRewardModelConfig(VerifyAndUpdateConfig):
             pooler_config.use_activation = False
 
 
+class Qwen3ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        if not vllm_config.kernel_config.monokernel:
+            return
+
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention = vllm_config.attention_config
+        backend = attention.backend_per_kind.get("full_attention", attention.backend)
+        if backend is None:
+            attention.backend = AttentionBackendEnum.ROCM_ATTN
+        elif backend != AttentionBackendEnum.ROCM_ATTN:
+            raise ValueError("Qwen3 RDNA dense specialized decode requires ROCM_ATTN")
+
+
 class Qwen3ForSequenceClassificationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2349,6 +2365,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
+    "Qwen3ForCausalLM": Qwen3ForCausalLMConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
     "Qwen3VLNemotronEmbedModel": Qwen3VLNemotronEmbedModelConfig,

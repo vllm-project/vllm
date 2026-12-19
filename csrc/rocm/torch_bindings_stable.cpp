@@ -144,6 +144,24 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "Tensor? initial_state, Tensor cu_seqlens, Tensor! out, "
       "Tensor! final_state, float scale) -> ()");
 #endif
+
+#ifdef VLLM_ROCM_QWEN3_DENSE
+  rocm_ops.def(
+      "qwen3_dense_create(Tensor matrix_ptrs, Tensor row_stride_vecs, "
+      "Tensor norm_ptrs, Tensor embed, Tensor out_norm, Tensor rope_cache, "
+      "int max_pos) -> int");
+  rocm_ops.def(
+      "qwen3_dense_bind(int handle, Tensor key_ptrs, Tensor value_ptrs, "
+      "int block_size, int num_blocks) -> int");
+  rocm_ops.def(
+      "qwen3_dense_launch(int handle, Tensor input_ids, Tensor positions, "
+      "Tensor block_table, Tensor slot_mapping, Tensor seq_lens, "
+      "Tensor! out_hidden, Tensor? is_padding=None) -> int");
+  rocm_ops.def("qwen3_dense_status(int handle) -> int");
+  rocm_ops.def("qwen3_dense_max_ctx() -> int");
+  rocm_ops.def("qwen3_dense_shape() -> int[]");
+  rocm_ops.def("qwen3_dense_free(int handle) -> ()");
+#endif
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
@@ -176,16 +194,34 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #ifdef VLLM_ROCM_GFX115X
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
 #endif
+#ifdef VLLM_ROCM_QWEN3_DENSE
+  rocm_ops.impl("qwen3_dense_create", TORCH_BOX(&qwen3_dense_create));
+  rocm_ops.impl("qwen3_dense_launch", TORCH_BOX(&qwen3_dense_launch));
+#endif
 }
 
-#ifdef VLLM_ROCM_RDNA_ATTN
-// The config tables take no tensors, so there is no device to dispatch on.
+#ifdef VLLM_ROCM_QWEN3_DENSE
+STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CPU, rocm_ops) {
+  rocm_ops.impl("qwen3_dense_bind", TORCH_BOX(&qwen3_dense_bind));
+}
+#endif
+
+#if defined(VLLM_ROCM_RDNA_ATTN) || defined(VLLM_ROCM_QWEN3_DENSE)
+// These ops take no tensors, so there is no device to dispatch on.
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
+  #ifdef VLLM_ROCM_RDNA_ATTN
   rocm_ops.impl("rdna_decode_configs", TORCH_BOX(&rdna_decode_configs));
   rocm_ops.impl("rdna_decode_batch_configs",
                 TORCH_BOX(&rdna_decode_batch_configs));
   rocm_ops.impl("rdna_prefill_configs", TORCH_BOX(&rdna_prefill_configs));
   rocm_ops.impl("rdna_prefill_batch_configs",
                 TORCH_BOX(&rdna_prefill_batch_configs));
+  #endif
+  #ifdef VLLM_ROCM_QWEN3_DENSE
+  rocm_ops.impl("qwen3_dense_status", TORCH_BOX(&qwen3_dense_status));
+  rocm_ops.impl("qwen3_dense_max_ctx", TORCH_BOX(&qwen3_dense_max_ctx));
+  rocm_ops.impl("qwen3_dense_shape", TORCH_BOX(&qwen3_dense_shape));
+  rocm_ops.impl("qwen3_dense_free", TORCH_BOX(&qwen3_dense_free));
+  #endif
 }
 #endif

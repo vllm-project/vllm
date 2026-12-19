@@ -1586,7 +1586,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING:
+        if envs.VLLM_MOE_SKIP_PADDING or self.model_state.requires_padding_mask:
             is_padding[:num_tokens].fill_(False)
             is_padding[num_tokens:].fill_(True)
 
@@ -2008,7 +2008,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
-            if not batch_req_state.decode_graph_eligible:
+            if not self.model_state.allow_full_decode_cudagraph(batch_req_state):
+                # Exclude decode graphs while retaining token-keyed stock graphs.
+                uniform_tok_count = None
+                max_query_len = None
+            elif not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
@@ -2030,7 +2034,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
-
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2495,6 +2498,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
         )
+        take_async_output_check = getattr(self.model, "take_async_output_check", None)
+        output_ready_callback = (
+            take_async_output_check() if callable(take_async_output_check) else None
+        )
         pending_aux_output = None
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(
@@ -2515,6 +2522,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            output_ready_callback=output_ready_callback,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
-from typing import Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -25,6 +25,9 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
 
 class ModelSpecificAttnMetadata:
@@ -49,6 +52,9 @@ class ModelState(ABC):
     """Whether the positions this state prepares depend on encoder outputs.
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
+
+    requires_padding_mask: bool = False
+    """Whether the forward consumes the runner's per-token padding mask."""
 
     def __init__(
         self,
@@ -137,6 +143,14 @@ class ModelState(ABC):
         return None
 
     def apply_staged_writes(self) -> None:
+        return None
+
+    def allow_full_decode_cudagraph(self, batch: "BatchReqState") -> bool:
+        """Whether the batch may use the uniform FULL decode graph."""
+        return True
+
+    def release_profiling_kv_cache(self) -> None:
+        """Drop model-owned bindings after the throwaway graphs are released."""
         return None
 
     def initialize_kv_cache(

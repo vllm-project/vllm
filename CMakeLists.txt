@@ -1404,6 +1404,30 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     message(STATUS "Only gfx1250, skipping skinny_gemms")
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_SKIP_SKINNY_GEMMS)
   endif()
+
+  if("gfx1151" IN_LIST VLLM_GPU_ARCHES)
+    message(STATUS "Building qwen3 dense decode for archs: gfx1151")
+    hipify_sources_target(VLLM_QWEN3_DENSE_HIP_SRCS qwen3_dense_gfx1151
+      "csrc/rocm/qwen3_dense_decode.cu")
+    unset(_VLLM_LAST_HIPIFY_TARGET)
+    add_library(qwen3_dense_gfx1151 OBJECT ${VLLM_QWEN3_DENSE_HIP_SRCS})
+    add_dependencies(qwen3_dense_gfx1151 hipify_all)
+    set_source_files_properties(${VLLM_QWEN3_DENSE_HIP_SRCS} PROPERTIES
+      LANGUAGE ${VLLM_GPU_LANG})
+    set_target_properties(qwen3_dense_gfx1151 PROPERTIES
+      ${VLLM_GPU_LANG}_ARCHITECTURES "gfx1151"
+      POSITION_INDEPENDENT_CODE ON)
+    target_include_directories(qwen3_dense_gfx1151 PRIVATE
+      ${CMAKE_CURRENT_BINARY_DIR}/csrc
+      ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(qwen3_dense_gfx1151 PRIVATE
+      $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_GPU_FLAGS}>)
+    target_compile_definitions(qwen3_dense_gfx1151 PRIVATE
+      TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} USE_ROCM)
+    target_link_libraries(qwen3_dense_gfx1151 PRIVATE torch)
+    target_link_libraries(_C_stable_libtorch PRIVATE qwen3_dense_gfx1151)
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_QWEN3_DENSE)
+  endif()
 endif()
 
 # Must run after the last HIP `define_extension_target` so every extension
