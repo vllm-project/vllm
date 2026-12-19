@@ -2594,7 +2594,7 @@ class rocm_aiter_ops:
     @staticmethod
     def get_aiter_activation_type(activation_str: str) -> "ActivationType | None":
         """Given an activation type as a string, returns the corresponding aiter ActivationType enum.
-        Supported activation types: "no", "none", "silu", "gelu", "swiglu".
+        Supported activation types: "no", "none", "silu", "gelu", "gelu_tanh", "swiglu".
         Returns None if the mapping fails.
 
         Args:
@@ -2619,6 +2619,7 @@ class rocm_aiter_ops:
             "no": ActivationType.No,
             "silu": ActivationType.Silu,
             "gelu": ActivationType.Gelu,
+            "gelu_tanh": getattr(ActivationType, "GeluTanh", None),
             "swiglu": ActivationType.Swiglu,
             "situ": getattr(ActivationType, "Situv2", None),
             "relu2": getattr(ActivationType, "Relu2", None),
