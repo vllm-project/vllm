@@ -525,7 +525,7 @@ class MultiprocExecutor(Executor):
             response_mqs
         )
 
-        def response_ready() -> bool:
+        def collect_ready_responses() -> None:
             for i, mq in enumerate(response_mqs):
                 if received[i] is not None:
                     continue
@@ -538,6 +538,9 @@ class MultiprocExecutor(Executor):
                         continue
                     received[i] = (status, result)
                     break
+
+        def response_ready() -> bool:
+            collect_ready_responses()
             if (
                 not self.vllm_config.parallel_config.enable_fault_tolerance
                 or self.is_failed
@@ -551,6 +554,32 @@ class MultiprocExecutor(Executor):
             return all(r is not None for r in received)
 
         def get_response():
+            if (
+                method == "compile_or_warm_up_model"
+                and not non_block
+                and output_rank is None
+            ):
+                # A failed rank can leave earlier ranks blocked in a collective.
+                while True:
+                    collect_ready_responses()
+                    for rank, reply in enumerate(received):
+                        if (
+                            reply is not None
+                            and reply[0] != WorkerProc.ResponseStatus.SUCCESS
+                        ):
+                            raise RuntimeError(
+                                f"Warmup failed on rank {rank}: {reply[1]}"
+                            )
+                    if all(reply is not None for reply in received):
+                        break
+                    delay = (
+                        0.01
+                        if deadline is None
+                        else min(0.01, deadline - time.monotonic())
+                    )
+                    if delay <= 0:
+                        raise TimeoutError(f"RPC call to {method} timed out.")
+                    time.sleep(delay)
             responses = []
             has_failure = False
 
