@@ -9,8 +9,8 @@ LMCache integrates with vLLM v1 in two ways:
 
 - **In-process mode** (`LMCacheConnectorV1`): LMCache runs inside the vLLM
   process and is configured through environment variables or a YAML config
-  file (`LMCACHE_CONFIG_FILE`). This is the simplest way to add single-node
-  CPU/disk offloading.
+  file (`LMCACHE_CONFIG_FILE`). LMCache 0.5.8 removed the in-process
+  adapter. Use `LMCacheMPConnector` with LMCache 0.5.8.
 - **Multi-process (MP) mode** (`LMCacheMPConnector`): LMCache runs as a
   standalone server (`lmcache server`) that owns the KV cache storage; one or
   more vLLM instances connect to it. This is the recommended mode for
