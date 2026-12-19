@@ -25,7 +25,8 @@ use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStreamExt as _,
-    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, TokenLogprob,
+    GeneratePromptInfo, GenerateRequest, Logprobs, PositionLogprobs, PromptCacheUsage,
+    TokenLogprob,
 };
 use vllm_metrics::{METRICS, RenderRequestType};
 
@@ -621,7 +622,8 @@ impl TextLlm {
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
         let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
         let registered = self.beam_searches.register(step_template.request_id.clone());
-        for _ in 0..sampling.max_tokens {
+        let mut prompt_cache_usage = PromptCacheUsage::default();
+        for step_index in 0..sampling.max_tokens {
             // Cancellation wins a tie, so no step is submitted after it, and
             // drops the step requests in flight, which aborts them.
             let step = self.run_step(&step_template, &search);
@@ -632,6 +634,10 @@ impl TextLlm {
                 break;
             };
             let step_outputs = step_outputs?;
+
+            if step_index == 0 {
+                prompt_cache_usage = step_outputs[0].usage.prompt_cache_usage;
+            }
 
             if let Some(error) = (step_outputs.iter())
                 .find(|output| output.finish_reason.is_error())
@@ -646,6 +652,7 @@ impl TextLlm {
                     &text_request,
                     error_beam,
                     &prompt_token_ids,
+                    prompt_cache_usage,
                 )]);
             }
             if step_outputs.iter().any(|output| output.finish_reason.is_abort()) {
@@ -667,7 +674,9 @@ impl TextLlm {
         }
 
         Ok((search.into_beams().into_iter())
-            .map(|beam| self.beam_output_stream(&text_request, beam, &prompt_token_ids))
+            .map(|beam| {
+                self.beam_output_stream(&text_request, beam, &prompt_token_ids, prompt_cache_usage)
+            })
             .collect())
     }
 
@@ -703,6 +712,7 @@ impl TextLlm {
         text_request: &TextRequest,
         beam: FinishedBeam,
         prompt_token_ids: &Arc<[u32]>,
+        prompt_cache_usage: PromptCacheUsage,
     ) -> impl TextOutputStream + use<> {
         let FinishedBeam {
             token_ids,
@@ -719,7 +729,7 @@ impl TextLlm {
             token_ids,
             logprobs,
             finish_reason: Some(finish_reason),
-            prompt_cache_usage: Default::default(),
+            prompt_cache_usage,
             kv_transfer_params: None,
             ec_transfer_params: None,
             sampling_mask: None,

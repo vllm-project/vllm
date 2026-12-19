@@ -818,11 +818,7 @@ async def test_beam_search_completion(client: openai.AsyncOpenAI):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "server",
-    [(MODEL_NAME, {"VLLM_USE_RUST_FRONTEND": "0"})],
-    indirect=True,
-)
+@pytest.mark.parametrize("server", [(MODEL_NAME, None)], indirect=True)
 @pytest.mark.parametrize(
     "default_server_args",
     [
