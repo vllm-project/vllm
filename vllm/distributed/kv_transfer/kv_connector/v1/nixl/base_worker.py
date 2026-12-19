@@ -73,7 +73,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
-    check_remote_pp_supported,
+    check_pull_pp_supported,
     validate_csa_linear_tp_layout,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
@@ -889,8 +889,8 @@ class NixlBaseConnectorWorker:
         self._skip_dram_xfer = False
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
-        # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # into the PP=1 remote's regions that hold its layers; a puller reads
+        # each remote stage's regions into the local ones holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         if self.pp_size > 1:
             if (
@@ -901,7 +901,8 @@ class NixlBaseConnectorWorker:
                 raise NotImplementedError(
                     "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
                     "hybrid KV cache layouts (HMA) only without MLA or CSA-linear "
-                    "caches; use NixlPushConnector for those."
+                    "caches; NixlPushConnector supports them on a pipeline-parallel "
+                    "kv_producer."
                 )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
@@ -911,16 +912,6 @@ class NixlBaseConnectorWorker:
                 raise NotImplementedError(
                     "NIXL connectors require every pipeline stage of a "
                     "Mamba/SSM hybrid to hold an attention layer."
-                )
-            # Decode-side PP is unsupported for push (completions counted per
-            # consumer rank). Pull producers may be PP-sharded.
-            if (
-                self._supports_pp_hma
-                and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
-            ):
-                raise NotImplementedError(
-                    "NixlPushConnector consumer (decode) does not support "
-                    "pipeline_parallel_size > 1."
                 )
         # Keep heartbeat handshakes notif-only.
         self._hb_handshake_notif_only = False
@@ -1884,7 +1875,9 @@ class NixlBaseConnectorWorker:
             for _, _, n, ours, theirs in coalesce_byte_ranges(ranges)
         ]
         if not xfers:
-            # e.g. a replica of KV that other ranks push: nothing to prepare.
+            # e.g. a replica of KV that other ranks push, or a stage holding
+            # none of the local layers: nothing moves.
+            stage.desc_starts[remote_tp_rank] = {}
             return
 
         local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
@@ -2108,8 +2101,12 @@ class NixlBaseConnectorWorker:
                     "Attention-HMA push does not support decode TP greater than "
                     "prefill TP yet"
                 )
-        if remote_pp_size > 1:
-            check_remote_pp_supported(self, nixl_agent_meta)
+        # A pull pairs stage by stage when either side is pipeline-parallel.
+        pull_pp = (
+            self._TRANSFER_MODE == "pull" and max(self.pp_size, remote_pp_size) > 1
+        )
+        if pull_pp:
+            check_pull_pp_supported(self, nixl_agent_meta)
         pairs, remote_groups = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
@@ -2119,10 +2116,10 @@ class NixlBaseConnectorWorker:
         )
         for group, remote_group in remote_groups.items():
             remote_group_ids[group] = remote_group
-        if remote_pp_size > 1 and not self._groups_match(engine_id):
+        if pull_pp and not self._groups_match(engine_id):
             raise NotImplementedError(
-                "Pulling KV from a pipeline-parallel producer requires the same "
-                "KV cache groups on both sides."
+                "Pulling KV with pipeline parallelism on either side requires the "
+                "same KV cache groups on both sides."
             )
         # The push WRITE path is not validated with split remote blocks.
         if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
@@ -2370,6 +2367,8 @@ class NixlBaseConnectorWorker:
                 self.device_kv_caches[name]
                 for name in self.kv_cache_config.transfer_groups[group].layer_names
             ]
+            if not attn_caches:
+                continue  # A PP stage may hold no layer of the group.
             # Older call sites pass a covered count; `_pair_blocks`
             # records a range of remote-sized sub-blocks.
             if isinstance(covered_sub_blocks, int):

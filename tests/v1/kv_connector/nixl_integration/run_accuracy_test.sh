@@ -90,6 +90,7 @@ NUM_DECODE_INSTANCES=${NUM_DECODE_INSTANCES:-1}   # Default to 1
 PREFILLER_TP_SIZE=${PREFILLER_TP_SIZE:-1}
 PREFILLER_PP_SIZE=${PREFILLER_PP_SIZE:-1}
 DECODER_TP_SIZE=${DECODER_TP_SIZE:-1}
+DECODER_PP_SIZE=${DECODER_PP_SIZE:-1}
 GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION:-0.2}
 PREFILL_BLOCK_SIZE=${PREFILL_BLOCK_SIZE:-128}
 DECODE_BLOCK_SIZE=${DECODE_BLOCK_SIZE:-128}
@@ -285,7 +286,8 @@ run_tests_for_model() {
   # When decoders wrap onto the prefillers' GPUs, start them only after the
   # prefillers are up: an instance that profiles memory while another loads
   # weights on the same GPU counts those weights against its own budget.
-  GPUS_NEEDED=$((NUM_PREFILL_INSTANCES * PREFILLER_WORLD_SIZE + NUM_DECODE_INSTANCES * DECODER_TP_SIZE))
+  DECODER_WORLD_SIZE=$((DECODER_TP_SIZE * DECODER_PP_SIZE))
+  GPUS_NEEDED=$((NUM_PREFILL_INSTANCES * PREFILLER_WORLD_SIZE + NUM_DECODE_INSTANCES * DECODER_WORLD_SIZE))
   if (( GPUS_NEEDED > $(get_num_gpus) )); then
     for PORT in "${PREFILL_PORTS[@]}"; do
       echo "Waiting for prefill instance on port $PORT before starting decoders on shared GPUs..."
@@ -299,8 +301,8 @@ run_tests_for_model() {
     DECODE_START=$(((i + NEXT_GPU + 1) % $(get_num_gpus)))
     GPU_ID=$DECODE_START
     NEXT_GPU=$DECODE_START
-    # If DECODER_TP_SIZE is more than 1
-    for (( j=1; j < DECODER_TP_SIZE; j++ )); do
+    # Reserve TP*PP GPUs for the decoder (TP shards across PP stages).
+    for (( j=1; j < DECODER_WORLD_SIZE; j++ )); do
       NEXT_GPU=$(((DECODE_START + j) % $(get_num_gpus)))
       GPU_ID="${GPU_ID},${NEXT_GPU}"
     done
@@ -339,6 +341,7 @@ run_tests_for_model() {
     --port $PORT \
     --block-size ${DECODE_BLOCK_SIZE} \
     --gpu-memory-utilization $GPU_MEMORY_UTILIZATION \
+    --pipeline-parallel-size $DECODER_PP_SIZE \
     --kv-transfer-config '$KV_CONFIG_D' \
     $DECODER_EAGER_ARG"
     if [[ -n "$VLLM_SERVE_EXTRA_ARGS" ]]; then

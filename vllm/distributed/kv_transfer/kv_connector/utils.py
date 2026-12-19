@@ -978,10 +978,9 @@ class TransferTopology:
         return (remote_rank % remote_dcp_size - self.dcp_rank) % shared == 0
 
     def dcp_consumer_count(self, remote_tp_size: int, remote_dcp_size: int) -> int:
-        """How many local ranks (in aggregate) read from a given remote rank.
+        """How many local TP ranks (in aggregate) read from a given remote rank.
 
-        Used by the producer side to know how many reader notifications to
-        wait for before freeing a request's blocks.
+        Each local PP stage has this many readers of the remote rank.
         """
         remote_rank = self.handshake_target_ranks(remote_tp_size, remote_dcp_size)[0]
         return sum(

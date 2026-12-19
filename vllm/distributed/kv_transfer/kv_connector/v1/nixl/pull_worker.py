@@ -222,8 +222,9 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         source_ranks = self.source_ranks[engine_id]
         all_source_ranks = sorted(set().union(*source_ranks))
         remote_info = self.transfer_topo.get_engine_info(engine_id)
-        # Local ranks reading each remote rank, all of which must notify it.
-        num_consumers = self.transfer_topo.dcp_consumer_count(
+        # Local workers notifying each remote rank: the TP ranks reading it, in
+        # every local PP stage.
+        num_consumers = self.pp_size * self.transfer_topo.dcp_consumer_count(
             remote_info.remote_tp_size, remote_info.remote_dcp_size
         )
         # One stage per PP rank of the remote; a PP=1 remote is a single stage.
