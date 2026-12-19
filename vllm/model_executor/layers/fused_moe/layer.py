@@ -519,6 +519,7 @@ def fused_moe_make_expert_params_mapping(
     num_experts: int,
     num_redundant_experts: int = 0,
     routed_experts_prefix: str = "routed_experts",
+    include_fused: bool = False,
 ) -> list[tuple[str, str, int, str]]:
     """Delegate to EPLB manager."""
     return RoutedExperts.make_expert_params_mapping(
@@ -529,4 +530,5 @@ def fused_moe_make_expert_params_mapping(
         num_experts,
         num_redundant_experts,
         routed_experts_prefix,
+        include_fused=include_fused,
     )
