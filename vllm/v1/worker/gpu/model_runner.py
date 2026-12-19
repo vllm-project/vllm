@@ -471,6 +471,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.speculator, DraftModelSpeculator):
                 with self.draft_context(), self.jit_warmup_registry.activate():
                     self.speculator.load_model(self.model)
+                    if self.lora_config:
+                        self.speculator.set_lora_manager(self.lora_manager)
                     assert self.speculative_config is not None
                     log_layer_backends(
                         self.speculator.model,
