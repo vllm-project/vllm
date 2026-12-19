@@ -43,6 +43,9 @@ class MooncakeXferMetadata(
     # Prefiller's read-lease timeout (seconds), sent to pull readers with its
     # layout so they renew fast enough even if their local timeout is longer.
     read_lease_timeout_s: float | None = None
+    # Per-RPC correlation id echoed on MooncakeXferResponse so one persistent
+    # DEALER socket per peer can multiplex concurrent pulls and heartbeats.
+    pull_id: int = 0
 
     remote_engine_id: str = ""
     remote_pp_rank: int = 0
@@ -94,6 +97,9 @@ class MooncakeXferResponse(
     # The pull's layout_id once P holds that layout. D omits the layout only
     # after seeing it, so a P that predates this field always gets it.
     layout_id: int = 0
+    # Echoed from MooncakeXferMetadata / MooncakeLeaseHeartbeat. 0 means the
+    # producer predates multiplexed channels.
+    pull_id: int = 0
     covered_layers: list[str] = msgspec.field(default_factory=list)
     # Producer KV checksums of ok_reqs, keyed by decode req id.
     kv_checksums: dict[ReqId, bytes] | None = None
@@ -110,3 +116,4 @@ class MooncakeLeaseHeartbeat(
     """
 
     lease_transfer_ids: list[TransferId] = msgspec.field(default_factory=list)
+    pull_id: int = 0
