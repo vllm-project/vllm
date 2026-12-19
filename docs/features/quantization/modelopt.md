@@ -47,17 +47,17 @@ following `quantization.quant_algo` values:
   Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
   or 256 weights. G64, G256, and routed PRQ1/PRQ3 require
   [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
-  PRQ defaults to BF16 activations. With the flag below and
-  `"input_quant_algo": "NVFP4"`, dense layers and routed ReLU2 experts use
-  NVFP4 above 16 rows. Routed experts use the b12x MoE backend, which supports
-  tensor parallelism without expert parallelism.
+  PRQ defaults to BF16 activations. Dense layers and routed ReLU2 experts
+  support the prefill option below. The B12X MoE backend supports tensor
+  parallelism without expert parallelism.
 
 With `--allow-disaggregated-quantization`, compatible ModelOpt kernels can
 choose between BF16 and NVFP4 activations on the same weights. For example,
 use `{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
-with a calibrated `input_scale`. The backend selects one precision for the
-entire call based on the input row count, including padding.
-Batching and padding can change the result and reduce accuracy.
+with a calibrated `input_scale`. Kernels use NVFP4 for prefill-only batches and
+BF16 for the whole batch if it contains any decode tokens. Graph padding does
+not affect this decision. This optimization can reduce accuracy.
+B12X requires [FlashInfer activation overrides](https://github.com/flashinfer-ai/flashinfer/pull/11087).
 The flag preserves backend priority. Kernels without this optimization keep
 their usual precision. By default, vLLM ignores `input_quant_algo`.
 

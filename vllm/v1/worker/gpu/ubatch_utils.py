@@ -14,6 +14,7 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_dcp_group, get_tp_group
 from vllm.forward_context import (
+    BatchDescriptor,
     DPMetadata,
     ForwardContext,
     create_forward_context,
@@ -466,7 +467,11 @@ class UBatchRunner:
         return UBatchState(
             slices=ubatch_slices,
             forward_contexts=self._make_forward_contexts(
-                ubatch_slices, attn_metadata, slot_mappings_by_layer, is_padding
+                ubatch_slices,
+                attn_metadata,
+                slot_mappings_by_layer,
+                is_padding,
+                batch_desc.prefill_only,
             ),
         )
 
@@ -476,6 +481,7 @@ class UBatchRunner:
         attn_metadata: list[dict[str, Any]],
         slot_mappings_by_layer: list[dict[str, torch.Tensor]],
         is_padding: list[torch.Tensor | None],
+        prefill_only: bool = False,
     ) -> list[ForwardContext]:
         """Build one forward context per microbatch.
 
@@ -500,6 +506,9 @@ class UBatchRunner:
                     if dp_size > 1
                     else None,
                     cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                    batch_descriptor=BatchDescriptor(
+                        num_tokens, prefill_only=prefill_only
+                    ),
                     # A model picking a path per step sees the whole split.
                     ubatch_slices=ubatch_slices,
                     slot_mapping=slot_mappings_by_layer[i],

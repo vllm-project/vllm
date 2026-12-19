@@ -39,7 +39,6 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 from vllm.utils.b12x import (
-    PRQ_A16_MAX_TOKENS,
     B12xWarmupUnit,
     get_b12x_blockscaled,
     get_b12x_fused_moe,
@@ -168,7 +167,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 activation_scale_available=self.hybrid,
                 global_scale_kind=packed.global_scale_kind,
             ),
-            a16_max_tokens=PRQ_A16_MAX_TOKENS if self.hybrid else 0,
+            **({"prepare_both_modes": True} if self.hybrid else {}),
         )
         layer.b12x_prq_input_scale = (
             _input_scale(layer.input_scale).reciprocal() if self.hybrid else None
@@ -192,6 +191,16 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                     device=packed.values.device,
                 )
                 self.apply(layer, x)
+                if self.hybrid:
+                    api = get_b12x_blockscaled()
+                    assert api is not None
+                    api.mm(
+                        x,
+                        packed,
+                        plan=plan,
+                        activation_global_scale=layer.b12x_prq_input_scale,
+                        required_mode="quantized",
+                    )
 
         # Every layer owns a plan that must be prepared before capture.
         return B12xWarmupUnit(
@@ -204,13 +213,15 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         api = get_b12x_blockscaled()
         assert api is not None
         packed = layer.b12x_prq_weight
-        output = api.mm(
-            x.reshape(-1, x.shape[-1]).contiguous(),
-            packed,
-            plan=layer.b12x_prq_plan,
-            activation_global_scale=layer.b12x_prq_input_scale,
-            bias=bias,
-        )
+        x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+        if self.hybrid:
+            from vllm.model_executor.kernels.linear.nvfp4.b12x import b12x_disagg_mm
+
+            output = b12x_disagg_mm(
+                x_2d, packed, layer.b12x_prq_plan, layer.b12x_prq_input_scale, bias
+            )
+        else:
+            output = api.mm(x_2d, packed, plan=layer.b12x_prq_plan, bias=bias)
         return output.view(*x.shape[:-1], packed.out_features)
 
 

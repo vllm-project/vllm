@@ -12,6 +12,7 @@ import vllm.model_executor.layers.mamba.mamba_mixer2 as mamba_mixer2
 import vllm.model_executor.layers.quantization.modelopt_prq as prq
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.model_executor.layers.fused_moe import RoutedExperts, fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import LinearBase
@@ -246,17 +247,21 @@ def test_prq_dense_gpu_parity(algo, group, hybrid, tp1):
     layer.weight_scale.copy_(scales)
     layer.weight_scale_2.fill_(2.0)
     layer.input_scale.fill_(1 / 448)
-    with set_current_vllm_config(VllmConfig()):
+    config = VllmConfig()
+    with set_current_vllm_config(config):
         method.process_weights_after_loading(layer)
     assert layer.weight.numel() == 0
     weight = _dequant(seeds, scales, algo, group) * 2
     x = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
-    for rows in (16, 17) if hybrid else (1, 300):
+    for rows, a4 in ((17, False), (17, True)) if hybrid else ((1, False), (300, False)):
         gs = layer.input_scale[0].reciprocal()
         ref = x[:rows].float() @ weight.T
-        if hybrid and rows > 16:
+        if a4:
             ref = (_a4(x[:rows], gs) @ weight.T) / gs
-        _assert_rel_close(method.apply(layer, x[:rows]), ref)
+        with set_forward_context(
+            None, config, batch_descriptor=BatchDescriptor(rows, prefill_only=a4)
+        ):
+            _assert_rel_close(method.apply(layer, x[:rows]), ref)
 
 
 @_GPU_SKIP
@@ -288,14 +293,13 @@ def test_prq_moe_gpu_graph_parity(algo, group, hybrid, workspace_init):
     layer.apply_router_weight_on_input = False
     layer.global_num_experts, layer.expert_map = e, None
     layer._expert_routing_tables = lambda: None
-    with set_current_vllm_config(VllmConfig()):
+    config = VllmConfig()
+    with set_current_vllm_config(config):
         method.process_weights_after_loading(layer)
     up = _dequant(*w13, algo, group) * s13[:, None, None]
     down = _dequant(*w2, algo, group) * s2[:, None, None]
 
     def reference(x, weights, ids):
-        a4 = hybrid and x.shape[0] > 16
-
         def project(x, weight):
             inputs = _a4(x, gs) if a4 else x.float()
             out = torch.einsum("tjk,tjnk->tjn", inputs, weight[ids])
@@ -305,16 +309,21 @@ def test_prq_moe_gpu_graph_parity(algo, group, hybrid, workspace_init):
         out = project(act.bfloat16(), down)
         return (out * weights[..., None]).sum(1)
 
-    for tokens in (16, 17) if hybrid else (1, 129):
+    for tokens, a4 in (
+        ((17, False), (17, True)) if hybrid else ((1, False), (129, False))
+    ):
         x = (torch.randn(tokens, h, device="cuda") * 0.125).bfloat16()
         scores = torch.randn(tokens, e, device="cuda", dtype=torch.bfloat16)
         weights, ids, _ = fused_topk(x, scores, top_k, renormalize=False)
 
-        eager = method.apply(layer, x, weights, ids, None, None)
-        _assert_rel_close(eager, reference(x, weights, ids))
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            output = method.apply(layer, x, weights, ids, None, None)
+        with set_forward_context(
+            None, config, batch_descriptor=BatchDescriptor(tokens, prefill_only=a4)
+        ):
+            eager = method.apply(layer, x, weights, ids, None, None)
+            _assert_rel_close(eager, reference(x, weights, ids))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                output = method.apply(layer, x, weights, ids, None, None)
         x.normal_(std=0.125)
         new_weights, new_ids, _ = fused_topk(x, scores, top_k, renormalize=False)
         weights.copy_(new_weights)

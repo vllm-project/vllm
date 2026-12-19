@@ -9,6 +9,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
+from vllm.forward_context import is_prefill_only
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -29,7 +30,6 @@ from vllm.platforms import current_platform
 from vllm.utils.b12x import (
     B12X_BLOCK_CODECS,
     B12X_PRQ_CODECS,
-    PRQ_A16_MAX_TOKENS,
     B12xWarmupUnit,
     get_b12x_fused_moe,
     reuse_packed_weight_storage,
@@ -113,6 +113,7 @@ def _run_b12x_moe_plan(
     topk_ids: torch.Tensor,
     output: torch.Tensor,
     unit_scale_contract: bool,
+    required_mode: str | None,
 ) -> None:
     fused_moe = _require_b12x_fused_moe()
 
@@ -126,6 +127,7 @@ def _run_b12x_moe_plan(
         output=output,
         input_scales_static=True,
         unit_scale_contract=unit_scale_contract,
+        **({"required_mode": required_mode} if required_mode else {}),
     )
     fused_moe.run(binding=binding)
 
@@ -412,7 +414,6 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 source=source,
                 activation=fused_moe.ActivationSpec(
                     mode="a4" if self._prq_a4 else "a16",
-                    a16_max_tokens=PRQ_A16_MAX_TOKENS if self._prq_a4 else 0,
                     nonlinearity=_b12x_activation_name(activation),
                     io_dtype=params_dtype,
                 ),
@@ -732,12 +733,6 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             int(topk_ids.shape[1]),
         )
 
-    def _plan_options(self, tokens: int) -> dict[str, Any]:
-        if self._prq_a4 and tokens > PRQ_A16_MAX_TOKENS:
-            # Large PRQ calls need the staged kernels.
-            return dict(quant_mode="nvfp4", deterministic_output=True)
-        return dict(quant_mode=self._quant_mode)
-
     def _plan(
         self,
         *,
@@ -770,13 +765,15 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 weight_plan=prepared.plan,
                 core_token_counts=(key[0],),
                 route_num_experts=0,
-                **self._plan_options(tokens),
+                quant_mode=self._quant_mode,
+                deterministic_output=True if self._prq_a4 else None,
                 apply_router_weight_on_input=key[3],
                 swiglu_limit=limit,
                 swiglu_alpha=alpha,
                 swiglu_beta=beta,
                 frozen=True,
-            )
+            ),
+            **({"prepare_both_modes": True} if self._prq_a4 else {}),
         )
         self._plans[key] = plan
         return plan
@@ -833,22 +830,30 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         limit, alpha, beta = self._swiglu_params(activation)
         prepared = self._prepared()
         device = prepared.w1_fp4.device
-        launch_tokens: dict[tuple[Any, ...], int] = {}
+        launch_tokens: dict[tuple[Any, ...], tuple[int, str]] = {}
         for tokens in sorted({int(count) for count in token_counts if int(count) > 0}):
-            execution_plan = _b12x_moe_execution_plan(
-                tokens=tokens,
-                topk=topk,
-                prepared=prepared,
-                **self._plan_options(tokens),
-                apply_router_weight_on_input=apply_router_weight_on_input,
-                swiglu_limit=limit,
-                swiglu_alpha=alpha,
-                swiglu_beta=beta,
-            )
-            signature = (execution_plan.implementation, execution_plan.execution)
-            launch_tokens.setdefault(signature, tokens)
+            for mode in (
+                (self._quant_mode, "nvfp4") if self._prq_a4 else (self._quant_mode,)
+            ):
+                execution_plan = _b12x_moe_execution_plan(
+                    tokens=tokens,
+                    topk=topk,
+                    prepared=prepared,
+                    quant_mode=mode,
+                    deterministic_output=True if self._prq_a4 else None,
+                    apply_router_weight_on_input=apply_router_weight_on_input,
+                    swiglu_limit=limit,
+                    swiglu_alpha=alpha,
+                    swiglu_beta=beta,
+                )
+                signature = (
+                    mode,
+                    execution_plan.implementation,
+                    execution_plan.execution,
+                )
+                launch_tokens.setdefault(signature, (tokens, mode))
 
-        for tokens in launch_tokens.values():
+        for tokens, mode in launch_tokens.values():
             hidden_states = torch.zeros(
                 (tokens, int(prepared.hidden_size)),
                 dtype=dtype,
@@ -888,6 +893,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 topk_ids=topk_ids,
                 output=output,
                 unit_scale_contract=self._quant_mode == "w4a16",
+                required_mode=("quantized" if mode == "nvfp4" else "a16")
+                if self._prq_a4
+                else None,
             )
         return len(launch_tokens)
 
@@ -961,6 +969,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             topk_ids=topk_ids,
             output=output,
             unit_scale_contract=self._quant_mode == "w4a16",
+            required_mode=("quantized" if is_prefill_only() else "a16")
+            if self._prq_a4
+            else None,
         )
 
     def moe_sum(self, input: torch.Tensor, output: torch.Tensor) -> None:
