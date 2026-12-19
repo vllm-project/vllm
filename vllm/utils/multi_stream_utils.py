@@ -63,6 +63,25 @@ def maybe_execute_in_parallel(
     return (result0, result1)
 
 
+def run_on_aux_stream(
+    fn: Callable[[], Any],
+    start_event: torch.cuda.Event,
+    done_event: torch.cuda.Event,
+    aux_stream: torch.cuda.Stream,
+) -> Any:
+    """Enqueue fn on aux_stream after the work already on the current stream.
+
+    Unlike maybe_execute_in_parallel, this does not join: the current stream
+    keeps running and must call `done_event.wait()` before using the result.
+    """
+    start_event.record()
+    with torch.cuda.stream(aux_stream):
+        start_event.wait()
+        result = fn()
+        done_event.record()
+    return result
+
+
 def execute_in_parallel(
     default_fn: Callable[[], Any],
     aux_fns: list[Callable[[], Any] | None],
