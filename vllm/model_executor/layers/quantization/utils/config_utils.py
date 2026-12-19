@@ -329,8 +329,12 @@ def is_shared_expert_quant_fse_compatible(
 
         def get_projection_quant_configs(layer_name: str) -> list[object]:
             module_prefix, _, projection_name = layer_name.rpartition(".")
-            packed_projection_names = quant_config.packed_modules_mapping.get(
-                projection_name, [projection_name]
+            packed_projection_names = (
+                checkpoint_shard_names(
+                    quant_config.packed_modules_mapping, projection_name
+                )
+                if projection_name in quant_config.packed_modules_mapping
+                else [projection_name]
             )
             return [
                 quant_config.get_layer_quant_config_from_name(
@@ -476,7 +480,7 @@ def find_matching_patterns(
 
     shard_names = [
         layer_name.replace(proj_name, shard_proj_name)
-        for shard_proj_name in fused_mapping[proj_name]
+        for shard_proj_name in checkpoint_shard_names(fused_mapping, proj_name)
     ]
     per_shard_matches = [
         {
@@ -496,6 +500,19 @@ def get_layer_name_after_index(layer_name: str) -> str:
         if parts[index].isdigit():
             return ".".join(parts[index + 1 :])
     return layer_name
+
+
+def checkpoint_shard_names(
+    fused_mapping: Mapping[str, list[str]], fused_name: str
+) -> list[str]:
+    """Shards of the fused module `fused_name` that checkpoints store.
+
+    Names starting with `_` are pseudo-shards, such as output padding appended
+    to a merged linear: they have no checkpoint tensor and no quantization
+    settings of their own, so they take part in neither ignore nor target
+    matching.
+    """
+    return [name for name in fused_mapping[fused_name] if not name.startswith("_")]
 
 
 def is_equal_or_regex_match(

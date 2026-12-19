@@ -87,6 +87,9 @@ from vllm.model_executor.layers.quantization.modelopt_prq import (
     PRQ_QUANT_ALGOS,
     check_prq_recipe,
 )
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     trtllm_nvfp4_hidden_alignment,
 )
@@ -2360,7 +2363,9 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             values: set[Any] = set()
             base = prefix.rsplit(".", 1)[0]
             for base_candidate in self._quantized_layer_prefix_candidates(base):
-                for shard_name in self.packed_modules_mapping[proj_name]:
+                for shard_name in checkpoint_shard_names(
+                    self.packed_modules_mapping, proj_name
+                ):
                     shard_prefix = f"{base_candidate}.{shard_name}"
                     if shard_prefix in self.quantized_layers:
                         values.add(value(self.quantized_layers[shard_prefix]))

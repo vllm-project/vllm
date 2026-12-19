@@ -8,6 +8,7 @@ from tests.quantization.utils import quant_config_args
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    find_matched_target,
     should_ignore_layer,
 )
 from vllm.model_executor.layers.quantization.online.base import (
@@ -18,6 +19,7 @@ from vllm.model_executor.layers.quantization.quark.utils import (
     should_ignore_layer as quark_should_ignore_layer,
 )
 from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
     find_matching_patterns,
     get_layer_name_after_index,
     is_equal_or_regex_match,
@@ -218,3 +220,51 @@ def test_quark_and_compressed_tensors_ignore_fused_layers_identically(patterns):
 
     assert should_ignore_layer(layer_name, patterns, fused_mapping)
     assert quark_should_ignore_layer(layer_name, patterns, fused_mapping)
+
+
+# A merged linear whose last logical shard is output padding (Qwen4Exp HC).
+_PADDED_LAYER = (
+    "model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject"
+)
+_PADDED_MAPPING = {
+    "input_mix_weight_down_block_inject": [
+        "input_mix_weight_down",
+        "block_inject_weight",
+        "_input_mix_padding",
+    ]
+}
+_PADDED_SHARDS = [
+    "model.layers.0.attn_hyper_connection.input_mix_weight_down",
+    "model.layers.0.attn_hyper_connection.block_inject_weight",
+]
+
+
+def test_padding_pseudo_shards_take_no_part_in_matching():
+    from torch import nn
+
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        is_layer_skipped,
+    )
+
+    proj = "input_mix_weight_down_block_inject"
+    assert checkpoint_shard_names(_PADDED_MAPPING, proj) == [
+        "input_mix_weight_down",
+        "block_inject_weight",
+    ]
+    regex = r"re:.*\.(?:input_mix_weight_down|block_inject_weight)$"
+    assert find_matching_patterns(_PADDED_LAYER, [regex], _PADDED_MAPPING) == [
+        {regex},
+        {regex},
+    ]
+    # Checkpoints list only the real shards: the layer is ignored, not mixed.
+    for patterns in ([regex], _PADDED_SHARDS):
+        assert should_ignore_layer(_PADDED_LAYER, patterns, _PADDED_MAPPING)
+        assert quark_should_ignore_layer(_PADDED_LAYER, patterns, _PADDED_MAPPING)
+        assert is_layer_skipped(_PADDED_LAYER, _PADDED_SHARDS, _PADDED_MAPPING)
+    assert not should_ignore_layer(_PADDED_LAYER, [], _PADDED_MAPPING)
+    assert not is_layer_skipped(_PADDED_LAYER, [], _PADDED_MAPPING)
+    # A target naming the real shards selects the whole merged layer.
+    assert (
+        find_matched_target(_PADDED_LAYER, nn.Linear(1, 1), [regex], _PADDED_MAPPING)
+        == regex
+    )

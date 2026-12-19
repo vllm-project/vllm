@@ -48,6 +48,7 @@ from vllm.model_executor.layers.quantization.quark.utils import (
     should_ignore_layer,
 )
 from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
     find_matching_patterns,
 )
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
@@ -804,7 +805,9 @@ class QuarkConfig(QuantizationConfig):
     ) -> dict[str, Any] | None:
         proj_name = layer_name.split(".")[-1]
         if proj_name in self.packed_modules_mapping:
-            shard_proj_names = self.packed_modules_mapping[proj_name]
+            shard_proj_names = checkpoint_shard_names(
+                self.packed_modules_mapping, proj_name
+            )
             shard_configs = []
             for shard_proj_name in shard_proj_names:
                 shard_name = layer_name.replace(proj_name, shard_proj_name)
@@ -858,7 +861,9 @@ class QuarkConfig(QuantizationConfig):
 
         proj_name = layer_name.split(".")[-1]
         if proj_name in self.packed_modules_mapping:
-            shard_proj_names = self.packed_modules_mapping[proj_name]
+            shard_proj_names = checkpoint_shard_names(
+                self.packed_modules_mapping, proj_name
+            )
             shard_configs = []
             for shard_proj_name in shard_proj_names:
                 shard_name = layer_name.replace(proj_name, shard_proj_name)
