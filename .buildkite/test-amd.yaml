@@ -6653,14 +6653,21 @@ steps:
   - vllm/v1/attention
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
+  - vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+  - vllm/models/qwen4_exp/amd/mtp.py
+  - vllm/models/qwen4_exp/amd/ops/qsa.py
+  - vllm/models/qwen4_exp/amd/qsa.py
+  - vllm/models/qwen4_exp/amd/qsa_indexer.py
   - tests/kernels/attention/test_rocm_octave.py
   - tests/kernels/attention/test_triton_unified_attention.py
   - tests/kernels/ultraquant
+  - tests/models/qwen4_exp/test_qsa_amd.py
   - tests/quantization/test_per_token_kv_cache.py
   - tests/v1/attention/utils.py
   commands:
   - pytest -v -s tests/kernels/attention/test_rocm_octave.py
   - pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
+  - pytest -v -s tests/models/qwen4_exp/test_qsa_amd.py
   - pytest -v -s tests/quantization/test_per_token_kv_cache.py tests/kernels/ultraquant
 
 - label: ":amd: (Strix Halo) GSM8K Eval (GPT-OSS)"
