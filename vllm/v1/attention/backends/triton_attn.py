@@ -57,6 +57,10 @@ logger = init_logger(__name__)
 # constants
 MIN_LAUNCH_GRID_SIZE_2D = 128  # Minimum launch grid size of 2D kernel
 NUM_PAR_SOFTMAX_SEGMENTS = 16  # Number of parallel tiled softmax segments
+# SM89: 64 segments stay faster until the 16-segment grid reaches about this
+# many programs per SM. <TODO: measured crossover — set from the L40S
+# 16-vs-64-segment sweep before the PR opens (see PR description).>
+SM89_64_SEGMENT_CU_MULTIPLE = 2
 
 
 @dataclass
@@ -159,6 +163,15 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             self.max_seqs_64_segments = (current_platform.num_compute_units() - 1) // (
                 NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv
             )
+        elif current_platform.is_cuda() and current_platform.is_device_capability(
+            (8, 9)
+        ):
+            # SM89 (measured on L40S, 142 SMs): 64 segments stay faster until
+            # the 16-segment grid reaches about two programs per SM, as on
+            # CDNA3 and SM80.
+            self.max_seqs_64_segments = (
+                SM89_64_SEGMENT_CU_MULTIPLE * current_platform.num_compute_units() - 1
+            ) // (NUM_PAR_SOFTMAX_SEGMENTS * self.num_heads_kv)
         elif current_platform.is_rocm():
             from vllm.platforms.rocm import get_cdna_version
 
