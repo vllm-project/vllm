@@ -23,8 +23,8 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import PrefillStats
-from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 from vllm.v1.structured_output.request import StructuredOutputRequest
 from vllm.v1.token_buffer import TokenBuffer
 from vllm.v1.utils import ConstantList

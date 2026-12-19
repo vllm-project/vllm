@@ -19,10 +19,10 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import PoolingTask, SupportedTask
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import PrefillStats, SchedulerStats
 from vllm.v1.outputs import LogprobsLists, LogprobsTensors, SamplingMaskLists
 from vllm.v1.serial_utils import UtilityResult
-from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 
 # Type for pause_generation mode parameter.
 # - "abort": Abort all in-flight requests immediately (default).

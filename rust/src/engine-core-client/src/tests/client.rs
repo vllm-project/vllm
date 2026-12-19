@@ -4895,6 +4895,51 @@ async fn bootstrapped_rejects_unexpected_engine_id_for_start_index() {
     );
 }
 
+/// The startup error of a handshake-owning client whose sockets bind the given
+/// endpoints, with the `held` TCP address replaced by `<held>`.
+async fn handshake_bind_error(
+    handshake: &str,
+    input: Option<&str>,
+    output: Option<&str>,
+    held: &str,
+) -> String {
+    let config = EngineCoreClientConfig::new_single(handshake)
+        .with_local_input_output_addresses(input.map(Into::into), output.map(Into::into));
+    let Err(error) = EngineCoreClient::connect(config).await else {
+        panic!("connect should fail to bind");
+    };
+    error.to_report_string().replace(held, "<held>").replace(
+        &std::io::Error::from_raw_os_error(libc::EADDRINUSE).to_string(),
+        "<EADDRINUSE>",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_bind_failure_names_socket_and_endpoint() {
+    init_tracing();
+    let missing = "ipc:///nonexistent-vllm-test-dir/socket";
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let held = format!("tcp://{}", listener.local_addr().unwrap());
+    let free = "tcp://127.0.0.1:0";
+
+    expect_test::expect![[r#"
+        failed to bind input socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind output socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind handshake socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind input socket at <held>: Network Error: <EADDRINUSE>
+    "#]]
+    .assert_eq(
+        &[
+            handshake_bind_error(free, Some(missing), None, &held).await,
+            handshake_bind_error(free, None, Some(missing), &held).await,
+            handshake_bind_error(missing, None, None, &held).await,
+            handshake_bind_error(free, Some(&held), None, &held).await,
+        ]
+        .map(|error| error + "\n")
+        .concat(),
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrapped_connect_times_out_without_registration() {
     init_tracing();

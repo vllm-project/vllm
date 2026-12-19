@@ -715,9 +715,10 @@ mod tests {
         }
     }
 
-    fn visible(token_id: u32, byte_offset: u32) -> TokenAttribution {
+    fn visible(token_id: u32, position: u32, byte_offset: u32) -> TokenAttribution {
         TokenAttribution {
             token_id,
+            position,
             anchor: TokenAnchor::Visible { byte_offset },
         }
     }
@@ -801,7 +802,11 @@ mod tests {
                     text_delta("", [], vec![0xe4], None),
                     text_delta(
                         "你",
-                        [visible(0xe4, 0), visible(0xbd, 0), visible(0xa0, 0)],
+                        [
+                            visible(0xe4, 0, 0),
+                            visible(0xbd, 1, 0),
+                            visible(0xa0, 2, 0),
+                        ],
                         vec![0xbd, 0xa0],
                         Some(Finished {
                             usage: TokenUsage {
@@ -847,7 +852,7 @@ mod tests {
                     },
                     text_delta(
                         "a",
-                        [visible(b'a' as u32, 0)],
+                        [visible(b'a' as u32, 0, 0)],
                         ascii_tokens("a!"),
                         Some(Finished {
                             usage: TokenUsage {

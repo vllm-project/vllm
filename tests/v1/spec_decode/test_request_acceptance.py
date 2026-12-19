@@ -12,8 +12,8 @@ import pytest
 
 from vllm.outputs import CompletionOutput
 from vllm.v1.engine import EngineCoreOutput
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import RequestSpecDecodeMetrics
-from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 
 
 def _metrics(pairs, num_spec_tokens=3, detailed=False):

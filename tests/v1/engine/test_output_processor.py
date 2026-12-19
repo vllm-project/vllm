@@ -52,6 +52,7 @@ from vllm.v1.engine.output_processor import (
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.spec_decode import SpecDecodeOutputStats
 from vllm.v1.metrics.stats import (
     IterationStats,
     PrefillStats,
@@ -59,7 +60,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import SamplingMaskLists
-from vllm.v1.spec_decode.metrics import SpecDecodeOutputStats
 
 
 @pytest.mark.parametrize("flat_logprobs", [False, True])
