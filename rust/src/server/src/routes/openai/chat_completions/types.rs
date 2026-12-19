@@ -20,8 +20,8 @@ use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestM
 use crate::routes::openai::utils::structured_outputs::ResponseFormat;
 use crate::routes::openai::utils::types::{
     ChatLogProbs, ChatMessage, ContentPart, FunctionCallResponse, PromptLogprobs, ReasoningEffort,
-    StreamOptions, StreamResponseEnvelope, StringOrArray, Tool, ToolCall, ToolCallDelta,
-    ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
+    StreamOptions, StreamResponseEnvelope, StreamUsage, StringOrArray, Tool, ToolCall,
+    ToolCallDelta, ToolChoice, Usage, VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// vLLM-compatible request type for the Chat Completions API.
@@ -445,15 +445,16 @@ pub(super) struct ChatCompletionStreamResponse {
     #[serde(flatten)]
     pub envelope: Arc<StreamResponseEnvelope>,
     pub choices: Vec<ChatCompletionStreamChoice>,
-    pub usage: Option<Usage>,
+    pub usage: Option<StreamUsage>,
     pub metrics: Option<StreamPerRequestMetrics>,
     /// Set only on the last chunk.
     pub system_fingerprint: Option<String>,
     /// Set only on the first chunk.
     #[serde(flatten)]
     pub prompt: Option<ChatCompletionStreamPrompt>,
-    /// Set only on the chunk carrying the finish reason.
-    pub kv_transfer_params: Option<Value>,
+    /// Written as `null` on every chunk after the first, like Python; the
+    /// initial role chunk leaves it unset and omits the field.
+    pub kv_transfer_params: Option<Option<Value>>,
 }
 
 impl ChatCompletionStreamResponse {
@@ -487,14 +488,21 @@ pub(super) struct ChatCompletionStreamPrompt {
 pub(super) struct ChatCompletionStreamChoice {
     pub index: u32,
     pub delta: ChatMessageDelta,
+    /// Sent as `null` when logprobs were not requested, as Python does.
+    #[serialize_always]
     pub logprobs: Option<ChatLogProbs>,
     /// Sent as `null` until the choice finishes, as Python and OpenAI do.
     #[serialize_always]
     pub finish_reason: Option<String>,
-    pub stop_reason: Option<Value>,
-    pub token_ids: Option<Vec<u32>>,
-    /// Set on the final chunk only; covers the whole output.
-    pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Outer `None` omits the field (initial role chunk); `Some(None)`
+    /// serializes `null` where Python passes the field explicitly.
+    pub stop_reason: Option<Option<Value>>,
+    /// Same tri-state as `stop_reason`: Python passes `token_ids` on content
+    /// and final chunks and omits it from the initial role chunk.
+    pub token_ids: Option<Option<Vec<u32>>>,
+    /// Set on the final chunk only; covers the whole output. Tri-state like
+    /// `stop_reason`, so a final chunk without versions still serializes `null`.
+    pub weight_versions: Option<Option<Vec<WeightVersionSpan>>>,
 }
 
 /// Mirrors the Python vLLM `DeltaMessage` class.
