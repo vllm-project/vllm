@@ -183,7 +183,7 @@ class DSparkSpeculator(DFlashSpeculator):
             # The acceptance estimator is not needed when a trained confidence head
             # is available.
             self.use_acceptance_estimator = False
-        if self.speculative_config.dspark_fused_topk_walk:
+        if self._draft_topk is not None:
             self._init_topk_walk(model)
         return model
 
@@ -224,9 +224,9 @@ class DSparkSpeculator(DFlashSpeculator):
                 self.device,
             )
             return
-        logger.warning(
-            "dspark_fused_topk_walk does not support %s; using the per-step "
-            "Markov loop.",
+        logger.debug(
+            "The fused DSpark top-k walk does not support %s; using the "
+            "per-step Markov loop.",
             reason,
         )
 

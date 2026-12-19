@@ -449,6 +449,7 @@ def test_dspark_draft_logits_stay_replicated_under_pcp(monkeypatch, pcp_size: in
         DSparkSpeculator(target_config, device=torch.device("cpu"))
 
     speculator = created[0]
+    speculator._topk_walk = None
     monkeypatch.setattr(
         speculator_module, "batch_sharded_sampling_enabled", lambda *_: True
     )
