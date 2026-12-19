@@ -4,6 +4,7 @@
 import atexit
 import os
 import random
+from datetime import timedelta
 
 import pytest
 import torch
@@ -71,7 +72,9 @@ def distributed_run(fn, world_size, *args):
         assert p.exitcode == 0
 
 
-def set_env_vars_and_device(env: dict[str, str]) -> None:
+def set_env_vars_and_device(
+    env: dict[str, str], timeout: timedelta | None = None
+) -> None:
     update_environment_variables(env)
     local_rank = os.environ["LOCAL_RANK"]
     accelerator_type = torch.accelerator.current_accelerator().type
@@ -83,7 +86,7 @@ def set_env_vars_and_device(env: dict[str, str]) -> None:
     # Create a minimal vllm config for init_distributed_environment
     vllm_config = VllmConfig()
     with set_current_vllm_config(vllm_config):
-        init_distributed_environment(backend=backend)
+        init_distributed_environment(backend=backend, timeout=timeout)
     atexit.register(_destroy_process_group_if_initialized)
     # Ensure each worker process has the same random seed
     random.seed(42)
