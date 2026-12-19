@@ -447,6 +447,74 @@ def _compute_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     return kwargs
 
 
+def _parse_linear_backend(value: str) -> LinearBackend | dict[str, LinearBackend]:
+    """`--linear-backend`: a backend name, or a JSON dict of layer-name patterns
+    to backends with an optional `"*"` default. Only the backend names are
+    normalized (lowercase, `-` to `_`), never the patterns."""
+
+    def backend(name: object) -> LinearBackend:
+        if not isinstance(name, str):
+            raise argparse.ArgumentTypeError(
+                f"linear backend must be a string, got {name!r}"
+            )
+        name = name.lower().replace("-", "_")
+        if name not in get_args(LinearBackend):
+            raise argparse.ArgumentTypeError(
+                f"invalid linear backend {name!r}, choose from "
+                f"{', '.join(get_args(LinearBackend))}"
+            )
+        return cast(LinearBackend, name)
+
+    if not value.lstrip().startswith("{"):
+        return backend(value)
+    try:
+        targets = json.loads(value)
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(
+            f"--linear-backend is not valid JSON: {e}"
+        ) from e
+    if not isinstance(targets, dict):
+        raise argparse.ArgumentTypeError("--linear-backend JSON must be a dict")
+    return {pattern: backend(name) for pattern, name in targets.items()}
+
+
+def _split_linear_backend(
+    value: LinearBackend | dict[str, LinearBackend],
+) -> tuple[LinearBackend | None, dict[str, LinearBackend] | None]:
+    """Split a `--linear-backend` value into `kernel_config.linear_backend` and
+    `kernel_config.linear_backend_targets`, both validated. A dict without a
+    `"*"` entry leaves `linear_backend` unset (None)."""
+    if not isinstance(value, dict):
+        return KernelConfig(linear_backend=value).linear_backend, None
+    targets = dict(value)
+    has_default = "*" in targets
+    # A `"*": None` entry is validated (and rejected) like any other value.
+    default: LinearBackend = targets.pop("*") if has_default else "auto"
+    config = KernelConfig(
+        linear_backend=default, linear_backend_targets=targets or None
+    )
+    return (
+        config.linear_backend if has_default else None,
+        config.linear_backend_targets,
+    )
+
+
+def _apply_linear_backend(
+    kernel_config: KernelConfig, value: LinearBackend | dict[str, LinearBackend]
+) -> None:
+    """Apply `EngineArgs.linear_backend` to `kernel_config`. A single value
+    overrides it unless it is the default `auto`. A dict's `"*"` entry always
+    does. A dict with patterns replaces `linear_backend_targets`, and one
+    without keeps them."""
+    linear_backend, linear_backend_targets = _split_linear_backend(value)
+    if linear_backend is not None and (
+        linear_backend != "auto" or isinstance(value, dict)
+    ):
+        kernel_config.linear_backend = linear_backend
+    if linear_backend_targets is not None:
+        kernel_config.linear_backend_targets = linear_backend_targets
+
+
 def get_kwargs(cls: ConfigType) -> dict[str, dict[str, Any]]:
     """Return argparse kwargs for the given Config dataclass.
 
@@ -553,7 +621,11 @@ class EngineArgs:
     )
     enable_ep_weight_filter: bool = ParallelConfig.enable_ep_weight_filter
     moe_backend: MoEBackend = KernelConfig.moe_backend
-    linear_backend: LinearBackend = KernelConfig.linear_backend
+    linear_backend: LinearBackend | dict[str, LinearBackend] = (
+        KernelConfig.linear_backend
+    )
+    """A backend, or a dict of layer-name patterns to backends (see
+    `KernelConfig.linear_backend_targets`) with an optional `"*"` default."""
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = (
         KernelConfig.sparse_indexer_topk_backend
     )
@@ -1944,7 +2016,17 @@ class EngineArgs:
         moe_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
         kernel_group.add_argument("--moe-backend", **moe_backend_kwargs)
         linear_backend_kwargs = kernel_kwargs["linear_backend"]
-        linear_backend_kwargs["type"] = lambda s: s.lower().replace("-", "_")
+        linear_backend_kwargs["type"] = _parse_linear_backend
+        # A JSON dict of patterns is allowed too; `_parse_linear_backend`
+        # checks a single value against the choices.
+        linear_backend_kwargs.pop("choices", None)
+        linear_backend_kwargs["metavar"] = "{" + ",".join(get_args(LinearBackend)) + "}"
+        linear_backend_kwargs["help"] += (
+            "\n\nAlso accepts a JSON dict of layer-name patterns to backends, "
+            'with an optional "*" entry for this value, e.g. '
+            '\'{"*": "b12x", "draft_model.*": "auto"}\'. See '
+            "`KernelConfig.linear_backend_targets`."
+        )
         kernel_group.add_argument("--linear-backend", **linear_backend_kwargs)
         sparse_indexer_topk_kwargs = kernel_kwargs["sparse_indexer_topk_backend"]
         sparse_indexer_topk_kwargs["type"] = lambda s: s.lower().replace("-", "_")
@@ -2958,8 +3040,7 @@ class EngineArgs:
             kernel_config.monokernel = True
         if self.moe_backend != "auto":
             kernel_config.moe_backend = self.moe_backend
-        if self.linear_backend != "auto":
-            kernel_config.linear_backend = self.linear_backend
+        _apply_linear_backend(kernel_config, self.linear_backend)
         if self.sparse_indexer_topk_backend != "auto":
             kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend
 

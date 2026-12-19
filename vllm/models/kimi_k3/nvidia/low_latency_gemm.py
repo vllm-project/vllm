@@ -34,6 +34,9 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     shape_dynamic_skinny_gemm,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -1078,9 +1081,11 @@ def enable_kimi_k3_low_latency_gemm(
         if spec is None:
             continue
         if is_linear:
-            child.quant_method = KimiK3LowLatencyLinearMethod(
-                _build_plan(spec), _build_residual_plan(spec)
-            )
+            # Its BF16 fallback GEMM is picked here, for this layer's backend.
+            with layer_linear_backend_scope(child):
+                child.quant_method = KimiK3LowLatencyLinearMethod(
+                    _build_plan(spec), _build_residual_plan(spec)
+                )
         else:
             child.quant_method = KimiK3LowLatencyEmbeddingMethod(_build_plan(spec))
         # Warm up only the configs measured for this module's local (N, K) so a

@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -63,7 +64,7 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     # DFlashSpeculatorConfig.resolve_draft_dtype); a no-op when it matches the
     # target's.
     draft_vllm_config = with_draft_dtype(draft_vllm_config, draft_model_config.dtype)
-    with set_model_tag("dflash_head"):
+    with set_model_tag("dflash_head"), draft_model_scope():
         dflash_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config
         )

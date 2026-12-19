@@ -11,6 +11,9 @@ import torch
 from vllm.config import ModelConfig
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import is_deferred_attention_layer
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
@@ -380,7 +383,7 @@ def _reload_attention_scales(layer: torch.nn.Module, info: LayerReloadingInfo) -
             if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
             else nullcontext()
         )
-        with timing_context:
+        with timing_context, layer_linear_backend_scope(layer):
             quant_method.process_weights_after_loading(layer)
 
     _copy_and_restore_kernel_tensors(layer, info)
@@ -442,7 +445,7 @@ def _process_loaded_layer(layer: torch.nn.Module, info: LayerReloadingInfo) -> N
             if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
             else nullcontext()
         )
-        with timing_context:
+        with timing_context, layer_linear_backend_scope(layer):
             quant_method.process_weights_after_loading(layer)
         # Re-reconcile parameter TP state: process_weights_after_loading may
         # have re-created Parameters (stamped with the global rank), which would

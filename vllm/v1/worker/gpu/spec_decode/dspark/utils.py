@@ -5,6 +5,7 @@ import torch.nn as nn
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, replace
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.gpu.spec_decode.dspark.config import dspark_draft_supports_eplb
@@ -131,7 +132,7 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     # config is retained for DSpark's target-layer metadata, so we must override it.
     draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)
 
-    with set_model_tag("dspark_head"):
+    with set_model_tag("dspark_head"), draft_model_scope():
         draft_model = get_model(
             vllm_config=draft_vllm_config, model_config=draft_model_config
         )

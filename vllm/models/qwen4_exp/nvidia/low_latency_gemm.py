@@ -19,6 +19,9 @@ from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
     shape_dynamic_skinny_gemm,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
@@ -1177,7 +1180,9 @@ def enable_qwen4_exp_low_latency_gemm(
         if plan is None:
             continue
         if is_linear:
-            child.quant_method = Qwen4ExpLowLatencyLinearMethod()
+            # Its BF16 fallback GEMM is picked here, for this layer's backend.
+            with layer_linear_backend_scope(child):
+                child.quant_method = Qwen4ExpLowLatencyLinearMethod()
         else:
             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
         warmup_configs.update(plan.values())

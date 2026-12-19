@@ -25,6 +25,11 @@ from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.linear_backend_targets import (
+    current_layer_linear_backend,
+    layer_linear_backend_scope,
+    resolve_layer_linear_backend,
+)
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -173,7 +178,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
 
     def __init__(self) -> None:
         config = get_current_vllm_config_or_none()
-        linear_backend = (
+        linear_backend = current_layer_linear_backend() or (
             config.kernel_config.linear_backend if config is not None else "auto"
         )
         self._gemm_impl = dispatch_unquantized_gemm(linear_backend)
@@ -298,13 +303,19 @@ class LinearBase(PluggableLayer):
         self.quant_config = quant_config
         self.prefix = prefix
         self.allow_fp8_block_shape_mismatch = False
+        # `kernel_config.linear_backend_targets` backend for this layer (None:
+        # no pattern matches). Some quant methods pick their kernel when built.
+        self.linear_backend_override = resolve_layer_linear_backend(prefix)
         self.quant_method: QuantizeMethodBase
-        if quant_config is None:
-            self.quant_method = UnquantizedLinearMethod()
-        elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
-            self.quant_method = quant_method
-        else:
-            raise ValueError("All linear layers should support quant method.")
+        with layer_linear_backend_scope(self):
+            if quant_config is None:
+                self.quant_method = UnquantizedLinearMethod()
+            elif quant_method := resolve_quant_method(
+                quant_config, self, prefix=prefix
+            ):
+                self.quant_method = quant_method
+            else:
+                raise ValueError("All linear layers should support quant method.")
         self.return_bias = return_bias
         self.disable_tp = disable_tp
         if disable_tp:
@@ -387,15 +398,16 @@ class ReplicatedLinear(LinearBase):
             disable_tp=disable_tp,
         )
 
-        self.quant_method.create_weights(
-            self,
-            self.input_size,
-            self.output_partition_sizes,
-            self.input_size,
-            self.output_size,
-            self.params_dtype,
-            weight_loader=self.weight_loader,
-        )
+        with layer_linear_backend_scope(self):
+            self.quant_method.create_weights(
+                self,
+                self.input_size,
+                self.output_partition_sizes,
+                self.input_size,
+                self.output_size,
+                self.params_dtype,
+                weight_loader=self.weight_loader,
+            )
 
         if bias:
             self.bias = Parameter(
@@ -544,15 +556,16 @@ class ColumnParallelLinear(LinearBase):
             else self.weight_loader
         )
 
-        self.quant_method.create_weights(
-            layer=self,
-            input_size_per_partition=self.input_size_per_partition,
-            output_partition_sizes=self.output_partition_sizes,
-            input_size=self.input_size,
-            output_size=self.output_size,
-            params_dtype=self.params_dtype,
-            weight_loader=weight_loader,
-        )
+        with layer_linear_backend_scope(self):
+            self.quant_method.create_weights(
+                layer=self,
+                input_size_per_partition=self.input_size_per_partition,
+                output_partition_sizes=self.output_partition_sizes,
+                input_size=self.input_size,
+                output_size=self.output_size,
+                params_dtype=self.params_dtype,
+                weight_loader=weight_loader,
+            )
 
         if bias:
             self.bias = Parameter(
@@ -1807,15 +1820,16 @@ class RowParallelLinear(LinearBase):
             else self.weight_loader
         )
 
-        self.quant_method.create_weights(
-            layer=self,
-            input_size_per_partition=self.input_size_per_partition,
-            output_partition_sizes=self.output_partition_sizes,
-            input_size=self.input_size,
-            output_size=self.output_size,
-            params_dtype=self.params_dtype,
-            weight_loader=weight_loader,
-        )
+        with layer_linear_backend_scope(self):
+            self.quant_method.create_weights(
+                layer=self,
+                input_size_per_partition=self.input_size_per_partition,
+                output_partition_sizes=self.output_partition_sizes,
+                input_size=self.input_size,
+                output_size=self.output_size,
+                params_dtype=self.params_dtype,
+                weight_loader=weight_loader,
+            )
         if not reduce_results and (bias and not skip_bias_add):
             raise ValueError(
                 "When not reduce the results, adding bias to the "

@@ -114,6 +114,7 @@ from vllm.distributed.device_communicators.flashinfer_all_reduce import (
     destroy_fi_ar_workspace,
 )
 from vllm.logger import configure_logging, init_logger
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.platforms import current_platform
@@ -270,7 +271,12 @@ class WeightCacheDaemon:
             cache.adopt_before_load(self, self.d2d)
         with set_current_vllm_config(self.vllm_config):
             ensure_model_parallel_initialized(self.tp_size, self.pp_size)
-            with single_pp_stage() if self.is_draft else contextlib.nullcontext():
+            # A draft daemon matches `linear_backend_targets` like the engine's
+            # drafter, so both pick the same kernels (and weight layouts).
+            with (
+                single_pp_stage() if self.is_draft else contextlib.nullcontext(),
+                draft_model_scope() if self.is_draft else contextlib.nullcontext(),
+            ):
                 self.model = self.get_model()
         # Loading and post-processing leave freed transients in the caching
         # allocator; return them so engines sharing the GPU can use them.
