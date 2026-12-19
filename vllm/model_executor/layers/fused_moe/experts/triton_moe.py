@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
 )
+from vllm.model_executor.layers.fused_moe.experts import rocm_int4_moe_m1
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
@@ -938,6 +939,29 @@ class TritonWNA16Experts(TritonExperts):
         E, num_tokens, N, K, top_k_num = self.moe_problem_size(
             hidden_states, w1, w2, topk_ids
         )
+
+        if (
+            current_platform.is_rocm()
+            and num_tokens == 1
+            and expert_map is None
+            and not apply_router_weight_on_input
+            and activation == MoEActivation.SILU
+            and self.quant_config.use_int4_w4a16
+            and self.quant_config.w1_zp is None
+            and self.quant_config.w2_zp is None
+            and self.block_shape == [0, rocm_int4_moe_m1.GROUP]
+            and rocm_int4_moe_m1.try_apply(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                self.w1_scale,
+                self.w2_scale,
+                topk_weights,
+                topk_ids,
+            )
+        ):
+            return
 
         if global_num_experts == -1:
             global_num_experts = E
