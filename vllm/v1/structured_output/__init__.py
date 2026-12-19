@@ -109,6 +109,13 @@ class StructuredOutputManager:
                     reasoning_parser
                 )
 
+            # Prepare explicitly selected XGrammar before serving any requests.
+            if (
+                vllm_config.structured_outputs_config.backend == "xgrammar"
+                and vllm_config.model_config.runner_type == "generate"
+            ):
+                self._get_backend("xgrammar")
+
         self.enable_in_reasoning = (
             self.vllm_config.structured_outputs_config.enable_in_reasoning
         )
