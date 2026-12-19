@@ -954,6 +954,7 @@ def test_pause_or_shutdown_rejects_new_requests(mode, user_pause, kind, rejected
     and a rejected P/D request still reaches the connector as a cleanup marker."""
     core, scheduler = _pausable_engine_core_proc()
     core.shutdown_state = EngineShutdownState.RUNNING
+    core.enable_fault_tolerance = False
     core.reject_new_requests = False
     scheduler.has_request.return_value = kind == "session"
     core.add_request = MagicMock()  # type: ignore[method-assign]
