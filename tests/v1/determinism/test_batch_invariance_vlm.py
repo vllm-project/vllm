@@ -11,6 +11,7 @@ import torch
 from PIL import Image
 from utils import _extract_step_logprobs, skip_unsupported
 
+from tests.utils import large_gpu_mark
 from vllm import LLM, SamplingParams
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.inputs import TextPrompt
@@ -19,6 +20,11 @@ from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
 from vllm.v1.attention.ops.vit_attn_wrappers import vit_flash_attn_wrapper
 
 VLM_TEST_MODEL = os.getenv("VLLM_VLM_TEST_MODEL", "Qwen/Qwen3-VL-2B-Instruct")
+# The default model needs ~6 GiB for weights and peak activations; a custom
+# VLLM_VLM_TEST_MODEL is not skipped.
+skip_if_gpu_too_small_for_vlm = large_gpu_mark(
+    min_gb=10 if VLM_TEST_MODEL == "Qwen/Qwen3-VL-2B-Instruct" else 0
+)
 skip_if_not_vision_fa3 = pytest.mark.skipif(
     not current_platform.is_cuda() or get_flash_attn_version(head_size=64) != 3,
     reason="Requires vision FlashAttention 3 on Hopper",
@@ -165,6 +171,7 @@ def test_vision_aiter_fa_mixed_image_batch_invariance():
 
 
 @skip_unsupported
+@skip_if_gpu_too_small_for_vlm
 @pytest.mark.parametrize("input_type", ["image", "video"])
 @pytest.mark.parametrize(
     "mm_encoder_attn_backend",
@@ -188,6 +195,7 @@ def test_vlm_batch_invariance_bs1_vs_bsN(
 
 
 @skip_unsupported
+@skip_if_gpu_too_small_for_vlm
 def test_vlm_batch_invariance_default_execution(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
     _run_vlm_batch_invariance(
