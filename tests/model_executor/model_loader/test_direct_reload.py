@@ -228,10 +228,12 @@ def _cold_start(weights: dict[str, torch.Tensor]) -> _ToyModel:
     return model
 
 
-def _reload(model: _ToyModel, weights: dict[str, torch.Tensor]) -> None:
+def _reload(
+    model: _ToyModel, weights: dict[str, torch.Tensor], allow_partial=False
+) -> None:
     begin_direct_reload(model)
     model.load_weights(weights.items())
-    finish_direct_reload(model, _MODEL_CONFIG, _DEVICE)
+    finish_direct_reload(model, _MODEL_CONFIG, _DEVICE, allow_partial)
 
 
 def _state(model: torch.nn.Module) -> dict[str, tuple]:
@@ -364,6 +366,18 @@ class TestUnsent:
         assert set(_runs(model).values()) == {1}  # post-load processing not rerun
         _reload(model, _checkpoint())  # a new full update repairs it
         _assert_same(_state(model), before)
+
+    def test_partial_update_keeps_weights_it_leaves_out(self):
+        model = _cold_start(_checkpoint())
+        updated = _checkpoint(1.01)
+        del updated["attn.kv_b.weight"]  # no post-load processing: left as is
+        _reload(model, updated, allow_partial=True)
+        expected = _checkpoint(1.01)
+        expected["attn.kv_b.weight"] = _checkpoint()["attn.kv_b.weight"]
+        _assert_same(_state(model), _state(_cold_start(expected)))
+        model.attn.kv_b.weight.fill_on_reload = True  # zero-filled at begin
+        with pytest.raises(RuntimeError, match=r"did not load 1 .*kv_b\.weight"):
+            _reload(model, updated, allow_partial=True)
 
     def test_first_update_after_dummy_start_sets_what_is_required(self):
         with _DEVICE:
@@ -775,7 +789,7 @@ def _config(**overrides) -> SimpleNamespace:
                 "weight_transfer_config": SimpleNamespace(backend="sharded_rdt"),
                 "lora_config": object(),
             },
-            "sharded_rdt.*LoRA",
+            None,
         ),
         (
             "layerwise",
@@ -788,7 +802,7 @@ def _config(**overrides) -> SimpleNamespace:
                 "weight_transfer_config": SimpleNamespace(backend="sharded_nixl"),
                 "lora_config": object(),
             },
-            "sharded_nixl.*LoRA",
+            None,
         ),
     ],
     ids=[
@@ -824,8 +838,8 @@ _IPC = SimpleNamespace(backend="ipc")
     [
         ({"weight_transfer_config": _IPC}, True),
         ({}, True),
-        ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
-        ({"lora_config": object()}, False),
+        ({"weight_transfer_config": _IPC, "lora_config": object()}, True),
+        ({"lora_config": object()}, True),
     ],
     ids=["updates", "no-weight-transfer-config", "lora-with-updates", "lora"],
 )

@@ -15,6 +15,7 @@ the record and is not checked itself), except tensors owned by another model
 and those preserved by level 2 sleep (`--sleep-preserve-parameter-names`).
 `finish` checks it before rerunning PWAL, which would otherwise reprocess the
 kept runtime bytes of a parameter the update left out.
+`allow_partial_updates` (weight transfer config) checks only `fill_on_reload` ones.
 A parameter flagged `fill_on_reload` must also be delivered whole: `begin`
 zero-fills each such tensor this model owns whole, as its checkpoint-layout
 view (padding the loaders skip or fill, and a load plan skips loader fills);
@@ -100,12 +101,7 @@ def direct_reload_enabled() -> bool:
         config = get_current_vllm_config_or_none()
         if config is None:
             return False
-        reason: str | None
-        if config.lora_config is not None:
-            # a LoRA model's lm_head is not loaded again by every update
-            reason = "LoRA"
-        else:
-            reason = direct_reload_refusal(config)
+        reason = direct_reload_refusal(config)
         if reason:
             _log_layerwise(reason)
             return False
@@ -182,7 +178,9 @@ def mark_loaded(model: torch.nn.Module, name: str) -> None:
         names.add(name)
 
 
-def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) -> None:
+def _check_update_complete(
+    model: torch.nn.Module, model_config: ModelConfig, allow_partial: bool
+) -> None:
     """Raise unless the update loaded every parameter cold start loaded, except
     tensors owned by another model and those level 2 sleep preserves.
     `load_weights` reports parameter names, whatever checkpoint names fed
@@ -211,6 +209,9 @@ def _check_update_complete(model: torch.nn.Module, model_config: ModelConfig) ->
         if params.get(n, n) not in covered
         and not any(fnmatchcase(n, p) for p in preserved)
     )
+    if allow_partial:
+        # `begin` zero-filled these, so even a partial update must resend them
+        missing = [n for n in missing if getattr(params.get(n), "fill_on_reload", 0)]
     if missing:
         raise RuntimeError(
             f"direct reload: the update did not load {len(missing)} parameters "
@@ -400,7 +401,10 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
 
 @torch.no_grad()
 def finish_direct_reload(
-    model: torch.nn.Module, model_config: ModelConfig, device: torch.device
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
+    allow_partial: bool = False,
 ) -> None:
     """Rerun cold-start post-load processing."""
     from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -411,7 +415,7 @@ def finish_direct_reload(
         raise RuntimeError(
             "direct reload: finish without a begin; start a new full update"
         )
-    _check_update_complete(model, model_config)
+    _check_update_complete(model, model_config, allow_partial)
     if device.type != "cpu":
         torch.accelerator.synchronize()  # engines may write on other streams
 
