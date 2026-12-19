@@ -149,6 +149,28 @@ def test_dynamic_per_tensor_fp8_quant_all_zero(dtype: torch.dtype) -> None:
     assert torch.count_nonzero(out.float() * scale) == 0
 
 
+@pytest.mark.parametrize("width", [4, 16])
+@torch.inference_mode()
+def test_static_fp8_quant_subnormal_scale(width: int) -> None:
+    """Exercise scalar and vector groups with zero, overflowing, and finite
+    reciprocals."""
+    scale = torch.tensor(
+        [[0.0, 2.0**-149, 2.0**-128, 2.0**-127, 0.5]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    values = scale.new_tensor([[0.0, 1.0, -1.0, 2.0]]).repeat(1, width // 4)
+    x = (scale.T * values).reshape(1, -1)
+    x[:, :width].zero_()
+    expected = torch.cat(
+        [torch.zeros_like(values), values.repeat(1, scale.numel() - 1)], dim=1
+    )
+    out = torch.empty_like(x, dtype=FP8_DTYPE)
+    torch.ops._C.static_scaled_fp8_quant(out, x, scale, (1, width))
+    assert torch.equal(out.float(), expected)
+    assert torch.count_nonzero(out[:, :width].view(torch.uint8)) == 0
+
+
 # Regression test for a case with large activations where an int32 index cannot
 # represent the number of elements.
 @torch.inference_mode()
