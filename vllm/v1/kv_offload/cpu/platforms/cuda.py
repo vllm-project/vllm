@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -27,16 +28,34 @@ from vllm.v1.kv_offload.cpu.platforms.base import (
 
 logger = init_logger(__name__)
 
-# Triton fast path constants, tuned empirically on H100 (PCIe Gen5):
-#   NUM_SMS         - smallest SM slice within 5% of peak bandwidth at the
-#                     8-32 KB block sizes that matter in practice
+# Triton fast path constants (crossover and occupancy budget are device
+# dependent; the numbers below were measured on H100 PCIe Gen5):
 #   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA; above
-#                     this the C++ cuMemcpyBatchAsync path takes the lead
+#                     this the C++ cuMemcpyBatchAsync path takes the lead.
+#                     Overridable per deployment via
+#                     VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES.
 #   MIN_N           - minimum batch size where Triton's per-launch cost is
 #                     amortized; below this DMA wins
-NUM_SMS = 12
-THRESHOLD_BYTES = 28 * 1024
+# The grid is sized from the device's SM occupancy budget: OCCUPANCY_FRACTION
+# of its resident block slots (SM count x blocks per SM), with 256 threads per
+# program. The copy runs on its own stream and can overlap with compute, so the
+# default leaves most of the device to GEMM; deployments where transfers are
+# the bottleneck can raise it via VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION.
+THRESHOLD_BYTES = envs.VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES
 MIN_N = 16
+NUM_WARPS = 8
+OCCUPANCY_FRACTION = envs.VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION
+
+
+@functools.cache
+def _resolve_num_sms(device_index: int) -> int:
+    """Program count from the current device's SM occupancy budget."""
+    props = torch.cuda.get_device_properties(device_index)
+    num_sms = int(props.multi_processor_count)
+    threads_per_sm = int(props.max_threads_per_multi_processor)
+    blocks_per_sm = max(1, threads_per_sm // (32 * NUM_WARPS))
+    fraction = min(max(OCCUPANCY_FRACTION, 0.0), 1.0)
+    return max(1, int(fraction * num_sms * blocks_per_sm))
 
 
 @triton.jit
@@ -86,12 +105,14 @@ def swap_blocks_batch(
             is_src_access_order_any=is_src_access_order_any,
         )
         return
-    _swap_blocks_kernel[(min(NUM_SMS, n),)](
+    num_sms = _resolve_num_sms(torch.accelerator.current_device_index())
+    _swap_blocks_kernel[(min(num_sms, n),)](
         src_addrs.to("cuda", non_blocking=True),
         dst_addrs.to("cuda", non_blocking=True),
         sizes.to("cuda", non_blocking=True),
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
+        num_warps=NUM_WARPS,
     )
 
 

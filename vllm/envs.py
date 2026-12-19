@@ -352,6 +352,8 @@ if TYPE_CHECKING:
     VLLM_WEIGHT_OFFLOADING_DISABLE_UVA: bool = False
     VLLM_RELOAD_MODE: Literal["auto", "layerwise", "direct"] = "auto"
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
+    VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES: int = 28 * 1024
+    VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION: float = 0.1
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_ENABLE_CUDA_COMPATIBILITY: bool = False
@@ -2461,6 +2463,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rocm 7.14/7.15 when batch copy is optimized; CUDA uncapped). Set >0 to override.
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
+    ),
+    # Max payload bytes per descriptor for the Triton CPU->GPU swap fast path;
+    # above this the C++ cuMemcpyBatchAsync path takes the lead. The crossover
+    # is device dependent, so deployments can override it.
+    "VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES": lambda: int(
+        os.getenv("VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES", str(28 * 1024))
+    ),
+    # Fraction of the device's resident block slots the Triton CPU->GPU swap
+    # grid may occupy. The copy runs on its own stream and can overlap with
+    # compute, so the default 10% leaves most of the device to GEMM; raise it
+    # when the transfers, not compute, are the bottleneck.
+    "VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION": lambda: float(
+        os.getenv("VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION", "0.1")
     ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.
