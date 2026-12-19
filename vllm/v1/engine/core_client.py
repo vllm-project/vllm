@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
-import contextvars
 import queue
 import sys
 import uuid
@@ -10,7 +9,7 @@ import weakref
 from abc import ABC, abstractmethod
 from array import array
 from collections import Counter, defaultdict
-from collections.abc import Awaitable, Callable, Generator, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
@@ -84,42 +83,6 @@ AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 EngineIdentity = bytes
-
-
-class _CoalesceScope:
-    """Marks one `coalesce_add_requests` block. Tasks created in the block keep
-    a copy of its context, so the block switches the marker off when it ends."""
-
-    active = True
-
-
-_coalesce_adds: contextvars.ContextVar[_CoalesceScope | None] = contextvars.ContextVar(
-    "coalesce_adds", default=None
-)
-
-
-@contextlib.contextmanager
-def coalesce_add_requests() -> Generator[None]:
-    """Send the requests that tasks started in this scope add in the same event
-    loop iteration to the engine as one message.
-
-    The engine schedules a step as soon as it has a request. When the inputs of
-    one call are added one message at a time, that step holds only the first of
-    them and the others wait for it to finish."""
-    scope = _CoalesceScope()
-    token = _coalesce_adds.set(scope)
-    try:
-        yield
-    finally:
-        scope.active = False
-        _coalesce_adds.reset(token)
-
-
-@dataclass
-class _PendingAdds:
-    # Each request with the future that its caller waits on.
-    adds: list[tuple[EngineCoreRequest, asyncio.Future[None]]]
-    flush: asyncio.Handle
 
 
 def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
@@ -354,6 +317,12 @@ class EngineCoreClient(ABC):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         raise NotImplementedError
+
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        """Add requests that the engine admits before its next scheduling step
+        where the client supports it; otherwise one by one."""
+        for request in requests:
+            await self.add_request_async(request)
 
     async def profile_async(
         self,
@@ -1279,7 +1248,6 @@ class AsyncMPClient(MPClient):
         self.client_count = client_count
         self.client_index = client_index
         self.outputs_queue = asyncio.Queue[EngineCoreOutputs | Exception]()
-        self._pending_adds: _PendingAdds | None = None
 
         # locally-cached engine status
         self._engine_status: dict[int, dict] = {}
@@ -1446,92 +1414,21 @@ class AsyncMPClient(MPClient):
 
     async def add_request_async(self, request: EngineCoreRequest) -> None:
         request.client_index = self.client_index
-        request = _with_packed_prompt(request)
-        if (scope := _coalesce_adds.get()) is not None and scope.active:
-            sent = self._add_coalesced(request)
-            try:
-                await sent
-            except asyncio.CancelledError:
-                if not sent.cancelled() and sent.exception() is None:
-                    # Cancelled after the send: nothing will read the outputs
-                    # of the request.
-                    self._abort_unread_adds([request.request_id])
-                raise
-        else:
-            await self._send_input(EngineCoreRequestType.ADD, request)
+        await self._send_input(EngineCoreRequestType.ADD, _with_packed_prompt(request))
         self._ensure_output_queue_task()
 
-    def _add_coalesced(self, request: EngineCoreRequest) -> asyncio.Future[None]:
-        pending = self._pending_adds
-        loop = asyncio.get_running_loop()
-        if pending is None:
-            # The flush runs after the tasks that are already ready to add
-            # their request.
-            pending = self._pending_adds = _PendingAdds(
-                [], loop.call_soon(self._send_pending_adds)
-            )
-        sent = loop.create_future()
-        pending.adds.append((request, sent))
-        return sent
-
-    def _send_pending_adds(self) -> None:
-        pending, self._pending_adds = self._pending_adds, None
-        if pending is None:
+    async def add_requests_async(self, requests: list[EngineCoreRequest]) -> None:
+        if len(requests) <= 1:
+            await super().add_requests_async(requests)
             return
-        pending.flush.cancel()
-        # A caller that was cancelled before the send does not add its request.
-        adds = [(request, sent) for request, sent in pending.adds if not sent.done()]
-        if adds:
-            self._send_adds(adds)
-
-    def _send_adds(
-        self, adds: list[tuple[EngineCoreRequest, asyncio.Future[None]]]
-    ) -> None:
-        def on_sent(send: asyncio.Future[Any]) -> None:
-            exc = None if send.cancelled() else send.exception()
-            unread = []
-            for request, sent in adds:
-                if sent.done():
-                    # The caller was cancelled during the send.
-                    unread.append(request.request_id)
-                elif send.cancelled():
-                    sent.cancel()
-                elif exc is not None:
-                    sent.set_exception(exc)
-                else:
-                    sent.set_result(None)
-            if unread and not send.cancelled() and exc is None:
-                self._abort_unread_adds(unread)
-
-        try:
-            if len(adds) == 1:
-                send = self._send_input(EngineCoreRequestType.ADD, adds[0][0])
-            else:
-                send = self._send_input(
-                    EngineCoreRequestType.ADD_BATCH, [request for request, _ in adds]
-                )
-        except Exception as e:
-            if len(adds) == 1:
-                adds[0][1].set_exception(e)
-                return
-            # Nothing was sent. The adds may come from unrelated calls, so
-            # send them one by one: only the request that cannot be sent fails.
-            for add in adds:
-                self._send_adds([add])
-            return
-        asyncio.ensure_future(send).add_done_callback(on_sent)
-
-    def _abort_unread_adds(self, request_ids: list[str]) -> None:
-        with contextlib.suppress(Exception):
-            send = self._send_input(EngineCoreRequestType.ABORT, request_ids)
-            asyncio.ensure_future(send).add_done_callback(
-                lambda send: send.cancelled() or send.exception()
-            )
+        for request in requests:
+            request.client_index = self.client_index
+        batch = [_with_packed_prompt(request) for request in requests]
+        await self._send_input(EngineCoreRequestType.ADD_BATCH, batch)
+        self._ensure_output_queue_task()
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         if request_ids and not self.resources.engine_dead:
-            # An abort must not reach the engine before the request it is for.
-            self._send_pending_adds()
             await self._send_input(EngineCoreRequestType.ABORT, request_ids)
 
     async def pause_scheduler_async(
@@ -1876,6 +1773,9 @@ class DPAsyncMPClient(AsyncMPClient):
         await self._send_input(EngineCoreRequestType.ADD, request, chosen_engine)
 
         self._ensure_output_queue_task()
+
+    # Each request may go to a different engine.
+    add_requests_async = EngineCoreClient.add_requests_async
 
     def get_core_engine_for_request(self, request: EngineCoreRequest):
         return self.core_engine

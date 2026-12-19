@@ -13,7 +13,7 @@ from fastapi.responses import Response
 
 from vllm import PoolingRequestOutput, envs
 from vllm.config import VllmConfig
-from vllm.engine.protocol import EngineClient
+from vllm.engine.protocol import EncodeInput, EngineClient
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.engine.types import AnyRequest
@@ -27,7 +27,6 @@ from vllm.renderers.chat_utils.item_tracker import (
     use_media_request_budgets,
 )
 from vllm.utils.async_utils import make_async, merge_async_iterators
-from vllm.v1.engine.core_client import coalesce_add_requests
 
 from ...serve.engine.protocol import ErrorResponse
 from ..pooling.protocol import IOProcessorRequest
@@ -81,13 +80,7 @@ class PoolingBaseServing(ABC, BaseServing):
         await self._preprocess_request(io_processor, ctx)
         generators = await self._prepare_generators(ctx)
         ctx.result_generator = merge_async_iterators(*generators)
-        if len(generators) > 1:
-            # The inputs of one call reach the engine together, so that it can
-            # run them in one step.
-            with coalesce_add_requests():
-                await self._collect_batch(ctx)
-        else:
-            await self._collect_batch(ctx)
+        await self._collect_batch(ctx)
         return await self._postprocessing_async(io_processor, ctx)
 
     @abstractmethod
@@ -198,7 +191,7 @@ class PoolingBaseServing(ABC, BaseServing):
         if ctx.engine_inputs is None:
             raise ValueError("Engine inputs not available")
 
-        generators: list[AsyncGenerator[PoolingRequestOutput, None]] = []
+        inputs: list[EncodeInput] = []
 
         trace_headers = (
             None
@@ -224,18 +217,30 @@ class PoolingBaseServing(ABC, BaseServing):
                 lora_request=ctx.lora_request,
             )
 
-            generator = self.engine_client.encode(
-                request_id=prompt_request_id,
-                prompt=engine_input["prompts"],
-                pooling_params=engine_input["params"],
-                lora_request=engine_input["lora_requests"],
-                priority=engine_input["priorities"],
-                trace_headers=trace_headers,
+            inputs.append(
+                EncodeInput(
+                    prompt=engine_input["prompts"],
+                    pooling_params=engine_input["params"],
+                    request_id=prompt_request_id,
+                    lora_request=engine_input["lora_requests"],
+                    priority=engine_input["priorities"],
+                )
             )
 
-            generators.append(generator)
-
-        return generators
+        if len(inputs) > 1:
+            # One engine message for all inputs.
+            return await self.engine_client.encode_batch(inputs, trace_headers)
+        return [
+            self.engine_client.encode(
+                request_id=x.request_id,
+                prompt=x.prompt,
+                pooling_params=x.pooling_params,
+                lora_request=x.lora_request,
+                priority=x.priority,
+                trace_headers=trace_headers,
+            )
+            for x in inputs
+        ]
 
     async def _collect_batch(
         self,

@@ -2433,6 +2433,10 @@ class EngineCoreProc(EngineCore):
                                 self._handle_request_validation_error(req, e)
                             except Exception:
                                 self._handle_request_preproc_error(req)
+                        # A failed member is reported now, before the others
+                        # are admitted; nothing is queued if all failed.
+                        if not request:
+                            continue
                     elif request_type == EngineCoreRequestType.UTILITY:
                         request = generic_decoder.decode(data_frames)
                         client_idx, call_id, method, args = request
