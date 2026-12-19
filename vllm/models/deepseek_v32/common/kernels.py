@@ -125,6 +125,7 @@ def _fused_norm_rope_kernel(
     # Q RMS norm
     q_c_ptr,
     q_c_stride,
+    q_num_tokens,
     q_rms_norm_w_ptr,
     q_rms_eps,
     q_c_out_ptr,
@@ -224,6 +225,9 @@ def _fused_norm_rope_kernel(
         return
 
     if pid == 2:
+        # SP keeps Q local while the gathered K rows fill the complete cache.
+        if tok_idx >= q_num_tokens:
+            return
         # Q RMS norm. Runs for every row: under DCP a negative slot only
         # means another rank owns this token's KV slot, but the query is
         # still needed on every rank (queries are not sharded), so the
@@ -648,7 +652,9 @@ def fused_norm_rope(
         mla_k_scale = _dummy((1,), torch.float32, device)
 
     if q_c_out is None:
-        q_c_out = torch.empty_like(q_c)
+        # empty_like's default would keep a one-token column slice's row stride;
+        # the low-latency GEMM tables behind q_b_proj and wq_b only take packed rows.
+        q_c_out = torch.empty_like(q_c, memory_format=torch.contiguous_format)
     kv_c_out_stride = 0
     k_pe_out_stride = 0
     index_k_out_stride = 0
@@ -670,6 +676,7 @@ def fused_norm_rope(
         # Q RMS norm
         q_c,
         q_c.stride(0),
+        q_c.shape[0],
         q_rms_norm_w,
         q_rms_eps,
         q_c_out,
@@ -984,11 +991,11 @@ def fused_q(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse the MQA-query and indexer-query RoPE/quantization.
 
-    Returns ``(index_q_fp8, index_weights_out, mqa_q)``. When ``quantize_mqa``
-    is True (FlashInfer sparse, fp8 query) ``mqa_q`` is a single fp8 tensor
-    packing ``[ql_nope; q_pe]``. When False (FlashMLA sparse, bf16 query) it is
-    the RoPE'd ``q_pe`` in bf16; the caller pairs it with ``ql_nope`` as the
-    ``(ql_nope, q_pe)`` tuple the backend expects.
+    Returns `(index_q_fp8, index_weights_out, mqa_q)`. When `quantize_mqa`
+    is True (FlashInfer sparse, fp8 query) `mqa_q` is a single fp8 tensor
+    packing `[ql_nope; q_pe]`. When False (FlashMLA sparse, bf16 query) it is
+    the RoPE'd `q_pe` in bf16; the caller pairs it with `ql_nope` as the
+    `(ql_nope, q_pe)` tuple the backend expects.
     """
     assert positions.ndim == 1
     assert positions.dtype == torch.int64
@@ -1126,66 +1133,3 @@ def fused_q(
         num_warps=1,
     )
     return index_q_fp8, index_weights_out, mqa_q
-
-
-@triton.jit
-def _fused_eh_norm_kernel(
-    pos_ptr,
-    embeds_ptr,
-    embeds_stride,
-    prev_ptr,
-    prev_stride,
-    enorm_w_ptr,
-    hnorm_w_ptr,
-    eps,
-    out_ptr,
-    out_stride,
-    H: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """MTP input fusion: zero embeds at position 0, RMSNorm(embeds) with enorm
-    and RMSNorm(prev_hidden) with hnorm, written side-by-side into ``out``
-    ([N, 2H]) ready for the eh_proj GEMM. Replaces where + 2x RMSNorm + cat."""
-    tok = tl.program_id(0)
-    off = tl.arange(0, BLOCK)
-    mask = off < H
-
-    pos = tl.load(pos_ptr + tok)
-    e = tl.load(embeds_ptr + tok * embeds_stride + off, mask=mask, other=0.0)
-    e = tl.where(pos == 0, 0.0, e.to(tl.float32))
-    ew = tl.load(enorm_w_ptr + off, mask=mask)
-    e_normed = _rms_norm(e, ew, eps, H)
-    tl.store(out_ptr + tok * out_stride + off, e_normed, mask=mask)
-
-    p = tl.load(prev_ptr + tok * prev_stride + off, mask=mask, other=0.0)
-    hw = tl.load(hnorm_w_ptr + off, mask=mask)
-    p_normed = _rms_norm(p, hw, eps, H)
-    tl.store(out_ptr + tok * out_stride + H + off, p_normed, mask=mask)
-
-
-def fused_eh_norm(
-    positions: torch.Tensor,
-    inputs_embeds: torch.Tensor,
-    previous_hidden: torch.Tensor,
-    enorm_w: torch.Tensor,
-    hnorm_w: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    """Returns cat([enorm(masked embeds), hnorm(prev_hidden)]) -> [N, 2H]."""
-    n, h = inputs_embeds.shape
-    out = torch.empty(n, 2 * h, dtype=inputs_embeds.dtype, device=inputs_embeds.device)
-    _fused_eh_norm_kernel[(n,)](
-        positions,
-        inputs_embeds,
-        inputs_embeds.stride(0),
-        previous_hidden,
-        previous_hidden.stride(0),
-        enorm_w,
-        hnorm_w,
-        eps,
-        out,
-        out.stride(0),
-        h,
-        triton.next_power_of_2(h),
-    )
-    return out

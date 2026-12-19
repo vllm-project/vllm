@@ -26,7 +26,7 @@ from transformers.models.llava_next.modeling_llava_next import (
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed.parallel_state import get_pp_group
-from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -56,11 +56,9 @@ from vllm.model_executor.models.utils import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from .blip2 import Blip2QFormerModel
-
-logger = init_logger(__name__)
-
 
 # ---------------------------------------------------------------------------
 # Downsampler modules (translated from HF downsampling.py)
@@ -283,10 +281,11 @@ class Granite4VisionLLMModel(GraniteModel):
 
         if not get_pp_group().is_last_rank:
             # Forward hidden_states and any deepstack features for later ranks.
+            # The first rank reuses these buffers for the next batch.
             it = {"hidden_states": hidden_states}
             if deepstack_input_embeds is not None:
                 remaining = {
-                    k: v
+                    k: v.clone()
                     for k, v in deepstack_input_embeds.tensors.items()
                     if int(k.split("_")[1]) >= self.end_layer
                 }
@@ -331,9 +330,12 @@ class Granite4VisionLLMForCausalLM(GraniteForCausalLM):
         self, batch_size: int, dtype: torch.dtype, device: torch.device
     ) -> IntermediateTensors:
         tensors = super().make_empty_intermediate_tensors(batch_size, dtype, device)
-        # Include deepstack buffers so non-first PP ranks receive them.
+        # Include the deepstack buffers this PP rank receives: the previous rank
+        # forwards only the features of layers from this rank's first layer on.
         # _ds_layer_indices is set directly on this instance by the outer model.
         for llm_layer in getattr(self, "_ds_layer_indices", []):
+            if llm_layer < self.model.start_layer:
+                continue
             tensors.tensors[f"ds_{llm_layer}"] = torch.zeros(
                 (batch_size, self.config.hidden_size), dtype=dtype, device=device
             )
@@ -437,6 +439,8 @@ class Granite4VisionForConditionalGeneration(
     Both modes expect a LM-only adapter (no modules_to_save).
     """
 
+    supports_mm_device_do_normalize = True
+
     # LoRA class attributes (matches GraniteForCausalLM)
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -482,6 +486,9 @@ class Granite4VisionForConditionalGeneration(
 
         # ----- Vision tower + projectors (marked as tower) -----
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             # Do NOT use init_vision_tower_for_llava here — it truncates the
             # encoder to vision_feature_layer depth. Deepstack needs ALL hidden
             # states (deepstack_layer_map uses negative indices into the full
@@ -585,7 +592,7 @@ class Granite4VisionForConditionalGeneration(
         vt = self.vision_tower
         vm = vt.vision_model if hasattr(vt, "vision_model") else vt
 
-        hidden_states = vm.embeddings(pixel_values)
+        hidden_states = vm.embeddings(self.input_norm(pixel_values, vt.dtype))
         all_hidden_states = vm.encoder(
             inputs_embeds=hidden_states,
             return_all_hidden_states=True,
@@ -660,7 +667,7 @@ class Granite4VisionForConditionalGeneration(
 
     def _get_all_layer_features(
         self,
-        pixel_values: torch.Tensor,
+        pixel_values: torch.Tensor | list[torch.Tensor],
         image_sizes: torch.Tensor,
     ) -> tuple[list[int], list[torch.Tensor]]:
         """Extract deepstack + spatial features for all levels.
@@ -686,7 +693,8 @@ class Granite4VisionForConditionalGeneration(
             for imsize in image_sizes
         ]
 
-        if pixel_values.dim() == 5:
+        # Strip per-image padding tiles for both batched and list layouts.
+        if isinstance(pixel_values, list) or pixel_values.dim() == 5:
             pixel_values = torch.cat(
                 [pv[:np_] for pv, np_ in zip(pixel_values, image_num_patches)],
                 dim=0,
@@ -775,9 +783,6 @@ class Granite4VisionForConditionalGeneration(
         pixel_values = image_input["pixel_values"]
         image_sizes = image_input.get("image_sizes")
 
-        if isinstance(pixel_values, list):
-            pixel_values = torch.cat(pixel_values, dim=0)
-
         llm_layer_indices, per_image_packed = self._get_all_layer_features(
             pixel_values, image_sizes
         )
@@ -803,8 +808,14 @@ class Granite4VisionForConditionalGeneration(
         multimodal_embeddings contains packed tensors from embed_multimodal():
         shape (num_tokens_i, lm_hidden_size * num_levels). We split on dim=-1
         to get per-level features, build batch-sized buffers (zero at text
-        positions), and store in self._ds_features for forward().
+        positions), and store in self._ds_buffers for forward().
         """
+        # Reset the previous batch's scratch outside CUDA graph replay.
+        if self._ds_num_tokens:
+            for buf in self._ds_buffers:
+                buf[: self._ds_num_tokens].zero_()
+            self._ds_num_tokens = 0
+
         lm_inner = self.language_model.model
 
         has_vision = (
@@ -815,15 +826,17 @@ class Granite4VisionForConditionalGeneration(
         )
 
         if not has_vision:
-            self._ds_num_tokens = 0
             embeds = lm_inner.embed_input_ids(input_ids)
             return embeds * lm_inner.config.embedding_multiplier
 
         # 1. Text embeddings
         text_embeds = lm_inner.embed_input_ids(input_ids)
 
-        # 2. Zero image positions (matches HF masked_fill(vision_mask, 0.0))
-        text_embeds[is_multimodal] = 0.0
+        # 2. Zero image positions (matches HF masked_fill(vision_mask, 0.0)).
+        #    masked_fill_ with the mask on device avoids a GPU<->CPU sync.
+        assert is_multimodal is not None
+        mm_mask = is_multimodal.to(text_embeds.device, non_blocking=True)
+        text_embeds.masked_fill_(mm_mask.unsqueeze(-1), 0.0)
 
         # 3. Apply embedding_multiplier
         inputs_embeds = text_embeds * lm_inner.config.embedding_multiplier
@@ -848,12 +861,11 @@ class Granite4VisionForConditionalGeneration(
                 for b in self._ds_buffers
             ]
 
+        self._ds_num_tokens = N
         for level_idx in range(len(self._ds_layer_indices)):
             target = self._ds_buffers[level_idx][:N]
-            target.zero_()
             target[is_multimodal] = level_features[level_idx]
 
-        self._ds_num_tokens = N
         return inputs_embeds
 
     # ----- Forward -----
@@ -878,36 +890,24 @@ class Granite4VisionForConditionalGeneration(
             and get_pp_group().is_first_rank
             and self._ds_layer_indices
         ):
-            n = inputs_embeds.size(0)
+            start = dbo_current_ubatch_token_offset()
+            end = start + inputs_embeds.size(0)
             ds: IntermediateTensors | None = IntermediateTensors(
                 {
-                    f"ds_{llm_layer}": self._ds_buffers[lvl][:n]
+                    f"ds_{llm_layer}": self._ds_buffers[lvl][start:end]
                     for lvl, llm_layer in enumerate(self._ds_layer_indices)
                 }
             )
         else:
             ds = None
 
-        hidden_states = self.language_model.model(
+        return self.language_model.model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
             deepstack_input_embeds=ds,
         )
-
-        # Clear buffers after use so stale features don't leak into the next request.
-        if (
-            inputs_embeds is not None
-            and get_pp_group().is_first_rank
-            and self._ds_num_tokens > 0
-        ):
-            n = self._ds_num_tokens
-            for buf in self._ds_buffers:
-                buf[:n].zero_()
-            self._ds_num_tokens = 0
-
-        return hidden_states
 
     def compute_logits(
         self,

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use fs_err as fs;
 use indicatif::{ProgressBar, ProgressStyle};
 use thiserror_ext::AsReport as _;
 use tokio::sync::Semaphore;
@@ -13,7 +14,9 @@ use crate::backends::{RequestFuncInput, RequestFuncOutput, get_backend};
 use crate::cli::{BackendKind, DatasetName, LoraAssignment};
 use crate::config::BenchConfig;
 use crate::error::{BenchError, Result};
-use crate::metrics::calculator::{calculate_embedding_metrics, calculate_metrics};
+use crate::metrics::calculator::{
+    attach_client_queue_metrics, calculate_embedding_metrics, calculate_metrics,
+};
 use crate::metrics::steady_state;
 use crate::output::console::print_results;
 use crate::output::json::{append_result, build_result_json, compute_result_filename, save_result};
@@ -96,6 +99,8 @@ pub(crate) struct SpecDecodeMetrics {
     num_draft_tokens: u64,
     num_accepted_tokens: u64,
     accepted_per_pos: HashMap<u64, u64>,
+    num_verified_tokens: u64,
+    draft_per_pos: HashMap<u64, u64>,
 }
 
 /// Computed speculative decoding statistics (delta between before/after benchmark).
@@ -104,6 +109,7 @@ pub struct SpecDecodeStats {
     pub num_drafts: u64,
     pub draft_tokens: u64,
     pub accepted_tokens: u64,
+    pub verified_tokens: u64,
     pub acceptance_rate: f64,
     pub acceptance_length: f64,
     pub per_position_acceptance_rates: Vec<f64>,
@@ -153,6 +159,8 @@ pub(crate) fn parse_spec_decode_metrics(text: &str) -> Option<SpecDecodeMetrics>
     let mut num_draft_tokens: u64 = 0;
     let mut num_accepted_tokens: u64 = 0;
     let mut accepted_per_pos: HashMap<u64, u64> = HashMap::new();
+    let mut draft_per_pos: HashMap<u64, u64> = HashMap::new();
+    let mut num_verified_tokens: u64 = 0;
     let mut found_spec_decode = false;
 
     for line in text.lines() {
@@ -174,22 +182,32 @@ pub(crate) fn parse_spec_decode_metrics(text: &str) -> Option<SpecDecodeMetrics>
             None => continue,
         };
 
-        if metric_name.contains("num_drafts") {
-            num_drafts += val;
-        } else if metric_name.contains("num_draft_tokens") {
-            num_draft_tokens += val;
-        } else if metric_name.contains("num_accepted_tokens_per_pos") {
+        // Per-position counters first: their names extend the totals' names.
+        let per_pos = if metric_name.contains("num_accepted_tokens_per_pos") {
+            Some(&mut accepted_per_pos)
+        } else if metric_name.contains("num_draft_tokens_per_pos") {
+            Some(&mut draft_per_pos)
+        } else {
+            None
+        };
+        if let Some(per_pos) = per_pos {
             // Parse position label: position="N"
             if let Some(start) = line.find("position=\"") {
                 let start = start + "position=\"".len();
                 if let Some(end) = line[start..].find('"')
                     && let Ok(pos) = line[start..start + end].parse::<u64>()
                 {
-                    *accepted_per_pos.entry(pos).or_insert(0) += val;
+                    *per_pos.entry(pos).or_insert(0) += val;
                 }
             }
+        } else if metric_name.contains("num_drafts") {
+            num_drafts += val;
+        } else if metric_name.contains("num_draft_tokens") {
+            num_draft_tokens += val;
         } else if metric_name.contains("num_accepted_tokens") {
             num_accepted_tokens += val;
+        } else if metric_name.contains("num_verified_tokens_total") {
+            num_verified_tokens += val;
         }
     }
 
@@ -202,6 +220,8 @@ pub(crate) fn parse_spec_decode_metrics(text: &str) -> Option<SpecDecodeMetrics>
         num_draft_tokens,
         num_accepted_tokens,
         accepted_per_pos,
+        num_verified_tokens,
+        draft_per_pos,
     })
 }
 
@@ -213,6 +233,7 @@ pub(crate) fn compute_spec_decode_stats(
     let delta_drafts = after.num_drafts.saturating_sub(before.num_drafts);
     let delta_draft_tokens = after.num_draft_tokens.saturating_sub(before.num_draft_tokens);
     let delta_accepted = after.num_accepted_tokens.saturating_sub(before.num_accepted_tokens);
+    let delta_verified = after.num_verified_tokens.saturating_sub(before.num_verified_tokens);
 
     if delta_draft_tokens == 0 {
         return None;
@@ -234,7 +255,15 @@ pub(crate) fn compute_spec_decode_stats(
             let before_val = before.accepted_per_pos.get(&pos).copied().unwrap_or(0);
             let after_val = after.accepted_per_pos.get(&pos).copied().unwrap_or(before_val);
             let delta_pos = after_val.saturating_sub(before_val);
-            per_pos_rates.push(delta_pos as f64 / delta_drafts as f64);
+            // Over the drafts that reached this position.
+            let after_drafted = after.draft_per_pos.get(&pos).copied().unwrap_or(0);
+            let before_drafted = before.draft_per_pos.get(&pos).copied().unwrap_or(0);
+            let drafted = after_drafted.saturating_sub(before_drafted);
+            per_pos_rates.push(if drafted > 0 {
+                delta_pos as f64 / drafted as f64
+            } else {
+                f64::NAN
+            });
         }
     }
 
@@ -249,6 +278,7 @@ pub(crate) fn compute_spec_decode_stats(
         num_drafts: delta_drafts,
         draft_tokens: delta_draft_tokens,
         accepted_tokens: delta_accepted,
+        verified_tokens: delta_verified,
         acceptance_rate,
         acceptance_length,
         per_position_acceptance_rates: per_pos_rates,
@@ -461,6 +491,7 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
                 &config.random_mm_limit,
                 &config.random_mm_buckets,
                 config.enable_multimodal_chat,
+                config.random_mm_image_share,
             )?
         }
         DatasetName::ShareGpt => {
@@ -512,6 +543,7 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
                 config.no_oversample,
                 config.disable_shuffle,
                 config.speed_bench_max_input_len,
+                config.prompt_token_ids,
             )?
         }
         DatasetName::Hf => {
@@ -930,6 +962,8 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
     let semaphore = config.max_concurrency.map(|mc| Arc::new(Semaphore::new(mc)));
 
     let benchmark_start = Instant::now();
+    // Wall-clock anchor for `rps_change_events` timestamps.
+    let benchmark_start_local = chrono::Local::now();
 
     // Arc-wrap shared data to avoid cloning per request
     let shared_api_url = Arc::new(config.api_url.clone());
@@ -984,6 +1018,8 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
                     tokio::time::sleep(target - now).await;
                 }
 
+                let arrival = Instant::now();
+
                 // Acquire semaphore permit
                 let _permit = if let Some(ref s) = sem {
                     Some(s.acquire().await.unwrap())
@@ -1015,63 +1051,33 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
                     prompt_list,
                 };
 
-                // Send request, retry on connection errors
-                let max_retries = 3;
-                let mut output = None;
-
-                for attempt in 0..=max_retries {
-                    // Capture monotonic start time right before sending,
-                    // relative to benchmark_start. Python uses perf_counter()
-                    // for both start_time and ttft/itl, keeping them on the
-                    // same clock. We do the same with Instant.
-                    let request_instant = Instant::now();
-                    let result = backend.send_request(&input, &client).await;
-
-                    match result {
-                        Ok(mut o) => {
-                            // Override SystemTime-based start_time with monotonic offset
-                            o.start_time =
-                                request_instant.duration_since(bench_start).as_secs_f64();
-
-                            // Retry on connection-level failures reported as !success
-                            if !o.success && attempt < max_retries && is_connection_error(&o.error)
-                            {
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    500 * (attempt as u64 + 1),
-                                ))
-                                .await;
-                                continue;
-                            }
-                            output = Some(o);
-                            break;
-                        }
-                        Err(e) => {
-                            if attempt < max_retries {
-                                tokio::time::sleep(std::time::Duration::from_millis(
-                                    500 * (attempt as u64 + 1),
-                                ))
-                                .await;
-                                continue;
-                            }
-                            output = Some(RequestFuncOutput {
-                                success: false,
-                                error: e.to_string(),
-                                prompt_len: input.prompt_len,
-                                start_time: request_instant
-                                    .duration_since(bench_start)
-                                    .as_secs_f64(),
-                                ..Default::default()
-                            });
-                            break;
-                        }
+                // Capture monotonic start time right before sending,
+                // relative to benchmark_start. Python uses perf_counter()
+                // for both start_time and ttft/itl, keeping them on the
+                // same clock. We do the same with Instant.
+                let request_instant = Instant::now();
+                let mut output = match backend.send_request(&input, &client).await {
+                    Ok(mut output) => {
+                        // Override SystemTime-based start_time with monotonic offset
+                        output.start_time =
+                            request_instant.duration_since(bench_start).as_secs_f64();
+                        output
                     }
-                }
+                    Err(error) => RequestFuncOutput {
+                        success: false,
+                        error: format!("{}", error.as_report()),
+                        prompt_len: input.prompt_len,
+                        start_time: request_instant.duration_since(bench_start).as_secs_f64(),
+                        ..Default::default()
+                    },
+                };
 
                 if let Some(pb) = pb {
                     pb.inc(1);
                 }
 
-                output.unwrap()
+                output.client_queue_time = request_instant.duration_since(arrival).as_secs_f64();
+                output
             }),
         ));
     }
@@ -1126,6 +1132,14 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
         )
     };
 
+    attach_client_queue_metrics(
+        &mut metrics,
+        &outputs,
+        config.max_concurrency,
+        config.request_rate,
+        &config.selected_percentiles,
+    );
+
     // Attach steady-state metrics when the closed-loop scope gate passes.
     // Trace replay is open-loop: an in-flight plateau there reflects a burst
     // in the trace, not a saturated server, so it is out of scope.
@@ -1178,26 +1192,41 @@ pub async fn run_benchmark(config: &BenchConfig) -> Result<serde_json::Value> {
     }
 
     // Build result JSON
-    let date_iso = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let dt_filename = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let result_json = build_result_json(
+    let current_dt = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let mut result_json = build_result_json(
         config,
+        &model_id,
         &metrics,
         &actual_output_lens,
         &outputs,
         benchmark_duration,
-        &date_iso,
+        &current_dt,
         spec_decode_stats.as_ref(),
     );
+    if let Some(ramp_up) = &config.ramp_up {
+        // Same shape as Python: local time, ISO 8601 with microseconds.
+        let events: Vec<serde_json::Value> = schedule
+            .rps_change_offsets(ramp_up.start_rps)
+            .into_iter()
+            .map(|(rps, delay)| {
+                let at =
+                    benchmark_start_local + chrono::Duration::microseconds((delay * 1e6) as i64);
+                serde_json::json!({
+                    "rps": rps,
+                    "timestamp": at.format("%Y-%m-%dT%H:%M:%S%.6f").to_string(),
+                })
+            })
+            .collect();
+        result_json["rps_change_events"] = events.into();
+    }
 
     // Save if requested
     if config.save_result || config.append_result {
-        let model_for_filename = config.model.as_deref().unwrap_or(&model_id);
-        let file_name = compute_result_filename(config, model_for_filename, &dt_filename);
+        let file_name = compute_result_filename(config, &model_id, &current_dt);
 
         // Create result directory if needed
         if let Some(ref dir) = config.result_dir {
-            std::fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir)?;
         }
 
         if config.append_result {
@@ -1823,21 +1852,6 @@ async fn server_detokenize(
     unreachable!()
 }
 
-/// Check if an error message indicates a transient connection error worth retrying.
-fn is_connection_error(error: &str) -> bool {
-    let patterns = [
-        "connection reset",
-        "Connection reset",
-        "connection error",
-        "broken pipe",
-        "connect error",
-        "timed out",
-        "connection refused",
-        "Connection refused",
-    ];
-    patterns.iter().any(|p| error.contains(p))
-}
-
 // --- Tokenizer verification cache ---
 
 /// Build a cache key from base_url + model_id.
@@ -1936,7 +1950,140 @@ async fn sample_verify_prompts(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use clap::Parser;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
+    use crate::cli::BenchServeArgs;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        args: BenchServeArgs,
+    }
+
+    async fn read_request_path(stream: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        let (header_end, content_length) = loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "connection closed before request headers");
+            request.extend_from_slice(&buffer[..read]);
+
+            let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]);
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(str::trim)
+                        .map(str::parse::<usize>)
+                })
+                .transpose()
+                .unwrap()
+                .unwrap_or(0);
+            break (header_end + 4, content_length);
+        };
+
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "connection closed before request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+
+        String::from_utf8_lossy(&request).split_whitespace().nth(1).unwrap().to_string()
+    }
+
+    #[allow(
+        deprecated,
+        reason = "zero linger deterministically resets the regression-test connection"
+    )]
+    async fn spawn_connection_reset_server()
+    -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let workload_requests = Arc::new(AtomicUsize::new(0));
+        let request_count = workload_requests.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let path = read_request_path(&mut stream).await;
+                if path != "/v1/completions" {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\
+                              connection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
+
+                let attempt = request_count.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    stream.set_linger(Some(std::time::Duration::ZERO)).unwrap();
+                    continue;
+                }
+
+                let body = concat!(
+                    "data: {\"choices\":[{\"text\":\"ok\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1,\"prompt_tokens\":1}}\n\n",
+                    "data: [DONE]\n\n",
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        (format!("http://{addr}"), workload_requests, server)
+    }
+
+    #[tokio::test]
+    async fn test_measured_request_does_not_retry_connection_failure() {
+        let (base_url, workload_requests, server) = spawn_connection_reset_server().await;
+        let dataset_path = crate::datasets::test_support::write_temp_jsonl(
+            "measured-request-no-retry",
+            r#"{"prompt":"hello","output_tokens":1}"#,
+        );
+        let cli = TestCli::parse_from([
+            "vllm-bench",
+            "--backend",
+            "openai",
+            "--base-url",
+            &base_url,
+            "--model",
+            "test-model",
+            "--tokenizer",
+            "gpt2",
+            "--dataset-name",
+            "custom",
+            "--dataset-path",
+            &dataset_path,
+            "--custom-output-len",
+            "-1",
+            "--num-prompts",
+            "1",
+            "--disable-tqdm",
+        ]);
+        let config = BenchConfig::from_args(&cli.args).unwrap();
+
+        let result = run_benchmark(&config).await.unwrap();
+        server.abort();
+
+        assert_eq!(workload_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(result["completed"], 0);
+        assert_eq!(result["failed"], 1);
+    }
 
     #[test]
     fn test_parse_num_requests_running_sums_dp_engines() {
@@ -1987,6 +2134,9 @@ vllm:num_requests_running{engine=\"1\"} 16
             num_draft_tokens: draft_tokens,
             num_accepted_tokens: accepted_tokens,
             accepted_per_pos: per_pos.iter().copied().collect(),
+            num_verified_tokens: 0,
+            // fixed-length drafts: every draft reaches every position
+            draft_per_pos: per_pos.iter().map(|&(pos, _)| (pos, drafts)).collect(),
         }
     }
 
@@ -2000,13 +2150,19 @@ vllm:spec_decode_num_draft_tokens_total{model_name=\"m\",engine=\"0\"} 700.0
 vllm:spec_decode_num_accepted_tokens_total{model_name=\"m\",engine=\"0\"} 300.0
 vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"0\",engine=\"0\"} 80.0
 vllm:spec_decode_num_accepted_tokens_per_pos_total{position=\"1\",engine=\"0\"} 40.0
+vllm:spec_decode_num_verified_tokens_total{model_name=\"m\",engine=\"0\"} 500.0
+vllm:spec_decode_num_verified_tokens_per_pos_total{position=\"0\",engine=\"0\"} 150.0
+vllm:spec_decode_num_draft_tokens_per_pos_total{position=\"0\",engine=\"0\"} 150.0
+vllm:spec_decode_num_draft_tokens_per_pos_total{position=\"1\",engine=\"0\"} 120.0
 vllm:num_requests_running{model_name=\"m\"} 0
 ";
         let m = parse_spec_decode_metrics(text).unwrap();
         assert_eq!(m.num_drafts, 150);
         assert_eq!(m.num_draft_tokens, 700);
         assert_eq!(m.num_accepted_tokens, 300);
+        assert_eq!(m.num_verified_tokens, 500);
         assert_eq!(m.accepted_per_pos, [(0, 80), (1, 40)].into_iter().collect());
+        assert_eq!(m.draft_per_pos, [(0, 150), (1, 120)].into_iter().collect());
     }
 
     #[test]
@@ -2038,20 +2194,48 @@ vllm:prefix_cache_queries_total{model_name=\"m\"} 0
 
     #[test]
     fn test_compute_spec_decode_stats_basic() {
-        let before = make_metrics(100, 300, 200, &[(0, 90), (1, 70), (2, 50)]);
-        let after = make_metrics(200, 600, 440, &[(0, 180), (1, 150), (2, 120)]);
+        let before = SpecDecodeMetrics {
+            num_verified_tokens: 250,
+            ..make_metrics(100, 300, 200, &[(0, 90), (1, 70), (2, 50)])
+        };
+        let after = SpecDecodeMetrics {
+            num_verified_tokens: 520,
+            ..make_metrics(200, 600, 440, &[(0, 180), (1, 150), (2, 120)])
+        };
 
         let stats = compute_spec_decode_stats(&before, &after).unwrap();
 
         assert_eq!(stats.num_drafts, 100);
         assert_eq!(stats.draft_tokens, 300);
         assert_eq!(stats.accepted_tokens, 240);
+        assert_eq!(stats.verified_tokens, 270);
         assert!((stats.acceptance_rate - 80.0).abs() < 0.01);
         assert!((stats.acceptance_length - 3.4).abs() < 0.01);
         assert_eq!(stats.per_position_acceptance_rates.len(), 3);
         assert!((stats.per_position_acceptance_rates[0] - 0.9).abs() < 0.01);
         assert!((stats.per_position_acceptance_rates[1] - 0.8).abs() < 0.01);
         assert!((stats.per_position_acceptance_rates[2] - 0.7).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_compute_spec_decode_stats_per_position_rate_over_drafts_at_position() {
+        // 100 drafts, but only 50 reached position 2 (e.g. dynamic SD).
+        let before = make_metrics(100, 250, 100, &[(0, 50), (1, 30), (2, 20)]);
+        let after = SpecDecodeMetrics {
+            draft_per_pos: [(0, 200), (1, 200), (2, 100)].into_iter().collect(),
+            ..make_metrics(200, 500, 305, &[(0, 140), (1, 110), (2, 55)])
+        };
+        let before = SpecDecodeMetrics {
+            draft_per_pos: [(0, 100), (1, 100), (2, 50)].into_iter().collect(),
+            ..before
+        };
+
+        let stats = compute_spec_decode_stats(&before, &after).unwrap();
+
+        assert_eq!(stats.per_position_acceptance_rates.len(), 3);
+        assert!((stats.per_position_acceptance_rates[0] - 0.9).abs() < 1e-9);
+        assert!((stats.per_position_acceptance_rates[1] - 0.8).abs() < 1e-9);
+        assert!((stats.per_position_acceptance_rates[2] - 0.7).abs() < 1e-9);
     }
 
     #[test]
@@ -2077,7 +2261,11 @@ vllm:prefix_cache_queries_total{model_name=\"m\"} 0
 
     #[test]
     fn test_compute_spec_decode_stats_new_positions_in_after() {
-        let before = make_metrics(50, 150, 100, &[(0, 40)]);
+        // position 1 accepted nothing before, so it has no accepted series yet
+        let before = SpecDecodeMetrics {
+            draft_per_pos: [(0, 50), (1, 50)].into_iter().collect(),
+            ..make_metrics(50, 150, 100, &[(0, 40)])
+        };
         let after = make_metrics(150, 450, 320, &[(0, 130), (1, 80)]);
 
         let stats = compute_spec_decode_stats(&before, &after).unwrap();

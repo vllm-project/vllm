@@ -10,21 +10,27 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use enum_as_inner::EnumAsInner;
+use futures::StreamExt as _;
 use thiserror_ext::AsReport;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, error, info, trace, warn};
 use zeromq::prelude::{Socket, SocketRecv, SocketSend};
 use zeromq::util::PeerIdentity;
-use zeromq::{PullSocket, RouterSendHalf, RouterSocket, ZmqError, ZmqMessage};
+use zeromq::{
+    Endpoint, PullSocket, RouterRecvHalf, RouterSendHalf, RouterSocket, SocketEvent, ZmqError,
+    ZmqMessage,
+};
 
 use crate::coordinator::CoordinatorBootstrap;
-use crate::error::{Error, Result, bail_unexpected_handshake_message};
+use crate::error::{
+    Error, IntoIo as _, IntoSocket as _, Result, bail_unexpected_handshake_message,
+};
 use crate::protocol::handshake::{
     DataParallelRendezvous, EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage,
     HandshakeParallelConfig, ReadyMessage,
 };
-use crate::protocol::output::{EngineCoreOutputs, decode_engine_core_outputs};
+use crate::protocol::output::EngineCoreOutputs;
 use crate::protocol::{decode_msgpack, encode_msgpack};
 
 mod dp_rendezvous;
@@ -104,6 +110,9 @@ impl TryFrom<EngineId> for PeerIdentity {
     }
 }
 
+/// Receiver of a socket's monitor events, as returned by `Socket::monitor`.
+pub type SocketEventReceiver = futures::channel::mpsc::Receiver<SocketEvent>;
+
 /// Per-engine handshake result collected while bootstrapping one shared
 /// transport.
 #[derive(Clone, Debug)]
@@ -132,6 +141,11 @@ pub struct ConnectedTransport {
 
     /// The sending half of the shared input socket.
     pub input_send: RouterSendHalf,
+    /// The receiving half of the shared input socket, polled by
+    /// [`run_input_watch_loop`] to notice engines that disconnect.
+    pub input_recv: RouterRecvHalf,
+    /// Events of the shared input socket, which report disconnected engines.
+    pub input_events: SocketEventReceiver,
     /// The shared output socket for receiving responses from all engines.
     pub output_socket: PullSocket,
 }
@@ -160,7 +174,8 @@ pub async fn connect_handshake(
     local_input_address: Option<&str>,
     local_output_address: Option<&str>,
     enable_inproc_coordinator: bool,
-    ready_timeout: Duration,
+    assign_kv_event_addresses: bool,
+    ready_timeout: Option<Duration>,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
         bail_unexpected_handshake_message!("expected engine_count >= 1");
@@ -186,6 +201,7 @@ pub async fn connect_handshake(
     );
     let (input_address, mut input_socket, output_address, output_socket) =
         bind_local_sockets(local_host, local_input_address, local_output_address).await?;
+    let input_events = input_socket.monitor();
     info!(%input_address, %output_address, "bound local transport sockets");
 
     let mut coordinator = if enable_inproc_coordinator {
@@ -204,7 +220,7 @@ pub async fn connect_handshake(
     // 2. Bind the shared handshake socket once. All engines connect to this socket with their own
     //    identities, and startup order does not matter.
     let mut handshake_socket = RouterSocket::new();
-    handshake_socket.bind(handshake_address).await?;
+    handshake_socket.bind_named("handshake", handshake_address).await?;
 
     let mut engines = BTreeMap::new();
     // A frontend serving a subset of the DP ranks knows which engines may join:
@@ -225,12 +241,13 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine HELLO"
         );
-        let message = timeout(ready_timeout, handshake_socket.recv()).await.map_err(|_| {
+        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
-                stage: "HELLO",
-                timeout: ready_timeout,
+                stage: "HELLO".into(),
+                timeout,
             }
-        })??;
+        })
+        .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
             Some("HELLO") => {
@@ -254,6 +271,8 @@ pub async fn connect_handshake(
                     &engine_id,
                     &input_address,
                     &output_address,
+                    assign_kv_event_addresses
+                        .then(|| kv_event_address(local_input_address, engines.len())),
                     coordinator.as_ref(),
                     &parallel_config,
                 )
@@ -306,12 +325,13 @@ pub async fn connect_handshake(
             waiting_for = handshake_count,
             "waiting for engine READY"
         );
-        let message = timeout(ready_timeout, handshake_socket.recv()).await.map_err(|_| {
+        let message = within_ready_timeout(ready_timeout, handshake_socket.recv(), |timeout| {
             Error::HandshakeTimeout {
-                stage: "READY",
-                timeout: ready_timeout,
+                stage: "READY".into(),
+                timeout,
             }
-        })??;
+        })
+        .await??;
         let (engine_id, handshake_message) = decode_handshake_message(message, None)?;
         match handshake_message.status.as_deref() {
             Some("READY") => {
@@ -376,12 +396,14 @@ pub async fn connect_handshake(
 
     info!(engine_count = engines.len(), "engines connected");
 
-    let (input_send, _) = input_socket.split();
+    let (input_send, input_recv) = input_socket.split();
 
     Ok(ConnectedTransport {
         input_address,
         output_address,
         input_send,
+        input_recv,
+        input_events,
         output_socket,
         engines,
         coordinator,
@@ -400,7 +422,7 @@ pub async fn connect_bootstrapped(
     output_listener_fd: RawFd,
     engine_start_index: u32,
     engine_count: usize,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<ConnectedTransport> {
     if engine_count == 0 {
         bail_unexpected_handshake_message!("expected engine_count >= 1");
@@ -423,16 +445,12 @@ pub async fn connect_bootstrapped(
     }
 
     let mut input_socket = RouterSocket::new();
-    let input_address = input_socket
-        .bind_listener(adopt_listener(input_listener_fd)?)
-        .await?
-        .to_string();
+    let input_address = input_socket.bind_inherited("input", input_listener_fd).await?.to_string();
+    let input_events = input_socket.monitor();
 
     let mut output_socket = PullSocket::new();
-    let output_address = output_socket
-        .bind_listener(adopt_listener(output_listener_fd)?)
-        .await?
-        .to_string();
+    let output_address =
+        output_socket.bind_inherited("output", output_listener_fd).await?.to_string();
 
     let engines = wait_for_input_registrations(
         &mut input_socket,
@@ -448,7 +466,7 @@ pub async fn connect_bootstrapped(
         "bootstrapped engines connected"
     );
 
-    let (input_send, _) = input_socket.split();
+    let (input_send, input_recv) = input_socket.split();
 
     Ok(ConnectedTransport {
         input_address,
@@ -456,25 +474,58 @@ pub async fn connect_bootstrapped(
         engines,
         coordinator: None,
         input_send,
+        input_recv,
+        input_events,
         output_socket,
     })
 }
 
-fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
+/// Socket setup operations whose errors name the socket's role and the endpoint
+/// or descriptor it acted on.
+#[easy_ext::ext(NamedSocketExt)]
+pub(crate) impl<S: Socket> S {
+    /// Bind the `role` socket at `endpoint`, returning the bound endpoint.
+    async fn bind_named(&mut self, role: &str, endpoint: &str) -> Result<Endpoint> {
+        self.bind(endpoint)
+            .await
+            .into_socket_with(|| format!("failed to bind {role} socket at {endpoint}"))
+    }
+
+    /// Bind the `role` socket on the inherited listener `fd`, taking ownership
+    /// of the descriptor, and return the bound endpoint.
+    async fn bind_inherited(&mut self, role: &str, fd: RawFd) -> Result<Endpoint> {
+        let listener = adopt_listener(role, fd)?;
+        self.bind_listener(listener).await.into_socket_with(|| {
+            format!("failed to bind {role} socket to inherited listener fd {fd}")
+        })
+    }
+
+    /// Connect the `role` socket to `endpoint`.
+    async fn connect_named(&mut self, role: &str, endpoint: &str) -> Result<()> {
+        self.connect(endpoint)
+            .await
+            .into_socket_with(|| format!("failed to connect {role} socket to {endpoint}"))
+    }
+}
+
+/// Adopt the inherited listener `fd` for the socket of `role`.
+fn adopt_listener(role: &str, fd: RawFd) -> Result<zeromq::Listener> {
     if fd < 0 || unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
         return Err(Error::InvalidClientConfig {
-            message: format!("inherited ZMQ listener fd {fd} is not open"),
+            message: format!("inherited {role} ZMQ listener fd {fd} is not open"),
         });
     }
 
     // SAFETY: Python's Popen(pass_fds) gives the frontend its own descriptor.
     // The bootstrapped startup path calls this function once per descriptor,
     // transferring ownership to the listener constructed below.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let socket: socket2::Socket = fd.into();
+    let socket: socket2::Socket = unsafe { OwnedFd::from_raw_fd(fd) }.into();
     // `Socket::domain` (SO_DOMAIN) exists only on Linux, Android, FreeBSD and
     // Fuchsia; the bound address carries the family on every platform.
-    let domain = socket.local_addr()?.domain();
+    let domain = socket
+        .local_addr()
+        .into_io_with(|| format!("failed to inspect inherited {role} listener fd {fd}"))?
+        .domain();
 
     if domain == socket2::Domain::IPV4 || domain == socket2::Domain::IPV6 {
         let listener: std::net::TcpListener = socket.into();
@@ -486,8 +537,21 @@ fn adopt_listener(fd: RawFd) -> Result<zeromq::Listener> {
     }
 
     Err(Error::InvalidClientConfig {
-        message: format!("unsupported inherited listener domain {domain:?}"),
+        message: format!("unsupported domain {domain:?} of inherited {role} listener fd {fd}"),
     })
+}
+
+/// Await one startup stage, failing with the error `on_timeout` builds if
+/// `ready_timeout` is set and elapses first.
+pub(crate) async fn within_ready_timeout<T>(
+    ready_timeout: Option<Duration>,
+    future: impl Future<Output = T>,
+    on_timeout: impl FnOnce(Duration) -> Error,
+) -> Result<T> {
+    let Some(ready_timeout) = ready_timeout else {
+        return Ok(future.await);
+    };
+    timeout(ready_timeout, future).await.map_err(|_| on_timeout(ready_timeout))
 }
 
 /// Bind new input and output sockets.
@@ -500,13 +564,14 @@ async fn bind_local_sockets(
     let input_bind_address = local_input_address
         .map(str::to_owned)
         .unwrap_or_else(|| format!("tcp://{local_host}:0"));
-    let input_address = input_socket.bind(&input_bind_address).await?.to_string();
+    let input_address = input_socket.bind_named("input", &input_bind_address).await?.to_string();
 
     let mut output_socket = PullSocket::new();
     let output_bind_address = local_output_address
         .map(str::to_owned)
         .unwrap_or_else(|| format!("tcp://{local_host}:0"));
-    let output_address = output_socket.bind(&output_bind_address).await?.to_string();
+    let output_address =
+        output_socket.bind_named("output", &output_bind_address).await?.to_string();
 
     Ok((input_address, input_socket, output_address, output_socket))
 }
@@ -579,6 +644,16 @@ fn check_parallel_config_hash(
     Ok(())
 }
 
+/// Private KV event address for the `index`-th engine to bind: next to the
+/// local IPC input socket when the engines share this node, and on the
+/// engine's own node otherwise, which it reports back once bound.
+fn kv_event_address(local_input_address: Option<&str>, index: usize) -> String {
+    match local_input_address.filter(|address| address.starts_with("ipc://")) {
+        Some(input) => format!("{input}-kv{index}"),
+        None => "tcp://*:0".to_string(),
+    }
+}
+
 /// Send an INIT message to the engine with the local socket addresses for the
 /// engine to connect to, using the handshake socket.
 async fn send_init_message(
@@ -586,6 +661,7 @@ async fn send_init_message(
     engine_id: &EngineId,
     input_address: &str,
     output_address: &str,
+    kv_events: Option<String>,
     coordinator: Option<&CoordinatorBootstrap>,
     parallel_config: &HandshakeParallelConfig,
 ) -> Result<()> {
@@ -596,6 +672,7 @@ async fn send_init_message(
             coordinator_input: coordinator.map(|c| c.input_address.clone()),
             coordinator_output: coordinator.map(|c| c.output_address.clone()),
             frontend_stats_publish_address: coordinator.map(|c| c.frontend_publish_address.clone()),
+            kv_events,
         },
         parallel_config: parallel_config.clone(),
     };
@@ -618,18 +695,17 @@ async fn send_init_message(
 async fn wait_for_input_registrations(
     input_socket: &mut RouterSocket,
     expected_engines: impl IntoIterator<Item = EngineId>,
-    ready_timeout: Duration,
+    ready_timeout: Option<Duration>,
 ) -> Result<Vec<ConnectedEngine>> {
     let expected_engines = expected_engines.into_iter().collect::<Vec<_>>();
     let mut pending = expected_engines.iter().cloned().collect::<BTreeSet<_>>();
     let mut ready_responses = BTreeMap::new();
 
     while !pending.is_empty() {
-        let registration = timeout(ready_timeout, input_socket.recv()).await.map_err(|_| {
-            Error::InputRegistrationTimeout {
-                timeout: ready_timeout,
-            }
-        })??;
+        let registration = within_ready_timeout(ready_timeout, input_socket.recv(), |timeout| {
+            Error::InputRegistrationTimeout { timeout }
+        })
+        .await??;
 
         if registration.len() != 2 {
             bail_unexpected_handshake_message!(
@@ -707,10 +783,11 @@ pub async fn run_output_loop(
     loop {
         let message = match output_socket.recv().await {
             Ok(message) => message,
+            Err(error @ (ZmqError::Codec(_) | ZmqError::Network(_))) => {
+                warn!(error = %error.as_report(), "output peer connection failed");
+                continue;
+            }
             Err(error) => {
-                // If we fail to receive a message from the engine, it's likely that the engine
-                // has crashed or become unreachable, so we should notify the
-                // client and shut down the output loop.
                 error!(error = %error.as_report(), "failed to receive output message");
                 let _ = tx.send(Err(Error::Transport(error))).await;
                 return;
@@ -727,7 +804,7 @@ pub async fn run_output_loop(
             let _ = tx.send(Err(Error::EngineCoreDead)).await;
             return;
         }
-        let decoded = match decode_engine_core_outputs(&frames) {
+        let decoded = match EngineCoreOutputs::from_frames(&frames) {
             Ok(decoded) => {
                 trace!(frame_len, outputs = ?decoded, "decoded output message");
                 Ok(decoded)
@@ -751,14 +828,101 @@ pub async fn run_output_loop(
     }
 }
 
+/// Watch the shared input socket and report the first connected engine whose
+/// connection closes as [`Error::EngineDisconnected`] on the output channel.
+///
+/// Every engine connects to the input socket under its own identity, and the
+/// connection closes when the engine process exits for any reason. A killed
+/// engine sends no [`ENGINE_CORE_DEAD_SENTINEL`], and the output socket neither
+/// reports closed connections nor knows which engine a connection belongs to,
+/// so this is how the client learns that such an engine is gone. The engine set
+/// is fixed after startup, so losing any engine is fatal to the client, as the
+/// sentinel is.
+pub async fn run_input_watch_loop(
+    mut input_recv: RouterRecvHalf,
+    mut input_events: SocketEventReceiver,
+    engine_ids: BTreeSet<EngineId>,
+    tx: mpsc::Sender<Result<EngineCoreOutputs>>,
+) {
+    loop {
+        tokio::select! {
+            // Engines send nothing on the input socket after registering, but the
+            // socket only notices closed connections while it is polled.
+            message = input_recv.recv() => match message {
+                Ok(message) => {
+                    warn!(frame_count = message.len(), "dropping unexpected message on input socket");
+                }
+                Err(error) => {
+                    error!(error = %error.as_report(), "failed to receive on input socket");
+                    let _ = tx.send(Err(Error::Transport(error))).await;
+                    return;
+                }
+            },
+            event = input_events.next() => match event {
+                Some(SocketEvent::Disconnected(peer_id)) => {
+                    let engine_id = EngineId(peer_id.into());
+                    if engine_ids.contains(&engine_id) {
+                        warn!(?engine_id, "engine disconnected from input socket");
+                        let _ = tx.send(Err(Error::EngineDisconnected { engine_id })).await;
+                        return;
+                    }
+                }
+                Some(_) => {}
+                None => return,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::IntoRawFd;
+    use std::time::Duration;
 
-    use zeromq::RouterSocket;
-    use zeromq::prelude::Socket;
+    use futures::StreamExt as _;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+    use zeromq::prelude::{Socket, SocketSend};
+    use zeromq::{PushSocket, RouterSocket, SocketEvent, ZmqMessage};
 
-    use super::{adopt_listener, bind_local_sockets};
+    use super::{
+        ENGINE_CORE_DEAD_SENTINEL, NamedSocketExt as _, bind_local_sockets, run_output_loop,
+    };
+    use crate::Error;
+    use crate::test_utils::{reset_zmtp_stream, zmtp_handshake};
+
+    async fn next_disconnection(events: &mut super::SocketEventReceiver) {
+        timeout(Duration::from_secs(5), async {
+            while !matches!(events.next().await, Some(SocketEvent::Disconnected(_))) {}
+        })
+        .await
+        .expect("peer disconnection event");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn output_loop_continues_after_peer_connection_error() {
+        let mut output = zeromq::PullSocket::new();
+        let mut events = output.monitor();
+        let address = output.bind("tcp://127.0.0.1:0").await.unwrap().to_string();
+        let mut engine = PushSocket::new();
+        engine.connect(&address).await.unwrap();
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let output_task = tokio::spawn(run_output_loop(output, tx));
+        let reset_peer = tokio::task::spawn_blocking(move || {
+            let mut stream =
+                std::net::TcpStream::connect(address.strip_prefix("tcp://").unwrap()).unwrap();
+            zmtp_handshake(&mut stream, b"PUSH");
+            reset_zmtp_stream(stream);
+        });
+        reset_peer.await.unwrap();
+        next_disconnection(&mut events).await;
+
+        engine.send(ZmqMessage::from(ENGINE_CORE_DEAD_SENTINEL.to_vec())).await.unwrap();
+        let error = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(error, Error::EngineCoreDead), "{error:?}");
+        output_task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn bind_local_sockets_resolves_zero_port_bindings() {
@@ -777,9 +941,7 @@ mod tests {
         let mut router = RouterSocket::new();
 
         let endpoint = router
-            .bind_listener(
-                adopt_listener(listener.into_raw_fd()).expect("adopt inherited listener fd"),
-            )
+            .bind_inherited("input", listener.into_raw_fd())
             .await
             .expect("bind inherited listener");
 
@@ -801,9 +963,7 @@ mod tests {
         let mut router = RouterSocket::new();
 
         let endpoint = router
-            .bind_listener(
-                adopt_listener(listener.into_raw_fd()).expect("adopt inherited listener fd"),
-            )
+            .bind_inherited("input", listener.into_raw_fd())
             .await
             .expect("bind inherited listener");
 
