@@ -89,6 +89,7 @@ class PCPManager:
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
         self.moe_gathers_tokens = moe_gathers_tokens
+        self.defer_aux_gather = False
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -907,12 +908,23 @@ class PCPManager:
             pcp_group.broadcast(logits, src=0)
             draft_logits.values[idx_mapping] = logits
 
+    def use_local_aux_hidden_states(self, input_batch: InputBatch) -> bool:
+        """Only a partitioned, prefill-only step can defer the gather to the draft."""
+        return (
+            self.defer_aux_gather
+            and input_batch is self._global_batch
+            and input_batch.has_prefill
+            and bool(input_batch.is_prefilling_np.all())
+        )
+
     def restore_for_sampling(
         self, hidden_states: torch.Tensor, aux_hidden_states: list[torch.Tensor] | None
     ) -> tuple[torch.Tensor, list[torch.Tensor] | None, InputBatch]:
         assert self._global_batch is not None
         hidden_states = self.restore_hidden_states(hidden_states)
-        if aux_hidden_states is not None:
+        if aux_hidden_states is not None and not self.use_local_aux_hidden_states(
+            self._global_batch
+        ):
             aux_hidden_states = [
                 self.restore_hidden_states(states) for states in aux_hidden_states
             ]

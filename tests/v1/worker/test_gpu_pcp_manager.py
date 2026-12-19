@@ -476,6 +476,50 @@ def test_profile_partition_keeps_global_extent_for_sampling(monkeypatch):
     assert restored.shape[0] == dummy.num_tokens
 
 
+@pytest.mark.parametrize(
+    ("defer", "prefilling"),
+    [
+        (True, [True, True]),
+        (True, [False, True]),
+        (True, [False, False]),
+        (False, [True, True]),
+    ],
+)
+def test_defer_aux_gather_only_for_pure_prefill(monkeypatch, defer, prefilling):
+    device = torch.device("cpu")
+    manager = PCPManager(2, 0, device, True, max_num_reqs=2, max_num_tokens=15)
+    manager.defer_aux_gather = defer
+    batch = InputBatch.make_dummy(
+        2, 15, InputBuffers(2, 15, device), is_padding=False, is_prefill=any(prefilling)
+    )
+    batch.is_prefilling_np[:] = prefilling
+    local = manager.partition_batch(batch, _profile_desc(batch))
+    # The seven-token prefill leaves a padding row on rank 0.
+    rows = torch.arange(local.num_tokens_after_padding, dtype=torch.float32)[:, None]
+    aux = [rows, rows + 1]
+    gathers = []
+
+    class Peer:
+        def all_gather(self, tensor, dim):
+            gathers.append(tensor)
+            return torch.cat([tensor, tensor + 10], dim=dim)
+
+    monkeypatch.setattr(pcp_manager_module, "get_pcp_group", Peer)
+    final, states, global_batch = manager.restore_for_sampling(rows, aux)
+    assert global_batch is batch
+    assert final.shape == (batch.num_tokens, 1)
+    assert states is not None
+    if defer and all(prefilling):
+        assert len(gathers) == 1
+        assert states is aux
+        assert manager.use_local_aux_hidden_states(batch)
+        assert not manager.use_local_aux_hidden_states(replace(batch))
+    else:
+        assert len(gathers) == 3
+        assert torch.equal(states[0], final)
+        assert torch.equal(states[1], final + 1)
+
+
 def test_block_table_rebind_updates_interleave():
     manager, block_tables = _make_capture_manager(torch.ones((4, 2), dtype=torch.int32))
     final_block_tables = SimpleNamespace(**vars(block_tables))

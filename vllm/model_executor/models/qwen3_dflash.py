@@ -137,6 +137,15 @@ def _reads_raw_weights(projs: list[nn.Module]) -> bool:
     )
 
 
+def can_project_aux_locally(fc: nn.Module) -> bool:
+    """Whether the FC can reduce each token's features before PCP all-gather."""
+    return (
+        isinstance(fc, ReplicatedLinear)
+        and isinstance(fc.quant_method, UnquantizedLinearMethod)
+        and fc.input_size > fc.output_size
+    )
+
+
 def _get_dflash_fc_input_size(vllm_config: VllmConfig) -> int:
     spec_config = vllm_config.speculative_config
     assert spec_config is not None
@@ -1175,6 +1184,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         `SpeculativeConfig.prefill_context_kv_only`, the other draft weights
         are freed (see `DFlashSpeculator.free_unused_weights`)."""
         return self.model.context_kv_modules()
+
+    @property
+    def supports_local_aux_projection(self) -> bool:
+        if not self.model.use_aux_hidden_state:
+            return False
+        return can_project_aux_locally(self.model.fc)
 
     def combine_hidden_states(
         self,
