@@ -20,7 +20,10 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
-from vllm.model_executor.layers.fused_moe.utils import fi_moe_largest_bucket
+from vllm.model_executor.layers.fused_moe.utils import (
+    fi_moe_largest_bucket,
+    flashinfer_autotune_skip_for_host_weights,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
     has_flashinfer_situ_activation,
@@ -385,42 +388,47 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         defer = output is not None and self._uses_post_gemm2_hook(topk_ids.shape[0])
 
         # Invoke kernel.
-        flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
-            topk_ids=(topk_ids, topk_weights),
-            routing_bias=None,
-            hidden_states=hidden_states,
-            hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
-                *hidden_states.shape[:-1], -1
-            ),
-            gemm1_weights=w1,
-            gemm1_weights_scale=self.quant_config.w1_scale.view(torch.float8_e4m3fn),
-            gemm1_bias=None,
-            gemm1_alpha=self.gemm1_alpha,
-            gemm1_beta=self.gemm1_beta,
-            gemm1_clamp_limit=self.gemm1_clamp_limit,
-            gemm2_weights=w2,
-            gemm2_weights_scale=self.quant_config.w2_scale.view(torch.float8_e4m3fn),
-            gemm2_bias=None,
-            output1_scale_scalar=self.g1_scale_c,
-            output1_scale_gate_scalar=output1_scale_gate_scalar,
-            output2_scale_scalar=self.quant_config.g2_alphas,
-            num_experts=global_num_experts,
-            top_k=self.topk,
-            n_group=0,
-            topk_group=0,
-            intermediate_size=self.intermediate_size_per_partition,
-            local_expert_offset=self.ep_rank * self.local_num_experts,
-            local_num_experts=self.local_num_experts,
-            routed_scaling_factor=None,
-            routing_method_type=1,  # not used
-            do_finalize=output is not None and not defer,
-            activation_type=activation_to_flashinfer_int(activation),
-            per_token_scale=per_token_scale,
-            output=None if defer else output,
-            tune_max_num_tokens=min(
-                fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
-            ),
-        )
+        with flashinfer_autotune_skip_for_host_weights(w1, w2):
+            flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe(
+                topk_ids=(topk_ids, topk_weights),
+                routing_bias=None,
+                hidden_states=hidden_states,
+                hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
+                    *hidden_states.shape[:-1], -1
+                ),
+                gemm1_weights=w1,
+                gemm1_weights_scale=self.quant_config.w1_scale.view(
+                    torch.float8_e4m3fn
+                ),
+                gemm1_bias=None,
+                gemm1_alpha=self.gemm1_alpha,
+                gemm1_beta=self.gemm1_beta,
+                gemm1_clamp_limit=self.gemm1_clamp_limit,
+                gemm2_weights=w2,
+                gemm2_weights_scale=self.quant_config.w2_scale.view(
+                    torch.float8_e4m3fn
+                ),
+                gemm2_bias=None,
+                output1_scale_scalar=self.g1_scale_c,
+                output1_scale_gate_scalar=output1_scale_gate_scalar,
+                output2_scale_scalar=self.quant_config.g2_alphas,
+                num_experts=global_num_experts,
+                top_k=self.topk,
+                n_group=0,
+                topk_group=0,
+                intermediate_size=self.intermediate_size_per_partition,
+                local_expert_offset=self.ep_rank * self.local_num_experts,
+                local_num_experts=self.local_num_experts,
+                routed_scaling_factor=None,
+                routing_method_type=1,  # not used
+                do_finalize=output is not None and not defer,
+                activation_type=activation_to_flashinfer_int(activation),
+                per_token_scale=per_token_scale,
+                output=None if defer else output,
+                tune_max_num_tokens=min(
+                    fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
+                ),
+            )
         if defer:
             self._run_post_gemm2_hook(
                 convert_flashinfer_moe_output(
@@ -603,40 +611,45 @@ class TrtLlmNvFp4ExpertsMonolithic(
         # Invoke kernel.
         # NOTE: Activation padding and output
         # truncation are handled by the MoE runner's
-        flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_moe(
-            routing_logits=router_logits,
-            routing_bias=e_score_correction_bias,
-            hidden_states=hidden_states,
-            hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
-                *hidden_states.shape[:-1], -1
-            ),
-            gemm1_weights=w1,
-            gemm1_weights_scale=self.quant_config.w1_scale.view(torch.float8_e4m3fn),
-            gemm1_bias=None,
-            gemm1_alpha=self.gemm1_alpha,
-            gemm1_beta=self.gemm1_beta,
-            gemm1_clamp_limit=self.gemm1_clamp_limit,
-            gemm2_weights=w2,
-            gemm2_weights_scale=self.quant_config.w2_scale.view(torch.float8_e4m3fn),
-            gemm2_bias=None,
-            output1_scale_scalar=self.g1_scale_c,
-            output1_scale_gate_scalar=output1_scale_gate_scalar,
-            output2_scale_scalar=self.quant_config.g2_alphas,
-            num_experts=global_num_experts,
-            top_k=self.topk,
-            n_group=(num_expert_group or 0),
-            topk_group=(topk_group or 0),
-            intermediate_size=self.intermediate_size_per_partition,
-            local_expert_offset=self.ep_rank * self.local_num_experts,
-            local_num_experts=self.local_num_experts,
-            routed_scaling_factor=routed_scaling_factor,
-            routing_method_type=self.routing_method_type,
-            do_finalize=not defer,
-            activation_type=activation_to_flashinfer_int(activation),
-            per_token_scale=per_token_scale,
-            tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
-            routing_replay_out=routing_replay_out,
-        )
+        with flashinfer_autotune_skip_for_host_weights(w1, w2):
+            flashinfer_output = flashinfer.fused_moe.trtllm_fp4_block_scale_moe(
+                routing_logits=router_logits,
+                routing_bias=e_score_correction_bias,
+                hidden_states=hidden_states,
+                hidden_states_scale=block_scale.view(torch.float8_e4m3fn).reshape(
+                    *hidden_states.shape[:-1], -1
+                ),
+                gemm1_weights=w1,
+                gemm1_weights_scale=self.quant_config.w1_scale.view(
+                    torch.float8_e4m3fn
+                ),
+                gemm1_bias=None,
+                gemm1_alpha=self.gemm1_alpha,
+                gemm1_beta=self.gemm1_beta,
+                gemm1_clamp_limit=self.gemm1_clamp_limit,
+                gemm2_weights=w2,
+                gemm2_weights_scale=self.quant_config.w2_scale.view(
+                    torch.float8_e4m3fn
+                ),
+                gemm2_bias=None,
+                output1_scale_scalar=self.g1_scale_c,
+                output1_scale_gate_scalar=output1_scale_gate_scalar,
+                output2_scale_scalar=self.quant_config.g2_alphas,
+                num_experts=global_num_experts,
+                top_k=self.topk,
+                n_group=(num_expert_group or 0),
+                topk_group=(topk_group or 0),
+                intermediate_size=self.intermediate_size_per_partition,
+                local_expert_offset=self.ep_rank * self.local_num_experts,
+                local_num_experts=self.local_num_experts,
+                routed_scaling_factor=routed_scaling_factor,
+                routing_method_type=self.routing_method_type,
+                do_finalize=not defer,
+                activation_type=activation_to_flashinfer_int(activation),
+                per_token_scale=per_token_scale,
+                tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
+                routing_replay_out=routing_replay_out,
+            )
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
             do_finalize=not defer,

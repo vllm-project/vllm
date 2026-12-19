@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import functools
+from collections.abc import Iterator
 from math import prod
 from typing import TYPE_CHECKING
 
@@ -42,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.flashinfer import autotune as flashinfer_autotune
 from vllm.utils.flashinfer import (
     nvfp4_block_scale_interleave as block_scale_interleave,
 )
@@ -749,6 +752,34 @@ def fi_moe_largest_bucket(moe_config: "FusedMoEConfig") -> int:
     """
     dp_size = moe_config.elastic_ep_max_dp_size or moe_config.dp_size
     return max(moe_config.max_num_tokens * dp_size, 8192)
+
+
+def weights_host_resident(*weights: torch.Tensor) -> bool:
+    """True when any of the expert weights is read from host memory in place,
+    as UVA weight offloading (`--offload-backend uva`) leaves them."""
+    return any(getattr(w, "_vllm_is_uva_offloaded", False) for w in weights)
+
+
+# `trtllm_fp4_block_scale_moe` and `trtllm_fp4_block_scale_routed_moe` share it.
+TRTLLM_FP4_MOE_AUTOTUNE_OP = "flashinfer::trtllm_fp4_block_scale_moe"
+
+
+@contextlib.contextmanager
+def flashinfer_autotune_skip_for_host_weights(*weights: torch.Tensor) -> Iterator[None]:
+    """Run a TRTLLM FP4 MoE call on FlashInfer's default tactic when any of
+    `weights` is host-resident.
+
+    FlashInfer keeps one tuned tactic per op and shape, shared by every layer.
+    Host-resident layers neither take part in tuning it (the candidates would
+    be timed through host-memory reads) nor replay it afterwards.
+    """
+    if not weights_host_resident(*weights):
+        yield
+        return
+    # tune_mode=False only adds to the skip set: it neither starts profiling
+    # at serving time nor ends an enclosing autotune(True).
+    with flashinfer_autotune(False, skip_ops={TRTLLM_FP4_MOE_AUTOTUNE_OP}):
+        yield
 
 
 @torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
