@@ -91,7 +91,7 @@ def test_pp_producer_rejects_bidirectional_reads(
 
 
 def _make_p_node_turn2_request(
-    request_id, block_size, num_tokens, num_remote_blocks=3, remote_num_tokens=None
+    request_id, block_size, num_tokens, num_remote_blocks=2, remote_num_tokens=None
 ):
     """Create a P-node Turn 2 request with remote_block_ids from D."""
     request = create_request(
@@ -306,28 +306,19 @@ def test_abort_p_side_non_length_capped():
 
 
 def test_remote_blocks_exceed_prompt_tokens():
-    """D provides more remote tokens than P's prompt needs.
-    P caps external tokens to prompt length."""
+    """A reverse pull cannot take a shorter prefix of a tail-paired block list."""
     vllm_config = create_vllm_config(
         kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
     )
     scheduler = create_scheduler(vllm_config)
     BS = vllm_config.cache_config.block_size
-    NUM_TOKENS = int(BS * 2.5)
-    req = _make_p_node_turn2_request(
-        300, BS, NUM_TOKENS, num_remote_blocks=5, remote_num_tokens=5 * BS
-    )
+    NUM_TOKENS = BS * 3
+    req = _make_p_node_turn2_request(300, BS, NUM_TOKENS, num_remote_blocks=5)
     scheduler.add_request(req)
     req_id = req.request_id
     so = scheduler.schedule()
-    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert req.num_computed_tokens == NUM_TOKENS
-    scheduler.update_from_output(so, EMPTY_MODEL_RUNNER_OUTPUT)
-    so = scheduler.schedule()
-    mro = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
-    mro.kv_connector_output = KVConnectorOutput(finished_recving={req_id})
-    scheduler.update_from_output(so, mro)
-    so = scheduler.schedule()
+    assert req.status == RequestStatus.RUNNING
+    assert so.num_scheduled_tokens[req_id] == NUM_TOKENS
     mro = create_model_runner_output(reqs=[req])
     scheduler.update_from_output(so, mro)
     assert req.status == RequestStatus.FINISHED_LENGTH_CAPPED
@@ -340,10 +331,9 @@ def test_remote_blocks_exceed_prompt_tokens():
     assert_scheduler_empty(scheduler)
 
 
-def test_p_node_pulls_partial_last_block_from_d():
-    """D sends remote_block_ids with partially filled last block.
-    remote_num_tokens < len(remote_block_ids) * block_size.
-    P pulls only remote_num_tokens worth of external tokens."""
+@pytest.mark.parametrize("prompt_blocks", [2.5, 3.5], ids=["full_hit", "partial_hit"])
+def test_p_node_pulls_partial_last_block_from_d(prompt_blocks):
+    """Full attention can reuse even an exact hit ending inside a block."""
     vllm_config = create_vllm_config(
         kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
     )
@@ -352,7 +342,7 @@ def test_p_node_pulls_partial_last_block_from_d():
     num_remote_blocks = 3
     remote_num_tokens = int(BS * 2.5)
     assert remote_num_tokens < num_remote_blocks * BS
-    NUM_TOKENS = int(BS * 3.5)
+    NUM_TOKENS = int(BS * prompt_blocks)
     req = _make_p_node_turn2_request(
         400,
         BS,
@@ -764,7 +754,7 @@ def test_kv_recompute_threshold_skips_small_transfer():
     req = _make_p_node_turn2_request(
         502,
         BS,
-        int(BS * 2.5),
+        int(BS * 3.5),
         num_remote_blocks=3,
         remote_num_tokens=3 * BS,
     )

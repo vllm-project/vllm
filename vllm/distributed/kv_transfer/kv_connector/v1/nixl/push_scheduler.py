@@ -135,7 +135,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._stop_heartbeat(request.request_id)
             return 0, False
 
-        actual = self._get_remote_prefill_token_count(request)
+        actual = self._prefill_stop(request)
         count = actual - num_computed_tokens
         if count > 0:
             return count, True

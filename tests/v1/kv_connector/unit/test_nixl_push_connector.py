@@ -164,12 +164,8 @@ class TestPushScheduler:
         assert request.kv_transfer_params is not None
         assert request.kv_transfer_params["_p_side_truncated"] is True
 
-        with patch.object(
-            sched,
-            "_truncate_request_for_prefill",
-            side_effect=AssertionError("must not truncate after cache lookup"),
-        ):
-            assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
+        assert request.num_prompt_tokens == original_len - 1
 
     def test_d_side_update_state_after_alloc_stages_registration(self):
         """D scheduler stashes registration data + arms watchdog deadline."""

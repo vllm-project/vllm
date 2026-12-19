@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_reusable_prefix_length,
 )
+from vllm.v1.request import Request
 
 from .utils import (
     as_single_stage,
@@ -1205,6 +1206,9 @@ def test_fewer_blocks_with_hma(monkeypatch, model_name, sw_size):
         kv_params = outputs[0].kv_transfer_params
         assert kv_params is not None
 
+        assert outputs[0].prompt_token_ids is not None
+        assert kv_params["remote_num_tokens"] == len(outputs[0].prompt_token_ids) - 1
+
         # +1 to account for overlapping window across blocks.
         expected_num_remote_blocks = sw_size // block_size + 1
         remote_block_ids = kv_params["remote_block_ids"]
@@ -1473,31 +1477,6 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "has_mamba,is_hma_required,bounded_replay,expected_count",
-    [
-        (True, True, False, 9),
-        (False, False, False, 10),
-        (False, True, False, 10),
-        (False, True, True, 9),
-    ],
-    ids=["mamba", "fa_only", "swa_only", "swa_bounded_replay"],
-)
-def test_mamba_n1_d_side(has_mamba, is_hma_required, bounded_replay, expected_count):
-    """D-side: Mamba and SWA bounded replay get N-1 matched tokens, others N."""
-    sched = make_nixl_scheduler(
-        has_mamba=has_mamba,
-        is_hma_required=is_hma_required,
-        bounded_replay=bounded_replay,
-    )
-    req = create_request(num_tokens=10, do_remote_prefill=True)
-
-    count, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
-    assert count == expected_count
-    assert is_async is True
-
-
-@pytest.mark.cpu_test
 def test_mamba_n1_d_side_builds_decode_metadata():
     req = create_request(num_tokens=10, do_remote_prefill=True)
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
@@ -1523,66 +1502,70 @@ def test_mamba_n1_d_side_builds_decode_metadata():
 
 @pytest.mark.cpu_test
 def test_mamba_n1_p_side_truncation():
-    """P-side truncates to N-1 before the scheduler's prefix-cache lookup.
-
-    Also verifies idempotency (calling again is a no-op) which is
-    needed for preemption safety via the _p_side_truncated guard,
-    and that non-Mamba models skip truncation entirely.
-    """
+    """P cuts the mixed prompt once, before the local prefix-cache lookup."""
     sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
-    req = create_request(num_tokens=10, do_remote_decode=True)
-    req.max_tokens = 128
-    assert req.prompt_token_ids is not None
-    original_len = len(req.prompt_token_ids)
+    params = {"do_remote_decode": True}
+    sampling = SamplingParams(max_tokens=128, extra_args={"kv_transfer_params": params})
+    embeds = torch.tensor([[1.0], [2.0], [3.0]])
+    req = Request(
+        "p",
+        [11, 99, 22],
+        sampling,
+        pooling_params=None,
+        prompt_embeds=embeds,
+        prompt_is_token_ids=[True, False, True],
+    )
+    # OffloadingConnector can retain this reference before NIXL sees the request.
+    observed_params = req.kv_transfer_params
 
     sched.on_new_request(req)
-    assert len(req.prompt_token_ids) == original_len - 1
-    assert req.num_prompt_tokens == original_len - 1
+    assert req.prompt_token_ids == [11, 99]
+    assert req.prompt_embeds is not None
+    assert torch.equal(req.prompt_embeds, embeds[:2])
+    assert req.prompt_is_token_ids == [True, False]
+    assert list(req.all_token_ids) == [11, 0]
+    assert req.num_prompt_tokens == 2
     assert req.max_tokens == 1
-    assert req.kv_transfer_params is not None
-    assert req.kv_transfer_params["_p_side_truncated"] is True
+    assert observed_params is not None
+    assert observed_params["_p_side_truncated"] is True
+    assert params == {"do_remote_decode": True}  # Shared by parallel samples.
 
-    count, is_async = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
 
-    assert count == 0
-    assert is_async is False
-    assert len(req.prompt_token_ids) == original_len - 1
-
-    # Idempotency: re-adding a preempted request must not truncate further.
+    # A repeated call must not cut another token.
     sched.on_new_request(req)
-    assert len(req.prompt_token_ids) == original_len - 1
+    assert req.num_prompt_tokens == 2
 
-    # Non-Mamba: truncation is skipped
+    # Full attention keeps the entire prompt.
     fa_sched = make_nixl_scheduler(has_mamba=False, is_hma_required=False)
     fa_req = create_request(num_tokens=10, do_remote_decode=True)
-    assert fa_req.prompt_token_ids is not None
-    fa_original = len(fa_req.prompt_token_ids)
-
     fa_sched.on_new_request(fa_req)
-    assert len(fa_req.prompt_token_ids) == fa_original
+    assert fa_req.num_prompt_tokens == 10
 
-    # SWA bounded replay: the window is not replayed after the load, so the
-    # prefiller stops short of the last token too.
-    swa_sched = make_nixl_scheduler(is_hma_required=True, bounded_replay=True)
+    # Retain the window needed to recompute the last token.
+    swa_sched = make_nixl_scheduler(is_hma_required=True, has_sliding_window=True)
     swa_req = create_request(num_tokens=10, do_remote_decode=True)
     swa_sched.on_new_request(swa_req)
-    assert len(swa_req.prompt_token_ids) == 9
+    assert swa_req.num_prompt_tokens == 9
 
-    # A request that skips reading external KV (prompt logprobs) is not cut:
-    # the decoder loads nothing and recomputes its whole prompt.
-    logprobs_req = create_request(num_tokens=10, do_remote_decode=True)
-    logprobs_req.prefix_cache_hit_limit = 0
+    # Prompt logprobs require the decoder to recompute the prompt.
+    scoring = SamplingParams(
+        prompt_logprobs=1, extra_args={"kv_transfer_params": params}
+    )
+    logprobs_req = Request("score", [11, 22, 33], scoring, pooling_params=None)
     swa_sched.on_new_request(logprobs_req)
-    assert len(logprobs_req.prompt_token_ids) == 10
+    assert logprobs_req.num_prompt_tokens == 3
 
 
 def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
     """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
     caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
     sched._mamba_checkpoint_backoff = backoff
-    sched._kv_cache_manager = SimpleNamespace(
-        get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
-            num_tokens, 0, alignment_tokens=16
+    sched.bind_kv_cache_manager(
+        SimpleNamespace(
+            get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
+                num_tokens, 0, alignment_tokens=16
+            )
         )
     )
 
@@ -1625,8 +1608,8 @@ def test_mamba_checkpoint_cut(
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "remote_num_tokens,expected",
-    [(48, 48), (32, 32), (49, 49), (50, 0)],
-    ids=["agree", "p_cut_lower", "p_without_cut", "p_past_backoff"],
+    [(48, 48), (32, 32), (49, 49), (50, 0), (0, 0)],
+    ids=["agree", "p_cut_lower", "p_without_cut", "p_past_backoff", "empty"],
 )
 def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
     """D loads exactly what P computed when the two cuts disagree (e.g. a P
@@ -1644,25 +1627,17 @@ def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
-    "swa_enabled,mamba_enabled,expected_has_mamba,expected_is_hma",
-    [
-        (True, True, True, True),
-        (True, False, False, True),
-        (False, False, False, False),
-    ],
-    ids=["fa_swa_mamba", "fa_swa_only", "fa_only"],
+    "swa_enabled,mamba_enabled,expected_count",
+    [(True, True, 9), (True, False, 9), (False, True, 9), (False, False, 10)],
+    ids=["fa_swa_mamba", "fa_swa", "fa_mamba", "fa_only"],
 )
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler.current_platform"
 )
-def test_has_mamba_init(
-    mock_platform,
-    swa_enabled,
-    mamba_enabled,
-    expected_has_mamba,
-    expected_is_hma,
+def test_hybrid_prefill_match(
+    mock_platform, swa_enabled, mamba_enabled, expected_count
 ):
-    """Test _has_mamba / _is_hma_required derived from kv_cache_groups."""
+    """Hybrid models reserve the last prompt token across all groups."""
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
         NixlConnectorScheduler,
     )
@@ -1684,8 +1659,8 @@ def test_has_mamba_init(
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
     )
-    assert scheduler._has_mamba is expected_has_mamba
-    assert scheduler._is_hma_required is expected_is_hma
+    req = create_request(num_tokens=10, do_remote_prefill=True)
+    assert scheduler.get_num_new_matched_tokens(req, 0) == (expected_count, True)
 
 
 @pytest.mark.cpu_test

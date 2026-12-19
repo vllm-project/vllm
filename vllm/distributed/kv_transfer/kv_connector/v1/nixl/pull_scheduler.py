@@ -37,8 +37,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
-        """For remote prefill, pull all prompt blocks from remote
-        asynchronously relative to engine execution.
+        """Load the remote prompt prefix asynchronously.
 
         Args:
             request (Request): the request object.
@@ -60,8 +59,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         )
 
         if params is not None and params.get("do_remote_prefill"):
-            # Remote prefill: get all prompt blocks from remote.
-            actual = self._get_remote_prefill_token_count(request)
+            actual = self._prefill_stop(request)
             count = actual - num_computed_tokens
             if count > 0:
                 return count, True
@@ -80,14 +78,14 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 )
             )
         ):
-            # Decode node has kv blocks for part of prefill request, so, provide them
-            # as an external token count to scheduler.
-            # The tokens will be loaded if not already present
-            # in the prefill node local cache
             remote_num_tokens = params.get("remote_num_tokens") or 0
-            count = (
-                min(remote_num_tokens, request.num_prompt_tokens) - num_computed_tokens
-            )
+            # Tail pairing rules out a shorter pull. Only a full hit that
+            # needs no backoff can safely rewind after allocation.
+            if remote_num_tokens > request.num_prompt_tokens or (
+                remote_num_tokens == request.num_prompt_tokens and self._prefill_backoff
+            ):
+                return 0, False
+            count = remote_num_tokens - num_computed_tokens
             if count > 0:
                 # Check kv_recompute_threshold: skip pull if
                 # remote tokens are below the threshold.
