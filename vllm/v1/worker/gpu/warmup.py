@@ -27,7 +27,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     MambaManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheGroup
+from vllm.v1.kv_cache_interface import (
+    KVCacheGroup,
+    get_reusable_prefix_length,
+    is_mamba_prefill_checkpoint_valid,
+)
 from vllm.v1.request import Request
 from vllm.v1.worker.extensible_kv_cache import (
     ensure_kv_cache_blocks,
@@ -100,6 +104,44 @@ def _reserved_block_count(
         # MambaManager may hold more blocks than its block-table row length.
         return num_blocks
     return min(num_blocks, group.max_num_blocks_per_req(vllm_config, max_model_len))
+
+
+def _prefill_checkpoint_offset(
+    model_runner: GPUModelRunner, group: KVCacheGroup, prefill_len: int
+) -> int:
+    """Offset of the checkpoint the scheduler exports from a fresh prefill of
+    `prefill_len` tokens in `group`, or 0 for none."""
+    params = group.manager_config.params
+    if not (
+        isinstance(params, MambaManager.Params)
+        and params.enable_prefix_caching
+        and params.num_prefill_checkpoint_blocks
+    ):
+        return 0
+    kv_cache_config = model_runner.kv_cache_config
+    assert kv_cache_config.hash_block_size is not None
+    assert kv_cache_config.cache_hit_alignment_tokens is not None
+    alignments = [kv_cache_config.cache_hit_alignment_tokens]
+    if kv_cache_config.prefix_cache_retention_interval is None:
+        alignments.append(group.block_size)
+    lookahead = model_runner.vllm_config.num_hash_lookahead_tokens
+    return max(
+        (
+            pos
+            for pos in (
+                get_reusable_prefix_length(prefill_len, lookahead, alignment)
+                for alignment in alignments
+            )
+            if is_mamba_prefill_checkpoint_valid(
+                0,
+                prefill_len,
+                pos,
+                kv_cache_config.hash_block_size,
+                params.prefill_checkpoint_alignment,
+            )
+        ),
+        default=0,
+    )
 
 
 def _warmup_token_ids(model_runner: GPUModelRunner, num_tokens: int) -> list[int]:
@@ -213,6 +255,8 @@ class _WarmupBlockIds:
         ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
 
     def alloc(self, block_counts: Sequence[int]) -> "tuple[array[int], ...]":
+        if self.writes_to_null_block:
+            return tuple(array("i", [0] * num_blocks) for num_blocks in block_counts)
         block_ids = []
         for pool_id, num_blocks in zip(self._pool_ids, block_counts):
             num_usable = self._capacities[pool_id] - 1
@@ -362,9 +406,14 @@ def run_mixed_prefill_decode_warmup(
         decode - prefill
         for decode, prefill in zip(decode_block_counts, decode_prefill_block_counts)
     ]
+    # Each checkpoint takes one more block, outside the request's block table.
+    checkpoint_offsets = [
+        [_prefill_checkpoint_offset(model_runner, s, n) for s in kv_cache_groups]
+        for n in prefill_lens
+    ]
     prefill_block_counts = [
-        [block_count(prefill_len, s) for s in kv_cache_groups]
-        for prefill_len in prefill_lens
+        [block_count(n, s) + (o > 0) for s, o in zip(kv_cache_groups, offsets)]
+        for n, offsets in zip(prefill_lens, checkpoint_offsets)
     ]
     blocks = _WarmupBlockIds(model_runner)
 
@@ -379,6 +428,7 @@ def run_mixed_prefill_decode_warmup(
     ):
         prefill_lens.pop()
         prefill_block_counts.pop()
+        checkpoint_offsets.pop()
     num_tokens = decode_scheduled_tokens + sum(prefill_lens)
     prefill_req_ids = [
         f"{req_id_prefix}_prefill_{i}_" for i in range(len(prefill_lens))
@@ -450,10 +500,16 @@ def run_mixed_prefill_decode_warmup(
         mixed_output.scheduled_spec_decode_tokens = {
             req_id: [0] * num_spec_steps for req_id in decode_req_ids
         }
-    for req_id, prefill_len, block_counts in zip(
-        prefill_req_ids, prefill_lens, prefill_block_counts
+    checkpoints: dict[int, dict[str, tuple[int, int]]] = {}
+    for req_id, prefill_len, block_counts, offsets in zip(
+        prefill_req_ids, prefill_lens, prefill_block_counts, checkpoint_offsets
     ):
         prefill_token_ids = _warmup_token_ids(model_runner, prefill_len)
+        block_ids = blocks.alloc(block_counts)
+        for group_id, offset in enumerate(offsets):
+            if offset:
+                block_id = block_ids[group_id].pop()
+                checkpoints.setdefault(group_id, {})[req_id] = (offset, block_id)
         mixed_output.scheduled_new_reqs.append(
             NewRequestData(
                 req_id=req_id,
@@ -461,13 +517,14 @@ def run_mixed_prefill_decode_warmup(
                 mm_features=[],
                 sampling_params=prefill_sampling_params,
                 pooling_params=None,
-                packed_block_ids=blocks.alloc(block_counts),
+                packed_block_ids=block_ids,
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=prefill_token_ids,
             )
         )
         mixed_output.num_scheduled_tokens[req_id] = prefill_len
+    mixed_output.mamba_prefill_checkpoints = checkpoints or None
     mixed_output.total_num_scheduled_tokens = num_tokens
 
     cleanup_output = SchedulerOutput.make_empty()
