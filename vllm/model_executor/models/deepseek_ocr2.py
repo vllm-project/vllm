@@ -397,7 +397,7 @@ class DeepseekOCR2ForCausalLM(
         images_crop = images_crop.split(patches_per_image.tolist())
         for jdx in range(images_spatial_crop.size(0)):
             patches = images_crop[jdx]
-            image_ori = pixel_values[[jdx]]
+            image_ori = pixel_values[jdx : jdx + 1]
 
             global_features = self._encode_global_features(image_ori)
             local_features = self._encode_local_features(patches)
