@@ -362,6 +362,7 @@ class K3DSparkModel(nn.Module):
                 ref_cache.stride(1),
                 self._context_kv_scales,
                 cache_dtype,
+                ref_cache.size(0) * ref_cache.size(1),
             )
             return
 
@@ -395,7 +396,8 @@ class K3DSparkModel(nn.Module):
                 del self._context_cache_ptrs
             ref_cache = cache_layers[0].kv_cache
             self._layers_share_kv_block_layout = all(
-                cl.kv_cache.size(1) == ref_cache.size(1)
+                cl.kv_cache.size(0) == ref_cache.size(0)
+                and cl.kv_cache.size(1) == ref_cache.size(1)
                 and cl.kv_cache.stride(0) == ref_cache.stride(0)
                 and cl.kv_cache.stride(1) == ref_cache.stride(1)
                 for cl in cache_layers
