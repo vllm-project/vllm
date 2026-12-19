@@ -21,6 +21,8 @@ _SUPPORTED_BACKENDS = (
     Fp8MoeBackend.FLASHINFER_CUTEDSL_BATCHED,
     Fp8MoeBackend.MARLIN,
     Fp8MoeBackend.XPU,
+    # CPU AMX W8A16: MXFP8 weights, bf16 activations.
+    Fp8MoeBackend.CPU,
     # AITER FlyDSL (gfx950): auto-picked by select_mxfp8_moe_backend when
     # is_supported_config passes (gfx950 + flydsl installed + not EP). On other
     # devices / no flydsl / EP it is skipped and native is used.
@@ -38,6 +40,7 @@ _BACKEND_NAME_MAP: dict[str, Fp8MoeBackend] = {
     "deep_gemm": Fp8MoeBackend.DEEPGEMM,
     "marlin": Fp8MoeBackend.MARLIN,
     "xpu": Fp8MoeBackend.XPU,
+    "cpu": Fp8MoeBackend.CPU,
     "aiter": Fp8MoeBackend.AITER_MXFP8,
     "aiter_triton_mxfp8_mxfp8": Fp8MoeBackend.AITER_TRITON_MXFP8_MXFP8,
     "triton": Fp8MoeBackend.TRITON_MXFP8,

@@ -47,6 +47,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
     kInt8StaticChannelSym,
     kMxfp4Static,
+    kMxfp8Static,
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import CpuArchEnum, current_platform
@@ -856,6 +857,246 @@ class CPUExpertsMxfp4(mk.FusedMoEExpertsModular):
             topk_weights,
             topk_ids,
             CPUQuantMethod.MXFP4,  # moe_comp_method
+            self.w1_scale,  # w1_scale
+            self.w2_scale,  # w2_scale
+            None,  # w1_zero
+            None,  # w2_zero
+            None,  # block_size
+            w1_bias,
+            w2_bias,
+            alpha,
+            limit,
+            True,  # is_vnni
+            None,  # a1_scale
+            _CPU_ACT_METHODS[activation],
+        )
+
+
+# ===========================================================================
+# MXFP8 W8A16 MoE
+# ===========================================================================
+
+
+def prepare_mxfp8_moe_layer_for_cpu(
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """VNNI-prepack MXFP8 MoE weights and repack scales for CPU AMX kernel.
+
+    Args:
+        w13: [E, 2*N, K] float8_e4m3fn weights.
+        w2:  [E, K, N] float8_e4m3fn weights.
+        w13_scale: [E, 2*N, K//32] uint8 e8m0 scales.
+        w2_scale:  [E, K, N//32] uint8 e8m0 scales.
+
+    """
+    packed_w13 = torch.ops._C.convert_weight_packed(w13)
+    packed_w2 = torch.ops._C.convert_weight_packed(w2)
+    packed_w13_scale = torch.ops._C.convert_scale_packed(w13_scale)
+    packed_w2_scale = torch.ops._C.convert_scale_packed(w2_scale)
+    return packed_w13, packed_w2, packed_w13_scale, packed_w2_scale
+
+
+class CPUExpertsMxfp8(mk.FusedMoEExpertsModular):
+    """CPU MXFP8 W8A16 modular MoE experts."""
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return prepare_mxfp8_moe_layer_for_cpu(w13, w2, w13_scale, w2_scale)
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+    ):
+        super().__init__(
+            moe_config,
+            quant_config,
+        )
+
+    @property
+    def expects_unquantized_inputs(self) -> bool:
+        return True
+
+    @staticmethod
+    def activation_format() -> mk.FusedMoEActivationFormat:
+        return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
+    def _supports_current_device() -> bool:
+        return (
+            current_platform.is_cpu()
+            and current_platform.get_cpu_architecture() == CpuArchEnum.X86
+            and torch.cpu._is_amx_tile_supported()
+        )
+
+    @staticmethod
+    def _supports_no_act_and_mul() -> bool:
+        return False
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.GELU,
+            MoEActivation.GELU_TANH,
+        )
+
+    @staticmethod
+    def is_supported_config(
+        cls: type[mk.FusedMoEExperts],
+        moe_config: FusedMoEConfig,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+        activation_format: mk.FusedMoEActivationFormat,
+    ) -> tuple[bool, str | None]:
+        supported, reason = mk.FusedMoEExperts.is_supported_config(
+            cls, moe_config, weight_key, activation_key, activation_format
+        )
+        if not supported:
+            return supported, reason
+        if moe_config.in_dtype != torch.bfloat16:
+            return False, "CPUExpertsMxfp8 requires bfloat16 activations"
+        return True, None
+
+    @staticmethod
+    def _supports_parallel_config(
+        moe_parallel_config: FusedMoEParallelConfig,
+    ) -> bool:
+        return not moe_parallel_config.use_ep
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        # Weight-only kernel: activations stay in bf16 (W8A16).
+        return None
+
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        SUPPORTED_W_A = [
+            (kMxfp8Static, None),
+        ]
+        return (weight_key, activation_key) in SUPPORTED_W_A
+
+    @staticmethod
+    def _supports_routing_method(
+        routing_method: RoutingMethodType,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        return routing_method in [
+            RoutingMethodType.Default,
+            RoutingMethodType.Renormalize,
+            RoutingMethodType.RenormalizeNaive,
+            RoutingMethodType.DeepSeekV3,
+            RoutingMethodType.DeepseekV4,
+        ]
+
+    @staticmethod
+    def _supports_router_logits_dtype(
+        router_logits_dtype: torch.dtype | None,
+        routing_method: RoutingMethodType,
+    ) -> bool:
+        return True
+
+    def workspace_shapes(
+        self,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        global_num_experts: int,
+        local_num_experts: int,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        activation: MoEActivation,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        # fused_experts_cpu manages its own scratch space.
+        return (0,), (0,), (M, K)
+
+    def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
+        return TopKWeightAndReduceNoOP()
+
+    def apply(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        a2_scale: torch.Tensor | None,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        if expert_map is not None:
+            raise NotImplementedError(
+                "CPUExpertsMxfp8 does not support expert_map (expert parallelism)."
+            )
+        if apply_router_weight_on_input:
+            # fused_experts_cpu always applies topk_weights internally on
+            # combine; MoEPrepareAndFinalizeNoDPEPModular.prepare() would
+            # also pre-apply it to hidden_states, double-weighting the
+            # output. Not needed by any CPU MXFP8 model today.
+            raise NotImplementedError(
+                "CPUExpertsMxfp8 does not support apply_router_weight_on_input=True."
+            )
+        # Get bias and swiglu params from quant config
+        w1_bias = self.quant_config.w1_bias
+        w2_bias = self.quant_config.w2_bias
+        if w1_bias is not None and (
+            w1_bias.dtype != torch.float32 or not w1_bias.is_contiguous()
+        ):
+            w1_bias = w1_bias.to(torch.float32).contiguous()
+        if w2_bias is not None and (
+            w2_bias.dtype != torch.float32 or not w2_bias.is_contiguous()
+        ):
+            w2_bias = w2_bias.to(torch.float32).contiguous()
+        alpha = getattr(self.quant_config, "gemm1_alpha", None)
+        limit = getattr(self.quant_config, "gemm1_clamp_limit", None)
+        if activation == MoEActivation.SWIGLUOAI:
+            if alpha is None:
+                alpha = 1.702
+            if limit is None:
+                limit = 7.0
+        elif activation == MoEActivation.SILU and limit is not None:
+            raise NotImplementedError(
+                "CPUExpertsMxfp8 does not support clamped SILU."
+            )
+
+        fused_experts_cpu(
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            CPUQuantMethod.MXFP8,  # moe_comp_method
             self.w1_scale,  # w1_scale
             self.w2_scale,  # w2_scale
             None,  # w1_zero

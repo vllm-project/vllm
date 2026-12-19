@@ -228,6 +228,77 @@ inline std::tuple<__m512bh, __m512bh> cvt_mxfp4_e2m1_bf16_intrinsic_lut(__m256i 
 
 #define CVT_MXFP4_TO_BF16(a, s0, s1) cvt_mxfp4_e2m1_bf16_intrinsic_lut(a, s0, s1)
 
+// convert 16 fp8_e4m3 to fp32, exact for every encoding (subnormals and NaN included)
+inline __m512 cvt_e4m3_fp32_intrinsic(__m128i a) {
+  const __m512i x = _mm512_cvtepu8_epi32(a);
+  const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(x, _mm512_set1_epi32(0x80)), 24);
+  const __m512i body = _mm512_and_si512(x, _mm512_set1_epi32(0x7F));
+  const __m512i body_shl20 = _mm512_slli_epi32(body, 20);
+  const __mmask16 is_denorm = _mm512_cmplt_epu32_mask(body, _mm512_set1_epi32(0x08));
+  const __mmask16 is_nan = _mm512_cmpeq_epu32_mask(body, _mm512_set1_epi32(0x7F));
+  // normal: (1 + m / 8) * 2^(e - 7)
+  const __m512i normal = _mm512_add_epi32(body_shl20, _mm512_set1_epi32(120 << 23));
+  // denorm: (m / 8) * 2^-6 = (1 + m / 8) * 2^-6 - 2^-6
+  const __m512 denorm = _mm512_sub_ps(
+      _mm512_castsi512_ps(_mm512_or_si512(body_shl20, _mm512_set1_epi32(121 << 23))), _mm512_set1_ps(1.0f / 64.0f));
+  __m512i res = _mm512_mask_mov_epi32(normal, is_denorm, _mm512_castps_si512(denorm));
+  res = _mm512_mask_mov_epi32(res, is_nan, _mm512_set1_epi32(0x7FC00000));
+  return _mm512_castsi512_ps(_mm512_or_si512(res, sign));
+}
+
+// mxfp8: E4M3 elements with one E8M0 scale per 32 elements. The dequantized weight is defined as
+//
+//   w = bf16(fp32(e4m3) * 2^(e8m0 - 127))
+//
+// i.e. dequantize in fp32, then round to bf16 (the product has 4 significant bits, so the rounding
+// only matters outside of the normal range).
+
+// convert 64 mxfp8 to 2x bf16 vectors, expect vnni2 packing
+//
+// exponent-add version: E4M3 is widened to bf16 (exact), then the E8M0 scale is applied as an integer
+// add on the bf16 exponent field, same as mxfp4 above. `s0` and `s1` hold `(e8m0 - 127) << 7` per
+// lane. Zeros have no exponent to shift and keep their own bits (+0.0 / -0.0).
+//
+// The add is the definition above as long as the scaled value is a normal bf16: E4M3 exponents are
+// in [-9, 8], so that holds for every finite weight when e8m0 is in [10, 246], which the caller has
+// to check.
+inline std::tuple<__m512bh, __m512bh> cvt_mxfp8_e4m3_bf16_intrinsic_expadd(__m512i a, __m512i s0, __m512i s1) {
+  const __m512i abs_mask = _mm512_set1_epi16(0x7FFF);
+  const __m512i nan_code = _mm512_set1_epi8(0x7F);
+  const __mmask64 is_nan = _mm512_cmpeq_epi8_mask(_mm512_and_si512(a, nan_code), nan_code);
+
+  __m512i x0 = (__m512i)(CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(a, 0)));
+  __m512i x1 = (__m512i)(CVT_FP8_TO_BF16(_mm512_extracti32x8_epi32(a, 1)));
+
+  __mmask32 mask0 = _mm512_test_epi16_mask(x0, abs_mask);
+  __mmask32 mask1 = _mm512_test_epi16_mask(x1, abs_mask);
+
+  x0 = _mm512_mask_add_epi16(x0, mask0, x0, s0);
+  x1 = _mm512_mask_add_epi16(x1, mask1, x1, s1);
+
+  if (__builtin_expect(is_nan != 0, 0)) {
+    const __m512i qnan = _mm512_set1_epi16(0x7FC0);
+    x0 = _mm512_mask_mov_epi16(x0, static_cast<__mmask32>(is_nan), qnan);
+    x1 = _mm512_mask_mov_epi16(x1, static_cast<__mmask32>(is_nan >> 32), qnan);
+  }
+
+  return std::make_tuple(__m512bh(x0), __m512bh(x1));
+}
+
+// general version: `s_lo0`, `s_hi0`, `s_lo1`, `s_hi1` hold the fp32 scale 2^(e8m0 - 127) of each of
+// the 4x16 output lanes (NaN for the E8M0 NaN code). Follows the definition above literally, for
+// any scale. Weights below the normal range (|w| < 2^-126) may come out as zero: vcvtne2ps2bf16
+// flushes them, and the bf16 dot product reads denormals as zero anyway.
+inline std::tuple<__m512bh, __m512bh>
+cvt_mxfp8_e4m3_bf16_intrinsic(__m512i a, __m512 s_lo0, __m512 s_hi0, __m512 s_lo1, __m512 s_hi1) {
+  const __m512 f_lo0 = _mm512_mul_ps(cvt_e4m3_fp32_intrinsic(_mm512_extracti32x4_epi32(a, 0)), s_lo0);
+  const __m512 f_hi0 = _mm512_mul_ps(cvt_e4m3_fp32_intrinsic(_mm512_extracti32x4_epi32(a, 1)), s_hi0);
+  const __m512 f_lo1 = _mm512_mul_ps(cvt_e4m3_fp32_intrinsic(_mm512_extracti32x4_epi32(a, 2)), s_lo1);
+  const __m512 f_hi1 = _mm512_mul_ps(cvt_e4m3_fp32_intrinsic(_mm512_extracti32x4_epi32(a, 3)), s_hi1);
+
+  return std::make_tuple(_mm512_cvtne2ps_pbh(f_hi0, f_lo0), _mm512_cvtne2ps_pbh(f_hi1, f_lo1));
+}
+
 #pragma GCC diagnostic pop
 
 #endif

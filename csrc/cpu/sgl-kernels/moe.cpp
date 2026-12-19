@@ -841,6 +841,11 @@ static inline void check_moe_scales(
     TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for mxfp4.");
     TORCH_CHECK(w1_scale.value().scalar_type() == at::kByte, "expect w1_scale to be uint8.");
     TORCH_CHECK(w2_scale.value().scalar_type() == at::kByte, "expect w2_scale to be uint8.");
+  } else if constexpr (quant == CPUQuantMethod::MXFP8) {
+    TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for mxfp8.");
+    TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for mxfp8.");
+    TORCH_CHECK(w1_scale.value().scalar_type() == at::kByte, "expect w1_scale to be uint8.");
+    TORCH_CHECK(w2_scale.value().scalar_type() == at::kByte, "expect w2_scale to be uint8.");
   } else if constexpr (quant == CPUQuantMethod::FP8_W8A8) {
     TORCH_CHECK(w1_scale.has_value(), "missing w1_scale for fp8 w8a8.");
     TORCH_CHECK(w2_scale.has_value(), "missing w2_scale for fp8 w8a8.");
@@ -862,6 +867,8 @@ static inline void check_moe_scales(
     check_moe_scales<CPUQuantMethod::MXFP4>(w1_scale, w2_scale, block_size);
   } else if (moe_comp_method == CPUQuantMethod::FP8_W8A8) {
     check_moe_scales<CPUQuantMethod::FP8_W8A8>(w1_scale, w2_scale, block_size);
+  } else if (moe_comp_method == CPUQuantMethod::MXFP8) {
+    check_moe_scales<CPUQuantMethod::MXFP8>(w1_scale, w2_scale, block_size);
   }
 }
 
@@ -1050,7 +1057,7 @@ void fused_experts_cpu(
   //   5. Aq_tmp : [M, K] or [M * topk, N]
   //   6. As_tmp : [M * topk]
   //
-  // for fp8 w8a16, mxfp4, and fp8 w8a8:
+  // for fp8 w8a16, mxfp4, mxfp8, and fp8 w8a8:
   //   7. intermediate_cache0 : [M * topk, 2N]
   //   8. B_tmp : [T, MAX_CACHE_BLOCK_SIZE, BLOCK_N, std::max(K, N)]
   //
@@ -1068,7 +1075,7 @@ void fused_experts_cpu(
     buffer_size_nbytes += std::max(M * K, M * topk * N) + M * topk * sizeof(float);
   }
   if (moe_comp_method == CPUQuantMethod::FP8_W8A16 || moe_comp_method == CPUQuantMethod::MXFP4
-      || moe_comp_method == CPUQuantMethod::FP8_W8A8) {
+      || moe_comp_method == CPUQuantMethod::FP8_W8A8 || moe_comp_method == CPUQuantMethod::MXFP8) {
     buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
   }
   if (moe_comp_method == CPUQuantMethod::FP8_W8A8) {
@@ -1188,6 +1195,78 @@ void fused_experts_cpu(
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<uint8_t>(),
           packed_w2.data_ptr<uint8_t>(),
+          with_bias ? w1_bias.value().data_ptr<float>() : nullptr,
+          with_bias ? w2_bias.value().data_ptr<float>() : nullptr,
+          w1s.data_ptr<uint8_t>(),
+          w2s.data_ptr<uint8_t>(),
+          /*block_size_N*/ 1,
+          /*block_size_K*/ group_size,
+          topk_weights_.data_ptr<float>(),
+          sorted_ids,
+          expert_ids,
+          offsets,
+          M,
+          N,
+          K,
+          E,
+          topk,
+          num_tokens_post_pad,
+          alpha.has_value() ? float(alpha.value()) : 0,
+          limit.has_value() ? float(limit.value()) : 0,
+          act_func,
+          with_bias);
+    } else if (moe_comp_method == CPUQuantMethod::MXFP8) {
+      scalar_t* __restrict__ A_tmp = (scalar_t*)((void*)(intermediate_cache2 + M * topk * K));
+      float* __restrict__ C_tmp = (float*)((void*)(A_tmp + num_threads * BLOCK_M * K));
+      scalar_t* __restrict__ intermediate_cache0 = (scalar_t*)((void*)(C_tmp + num_threads * 2 * BLOCK_M * BLOCK_N));
+      scalar_t* __restrict__ B_tmp = (scalar_t*)((void*)(intermediate_cache0 + M * topk * 2 * N));
+      bool with_bias = w1_bias.has_value();
+
+      // mxfp8: E4M3 weights with one E8M0 scale per group of 32 (2^5) along K
+      constexpr int64_t group_size = 32;
+      auto w1s = w1_scale.value();
+      auto w2s = w2_scale.value();
+      TORCH_CHECK(st == at::kBFloat16, "expect hidden_states to be bfloat16 for mxfp8.");
+      TORCH_CHECK(
+          packed_w1.scalar_type() == at::kFloat8_e4m3fn && packed_w2.scalar_type() == at::kFloat8_e4m3fn,
+          "expect mxfp8 weights to be fp8_e4m3.");
+      TORCH_CHECK(
+          w1s.is_contiguous() && w2s.is_contiguous(), "expect contiguous mxfp8 scales.");
+      TORCH_CHECK(
+          w1_bias.has_value() == w2_bias.has_value(), "expect paired w1_bias and w2_bias for mxfp8.");
+      if (with_bias) {
+        const auto& b1 = w1_bias.value();
+        const auto& b2 = w2_bias.value();
+        TORCH_CHECK(
+            b1.is_cpu() && b2.is_cpu() && b1.scalar_type() == at::kFloat && b2.scalar_type() == at::kFloat
+                && b1.is_contiguous() && b2.is_contiguous(),
+            "expect contiguous float32 CPU biases for mxfp8.");
+        TORCH_CHECK(
+            b1.dim() == 2 && b1.size(0) == E && b1.size(1) == 2 * N,
+            "w1_bias shape mismatch for mxfp8.");
+        TORCH_CHECK(
+            b2.dim() == 2 && b2.size(0) == E && b2.size(1) == K,
+            "w2_bias shape mismatch for mxfp8.");
+      }
+      TORCH_CHECK(
+          K % group_size == 0 && N % group_size == 0, "expect mxfp8 K and N to be multiples of ", group_size);
+      TORCH_CHECK(
+          w1s.dim() == 3 && w1s.size(0) == E && w1s.size(1) == 2 * N && w1s.size(2) == K / group_size,
+          "w1_scale shape mismatch");
+      TORCH_CHECK(
+          w2s.dim() == 3 && w2s.size(0) == E && w2s.size(1) == K && w2s.size(2) == N / group_size,
+          "w2_scale shape mismatch");
+      fused_experts_fp_kernel_impl<scalar_t, at::Float8_e4m3fn, uint8_t, true>(
+          out_hidden_states.data_ptr<scalar_t>(),
+          intermediate_cache0,
+          intermediate_cache1,
+          intermediate_cache2,
+          A_tmp,
+          B_tmp,
+          C_tmp,
+          hidden_states.data_ptr<scalar_t>(),
+          packed_w1.data_ptr<at::Float8_e4m3fn>(),
+          packed_w2.data_ptr<at::Float8_e4m3fn>(),
           with_bias ? w1_bias.value().data_ptr<float>() : nullptr,
           with_bias ? w2_bias.value().data_ptr<float>() : nullptr,
           w1s.data_ptr<uint8_t>(),

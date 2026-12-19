@@ -112,7 +112,15 @@ inline CPUActMethod act_method_from_int(int64_t act_method) {
   return static_cast<CPUActMethod>(act_method);
 }
 
-enum class CPUQuantMethod : int64_t { BF16 = 0, INT8_W8A8 = 1, FP8_W8A16 = 2, INT4_W4A8 = 3, MXFP4 = 4, FP8_W8A8 = 5 };
+enum class CPUQuantMethod : int64_t {
+  BF16 = 0,
+  INT8_W8A8 = 1,
+  FP8_W8A16 = 2,
+  INT4_W4A8 = 3,
+  MXFP4 = 4,
+  FP8_W8A8 = 5,
+  MXFP8 = 6,
+};
 
 constexpr bool operator==(CPUQuantMethod a, int64_t b) {
   return static_cast<int64_t>(a) == b;
@@ -150,7 +158,7 @@ inline int64_t get_4bit_block_k_size(int64_t group_size) {
 // pack weight to vnni format
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
-// pack scale to blocked format for mxfp4
+// pack scale to blocked format for mxfp4 and mxfp8
 at::Tensor convert_scale_packed(at::Tensor& scale);
 
 // pack weight to vnni format for int4
@@ -184,8 +192,11 @@ void fused_experts_int8_kernel_impl(
     int64_t num_tokens_post_pad,
     CPUActMethod act_func);
 
-// moe implementations for fp8 w8a16 and mxfp4
-template <typename scalar_t, typename packed_t, typename param_t, bool is_mxfp4>
+// moe implementations for fp8 w8a16, mxfp4 and mxfp8
+//
+// `is_mx` selects the scale layout: one E8M0 scale per row and group of K, packed by
+// `convert_scale_packed` (mxfp4, mxfp8), instead of fp8 block scales.
+template <typename scalar_t, typename packed_t, typename param_t, bool is_mx>
 void fused_experts_fp_kernel_impl(
     scalar_t* __restrict__ output,
     scalar_t* __restrict__ ic0,
@@ -362,6 +373,26 @@ template <typename scalar_t>
 void tinygemm_kernel(
     const scalar_t* __restrict__ A,
     const uint8_t* __restrict__ B,
+    scalar_t* __restrict__ C,
+    scalar_t* __restrict__ Btmp,
+    float* __restrict__ Ctmp,
+    const float* __restrict__ Bbias,
+    const uint8_t* __restrict__ scale,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t lda,
+    int64_t ldb,
+    int64_t ldc,
+    bool brg,
+    int64_t block_size_K,
+    bool do_unpack = true);
+
+// mxfp8
+template <typename scalar_t>
+void tinygemm_kernel(
+    const scalar_t* __restrict__ A,
+    const at::Float8_e4m3fn* __restrict__ B,
     scalar_t* __restrict__ C,
     scalar_t* __restrict__ Btmp,
     float* __restrict__ Ctmp,
