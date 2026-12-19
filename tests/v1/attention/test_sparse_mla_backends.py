@@ -340,7 +340,7 @@ DEVICE_TYPE = current_platform.device_type
 )
 def test_rocm_long_bf16_prefill_avoids_nonpersistent_aiter(
     default_vllm_config,
-    dist_init,
+    single_rank_tp,
     workspace_init,
     monkeypatch,
     batch_name,
@@ -370,7 +370,7 @@ def test_rocm_long_bf16_prefill_avoids_nonpersistent_aiter(
     monkeypatch.setattr(rocm_aiter_ops, "mla_decode_fwd", unsupported_aiter)
     test_sparse_backend_decode_correctness(
         default_vllm_config=default_vllm_config,
-        dist_init=dist_init,
+        single_rank_tp=single_rank_tp,
         backend_cls=ROCMAiterMLASparseBackend,
         batch_name=batch_name,
         kv_cache_dtype="auto",
@@ -983,7 +983,7 @@ def _quantize_dequantize_nvfp4_ds_mla(
 )
 def test_sparse_backend_decode_correctness(
     default_vllm_config,
-    dist_init,
+    single_rank_tp,
     backend_cls,
     batch_name,
     kv_cache_dtype,
@@ -1344,6 +1344,8 @@ def test_sparse_backend_decode_correctness(
         input_size=kv_lora_rank,
         output_size=num_heads * (qk_nope_head_dim + v_head_dim),
         bias=False,
+        tp_rank=0,
+        tp_size=1,
     ).to(device=device, dtype=dtype)
     mock_kv_b_proj.weight = torch.nn.Parameter(kv_b_proj_weight.T.contiguous())
 
@@ -1430,7 +1432,7 @@ def test_sparse_backend_decode_correctness(
 
 @pytest.mark.parametrize("batch_name", ["large_q_prefill", "large_q_pure_prefill"])
 def test_flashmla_sparse_mixed_batch_chunks_long_steps(
-    default_vllm_config, dist_init, workspace_init, batch_name, monkeypatch
+    default_vllm_config, single_rank_tp, workspace_init, batch_name, monkeypatch
 ):
     """DeepSeek-layout heads at TP8 (16 per rank, e.g. Kimi K3.1 prefill) take
     the fp8 mixed-batch path; a small chunk size splits each step across
@@ -1452,7 +1454,7 @@ def test_flashmla_sparse_mixed_batch_chunks_long_steps(
     )
     test_sparse_backend_decode_correctness(
         default_vllm_config,
-        dist_init,
+        single_rank_tp,
         FlashMLASparseBackend,
         batch_name,
         "fp8_ds_mla",
@@ -1506,7 +1508,7 @@ def test_flashmla_sparse_mixed_batch_chunks_long_steps(
 )
 def test_sparse_mla_packed_stride(
     default_vllm_config,
-    dist_init,
+    single_rank_tp,
     workspace_init,
     monkeypatch,
     backend_cls,
@@ -1517,7 +1519,7 @@ def test_sparse_mla_packed_stride(
 ):
     test_sparse_backend_decode_correctness(
         default_vllm_config,
-        dist_init,
+        single_rank_tp,
         backend_cls,
         "mixed_small",
         kv_cache_dtype,
@@ -2328,7 +2330,7 @@ PREFILL_HEAD_DIMS = {
 )
 def test_sparse_backend_prefill_correctness(
     default_vllm_config,
-    dist_init,
+    single_rank_tp,
     batch_name,
     kv_cache_dtype,
     num_heads,
@@ -2599,6 +2601,8 @@ def test_sparse_backend_prefill_correctness(
         input_size=kv_lora_rank,
         output_size=num_heads * (qk_nope_head_dim + v_head_dim),
         bias=False,
+        tp_rank=0,
+        tp_size=1,
     ).to(device=device, dtype=dtype)
     mock_kv_b_proj.weight = torch.nn.Parameter(kv_b_proj_weight.T.contiguous())
 
@@ -4594,7 +4598,7 @@ def test_hisparse_invalidation_covers_every_index_group():
 
 @requires_hisparse_ops
 def test_hisparse_mixed_batch_bf16_row_split(
-    default_vllm_config, dist_init, workspace_init, monkeypatch
+    default_vllm_config, single_rank_tp, workspace_init, monkeypatch
 ):
     """Host-resident mixed batch on the bf16 path is row-split.
 
@@ -7251,7 +7255,7 @@ def test_rocm_aiter_mla_sparse_fp8_row_layout(
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend")
 @pytest.mark.parametrize("triton_sparse_mla", [False, True])
 def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
-    dist_init, workspace_init, triton_sparse_mla, monkeypatch
+    single_rank_tp, workspace_init, triton_sparse_mla, monkeypatch
 ):
     """A rope-free model cannot combine AITER's decode kernel with fp8 KV."""
     from vllm._aiter_ops import rocm_aiter_ops
@@ -7274,6 +7278,8 @@ def test_rocm_aiter_mla_sparse_refuses_fp8_rope_free(
         input_size=kv_lora_rank,
         output_size=num_heads * (qk_nope_head_dim + v_head_dim),
         bias=False,
+        tp_rank=0,
+        tp_size=1,
     ).to(device=device, dtype=torch.bfloat16)
 
     impl_cls = ROCMAiterMLASparseBackend.get_impl_cls()
