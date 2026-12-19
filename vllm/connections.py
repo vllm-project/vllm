@@ -32,15 +32,6 @@ _T = TypeVar("_T")
 # per-attempt timeout and sleeps _RETRY_BACKOFF_FACTOR ** N seconds.
 _RETRY_BACKOFF_FACTOR = 4
 _RESPONSE_READ_CHUNK_SIZE = 64 * KiB_bytes
-media_fetch_cancel_event: ContextVar[threading.Event | None] = ContextVar(
-    "media_fetch_cancel_event", default=None
-)
-
-
-def check_media_fetch_cancelled() -> None:
-    event = media_fetch_cancel_event.get()
-    if event is not None and event.is_set():
-        raise asyncio.CancelledError
 
 
 class HTTPResponseSizeExceededError(VLLMValidationError):
@@ -228,12 +219,13 @@ def _set_body_read_deadline(
 
 
 def _read_response_bytes(
+    connection: "HTTPConnection",
     response: requests.Response,
     max_bytes: int | None,
     request_budget: MediaRequestDownloadBudget | None = None,
     deadline: float | None = None,
 ) -> bytes:
-    check_media_fetch_cancelled()
+    connection.check_media_fetch_cancelled()
     max_bytes, media_download_limit = _get_response_size_limit(max_bytes)
     if max_bytes is None and request_budget is None and deadline is None:
         return response.content
@@ -258,7 +250,7 @@ def _read_response_bytes(
             media_download_limit,
             request_budget,
         )
-        check_media_fetch_cancelled()
+        connection.check_media_fetch_cancelled()
     if deadline is not None:
         _remaining_media_timeout(deadline)
     return b"".join(chunks)
@@ -393,8 +385,9 @@ def _sync_retry(
         deadline: float | None = kwargs.get("deadline")
         max_retries = max(envs.VLLM_MEDIA_FETCH_MAX_RETRIES, 1)
 
+        connection: HTTPConnection = args[0]
         for attempt in range(max_retries):
-            check_media_fetch_cancelled()
+            connection.check_media_fetch_cancelled()
             attempt_timeout = (
                 base_timeout * (_RETRY_BACKOFF_FACTOR**attempt)
                 if base_timeout is not None
@@ -413,7 +406,7 @@ def _sync_retry(
                     ) from e
                 if not _is_retryable(e) or attempt + 1 >= max_retries:
                     raise
-                check_media_fetch_cancelled()
+                connection.check_media_fetch_cancelled()
                 backoff = _RETRY_BACKOFF_FACTOR**attempt
                 _log_retry(
                     args,
@@ -430,7 +423,7 @@ def _sync_retry(
                     if deadline is not None
                     else backoff
                 )
-                cancelled = media_fetch_cancel_event.get()
+                cancelled = connection.media_fetch_cancel_event.get()
                 if cancelled is None:
                     time.sleep(delay)
                 elif cancelled.wait(delay):
@@ -507,6 +500,14 @@ class HTTPConnection:
 
         self._sync_client: requests.Session | None = None
         self._async_client: aiohttp.ClientSession | None = None
+        self.media_fetch_cancel_event: ContextVar[threading.Event | None] = ContextVar(
+            "media_fetch_cancel_event", default=None
+        )
+
+    def check_media_fetch_cancelled(self) -> None:
+        event = self.media_fetch_cancel_event.get()
+        if event is not None and event.is_set():
+            raise asyncio.CancelledError
 
     def get_sync_client(self) -> requests.Session:
         if self._sync_client is None or not self.reuse_client:
@@ -630,11 +631,11 @@ class HTTPConnection:
             # Requests accesses .content when following redirects and when
             # preparing Response.next. Provide it before either path can read.
             with response:
-                check_media_fetch_cancelled()
+                self.check_media_fetch_cancelled()
                 body = b""
                 if not allow_redirects:
                     body = _read_response_bytes(
-                        response, max_bytes, request_budget, deadline
+                        self, response, max_bytes, request_budget, deadline
                     )
                     redirect_body = body
             response._content = body
@@ -651,7 +652,7 @@ class HTTPConnection:
 
             if redirect_body is not None:
                 return redirect_body
-            return _read_response_bytes(r, max_bytes, request_budget, deadline)
+            return _read_response_bytes(self, r, max_bytes, request_budget, deadline)
 
     @_async_retry
     async def async_get_bytes(
