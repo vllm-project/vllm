@@ -1639,6 +1639,12 @@ class VllmConfig:
                 )
             return False
         if self.speculative_config is not None:
+            spec_mode = watermark_config.speculative_decoding_mode
+            if spec_mode == "forbidden":
+                raise ValueError(
+                    f"The '{watermark_config.algorithm}' watermarking algorithm "
+                    "does not support speculative decoding."
+                )
             speculative_config = self.speculative_config
             probabilistic_drafts = (
                 speculative_config.draft_sample_method == "probabilistic"
@@ -1654,23 +1660,15 @@ class VllmConfig:
                     "eagle, eagle3 and mtp speculative decoding, and not LiLiCorr "
                     "or DSpine drafters yet."
                 )
-            if (
-                probabilistic_drafts
-                and not watermark_config.allow_target_only_watermarking
-                and not watermark_config.supports_speculative_decoding
-            ):
-                raise ValueError(
-                    f"The '{watermark_config.algorithm}' watermarking algorithm "
-                    "does not support speculative decoding with probabilistic "
-                    "drafts. Use draft_sample_method='greedy', or set "
-                    "allow_target_only_watermarking=true to leave draft tokens "
-                    "unwatermarked."
-                )
-            if (
-                probabilistic_drafts
-                and watermark_config.allow_target_only_watermarking
-                and not watermark_config.supports_speculative_decoding
-            ):
+            if probabilistic_drafts and spec_mode == "target_only_opt_in":
+                if not watermark_config.allow_target_only_watermarking:
+                    raise ValueError(
+                        f"The '{watermark_config.algorithm}' watermarking algorithm "
+                        "does not support speculative decoding with probabilistic "
+                        "drafts. Use draft_sample_method='greedy', or set "
+                        "allow_target_only_watermarking=true to leave draft tokens "
+                        "unwatermarked."
+                    )
                 logger.warning_once(
                     "Target-only watermarking leaves accepted draft tokens "
                     "unwatermarked, weakening detectability in proportion to the "

@@ -65,11 +65,8 @@ Watermark contexts use generated tokens only. The first `context_width` tokens
 use ordinary sampling, independently of context deduplication. Prompt tokens
 are not needed for detection.
 
-`allow_target_only_watermarking` defaults to false and only has an effect with
-probabilistic speculative drafts. It permits probabilistic drafting with a
-watermarking algorithm that does not support it natively, at the cost of
-weaker detectability. Greedy drafts, the default, work with every algorithm and
-do not need it. See [Speculative decoding](#speculative-decoding).
+`allow_target_only_watermarking` defaults to false. Enable it to use `gumbel`
+with probabilistic drafts. See [Speculative decoding](#speculative-decoding).
 
 ## Monitoring
 
@@ -147,19 +144,19 @@ Parallel drafting is supported only by `dflash`, including DFlash2
 (`DFlash2DraftModel`), and `dspark`. LiLiCorr (`LiLiCorrDraftModel`)
 and DSpine (`DSpineDraftModel`) drafters are not supported.
 
-With greedy drafts, which are the default, a draft is accepted only when it
-equals the token that non-speculative watermarked decoding would sample. Every
-output token is that sample, so the watermark is as strong as without
-speculative decoding, for every algorithm. `temperature=0` and non-watermarked
-requests use ordinary verification.
+Only `gumbel` and `dual_key_gumbel` support speculative decoding.
+`synthid_text` rejects both draft methods, even with
+`allow_target_only_watermarking` enabled.
 
-With `"draft_sample_method": "probabilistic"`, a watermarking algorithm without
-native speculative-decoding support is rejected before model loading. Set
-`"allow_target_only_watermarking": true` to allow it: accepted draft tokens are
-not watermarked, while target-side rejection recovery and bonus sampling remain
-watermarked. The watermark signal is diluted in proportion to the share of
-output tokens supplied by accepted drafts; rejected drafts do not dilute it
-because their recovery tokens are watermarked.
+With greedy drafts, the default, vLLM accepts a draft token only when it
+matches the token that watermarked sampling would produce without speculation.
+This preserves the watermark for both algorithms. Requests with
+`temperature=0` or watermarking disabled use ordinary verification.
+
+With `"draft_sample_method": "probabilistic"`, `gumbel` requires
+`"allow_target_only_watermarking": true`. Accepted draft tokens are
+unwatermarked. Target-side rejection recovery and bonus tokens carry the
+watermark, so a larger share of accepted drafts weakens detection.
 
 For `dual_key_gumbel` with probabilistic drafting, `alpha` has no effect. The
 speculative protocol selects the key for each token instead.
@@ -253,8 +250,19 @@ vllm serve MODEL \
 
 ### SynthID-Text
 
-[SynthID-Text](https://www.nature.com/articles/s41586-024-08025-4) is planned but
-not currently implemented.
+[SynthID-Text](https://www.nature.com/articles/s41586-024-08025-4) reweights the
+processed distribution with `depth` two-candidate tournament layers (default 30,
+at most 32) and then samples from it with the request's random sampler. The
+g-value of layer `l` is bit `l` of one Philox word for the context and candidate
+token, under a key derived from the configured key. Detection counts how many of
+these bits are set across all scored tokens and reports a binomial p-value with
+`SynthIDTextWatermarkDetector(key=42, depth=30)`. SynthID-Text does not support
+speculative decoding, even with `allow_target_only_watermarking`.
+
+```bash
+vllm serve MODEL \
+  --watermark-config '{"algorithm":"synthid_text","key":42,"depth":30}'
+```
 
 ## Pseudorandom functions
 
@@ -334,8 +342,7 @@ watermarked output or to modify watermarked text so it is no longer detected.
 
 ## Limitations
 
-- With probabilistic drafts, not all watermarking algorithms have native
-  speculative-decoding support. Greedy drafts work with every algorithm.
+- Only `dual_key_gumbel` supports both draft methods without an opt-in.
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
 - Global custom logits processors are not supported.
