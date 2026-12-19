@@ -246,3 +246,93 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+@pytest.mark.parametrize("mode", ["async", "prefetch", "started_late"])
+def test_expired_async_lookup_does_not_cache_miss(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket], mode: str
+) -> None:
+    client, peer = lookup_service
+    release_executor = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+        except Exception as exc:
+            errors.append(exc)
+
+    client.executor.submit(release_executor.wait)
+    server = threading.Thread(target=serve)
+    server.start()
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        try:
+            if mode == "started_late":
+                assert client.lookup("queued", 128, [], non_block=True) is None
+                threading.Event().wait(LOOKUP_TIMEOUT_S + 0.1)
+                release_executor.set()
+                client.executor.submit(lambda: None).result(timeout=5)
+                result = client.lookup("queued", 128, [], non_block=True)
+                assert result is not None
+            else:
+                result = requests.submit(
+                    _resolve_lookup, client, "queued", mode
+                ).result(5)
+            assert result.hit_length == 0
+            assert not client.circuit_breaker.is_open
+
+            # Retrying the same waiting request within lookup_prefetch_ttl_s
+            # must query the store rather than return a cached synthetic miss.
+            release_executor.set()
+            result = requests.submit(_resolve_lookup, client, "queued", "async").result(
+                5
+            )
+            assert result.hit_length == 32
+        finally:
+            release_executor.set()
+            server.join(10)
+    assert not server.is_alive()
+    assert not errors
+
+
+def test_timed_out_async_lookup_does_not_pin_miss_after_recovery(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket],
+) -> None:
+    client, peer = lookup_service
+    release_reply = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            assert release_reply.wait(10)
+            peer.send(encode_lookup_response(MooncakeLookupResult(32)))
+            peer.recv_multipart()
+            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        try:
+            result = requests.submit(_resolve_lookup, client, "slow", "async").result(5)
+            assert result.hit_length == 0
+            assert client.circuit_breaker.is_open
+
+            # After the abandoned reply drains and the breaker cooldown elapses,
+            # retrying the same request must hit the recovered store.
+            release_reply.set()
+            deadline = time.monotonic() + 5
+            while client.circuit_breaker.is_open:
+                assert time.monotonic() < deadline
+                threading.Event().wait(0.001)
+            result = requests.submit(_resolve_lookup, client, "slow", "async").result(5)
+            assert result.hit_length == 16
+            assert not client.circuit_breaker.is_open
+        finally:
+            release_reply.set()
+            server.join(10)
+    assert not server.is_alive()
+    assert not errors

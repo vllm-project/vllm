@@ -3198,7 +3198,10 @@ class LookupKeyClient:
                 else:
                     self.circuit_breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
-                state.result = MooncakeLookupResult(0)
+                # Drop synthetic fallback misses so waiting requests retry once
+                # resources or the store recover instead of reading a cached 0.
+                self.discard(req_id)
+                return MooncakeLookupResult(0)
         result = state.result
         if not non_block:
             self.discard(req_id)
