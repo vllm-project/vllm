@@ -831,6 +831,26 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     _drain(scheduler)
 
 
+def test_preempted_prefill_resumes_from_its_progress():
+    """A request preempted mid-prefill commits the state its last chunk ended
+    on, with its KV, so it resumes there instead of from the start."""
+    scheduler = _scheduler(
+        [_fa_group(), _mamba_group()], num_blocks=48, max_num_batched_tokens=32
+    )
+    cache = _cache(scheduler)
+    prompt = list(range(100))
+    request = _request(prompt, max_tokens=4)
+    scheduler.add_request(request)
+    _step(scheduler)
+    _step(scheduler)
+    assert request.num_computed_tokens == 64
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    check_cache(cache)
+    assert _hit(scheduler, prompt) == 64
+    _drain(scheduler)
+
+
 # Matches equal block mode's finder on the same pool.
 
 

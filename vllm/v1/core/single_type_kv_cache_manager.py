@@ -2984,13 +2984,21 @@ class MambaManager(SingleTypeKVCacheManager):
                     self._record_cached_boundary(request.request_id, block)
 
     def _decode_resume_block_idx(
-        self, request_id: str, processed_tokens: int, num_prompt_tokens: int
+        self,
+        request_id: str,
+        processed_tokens: int,
+        num_prompt_tokens: int,
+        *,
+        preempted: bool = False,
     ) -> int | None:
-        """Index of the state block at the latest common boundary past the
-        prompt, or `None` if there is none."""
+        """Decode retains the latest boundary. A preempted prefill can only
+        reuse the state at the exact end of its last completed chunk."""
         boundary = round_down(processed_tokens, self.scheduler_block_size)
         idx = boundary // self.block_size - 1
-        if idx < num_prompt_tokens // self.block_size:
+        if idx < 0 or (
+            idx < num_prompt_tokens // self.block_size
+            and not (preempted and processed_tokens == boundary)
+        ):
             return None
         blocks = self.req_to_blocks.get(request_id, ())
         if idx < len(blocks) and blocks[idx].is_null:
@@ -3001,12 +3009,21 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state."""
-        if self.keep_decode_resume_state:
+        # The scheduler frees a preempted request before changing RUNNING to
+        # PREEMPTED. Finished and failed requests cannot publish prefill state.
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        preempted = (
+            self.on_checkpoint is not None
+            and request.status == RequestStatus.RUNNING
+            and 0 < processed < request.num_prompt_tokens
+        )
+        if self.keep_decode_resume_state or preempted:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
                 request.request_id,
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+                processed,
                 request.num_prompt_tokens,
+                preempted=preempted,
             )
             num_hashed_tokens = (
                 len(request.block_hashes) * self.block_pool.hash_block_size
