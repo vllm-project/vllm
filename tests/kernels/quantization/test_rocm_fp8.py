@@ -478,6 +478,24 @@ def test_fp8_per_tensor_quant_matches_reference(shape):
 
 
 @fp8_only
+def test_dynamic_per_tensor_scale_with_aiter(default_vllm_config, monkeypatch):
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
+    from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+
+    with monkeypatch.context() as mp:
+        mp.setenv("VLLM_ROCM_USE_AITER", "1")
+        mp.setenv("VLLM_ROCM_USE_AITER_LINEAR", "1")
+        _reload_envs()
+        rocm_aiter_ops.refresh_env_variables()
+        quant = QuantFP8(static=False, group_shape=GroupShape.PER_TENSOR)
+        x = torch.linspace(-1, 1, 768, dtype=torch.float16, device=DEVICE).view(1, -1)
+        _, scale = quant.forward_hip(x)
+        _, ref_scale = ref_dynamic_per_tensor_fp8_quant(x)
+        torch.testing.assert_close(scale, ref_scale)
+
+
+@fp8_only
 def test_aiter_group_fp8_quant_roundtrip():
     from aiter import dtypes
 
