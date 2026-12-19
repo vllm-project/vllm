@@ -319,7 +319,6 @@ steps:
       - csrc/moe/moe_align_sum_kernels.cu
       - csrc/moe/topk_softmax_kernels.cu
       - csrc/pos_encoding_kernels.cu
-      - csrc/rocm/dispatch_utils.h
       - csrc/rocm/skinny_gemms.cuh
       - csrc/rocm/skinny_gemms_wvsplitk.cu
       - csrc/rocm/skinny_gemms_wvsplitkq.cu
@@ -409,7 +408,6 @@ steps:
       - csrc/cub_helpers.h
       - csrc/cuda_vec_utils.cuh
       - csrc/dispatch_utils.h
-      - csrc/rocm/dispatch_utils.h
       - csrc/rocm/skinny_gemms.cuh
       - csrc/rocm/skinny_gemms_wvsplitk.cu
       - csrc/rocm/skinny_gemms_wvsplitkq.cu
