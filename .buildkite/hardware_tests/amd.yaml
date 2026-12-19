@@ -3,7 +3,7 @@ group: Hardware - AMD Build
 # ROCm images: .buildkite/scripts/rocm/build.sh + docker/docker-bake-rocm.hcl. ci-infra's AMD CI pipeline
 # (test-template-amd.j2) renders these same steps and sets ROCM_CI_REPO (trusted rocm/vllm-ci, else rocm/vllm-dev).
 # The base step ensures the content-keyed stack (+ -wheels), runtime and test-deps images; the build
-# step adds the per-commit test image. Base groups are per stack/repo/PR/branch.
+# step adds the per-commit test image. Base groups are per stack/repo/PR/branch/ToT.
 steps:
   - label: ":docker: Ensure ROCm stack + runtime"
     key: refresh-rocm-base-amd
@@ -14,7 +14,7 @@ steps:
       - bash .buildkite/scripts/rocm/build.sh rocm base
     timeout_in_minutes: 540   # a key miss rebuilds the stack (hours); a hit takes seconds
     concurrency: 1
-    concurrency_group: "vllm/rocm/base/rocm/$ROCM_CI_REPO/$BUILDKITE_PULL_REQUEST/$BUILDKITE_BRANCH"
+    concurrency_group: "vllm/rocm/base/rocm/$ROCM_CI_REPO/$BUILDKITE_PULL_REQUEST/$BUILDKITE_BRANCH/tot${ROCM_TOT:-0}"
     retry:
       automatic:
         - exit_status: 75  # Registry error or infrastructure fault (build.sh)

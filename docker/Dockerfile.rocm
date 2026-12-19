@@ -239,6 +239,10 @@ RUN for src in state-spaces/mamba@${MAMBA_COMMIT} Dao-AILab/causal-conv1d@${CAUS
         && git -C "$d" submodule update -q --init --recursive \
         && sed -i 's/-std=c++17/-std=c++20/g' "$d/setup.py" || exit 1; \
     done \
+    # Newer hipCUB brings libhipcxx's cuda::std, which mamba's alias would redefine
+    # (TODO: drop once mamba guards it).
+    && sed -i 's/^ *namespace std = ::std;/#ifndef _HIPCUB_HAS_DEVICE_SYSTEM_STD\n&\n#endif/' \
+        /tmp/src/state-spaces/mamba/csrc/selective_scan/uninitialized_copy.cuh \
     && MAMBA_FORCE_BUILD=TRUE CAUSAL_CONV1D_FORCE_BUILD=TRUE \
     python3 -m pip wheel --no-build-isolation --no-deps -w /app/mamba_install \
         /tmp/src/state-spaces/mamba /tmp/src/Dao-AILab/causal-conv1d \
