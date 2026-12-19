@@ -25,8 +25,9 @@ class PauseState(enum.IntEnum):
     """Scheduler pause state.
 
     - UNPAUSED: Normal operation
-    - PAUSE_NEW: No new requests are scheduled, requests already in
-                 running state or holding KV blocks are scheduled.
+    - PAUSE_NEW: No new requests are scheduled, requests that already
+                 started (running or preempted) or hold KV blocks are
+                 scheduled.
     - PAUSE_ALL: No requests are scheduled
     """
 
