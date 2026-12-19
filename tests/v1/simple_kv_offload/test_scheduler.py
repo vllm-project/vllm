@@ -34,7 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector i
 )
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_request_block_hasher,
@@ -1472,6 +1472,37 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
         meta = sched.build_connector_meta(make_scheduler_output({}))
         assert not meta.store_gpu_blocks
     gpu_pool.free_blocks(fillers)
+
+
+def test_lazy_store_after_snapshot_cache_drains() -> None:
+    """An old long prompt must not cause a scan to pin every short prompt."""
+    config = _make_kv_cache_config(96, num_groups=2)
+    config.prefix_cache_retention_interval = 0
+    fix = make_scheduler(num_cpu_blocks=96, lazy=True, kv_cache_config=config)
+    sched = fix.scheduler
+    manager = KVCacheManager(config, 1024, BLOCK_SIZE, BLOCK_SIZE)
+    pool = manager.block_pool
+    sched.bind_gpu_block_pool(pool)
+
+    def prefill(num_blocks: int) -> str:
+        request = make_request(num_blocks, extra_tokens=0)
+        assert manager.allocate_slots(request, request.num_tokens) is not None
+        request.num_computed_tokens = request.num_tokens
+        manager.free(request)
+        return request.request_id
+
+    prefill(32)
+    # Evict the long prefix, then leave only short prompts available.
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    output = make_scheduler_output({})
+    output.finished_req_ids.update(prefill(2) for _ in range(6))
+    fillers = pool.get_new_blocks(pool.get_num_uncached_free_blocks(config.num_blocks))
+    available = pool.get_num_free_blocks()
+    meta = sched.build_connector_meta(output)
+    assert 0 < pool.get_num_free_blocks() < available
+    simulate_store_completion(sched, meta.store_event)
+    assert pool.get_num_free_blocks() == available
+    pool.free_blocks(fillers)
 
 
 # ---------------------------------------------------------------------------

@@ -1845,6 +1845,14 @@ def test_dcp_target_allocates_replicated_draft_independently(
     assert num_cached == 64
     assert [len(group) for group in cached_blocks.blocks] == [1, 4]
 
+    if sliding_window is None:
+        request.num_computed_tokens = 65
+        manager.cache_blocks(request)
+        manager.free(request)
+        # The target block alone cannot resume without all four draft blocks.
+        manager.block_pool.evict_blocks({cached_blocks.blocks[1][2].block_id})
+        assert manager.get_computed_blocks(cached_request)[1] == 0
+
 
 def test_dcp_hybrid_target_pads_replicated_draft_pages(monkeypatch):
     """A hybrid target keeps a layer-compact layout next to a replicated draft:

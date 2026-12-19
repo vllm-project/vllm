@@ -97,10 +97,9 @@ def _decode_lazy_block_hash(
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
     result: StoreEventResult = field(default_factory=StoreEventResult)
-    # Free-queue blocks pinned by a lazy scan.
+    # Blocks pinned by a lazy scan.
     lazy_block_ids: tuple[int, ...] = ()
-    # Those the scan found in its window, in free-queue order. The others are
-    # prefix blocks pulled in from elsewhere in the queue.
+    # Candidates in eviction order, excluding blocks added to complete a prefix.
     lazy_window_block_ids: tuple[int, ...] = ()
 
     def iter_plans(self):
@@ -298,6 +297,7 @@ class UMBPStoreConnectorScheduler:
         )
         self._lookup_coordinator = (
             get_kv_cache_coordinator(
+                enable_snapshot_cache=vllm_config.cache_config.enable_snapshot_cache,
                 kv_cache_config=lookup_config,
                 max_model_len=max_model_len,
                 max_in_flight_tokens=vllm_config.max_in_flight_tokens,
@@ -941,7 +941,7 @@ class UMBPStoreConnectorScheduler:
         if self.lazy_offload:
             # Requests finishing (request_finished), admitted or preempted, or
             # growing into new blocks are what move the eviction end of the
-            # free queue. Steps without them skip the scan.
+            # queue. Steps without them skip the scan.
             if (
                 scheduler_output.scheduled_new_reqs
                 or scheduler_output.preempted_req_ids
@@ -1022,9 +1022,7 @@ class UMBPStoreConnectorScheduler:
         observed_keys: set[str] = set()
         expanded_chains: dict[int, int] = {}
         visited_by_group: dict[int, int] = {}
-        unhashed = 0
         walked: list[KVCacheBlock] = []
-        window_position: dict[int, int] = {}
         in_flight_keys = {
             key for event in self._store_events.values() for key in event.iter_keys()
         }
@@ -1051,13 +1049,9 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             candidates.append((block, key, group_id, block_hash))
 
-        for covered, block in enumerate(pool.free_block_queue.iter_blocks_after(None)):
-            if covered >= self._lazy_target_blocks:
-                break
-            if block.is_null or block.block_hash is None:
-                unhashed += 1
-                continue
-            window_position[block.block_id] = covered
+        blocks = pool.get_offload_candidates(self._lazy_target_blocks)
+        for block in blocks:
+            assert block.block_hash is not None
             # Allocation moves this window nearly every step under load, so
             # most blocks were already resolved by an earlier scan.
             if settled.get(block.block_id) == block.block_hash:
@@ -1089,15 +1083,14 @@ class UMBPStoreConnectorScheduler:
                 and expected_tail_hash not in aliases.get(block.block_id, ())
             ):
                 # Block IDs are recycled. Do not expand a prefix chain whose
-                # tail identity no longer matches the free-queue block.
+                # tail identity no longer matches the candidate.
                 del self._lazy_prefix_chains_by_block[block.block_id]
                 continue
             start = expanded_chains.get(id(chain), 0)
             if chain_index < start:
                 continue
             expanded_chains[id(chain)] = chain_index + 1
-            # Tail first, as core freed them, so completed stores return the
-            # chain to the free queue in its original eviction order.
+            # Preserve tail-first eviction order when the store completes.
             for block_id, key, group_id, block_hash in reversed(
                 chain[start : chain_index + 1]
             ):
@@ -1115,11 +1108,9 @@ class UMBPStoreConnectorScheduler:
                 add_candidate(prefix_block, key, group_id, block_hash)
 
         logger.debug(
-            "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
-            "keys_by_group=%s candidates=%d",
+            "UMBP lazy scan target=%d free=%d walked=%d keys_by_group=%s candidates=%d",
             self._lazy_target_blocks,
-            getattr(pool.free_block_queue, "num_free_blocks", -1),
-            unhashed,
+            pool.get_num_free_blocks(),
             len(walked),
             tuple(sorted(visited_by_group.items())),
             len(candidates),
@@ -1154,11 +1145,9 @@ class UMBPStoreConnectorScheduler:
         plans, ok = self._lazy_plans_for_hits(candidates, hits)
         if ok:
             self._settle_lazy_blocks(walked)
-        window = sorted(
-            {plan.block_id for plan in plans} & window_position.keys(),
-            key=window_position.__getitem__,
-        )
-        return plans, tuple(window), ok
+        planned = {plan.block_id for plan in plans}
+        window = tuple(b.block_id for b in blocks if b.block_id in planned)
+        return plans, window, ok
 
     def _settle_lazy_blocks(self, walked: Sequence[KVCacheBlock]) -> None:
         """Mark walked blocks whose keys and prefix chain are all confirmed."""

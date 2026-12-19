@@ -1124,3 +1124,24 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         del engine
         torch.accelerator.empty_cache()
         cleanup_dist_env_and_memory()
+
+
+def test_reuse_full_block_before_partial_mamba_checkpoint(vllm_runner):
+    """A fork before the partial snapshot can reuse the first prefill chunk."""
+    chunk = 3 * BLOCK_SIZE
+    prompt = list(range(4 * BLOCK_SIZE - 1))
+    with vllm_runner(
+        "Qwen/Qwen3.5-0.8B",
+        block_size=BLOCK_SIZE,
+        prefix_match_unit=16,
+        max_num_batched_tokens=chunk,
+        max_model_len=4 * BLOCK_SIZE,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+    ) as runner:
+        llm = runner.get_llm()
+        params = SamplingParams(temperature=0, max_tokens=1)
+        llm.generate([TokensPrompt(prompt_token_ids=prompt)], params)
+        fork = TokensPrompt(prompt_token_ids=prompt[: chunk + 16] + [5000])
+        assert llm.generate([fork], params)[0].num_cached_tokens == chunk

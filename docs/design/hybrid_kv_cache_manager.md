@@ -160,15 +160,23 @@ In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] 
 
 ## Prefix caching
 
-For simplicity, we assume `block_size=1` in this section.
+### Prefix snapshots
 
-### High level idea
+On supported hybrid models, `KVCacheCoordinator` indexes reusable prefixes by hash in `SnapshotCache`. A snapshot records the blocks each KV cache group needs to resume at the same token boundary. For example, a Mamba state at token 64 is useful only if the attention groups also have the blocks they need at token 64.
+
+Snapshots share blocks with their parents. Evicting a snapshot releases its references while preserving the blocks that other snapshots or active requests still need.
+
+### Block-based APC [deprecated]
+
+For the opt-out settings, see [Automatic Prefix Caching](../features/automatic_prefix_caching.md#enabling-apc-in-vllm).
+
+For simplicity, we assume `block_size=1` in this section.
 
 The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. That means the same tokens of different groups are cached and evicted independently.
 
 When a new request comes in, we check the cache hit prefix of each group, and return the intersection of these groups as the cached prefix of the request. See below for the detailed algorithm for checking the cache hit of one group & performing the intersection.
 
-### Case 0: full attention only models
+#### Case 0: full attention only models
 
 For full attention layers, blocks are allocated for all tokens in the request. For details on the underlying design, see [Prefix Caching](prefix_caching.md)
 
@@ -176,7 +184,7 @@ To find the longest cache hit prefix of a request, we enumerate from left (the f
 
 ![Prefix Caching of Full Attention](../assets/design/hybrid_kv_cache_manager/full_attn.png)
 
-### Case 1: sliding window attention only models
+#### Case 1: sliding window attention only models
 
 For sliding window attention layers, a naive implementation for memory allocation is to allocate `sliding_window_size` blocks and fill in the blocks in a round-robin way. But this naive implementation is not compatible with prefix caching so we didn't pick this design. In vLLM,  we allocate different blocks for different tokens and free blocks that are outside the sliding window.
 
@@ -193,7 +201,7 @@ There are 3 possible cache hit prefixes:
 
 We can check the cache hit from right to left, and early exit when we find a match.This is opposite from full attention, where we check from left to right and early exit when the match fails. One potential cons (compared to full attention) is that we end up iterating over the entire list of tokens when there's no match, which is often a common case. This could potentially cause non-negligible overheads, but fine with full + swa, as discussed below.
 
-### Case 2: sliding window attention + full attention models
+#### Case 2: sliding window attention + full attention models
 
 The first problem is how to find the cache hit prefix. We need to "intersect" the cache hits of global and sliding window attention layers by:
 
@@ -202,11 +210,11 @@ The first problem is how to find the cache hit prefix. We need to "intersect" th
 
 It can be ensured that the resulting cache hit of sliding window attention layers is also a cache hit of full attention layers. This is more efficient than finding all possible prefixes of each group and doing the intersection, because our approach can exit early if there is no cache hit.
 
-The algorithm applies to models with exactly two attention types full attention + X, where X can be an arbitrary efficient attention algorithm like sliding window, llama 4 local attention, and mamba. It doesn't support models without full attention layers, and models with more than 2 types of attention. This is enough for most hybrid models at the moment of writing this doc.
+With more than two attention types, the coordinator repeats the lookup until all groups agree on a prefix length.
 
 The second question is the cache eviction policy. All KV cache groups share a single `FreeKVCacheBlockQueue` organized into three eviction tiers: uncached blocks at the front, a middle deprioritized tier (FIFO, inserted before `_cached_head`), and normal LRU-cached blocks at the tail. Blocks normally enter the LRU tail when freed, either because the request is finished or the block is out of the sliding window.
 
-### Case 3: mamba models
+#### Case 3: mamba models
 
 Models with mamba layers + full attention layers support prefix caching via the full attention + X algorithm in case 2, with the Mamba state cached at block boundaries.
 
@@ -224,7 +232,7 @@ The `KVCacheManager` is organized into 3 layers:
 - **[KVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinator]**: coordinate per-group SingleTypeKVCacheManagers to generate the allocation result of a request. Depending on the model's configuration, one of these coordinators is chosen:
     - **[KVCacheCoordinatorNoPrefixCache][vllm.v1.core.kv_cache_coordinator.KVCacheCoordinatorNoPrefixCache]**: Used when prefix caching is disabled.
     - **[UnitaryKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.UnitaryKVCacheCoordinator]**: If only one KV cache group. The prefix caching logic is simplified as no intersection is needed.
-    - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Handles exactly two KV cache groups (must include one full‑attention group plus one other efficient‑attention group). Other cases are not implemented. You can disable prefix caching to use the KVCacheCoordinatorNoPrefixCache.
+    - **[HybridKVCacheCoordinator][vllm.v1.core.kv_cache_coordinator.HybridKVCacheCoordinator]**: Finds the longest prefix that all cacheable groups can reuse.
 - **[SingleTypeKVCacheManager][vllm.v1.core.single_type_kv_cache_manager.SingleTypeKVCacheManager]**: Each instance manages allocation and prefix caching for one KV cache group, implementing the attention‑type–specific logic (e.g., full attention, sliding window, Mamba).
 
 The blue box in the above figure shows the case with 10 full attention layers and 20 sliding window attention layers, thus:

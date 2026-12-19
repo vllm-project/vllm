@@ -4790,8 +4790,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -4814,7 +4813,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
 
     # request should be preempted now
     runner.run(
@@ -4825,8 +4824,8 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
-    runner.scheduler.reset_prefix_cache()
+    pool.free_blocks(held)
+    assert runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
         generate_store_output(keys)
@@ -7729,8 +7728,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -7752,7 +7750,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    free_block_queue.num_free_blocks = 0
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -7761,7 +7759,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    pool.free_blocks(held)
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 
@@ -9041,11 +9039,10 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
         ),
     ]
 
-    # Use 4 GPU blocks (2 per group) so run 2 reuses the same blocks,
-    # triggering a fence-based flush.
+    # One null block and one per group force both stored blocks to be reused.
     runner = request_runner(
         block_size=block_size,
-        num_gpu_blocks=4,
+        num_gpu_blocks=3,
         async_scheduling=False,
         kv_cache_groups=kv_cache_groups,
     )

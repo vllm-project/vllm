@@ -63,6 +63,16 @@ class SingleTypeKVCacheManager(ABC):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
+    # Every block from the start of the prefix is required at every hit.
+    requires_full_context: ClassVar[bool] = False
+
+    # Sparse retention skips intermediate prefill blocks.
+    supports_sparse_retention: ClassVar[bool] = False
+
+    # The remaining prefill can rebuild missing context. A shorter hit
+    # never requires additional cached blocks for this group.
+    can_refill_context: ClassVar[bool] = False
+
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
 
@@ -93,6 +103,17 @@ class SingleTypeKVCacheManager(ABC):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         """Tokens before a step's first position to keep readable; 0 means no limit."""
         return 0
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls, params: Params, hit_length: int, num_request_tokens: int
+    ) -> int:
+        """Tokens immediately before a prefix hit that must be cached to resume.
+
+        A window may extend past the start of the request. Zero means the
+        remaining prefill supplies all the context this group needs.
+        """
+        return hit_length
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
@@ -237,11 +258,11 @@ class SingleTypeKVCacheManager(ABC):
             untracked_list
         )
 
-        # {req_id: The number of cached blocks for this given request}
-        # This is used to track the number of cached blocks for each request.
-        # This is only used to track the RUNNING requests, we do not track the
-        # data for preempted ones.
+        # First block not yet processed by cache_blocks for each running request.
+        # Sparse retention can leave earlier blocks unhashed. Preemption resets it.
         self.num_cached_block: dict[str, int] = {}
+        # First block to revisit, including after sparse prefill or a draft tail.
+        self._num_retired_blocks: dict[str, int] = {}
 
         self.kv_cache_group_id = kv_cache_group_id
         self._null_block = block_pool.null_block
@@ -571,6 +592,10 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
+    def has_computed_block(self, request_id: str, index: int) -> bool:
+        """Exclude pending connector loads even if the request counts their tokens."""
+        return index < self.num_cached_block.get(request_id, 0)
+
     def estimate_cached_tokens(self, request_id: str) -> int:
         """Estimate the longest hashed token prefix for `request_id`."""
         for block in reversed(self.req_to_blocks.get(request_id, ())):
@@ -646,8 +671,7 @@ class SingleTypeKVCacheManager(ABC):
                 (replay / shared-prefix); a positive multiple of
                 `scheduler_block_size` keeps a tail once per that-sized segment
                 (SWA only; Mamba accepts only `None` or `0`).
-            replay_boundaries: Positions a later request replaying this prompt
-                can resume at, from `replay_boundaries`.
+            replay_boundaries: Prompt replay positions and any shared-prefix junction.
 
         """
         if not self.prefix_cacheable(self.manager_config):
@@ -659,13 +683,6 @@ class SingleTypeKVCacheManager(ABC):
         if num_cached_blocks >= num_full_blocks:
             return
 
-        # Token boundaries whose reachable tail must be retained under sparse
-        # retention: every position a replaying sibling can resume at (see
-        # ``replay_boundaries``) and any detected shared-prefix junction.
-        reachable_boundaries = [*replay_boundaries]
-        if request.shared_prefix_boundary:
-            reachable_boundaries.append(request.shared_prefix_boundary)
-
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,
             end_block=num_full_blocks,
@@ -673,7 +690,7 @@ class SingleTypeKVCacheManager(ABC):
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             retention_interval=retention_interval,
-            reachable_boundaries=reachable_boundaries,
+            reachable_boundaries=replay_boundaries,
             dcp_world_size=self.dcp_world_size,
         )
         self.block_pool.cache_full_blocks(
@@ -730,19 +747,26 @@ class SingleTypeKVCacheManager(ABC):
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
+        self._num_retired_blocks.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
+
+    def _get_skipped_block_range(
+        self, processed_computed_tokens: int, num_prompt_tokens: int | None
+    ) -> tuple[int, int]:
+        skipped = self.get_num_skipped_tokens(processed_computed_tokens)
+        return 0, skipped // self.block_size
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache blocks retained until the request stops computing."""
         return None
 
     def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache blocks that are only retained once the request is freed."""
+        """Deprecated. Publish the block cache's retained state on release."""
         return None
 
     def reset_prefix_cache(self) -> None:
-        """Reset any per-manager prefix-cache metadata."""
+        """Deprecated. Reset the block cache's per-manager metadata."""
         return None
 
     @classmethod
@@ -759,7 +783,9 @@ class SingleTypeKVCacheManager(ABC):
         dcp_world_size: int = 1,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
-        """Get the longest cache hit prefix of the blocks that is not longer than
+        """Deprecated. Only the block prefix cache uses per-manager lookup.
+
+        Get the longest cache hit prefix of the blocks that is not longer than
         `max_length`. The prefix should be a common prefix hit for all the
         kv cache groups in `kv_cache_group_ids`. If no cache hit is found,
         return an empty list.
@@ -790,33 +816,6 @@ class SingleTypeKVCacheManager(ABC):
         """
         raise NotImplementedError
 
-    def _remove_blocks_in_range(
-        self,
-        request_id: str,
-        first_block: int,
-        last_block: int,
-    ) -> None:
-        """Free blocks in `[first_block, last_block)` and replace with null_block.
-
-        Iterates backward so newly-evictable tail blocks are reached even after
-        earlier blocks in the range were nulled in a prior call.
-        """
-        if request_id not in self.req_to_blocks:
-            return
-        if first_block >= last_block:
-            return
-        blocks = self.req_to_blocks[request_id]
-        last_block = min(last_block, len(blocks))
-
-        freed: list[KVCacheBlock] = []
-        for i in range(last_block - 1, first_block - 1, -1):
-            if blocks[i] == self._null_block:
-                break
-            freed.append(blocks[i])
-            blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
-
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -839,23 +838,29 @@ class SingleTypeKVCacheManager(ABC):
                 by the default implementation.
 
         """
-        del num_prompt_tokens
-        # Remove the blocks that will be skipped during attention computation.
-        num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
-        if num_skipped_tokens <= 0:
-            # This indicates that ALL tokens are inside attention window.
-            # Thus we do not need to free any blocks outside attention window.
-            # A typical case is full attention that we never free any token
-            # before the request is finished.
+        first, end = self._get_skipped_block_range(
+            processed_computed_tokens, num_prompt_tokens
+        )
+        if first >= end:
             return
-        blocks = self.req_to_blocks[request_id]
-        num_skipped_blocks = num_skipped_tokens // self.block_size
-        # `num_skipped_tokens` may include tokens that haven't been allocated yet
-        # (e.g., when the attention window moves into the external computed tokens
-        # range), so we must cap to the number of blocks that currently exist for
-        # this request.
-        num_skipped_blocks = min(num_skipped_blocks, len(blocks))
-        self._remove_blocks_in_range(request_id, 0, num_skipped_blocks)
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return
+        first = max(first, self._num_retired_blocks.get(request_id, 0))
+        # An external cache hit may extend past the blocks allocated so far.
+        end = min(end, len(blocks))
+        if first >= end:
+            return
+
+        # Sparse prefill and draft tails can leave gaps. Scan past null blocks.
+        freed = []
+        for i in range(end - 1, first - 1, -1):
+            if not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        self._num_retired_blocks[request_id] = end
+        if freed:
+            self.block_pool.free_blocks(freed)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.
@@ -880,8 +885,10 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
+    requires_full_context = True
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1039,13 +1046,10 @@ class RSWAManager(FullAttentionManager):
         assert isinstance(self.manager_config.params, RSWAManager.Params)
         self.rswa_window: int = self.manager_config.params.rswa_window
 
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        """Free gap blocks that are no longer needed for attention.
+    def _get_skipped_block_range(
+        self, processed_computed_tokens: int, num_prompt_tokens: int | None
+    ) -> tuple[int, int]:
+        """Return the gap between the prompt and the current decode window.
 
         Gap = blocks entirely within
             [ceil(prefix_len / block_size) * block_size,
@@ -1056,23 +1060,14 @@ class RSWAManager(FullAttentionManager):
         rswa_mask_mod marks gap positions as non-visible so FA4 skips them).
         """
         if num_prompt_tokens is None:
-            super().remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
-            )
-            return
-
-        bs = self.block_size
-        # First block fully after the prefill boundary.
-        first_gap_block = cdiv(num_prompt_tokens, bs)
-        # Decode window start position; blocks before this are evictable.
-        window_start = max(
-            num_prompt_tokens, processed_computed_tokens - self.rswa_window
-        )
-        last_gap_block = window_start // bs  # exclusive upper bound
-        self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
+            return 0, 0
+        window_start = processed_computed_tokens - self.rswa_window
+        return cdiv(num_prompt_tokens, self.block_size), window_start // self.block_size
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    supports_sparse_retention: ClassVar[bool] = True
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1095,6 +1090,22 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         launch both writes and reads across requests (Inkling's short-conv
         taps) cannot: such a request waits a step, as with Mamba."""
 
+        @property
+        def window_reach(self) -> int:
+            return self.sliding_window - 1 + self.extra_retained_tokens
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, SlidingWindowManager.Params)
+        # Include the blocks retained for speculative re-prefill. A one-token
+        # window still needs a matching block at the hit boundary.
+        return max(1, params.window_reach)
+
     @classmethod
     def prefix_cacheable(cls, config: ManagerConfig) -> bool:
         params = config.params
@@ -1111,7 +1122,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def sliding_window_reach(cls, config: ManagerConfig) -> int:
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        return params.sliding_window - 1 + params.extra_retained_tokens
+        return params.window_reach
 
     @classmethod
     def max_admission_blocks(
@@ -1130,13 +1141,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # are kept alive below the window for multi-module spec decoding.
         params = config.params
         assert isinstance(params, SlidingWindowManager.Params)
-        num_tokens = min(
-            params.sliding_window
-            - 1
-            + params.extra_retained_tokens
-            + max_in_flight_tokens,
-            max_model_len,
-        )
+        num_tokens = min(params.window_reach + max_in_flight_tokens, max_model_len)
         # +1 because the sliding window may not start from the beginning of
         # the block. E.g. block size 4 and num_token 4 needs two blocks
         # [XXCD][EF] to store the 6-token window [CDEF].
@@ -1230,6 +1235,7 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1483,41 +1489,12 @@ class _TailBackedSlidingWindowManager(SlidingWindowManager):
         params = self.manager_config.params
         assert isinstance(params, _TailBackedSlidingWindowManager.Params)
         self.tail_tokens = params.tail_tokens
-        # req_id -> length of the block-table prefix known to be all null.
-        self._num_null_prefix_blocks: dict[str, int] = {}
-
-    def _remove_blocks_in_range(
-        self,
-        request_id: str,
-        first_block: int,
-        last_block: int,
-    ) -> None:
-        # Earlier chunks' tails sit above null runs, so unlike the base scan
-        # this one cannot stop at the first null block.
-        assert first_block == 0
-        blocks = self.req_to_blocks.get(request_id)
-        if blocks is None:
-            return
-        last_block = min(last_block, len(blocks))
-        start = self._num_null_prefix_blocks.get(request_id, 0)
-        freed: list[KVCacheBlock] = []
-        for i in range(last_block - 1, start - 1, -1):
-            if not blocks[i].is_null:
-                freed.append(blocks[i])
-                blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
-        self._num_null_prefix_blocks[request_id] = max(start, last_block)
-
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        self._num_null_prefix_blocks.pop(request_id, None)
-        return super().pop_blocks_for_free(request_id)
 
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
         # The request span bounds short prompts; in-flight tails bound long ones.
         assert self.max_admission_blocks_per_request is not None
         blocks = self.req_to_blocks.get(request_id, ())
-        start = self._num_null_prefix_blocks.get(request_id, 0)
+        start = self._num_retired_blocks.get(request_id, 0)
         num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
@@ -1562,8 +1539,7 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int
     ) -> int:
         # Resend, extension, and shared-prefix boundaries.
-        num_retained_tokens = params.sliding_window - 1 + params.extra_retained_tokens
-        return 3 * cdiv(num_retained_tokens, block_size)
+        return 3 * cdiv(params.window_reach, block_size)
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
@@ -1663,10 +1639,27 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
     token, and everything from `h` on is recomputed.
     """
 
+    can_refill_context = True
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, DFlashSlidingWindowManager.Params)
+        # Draft attention first reads KV after the remaining prefill. Those
+        # tokens refill the window, so only the part before the hit needs
+        # cached KV. A full window of new tokens needs no local hit at all.
+        remaining_prefill = num_request_tokens - hit_length
+        return max(0, params.window_reach - remaining_prefill)
+
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1837,6 +1830,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -1889,6 +1883,16 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         attention_chunk_size: int
 
     @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        assert isinstance(params, ChunkedLocalAttentionManager.Params)
+        return hit_length % params.attention_chunk_size
+
+    @classmethod
     def max_admission_blocks(
         cls,
         config: ManagerConfig,
@@ -1911,6 +1915,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
         )
         self.attention_chunk_size = self.manager_config.params.attention_chunk_size
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -2061,6 +2066,7 @@ class MambaManager(SingleTypeKVCacheManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    supports_sparse_retention: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
     @property
@@ -2078,6 +2084,16 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_chunk_alignment: int = 1
 
     block_table_token_alignment: ClassVar[int | None] = None
+
+    @classmethod
+    def get_num_required_context_tokens(
+        cls,
+        params: SingleTypeKVCacheManager.Params,
+        hit_length: int,
+        num_request_tokens: int,
+    ) -> int:
+        # Only the state of the last computed token is needed.
+        return 1
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
@@ -2112,7 +2128,8 @@ class MambaManager(SingleTypeKVCacheManager):
             dcp_size = vllm_config.parallel_config.decode_context_parallel_size
             attn_block_size = vllm_config.cache_config.block_size or block_size
             decode_hold = int(
-                vllm_config.cache_config.prefix_cache_retention_interval == 0
+                not vllm_config.cache_config.enable_snapshot_cache
+                and vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
             return (
@@ -2137,11 +2154,9 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # Block table rows are position-indexed over the full sequence
-            # even though only 2 + num_speculative_blocks state blocks are
-            # resident at a time (earlier states are nulled out by
-            # remove_skipped_blocks), so the row length must cover max_len
-            # rather than max_allocated_blocks_per_request.
+            # remove_skipped_blocks replaces retired states with null blocks.
+            # The block table still needs a slot for each position up to max_len,
+            # even when only a few state blocks are resident.
             return cdiv(max_len, block_size) + params.num_speculative_blocks
         return cls.max_allocated_blocks_per_request(
             config, block_size, dcp_sharded, vllm_config
@@ -2162,17 +2177,14 @@ class MambaManager(SingleTypeKVCacheManager):
         self.has_prefill_checkpoint_blocks = (
             self.enable_caching and params.num_prefill_checkpoint_blocks > 0
         )
-        # Sparse retention caches the latest decode state when freed.
+        # The deprecated block cache holds the last decode state until release.
         self.keep_decode_resume_state = (
-            self.enable_caching and self.retention_interval == 0
+            self.block_pool.use_legacy_cache
+            and self.enable_caching
+            and self.retention_interval == 0
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
-            # Mapping from request ID to the index of the block
-            # allocated in the previous step
-            self.last_state_block_idx: dict[str, int] = {}
-            self._num_retired_blocks: dict[str, int] = {}
-            self._decode_resume_blocks: dict[str, int] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
             # Block indices left holding a mid-block input state when a prefill
@@ -2183,13 +2195,20 @@ class MambaManager(SingleTypeKVCacheManager):
             # connector; a request that finishes first hands off this table
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
-            # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
-            # fallback, _FALLBACK_TIP = already extended once). Shared
-            # junctions and fork points are popped to stay in normal LRU.
-            self._tips: dict[BlockHash, BlockHash | None] = {}
-            self._req_hit: dict[str, BlockHash] = {}
             self._req_tip: dict[str, tuple[int, BlockHash]] = {}
 
+            if self.block_pool.use_legacy_cache:
+                # Deprecated block cache state. Track the previous step's
+                # block index and the decode state held for each request.
+                self.last_state_block_idx: dict[str, int] = {}
+                self._decode_resume_blocks: dict[str, int] = {}
+                # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
+                # fallback, _FALLBACK_TIP = already extended once). Shared
+                # junctions and fork points are popped to stay in normal LRU.
+                self._tips: dict[BlockHash, BlockHash | None] = {}
+                self._req_hit: dict[str, BlockHash] = {}
+
+    # Deprecated override. Snapshots use the base implementation.
     def add_local_computed_blocks(
         self,
         request_id: str,
@@ -2204,7 +2223,8 @@ class MambaManager(SingleTypeKVCacheManager):
             num_external_computed_tokens,
         )
         if (
-            self.enable_caching
+            self.block_pool.use_legacy_cache
+            and self.enable_caching
             and new_computed_blocks
             and new_computed_blocks[-1].block_hash is not None
         ):
@@ -2212,6 +2232,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 new_computed_blocks[-1].block_hash
             )
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -2308,7 +2329,8 @@ class MambaManager(SingleTypeKVCacheManager):
         `reachable_boundaries` are proven reuse points (the replay boundary and
         any cross-request shared-prefix junction, Marconi-style APC); their
         boundary state is always kept so sparse retention does not defeat reuse.
-        Decode states are handled by `cache_blocks_on_free` instead.
+        The block cache handles decode states in `cache_blocks_on_free`.
+        Snapshots cache each completed decode window directly.
         """
         if retention_interval not in (0, None):
             raise ValueError(
@@ -2333,8 +2355,6 @@ class MambaManager(SingleTypeKVCacheManager):
     def _remove_blocks_in_range(
         self, request_id: str, first_block: int, last_block: int
     ) -> None:
-        if not self.prefix_caching:
-            return super()._remove_blocks_in_range(request_id, first_block, last_block)
         blocks = self.req_to_blocks.get(request_id, [])
         first_block = max(first_block, self._num_retired_blocks.get(request_id, 0))
         last_block = min(last_block, len(blocks))
@@ -2357,12 +2377,17 @@ class MambaManager(SingleTypeKVCacheManager):
             else last_block
         )
 
+    # Deprecated override. Snapshots use the base implementation.
     def remove_skipped_blocks(
         self,
         request_id: str,
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
+        if not self.block_pool.use_legacy_cache or not self.prefix_caching:
+            return super().remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(
                 request_id, processed_computed_tokens, num_prompt_tokens
@@ -2376,28 +2401,28 @@ class MambaManager(SingleTypeKVCacheManager):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
-        super().remove_skipped_blocks(
-            request_id, processed_computed_tokens, num_prompt_tokens
+        first, end = self._get_skipped_block_range(
+            processed_computed_tokens, num_prompt_tokens
         )
-        if self.prefix_caching:
-            # `last_state_block_idx` refers to the block index allocated two steps ago.
-            # The block allocated in the previous step is used to copy Mamba states
-            # into the block allocated in the current step; the earlier block is
-            # no longer needed and should be freed here.
-            last_state_block_idx = self.last_state_block_idx.get(request_id)
-            # Blocks allocated during prefill may be non-contiguous. Use
-            # `last_state_block_idx` to free the appropriate block and replace it
-            # with a null block.
-            if (
-                last_state_block_idx is not None
-                and last_state_block_idx != self._decode_resume_blocks.get(request_id)
-                and last_state_block_idx
-                < cdiv(processed_computed_tokens, self.block_size) - 1
-            ):
-                blocks = self.req_to_blocks[request_id]
-                if blocks[last_state_block_idx] != self._null_block:
-                    self.block_pool.free_blocks([blocks[last_state_block_idx]])
-                    blocks[last_state_block_idx] = self._null_block
+        self._remove_blocks_in_range(request_id, first, end)
+        # `last_state_block_idx` refers to the block index allocated two steps ago.
+        # The block allocated in the previous step is used to copy Mamba states
+        # into the block allocated in the current step; the earlier block is
+        # no longer needed and should be freed here.
+        last_state_block_idx = self.last_state_block_idx.get(request_id)
+        # Blocks allocated during prefill may be non-contiguous. Use
+        # `last_state_block_idx` to free the appropriate block and replace it
+        # with a null block.
+        if (
+            last_state_block_idx is not None
+            and last_state_block_idx != self._decode_resume_blocks.get(request_id)
+            and last_state_block_idx
+            < cdiv(processed_computed_tokens, self.block_size) - 1
+        ):
+            blocks = self.req_to_blocks[request_id]
+            if blocks[last_state_block_idx] != self._null_block:
+                self.block_pool.free_blocks([blocks[last_state_block_idx]])
+                blocks[last_state_block_idx] = self._null_block
 
     @staticmethod
     def _is_prefill_chunk(
@@ -2586,17 +2611,18 @@ class MambaManager(SingleTypeKVCacheManager):
             blocks_allocated = request_id in self._allocated_block_reqs
 
             if num_required_blocks > prev_block_len:
-                # Record the last state block
-                if blocks_allocated:
-                    # We always save the running state at the last
-                    # (1 + num_speculative_blocks) block
-                    self.last_state_block_idx[request_id] = (
-                        prev_block_len - 1 - self.num_speculative_blocks
-                    )
-                elif prev_block_len > 0:
-                    # When a new request hits the prefix cache, the last block
-                    # saves the hit state.
-                    self.last_state_block_idx[request_id] = prev_block_len - 1
+                if self.block_pool.use_legacy_cache:
+                    # Record the last state block
+                    if blocks_allocated:
+                        # We always save the running state at the last
+                        # (1 + num_speculative_blocks) block
+                        self.last_state_block_idx[request_id] = (
+                            prev_block_len - 1 - self.num_speculative_blocks
+                        )
+                    elif prev_block_len > 0:
+                        # When a new request hits the prefix cache, the last block
+                        # saves the hit state.
+                        self.last_state_block_idx[request_id] = prev_block_len - 1
 
                 num_skipped_blocks = (
                     num_required_blocks - self.num_speculative_blocks - 1
@@ -2781,13 +2807,13 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
+            if self.block_pool.use_legacy_cache:
+                self.last_state_block_idx.pop(request_id, None)
+                self._decode_resume_blocks.pop(request_id, None)
+                self._req_hit.pop(request_id, None)
             self._allocated_block_reqs.discard(request_id)
-            self.last_state_block_idx.pop(request_id, None)
-            self._num_retired_blocks.pop(request_id, None)
-            self._decode_resume_blocks.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
-            self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
@@ -2804,7 +2830,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 pending_ckpt := self._pending_prefill_checkpoints.pop(request_id, None)
             ) is not None:
-                self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
+                self.block_pool.evict_blocks({pending_ckpt[1].block_id})
                 self.block_pool.free_blocks([pending_ckpt[1]])
         return super().pop_blocks_for_free(request_id)
 
@@ -2852,11 +2878,39 @@ class MambaManager(SingleTypeKVCacheManager):
                         continue
                     self._record_cached_boundary(request.request_id, block)
 
+    def has_computed_block(self, request_id: str, index: int) -> bool:
+        # A resumed prefill can skip the block end and leave its input state here.
+        return super().has_computed_block(request_id, index) and (
+            index not in self._mid_block_states.get(request_id, ())
+        )
+
+    def _acquire_retained_state(self, request: Request) -> None:
+        # Decode may have released the last complete snapshot from the table.
+        boundary = round_down(
+            request.num_computed_tokens - request.num_in_flight_tokens,
+            self.scheduler_block_size,
+        )
+        hashed = len(request.block_hashes) * self.block_pool.hash_block_size
+        if not request.num_prompt_tokens < boundary <= hashed:
+            return
+
+        blocks = self.req_to_blocks.get(request.request_id, [])
+        idx = boundary // self.block_size - 1
+        if idx >= len(blocks) or not blocks[idx].is_null:
+            return
+
+        key = request.block_hashes[boundary // self.block_pool.hash_block_size - 1]
+        cached = self.block_pool.get_cached_block(key, [self.kv_cache_group_id])
+        if cached and not self.has_unmaterialized_hit(cached, boundary):
+            # Keep the state alive through delayed transfers until request cleanup.
+            self.block_pool.touch(cached)
+            blocks[idx] = cached[0]
+
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
     ) -> int | None:
-        """Index of the state block at the latest common boundary past the
-        prompt, or `None` if there is none."""
+        """Deprecated. Return the state block index at the latest common
+        boundary past the prompt, or `None` if there is none."""
         boundary = round_down(processed_tokens, self.scheduler_block_size)
         idx = boundary // self.block_size - 1
         if idx < num_prompt_tokens // self.block_size:
@@ -2869,7 +2923,11 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_retained_blocks(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state."""
+        """Make the latest complete decode state available for transfer."""
+        if not self.block_pool.use_legacy_cache:
+            if self.prefix_caching and self.retention_interval == 0:
+                self._acquire_retained_state(request)
+            return
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
@@ -2916,6 +2974,7 @@ class MambaManager(SingleTypeKVCacheManager):
             )
 
     def _deprioritize_superseded_state(self, request: Request) -> None:
+        """Deprecated. Move superseded Mamba states forward in the block queue."""
         hit_hash = self._req_hit.pop(request.request_id, None)
         tip = self._req_tip.pop(request.request_id, None)
         if request.status not in (
@@ -2969,6 +3028,7 @@ class MambaManager(SingleTypeKVCacheManager):
             }
 
     def reset_prefix_cache(self) -> None:
+        """Deprecated. Clear the block cache's Mamba tip history."""
         if self.prefix_caching:
             self._tips.clear()
             self._req_hit.clear()
@@ -3091,6 +3151,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         # requests, so this method is not relevant.
         raise ValueError("Should not be called as prefix caching is disabled.")
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -3149,7 +3210,14 @@ class HiSparseHostManager(FullAttentionManager):
     def bind_host_pool(self, num_blocks: int) -> None:
         """Replace the device pool this group was built with by a host one."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
+        pool_cls = SharedEventQueueBlockPool
+        if not device_pool.use_legacy_cache:
+            from vllm.v1.core.snapshot_block_pool import (
+                SnapshotSharedEventQueueBlockPool,
+            )
+
+            pool_cls = SnapshotSharedEventQueueBlockPool
+        self.block_pool = pool_cls(
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
@@ -3305,6 +3373,7 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
     ) -> None:
         return None
 
+    # Deprecated block prefix cache lookup.
     @classmethod
     def find_longest_cache_hit(
         cls,
