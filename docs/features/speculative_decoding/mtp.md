@@ -30,6 +30,12 @@ Gemma 4 Unified variant (12B) uses `model_type: gemma4_unified_assistant`.
 vLLM maps both to `Gemma4MTPModel` internally and wires the assistant layers
 to share KV cache with the target model.
 
+Gemma 4 assistants can [stop drafting early](adaptive_verification.md#draft-early-exit)
+on CUDA. This is off by default. To enable it, set `draft_early_exit` and
+`enable_adaptive_verification` to `true` in `--speculative-config`, set
+`use_local_argmax_reduction` to `false`, and use at least two speculative
+tokens. Draft decoding requires full CUDA graphs.
+
 If an older vLLM release logs `SpeculativeConfig(method='draft_model', ...)`
 for a Gemma 4 assistant checkpoint, that release is treating the assistant as a
 generic draft model and may fail during initialization for multimodal Gemma 4
