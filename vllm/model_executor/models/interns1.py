@@ -988,8 +988,13 @@ class InternS1ForConditionalGeneration(
         total_tiles = max(token_budget // self.num_image_token, 1)
         h, w = self.config.vision_config.image_size
 
-        dummy_pixel_values = torch.randn(
-            total_tiles, 3, h, w, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            h,
+            w,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
         )
 
         return EncoderCudaGraphCaptureInputs(

@@ -966,12 +966,15 @@ def _check_interns1_encoder_outputs(worker, batches):
     with torch.inference_mode():
         for modality, tiles, (new_hits, new_misses) in batches:
             gen = torch.Generator().manual_seed(len(tiles) * 100 + sum(tiles))
-            pixels = torch.randn(sum(tiles), 3, 448, 448, generator=gen)
+            # The input norm takes raw 8-bit pixels.
+            pixels = torch.randint(
+                0, 256, (sum(tiles), 3, 448, 448), generator=gen, dtype=torch.uint8
+            )
             pixels_key = (
                 "pixel_values" if modality == "image" else "pixel_values_videos"
             )
             kwargs = {
-                pixels_key: pixels.to(device=runner.device, dtype=runner.dtype),
+                pixels_key: pixels.to(device=runner.device),
                 f"{modality}_num_patches": torch.tensor(tiles),
                 f"{modality}_token_id": torch.tensor(0),
             }
