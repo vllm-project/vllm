@@ -200,7 +200,8 @@ async def get_first_model_from_server(
                 response.raise_for_status()
                 data = await response.json()
                 if "data" in data and len(data["data"]) > 0:
-                    return data["data"][0]["id"], data["data"][0]["root"]
+                    model = data["data"][0]
+                    return model["id"], model.get("root") or model["id"]
                 else:
                     raise ValueError(
                         f"No models found on the server at {base_url}. "
@@ -1789,7 +1790,8 @@ def add_cli_args(parser: FlexibleArgumentParser):
         required=False,
         default=None,
         help="Name of the model. If not specified, will fetch the first model "
-        "from the server's /v1/models endpoint.",
+        "from the server's /v1/models endpoint. The default tokenizer uses "
+        "the model's root if available, otherwise its id.",
     )
     parser.add_argument(
         "--input-len",
