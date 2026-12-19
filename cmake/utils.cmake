@@ -418,18 +418,52 @@ function(optional_cuda_sources NAME)
 endfunction()
 
 #
-# Run a Python kernel generator at configure time. It reruns only when the
-# script or its ARGS change; its output goes to <binary dir>/<name>_generation.log.
+# Run a Python kernel generator at configure time, unless `STAMP` already holds
+# the key for `SCRIPT`, the extra `INPUTS` (files hashed) and `ARGS`, and every
+# `OUTPUTS` glob matches something. The stamp is kept next to the generated
+# sources so it is shared across build directories, and removed before
+# regenerating so an interrupted run is redone. Editing `SCRIPT` or `INPUTS`,
+# or another build directory regenerating (rewriting `STAMP`), reruns
+# configure. The output goes to <binary dir>/<name>_generation.log.
+#
+# generate_cuda_sources(<name> <script> STAMP <file> OUTPUTS <globs...>
+#                       [INPUTS <files...>] [ARGS <args...>]
+#                       [PYTHONPATH <dirs...>])
 #
 function(generate_cuda_sources NAME SCRIPT)
-  cmake_parse_arguments(gen "" "" "ARGS;PYTHONPATH" ${ARGN})
-  file(MD5 "${SCRIPT}" _hash)
-  set(_key "${_hash};${gen_ARGS}")
-  string(TOUPPER "${NAME}_GEN_KEY" _cache_var)
-  if("$CACHE{${_cache_var}}" STREQUAL "${_key}")
-    message(STATUS "${NAME} generation script has not changed, skipping generation.")
+  cmake_parse_arguments(gen "" "STAMP" "ARGS;PYTHONPATH;OUTPUTS;INPUTS" ${ARGN})
+  if(NOT gen_STAMP)
+    message(FATAL_ERROR "generate_cuda_sources(${NAME}): STAMP is required")
+  endif()
+  set(_inputs "${SCRIPT}" ${gen_INPUTS})
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${_inputs} "${gen_STAMP}")
+
+  set(_hashes "")
+  foreach(_input IN LISTS _inputs)
+    file(MD5 "${_input}" _hash)
+    string(APPEND _hashes "${_hash}")
+  endforeach()
+  string(MD5 _key "${_hashes}")
+  string(APPEND _key ";${gen_ARGS}")
+
+  set(_last_key "")
+  if(EXISTS "${gen_STAMP}")
+    file(READ "${gen_STAMP}" _last_key)
+  endif()
+  set(_outputs_found TRUE)
+  foreach(_glob IN LISTS gen_OUTPUTS)
+    file(GLOB _matches "${_glob}")
+    if(NOT _matches)
+      set(_outputs_found FALSE)
+    endif()
+  endforeach()
+  if("${_last_key}" STREQUAL "${_key}" AND _outputs_found)
+    message(STATUS "${NAME} generation inputs have not changed, skipping generation.")
     return()
   endif()
+
+  file(REMOVE "${gen_STAMP}")
   set(_log "${CMAKE_CURRENT_BINARY_DIR}/${NAME}_generation.log")
   list(APPEND gen_PYTHONPATH "$ENV{PYTHONPATH}")
   list(JOIN gen_PYTHONPATH ":" _pythonpath)
@@ -442,7 +476,7 @@ function(generate_cuda_sources NAME SCRIPT)
   if(NOT _result EQUAL 0)
     message(FATAL_ERROR "${NAME} generation failed (${_result}), see ${_log}")
   endif()
-  set(${_cache_var} "${_key}" CACHE INTERNAL "")
+  file(WRITE "${gen_STAMP}" "${_key}")
   message(STATUS "${NAME} generation completed successfully.")
 endfunction()
 

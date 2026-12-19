@@ -537,11 +537,18 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     cuda_archs_for_compiler(MACHETE_ARCHS "${CUDA_ARCHS}" 9.0a)
     if(MACHETE_ARCHS)
       # Sources are generated for preselected input type pairs and schedules.
+      file(GLOB MACHETE_CUTLASS_LIBRARY_SRCS
+        "${cutlass_SOURCE_DIR}/python/cutlass_library/*.py")
       generate_cuda_sources(machete
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/machete/generate.py"
+        STAMP "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/machete/generated/generate.hash"
+        OUTPUTS "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/machete/generated/*.cu"
+        INPUTS
+          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/vllm_cutlass_library_extension.py"
+          ${MACHETE_CUTLASS_LIBRARY_SRCS}
         PYTHONPATH
           "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/"
-          "${CUTLASS_DIR}/python/"
+          "${cutlass_SOURCE_DIR}/python/"
           "${VLLM_PYTHON_PATH}")
       file(GLOB MACHETE_GEN_SOURCES "csrc/quantization/machete/generated/*.cu")
       set_gencode_flags_for_srcs(
@@ -588,6 +595,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
       generate_cuda_sources(marlin
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+        STAMP "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.hash"
+        OUTPUTS
+          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/kernel_selector.h"
+          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/*kernel_*.cu"
         ARGS ${CUDA_ARCHS_STR})
       set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
       file(GLOB MARLIN_FP16_SRCS
@@ -756,8 +767,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     ARCHS ${SM100_ARCHS}
     SRCS "csrc/attention/mla/sm100_cutlass_mla_kernel.cu"
     INCLUDE_DIRECTORIES
-      "${CUTLASS_DIR}/examples/77_blackwell_fmha"
-      "${CUTLASS_DIR}/examples/common"
+      "${cutlass_SOURCE_DIR}/examples/77_blackwell_fmha"
+      "${cutlass_SOURCE_DIR}/examples/common"
   )
 
   optional_cuda_sources(fused_kda_decode
@@ -1225,6 +1236,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
     generate_cuda_sources(moe_marlin
       "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+      STAMP "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16/generate_kernels.hash"
+      OUTPUTS
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16/kernel_selector.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16/*kernel_*.cu"
       ARGS ${CUDA_ARCHS_STR}
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
     file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
