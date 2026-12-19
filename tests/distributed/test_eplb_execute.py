@@ -40,7 +40,7 @@ def _test_nixl_disconnect_releases_peer_metadata(env, world_size):
         )
     group = get_tp_group()
     rank = group.rank_in_group
-    weights = [[torch.full((2, 16), float(rank), device="cuda")]]
+    weights = [[torch.full((2, 16), float(rank), device=current_platform.device_type)]]
     buffer = [torch.empty_like(weights[0][0])]
     communicator = create_eplb_communicator(group, "nixl", weights, buffer)
     assert isinstance(communicator, NixlEplbCommunicator)
@@ -821,8 +821,6 @@ def test_rearrange_expert_weights_with_redundancy(
     """Test the functionality of rearranging expert weights with redundancy."""
     if eplb_communicator == "nixl" and not has_nixl():
         pytest.skip("NIXL is not available")
-    if eplb_communicator == "nixl" and current_platform.is_xpu():
-        pytest.skip("NIXL does not support XPU")
     if eplb_communicator in ("torch_nccl", "pynccl") and not torch.cuda.is_available():
         pytest.skip(f"{eplb_communicator} requires CUDA")
     if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
@@ -944,8 +942,6 @@ def test_async_transfer_layer_without_mtp(
     """Exercise async EPLB transfer path without MTP/spec decode."""
     if eplb_communicator == "nixl" and not has_nixl():
         pytest.skip("NIXL is not available")
-    if eplb_communicator == "nixl" and current_platform.is_xpu():
-        pytest.skip("NIXL does not support XPU")
     if eplb_communicator == "torch_xccl" and not current_platform.is_xpu():
         pytest.skip("torch_xccl requires XPU")
     if eplb_communicator == "pynccl" and not current_platform.is_cuda_alike():
