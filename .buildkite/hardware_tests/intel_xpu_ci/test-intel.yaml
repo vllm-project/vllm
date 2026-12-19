@@ -59,7 +59,7 @@ steps:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
         'bash .buildkite/scripts/hardware_ci/run-intel-ci-test.sh v1'
-    parallelism: 2
+    parallelism: 4
   - label: ":intel: (BMG) W8A8 FP8 Linear Examples"
     key: xpu-w8a8-fp8-linear-examples
     depends_on:
