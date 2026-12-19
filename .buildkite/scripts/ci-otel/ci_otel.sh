@@ -26,9 +26,9 @@ if [ -z "${CI_INFRA_OTEL_RUNTIME_DIR}" ] ||
   [ -z "${_CI_INFRA_OTEL_PYTHON}" ] ||
   [ ! -f "${CI_INFRA_OTEL_DIR}/ci_otel.py" ] ||
   ! mkdir -p "${CI_INFRA_OTEL_SPOOL_DIR}" ||
-  ! PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONPATH="${CI_INFRA_OTEL_DIR}${PYTHONPATH:+:${PYTHONPATH}}" \
-    "${_CI_INFRA_OTEL_PYTHON}" -c "import ci_otel" >/dev/null 2>&1; then
+  ! "${_CI_INFRA_OTEL_PYTHON}" -IBS -c \
+    'import sys; sys.path.insert(0, sys.argv[1]); import ci_otel' \
+    "${CI_INFRA_OTEL_DIR}" >/dev/null 2>&1; then
   echo "vLLM CI OTel: tracing unavailable; test command will run normally" >&2 || :
   if [ "${_CI_INFRA_OTEL_OWNS_RUNTIME}" = "1" ]; then
     rm -rf -- "${CI_INFRA_OTEL_RUNTIME_DIR}" || :
@@ -59,9 +59,9 @@ fi
 
 _ci_otel_python() {
   if command -v timeout >/dev/null 2>&1; then
-    PYTHONDONTWRITEBYTECODE=1 timeout 2s "${_CI_INFRA_OTEL_PYTHON}" "$@"
+    timeout 2s "${_CI_INFRA_OTEL_PYTHON}" -BES "$@"
   else
-    PYTHONDONTWRITEBYTECODE=1 "${_CI_INFRA_OTEL_PYTHON}" "$@"
+    "${_CI_INFRA_OTEL_PYTHON}" -BES "$@"
   fi
 }
 
@@ -71,15 +71,15 @@ _ci_otel_python() {
 # Other root shells default to nobody, which can write only its own spool.
 _CI_INFRA_OTEL_NOBODY_ID=65534
 
-_ci_otel_restricted_b200_pod() {
+_ci_otel_restricted_k8s_pod() {
   case "${BUILDKITE_AGENT_META_DATA_QUEUE:-}" in
-    b200-k8s | b200-k8s-hami) ;;
+    b200-k8s | b200-k8s-hami | mithril-h100-pool | h100-k8s-hami) ;;
     *) return 1 ;;
   esac
   [ -n "${KUBERNETES_SERVICE_HOST:-}" ] || return 1
   [ ! -e /workdir ] && [ ! -e "${_CI_INFRA_OTEL_WORKSPACE_DIR}" ] || return 1
-  # Isolated B200 pods allow only IPC_LOCK and SYS_RESOURCE. They cannot
-  # chown the spool or switch users. Require the pod's full restrictions.
+  # Isolated Kubernetes GPU pods allow only IPC_LOCK and SYS_RESOURCE. They
+  # cannot chown the spool or switch users. Require the pod's full restrictions.
   awk '
     $1 == "CapBnd:" { caps = ($2 == "0000000001004000") }
     $1 == "NoNewPrivs:" { nnp = ($2 == 1) }
@@ -94,7 +94,7 @@ _ci_otel_prepare_gpu_user() {
   _CI_INFRA_GPU_RESTRICTED_POD=0
   [ "$(id -u 2>/dev/null || :)" = "0" ] || return 0
   _CI_INFRA_OTEL_WORKSPACE_DIR="${CI_INFRA_OTEL_WORKSPACE_DIR:-/workdir}"
-  if _ci_otel_restricted_b200_pod; then
+  if _ci_otel_restricted_k8s_pod; then
     _CI_INFRA_GPU_RESTRICTED_POD=1
     return 0
   fi
@@ -224,11 +224,11 @@ _ci_otel_on_exit() {
   ci_otel_finish "${_CI_INFRA_OTEL_EXIT_STATUS}" || :
   # Above ci_otel.py's FLUSH_MAX_SECONDS, which bounds the upload itself.
   if command -v timeout >/dev/null 2>&1; then
-    PYTHONDONTWRITEBYTECODE=1 timeout 25s \
-      "${_CI_INFRA_OTEL_PYTHON}" "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
+    timeout 25s \
+      "${_CI_INFRA_OTEL_PYTHON}" -BES "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
   else
-    PYTHONDONTWRITEBYTECODE=1 \
-      "${_CI_INFRA_OTEL_PYTHON}" "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
+    "${_CI_INFRA_OTEL_PYTHON}" -BES \
+      "${CI_INFRA_OTEL_DIR}/ci_otel.py" flush || :
   fi
   if [ "${_CI_INFRA_OTEL_OWNS_RUNTIME}" = "1" ]; then
     rm -rf -- "${CI_INFRA_OTEL_RUNTIME_DIR}" || :
