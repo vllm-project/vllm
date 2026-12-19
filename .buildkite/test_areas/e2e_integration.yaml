@@ -65,6 +65,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] Qwen3-30B-A3B-FP8-block Sync EPLB Accuracy"
   key: qwen3-30b-a3b-fp8-block-sync-eplb-accuracy-2xb200
+  whole_gpu: true
   timeout_in_minutes: 20
   device: b200-k8s
   optional: true
