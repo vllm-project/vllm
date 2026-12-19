@@ -283,13 +283,17 @@ If `thinking_token_budget` is not specified, no explicit reasoning limit is appl
 `--reasoning-config` accepts a JSON object corresponding to  
 [ReasoningConfig][vllm.config.ReasoningConfig] with the following fields:
 
-| Field                 | Type           | Description                                      |
-|-----------------------|----------------|--------------------------------------------------|
-| `reasoning_start_str` | `str \| null`  | String that marks the start of reasoning content |
-| `reasoning_end_str`   | `str \| null`  | String that marks the end of reasoning content   |
+| Field                 | Type           | Description                                         |
+|-----------------------|----------------|-----------------------------------------------------|
+| `reasoning_start_str` | `str \| null`  | String that marks the start of reasoning content    |
+| `reasoning_end_str`   | `str \| null`  | String forced when the thinking budget is exhausted |
 
 !!! note
     `reasoning_end_str` can include a transition phrase before the reasoning end token. For example, setting `reasoning_end_str` to `"I have to give the solution based on the reasoning directly now.</think>"` instructs the model to emit that phrase when the budget is exhausted, making the reasoning termination more natural.
+
+If `reasoning_end_str` is not set, the reasoning parser provides the default. For `--reasoning-parser qwen3`, the default is `"\n</think>"`, which puts the closing tag on a new line, as in Qwen3's chat template. A bare `</think>` still ends reasoning when the model produces it on its own. To force the bare token instead, set `reasoning_end_str` to `"</think>"`.
+
+The thinking budget determines when vLLM starts forcing the end sequence. For Qwen3, if the last token at the budget boundary is already the newline token, vLLM reuses it. Otherwise, the forced newline adds one token before `</think>`. All generated tokens, including forced tokens, count toward `max_tokens`.
 
 ### Online Serving
 
