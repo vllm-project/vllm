@@ -314,3 +314,33 @@ def test_hybrid_test_deps_check_script_runs_the_check():
     else:
         assert result.returncode == 1
         assert "do not match the pins" in result.stderr
+
+
+def test_release_cuda_lock_matches_test_cuda_lock():
+    """Release and CI CUDA locks must agree on every shared package version."""
+    release_text = (ROOT / "requirements/release/cuda.txt").read_text()
+    test_text = (ROOT / "requirements/test/cuda.txt").read_text()
+
+    release_pins = dict(re.findall(r"^(\S+)==([^\s\\]+)", release_text, re.MULTILINE))
+    test_pins = dict(re.findall(r"^(\S+)==([^\s\\]+)", test_text, re.MULTILINE))
+
+    assert release_pins
+    assert "--hash=sha256:" in release_text
+    assert "--extra-index-url" not in release_text
+    assert "--extra-index-url" not in test_text
+    assert "nvidia-cublas" not in release_pins
+    assert "nvidia-cublas" not in test_pins
+    assert "nvidia-nccl-cu13" not in release_pins
+    assert "nvidia-nccl-cu13" not in test_pins
+    assert release_pins["torch"].endswith("+cu132")
+    assert Version(release_pins["urllib3"]) >= Version("2.8.0")
+
+    mismatches = {
+        pkg: (ver, test_pins[pkg])
+        for pkg, ver in sorted(release_pins.items())
+        if pkg in test_pins and test_pins[pkg] != ver
+    }
+    assert mismatches == {}, (
+        "requirements/release/cuda.txt and requirements/test/cuda.txt disagree on "
+        f"shared packages: {mismatches}"
+    )

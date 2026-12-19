@@ -26,9 +26,18 @@ fi
 trap 'rm -f /tmp/kv-installed.txt /tmp/kv-constraints.txt' EXIT
 
 # Preserve the stack used to compile vLLM when resolving optional dependencies.
+# On locked release images (/etc/vllm-release-locked), constrain every installed
+# runtime package (except overridden NCCL/cuBLAS and local wheels) so
+# optional KV connectors cannot silently shift locked runtime versions.
 uv pip freeze --system > /tmp/kv-installed.txt
-grep -E '^(torch|torchaudio|torchvision|triton|cuda-bindings|cuda-python|cuda-toolkit)==' \
-    /tmp/kv-installed.txt > /tmp/kv-constraints.txt
+if [ -f /etc/vllm-release-locked ]; then
+    grep -E '^[A-Za-z0-9._-]+==' /tmp/kv-installed.txt \
+        | grep -vE '^(nvidia-nccl-cu[0-9]+|nvidia-cublas|vllm|deep-ep)==' \
+        > /tmp/kv-constraints.txt
+else
+    grep -E '^(torch|torchaudio|torchvision|triton|cuda-bindings|cuda-python|cuda-toolkit)==' \
+        /tmp/kv-installed.txt > /tmp/kv-constraints.txt
+fi
 # shellcheck disable=SC2086
 # Keep vLLM's OpenTelemetry versions over lmcache's caps, as the CI image does.
 # --override replaces UV_OVERRIDE, so pass the NCCL override file again.

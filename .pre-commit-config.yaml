@@ -52,26 +52,42 @@ repos:
   rev: 46787482b9fb2003c56e0f7592e312ef381829d9  # frozen: 0.13.6
   hooks:
     - id: pip-compile
+      alias: pip-compile-release-cuda
+      name: pip-compile-release-cuda
+      args: [
+        --generate-hashes,
+        requirements/release/cuda.in,
+        -o, requirements/release/cuda.txt,
+        # The image pins cuBLAS and NCCL itself (CUBLAS_VERSION, NCCL_VERSION + UV_OVERRIDE).
+        --no-emit-package, nvidia-cublas,
+        --no-emit-package, nvidia-nccl-cu13,
+        --torch-backend, cu132,
+        --python-platform, x86_64-manylinux_2_28,
+        --python-version, "3.14",
+      ]
+      files: ^(requirements/(common|cuda|release/cuda)\.(in|txt)|pyproject\.toml|\.pre-commit-config\.yaml)$
+    - id: pip-compile
       args: [
         --generate-hashes,
         requirements/test/cuda.in,
         -c, requirements/cuda.txt,
+        -c, requirements/release/cuda.txt,
         -o, requirements/test/cuda.txt,
-        --index-strategy, unsafe-best-match,
-        # Emit the cu132 index into the lock so installs resolve torch, torchvision,
-        # torchaudio and torchcodec to their +cu132 builds.
-        --extra-index-url, "https://download.pytorch.org/whl/cu132",
-        --emit-index-url,
+        # The image pins cuBLAS and NCCL itself (CUBLAS_VERSION, NCCL_VERSION + UV_OVERRIDE).
+        --no-emit-package, nvidia-cublas,
+        --no-emit-package, nvidia-nccl-cu13,
+        --torch-backend, cu132,
         --python-platform, x86_64-manylinux_2_28,
         --python-version, "3.14",
       ]
-      files: ^(requirements/(common|cuda|test/cuda)\.(in|txt)|pyproject\.toml|\.pre-commit-config\.yaml)$
+      files: ^(requirements/(common|cuda|release/cuda|test/cuda)\.(in|txt)|pyproject\.toml|\.pre-commit-config\.yaml)$
     - id: pip-compile
       alias: pip-compile-kv-connectors
       name: pip-compile-kv-connectors
       args: [
         requirements/test/kv_connectors_cuda.in,
         -c, requirements/cuda.txt,
+        -c, requirements/release/cuda.txt,
         -c, requirements/test/cuda.txt,
         -o, requirements/test/kv_connectors_cuda.txt,
         --override, requirements/test/kv_connectors_cuda.overrides,
@@ -86,7 +102,7 @@ repos:
         --python-platform, x86_64-manylinux_2_28,
         --python-version, "3.14",
       ]
-      files: ^requirements/(common|cuda|test/(cuda|kv_connectors_cuda))\.(in|txt|overrides)$
+      files: ^requirements/(common|cuda|release/cuda|test/(cuda|kv_connectors_cuda))\.(in|txt|overrides)$
     - id: pip-compile
       alias: pip-compile-quantization-deps
       name: pip-compile-quantization-deps

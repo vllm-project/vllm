@@ -945,6 +945,7 @@ steps:
   - .buildkite/scripts/check-hybrid-test-deps.py
   - tools/build_hybrid_test_wheels.sh
   - requirements/build/hybrid-test-deps.txt
+  - requirements/release/cuda.txt
   - requirements/test/cuda.txt
   - docker/Dockerfile.rocm
   - docker/Dockerfile.rocm_gfx1250
