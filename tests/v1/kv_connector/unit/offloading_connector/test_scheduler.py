@@ -120,6 +120,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
     KVCacheGroupRole,
+    KVCacheStage,
     MambaAttentionBackendEnum,
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -1572,6 +1573,78 @@ def test_sync_load_budget_is_shared_per_step():
     assert scheduler.get_num_new_matched_tokens(first, 0) == (28, False)
     assert scheduler.get_num_new_matched_tokens(second, 0) == (28, True)
     assert scheduler._current_batch_sync_loads == {"a"}
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("fits", [False, True])
+@pytest.mark.parametrize(
+    "layout,load_bytes",
+    [
+        ("full", 256),  # Four 64-byte blocks.
+        ("swa", 288),  # Plus one 32-byte payload, not the whole SWA chunk.
+        ("pipeline", 256),  # The two groups are on separate workers.
+        ("packed", 640),  # Five whole 128-byte slots.
+    ],
+)
+def test_sync_load_budget_by_group(request, fits, layout, load_bytes):
+    """Check admission at and one byte below the largest worker's load."""
+    budget = load_bytes if fits else load_bytes - 1
+    config = create_vllm_config(
+        block_size=8,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "blocks_per_chunk": 2,
+            "sync_load_budget_bytes": budget,
+        },
+    )
+    spec = AttentionSpec(block_size=8, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    full = ["a", "b"] if layout == "packed" else ["a"]
+    groups = [make_kv_cache_group(full, spec)]
+    if layout != "full":
+        swa = replace(spec, block_size=4, page_size_padded=64)
+        groups.append(
+            make_kv_cache_group(
+                ["s"], SlidingWindowManager.layer_config(swa, sliding_window=4)
+            )
+        )
+    cache = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
+    if layout in ("pipeline", "packed"):
+        cache.global_kv_cache_groups = tuple(groups)
+        if layout == "pipeline":
+            cache.pipeline_stages = (
+                KVCacheStage(64, frozenset({"a"})),
+                KVCacheStage(64, frozenset({"s"})),
+            )
+        else:
+            config.cache_config.kv_cache_layout = "BLHNC"
+            cache.pipeline_stages = (KVCacheStage(128, frozenset({"a", "b", "s"})),)
+    hash_size = 8 if layout == "full" else 4
+    scheduler = create_scheduler(
+        config, kv_cache_config=cache, hash_block_size=hash_size
+    )
+    request.addfinalizer(scheduler.shutdown)
+    connector = scheduler.connector
+    assert isinstance(connector, OffloadingConnector)
+    manager = connector.scheduler.manager
+    assert isinstance(manager, CPUOffloadingManager)
+    req = create_request(num_tokens=33, block_size=hash_size)
+    h16, h32 = req.block_hashes[16 // hash_size - 1 :: 16 // hash_size]
+    keys = [make_offload_key(h16, 0), make_offload_key(h32, 0)]
+    if layout != "full":
+        keys.append(make_offload_key(h32, 1))
+    ctx = ReqContext("seed")
+    assert manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE) is not None
+    manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    scheduler.add_request(req)
+    metadata = scheduler.schedule().kv_connector_metadata
+    assert isinstance(metadata, OffloadingConnectorMetadata)
+    [job] = metadata.load_jobs.values()
+    assert isinstance(job.dst_spec, GPULoadStoreSpec)
+    assert job.dst_spec.group_sizes == ([4] if layout == "full" else [4, 1])
+    assert job.sync is fits
 
 
 def test_lookup_cap_stops_at_authoritative_prefix_boundary():

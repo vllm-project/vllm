@@ -1414,8 +1414,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
             or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
         ):
             return False
-        # Overestimates sliding-window and recurrent groups, which load less.
-        num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
+        if self.config.load_block_bytes:
+            end = num_computed_tokens + num_hit_tokens
+            blocks = [
+                group.num_load_blocks(num_computed_tokens, end)
+                for group in self.config.kv_group_configs
+            ]
+            num_bytes = max(
+                sum(n * size for n, size in zip(blocks, sizes))
+                for sizes in self.config.load_block_bytes
+            )
+        else:
+            num_bytes = num_hit_tokens * self.config.kv_bytes_per_token
         budget = self.config.sync_load_budget_bytes
         if self._current_batch_sync_load_bytes + num_bytes > budget:
             return False
