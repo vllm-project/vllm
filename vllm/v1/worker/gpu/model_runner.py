@@ -2592,7 +2592,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.draft_early_exit.record_num_drafted(
                     input_batch.idx_mapping, num_spec_tokens
                 )
-            if self.adaptive_verification is not None:
+            if self.adaptive_verification is not None and num_spec_tokens > 0:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
