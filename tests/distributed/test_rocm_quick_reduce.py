@@ -6,8 +6,10 @@ import importlib
 import multiprocessing as mp
 import os
 import queue
+import time
 import traceback
 from functools import lru_cache
+from multiprocessing.connection import wait
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -161,6 +163,153 @@ def _run_two_gpu_quick_allreduce_test(
         f"finished 2-GPU case: quant={quant_level} "
         f"dtype={dtype_name} cast_bf16={cast_bf16}"
     )
+
+
+RANGE_NUM_ELEMENTS = 8 * MB  # 16 MiB of BF16, above every size threshold
+# Relative L2 error bounds, a few times each codec's error on N(0, 1) inputs.
+RANGE_REL_ERR = {"FP": 1e-2, "INT8": 2e-2, "INT6": 6e-2, "INT4": 0.2, "INT3": 0.5}
+RANGE_CONSTANT_CASES = (
+    "large_on_one_rank",
+    "sum_above_fp16",
+    "cancel_after_overflow",
+    "tiny_on_all_ranks",
+)
+
+
+def _range_inputs(rank: int, world_size: int, device: torch.device):
+    """BF16 inputs whose values or partial sums leave the FP16 range."""
+    n = RANGE_NUM_ELEMENTS
+    generator = torch.Generator(device=device).manual_seed(1234 + rank)
+    randn = torch.randn(n, generator=generator, device=device)
+    mixed = torch.randn(n, generator=generator, device=device)
+    mixed[::32] = 8e4
+    sign = 1.0 if rank < world_size // 2 else -1.0
+    cases = {
+        # One input above the FP16 range.
+        "large_on_one_rank": torch.full((n,), 7e4 if rank == 0 else 0.0),
+        # Every input fits FP16, the sum doesn't.
+        "sum_above_fp16": torch.full((n,), 4e4),
+        # From TP4 on, the partial sum leaves the FP16 range, then cancels.
+        "cancel_after_overflow": torch.full((n,), sign * 6e4),
+        # A block of only tiny values would get a zero scale in FP16.
+        "tiny_on_all_ranks": torch.full((n,), 2e-8),
+        "randn_1e9": randn * 1e9,
+        "outliers_8e4": mixed,
+    }
+    return {
+        name: x.to(device=device, dtype=torch.bfloat16) for name, x in cases.items()
+    }
+
+
+def _quick_allreduce_range_worker(rank: int, world_size: int, port: int):
+    os.environ["VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16"] = "1"
+    os.environ["VLLM_ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB"] = "64"
+    os.environ["VLLM_ROCM_USE_AITER"] = "0"
+    # An inherited threshold could route these payloads to another codec.
+    os.environ.pop("VLLM_ROCM_QUICK_REDUCE_MIN_SIZE_BYTES_MB", None)
+    os.environ.pop("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION_MIN_SIZE_KB", None)
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.distributed.device_communicators.quick_all_reduce import (
+        QuickAllReduce,
+        QuickReduceRegime,
+    )
+
+    rocm_aiter_ops.refresh_env_variables()
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(device)
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    inputs = _range_inputs(rank, world_size, device)
+    # Every rank rebuilds all inputs to get the FP32 reference sum.
+    refs = {name: torch.zeros(RANGE_NUM_ELEMENTS, device=device) for name in inputs}
+    energy = dict.fromkeys(inputs, 0.0)
+    for r in range(world_size):
+        for name, x in _range_inputs(r, world_size, device).items():
+            refs[name] += x.float()
+            energy[name] += x.float().norm().item() ** 2
+
+    quant_levels = QUANT_LEVELS + (["INT3"] if world_size == 2 else [])
+    try:
+        for quant_level in quant_levels:
+            os.environ["VLLM_ROCM_QUICK_REDUCE_QUANTIZATION"] = quant_level
+            qar = QuickAllReduce(group=dist.GroupMember.WORLD, device=rank)
+            try:
+                assert not qar.disabled
+                assert qar.use_fp16_kernels
+                for name, inp in inputs.items():
+                    assert qar.should_quick_allreduce(inp)
+                    assert (
+                        qar._get_qr_quant_level(inp)
+                        == QuickReduceRegime[quant_level].value
+                    )
+                    assert not qar.uses_flydsl_int4(inp)
+                    dist.barrier()
+                    out = qar.quick_all_reduce(inp).float()
+                    torch.accelerator.synchronize()
+                    case = f"TP{world_size} {quant_level} {name}"
+                    assert torch.isfinite(out).all(), f"{case}: non-finite output"
+                    ref = refs[name]
+                    if name in RANGE_CONSTANT_CASES:
+                        # These constant blocks quantize exactly at every level.
+                        torch.testing.assert_close(
+                            out,
+                            ref.to(torch.bfloat16).float(),
+                            rtol=0,
+                            atol=0,
+                            msg=lambda m, case=case: f"{case}\n{m}",
+                        )
+                    else:
+                        denom = max(ref.norm().item(), energy[name] ** 0.5)
+                        rel_err = (out - ref).norm().item() / denom
+                        assert rel_err < RANGE_REL_ERR[quant_level], (
+                            f"{case}: relative error {rel_err:.3g}"
+                        )
+                _log(f"range worker: rank={rank} {quant_level} passed")
+            finally:
+                qar.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_range_test(*, world_size: int):
+    ctx = mp.get_context("spawn")
+    port = get_open_port()
+    pending = {}
+    try:
+        for rank in range(world_size):
+            proc = ctx.Process(
+                target=_quick_allreduce_range_worker, args=(rank, world_size, port)
+            )
+            proc.start()
+            pending[proc.sentinel] = (rank, proc)
+
+        # A later rank can fail while rank 0 is blocked in a collective.
+        deadline = time.monotonic() + 300
+        while pending:
+            ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+            if not ready:
+                ranks = [rank for rank, _ in pending.values()]
+                pytest.fail(f"QuickReduce ranks {ranks} timed out after 300s")
+            for sentinel in ready:
+                rank, proc = pending.pop(sentinel)
+                proc.join()
+                assert proc.exitcode == 0, (
+                    f"rank {rank} exited with code {proc.exitcode}"
+                )
+    finally:
+        for _, proc in pending.values():
+            if proc.is_alive():
+                proc.terminate()
+        for _, proc in pending.values():
+            proc.join(timeout=5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
 
 
 CUDAGRAPH_WORLD_SIZE = 2
@@ -904,6 +1053,16 @@ def test_quick_allreduce_bf16_cast_mode():
         dtype_name="bfloat16",
         cast_bf16=True,
     )
+
+
+@pytest.mark.parametrize("world_size", [2, 4, 8])
+def test_quick_allreduce_bf16_beyond_fp16_range(world_size):
+    # With the default VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1, large BF16
+    # sums must not overflow and tiny block scales must not round to zero.
+    if current_platform.device_count() < world_size:
+        pytest.skip(f"requires {world_size} ROCm GPUs")
+    _log(f"BF16 range case: world_size={world_size}")
+    _run_range_test(world_size=world_size)
 
 
 @pytest.mark.skipif(
