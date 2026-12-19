@@ -14,6 +14,9 @@ from torch import fx
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_ep_group, get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    checkpoint_shard_names,
+)
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 
@@ -720,7 +723,7 @@ def is_layer_skipped(
     elif proj_name in fused_mapping:
         shard_prefixes = [
             prefix.replace(proj_name, shard_proj_name)
-            for shard_proj_name in fused_mapping[proj_name]
+            for shard_proj_name in checkpoint_shard_names(fused_mapping, proj_name)
         ]
 
         is_skipped = None
