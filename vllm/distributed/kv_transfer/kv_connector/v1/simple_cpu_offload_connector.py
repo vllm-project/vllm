@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
+    KVConnectorTransferResults,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -297,6 +298,21 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.worker_handler is not None:
             return self.worker_handler.build_connector_worker_meta()
         return None
+
+    def get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> KVConnectorTransferResults:
+        """Report finished transfers, adding the loads whose copy failed."""
+        results = super().get_transfer_results(finished_req_ids)
+        if self.worker_handler is not None:
+            results.failed_recving |= self.worker_handler.take_failed_recving()
+        return results
+
+    def get_block_ids_with_load_errors(self) -> set[int]:
+        """Return GPU blocks whose load copy failed, for the engine to reread."""
+        if self.worker_handler is not None:
+            return self.worker_handler.get_block_ids_with_load_errors()
+        return set()
 
     # --- Scheduler-side methods ---
 
