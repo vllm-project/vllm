@@ -1016,6 +1016,18 @@ class ModelConfig:
             # Set after get_and_verify_max_len to ensure that max_model_len
             # can be correctly capped to sliding window size
             self.hf_text_config.sliding_window = None
+        elif (
+            isinstance(sliding_window := self.get_sliding_window(), int)
+            and sliding_window >= self.max_model_len
+        ):
+            # The window covers every position, so attention is full attention.
+            logger.info(
+                "sliding_window (%d) >= max_model_len (%d): the window never "
+                "applies, so attention is treated as full attention.",
+                sliding_window,
+                self.max_model_len,
+            )
+            self.hf_text_config.sliding_window = None
 
         # Avoid running try_verify_and_update_config multiple times
         self.config_updated = False

@@ -4224,6 +4224,24 @@ def test_disable_sliding_window(model_id_expected):
     assert model_config.max_model_len == expected
 
 
+@pytest.mark.parametrize(
+    ("model_id", "max_model_len", "expected_window"),
+    [
+        # Window 262144 is longer than any context this model allows.
+        ("microsoft/Phi-4-mini-instruct", None, None),
+        # Window 4096 < context 32768: a real sliding window, kept.
+        ("mistralai/Mistral-7B-v0.1", None, 4096),
+        # Same model capped to the window: the window no longer applies.
+        ("mistralai/Mistral-7B-v0.1", 4096, None),
+    ],
+)
+def test_sliding_window_covering_context_is_full_attention(
+    model_id, max_model_len, expected_window
+):
+    model_config = ModelConfig(model_id, max_model_len=max_model_len)
+    assert model_config.get_sliding_window() == expected_window
+
+
 def test_get_pooling_config():
     model_id = "sentence-transformers/all-MiniLM-L12-v2"
     model_config = ModelConfig(model_id)
