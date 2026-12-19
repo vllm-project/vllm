@@ -4551,6 +4551,56 @@ class TestTieringOffloadingManagerWithFsTier:
         assert not manager.has_pending_work()
         manager._metrics.assert_idle()
 
+    def test_finished_request_keeps_shared_submitted_fs_promotion(
+        self, fs_manager_setup, monkeypatch
+    ):
+        """A finished request must not cancel an unmaterialized FS promotion
+        that another request's committed plan is waiting on."""
+        manager, primary_tier, fs_tier = fs_manager_setup
+        [shared_chunk] = to_keys([1])
+        self._write_keys_to_fs(fs_tier, [shared_chunk])
+
+        req1_ctx = ReqContext(req_id="req1")
+        req2_ctx = ReqContext(req_id="req2")
+        manager.on_new_request(req1_ctx)
+        manager.on_new_request(req2_ctx)
+        assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.RETRY
+        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.RETRY
+
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=["req1", "req2"], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with self._gate_fs_load_materialization(fs_tier, monkeypatch):
+            assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([shared_chunk], req1_ctx) is not None
+            manager.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+                )
+            )
+            assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([shared_chunk], req2_ctx) is not None
+            manager.on_request_finished(req1_ctx)
+
+        self._wait_fs_tier(manager, fs_tier)
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+
+        assert count_hits(primary_tier, [shared_chunk]) == 1
+        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT
+        manager.on_request_finished(req2_ctx)
+        assert not manager._inflight_promotion_keys
+        assert not manager._jobs
+        assert not manager.has_pending_work()
+        manager._metrics.assert_idle()
+
     def test_reset_cache_with_unmaterialized_fs_promotion(
         self, fs_manager_setup, monkeypatch
     ):
