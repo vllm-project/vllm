@@ -4,9 +4,10 @@
 from typing import TypeAlias
 
 import numpy as np
-from fastapi.responses import JSONResponse
+from fastapi.responses import Response
 
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
+from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.outputs import ClassificationOutput
 
 from ..base.serving import PoolingServing
@@ -30,7 +31,7 @@ class ServingClassification(PoolingServing):
     def _build_response(
         self,
         ctx: ClassificationServeContext,
-    ) -> JSONResponse:
+    ) -> Response:
         id2label = getattr(self.model_config.hf_config, "id2label", {})
         num_prompt_tokens = 0
         items: list[ClassificationData] = []
@@ -65,4 +66,4 @@ class ServingClassification(PoolingServing):
             usage=usage,
         )
 
-        return JSONResponse(content=response.model_dump())
+        return create_json_response(response)
