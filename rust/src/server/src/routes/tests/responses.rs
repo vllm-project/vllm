@@ -1696,7 +1696,7 @@ async fn responses_render_matches_the_prompt_responses_prefills() {
         model: "backend-model".to_string(),
         served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
         max_model_len: None,
-        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), Some(u32::MAX)),
         chat: ChatRequestProcessor::new(backend.clone(), None, None),
         lora_modules: Vec::new(),
     }));
@@ -2077,7 +2077,7 @@ async fn responses_render_writes_tool_search_results_as_the_template_allows() {
             model: "backend-model".to_string(),
             served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
             max_model_len: None,
-            text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
+            text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), Some(u32::MAX)),
             chat: ChatRequestProcessor::new(backend, None, None),
             lora_modules: Vec::new(),
         }));

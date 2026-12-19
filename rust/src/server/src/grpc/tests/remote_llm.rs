@@ -613,7 +613,7 @@ async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
         serve_request(hello_until_aborted, drop),
     )
     .await;
-    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), Some(1024));
     let mut request = TextRequest::for_test();
     request.prompt = Prompt::Text("hello".to_string());
     request.decode_options.stop_strings = Some(vec!["ll".to_string()]);
@@ -783,7 +783,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
         },
     )
     .await;
-    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), Some(1024));
 
     for (sent, parsed) in cases {
         let mut request = TextRequest::for_test();
@@ -823,7 +823,7 @@ async fn remote_llm_pins_the_data_parallel_rank_on_the_worker() {
         },
     )
     .await;
-    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), Some(1024));
     let request = |data_parallel_rank| {
         let mut request = TextRequest::for_test();
         request.data_parallel_rank = data_parallel_rank;
@@ -869,7 +869,7 @@ async fn remote_llm_request_and_finish_reason_parity_matches_local() {
         },
         ..Default::default()
     };
-    let processor = TextRequestProcessor::new(Arc::new(backend.clone()), 1024);
+    let processor = TextRequestProcessor::new(Arc::new(backend.clone()), Some(1024));
     let mut text_request = TextRequest::for_test();
     text_request.prompt = Prompt::Text("hello".to_string());
     text_request.priority = 7;
@@ -984,7 +984,7 @@ async fn remote_llm_logprobs_parity_matches_local() {
         }
     }
 
-    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), Some(1024));
     // 3-token prompt "abc": positions 1 and 2 are scored; position 0 is unscored.
     let prompt_lp = logprobs(&[
         &[(b'b', -0.25, 2), (b'z', -0.1, 1)],
