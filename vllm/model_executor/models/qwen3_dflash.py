@@ -421,6 +421,7 @@ class DFlashQwen3Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         # Set after loading (`DFlashQwen3Model._build_fused_kv_buffers`).
         self.fuse_qknorm_rope_kv_insert = False
+        self.fuse_qk_norm_rope = False
 
     def can_fuse_qknorm_rope_kv_insert(self) -> bool:
         """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,
@@ -442,6 +443,24 @@ class DFlashQwen3Attention(nn.Module):
             and rope.is_neox_style
             and rope.rotary_dim % 8 == 0
             and self.head_dim in (64, 128, 192, 256)
+        )
+
+    def can_fuse_qk_norm_rope(self) -> bool:
+        """Whether `ops.fused_qk_norm_rope` implements this layer's QK norm and
+        RoPE, in place on qkv (ROCm, where the KV write stays in the layer)."""
+        rope = self.rotary_emb
+        return (
+            current_platform.is_rocm()
+            and self.q_norm.weight.dtype in (torch.float16, torch.bfloat16)
+            and all(
+                type(norm) is RMSNorm and norm.has_weight
+                for norm in (self.q_norm, self.k_norm)
+            )
+            and isinstance(rope, RotaryEmbedding)
+            and type(rope).forward_cuda is RotaryEmbedding.forward_cuda
+            and self.head_dim in (64, 128, 256)
+            # Each lane holds head_dim / 32 elements; RoPE pairs whole lanes.
+            and rope.rotary_dim % (self.head_dim // 16) == 0
         )
 
     def forward(
@@ -467,18 +486,31 @@ class DFlashQwen3Attention(nn.Module):
             )
             output, _ = self.o_proj(self.attn(q, None, None))
             return output
+        if self.fuse_qk_norm_rope:
+            ops.fused_qk_norm_rope(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                self.rotary_emb.is_neox_style,
+                positions,
+            )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        # Per-head RMSNorm
-        q_shape, k_shape = q.shape, k.shape
-        q = self.q_norm(
-            q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
-        ).view(q_shape)
-        k = self.k_norm(
-            k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
-        ).view(k_shape)
-
-        q, k = self.rotary_emb(positions, q, k)
+        if not self.fuse_qk_norm_rope:
+            # Per-head RMSNorm
+            q_shape, k_shape = q.shape, k.shape
+            q = self.q_norm(
+                q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
+            ).view(q_shape)
+            k = self.k_norm(
+                k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
+            ).view(k_shape)
+            q, k = self.rotary_emb(positions, q, k)
 
         if self.v_scale is not None:
             v = v * self.v_scale
@@ -829,6 +861,7 @@ class DFlashQwen3Model(nn.Module):
         for attn in layers_attn:
             if isinstance(attn, DFlashQwen3Attention):
                 attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
+                attn.fuse_qk_norm_rope = attn.can_fuse_qk_norm_rope()
         cls, base = type(self), DFlashQwen3Model
         fuse_context = (
             cls._project_context_kv is base._project_context_kv

@@ -620,7 +620,9 @@ def draft_attention_forward(
 
         n = attn_metadata.seq_lens.shape[0]
         swa_draft_block_bf16kv(
-            query.view(-1, 8, 128),
+            # The kernel reads dense query rows; a fused QK norm + RoPE leaves
+            # them strided in qkv.
+            query.contiguous().view(-1, 8, 128),
             kv_cache,
             attn_metadata.block_table[:n],
             attn_metadata.seq_lens,
