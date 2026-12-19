@@ -4,7 +4,7 @@ meta:
   provider: "Qwen"
   description: "Qwen2.5-VL dense vision-language model (7B) for image and video understanding — fits on a single TPU v6e chip, one GPU, or Intel Xeon 6 CPU."
   date_added: 2025-08-22
-  date_updated: 2026-09-12
+  date_updated: 2026-12-08
   tasks:
     - multimodal
     - text
@@ -106,16 +106,14 @@ guide: |
   docker pull vllm/vllm-openai-cpu:latest-x86_64
   ```
 
-  ### TPU (Trillium / v6e)
-  Use the official vLLM TPU image. The 7B model fits on a single v6e chip (`v6e-1`, `--topology 1x1`).
+  ### Cloud TPU (Trillium / v6e)
+  Cloud TPUs serve through [vLLM TorchTPU](https://github.com/vllm-project/vllm-torchtpu), from PyPI (Python 3.12) or the `vllm/vllm-torchtpu` image. The 7B model fits on a single v6e chip (`v6e-1`, topology `1x1`).
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
-  docker run --rm --privileged --net=host \
-    --shm-size=16G \
-    -e HF_HOME -e HF_TOKEN \
-    vllm/vllm-tpu:latest \
-    vllm serve ...
+  uv venv --python 3.12
+  source .venv/bin/activate
+  uv pip install vllm-torchtpu --torch-backend cpu
+  # or
+  docker pull vllm/vllm-torchtpu:latest
   ```
 
   ## Deployment Configurations
@@ -155,22 +153,25 @@ guide: |
   them at deployment time based on platform resources, workload shape, and
   latency/throughput goals.
 
-  ### TPU v6e (Trillium, single chip)
-  Verified end-to-end on a single v6e chip.
+  ### Cloud TPU v6e (Trillium, single chip)
+  The [tpu-recipes Trillium deployment](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen2.5-VL) serves the model on one v6e chip. It was validated with the earlier vLLM JAX image (`vllm/vllm-tpu`); with vLLM TorchTPU the same flags read:
   ```bash
-  export HF_HOME=/dev/shm
-  export HF_TOKEN=<your HF token>
-  vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
-    --tensor-parallel-size 1 \
-    --pipeline-parallel-size 1 \
-    --dtype bfloat16 \
-    --gpu-memory-utilization 0.98 \
-    --max-model-len 16384 \
-    --limit-mm-per-prompt '{"image":10,"video":0}' \
-    --mm-processor-kwargs '{"max_pixels":1003520}' \
-    --guided-decoding-backend xgrammar \
-    --disable-chunked-mm-input
+  docker run -itd --name qwen2.5-vl-7b-tpu \
+    --privileged --network host --ipc=host \
+    -v /dev/shm:/dev/shm \
+    -v ~/.cache/huggingface:/root/.cache/huggingface \
+    -e HF_TOKEN=$HF_TOKEN \
+    vllm/vllm-torchtpu:latest \
+    vllm serve Qwen/Qwen2.5-VL-7B-Instruct \
+      --tensor-parallel-size 1 \
+      --dtype bfloat16 \
+      --gpu-memory-utilization 0.98 \
+      --max-model-len 16384 \
+      --limit-mm-per-prompt '{"image":10,"video":0}' \
+      --mm-processor-kwargs '{"max_pixels":1003520}' \
+      --disable-chunked-mm-input
   ```
+  The tpu-recipes command also passes `--guided-decoding-backend xgrammar`, a flag current vLLM releases no longer accept; structured outputs pick their backend automatically (`--structured-outputs-config '{"backend":"xgrammar"}'` pins it). The first start compiles the TPU graphs and takes a few minutes.
 
   ### Single GPU (BF16, TP=1)
   ```bash
@@ -233,4 +234,5 @@ guide: |
 
   - [Model card](https://huggingface.co/Qwen/Qwen2.5-VL-7B-Instruct)
   - [Qwen2.5-VL on Trillium (v6e)](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Qwen2.5-VL)
+  - [vLLM TorchTPU documentation](https://vllm-torchtpu.readthedocs.io/en/latest/)
   - [vLLM multimodal inputs guide](https://docs.vllm.ai/en/latest/features/multimodal_inputs.html)
