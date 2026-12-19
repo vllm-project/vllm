@@ -8,7 +8,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    BlockIds,
+    EngineId,
+    coalesce_byte_ranges,
+    copy_kv_blocks,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     NixlBaseConnectorWorker,
     _LocalDescs,
@@ -22,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import _is_attention_spec
 from vllm.logger import init_logger
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -42,6 +48,46 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         super().__init__(vllm_config, engine_id, kv_cache_config)
         # Registration generation of each remote engine's loaded agent.
         self._remote_registration_generations: dict[EngineId, int] = {}
+
+    def save_kv_to_host(self, metadata: NixlConnectorMetadata) -> None:
+        if not self._bidirectional_kv_xfer_enabled:
+            return super().save_kv_to_host(metadata)
+        if not metadata.reqs_to_save:
+            return
+
+        # A decode step usually writes one row per request. Batch the
+        # blocking copies and write shared prefix rows only once.
+        assert self.use_host_buffer and self.copy_blocks is not None
+        logical = sorted(
+            {
+                block
+                for req in metadata.reqs_to_save.values()
+                for block in req.local_block_ids[0]
+            }
+        )
+        (rows,) = self._logical_to_kernel_block_ids(
+            (logical,), self._physical_blocks_per_group
+        )
+        # Restaging an APC hit can exceed the token budget of the step.
+        chunk = max(
+            1,
+            self.vllm_config.scheduler_config.max_num_batched_tokens // self.block_size,
+        )
+        with gpu_sync_allowed():
+            for start in range(0, len(rows), chunk):
+                ids = rows[start : start + chunk]
+                if self.copy_blocks is not copy_kv_blocks:
+                    self.copy_blocks(
+                        self.device_kv_caches, self.host_xfer_buffers, ids, ids, "d2h"
+                    )
+                    continue
+
+                # Source and destination have the same row IDs. Merge in
+                # units of rows and let the tensor views handle layout.
+                for first, _, count in coalesce_byte_ranges((i, i, 1) for i in ids):
+                    for name, src in self.device_kv_caches.items():
+                        dst = self.host_xfer_buffers[name]
+                        dst.narrow(0, first, count).copy_(src.narrow(0, first, count))
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Start loading by triggering non-blocking nixl_xfer.
