@@ -6,6 +6,7 @@ import subprocess
 
 import pytest
 
+from vllm.benchmarks.startup import _collect_phase_metrics
 from vllm.utils.network_utils import get_open_port
 
 
@@ -51,3 +52,7 @@ def test_bench_startup_serves_matching_completion_after_restart(tmp_path):
         assert 0 < ready < first_token
     with pytest.raises(ConnectionRefusedError):
         socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+
+def test_empty_startup_phase_has_no_metrics():
+    assert _collect_phase_metrics("cold", [], has_encoder=False) == []
