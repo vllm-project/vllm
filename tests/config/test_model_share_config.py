@@ -59,10 +59,17 @@ def test_model_share_vllm_config_and_cli(tmp_path: Path):
         f"{flag}.port=29800",
         f"{flag}.token_file={token_file}",
         f"{flag}.fallback=false",
+        f"{flag}.compile_cache=false",
     ]
     engine_args = EngineArgs.from_cli_args(parser.parse_args(cli_args))
     cfg = engine_args.model_share_config
-    assert cfg is not None and cfg.port == 29800 and not cfg.fallback
+    assert (
+        cfg is not None
+        and cfg.port == 29800
+        and not cfg.fallback
+        and not cfg.compile_cache
+    )
+    assert ModelShareConfig().compile_cache is True
     assert cfg.resolve_token() == "file-secret"
     vllm_cfg = VllmConfig(
         load_config=engine_args.create_load_config(), model_share_config=cfg

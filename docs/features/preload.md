@@ -381,7 +381,8 @@ vllm serve <model> --tensor-parallel-size 8 --model-share-config.peers <source-h
 ```
 
 Options: `peers`, `ranks_per_node`, `export` (`true`), `port` (`29700`),
-required `token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`).
+required `token_file` (`0600`) or `token` (mutually exclusive), `fallback` (`true`),
+`compile_cache` (`true`, best-effort compile cache sync after source warmup).
 EPLB / elastic EP / sleep mode (export) unsupported; drafts load from disk.
 Control-plane TCP is unencrypted JSON with a shared token; use on trusted networks only.
 
