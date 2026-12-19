@@ -544,8 +544,11 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if cache_config is not None and cache_config.kv_cache_dtype_skip_layers:
             from vllm.model_executor.models.utils import extract_layer_index
 
+            skip_layers = cache_config.kv_cache_dtype_skip_layers
             layer_idx = extract_layer_index(prefix)
-            if str(layer_idx) in cache_config.kv_cache_dtype_skip_layers:
+            if str(layer_idx) in skip_layers or (
+                sliding_window is not None and "sliding_window" in skip_layers
+            ):
                 kv_cache_dtype = "auto"
             logger.debug(
                 "Layer %s: kv_cache_dtype=%s",
