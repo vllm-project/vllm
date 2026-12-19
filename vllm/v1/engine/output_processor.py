@@ -6,7 +6,7 @@ import copy
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -33,6 +33,10 @@ from vllm.tracing import (
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.admission_control import (
+    AdmissionReservation,
+    SharedAdmissionStats,
+)
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
@@ -44,9 +48,6 @@ from vllm.v1.metrics.stats import (
     SchedulerStats,
 )
 from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
-
-if TYPE_CHECKING:
-    from vllm.v1.engine.admission_control import SharedAdmissionStats
 
 # shared empty CPU tensor used as a placeholder pooling output
 EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
@@ -607,9 +608,37 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(collect_stats)
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
+        self._num_reserved_requests = 0
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
+
+    @property
+    def num_reserved_requests(self) -> int:
+        return self._num_reserved_requests
+
+    def reserve_admission_slots(self, n: int) -> AdmissionReservation:
+        if n < 0:
+            raise ValueError(f"Cannot reserve negative admission slots: {n}")
+        self._num_reserved_requests += n
+        self._update_admission_stats()
+        return AdmissionReservation(self, n)
+
+    def _consume_reserved_slot(self) -> None:
+        if self._num_reserved_requests <= 0:
+            raise RuntimeError(
+                "Admission reservation underflow: consuming slot with 0 reserved"
+            )
+        self._num_reserved_requests -= 1
+
+    def _release_reserved_slots(self, n: int) -> None:
+        if n > self._num_reserved_requests:
+            raise RuntimeError(
+                f"Admission reservation underflow: releasing {n} with "
+                f"{self._num_reserved_requests} reserved"
+            )
+        self._num_reserved_requests -= n
+        self._update_admission_stats()
 
     def has_request(self, request_id: str) -> bool:
         return request_id in self.request_states
@@ -705,6 +734,7 @@ class OutputProcessor:
         parent_req: ParentRequest | None = None,
         request_index: int = 0,
         queue: RequestOutputCollector | None = None,
+        admission_reservation: AdmissionReservation | None = None,
     ) -> None:
         request_id = request.request_id
         req_state = self.request_states.get(request_id)
@@ -728,6 +758,8 @@ class OutputProcessor:
 
         # Track the external_req_id -> [internal_req_id, ...] mapping
         self.external_req_ids[req_state.external_req_id].append(request_id)
+        if admission_reservation is not None:
+            admission_reservation._consume_for_registration()
         self._update_admission_stats()
 
     def _update_streaming_request_state(
@@ -969,7 +1001,9 @@ class OutputProcessor:
 
     def _update_admission_stats(self) -> None:
         if self.admission_stats is not None:
-            self.admission_stats.set_num_requests(self.get_num_unfinished_requests())
+            self.admission_stats.set_num_requests(
+                self.get_num_unfinished_requests() + self._num_reserved_requests
+            )
 
     def update_scheduler_stats(self, scheduler_stats: SchedulerStats | None):
         self.lora_states.update_scheduler_stats(scheduler_stats)

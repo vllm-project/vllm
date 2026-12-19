@@ -123,15 +123,17 @@ class SchedulerConfig:
     Set to 0 to disable this limit without disabling chunked prefill."""
 
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
-    """Maximum number of requests that can be in-flight (waiting or running)
-    at the same time, or None for no limit. When the limit is reached, new
-    requests are rejected with HTTP 503 so the client can retry on another
-    instance. This bounds vLLM's otherwise unbounded request queue and is
-    primarily a coarse capacity valve.
+    """Maximum number of requests that can be in-flight (waiting, running,
+    or admitted and undergoing frontend preprocessing such as chat/multimodal
+    rendering) at the same time, or None for no limit. When the limit is
+    reached, new requests are rejected with HTTP 503 so the client can retry
+    on another instance. This bounds vLLM's otherwise unbounded request queue
+    and is primarily a coarse capacity valve.
 
     Unlike `max_num_seqs`, which applies per data-parallel rank, this
     limit is enforced in the API server process and counts in-flight
-    requests across all DP ranks it routes to. Size it as roughly
+    requests across all DP ranks it routes to (approximately across
+    processes when `--api-server-count > 1`). Size it as roughly
     `data_parallel_size * max_num_seqs` plus the desired queue depth if
     it should not bind before per-rank admission does."""
 

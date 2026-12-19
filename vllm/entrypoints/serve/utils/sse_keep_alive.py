@@ -15,6 +15,12 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator
 
+from anyio import CancelScope
+from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
+
+from vllm.v1.engine.admission_control import AdmissionReleasingStream
+
 SSE_KEEP_ALIVE_COMMENT = ": keep-alive\n\n"
 
 
@@ -63,3 +69,56 @@ async def _keep_alive_stream(
         # Close the upstream generator so its cleanup runs deterministically.
         with contextlib.suppress(BaseException):
             await generator.aclose()
+
+
+class ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse that deterministically closes its stream on ASGI exit.
+
+    Starlette's stock `StreamingResponse` can exit without closing its body
+    iterator when the client disconnects during `http.response.start` or while
+    suspended in `send()` (see also `_DiarizedStreamingResponse`). Closing
+    both the outer SSE generator and the underlying `AdmissionReleasingStream`
+    under a shielded `CancelScope` ensures pre-registration reservations are
+    released immediately even when the outer keep-alive generator never started.
+    """
+
+    def __init__(
+        self,
+        content: AsyncGenerator[str, None],
+        owner: AdmissionReleasingStream[str],
+        media_type: str = "text/event-stream",
+    ) -> None:
+        self._content = content
+        self._owner = owner
+        super().__init__(content=content, media_type=media_type)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with CancelScope(shield=True):
+                try:
+                    await self._content.aclose()
+                finally:
+                    if self._owner is not self._content:
+                        await self._owner.aclose()
+
+
+def sse_streaming_response(
+    generator: AsyncGenerator[str, None],
+    keep_alive_interval: float = 0.0,
+) -> StreamingResponse:
+    """Wrap an SSE generator into a `StreamingResponse`.
+
+    Uses `ClosingStreamingResponse` when the stream carries an admission
+    reservation so disconnects before registration release capacity
+    deterministically; leaves the default path unwrapped.
+    """
+    content = with_sse_keep_alive(generator, keep_alive_interval)
+    if isinstance(generator, AdmissionReleasingStream):
+        return ClosingStreamingResponse(
+            content=content,
+            owner=generator,
+            media_type="text/event-stream",
+        )
+    return StreamingResponse(content=content, media_type="text/event-stream")

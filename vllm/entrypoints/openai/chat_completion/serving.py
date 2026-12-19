@@ -72,6 +72,10 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
+from vllm.v1.engine.admission_control import (
+    AdmissionReleasingStream,
+    AdmissionReservation,
+)
 
 logger = init_logger(__name__)
 
@@ -250,8 +254,8 @@ class OpenAIServingChat(GenerateBaseServing):
     ) -> tuple[list[ConversationMessage], list[EngineInput]] | ErrorResponse:
         """Validate the model and preprocess a chat completion request.
 
-        Delegates preprocessing logic to OnlineRenderer, adding the
-        engine-aware checks (LoRA model validation, engine health).
+        Delegates preprocessing logic to OnlineRenderer after model / LoRA
+        validation.
 
         Returns:
             A tuple of (conversation, engine_inputs) on success,
@@ -262,8 +266,6 @@ class OpenAIServingChat(GenerateBaseServing):
         if error_check_ret is not None:
             logger.error("Error with model %s", error_check_ret)
             return error_check_ret
-
-        self._preflight(request.n or 1)
 
         return await self.online_renderer.render_chat(
             request, skip_mm_cache=skip_mm_cache, tok_params=tok_params
@@ -292,13 +294,60 @@ class OpenAIServingChat(GenerateBaseServing):
                 )
             )
         return await self._with_kv_transfer_rejection_cleanup(
-            self._create_chat_completion(request, raw_request), request, raw_request
+            self._create_chat_completion_with_admission(request, raw_request),
+            request,
+            raw_request,
         )
+
+    async def _create_chat_completion_with_admission(
+        self,
+        request: ChatCompletionRequest,
+        raw_request: Request | None = None,
+    ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
+        # Preserve deterministic model 404/400 errors ahead of 503 overload
+        # without double-logging valid models (which _check_model logs once in
+        # render_chat_request).
+        if (
+            not self._is_model_supported(request.model)
+            and request.model not in self.models.lora_requests
+        ):
+            error_check_ret = await self._check_model(request)
+            if error_check_ret is not None:
+                logger.error("Error with model %s", error_check_ret)
+                return error_check_ret
+
+        # Beam search issues multiple internal generate() calls per step, so
+        # keep a read-only preflight rather than reserving a single slot.
+        if request.use_beam_search:
+            self._preflight(request.n or 1)
+            admission_reservation = None
+        else:
+            admission_reservation = self._preflight_reserve(request.n or 1)
+        try:
+            response = await self._create_chat_completion(
+                request,
+                raw_request,
+                admission_reservation=admission_reservation,
+            )
+            if (
+                admission_reservation is not None
+                and request.stream
+                and isinstance(response, AsyncGenerator)
+            ):
+                wrapped = AdmissionReleasingStream(response, admission_reservation)
+                admission_reservation = None
+                return wrapped
+            return response
+        finally:
+            if admission_reservation is not None:
+                admission_reservation.release()
 
     async def _create_chat_completion(
         self,
         request: ChatCompletionRequest,
         raw_request: Request | None = None,
+        *,
+        admission_reservation: AdmissionReservation | None = None,
     ) -> AsyncGenerator[str, None] | ChatCompletionResponse | ErrorResponse:
         # Streaming response
         tokenizer = self.renderer.tokenizer
@@ -392,6 +441,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                 )
             else:
+                generate_kwargs = self._engine_reasoning_kwargs(
+                    request, parser, chat_template_kwargs, prompt_token_ids
+                )
+                if admission_reservation is not None:
+                    generate_kwargs["admission_reservation"] = admission_reservation
                 generator = self.engine_client.generate(
                     engine_input,
                     sampling_params,
@@ -401,9 +455,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     priority=self._get_priority(request, raw_request),
                     data_parallel_rank=data_parallel_rank,
                     session_id=session_id,
-                    **self._engine_reasoning_kwargs(
-                        request, parser, chat_template_kwargs, prompt_token_ids
-                    ),
+                    **generate_kwargs,
                 )
 
             generators.append(generator)

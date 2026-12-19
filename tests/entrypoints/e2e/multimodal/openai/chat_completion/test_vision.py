@@ -833,3 +833,146 @@ def test_chat_shares_decoded_image_budget(server: RemoteOpenAIServer):
             match=f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={IMAGE_BUDGET_TEST_LIMIT}",
         ):
             complete(image_urls)
+
+
+@pytest.mark.skip_rust_frontend("refuses to fetch media from a loopback host")
+@pytest.mark.asyncio
+async def test_chat_queue_limit_rejects_before_image_fetch():
+    """With --max-num-queued-reqs 1, a concurrent request arriving while an
+    earlier chat request is fetching its image must get HTTP 503 before
+    triggering its own media fetch (#58192)."""
+    import asyncio
+    import json
+
+    from aiohttp import web
+
+    model = "OpenGVLab/InternVL3-1B-hf"
+    args = [
+        "--api-server-count",
+        "1",
+        "--max-model-len",
+        "4096",
+        "--max-num-seqs",
+        "4",
+        "--max-num-queued-reqs",
+        "1",
+        "--limit-mm-per-prompt",
+        '{"image":1}',
+        "--mm-processor-cache-gb",
+        "0",
+        "--enforce-eager",
+    ]
+    image_buf = BytesIO()
+    Image.new("RGB", (224, 224), "blue").save(image_buf, "PNG")
+    image_bytes = image_buf.getvalue()
+
+    def assert_chat_succeeded(resp: httpx.Response, *, stream: bool) -> None:
+        assert resp.status_code == 200, resp.text[:300]
+        if not stream:
+            body = resp.json()
+            assert "error" not in body, body
+            assert len(body.get("choices", [])) == 1, body
+            return
+        saw_choice = False
+        saw_done = False
+        for raw_line in resp.text.splitlines():
+            if not raw_line.startswith("data: "):
+                continue
+            data = raw_line[len("data: ") :].strip()
+            if data == "[DONE]":
+                saw_done = True
+                continue
+            chunk = json.loads(data)
+            assert "error" not in chunk, chunk
+            if chunk.get("choices"):
+                saw_choice = True
+        assert saw_choice, resp.text[:300]
+        assert saw_done, resp.text[:300]
+
+    async def run_case(endpoint: str, stream: bool) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        fetched: list[str] = []
+
+        async def serve_image(request: web.Request) -> web.Response:
+            name = request.match_info["name"]
+            fetched.append(name)
+            if name == "first":
+                entered.set()
+                await release.wait()
+            elif name == "fail":
+                return web.Response(status=404, text="not found")
+            return web.Response(body=image_bytes, content_type="image/png")
+
+        app = web.Application()
+        app.router.add_get("/{name}.png", serve_image)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        assert runner.addresses
+        media_port = runner.addresses[0][1]
+
+        try:
+            async with httpx.AsyncClient(timeout=60, trust_env=False) as client:
+
+                def payload(name: str) -> dict:
+                    url = f"http://127.0.0.1:{media_port}/{name}.png"
+                    return {
+                        "model": model,
+                        "temperature": 0,
+                        "max_tokens": 1,
+                        "stream": stream,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": url},
+                                    },
+                                    {"type": "text", "text": "Describe it."},
+                                ],
+                            }
+                        ],
+                    }
+
+                first_task = asyncio.create_task(
+                    client.post(endpoint, json=payload("first"))
+                )
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=15)
+                    second_resp = await asyncio.wait_for(
+                        client.post(endpoint, json=payload("second")),
+                        timeout=15,
+                    )
+                    fetched_while_blocked = list(fetched)
+                finally:
+                    release.set()
+                    first_resp = await first_task
+
+                assert_chat_succeeded(first_resp, stream=stream)
+                assert second_resp.status_code == 503, second_resp.text[:300]
+                assert "error" in second_resp.json(), second_resp.text[:300]
+                assert fetched_while_blocked == ["first"]
+
+                # Failed media fetch must release the slot for subsequent requests.
+                fail_resp = await asyncio.wait_for(
+                    client.post(endpoint, json=payload("fail")),
+                    timeout=15,
+                )
+                assert fail_resp.status_code == 422, fail_resp.text[:300]
+                assert fetched.count("fail") == 1
+
+                third_resp = await asyncio.wait_for(
+                    client.post(endpoint, json=payload("third")),
+                    timeout=30,
+                )
+                assert_chat_succeeded(third_resp, stream=stream)
+        finally:
+            await runner.cleanup()
+
+    with RemoteOpenAIServer(model, args) as server:
+        endpoint = server.url_for("v1/chat/completions")
+        for stream in (False, True):
+            await run_case(endpoint, stream)

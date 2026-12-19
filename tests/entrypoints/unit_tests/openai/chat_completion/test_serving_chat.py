@@ -1031,6 +1031,10 @@ class MockEngine:
     def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
         pass
 
+    def reserve_admission(self, n: int = 1):
+        self.check_admission(n)
+        return None
+
 
 async def _async_serving_chat_init():
     engine = MockEngine()
@@ -1191,7 +1195,7 @@ async def test_admission_rejection_escapes_before_response_starts(stream):
     mock_engine.model_config = MockModelConfig()
     mock_engine.input_processor = MagicMock()
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
-    mock_engine.check_admission.side_effect = QueueOverflowError()
+    mock_engine.reserve_admission.side_effect = QueueOverflowError()
 
     serving_chat = _build_serving_chat(mock_engine)
     req = ChatCompletionRequest(
@@ -3375,3 +3379,104 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
     assert bool(choice.message.tool_calls) == (text != "Hello, how are you?"), (
         "finish_reason must reflect whether tool calls were emitted"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("beam", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_admission_rejection_notifies_kv_connector(
+    beam: bool,
+    stream: bool,
+):
+    """Admission rejections during preflight still notify the KV connector
+    so remote-prefill KV blocks are released (#58192)."""
+    mock_engine = _build_mock_engine()
+    mock_engine.notify_kv_transfer_request_rejected = AsyncMock()
+    serving_chat = _build_serving_chat(mock_engine)
+    serving_chat.has_kv_connector = True
+
+    if beam:
+        mock_engine.check_admission.side_effect = QueueOverflowError()
+    else:
+        mock_engine.reserve_admission.side_effect = QueueOverflowError()
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        stream=stream,
+        use_beam_search=beam,
+        n=2 if beam else 1,
+        kv_transfer_params={"do_remote_prefill": True},
+    )
+    with pytest.raises(QueueOverflowError):
+        await serving_chat.create_chat_completion(request)
+
+    mock_engine.notify_kv_transfer_request_rejected.assert_awaited_once_with(
+        request.request_id, {"do_remote_prefill": True}, data_parallel_rank=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_chat_completion_model_priority_render_release_and_beam(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Invalid models return 404 even when full; valid-model render failures
+    release reserved slots; beam search uses read-only preflight (#58192)."""
+    from vllm.v1.engine.output_processor import OutputProcessor
+
+    op = OutputProcessor(None, collect_stats=False)
+    mock_engine = _build_mock_engine()
+    mock_engine.reserve_admission.side_effect = QueueOverflowError()
+    serving_chat = _build_serving_chat(mock_engine)
+
+    # 1. Invalid model returns 404 ahead of 503 and does not reserve a slot.
+    bad_req = ChatCompletionRequest(
+        model="missing-model",
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    resp = await serving_chat.create_chat_completion(bad_req)
+    assert isinstance(resp, ErrorResponse)
+    assert resp.error.code == 404
+    mock_engine.reserve_admission.assert_not_called()
+
+    # 2. Valid model render error / exception releases the reserved slot.
+    mock_engine.reserve_admission.side_effect = op.reserve_admission_slots
+    monkeypatch.setattr(
+        serving_chat,
+        "render_chat_request",
+        AsyncMock(return_value=serving_chat.create_error_response("render fail")),
+    )
+    valid_req = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    err_resp = await serving_chat.create_chat_completion(valid_req)
+    assert isinstance(err_resp, ErrorResponse)
+    assert op.num_reserved_requests == 0
+
+    monkeypatch.setattr(
+        serving_chat,
+        "render_chat_request",
+        AsyncMock(side_effect=RuntimeError("render crash")),
+    )
+    with pytest.raises(RuntimeError, match="render crash"):
+        await serving_chat.create_chat_completion(valid_req)
+    assert op.num_reserved_requests == 0
+
+    # 3. Valid model beam search uses read-only check_admission, not reserve.
+    mock_engine.reserve_admission.reset_mock()
+    monkeypatch.setattr(
+        serving_chat,
+        "render_chat_request",
+        AsyncMock(return_value=serving_chat.create_error_response("stop")),
+    )
+    beam_req = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        use_beam_search=True,
+        n=2,
+    )
+    beam_resp = await serving_chat.create_chat_completion(beam_req)
+    assert isinstance(beam_resp, ErrorResponse)
+    mock_engine.check_admission.assert_called_once_with(2)
+    mock_engine.reserve_admission.assert_not_called()

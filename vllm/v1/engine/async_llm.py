@@ -64,7 +64,10 @@ from vllm.v1.engine import (
     KVCacheGroupMetadata,
     PauseMode,
 )
-from vllm.v1.engine.admission_control import SharedAdmissionStats
+from vllm.v1.engine.admission_control import (
+    AdmissionReservation,
+    SharedAdmissionStats,
+)
 from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.exceptions import (
     EngineDeadError,
@@ -354,6 +357,62 @@ class AsyncLLM(EngineClient):
     def get_num_queued_tokens(self) -> int:
         return self.output_processor.get_num_queued_tokens()
 
+    def _check_admission(
+        self,
+        n: int = 1,
+        request_id: str | None = None,
+        *,
+        reserved: int = 0,
+    ) -> None:
+        if (
+            self.vllm_config.parallel_config.enable_fault_tolerance
+            and self.engine_core.engine_status.get("status") != "healthy"
+        ):
+            logger.info(
+                "Engine %s - rejecting request %s.",
+                self.engine_core.engine_status.get("status"),
+                request_id,
+            )
+            raise EngineFaultedError()
+
+        max_num_reqs = self.scheduler_config.max_num_queued_reqs
+        if max_num_reqs is not None:
+            additional_reqs = n - reserved
+            if additional_reqs > 0:
+                current_requests = (
+                    self.admission_stats.get_num_requests()
+                    if self.admission_stats is not None
+                    else (
+                        self.get_num_unfinished_requests()
+                        + self.output_processor.num_reserved_requests
+                    )
+                )
+                if current_requests + additional_reqs > max_num_reqs:
+                    logger.debug(
+                        "Request queue full - rejecting request %s "
+                        "(current=%d, n=%d, max=%d).",
+                        request_id,
+                        current_requests,
+                        additional_reqs,
+                        max_num_reqs,
+                    )
+                    self._record_admission_rejection("max_num_queued_reqs")
+                    raise QueueOverflowError()
+
+        max_queued_tokens = self.scheduler_config.max_num_queued_tokens
+        if max_queued_tokens is not None:
+            current_tokens = self.get_num_queued_tokens()
+            if current_tokens >= max_queued_tokens:
+                logger.debug(
+                    "Max queued tokens reached - rejecting request %s "
+                    "(current_tokens=%d, max=%d).",
+                    request_id,
+                    current_tokens,
+                    max_queued_tokens,
+                )
+                self._record_admission_rejection("max_num_queued_tokens")
+                raise MaxQueuedTokensError()
+
     def check_admission(self, n: int = 1, request_id: str | None = None) -> None:
         """Reject the request if it would exceed queue limits.
 
@@ -361,8 +420,8 @@ class AsyncLLM(EngineClient):
         balancers and client SDKs retry on a different instance.
 
         - `max_num_queued_reqs`: approximate global cap on the number of
-          unfinished requests (waiting + running). A request with `n > 1`
-          counts as `n` slots.
+          unfinished requests (waiting + running) plus reserved pre-render
+          slots. A request with `n > 1` counts as `n` slots.
         - `max_num_queued_tokens`: TTFT QoS — cap on the total prompt
           tokens of requests still in prefill.
 
@@ -383,49 +442,18 @@ class AsyncLLM(EngineClient):
             MaxQueuedTokensError: If `max_num_queued_tokens` would be exceeded.
 
         """
-        if (
-            self.vllm_config.parallel_config.enable_fault_tolerance
-            and self.engine_core.engine_status.get("status") != "healthy"
-        ):
-            logger.info(
-                "Engine %s - rejecting request %s.",
-                self.engine_core.engine_status.get("status"),
-                request_id,
-            )
-            raise EngineFaultedError()
+        self._check_admission(n, request_id)
 
-        max_num_reqs = self.scheduler_config.max_num_queued_reqs
-        if max_num_reqs is not None:
-            current_requests = (
-                self.admission_stats.get_num_requests()
-                if self.admission_stats is not None
-                else self.get_num_unfinished_requests()
-            )
-            if current_requests + n > max_num_reqs:
-                logger.debug(
-                    "Request queue full - rejecting request %s "
-                    "(current=%d, n=%d, max=%d).",
-                    request_id,
-                    current_requests,
-                    n,
-                    max_num_reqs,
-                )
-                self._record_admission_rejection("max_num_queued_reqs")
-                raise QueueOverflowError()
+    def reserve_admission(self, n: int = 1) -> AdmissionReservation | None:
+        """Check admission and reserve `n` request slots before preprocessing.
 
-        max_queued_tokens = self.scheduler_config.max_num_queued_tokens
-        if max_queued_tokens is not None:
-            current_tokens = self.get_num_queued_tokens()
-            if current_tokens >= max_queued_tokens:
-                logger.debug(
-                    "Max queued tokens reached - rejecting request %s "
-                    "(current_tokens=%d, max=%d).",
-                    request_id,
-                    current_tokens,
-                    max_queued_tokens,
-                )
-                self._record_admission_rejection("max_num_queued_tokens")
-                raise MaxQueuedTokensError()
+        Returns `None` when `max_num_queued_reqs` is disabled so default
+        deployments allocate no reservation objects.
+        """
+        self._check_admission(n)
+        if self.scheduler_config.max_num_queued_reqs is None or n <= 0:
+            return None
+        return self.output_processor.reserve_admission_slots(n)
 
     def _record_admission_rejection(self, reason: str) -> None:
         """Increment the frontend admission rejection counter if logging is on."""
@@ -461,10 +489,21 @@ class AsyncLLM(EngineClient):
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         kv_hints: KvHintsEnvelope | None = None,
+        admission_reservation: AdmissionReservation | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
         if self.errored:
             raise EngineDeadError()
+
+        if admission_reservation is not None:
+            if isinstance(prompt, AsyncGenerator):
+                raise ValueError(
+                    "admission_reservation is not supported for streaming inputs"
+                )
+            if not admission_reservation.belongs_to(self.output_processor):
+                raise ValueError(
+                    "admission_reservation does not belong to this AsyncLLM instance"
+                )
 
         if trace_headers and self.observability_config.otlp_traces_endpoint is None:
             log_tracing_disabled_warning()
@@ -581,7 +620,14 @@ class AsyncLLM(EngineClient):
         params = request.params
 
         if is_pooling or params.n == 1:
-            await self._add_request(request, prompt_text, None, 0, queue)
+            await self._add_request(
+                request,
+                prompt_text,
+                None,
+                0,
+                queue,
+                admission_reservation=admission_reservation,
+            )
             return queue
 
         parent_params = params
@@ -597,11 +643,25 @@ class AsyncLLM(EngineClient):
             child_request.sampling_params = child_params
             child_requests.append(child_request)
 
-        self.check_admission(parent_params.n, parent_request.request_id)
+        reserved = (
+            min(parent_params.n, admission_reservation.remaining)
+            if admission_reservation is not None
+            else 0
+        )
+        self._check_admission(
+            parent_params.n, parent_request.request_id, reserved=reserved
+        )
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(
-                    child_request, prompt_text, parent_request, idx, queue
+                    child_request,
+                    prompt_text,
+                    parent_request,
+                    idx,
+                    queue,
+                    admission_reservation=(
+                        admission_reservation if idx < reserved else None
+                    ),
                 )
 
             for child_request in child_requests:
@@ -620,14 +680,25 @@ class AsyncLLM(EngineClient):
         parent_req: ParentRequest | None,
         index: int,
         queue: RequestOutputCollector,
+        admission_reservation: AdmissionReservation | None = None,
     ):
+        reserved = 0
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
         ):
-            self.check_admission(request_id=request.request_id)
+            if admission_reservation is not None:
+                reserved = min(1, admission_reservation.remaining)
+            self._check_admission(1, request_id=request.request_id, reserved=reserved)
 
         # Register locally before the first await so concurrent tasks see this request.
-        self.output_processor.add_request(request, prompt, parent_req, index, queue)
+        self.output_processor.add_request(
+            request,
+            prompt,
+            parent_req,
+            index,
+            queue,
+            admission_reservation=admission_reservation if reserved > 0 else None,
+        )
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
@@ -792,6 +863,7 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        admission_reservation: AdmissionReservation | None = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Main function called by the API server to kick off a request
             * 1) Making an AsyncStream corresponding to the Request.
@@ -834,6 +906,7 @@ class AsyncLLM(EngineClient):
                 prompt_text=prompt_text,
                 reasoning_ended=reasoning_ended,
                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                admission_reservation=admission_reservation,
             )
 
             # The output_handler task pushes items into the queue.
