@@ -106,12 +106,15 @@ def merge_attn_states_kernel(
     # For tokens without context (token_idx >= prefill_tokens_with_context),
     # directly copy from suffix_output
     if not prefix_mask:
-        s_lse = tl.load(
-            suffix_lse
-            + head_idx * suffix_lse_head_stride
-            + token_idx * suffix_lse_token_stride
-        )
         if OUTPUT_LSE:
+            s_lse = tl.load(
+                suffix_lse
+                + head_idx * suffix_lse_head_stride
+                + token_idx * suffix_lse_token_stride
+            )
+            # FA2 returns +inf for 0-len seqlens while FA3 returns -inf;
+            # normalize to -inf to match the merged branch and torch fallback.
+            s_lse = float("-inf") if s_lse == float("inf") else s_lse
             tl.store(
                 output_lse
                 + head_idx * output_lse_head_stride
