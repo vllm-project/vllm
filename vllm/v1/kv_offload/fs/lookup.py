@@ -32,10 +32,12 @@ class FsAsyncLookupManager(AsyncLookupManager):
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
         fm = self._file_mapper
-        key_paths = [
-            fm.get_all_rank_file_names(k) if self._all_ranks else [fm.get_file_name(k)]
-            for k in keys
-        ]
+        if not self._all_ranks:
+            paths = [fm.get_file_name(k) for k in keys]
+            if _HAS_BATCH_LOOKUP_C:
+                return batch_lookup_C(paths)
+            return [os.path.exists(p) for p in paths]
+        key_paths = [fm.get_all_rank_file_names(k) for k in keys]
         found = [True] * len(keys)
         # One rank at a time, probing only keys whose files all exist so far.
         for rank_paths in zip(*key_paths):

@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import functools
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
@@ -35,9 +34,18 @@ class _JobMetadataLike(Protocol):
 
 @dataclass(slots=True)
 class _RequestMetricsState:
-    observed_lookups: dict[TierLabel, dict[OffloadKey, float | None]] | None = field(
-        default_factory=dict
-    )
+    observed_lookups: list[dict[OffloadKey, float | None] | None] | None = None
+
+
+@dataclass(slots=True)
+class _LookupCounters:
+    label: TierLabel
+    sync_time: float = 0.0
+    keys_queried: int = 0
+    chunk_queries: int = 0
+    chunk_hits: int = 0
+    sync_delays: list[float] = field(default_factory=list)
+    async_delays: list[float] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -56,23 +64,35 @@ class TieringMetricsTracker:
         num_primary_chunks: int,
         primary_chunk_size: int,
     ) -> None:
-        self._tier_types = tier_types
         self._num_primary_chunks = num_primary_chunks
         self._primary_chunk_size = primary_chunk_size
+        self._tier_labels: tuple[TierLabel, ...] = tuple(
+            (f"{i + 1}:{t}",) for i, t in enumerate(tier_types)
+        )
+        self._num_slots = len(tier_types) + 1
+        self._lookup_counters: list[_LookupCounters] = [
+            _LookupCounters(label=PRIMARY_TIER_LABEL),
+            *(_LookupCounters(label=label) for label in self._tier_labels),
+        ]
+        self._label_to_slot: dict[TierLabel, int] = {
+            counters.label: slot for slot, counters in enumerate(self._lookup_counters)
+        }
+        self._has_lookup_counters = False
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
         self._stats = OffloadingConnectorStats()
 
-    @functools.cache  # noqa: B019
     def tier_label(self, tier_idx: int) -> TierLabel:
-        return (f"{tier_idx + 1}:{self._tier_types[tier_idx]}",)
+        return self._tier_labels[tier_idx]
 
     @property
     def primary_tier_label(self) -> TierLabel:
         return PRIMARY_TIER_LABEL
 
     def on_new_request(self, req_context: ReqContext) -> None:
-        self._request_states[req_context.req_id] = _RequestMetricsState()
+        self._request_states[req_context.req_id] = _RequestMetricsState(
+            observed_lookups=[None] * self._num_slots
+        )
 
     def on_request_allocated(self, req_context: ReqContext) -> None:
         state = self._request_states.get(req_context.req_id)
@@ -82,6 +102,65 @@ class TieringMetricsTracker:
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._request_states.pop(req_context.req_id, None)
+
+    def on_lookup_tier(
+        self,
+        req_id: str,
+        key: OffloadKey,
+        slot: int,
+        result: LookupResult,
+        lookup_duration: float,
+        now: float | None = None,
+        *,
+        record_sync: bool = True,
+    ) -> None:
+        counters = self._lookup_counters[slot]
+        # Every scheduler-blocking lookup call counts, whatever its result.
+        if record_sync:
+            counters.sync_time += lookup_duration
+            counters.keys_queried += 1
+            self._has_lookup_counters = True
+
+        state = self._request_states.get(req_id)
+        if state is None:
+            state = _RequestMetricsState(observed_lookups=[None] * self._num_slots)
+            self._request_states[req_id] = state
+
+        observed_by_slot = state.observed_lookups
+        if observed_by_slot is None:
+            return
+
+        if result is LookupResult.HIT or result is LookupResult.MISS:
+            observed = observed_by_slot[slot]
+            if observed is None:
+                observed = {}
+                observed_by_slot[slot] = observed
+                observed[key] = None
+                counters.chunk_queries += 1
+                if result is LookupResult.HIT:
+                    counters.chunk_hits += 1
+                counters.sync_delays.append(lookup_duration)
+                self._has_lookup_counters = True
+            else:
+                start_time = observed.get(key)
+                if start_time is not None or key not in observed:
+                    observed[key] = None
+                    counters.chunk_queries += 1
+                    if result is LookupResult.HIT:
+                        counters.chunk_hits += 1
+                    counters.sync_delays.append(lookup_duration)
+                    if start_time is not None:
+                        ts = time.monotonic() if now is None else now
+                        counters.async_delays.append(ts - start_time)
+                    self._has_lookup_counters = True
+        elif result is LookupResult.RETRY:
+            observed = observed_by_slot[slot]
+            if observed is None:
+                observed = {}
+                observed_by_slot[slot] = observed
+            if key not in observed:
+                ts = time.monotonic() if now is None else now
+                observed[key] = ts - lookup_duration
 
     def on_lookup(
         self,
@@ -93,40 +172,14 @@ class TieringMetricsTracker:
         *,
         record_sync: bool = True,
     ) -> None:
-        # Every scheduler-blocking lookup call counts, whatever its result.
-        if record_sync:
-            self._stats.increase_counter(
-                TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
-                lookup_duration,
-                labelvalues=tier_label,
-            )
-            self._stats.increase_counter(
-                TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
-                labelvalues=tier_label,
-            )
-
-        state = self._request_states.get(req_context.req_id)
-        if state is None:
-            state = _RequestMetricsState()
-            self._request_states[req_context.req_id] = state
-
-        if state.observed_lookups is not None and result in (
-            LookupResult.HIT,
-            LookupResult.MISS,
-        ):
-            observed = state.observed_lookups.setdefault(tier_label, {})
-            start_time = observed.get(key)
-            if key not in observed or start_time is not None:
-                observed[key] = None
-                self._observe_resolved_lookup(
-                    tier_label,
-                    result,
-                    lookup_duration,
-                    start_time,
-                )
-        elif result is LookupResult.RETRY and state.observed_lookups is not None:
-            observed = state.observed_lookups.setdefault(tier_label, {})
-            observed.setdefault(key, time.monotonic() - lookup_duration)
+        self.on_lookup_tier(
+            req_context.req_id,
+            key,
+            self._label_to_slot[tier_label],
+            result,
+            lookup_duration,
+            record_sync=record_sync,
+        )
 
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
@@ -213,7 +266,9 @@ class TieringMetricsTracker:
     def record_backpressure(
         self,
         tiers: list[SecondaryTierManager],
+        stats: OffloadingConnectorStats | None = None,
     ) -> None:
+        target = self._stats if stats is None else stats
         for i, tier in enumerate(tiers):
             detector = tier.bp_detector
             if detector is None:
@@ -221,24 +276,79 @@ class TieringMetricsTracker:
             label = self.tier_label(i)
             ema = detector.stats.get("store_latency_ema")
             if ema is not None:
-                self._stats.set_gauge(
+                target.set_gauge(
                     TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA,
                     ema,
                     labelvalues=label,
                 )
             stores_dropped, blocks_dropped = detector.policy.pop_stores_dropped()
             if stores_dropped > 0:
-                self._stats.increase_counter(
+                target.increase_counter(
                     TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED,
                     stores_dropped,
                     labelvalues=label,
                 )
             if blocks_dropped > 0:
-                self._stats.increase_counter(
+                target.increase_counter(
                     TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED,
                     blocks_dropped,
                     labelvalues=label,
                 )
+
+    def _flush_lookup_counters(self, stats: OffloadingConnectorStats) -> None:
+        if not self._has_lookup_counters:
+            return
+        self._has_lookup_counters = False
+        for counters in self._lookup_counters:
+            if (
+                not counters.keys_queried
+                and not counters.chunk_queries
+                and not counters.sync_delays
+                and not counters.async_delays
+            ):
+                continue
+            label = counters.label
+            if counters.keys_queried:
+                stats.increase_counter(
+                    TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+                    counters.sync_time,
+                    labelvalues=label,
+                )
+                stats.increase_counter(
+                    TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED,
+                    counters.keys_queried,
+                    labelvalues=label,
+                )
+                counters.sync_time = 0.0
+                counters.keys_queried = 0
+            if counters.chunk_queries:
+                stats.increase_counter(
+                    TieringOffloadingMetrics.CHUNK_QUERIES,
+                    counters.chunk_queries,
+                    labelvalues=label,
+                )
+                counters.chunk_queries = 0
+            if counters.chunk_hits:
+                stats.increase_counter(
+                    TieringOffloadingMetrics.CHUNK_HITS,
+                    counters.chunk_hits,
+                    labelvalues=label,
+                )
+                counters.chunk_hits = 0
+            if counters.sync_delays:
+                stats.observe_histogram_batch(
+                    TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
+                    counters.sync_delays,
+                    labelvalues=label,
+                )
+                counters.sync_delays.clear()
+            if counters.async_delays:
+                stats.observe_histogram_batch(
+                    TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY,
+                    counters.async_delays,
+                    labelvalues=label,
+                )
+                counters.async_delays.clear()
 
     def add_tier_label(
         self, tier_idx: int, tier_stats: OffloadingConnectorStats
@@ -251,20 +361,18 @@ class TieringMetricsTracker:
                 for labelvalues, value in label_values.items()
             }
 
-    def take_stats(self) -> OffloadingConnectorStats | None:
-        active_transfer_stats = OffloadingConnectorStats()
-        self._observe_active_transfer_stats(active_transfer_stats)
-
-        stats = None
-        if not active_transfer_stats.is_empty():
-            stats = active_transfer_stats
+    def flush_into(self, stats: OffloadingConnectorStats) -> None:
+        """Write active gauges and accumulated stats directly into `stats`."""
+        self._observe_active_transfer_stats(stats)
+        self._flush_lookup_counters(stats)
         if not self._stats.is_empty():
-            if stats is None:
-                stats = self._stats
-            else:
-                stats.aggregate(self._stats)
+            stats.aggregate(self._stats)
             self._stats = OffloadingConnectorStats()
-        return stats
+
+    def take_stats(self) -> OffloadingConnectorStats | None:
+        stats = OffloadingConnectorStats()
+        self.flush_into(stats)
+        return None if stats.is_empty() else stats
 
     def assert_idle(self) -> None:
         assert all(
@@ -370,32 +478,4 @@ class TieringMetricsTracker:
                 TieringOffloadingMetrics.DEFERRED_RELEASE_CHUNKS,
                 state.deferred_release_chunk_count,
                 labelvalues,
-            )
-
-    def _observe_resolved_lookup(
-        self,
-        tier_label: TierLabel,
-        result: LookupResult,
-        lookup_duration: float,
-        async_start_time: float | None,
-    ) -> None:
-        self._stats.increase_counter(
-            TieringOffloadingMetrics.CHUNK_QUERIES,
-            labelvalues=tier_label,
-        )
-        if result is LookupResult.HIT:
-            self._stats.increase_counter(
-                TieringOffloadingMetrics.CHUNK_HITS,
-                labelvalues=tier_label,
-            )
-        self._stats.observe_histogram(
-            TieringOffloadingMetrics.LOOKUP_SYNC_DELAY,
-            lookup_duration,
-            tier_label,
-        )
-        if async_start_time is not None:
-            self._stats.observe_histogram(
-                TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY,
-                time.monotonic() - async_start_time,
-                tier_label,
             )

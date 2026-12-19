@@ -4667,5 +4667,136 @@ class TestTieringOffloadingManagerWithFsTier:
                 )
 
 
+def test_complete_store_cascades_directly_without_evictable_churn(
+    manager_lock, monkeypatch
+):
+    """Cascading complete_store pins newly stored chunks directly without an
+    intermediate mark_evictable -> mark_non_evictable transition, hands int32
+    chunk_ids to secondary tiers, and drops invalidated chunks before cascading.
+    """
+    primary_tier = CPUPrimaryTierOffloadingManager(
+        num_chunks=8,
+        mmap_region=_mock_mmap_region(8),
+        enable_events=True,
+    )
+    kv_view = primary_tier.get_kv_memoryview()
+    tier1 = ExampleSecondaryTierManager(
+        _MOCK_OFFLOADING_SPEC, _parent_ctx(kv_view, manager_lock), "t1"
+    )
+    tier2 = ExampleSecondaryTierManager(
+        _MOCK_OFFLOADING_SPEC, _parent_ctx(kv_view, manager_lock), "t2"
+    )
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=primary_tier,
+        secondary_tiers=[tier1, tier2],
+    )
+
+    k0, k1, k2 = to_keys([0, 1, 2])
+    ctx = ReqContext(req_id="cascade-direct")
+    manager.on_new_request(ctx)
+    out = manager.prepare_store([k0, k1, k2], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None and out.keys_to_store == [k0, k1, k2]
+
+    # Mark k1 invalidated while write-pending; it must be dropped, not cascaded.
+    k1_chunk = primary_tier._policy.get(k1)
+    assert k1_chunk is not None
+    k1_chunk.invalidated = True
+
+    evict_calls: list[OffloadKey] = []
+    non_evict_calls: list[OffloadKey] = []
+    orig_mark_evictable = primary_tier._policy.mark_evictable
+    orig_mark_non_evictable = primary_tier._policy.mark_non_evictable
+
+    def spy_evictable(k: OffloadKey) -> None:
+        evict_calls.append(k)
+        orig_mark_evictable(k)
+
+    def spy_non_evictable(k: OffloadKey) -> None:
+        non_evict_calls.append(k)
+        orig_mark_non_evictable(k)
+
+    monkeypatch.setattr(primary_tier._policy, "mark_evictable", spy_evictable)
+    monkeypatch.setattr(primary_tier._policy, "mark_non_evictable", spy_non_evictable)
+
+    submitted_jobs: list[TransferJob] = []
+    orig_submit1 = tier1.submit_store
+
+    def spy_submit1(job: TransferJob) -> None:
+        submitted_jobs.append(job)
+        orig_submit1(job)
+
+    monkeypatch.setattr(tier1, "submit_store", spy_submit1)
+
+    manager.complete_store(
+        [k0, k1, k2], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+    )
+
+    # Pending chunks moved directly to pinned (ref_cnt == 2) without churning
+    # through the eviction index.
+    assert evict_calls == []
+    assert non_evict_calls == []
+    assert primary_tier._policy.get(k1) is None
+    assert primary_tier._policy.get(k0).ref_cnt == 2
+    assert primary_tier._policy.get(k2).ref_cnt == 2
+    assert len(submitted_jobs) == 1
+    assert list(submitted_jobs[0].keys) == [k0, k2]
+    assert submitted_jobs[0].chunk_ids.dtype == np.int32
+
+    # Draining cascade completions returns ref_cnt to 0 and indexes k0, k2.
+    manager.on_schedule_end(ScheduleEndContext([], (), ()))
+    manager.on_schedule_end(ScheduleEndContext([], (), ()))
+    assert primary_tier._policy.get(k0).ref_cnt == 0
+    assert primary_tier._policy.get(k2).ref_cnt == 0
+    assert set(evict_calls) == {k0, k2}
+
+
+def test_per_step_request_indexes_stay_in_sync(manager_lock):
+    """Narrow request tracking sets stay synchronized across lookup,
+    commit_hits, on_schedule_end, on_request_finished, and reset_cache."""
+    primary_tier = CPUPrimaryTierOffloadingManager(
+        num_chunks=8, mmap_region=_mock_mmap_region(8)
+    )
+    tier = ExampleSecondaryTierManager(
+        _MOCK_OFFLOADING_SPEC,
+        _parent_ctx(primary_tier.get_kv_memoryview(), manager_lock),
+        "t1",
+    )
+    manager = TieringOffloadingManager(
+        lock=manager_lock, primary_tier=primary_tier, secondary_tiers=[tier]
+    )
+
+    k0, k1 = to_keys([10, 11])
+    writer = ReqContext(req_id="writer")
+    manager.on_new_request(writer)
+    out = manager.prepare_store([k0, k1], writer, trigger=StoreTrigger.ON_COMPUTE)
+    assert out is not None
+    manager.complete_store(
+        [k0, k1], writer, trigger=StoreTrigger.ON_COMPUTE, success=True
+    )
+    manager.on_request_finished(writer)
+    manager.on_schedule_end(ScheduleEndContext([], (), ()))
+    manager.on_schedule_end(ScheduleEndContext([], (), ()))
+
+    reader = ReqContext(req_id="reader")
+    manager.on_new_request(reader)
+    assert manager.lookup(k0, reader) is LookupResult.HIT
+
+    sources = manager.commit_hits([k0], reader)
+    assert sources == {k0: CacheHitSource.HOST}
+    assert "reader" in manager._reqs_with_plans
+    assert "reader" in manager._reqs_with_commit_pins
+
+    # Unscheduled step releases commit pins while keeping the plan index.
+    manager.on_schedule_end(ScheduleEndContext([], (), ()))
+    assert "reader" not in manager._reqs_with_commit_pins
+    assert "reader" in manager._reqs_with_plans
+
+    # Finishing the request clears the remaining plan index.
+    manager.on_request_finished(reader)
+    assert not manager._reqs_with_plans
+    assert not manager._reqs_with_commit_pins
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

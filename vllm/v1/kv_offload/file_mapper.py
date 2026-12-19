@@ -80,6 +80,7 @@ class FileMapper:
                 )
             self.fields["kv_cache_layout"] = kv_cache_layout
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
+        self._rank_prefix: str = f"{self.base_path}_r{self.rank}"
 
     @classmethod
     def from_offloading_spec(
@@ -126,7 +127,12 @@ class FileMapper:
 
     def get_file_name(self, key: OffloadKey) -> str:
         """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
-        return self._get_file_name(key, self.rank)
+        hash_hex = get_offload_block_hash(key).hex()
+        group_idx = get_offload_group_idx(key)
+        return (
+            f"{self._rank_prefix}"
+            f"/{hash_hex[:3]}/{hash_hex[3:5]}_g{group_idx}/{hash_hex}.bin"
+        )
 
     def get_all_rank_file_names(self, key: OffloadKey) -> list[str]:
         """File names of `key` for every rank of this engine."""

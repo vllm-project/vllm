@@ -1948,3 +1948,26 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+def test_dual_queue_pool_single_and_multi_task_completion():
+    """Both single-task (lock-free fast path) and multi-task jobs report
+    accurate completion status and transfer timing."""
+    pool = DualQueueThreadPool(n_read_threads=2, n_write_threads=2)
+    try:
+        pool.enqueue_store(1, 1, [lambda: None])
+        pool.enqueue_load(
+            2,
+            1,
+            [lambda: (_ for _ in ()).throw(RuntimeError("boom"))],
+        )
+        pool.enqueue_store(3, 4, [lambda: None for _ in range(4)])
+        pool.wait_idle()
+        finished = {j.job_id: j for j in pool.get_finished()}
+        assert set(finished) == {1, 2, 3}
+        assert finished[1].success is True
+        assert finished[2].success is False
+        assert finished[3].success is True
+        assert finished[3].transfer_time >= 0.0
+    finally:
+        pool.shutdown(wait=True)

@@ -208,17 +208,23 @@ class FileSystemTierManager(SecondaryTierManager):
     def submit_store(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
         record = self._job_records[job_id] = _JobRecord(job_metadata)
-
-        keys = list(job_metadata.keys)
-        paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        keys = (
+            job_metadata.keys
+            if isinstance(job_metadata.keys, (list, tuple))
+            else list(job_metadata.keys)
+        )
+        chunk_ids = job_metadata.chunk_ids
 
         def store_task() -> None:
+            file_mapper = self.file_mapper
+            block_size = self._block_size
+            paths = [file_mapper.get_file_name(key) for key in keys]
+            offsets = [int(cid) * block_size for cid in chunk_ids]
             record.transferred_blocks = batch_store_block(
                 paths,
                 self._primary_kv_view,
                 offsets,
-                self._block_size,
+                block_size,
                 self._use_o_direct,
             )
 
