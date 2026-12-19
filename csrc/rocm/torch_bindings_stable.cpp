@@ -8,6 +8,21 @@
 #include "ops_stable.h"
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
+#ifdef VLLM_ROCM_FP8_BLOCKSCALE
+  rocm_ops.def(
+      "wvSplitKQBlockScaleConfig(int m, int n, int k, int launch_budget, "
+      "int lds_capacity) -> int[]");
+  rocm_ops.def(
+      "wvSplitKQBlockScale(Tensor weight, Tensor activation, "
+      "Tensor activation_scale, Tensor weight_scale, Tensor! out, "
+      "int CuCount) -> ()");
+  rocm_ops.def(
+      "wvSplitKQBlockScaleConfigured(Tensor weight, Tensor activation, "
+      "Tensor activation_scale, Tensor weight_scale, Tensor! out, "
+      "int CuCount, int waves, int y_tile, int k_waves, int grid_size, "
+      "int staging_code, bool pipeline) -> ()");
+#endif  // VLLM_ROCM_FP8_BLOCKSCALE
+
 // The skinny GEMM sources (csrc/rocm/skinny_gemms*.cu) are excluded on gfx1250
 // (gfx9/gfx11 ISA, unsupported there); skip these registrations to avoid
 // undefined symbols. vLLM uses default/Triton GEMM for these ops on gfx1250.
@@ -147,6 +162,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
+#ifdef VLLM_ROCM_FP8_BLOCKSCALE
+  rocm_ops.impl("wvSplitKQBlockScale", TORCH_BOX(&wvSplitKQBlockScale));
+  rocm_ops.impl("wvSplitKQBlockScaleConfigured",
+                TORCH_BOX(&wvSplitKQBlockScaleConfigured));
+#endif  // VLLM_ROCM_FP8_BLOCKSCALE
+
 #ifndef VLLM_SKIP_SKINNY_GEMMS
   rocm_ops.impl("LLMM1", TORCH_BOX(&LLMM1));
   rocm_ops.impl("wvSplitK", TORCH_BOX(&wvSplitK));
@@ -189,3 +210,10 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
                 TORCH_BOX(&rdna_prefill_batch_configs));
 }
 #endif
+
+#ifdef VLLM_ROCM_FP8_BLOCKSCALE
+STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
+  rocm_ops.impl("wvSplitKQBlockScaleConfig",
+                TORCH_BOX(&wvSplitKQBlockScaleConfig));
+}
+#endif  // VLLM_ROCM_FP8_BLOCKSCALE

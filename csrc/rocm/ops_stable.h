@@ -155,3 +155,26 @@ void rdna35_gdn_chunked(torch::stable::Tensor& q, torch::stable::Tensor& k,
                         torch::stable::Tensor& cu_seqlens,
                         torch::stable::Tensor& out,
                         torch::stable::Tensor& final_state, double scale);
+
+#ifdef VLLM_ROCM_FP8_BLOCKSCALE
+// gfx1151-only FP8 blockscale skinny GEMM. Native AITER uses unshuffled
+// weights with per-128x128 weight scales and per-1x128 activation scales:
+// weight [N,K] may have padded row strides (e.g. [4352,1] for K=4096),
+// activation_scale [M,K/128], weight_scale [N/128,K/128].
+void wvSplitKQBlockScale(const torch::stable::Tensor& weight,
+                         const torch::stable::Tensor& activation,
+                         const torch::stable::Tensor& activation_scale,
+                         const torch::stable::Tensor& weight_scale,
+                         torch::stable::Tensor& out, const int64_t CuCount);
+std::vector<int64_t> wvSplitKQBlockScaleConfig(int64_t m, int64_t n, int64_t k,
+                                               int64_t launch_budget,
+                                               int64_t lds_capacity);
+void wvSplitKQBlockScaleConfigured(
+    const torch::stable::Tensor& weight,
+    const torch::stable::Tensor& activation,
+    const torch::stable::Tensor& activation_scale,
+    const torch::stable::Tensor& weight_scale, torch::stable::Tensor& out,
+    const int64_t CuCount, const int64_t waves, const int64_t y_tile,
+    const int64_t k_waves, const int64_t grid_size, const int64_t staging_code,
+    const bool pipeline);
+#endif  // VLLM_ROCM_FP8_BLOCKSCALE

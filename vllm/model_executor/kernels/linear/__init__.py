@@ -7,7 +7,7 @@ subpackages; add new kernels and selectors here too.
 """
 
 from collections.abc import Callable
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import torch
 
@@ -69,6 +69,9 @@ from vllm.model_executor.kernels.linear.fp8.pytorch import (
 )
 from vllm.model_executor.kernels.linear.fp8.rocm import (
     ROCmFp8LinearKernel,
+)
+from vllm.model_executor.kernels.linear.fp8.rocm_gfx1151 import (
+    RocmGfx1151SkinnyFp8BlockScaledMMKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.triton import (
     TritonFp8BlockLinearKernel,
@@ -561,6 +564,7 @@ _POSSIBLE_FP8_BLOCK_KERNELS: dict[
         BlockWiseTorchFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        RocmGfx1151SkinnyFp8BlockScaledMMKernel,
         AiterFp8BlockLinearKernel,
         TritonFp8BlockLinearKernel,
     ],
@@ -892,7 +896,7 @@ def init_fp8_linear_kernel(
     input_dtype: torch.dtype,
     out_dtype: torch.dtype,
     weight_shape: tuple[int, int],
-    force_kernel: type[Fp8LinearKernel] | None = None,
+    force_kernel: type[Fp8LinearKernel | Fp8BlockLinearKernel] | None = None,
     module_name: str | None = None,
     activation_scale_ue8m0: bool = False,
 ) -> Fp8LinearKernel | Fp8BlockLinearKernel:
@@ -946,13 +950,37 @@ def init_fp8_linear_kernel(
                 ],
             )
 
+        if kernel_type is RocmGfx1151SkinnyFp8BlockScaledMMKernel:
+            original_kernels = {
+                platform: [
+                    cls
+                    for cls in kernels
+                    if cls is not RocmGfx1151SkinnyFp8BlockScaledMMKernel
+                ]
+                for platform, kernels in _POSSIBLE_FP8_BLOCK_KERNELS.items()
+            }
+            fallback_type = choose_scaled_mm_linear_kernel(
+                config=scaled_mm_linear_kernel_config,
+                possible_kernels=original_kernels,  # type: ignore[arg-type]
+                quantization="fp8_block_w8a8",
+                activation_quant_key=activation_quant_key,
+            )
+            fallback_block_kernel_type = cast(type[Fp8BlockLinearKernel], fallback_type)
+            if not fallback_block_kernel_type.apply_input_quant:
+                return fallback_block_kernel_type(scaled_mm_linear_kernel_config)
+            return kernel_type(
+                scaled_mm_linear_kernel_config,
+                fallback_type=fallback_block_kernel_type,
+            )
+
         return kernel_type(
             scaled_mm_linear_kernel_config,
         )
 
     else:
+        fp8_force_kernel = cast(type[Fp8LinearKernel] | None, force_kernel)
         if envs.VLLM_BATCH_INVARIANT and current_platform.is_rocm():
-            force_kernel = _batch_invariant_fp8_kernel(
+            fp8_force_kernel = _batch_invariant_fp8_kernel(
                 TritonFp8LinearKernel,
                 scaled_mm_linear_kernel_config,
                 "fp8_w8a8",
@@ -962,7 +990,7 @@ def init_fp8_linear_kernel(
             config=scaled_mm_linear_kernel_config,
             possible_kernels=_POSSIBLE_FP8_KERNELS,  # type: ignore[arg-type]
             quantization="fp8_w8a8",
-            force_kernel=force_kernel,
+            force_kernel=fp8_force_kernel,
             activation_quant_key=activation_quant_key,
         )
         if module_name:
@@ -1570,6 +1598,7 @@ __all__ = [
     "PerTensorTorchFp8LinearKernel",
     "RowWiseTorchFp8LinearKernel",
     "ROCmFp8LinearKernel",
+    "RocmGfx1151SkinnyFp8BlockScaledMMKernel",
     "TritonInt8LinearKernel",
     "ZentorchInt8LinearKernel",
     "ZentorchWNA16LinearKernel",

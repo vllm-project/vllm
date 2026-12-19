@@ -1371,6 +1371,11 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n3.cu"
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
+  if(VLLM_GPU_ARCHES MATCHES "gfx1151")
+    list(APPEND VLLM_SKINNY_SRC "csrc/rocm/skinny_gemms_fp8_blockscale.cu")
+    target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_FP8_BLOCKSCALE)
+  endif()
+
   # All families are built into _rocm_C_skinny below. Their op registrations
   # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
