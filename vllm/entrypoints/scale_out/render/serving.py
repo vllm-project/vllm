@@ -306,7 +306,9 @@ class ServingRender(BaseServing):
                 truncate_prompt_tokens=request.truncate_prompt_tokens,
             )
             params = request.to_sampling_params(
-                max_tokens, self.default_sampling_params
+                max_tokens,
+                self.default_sampling_params,
+                prompt_index=i if len(result) > 1 else None,
             )
             kv_transfer_params, ec_transfer_params = _hoist_transfer_params(params)
 
