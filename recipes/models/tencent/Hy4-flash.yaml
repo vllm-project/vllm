@@ -5,7 +5,7 @@ meta:
   provider: "Hunyuan (Tencent)"
   description: "Tencent HY4 Flash multimodal MoE for everyday productivity and agent workflows — 220B total / 12B active, 1M context, DFly speculative decoding"
   date_added: 2026-11-17
-  date_updated: 2026-11-23
+  date_updated: 2026-11-25
   tasks:
     - text
     - multimodal
@@ -67,6 +67,24 @@ features:
     args:
       - "--speculative-config"
       - '{"num_speculative_tokens":5,"method":"dfly"}'
+
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    hardware_overrides:
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 993 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1607 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 851 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 3355 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2410 } } }
+
+opt_in_features:
+  - hisparse
 
 variants:
   default:
@@ -171,7 +189,7 @@ guide: |
   cache passes 4 GiB, which HY4 Flash reaches after a few hundred thousand
   tokens. It can be dropped once vLLM's AITER includes
   [ROCm/aiter#6277](https://github.com/ROCm/aiter/pull/6277). On ROCm the KV
-  cache must stay BF16 (the default); `fp8_ds_mla` is not supported.
+  cache may be BF16 (the default) or `fp8_ds_mla`.
 
   ## Context and memory
 

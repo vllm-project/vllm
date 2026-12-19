@@ -7,9 +7,10 @@ vLLM provides a pluggable weight update system for synchronizing model weights f
 | Topic | Document | Key Flags / Concepts |
 | --- | --- | --- |
 | **Trainer without importing vLLM (HTTP-only)** | [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only) | `VLLM_SERVER_DEV_MODE=1`, [NCCL](engines/nccl.md#trainer-without-vllm-over-http) & [IPC](engines/ipc.md#trainer-without-vllm-over-http) wire contracts |
-| **In-place reload (default)** | [Direct Weight Reload](direct_reload.md) | `VLLM_RELOAD_MODE=auto`, Refused Configurations, online quantization |
+| **In-place reload (default)** | [Direct Weight Reload](direct_reload.md) | `VLLM_RELOAD_MODE=auto`, Known Limitations, online quantization |
 | **Layerwise reload & QeRL** | [Layerwise (Re)loading](layerwise.md) | `VLLM_RELOAD_MODE=layerwise`, online quantization, CUDA graph preservation |
 | **Correctness verification** | [Weight Checker](weight_checker.md) | SHA-256 parameter digest verification across ranks |
+| **Replica crash recovery & group rebuild** | [Rollout Fault Tolerance](../fault_tolerance.md) | `--load-format modelexpress`, `/update_weight_version`, NCCL group re-init |
 | **Custom transfer engines** | [Base Classes and Custom Engines](engines/base.md) | `WeightSource`, `VLLMWeightSyncClient`, `WeightTransferEngine` |
 | **Online quantization** | [Online Quantization](../../features/quantization/online.md) | Quantizing full-precision trainer weights during reload |
 
@@ -38,6 +39,11 @@ engine drives on your behalf:
 3. **Weight Update** (`update_weights`): transfers updated weights. May be called one or more times (e.g. for chunked transfers).
 4. **Finish** (`finish_weight_update`): finalizes the update (e.g. runs post-processing for checkpoint-format weights). Called once after all weights have been transferred.
 
+Each round's start → finish runs between `pause_generation` and
+`resume_generation`, which the trainer engine also drives. Backends that fetch
+from slow sources can also [stage](engines/staging.md) the next version before the
+pause, while the engine keeps serving.
+
 Checkpoint-format backends reload in the mode set by the `VLLM_RELOAD_MODE`
 environment variable: by default [direct reload](direct_reload.md) where it
 applies, else [layerwise reload](layerwise.md).
@@ -48,8 +54,11 @@ applies, else [layerwise reload](layerwise.md).
 | ------- | --------- | -------- |
 | [NCCL](engines/nccl.md) | NCCL broadcast | Separate GPUs for training and inference |
 | [IPC](engines/ipc.md) | CUDA IPC handles | Colocated training and inference on same GPU |
+| [inproc](engines/inproc.md) | Tensors passed by reference | Trainer and vLLM worker in the same process (`external_launcher`) |
 | [sparse_nccl](engines/nccl.md#sparse-nccl) | NCCL broadcast | Checkpoint-coordinate sparse weight patches |
-| [sharded_rdt](engines/sharded_rdt.md) | NIXL / Ray Direct Transport (pull-based) | Very large models where each worker needs only its own slice (MoE with expert parallelism) |
+| [sparse_disk](engines/sparse_disk.md) | Shared storage and a host copy per worker | Sparse weight patches without an NCCL group, applied by a full reload |
+| [sharded_rdt](engines/sharded.md) | NIXL / Ray Direct Transport (pull-based) | Very large models where each worker needs only its own slice (MoE with expert parallelism) |
+| [sharded_nixl](engines/sharded.md#sharded_nixl) | NIXL (pull-based) | The same engine as sharded_rdt, with NIXL as the transport of a pull's messages |
 | [nccl_m2n](engines/m2n.md) | NCCL M2N reshard | Trainer and inference use different sharding layouts |
 | [ModelExpress](engines/modelexpress.md) | ModelExpress version-based transfer | Install immutable published weight versions, including object-storage checkpoints and deltas |
 | [Connex](engines/connex.md) | One-sided RDMA reads with tree fan-out | Elastic rollout pools where engines join, leave or fail during updates |
@@ -67,7 +76,7 @@ from vllm.config import WeightTransferConfig
 
 llm = LLM(
     model="my-model",
-    # Other backends: "ipc", "sparse_nccl", "sharded_rdt", "nccl_m2n", "modelexpress".
+    # Other backends: "ipc", "inproc", "sparse_nccl", "sharded_rdt", "sharded_nixl", "nccl_m2n", "modelexpress".
     weight_transfer_config=WeightTransferConfig(backend="nccl"),
 )
 ```
@@ -114,6 +123,13 @@ for step in range(num_steps):
 data-plane transfer, including any concurrency the backend needs (NCCL, for
 example, must run the workers' `update_weights` at the same time as the
 trainer's broadcast, since both rendezvous inside the same NCCL calls).
+
+`send_weights()` also pauses generation, only around the inference-side apply
+(start → finish), and resumes it afterward. Trainer-side work before the apply
+keeps overlapping with serving. Set `pause_mode` on the init info to `"keep"`
+(default), `"wait"` or `"abort"`. A failed update leaves generation paused until
+a retry succeeds or the caller calls `client.resume_generation()`. If staging
+failed, call `stage_weights` again before retrying.
 
 There is no `backend=` argument on the trainer side: each `TrainerInitInfo`
 subclass declares its own `backend`, and the factory dispatches on it.
@@ -163,7 +179,7 @@ parameter is usually itself a collective among its owners (an FSDP
 `full_tensor()` all-gather, a Megatron export) that would deadlock if some of
 them skipped it. Which ranks own which parameter is declared in
 [`ParamMeta.owners`](engines/base.md#parammeta-ownership-and-layout).
-Only [sharded RDT](engines/sharded_rdt.md) and [NCCL](engines/nccl.md#broadcasting-ranks)
+Only the [sharded engine](engines/sharded.md) and [NCCL](engines/nccl.md#broadcasting-ranks)
 accept ranks that own different parameters, such as pipeline stages.
 Pipeline-parallel support for IPC is in progress; until then it, like NCCL M2N,
 needs every parameter owned by rank 0 or by every rank (see each backend's
@@ -199,11 +215,12 @@ and start from `tools/state_transition_verifier/README.md`.
 
 ## API Endpoints
 
-When running vLLM as an HTTP server, the following endpoints are available for weight transfer. `HTTPVLLMWeightSyncClient` speaks the first five for you, or a trainer can drive them directly without importing vLLM (see [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only)).
+When running vLLM as an HTTP server, the following endpoints are available for weight transfer. `HTTPVLLMWeightSyncClient` speaks the first six, plus `/pause`, `/resume` and `/is_paused`, for you, or a trainer can drive them directly without importing vLLM (see [Trainer Without Importing vLLM](#trainer-without-importing-vllm-http-only)).
 
 | Endpoint | Method | Description |
 | -------- | ------ | ----------- |
 | `/init_weight_transfer_engine` | POST | Initialize the weight transfer engine with backend-specific info |
+| `/stage_weights` | POST | Prepare the next version while serving; returns when staging is done ([Staging](engines/staging.md)) |
 | `/start_weight_update` | POST | Start a weight update |
 | `/update_weights` | POST | Transfer a batch of weights with backend-specific metadata |
 | `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version` |
@@ -212,6 +229,7 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | `/weight_info` | GET | Get the latest committed weight version |
 | `/pause` | POST | Pause generation before weight sync to handle inflight requests |
 | `/resume` | POST | Resume generation after weight sync |
+| `/is_paused` | GET | Whether generation is paused |
 | `/get_world_size` | GET | Get the number of inference workers (useful for NCCL world size calculation) |
 
 !!! note
