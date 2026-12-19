@@ -402,9 +402,12 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         # Attention window in encoder tokens: n_window_infer mel frames, i.e.
         # n_window_infer // (2 * n_window) full conv chunks.
         chunk_size = self.n_window * 2
-        self.window_aftercnn = int(
-            self._get_cnn_output_lengths(torch.tensor(chunk_size))
-        ) * (self.n_window_infer // chunk_size)
+        # Same as `_get_cnn_output_lengths` on the integer chunk size, without
+        # building a tensor: this runs inside `no_init_weights`, where `.item()`
+        # on a meta tensor raises.
+        self.window_aftercnn = ((chunk_size + 7) // 8) * (
+            self.n_window_infer // chunk_size
+        )
 
         # Position embedding
         self.positional_embedding = SinusoidsPositionEmbedding(
@@ -715,10 +718,6 @@ class Qwen3OmniMoeAudioEncoder(nn.Module):
         hidden_states = self.proj2(hidden_states)
 
         return hidden_states
-
-    def _get_cnn_output_lengths(self, input_lengths: torch.Tensor) -> torch.Tensor:
-        """Compute output lengths after the three conv2d layers."""
-        return (input_lengths + 7) // 8
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
@@ -1289,7 +1288,10 @@ class Qwen3MoeLLMForCausalLM(Qwen3MoeForCausalLM):
         )
         if get_pp_group().is_last_rank:
             self.lm_head = ParallelLMHead(
-                config.vocab_size, config.hidden_size, quant_config=quant_config
+                config.vocab_size,
+                config.hidden_size,
+                quant_config=quant_config,
+                prefix=maybe_prefix(prefix, "lm_head"),
             )
             if self.config.tie_word_embeddings:
                 self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)

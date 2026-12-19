@@ -12,7 +12,7 @@ steps:
   timeout_in_minutes: 75
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/samplers
   - tests/v1/sample/test_topk_topp_sampler.py
   - tests/conftest.py
@@ -35,7 +35,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/model_executor/layers
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/entrypoints/generate/beam_search/
       - tests/samplers
       - tests/conftest.py
@@ -74,7 +74,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/model_executor/layers
-      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/sample/topk_topp_
       - vllm/entrypoints/generate/beam_search/
       - tests/samplers
       - tests/conftest.py
