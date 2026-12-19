@@ -18,7 +18,11 @@ boundaries freely).
 """
 
 import math
-from collections.abc import Mapping, Sequence
+import os
+import threading
+from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -27,6 +31,7 @@ from PIL import Image, ImageOps
 from transformers import BatchFeature
 from transformers.image_transforms import to_pil_image
 
+from vllm import envs
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
@@ -181,6 +186,41 @@ def load_image(
     return patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w
 
 
+# Multimodal prompts render on a single worker thread in BaseRenderer, so
+# transforming many images serially blocks every other multimodal request.
+# Pillow resize and NumPy patch packing release the GIL, so spreading one
+# prompt's per-image transforms across a bounded shared pool keeps latency
+# low without creating unbounded threads.
+_image_pool: ThreadPoolExecutor | None = None
+_image_pool_lock = threading.Lock()
+
+
+def _get_image_pool() -> ThreadPoolExecutor | None:
+    """Shared pool for per-image transforms, or None to run serially."""
+    global _image_pool
+    max_workers = envs.VLLM_MEDIA_LOADING_THREAD_COUNT
+    if max_workers <= 1:
+        return None
+    with _image_pool_lock:
+        if _image_pool is None:
+            _image_pool = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="dsv41-image-preprocess",
+            )
+        return _image_pool
+
+
+def _drop_image_pool_after_fork() -> None:
+    # Threads do not survive fork(); reset the pool and lock in child processes.
+    global _image_pool, _image_pool_lock
+    _image_pool = None
+    _image_pool_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_drop_image_pool_after_fork)
+
+
 def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     """Reading-order span layout: one IMAGE_NEW_LINE per row."""
     types = [IMAGE_START]
@@ -262,10 +302,26 @@ class DeepseekV4VLProcessor:
         vit_grid = []
         llm_grid_list = []
         types_list = []
-        for image in images or []:
-            patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = self.image_processor(
-                image, do_rescale=self.do_rescale, do_normalize=self.do_normalize
-            )
+        images = images or []
+        transform = partial(
+            self.image_processor,
+            do_rescale=self.do_rescale,
+            do_normalize=self.do_normalize,
+        )
+        pool = _get_image_pool() if len(images) > 1 else None
+        results: Iterable[tuple[torch.Tensor, int, int, int, int]]
+        if pool is None:
+            results = map(transform, images)
+        else:
+            # Pillow decodes lazily opened files and applies pending palettes
+            # in place on first use. Materialize PIL images once on the calling
+            # thread so worker threads only read them, even if an image object
+            # appears more than once in the prompt.
+            for image in images:
+                if isinstance(image, Image.Image):
+                    image.load()
+            results = pool.map(transform, images)
+        for patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w in results:
             patches_list.append(patches)
             vit_grid.append((n_vit_h, n_vit_w))
             llm_grid_list.append((n_llm_h, n_llm_w))
