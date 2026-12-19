@@ -742,6 +742,14 @@ class Scheduler(SchedulerInterface):
             and junction <= request.num_prompt_tokens
             else block_floored
         )
+        # Appending an image must preserve the earlier prefill splits.
+        for feature in request.mm_features:
+            position = feature.mm_position
+            shared = position.offset + position.length - self.num_hash_lookahead_tokens
+            boundary = shared // self.block_size * self.block_size
+            if start < boundary < end:
+                end = boundary
+                break
         stops = (
             # Same invariant: a chunk starting mid-block stops at the boundary
             # rather than running past it.
