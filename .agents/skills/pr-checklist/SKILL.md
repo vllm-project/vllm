@@ -14,6 +14,8 @@ The following checklist can be used to polish a change in preparation for a vLLM
 
 This is intended to be used with a human in the loop: when running programmatically, prepare notes on every section to ensure a thorough report, with a clear header summarizing the findings and areas needing attention. When running interactively, present this report to the user with a clear list of actionable follow-up tasks and design decisions to make, then iterate.
 
+For exact-diff reproduction, optional GPU correctness checks, and a fresh read-only reviewer session, see [Agent-assisted independent review](../../../docs/contributing/agent-assisted-review.md).
+
 ### Re-Review
 
 To update a PR following a review, read all comments and threads on the PR. For each concrete concern, work with your human operator to decide on a plan of action to address each either by a direct reply or by updating the change and acknowledging with a comment. Ensure the PR description remains fresh and all relevant documentation (including comments) in the change is up-to-date.
