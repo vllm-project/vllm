@@ -58,7 +58,6 @@ features:
     description: "DSpark speculative decoding with the draft shipped in the checkpoint (`dspark/`), FP8 draft KV cache. Per brand: seven speculative tokens with FLASHINFER_TS draft attention on NVIDIA, three with TRITON_ATTN on AMD."
     hardware:
       mi300x: unsupported
-      mi325x: unsupported
     # Per-brand draft attention backend (a feature's top-level `args` is the
     # fallback when no hardware_overrides.<gen> matches; both brands are
     # covered here).
@@ -195,6 +194,9 @@ opt_in_features:
   - mono_decode
   - parallel_topk
 
+hardware_opt_in_features:
+  mi325x: [spec_decoding]
+
 variants:
   default:
     # One checkpoint for both brands: MXFP8 dense layers + NVFP4 experts. The
@@ -221,17 +223,11 @@ variants:
       # + 17.5 GB ≈ 444 GB (measured 105.0 GiB per TP4 rank), x 1.2 ≈ 533 GB.
       mi355x:
         vram_minimum_gb: 533
-      # This ROCm nightly contains the gfx942 AITER Triton MXFP8 MoE backend.
-      mi300x: &m31_gfx942_image
+      mi300x: &m31_gfx942
         # 106.7 GiB of model weights per TP4 rank, plus 20% headroom.
         vram_minimum_gb: 550
-        docker_image: "vllm/vllm-openai-rocm@sha256:fa6a0f2be0cde031fd4969c6df9538cc35804bcb0de27a9e4c4587aff61a566d"
-        docker_entrypoint: vllm
-        docker_serve_command: serve
-        install:
-          docker:
-            note: "Pinned ROCm 10.1 nightly (vLLM 124544149) with the gfx942 AITER Triton MXFP8 MoE backend."
-      mi325x: *m31_gfx942_image
+        docker_image: "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f"
+      mi325x: *m31_gfx942
       # The CUDA 13.4 build of this model's image; the Rubin stack needs CUDA 13.4.
       vr200:
         docker_image: "vllm/vllm-openai:minimax-m31-flash-cu134"
@@ -2246,17 +2242,12 @@ guide: |
 
   ### Single node (TP4, AMD MI300X and MI325X gfx942)
 
-  This path uses the official checkpoint on four GPUs. It re-quantizes the
-  routed experts to MXFP8 for the AITER Triton MoE backend, keeps the shared
-  experts separate, and uses BF16 for the main and indexer K caches instead
-  of the gfx950 NVFP4 attention path. Speculative decoding is not required;
-  DSpark is not enabled on this path.
-  MI325X has been tested; MI300X shares the kernel architecture but has less
-  VRAM and has not been tested end to end.
+  The TP4 recipe uses the official checkpoint with AITER Triton MXFP8 for
+  routed experts and BF16 for both caches by default.
 
-  On MI325X, FP8 was also tested for the main KV cache: replace
-  `--kv-cache-dtype auto` with `--kv-cache-dtype fp8` and keep the indexer K
-  cache BF16. Both settings passed text and image smoke tests. At the same
+  To use FP8 for the main KV cache, replace `--kv-cache-dtype auto` with
+  `--kv-cache-dtype fp8` and keep the indexer K cache in BF16. On four
+  MI325X GPUs, both settings passed text and image smoke tests. At the same
   GPU memory budget, the reported cache capacity grew from 2.37M to 3.55M
   tokens. This is total cache capacity, not a per-request context limit.
   Full four-shot GSM8K scored 96.74% (1,276/1,319) with BF16 and 96.13%
@@ -2265,6 +2256,13 @@ guide: |
   output tokens/s at concurrency 1, and 559.4 and 508.6 at concurrency 16.
   BF16 remains the default; FP8 trades some accuracy for higher cache
   capacity in these runs.
+
+  On MI325X, enable **Speculative decoding** to use the bundled three-token
+  DSpark draft with Triton attention and an FP8 draft KV cache. The main
+  cache can use either BF16 or FP8. On the same short workload, DSpark raised
+  concurrency-1 throughput to 94.2 and 86.6 output tokens/s with BF16 and
+  FP8, respectively. The default had higher throughput at concurrency 16.
+  With DSpark, full four-shot GSM8K scored 96.66% (BF16) and 96.29% (FP8).
 
   Allow about 253 GB for the official checkpoint. To stage it in the cache
   mounted by the Docker command, run
