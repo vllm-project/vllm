@@ -144,3 +144,167 @@ def test_selected_backend_probe_failure_raises_value_error_with_cause():
             num_heads=32,
         )
     assert excinfo.value.__cause__ is exc
+
+
+@pytest.mark.parametrize(
+    (
+        "capability",
+        "use_spec_decode",
+        "use_non_causal",
+        "use_dcp",
+        "expected_first",
+    ),
+    [
+        (DeviceCapability(8, 0), True, False, False, AttentionBackendEnum.FLASHINFER),
+        (DeviceCapability(8, 0), False, False, False, AttentionBackendEnum.FLASH_ATTN),
+        (DeviceCapability(8, 0), True, True, False, AttentionBackendEnum.FLASH_ATTN),
+        (DeviceCapability(8, 0), True, False, True, AttentionBackendEnum.FLASH_ATTN),
+        (DeviceCapability(8, 6), True, False, False, AttentionBackendEnum.FLASH_ATTN),
+        (DeviceCapability(8, 9), True, False, False, AttentionBackendEnum.FLASH_ATTN),
+        (DeviceCapability(9, 0), True, False, False, AttentionBackendEnum.FLASH_ATTN),
+    ],
+)
+def test_sm80_spec_decode_prefers_flashinfer_over_flash_attn(
+    capability: DeviceCapability,
+    use_spec_decode: bool,
+    use_non_causal: bool,
+    use_dcp: bool,
+    expected_first: AttentionBackendEnum,
+):
+    from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
+
+    backend_cls = MagicMock()
+    backend_cls.validate_configuration.return_value = []
+    config = SELECTOR_CONFIG._replace(
+        head_size=128,
+        dtype=torch.bfloat16,
+        use_non_causal=use_non_causal,
+        use_dcp=use_dcp,
+    )
+    vllm_config = VllmConfig(
+        speculative_config=(
+            SpeculativeConfig(method="ngram", num_speculative_tokens=3)
+            if use_spec_decode
+            else None
+        )
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.platforms.cuda._get_attn_backend_class",
+            return_value=backend_cls,
+        ),
+    ):
+        valid, _ = CudaPlatform.get_valid_backends(
+            device_capability=capability,
+            attn_selector_config=config,
+            num_heads=32,
+        )
+    assert [c.backend for c in valid[:2]] == (
+        [AttentionBackendEnum.FLASHINFER, AttentionBackendEnum.FLASH_ATTN]
+        if expected_first == AttentionBackendEnum.FLASHINFER
+        else [AttentionBackendEnum.FLASH_ATTN, AttentionBackendEnum.FLASHINFER]
+    )
+
+
+def test_sm80_spec_decode_falls_back_to_flash_attn_when_flashinfer_unavailable():
+    from vllm.config import SpeculativeConfig, VllmConfig, set_current_vllm_config
+
+    healthy = MagicMock()
+    healthy.validate_configuration.return_value = []
+
+    def probe_backend(backend: AttentionBackendEnum):
+        if backend == AttentionBackendEnum.FLASHINFER:
+            raise ImportError("flashinfer is not installed")
+        return healthy
+
+    config = SELECTOR_CONFIG._replace(head_size=128, dtype=torch.bfloat16)
+    vllm_config = VllmConfig(
+        speculative_config=SpeculativeConfig(method="ngram", num_speculative_tokens=3)
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        patch(
+            "vllm.platforms.cuda._get_attn_backend_class",
+            side_effect=probe_backend,
+        ),
+    ):
+        valid, invalid_reasons = CudaPlatform.get_valid_backends(
+            device_capability=DeviceCapability(8, 0),
+            attn_selector_config=config,
+            num_heads=32,
+        )
+    assert AttentionBackendEnum.FLASHINFER in invalid_reasons
+    assert valid[0].backend == AttentionBackendEnum.FLASH_ATTN
+
+
+def test_sm80_spec_decode_selector_cache_and_explicit_override():
+    from vllm.config import (
+        AttentionConfig,
+        SpeculativeConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.v1.attention.selector import _cached_get_attn_backend, get_attn_backend
+
+    sm80 = DeviceCapability(8, 0)
+
+    def make_mock_backend(name: str):
+        cls = MagicMock()
+        cls.get_name.return_value = name
+        cls.validate_configuration.return_value = []
+        cls.full_cls_name.return_value = ("mock_mod", name)
+        return cls
+
+    backends = {
+        AttentionBackendEnum.FLASH_ATTN: make_mock_backend("FLASH_ATTN"),
+        AttentionBackendEnum.FLASHINFER: make_mock_backend("FLASHINFER"),
+    }
+
+    def get_backend_cls(backend: AttentionBackendEnum):
+        if backend in backends:
+            return backends[backend]
+        raise ImportError(f"{backend.name} unavailable")
+
+    def resolve_qualname(path: str):
+        return backends[AttentionBackendEnum[path.split(".")[-1]]]
+
+    spec_cfg = SpeculativeConfig(method="ngram", num_speculative_tokens=3)
+    _cached_get_attn_backend.cache_clear()
+    try:
+        with (
+            patch.object(CudaPlatform, "get_device_capability", return_value=sm80),
+            patch(
+                "vllm.platforms.cuda._get_attn_backend_class",
+                side_effect=get_backend_cls,
+            ),
+            patch(
+                "vllm.v1.attention.selector.resolve_obj_by_qualname",
+                side_effect=resolve_qualname,
+            ),
+        ):
+            with set_current_vllm_config(VllmConfig()):
+                assert (
+                    get_attn_backend(128, torch.bfloat16, None).get_name()
+                    == "FLASH_ATTN"
+                )
+
+            with set_current_vllm_config(VllmConfig(speculative_config=spec_cfg)):
+                assert (
+                    get_attn_backend(128, torch.bfloat16, None).get_name()
+                    == "FLASHINFER"
+                )
+
+            cfg_override = VllmConfig(
+                attention_config=AttentionConfig(
+                    backend=AttentionBackendEnum.FLASH_ATTN
+                ),
+                speculative_config=spec_cfg,
+            )
+            with set_current_vllm_config(cfg_override):
+                assert (
+                    get_attn_backend(128, torch.bfloat16, None).get_name()
+                    == "FLASH_ATTN"
+                )
+    finally:
+        _cached_get_attn_backend.cache_clear()
