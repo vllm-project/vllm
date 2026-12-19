@@ -435,6 +435,7 @@ The base class provides:
 3. `parse_init_info` / `parse_update_info`, which convert API-level dicts into the typed dataclasses and raise `ValueError` on a bad payload.
 4. `set_weight_update_target` / `reset_weight_update_target`, used to retarget an update at the speculative draft model.
 5. `stage_weights(update_info)`, a no-op unless the engine sets `supports_staging`. See [Staging Weights](staging.md).
+6. `abort_weight_update()` runs after a failed start, update, or finish, before the worker drops the session. It is a no-op by default. Checkpoint-format engines call `abort_reload`. With layerwise reload, layers still loading recover their original weights. Completed layers keep their new weights. Direct reload writes in place, including when selected by `VLLM_RELOAD_MODE=auto`. Keep inference paused until a full resend completes. If the failure also broke the transport (e.g. a poisoned NCCL communicator), re-establish it before resending.
 
 !!! note "Read wire params from the handshake, not the payload"
     Anything the two sides must agree on — `packed`, buffer geometry — arrives
@@ -517,6 +518,11 @@ class MyWeightTransferEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
     def finish_weight_update(self) -> None:
         # Checkpoint-format engines: run finish_reload(self.model, ...).
         # In-place engines: no-op
+        ...
+
+    def abort_weight_update(self) -> None:
+        # Checkpoint-format engines: run abort_reload(self.model).
+        # In-place engines: leave the base no-op
         ...
 
     def receive_weights(self, update_info: MyUpdateInfo) -> None:
