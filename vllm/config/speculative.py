@@ -64,9 +64,25 @@ _ROPE_HF_OVERRIDE_KEYS = frozenset(
         "partial_rotary_factor",
     }
 )
-# Dict ``hf_overrides`` keys forwarded to the draft config: rope parameters
-# plus draft-consumed auxiliary hidden state source selection.
-_DRAFT_HF_OVERRIDE_KEYS = _ROPE_HF_OVERRIDE_KEYS | frozenset({"aux_hidden_state"})
+# Structural keys the draft must share with the target (#74993). ``indexer_budget``
+# and ``indexer_compress_ratio`` size the ``topk_indices_buffer`` that
+# ``load_eagle_model`` hands from the target to every draft module, so a draft left
+# on the checkpoint value sizes ``block_topk`` for a buffer of a different width and
+# the first draft forward raises "QSA selection output has an invalid shape".
+_SHARED_STRUCTURAL_HF_OVERRIDE_KEYS = frozenset(
+    {
+        "indexer_budget",
+        "indexer_compress_ratio",
+    }
+)
+# Dict ``hf_overrides`` keys forwarded to the draft config: rope parameters,
+# draft-consumed auxiliary hidden state source selection, and the structural
+# keys above.
+_DRAFT_HF_OVERRIDE_KEYS = (
+    _ROPE_HF_OVERRIDE_KEYS
+    | frozenset({"aux_hidden_state"})
+    | _SHARED_STRUCTURAL_HF_OVERRIDE_KEYS
+)
 # Nested HF configs that commonly wrap those rope fields (VL / hybrid).
 _NESTED_HF_CONFIG_KEYS = frozenset(
     {
@@ -1472,6 +1488,10 @@ class SpeculativeConfig:
         Dict overrides are target-specific by default. Only keys in
         `_DRAFT_HF_OVERRIDE_KEYS` are forwarded to the draft, including those
         nested under supported HF config wrappers.
+        Keys that size a buffer the target and the draft share
+        (`indexer_budget`, `indexer_compress_ratio`) are among them, or the
+        two disagree on `block_topk` and the first draft forward raises on the
+        shared top-k buffer (#74993).
 
         The composed override must stay picklable: the draft `ModelConfig`
         is sent to spawned engine-core processes, so a local closure would
