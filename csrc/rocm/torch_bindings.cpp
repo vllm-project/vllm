@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Registers the ROCm ops built into _C_stable_libtorch (declared in
-// ops_stable.h) into the _rocm_C namespace.
+// Registers the ROCm ops declared in ops.h under the _rocm_C namespace
+// in _C_stable_libtorch.
 #include <torch/csrc/stable/library.h>
 
-#include "ops_stable.h"
+#include "ops.h"
 
 STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
 // The skinny GEMM sources (csrc/rocm/skinny_gemms*.cu) are excluded on gfx1250
