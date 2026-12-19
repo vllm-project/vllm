@@ -1744,7 +1744,7 @@ async fn responses_render_rejects_previous_response_id() {
 }
 
 /// Responses render carries the request-level fields into the generate
-/// request, with the transfer params hoisted out of `vllm_xargs`, like
+/// request, with the transfer params hoisted out of `extra_args`, like
 /// Python's `render_responses_request`.
 #[tokio::test]
 async fn responses_render_carries_request_fields() {
@@ -1769,7 +1769,7 @@ async fn responses_render_carries_request_fields() {
     );
     assert_eq!(json["ec_transfer_params"], json!({"remote": true}));
     assert!(
-        json["sampling_params"].get("vllm_xargs").is_none(),
+        json["sampling_params"].get("extra_args").is_none(),
         "{json}"
     );
 }
