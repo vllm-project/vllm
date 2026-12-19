@@ -1667,12 +1667,10 @@ def test_receiver_serves_data_none_copy_behind_its_payload():
 
 
 def test_receiver_serves_trailing_data_none_copy_after_request_inserts():
-    """A data=None copy of a repeated key is served by the request's payload.
+    """A data=None copy of a repeated key is served after other keys' payloads.
 
-    P0 processes one modality at a time, so both copies of a repeated key are
-    read before the other modalities are inserted; P1 orders features by
-    prompt position. The copy can therefore arrive after inserts that already
-    evicted its key, and the payload carried by this request serves it.
+    P1 orders features by prompt position, so B and C come between the copies
+    of K. Like P0, P1 reads the copies of a key one after another.
     """
     item_bytes = MiB_bytes
     p1 = LruKeyReplicatedReceiverCache(
@@ -1690,3 +1688,55 @@ def test_receiver_serves_trailing_data_none_copy_after_request_inserts():
 
     served = p1.get_and_update_features(features)
     assert [f.data for f in served] == [item_k, item_b, item_c, item_k]
+
+
+# Requests in prompt order, where c is a video.
+@pytest.mark.parametrize(
+    "requests",
+    [
+        # Modality order (d, a, c) and prompt order (d, c, a) leave different
+        # items cached after "b" and "e".
+        ["dca", "b", "e", "dca"],
+        # The same for hits. Then "abcd" does not fit, so its hits b, c and d
+        # must be read before a is inserted.
+        ["dca", "dca", "b", "abcd"],
+    ],
+)
+def test_sender_and_receiver_cache_interleaved_modalities_in_the_same_order(
+    requests: list[str],
+):
+    """P0 groups a request's items by modality and P1 sees them in prompt order,
+    so both must cache them in an order that depends on neither."""
+    item_bytes = MiB_bytes
+    config = _StubModelConfig(mm_processor_cache_gb=3.5 * item_bytes / GiB_bytes)
+    p0 = LruKeyReplicatedSenderCache(config)
+    p1 = LruKeyReplicatedReceiverCache(config)
+    ctx = build_model_context("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    items = {key: MultiModalKwargsItem.dummy(nbytes=item_bytes) for key in "abcde"}
+
+    for request in requests:
+        modalities = ["video" if key == "c" else "image" for key in request]
+        mm_hashes: dict[str, list[str]] = {}
+        for key, modality in zip(request, modalities):
+            mm_hashes.setdefault(modality, []).append(key)
+        mm_is_cached = {m: p0.is_cached(hashes) for m, hashes in mm_hashes.items()}
+        missing = {
+            m: [items[k] for k, hit in zip(hashes, mm_is_cached[m]) if not hit]
+            for m, hashes in mm_hashes.items()
+        }
+        kwargs, _ = processor._merge_mm_kwargs(
+            p0,
+            mm_hashes=mm_hashes,
+            mm_is_cached=mm_is_cached,
+            mm_missing_kwargs=MultiModalKwargsItems(missing),
+            mm_missing_prompt_updates={m: [()] * len(v) for m, v in missing.items()},
+        )
+        sent = {m: iter(kwargs[m]) for m in mm_hashes}
+        features = [
+            _cache_feature(key, next(sent[m]), modality=m)
+            for key, m in zip(request, modalities)
+        ]
+
+        served = p1.get_and_update_features(features)
+        assert all(f.data is items[key] for f, key in zip(served, request)), request

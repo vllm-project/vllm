@@ -186,8 +186,9 @@ class BaseMultiModalCache(ABC, Generic[_I, _O]):
     ```
 
     `is_cached()` can be called any number of times in P0. However,
-    `get_and_update()` must be called in P0 and P1 one after another
-    so that their cache eviction order remains the same.
+    `get_and_update()` must be called in P0 and P1 one after another,
+    over a request's hits and then its misses, each sorted by key, so that
+    their cache eviction order remains the same.
 
     This ensures that the keys in P0 and P1 caches are mirrored,
     allowing us to determine whether a key is cached in P1 by looking
@@ -468,44 +469,23 @@ class BaseMultiModalReceiverCache(
             for feature in mm_features
             if not feature.skip_mm_cache
         ]
-        # Read request-local hits before inserts so an insert cannot evict
-        # an unread hit. For keys carrying a payload, preserve feature order
-        # and defer only copies seen before that payload.
-        request_payloads = {
-            cache_key: feature.data
-            for cache_key, feature in cached_features
-            if feature.data is not None
-        }
-        ordered = [item for item in cached_features if item[0] not in request_payloads]
-        payload_processed = set[str]()
-        deferred = dict[str, list[tuple[str, MultiModalFeatureSpec]]]()
-        for item in cached_features:
-            cache_key, feature = item
-            if cache_key not in request_payloads:
-                continue
-            if feature.data is None and cache_key not in payload_processed:
-                deferred.setdefault(cache_key, []).append(item)
-                continue
-            ordered.append(item)
-            if feature.data is not None:
-                payload_processed.add(cache_key)
-                ordered.extend(deferred.pop(cache_key, ()))
+        sent = {key for key, feature in cached_features if feature.data is not None}
+        # Same order as the sender (see `BaseMultiModalProcessor._merge_mm_kwargs`),
+        # with each payload before the other copies of its key.
+        ordered = sorted(
+            cached_features,
+            key=lambda item: (
+                item[0] in sent,
+                item[0],
+                item[1].data is None,
+            ),
+        )
 
         missing_mm_hashes: list[str] = []
-        # P0 walks its modalities one group at a time while P1 orders the
-        # features by position in the prompt, so a data=None copy can arrive
-        # after the request's other inserts already evicted its key. The
-        # payload is still in this request, so serve the copy from it rather
-        # than report drift that does not exist.
         for cache_key, feature in ordered:
-            payload = feature.data
             try:
-                feature.data = self.get_and_update_item(payload, cache_key)
+                feature.data = self.get_and_update_item(feature.data, cache_key)
             except MultiModalCacheMissError as e:
-                request_payload = request_payloads.get(cache_key)
-                if payload is None and request_payload is not None:
-                    feature.data = request_payload
-                    continue
                 # Collect every drifted hash in this request before raising, so the
                 # engine can have P0 invalidate them all at once -- otherwise a
                 # request with k drifted items needs k client retries (each resend
