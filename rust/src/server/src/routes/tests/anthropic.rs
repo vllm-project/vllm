@@ -35,6 +35,33 @@ async fn call_messages(app: &axum::Router, body: serde_json::Value) -> Response 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn messages_request_id_header_matches_x_request_id() {
+    let (mut app, _engine_task) = test_app_with_request_id_headers().await;
+    let response = call_messages(&app, messages_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = response.headers()["request-id"].to_str().unwrap();
+    assert_eq!(id, &response.headers()["x-request-id"]);
+    let message_id = format!("msg_{id}");
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(message["id"], message_id);
+
+    let request = Request::post("/v1/messages/count_tokens")
+        .header("content-type", "application/json")
+        .header("x-request-id", "client-id")
+        .body(Body::from(
+            json!({"model": "missing", "messages": [{"role": "user", "content": "Hi"}]})
+                .to_string(),
+        ))
+        .unwrap();
+    let response = app.call(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["request-id"], "client-id");
+    assert_eq!(response.headers()["x-request-id"], "client-id");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn invalid_requests_use_the_messages_error_envelope() {
     let (mut app, _engine_task) = test_app().await;
     for (uri, body, status, kind, detail) in [

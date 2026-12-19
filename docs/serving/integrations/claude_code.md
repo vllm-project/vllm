@@ -14,6 +14,8 @@ vLLM implements the Anthropic Messages API, which is the same API that Claude Co
 
 This means any model served by vLLM with proper tool calling support can act as a drop-in replacement for Claude models in Claude Code.
 
+With the Rust frontend, start vLLM with `--enable-request-id-headers` to expose the request ID to Anthropic SDK clients. Both `/v1/messages` and `/v1/messages/count_tokens` return it in the `request-id` response header. For a generated message, `msg_{request-id}` is the message ID used in the server's tracing span.
+
 ## Requirements
 
 Claude Code requires a model with strong tool calling capabilities. The model must support the OpenAI-compatible tool calling API. See [Tool Calling](../../features/tool_calling.md) for details on enabling tool calling for your model.
