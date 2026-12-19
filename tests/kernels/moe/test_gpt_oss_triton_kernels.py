@@ -405,6 +405,27 @@ def test_gpt_oss_priority_triton_vs_marlin(
     assert triton_first is not marlin_first
 
 
+@pytest.mark.parametrize(
+    ("family", "humming_first"),
+    [(None, False), (100, False), (110, False), (120, True)],
+)
+def test_gpt_oss_priority_humming_vs_marlin(
+    monkeypatch: pytest.MonkeyPatch, family: int | None, humming_first: bool
+):
+    """HUMMING goes right ahead of MARLIN on SM12x only."""
+    monkeypatch.setattr(mxfp4_oracle.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        mxfp4_oracle.current_platform,
+        "is_device_capability_family",
+        lambda f: f == family,
+    )
+    order = mxfp4_oracle._get_priority_backends_for_gpt_oss()
+    humming = order.index(Mxfp4MoeBackend.HUMMING)
+    marlin = order.index(Mxfp4MoeBackend.MARLIN)
+    assert (humming == marlin - 1) is humming_first
+    assert (humming < marlin) is humming_first
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only constraints")
 @pytest.mark.parametrize("family", [110, 120])
 def test_swizzle_mxfp4_pins_epilogue_subtile(
