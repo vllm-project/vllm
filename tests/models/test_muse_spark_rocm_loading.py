@@ -330,7 +330,7 @@ def test_aiter_kv_workspace_only_for_cache_readers(
         block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
     builder = AiterFlashAttentionMetadataBuilder(
-        spec, ["attn"], default_vllm_config, torch.device("cpu")
+        spec, ["attn"], default_vllm_config, torch.device("cpu"), block_table_width=1
     )
     assert (builder.kv_sharing_workspace is not None) == (sharing or bypass)
 

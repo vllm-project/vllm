@@ -8,12 +8,20 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8StaticTensorSym,
+)
+from vllm.model_executor.warmup.rocm_aiter_unified_attn_warmup import (
+    AITER_UNIFIED_ATTENTION_WARMUP,
 )
 from vllm.platforms.rocm import on_gfx1250
 from vllm.v1.attention.backend import (
@@ -51,6 +59,33 @@ def _kv_connector_enabled() -> bool:
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+    # The unified_attention warmup compiles for the served block-table width.
+    requires_block_table_width = True
+
+    def __init__(
+        self,
+        kv_cache_spec: AttentionSpec,
+        layer_names: list[str],
+        vllm_config: VllmConfig,
+        device: torch.device,
+        block_table_width: int,
+    ):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        if not vllm_config.kernel_config.enable_jit_warmup:
+            return
+        layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        for layer in layers.values():
+            if (
+                isinstance(layer.impl, RocmAiterUnifiedAttentionImpl)
+                and layer.impl.attn_type == AttentionType.DECODER
+                and layer.impl.kv_sharing_target_layer_name is None
+            ):
+                AITER_UNIFIED_ATTENTION_WARMUP.register_warmup(
+                    layer=layer,
+                    vllm_config=vllm_config,
+                    prefills=True,
+                    block_table_width=block_table_width,
+                )
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
         pass
@@ -233,6 +268,56 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         vc = value_cache.reshape(nb, nkv, bs // x, hd, x)
         return kc, vc
 
+    def attention_kv_views(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The key and value caches as the attention kernels read them."""
+        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        if is_quantized_kv_cache(self.kv_cache_dtype):
+            key_cache = key_cache.view(self.fp8_dtype)
+            value_cache = value_cache.view(self.fp8_dtype)
+        if self._use_shuffle_kv:
+            key_cache, value_cache = self._shuffle_kv_views(key_cache, value_cache)
+        return key_cache, value_cache
+
+    def causal_attention(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        max_seqlen_q: int,
+        seqused_k: torch.Tensor,
+        max_seqlen_k: int,
+        block_table: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        """AITER's causal unified attention over `attention_kv_views`."""
+        self.unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=output,
+            cu_seqlens_q=cu_seqlens_q,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=seqused_k,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=self.scale,
+            causal=True,
+            alibi_slopes=self.alibi_slopes,
+            window_size=self.sliding_window,
+            block_table=block_table,
+            softcap=self.logits_soft_cap,
+            q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
+            k_descale=layer._k_scale,
+            v_descale=layer._v_scale,
+            sinks=self.sinks,
+            output_scale=output_scale,
+            shuffled_kv_cache=self._use_shuffle_kv,
+        )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -298,16 +383,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 layer,
             )
 
-        key_cache, value_cache = self._split_kv_cache(kv_cache)
+        key_cache, value_cache = self.attention_kv_views(kv_cache)
 
         softmax_scale = self.scale
-        if is_quantized_kv_cache(self.kv_cache_dtype):
-            key_cache = key_cache.view(self.fp8_dtype)
-            value_cache = value_cache.view(self.fp8_dtype)
-
-        if self._use_shuffle_kv:
-            key_cache, value_cache = self._shuffle_kv_views(key_cache, value_cache)
-
         cu_seqlens_q = attn_metadata.query_start_loc
         seqused_k = attn_metadata.seq_lens
         max_seqlen_q = attn_metadata.max_query_len
@@ -315,27 +393,18 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         block_table = attn_metadata.block_table
 
         if attn_metadata.causal:
-            self.unified_attention(
-                q=query[:num_actual_tokens],
-                k=key_cache,
-                v=value_cache,
-                out=output[:num_actual_tokens],
-                cu_seqlens_q=cu_seqlens_q,
-                max_seqlen_q=max_seqlen_q,
-                seqused_k=seqused_k,
-                max_seqlen_k=max_seqlen_k,
-                softmax_scale=softmax_scale,
-                causal=True,
-                alibi_slopes=self.alibi_slopes,
-                window_size=self.sliding_window,
-                block_table=block_table,
-                softcap=self.logits_soft_cap,
-                q_descale=layer._q_scale if query.dtype == self.fp8_dtype else None,
-                k_descale=layer._k_scale,
-                v_descale=layer._v_scale,
-                sinks=self.sinks,
-                output_scale=output_scale,
-                shuffled_kv_cache=self._use_shuffle_kv,
+            self.causal_attention(
+                layer,
+                query[:num_actual_tokens],
+                key_cache,
+                value_cache,
+                output[:num_actual_tokens],
+                cu_seqlens_q,
+                max_seqlen_q,
+                seqused_k,
+                max_seqlen_k,
+                block_table,
+                output_scale,
             )
         else:
             # The aiter kernel is causal-only. Non-causal cross-attention
