@@ -463,8 +463,8 @@ async fn finish_engine(engine_task: MockEngineTask) {
         .expect("mock engine task");
 }
 
-/// Removes the error messages, which differ between the two engines: over
-/// `GrpcLlm` they carry the worker's gRPC status.
+/// Removes the error messages, which may differ between the two engines: over
+/// `GrpcLlm` they may carry the worker's gRPC status.
 fn without_error_messages(value: &serde_json::Value) -> serde_json::Value {
     let mut value = value.clone();
     fn remove(value: &mut serde_json::Value) {
@@ -1205,8 +1205,7 @@ fn h_then_engine_error<'a>(
 /// and an error event after the first chunk for a streaming one, as with a
 /// local engine.
 ///
-/// Unlike a local engine, which answers "Internal server error", the message
-/// carries the worker's status message. Pinned here as the current behavior.
+/// As with a local engine, the client receives a generic error message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_engine_error_reaches_the_client() {
@@ -1239,7 +1238,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
           {
             "status": 500,
             "error": {
-              "message": "failed to collect chat completion response: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "message": "Internal server error",
               "type": "InternalServerError",
               "param": null,
               "code": 500
@@ -1249,7 +1248,7 @@ async fn remote_llm_engine_error_reaches_the_client() {
             "status": 200,
             "event_count": 3,
             "error": {
-              "message": "chat stream failed: remote error: code: 'Internal error', message: \"engine failed during generation\"",
+              "message": "Internal server error",
               "type": "InternalServerError",
               "param": null,
               "code": 500
@@ -1409,9 +1408,9 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
     ]
 }
 
-/// The HTTP status and the error's `type` and `param` for a Chat request with
-/// `stream`, marking an error that came as an SSE event after a 200.
-async fn chat_error(app: axum::Router, stream: bool) -> String {
+/// The HTTP status, error type, parameter and message for a Chat request,
+/// marking errors received as SSE events after a 200.
+async fn chat_error(app: axum::Router, stream: bool) -> (String, String) {
     let body = json!({
         "model": "test-model",
         "messages": chat_messages(),
@@ -1424,7 +1423,10 @@ async fn chat_error(app: axum::Router, stream: bool) -> String {
         None => ("", &json["error"]),
     };
     let kind = error["type"].as_str().expect("error type");
-    format!("{} {event}{kind} param={}", status.as_u16(), error["param"])
+    (
+        format!("{} {event}{kind} param={}", status.as_u16(), error["param"]),
+        error["message"].as_str().expect("error message").to_owned(),
+    )
 }
 
 /// How the frontend reports each worker status that arrives before the stream
@@ -1451,11 +1453,19 @@ async fn remote_llm_maps_worker_status_to_http() {
         let mid_stream = prompt_and_h_frames().into_iter().chain([Err(status.clone())]);
         for (when, frames) in [("before", Err(status)), ("mid", Ok(mid_stream.collect()))] {
             let (app, server_task) = scripted_worker_app(frames).await;
-            lines.push(format!(
-                "{code:?} {when}: {} | stream: {}",
-                chat_error(app.clone(), false).await,
-                chat_error(app, true).await,
-            ));
+            let (non_stream, non_stream_message) = chat_error(app.clone(), false).await;
+            let (stream, stream_message) = chat_error(app, true).await;
+            for message in [&non_stream_message, &stream_message] {
+                if code == Code::Internal {
+                    assert_eq!(message, "Internal server error", "{code:?} {when}");
+                } else if matches!(code, Code::InvalidArgument | Code::Unavailable) {
+                    assert!(
+                        message.contains("worker status"),
+                        "{code:?} {when}: {message}"
+                    );
+                }
+            }
+            lines.push(format!("{code:?} {when}: {non_stream} | stream: {stream}"));
             server_task.abort();
         }
     }
@@ -1469,8 +1479,8 @@ async fn remote_llm_maps_worker_status_to_http() {
     let app = frontend_app(llm);
     lines.push(format!(
         "unreachable: {} | stream: {}",
-        chat_error(app.clone(), false).await,
-        chat_error(app, true).await,
+        chat_error(app.clone(), false).await.0,
+        chat_error(app, true).await.0,
     ));
 
     expect![[r#"
@@ -1499,12 +1509,12 @@ async fn remote_llm_maps_worker_status_to_http() {
 
 /// What the frontend answers when a Chat request sets a field that `GrpcLlm`
 /// does not forward. The worker fails every call, so a request that reaches it
-/// shows up as a 500.
+/// shows up as a 500 with the worker's message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn remote_llm_rejects_unsupported_fields() {
     let (mut app, server_task) =
-        scripted_worker_app(Err(Status::internal("the worker was called"))).await;
+        scripted_worker_app(Err(Status::unimplemented("the worker was called"))).await;
     let base = json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8});
     let with = |field: &str, value: serde_json::Value| {
         let mut body = base.clone();
@@ -1548,9 +1558,10 @@ async fn remote_llm_rejects_unsupported_fields() {
 
     expect![[r#"
         n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
-        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
-        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
-        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\"""#]].assert_eq(&lines.join("\n"));
+        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Operation is not implemented or not supported', message: \"the worker was called\""
+        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Operation is not implemented or not supported', message: \"the worker was called\""
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Operation is not implemented or not supported', message: \"the worker was called\"""#]]
+    .assert_eq(&lines.join("\n"));
 }
 
 /// A worker whose model is shorter than the frontend's limit rejects a prompt

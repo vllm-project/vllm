@@ -393,13 +393,20 @@ fn tokenizer_from_model_info(
 }
 
 fn status_to_llm_error(status: Status) -> Error {
-    let message = status.to_report_string();
     match status.code() {
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
-            Error::RemoteInvalidRequest { message }
+            Error::RemoteInvalidRequest {
+                message: status.to_report_string(),
+            }
         }
-        Code::Unavailable | Code::ResourceExhausted => Error::Unavailable { message },
-        _ => remote_error(message),
+        Code::Unavailable | Code::ResourceExhausted => Error::Unavailable {
+            message: status.to_report_string(),
+        },
+        Code::Internal => {
+            tracing::warn!(error = %status.as_report(), "remote worker returned an internal error");
+            Error::RemoteInternal
+        }
+        _ => remote_error(status.to_report_string()),
     }
 }
 
@@ -409,6 +416,20 @@ mod tests {
     use vllm_llm::GenerateOutputStreamExt as _;
 
     use super::*;
+
+    #[test]
+    fn worker_internal_status_hides_details() {
+        let error = status_to_llm_error(Status::internal("worker status"));
+        assert_eq!(error.to_report_string(), "Internal server error");
+
+        for status in [
+            Status::invalid_argument("invalid input"),
+            Status::unavailable("worker busy"),
+        ] {
+            let message = status.message().to_owned();
+            assert!(status_to_llm_error(status).to_report_string().contains(&message));
+        }
+    }
 
     #[test]
     fn stop_finish_preserves_explicit_stop_details_and_omits_eos() {

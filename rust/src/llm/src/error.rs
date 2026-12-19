@@ -73,6 +73,9 @@ pub enum Error {
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },
+    /// A remote worker reported an internal error. Its details were logged.
+    #[error("Internal server error")]
+    RemoteInternal,
     /// A remote implementation failed the request.
     #[error("remote error: {message}")]
     Remote { message: String },
