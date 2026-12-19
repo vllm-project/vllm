@@ -44,7 +44,9 @@ steps:
   - tests/models/common/specialized_decode/harness.py
   - tests/models/common/specialized_decode/inputs.py
   - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
   - tests/models/deepseek_v41/amd/mono/test_primitives.py
+  - tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
@@ -56,6 +58,9 @@ steps:
     tests/models/test_dsv41_mono_step_glue.py
   # The gfx950 arm of the device helpers. The gfx942 arm is on the MI300 step.
   - pytest -v -s tests/models/deepseek_v41/amd/mono/test_primitives.py
+  # The `DecodeNumerics` adapter: the FFN launch against its declared bounds,
+  # one case a merge width. TP4 is this package's narrowest topology.
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
 
 - label: ':amd: (MI355) DeepSeek-V4.1 Mono Decode Numerics TP8'
   key: dsv41-mono-decode-numerics-tp8-amd
@@ -124,9 +129,17 @@ steps:
   - tests/models/test_dsv41_mono_layers.py
   - tests/kernels/models/amd/dsv41_largestep_reference.py
   - tests/models/common/specialized_decode/reference.py
+  - tests/models/common/specialized_decode/bounds.py
+  - tests/models/common/specialized_decode/numerics.py
+  - tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
   commands:
   - pytest -v -s tests/models/test_dsv41_mono_numerics.py
   - pytest -v -s tests/models/test_dsv41_mono_layers.py
+  # The same adapter as the MI355 step, on gfx942, where the seam is not tuned
+  # and so the route region keeps the plain layout. The whole sweep runs: the
+  # 42-row gfx942 cap belongs to the dispatcher above this layer, and `ffn`
+  # compiles for the width it is handed.
+  - pytest -v -s tests/models/deepseek_v41/amd/mono/test_decode_numerics.py
 
 - label: ":amd: (MI300) DeepSeek-V4.1 gfx942 Mono Decode Kernels"
   key: dsv41-mono-decode-gfx942-amd

@@ -41,6 +41,7 @@
   `check_embeddings_close`, or require `VLLM_BATCH_INVARIANT=1` for exact
   equality. Never synchronize with a fixed `sleep`; poll an explicit condition
   with a timeout, and force race orderings with events.
+- **A specialized-decode numerics adapter lives beside the package it covers.** A `DecodeNumerics` subclass (`tests/models/common/specialized_decode/numerics.py`) belongs in the test directory mirroring its `package`, so `vllm/models/<family>/<vendor>/<pkg>/` is covered from `tests/models/<family>/<vendor>/<pkg>/`. This is guidance, not a gate: the suite keys off the declared `package` attribute, never off the file's path.
 - **No personal-account checkpoints.** Tests must not load models from
   personal Hugging Face accounts; see `docs/contributing/model/tests.md`
   (Model loading) for moving them into the `vllm` org.
