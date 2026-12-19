@@ -27,6 +27,7 @@ from vllm.utils.import_utils import (
     has_deep_ep,
     has_deep_ep_v2,
     has_mori,
+    has_nixl_ep,
 )
 from vllm.utils.math_utils import round_up
 
@@ -449,6 +450,10 @@ class NixlEPAll2AllManager(All2AllManagerBase):
     _last_mask: torch.Tensor | None = None
 
     def __init__(self, cpu_group, tcp_store_group=None):
+        assert has_nixl_ep(), (
+            "NIXL EP kernels not found. Please follow https://github.com/ai-dynamo/nixl/blob/main/README.md"
+            " to install NIXL EP kernels."
+        )  # noqa
         if tcp_store_group is None:
             tcp_store_group = StatelessProcessGroup(
                 rank=cpu_group.rank(),
