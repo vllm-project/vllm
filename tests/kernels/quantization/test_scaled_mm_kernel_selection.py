@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+import vllm.model_executor.kernels.linear as linear_kernels
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
@@ -48,6 +49,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp6E3M2Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
@@ -862,3 +864,53 @@ def test_xpu_fp8_torch_backend_selection(
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
+
+
+def test_linear_backend_kernel_map_covers_registered_provider_kernels():
+    kernel_map = linear_kernels._LINEAR_BACKEND_KERNEL_MAP
+    by_prefix: dict[str, list[str]] = {}
+    for backend in kernel_map:
+        key = (
+            "flashinfer"
+            if backend.startswith("flashinfer_")
+            else backend.removesuffix("_woq")
+        )
+        by_prefix.setdefault(key.replace("_", ""), []).append(backend)
+    ordered_prefixes = sorted(by_prefix, key=len, reverse=True)
+    missing = []
+    for name, registry in vars(linear_kernels).items():
+        if not (name.startswith("_POSSIBLE_") and isinstance(registry, dict)):
+            continue
+        for kernel_cls in {cls for ks in registry.values() for cls in ks}:
+            low = kernel_cls.__name__.lower()
+            prefix = next((p for p in ordered_prefixes if low.startswith(p)), None)
+            backends = by_prefix[prefix] if prefix else None
+            if backends is None and "torch" in low and not low.startswith("zentorch"):
+                backends = ["torch"]
+            if backends and not any(kernel_cls in kernel_map[b] for b in backends):
+                missing.append(f"{kernel_cls.__name__} -> {backends}")
+    assert not missing, f"Missing from _LINEAR_BACKEND_KERNEL_MAP: {sorted(missing)}"
+
+
+def test_aiter_linear_backend_keeps_hipbmm_fp8_kernel():
+    rocm_fp8 = linear_kernels._POSSIBLE_FP8_KERNELS[PlatformEnum.ROCM]
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(linear_backend="aiter"))
+    ):
+        resolved = _resolve_backend_kernels(
+            rocm_fp8, "scaled-mm", quantization="fp8_w8a8"
+        )
+    assert resolved[0] is linear_kernels.AiterHipbMMPerTokenFp8LinearKernel
+
+
+def test_init_mxfp6_linear_kernel_falls_back_with_warning(caplog, disable_log_dedup):
+    cfg = VllmConfig(kernel_config=KernelConfig(linear_backend="cutlass"))
+    with (
+        set_current_vllm_config(cfg),
+        caplog.at_level("WARNING", logger="vllm.model_executor.kernels.linear"),
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform_mock,
+    ):
+        platform_mock._enum = PlatformEnum.ROCM
+        kernel = linear_kernels.init_mxfp6_linear_kernel(kMxfp6E3M2Static)
+    assert type(kernel) is linear_kernels.EmulationMxfp6LinearKernel
+    assert any("MXFP6" in r.message for r in caplog.records)
