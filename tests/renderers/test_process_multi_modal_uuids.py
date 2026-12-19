@@ -7,8 +7,9 @@ import pytest
 
 from vllm.assets.image import ImageAsset
 from vllm.assets.video import VideoAsset
-from vllm.config import CacheConfig, ModelConfig, VllmConfig
+from vllm.config import CacheConfig, ECTransferConfig, ModelConfig, VllmConfig
 from vllm.entrypoints.serve import create_error_response
+from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.parse import parse_mm_uuids
 from vllm.renderers.hf import HfRenderer
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -23,7 +24,10 @@ baby_reading_video = (
 
 
 def _build_renderer(
-    *, mm_cache_gb: float = 4.0, enable_prefix_caching: bool = True
+    *,
+    mm_cache_gb: float = 4.0,
+    enable_prefix_caching: bool = True,
+    ec_config: ECTransferConfig | None = None,
 ) -> HfRenderer:
     model_config = ModelConfig(
         model="Qwen/Qwen2.5-VL-3B-Instruct",
@@ -34,6 +38,7 @@ def _build_renderer(
     vllm_config = VllmConfig(
         model_config=model_config,
         cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
+        ec_transfer_config=ec_config,
     )
 
     return HfRenderer(
@@ -80,7 +85,7 @@ def test_multi_modal_uuids_length_mismatch_raises():
     mm_data_items = mm_processor.info.parse_mm_data(mm_data)
     mm_uuid_items = parse_mm_uuids(mm_uuids)
 
-    with pytest.raises(ValueError, match="must have same length as"):
+    with pytest.raises(VLLMValidationError, match="must have same length as"):
         renderer._process_mm_uuids(mm_data, mm_data_items, mm_uuid_items, "req-1a")
 
     # Mismatch: 2 items but only 1 uuid provided
@@ -90,7 +95,7 @@ def test_multi_modal_uuids_length_mismatch_raises():
     mm_data_items = mm_processor.info.parse_mm_data(mm_data)
     mm_uuid_items = parse_mm_uuids(mm_uuids)
 
-    with pytest.raises(ValueError, match="must have same length as"):
+    with pytest.raises(VLLMValidationError, match="must have same length as"):
         renderer._process_mm_uuids(mm_data, mm_data_items, mm_uuid_items, "req-1b")
 
 
@@ -109,7 +114,7 @@ def test_multi_modal_uuids_missing_modality_raises():
     mm_data_items = mm_processor.info.parse_mm_data(mm_data)
     mm_uuid_items = parse_mm_uuids(mm_uuids)
 
-    with pytest.raises(ValueError, match="is empty but .* is missing"):
+    with pytest.raises(VLLMValidationError, match="is empty but .* is missing"):
         renderer._process_mm_uuids(mm_data, mm_data_items, mm_uuid_items, "req-2")
 
 
@@ -223,3 +228,31 @@ def test_multi_modal_uuids_preserved_when_caching_disabled(mm_uuids, expected):
     )
 
     assert processed_mm_uuids == expected
+
+
+def test_ec_encoders_hash_media_without_uuids_when_local_caches_are_disabled():
+    ec_config = ECTransferConfig(
+        ec_connector="ECExampleConnector", ec_role="ec_producer"
+    )
+    encoder_a, encoder_b = (
+        _build_renderer(
+            mm_cache_gb=0.0, enable_prefix_caching=False, ec_config=ec_config
+        )
+        for _ in range(2)
+    )
+    marker = encoder_a.get_tokenizer().convert_tokens_to_ids("<|image_pad|>")
+    size = (56, 56)
+    image_a = cherry_pil_image.resize(size)
+    image_b = stop_pil_image.resize(size)
+
+    def render_hash(renderer, image):
+        return renderer._process_multimodal(
+            prompt=[marker],
+            mm_data={"image": [image]},
+            mm_uuids=None,
+            mm_processor_kwargs=None,
+        )["mm_hashes"]["image"][0]
+
+    hash_a = render_hash(encoder_a, image_a)
+    assert hash_a != render_hash(encoder_b, image_b)
+    assert hash_a == render_hash(encoder_b, image_a)

@@ -1,6 +1,6 @@
 ---
 name: kernel-microbenchmark
-description: Build, debug, and interpret vLLM GPU kernel microbenchmarks for CUDA, ROCm/HIP, Triton, and CuteDSL, including CUPTI timing, correctness checks, generated-code inspection, multi-GPU measurements, and SOL sanity checks.
+description: Build, debug, and interpret vLLM GPU kernel microbenchmarks for CUDA, ROCm/HIP, Triton, and CuteDSL, including CUPTI timing, correctness checks, generated-code inspection, multi-GPU measurements, and SOL sanity checks. Use when measuring or comparing the performance of a single GPU kernel or op, validating a claimed kernel speedup, or investigating a noisy or surprising benchmark result.
 ---
 
 # Kernel Microbenchmark
@@ -43,6 +43,10 @@ description: Build, debug, and interpret vLLM GPU kernel microbenchmarks for CUD
 - If a result exceeds expected peak/SOL, first inspect units, FLOP/byte
   formulas, skipped work, sparsity, caching, and whether the baseline is doing
   the same operation.
+- When timing host-side cost (launch overhead, Python dispatch), use a Python
+  version listed as safe for performance work in the
+  [agent workflow guide](../../../docs/contributing/agent-workflow.md#environment-setup),
+  and report it.
 - Force compilation/autotuning before measuring compiled kernels.
 - Tune every arm of a comparison before trusting it. A variant's default or
   inherited config can be far from its optimum, so conclusions drawn from

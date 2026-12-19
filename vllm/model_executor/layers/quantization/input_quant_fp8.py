@@ -243,11 +243,18 @@ class QuantFP8(CustomOp):
             x = F.pad(x, (0, padding), mode="constant", value=0.0)
 
         x_grouped = x.view(-1, num_groups, self.group_size)
-        absmax = x_grouped.abs().max(dim=-1, keepdim=True)[0].float()
-        scales_raw = absmax / _FP8_MAX
-        if self.use_ue8m0:
-            scales_raw = torch.exp2(torch.ceil(torch.log2(scales_raw)))
-        scales = (scales_raw).clamp(min=_FP8_MIN_SCALING_FACTOR)
+        x_abs = x_grouped.abs()
+        if current_platform.is_cuda():
+            # Match the CUDA kernel's fmaxf. NaNs in CUDA graph padding
+            # would otherwise reach DeepGEMM's UE8M0 packer.
+            x_abs = x_abs.nan_to_num(nan=0.0, posinf=float("inf"))
+        absmax = x_abs.amax(dim=-1, keepdim=True).float()
+        scales_raw = (absmax / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
+        scales = (
+            torch.exp2(torch.ceil(torch.log2(scales_raw)))
+            if self.use_ue8m0
+            else scales_raw
+        )
 
         x_scaled = x_grouped / scales
         x_quant = x_scaled.clamp(_FP8_MIN, _FP8_MAX).to(_FP8_DTYPE)
