@@ -403,12 +403,31 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     FP8_QK_DOTS: tl.constexpr,
     FP8_PV_DOTS: tl.constexpr,
     P_SCALE: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr = 256,
 ) -> None:
     row = tl.program_id(0)
     kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
+    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
+    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    # Avoid loading padding rows at positions < topk
+    split_start = split_tile_start * BLOCK_N
+    split_end = tl.minimum(split_tile_end * BLOCK_N, TOPK)
+    row_end = 0
+    scan_start = split_end
+    while (row_end == 0) & (scan_start > split_start):
+        scan_start = tl.maximum(scan_start - SCAN_BLOCK, split_start)
+        scan_columns = scan_start + tl.arange(0, SCAN_BLOCK)
+        scan_tokens = tl.load(
+            indices_ptr + row * stride_indices_row + scan_columns,
+            mask=scan_columns < split_end,
+            other=-1,
+        )
+        row_end = tl.max(tl.where(scan_tokens >= 0, scan_columns + 1, 0), axis=0)
+    split_tile_end = tl.minimum(split_tile_end, tl.cdiv(row_end, BLOCK_N))
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -443,9 +462,6 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
 
-    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
-    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
-    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(

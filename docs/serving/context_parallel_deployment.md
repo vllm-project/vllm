@@ -25,7 +25,9 @@ In the rules below, `TP` denotes `--tensor-parallel-size`, `PCP` denotes `--pref
 
 ### GPU count
 
-Each model replica uses `TP × PCP` GPUs—or `DP × PP × PCP × TP` when combined with [data parallelism](data_parallel_deployment.md) and [pipeline parallelism](parallelism_scaling.md). For example, `TP = 2` with `PCP = 2` requires 4 GPUs.
+Each [pipeline parallel](parallelism_scaling.md) (PP) stage uses `PCP × TP` GPUs. One model replica uses `PP × PCP × TP` GPUs. With [data parallelism](data_parallel_deployment.md) (DP), the entire deployment uses `DP × PP × PCP × TP` GPUs.
+
+For example, with `TP = 2` and `PCP = 2`, each stage uses 4 GPUs. Two stages (`PP = 2`) require 8 GPUs per replica, and two replicas (`DP = 2`) require 16 GPUs in total.
 
 Adding DCP does not change the GPU count. DCP always runs over GPUs already allocated to the replica to eliminate duplicate KV cache storage.
 
@@ -180,7 +182,7 @@ Unless noted otherwise, constraints in the **PCP** column also apply to combined
 
 | Feature | PCP | DCP | Notes |
 | --- | --- | --- | --- |
-| [Data parallelism](data_parallel_deployment.md) & [Pipeline parallelism](parallelism_scaling.md) | Supported | Supported | Each DP replica and PP stage uses `PCP × TP` GPUs. Check model-specific limits (for example, DeepSeek-V4.1 on ROCm requires `DP = PP = 1`). |
+| [Data parallelism](data_parallel_deployment.md) & [Pipeline parallelism](parallelism_scaling.md) | Supported | Supported | Each PP stage within a DP replica uses `PCP × TP` GPUs. Check model-specific limits (for example, DeepSeek-V4.1 on ROCm requires `DP = PP = 1`). |
 | [Expert parallelism](expert_parallel_deployment.md) | Supported | Supported | Expert groups span `DP × PCP × TP` per pipeline stage; DCP adds no expert ranks. |
 | [Chunked prefill](../configuration/optimization.md#chunked-prefill) | Supported | Supported | Works with both modes; PCP splits each scheduled chunk across ranks. |
 | [Automatic prefix caching (APC)](../features/automatic_prefix_caching.md) | Supported | Supported | With DCP, prefix reuse aligns to the combined block size (`block_size × DCP`). See [Hybrid KV Cache Manager](../design/hybrid_kv_cache_manager.md) for hybrid models. |
