@@ -13,6 +13,12 @@ from vllm.platforms import current_platform
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 if TYPE_CHECKING:
+    from vllm.config import KVTransferConfig
+    from vllm.v1.hisparse.host_mapping import (
+        HiSparseHostLayout,
+        HiSparseHostMapping,
+        HiSparseHostPoolSession,
+    )
     from vllm.v1.hisparse.runtime import HiSparseRuntime
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -43,6 +49,16 @@ class HiSparseBackend:
         None makes the runtime allocate pageable memory and pin it instead.
         """
         return None
+
+    def open_dp_host_pool(
+        self,
+        *,
+        session: HiSparseHostPoolSession,
+        layout: HiSparseHostLayout,
+        kv_transfer_config: KVTransferConfig | None,
+    ) -> HiSparseHostMapping:
+        """Open the launch's shared host KV without a private fallback."""
+        raise NotImplementedError("This backend does not support DP-shared HiSparse KV")
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         raise NotImplementedError
@@ -112,6 +128,27 @@ class CUDAHiSparseBackend(HiSparseBackend):
         from vllm.utils.host_memory import unpin_tensor
 
         unpin_tensor(tensor)
+
+    def open_dp_host_pool(
+        self,
+        *,
+        session: HiSparseHostPoolSession,
+        layout: HiSparseHostLayout,
+        kv_transfer_config: KVTransferConfig | None,
+    ) -> HiSparseHostMapping:
+        from vllm.utils.host_memory import host_registration_ranges
+        from vllm.v1.hisparse.host_mapping import open_mmap_host_pool
+
+        if not current_platform.is_cuda():
+            raise NotImplementedError("DP-shared HiSparse KV requires CUDA")
+        ranges = host_registration_ranges(
+            [s.block_stride * layout.num_blocks for s in layout.segments],
+            layout.num_blocks,
+            layout.storage_bytes,
+        )
+        return open_mmap_host_pool(
+            session, layout, backend=self, registration_ranges=ranges
+        )
 
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
         return torch.ops._C_cache_ops

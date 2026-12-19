@@ -229,6 +229,7 @@ class HiSparseConnectorWorker:
     """Own HiSparse host/hot state and execute its worker-side transfers."""
 
     _in_step = False
+    _pending_pool_drop = False
     kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
 
     def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
@@ -294,10 +295,18 @@ class HiSparseConnectorWorker:
                 pinned_host_pools,
                 shared_host_region,
             )
-            for cache in cache_handles:
-                cache.unbind_cache()
-            drop_hisparse_host_pool(self.vllm_config)
+            self._unbind_caches(cache_handles)
             raise
+
+    def _unbind_caches(self, handles: list[HiSparseCacheHandle]) -> None:
+        # DMA views and KV-sharing readers each keep host storage alive.
+        self.host_caches = ()
+        for cache in chain(handles, self.kv_sharing_handles):
+            cache.unbind_cache()
+        self.kv_sharing_handles = ()
+        self._pending_pool_drop = True
+        drop_hisparse_host_pool(self.vllm_config)
+        self._pending_pool_drop = False
 
     def initialize(
         self,
@@ -1038,6 +1047,10 @@ class HiSparseConnectorWorker:
         return enqueued, completed
 
     def shutdown(self) -> None:
+        if self._pending_pool_drop:
+            # Initialization may have failed before _initialized was set.
+            drop_hisparse_host_pool(self.vllm_config)
+            self._pending_pool_drop = self._initialized = False
         if not self._initialized:
             return
         if self._slot_mapping_staging is not None:
@@ -1048,7 +1061,5 @@ class HiSparseConnectorWorker:
             self.pinned_host_pools,
             self.shared_host_region,
         )
-        for cache in self.cache_handles:
-            cache.unbind_cache()
-        drop_hisparse_host_pool(self.vllm_config)
+        self._unbind_caches(self.cache_handles)
         self._initialized = False
