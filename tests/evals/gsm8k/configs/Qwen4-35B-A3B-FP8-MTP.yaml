@@ -1,0 +1,13 @@
+model_name: "Qwen/Qwen4-35B-A3B-FP8"
+accuracy_threshold: 0.87
+tolerance: 0.03
+min_acceptance_length: 2.5
+num_questions: 1319
+num_fewshot: 5
+server_args: >-
+  --trust-remote-code
+  --max-model-len 4096
+  --disable-flashinfer-autotune
+  --kv-cache-dtype nvfp4
+  --attention-config.indexer_kv_dtype fp8
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
