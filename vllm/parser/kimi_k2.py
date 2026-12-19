@@ -151,6 +151,8 @@ def kimi_k2_config(thinking: bool = True) -> ParserEngineConfig:
 class KimiK2Parser(ParserEngine):
     """Kimi K2 parser backed by the declarative parser engine."""
 
+    _tool_arguments_form = "json"
+
     def __init__(
         self,
         tokenizer: TokenizerLike,

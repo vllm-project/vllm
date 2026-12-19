@@ -780,6 +780,9 @@ class ResponsesRequest(OpenAIBaseModel):
     )
     """Parser-derived constraints that preserve the public request's text metadata."""
 
+    _text_format_from_tool_parser: bool = PrivateAttr(default=False)
+    """Whether the tool parser generated the text constraint from tool schemas."""
+
     _tool_search_tools: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     """Tools that tool search loaded and `tools` did not declare.
 
