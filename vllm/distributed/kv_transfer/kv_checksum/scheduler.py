@@ -42,6 +42,12 @@ from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import FinishReason
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
+from vllm.v1.metrics.stats import (
+    KV_CHECKSUM_RESULT_MISMATCH,
+    KV_CHECKSUM_RESULT_UNVERIFIED,
+    KV_CHECKSUM_RESULT_VERIFIED,
+    KVChecksumStats,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -128,16 +134,35 @@ class KVChecksumPayload:
             raise ValueError(f"invalid KV checksums: {e}") from e
 
 
+# Per reason code (`KV_CHECKSUM_REASONS`, the metrics' label), its message.
+_REASONS = {
+    "missing": "the producer sent no checksums",
+    "invalid": "the producer's checksums are invalid",
+    "incomplete_workers": "not every worker reported its checksums",
+    "other_blocks": "a worker checksummed other blocks than scheduled",
+    "no_checksummed_group": "no loaded group can be checksummed",
+    "one_side_only": "a group is checksummed by one side only",
+    "layout_mismatch": "a group holds other layers, dtypes or states on the producer",
+    "block_size_mismatch": "block sizes are not multiples of each other",
+    "unaligned_start": "the first loaded block starts inside a producer block",
+    "partial_coverage": "producer checksums do not cover all loaded blocks",
+    "no_common_block": "a group has no block in common",
+    "replica_missing": "a replica was not checksummed",
+}
+
+
 class _Unverified(Exception):
     """A load, or one of its groups, that cannot be compared.
 
-    `reason` is one of a few fixed messages, logged once each; `detail`
-    is logged per request at debug level.
+    `code` is one of `KV_CHECKSUM_REASONS`, counted in the metrics; `reason`
+    is its message, logged once each; `detail` is logged per request at
+    debug level.
     """
 
-    def __init__(self, reason: str, detail: str = ""):
-        super().__init__(reason)
-        self.reason = reason
+    def __init__(self, code: str, detail: str = ""):
+        self.code = code
+        self.reason = _REASONS[code]
+        super().__init__(self.reason)
         self.detail = detail
 
 
@@ -148,8 +173,8 @@ class _Pending:
     blocks: KVChecksumBlocks
     # The producer's checksums; only for a load.
     expected: KVChecksumPayload | None = None
-    # Why ``expected`` is None.
-    missing_reason: str = "the producer sent no checksums"
+    # Why ``expected`` is None, a reason code.
+    missing_reason: str = "missing"
     # Per worker, its checksums of the request per group and its record.
     reports: dict[WorkerRank, tuple[dict[int, KVChecksumGroup], KVChecksumRecord]] = (
         field(default_factory=dict)
@@ -159,7 +184,7 @@ class _Pending:
         try:
             self.expected = KVChecksumPayload.from_bytes(data)
         except ValueError as e:
-            self.missing_reason = "the producer's checksums are invalid"
+            self.missing_reason = "invalid"
             logger.debug("Invalid KV checksums for request %s: %s", req_id, e)
 
     def check_complete(self, num_workers: int) -> None:
@@ -171,7 +196,7 @@ class _Pending:
         """
         if len(self.reports) < num_workers:
             raise _Unverified(
-                "not every worker reported its checksums",
+                "incomplete_workers",
                 f"{len(self.reports)} of {num_workers} workers reported",
             )
 
@@ -204,7 +229,7 @@ class _Pending:
         for group in groups:
             if group.start != start or len(group.values) != len(block_ids):
                 raise _Unverified(
-                    "a worker checksummed other blocks than scheduled",
+                    "other_blocks",
                     f"group {group_id}",
                 )
         return groups
@@ -242,6 +267,7 @@ class KVChecksumScheduler:
         # For the next step's output.
         self._reqs_to_recv: dict[str, KVChecksumBlocks] = {}
         self._to_send: dict[str, bytes] = {}
+        self._stats = KVChecksumStats()
 
     @classmethod
     def create(
@@ -253,6 +279,11 @@ class KVChecksumScheduler:
         if connector is None or not kv_checksum_enabled(vllm_config):
             return None
         return cls(vllm_config, kv_cache_manager, connector)
+
+    def make_stats(self) -> KVChecksumStats:
+        """The outcomes since the last call."""
+        stats, self._stats = self._stats, KVChecksumStats()
+        return stats
 
     def add_recv(
         self, request: "Request", num_tokens: int, num_external_tokens: int
@@ -384,6 +415,7 @@ class KVChecksumScheduler:
             or (payload := self._payload(request.request_id, pending)) is None
         ):
             return
+        self._stats.sent += 1
         data = payload.to_bytes()
         self._to_send[request.request_id] = data
         if kv_transfer_params is not None:
@@ -453,16 +485,21 @@ class KVChecksumScheduler:
                     values,
                 )
         except _Unverified as e:
+            reasons = self._stats.unsent_reasons
+            reasons[e.code] = reasons.get(e.code, 0) + 1
             logger.warning_once("KV checksums not sent: %s.", e.reason)
             logger.debug("KV checksums of request %s not sent: %s", req_id, e.detail)
             return None
         return KVChecksumPayload(self._tp_size, pending.blocks.num_tokens, groups)
 
     def _verify(self, req_id: str, pending: _Pending) -> bool:
-        """Compare a finished load with the producer's checksums and log the
-        outcome. Returns whether the load verified."""
+        """Compare a finished load with the producer's checksums, and log and
+        count the outcome. Returns whether the load verified."""
         mismatches, unverified = self._compare(pending)
+        stats = self._stats
         if mismatches:
+            result = KV_CHECKSUM_RESULT_MISMATCH
+            stats.mismatched_blocks += sum(map(len, mismatches.values()))
             logger.error(
                 "KV checksum mismatch for request %s: %s.",
                 req_id,
@@ -472,6 +509,11 @@ class KVChecksumScheduler:
                 ),
             )
         elif unverified:
+            result = KV_CHECKSUM_RESULT_UNVERIFIED
+            for code in {e.code for e in unverified}:
+                stats.unverified_reasons[code] = (
+                    stats.unverified_reasons.get(code, 0) + 1
+                )
             for e in unverified:
                 logger.warning_once("KV checksums not verified: %s.", e.reason)
             logger.debug(
@@ -480,8 +522,9 @@ class KVChecksumScheduler:
                 "; ".join(f"{e.reason} ({e.detail})" for e in unverified),
             )
         else:
-            return True
-        return False
+            result = KV_CHECKSUM_RESULT_VERIFIED
+        stats.loads[result] = stats.loads.get(result, 0) + 1
+        return result == KV_CHECKSUM_RESULT_VERIFIED
 
     def _compare(
         self, pending: _Pending
@@ -512,7 +555,7 @@ class KVChecksumScheduler:
             if bad:
                 mismatches[group_id] = bad
         if not num_compared and not unverified:
-            unverified.append(_Unverified("no loaded group can be checksummed"))
+            unverified.append(_Unverified("no_checksummed_group"))
         return mismatches, unverified
 
     def _compare_group(
@@ -538,7 +581,7 @@ class KVChecksumScheduler:
         if unchecked or sent is None:
             if unchecked != (sent is None):
                 raise _Unverified(
-                    "a group is checksummed by one side only",
+                    "one_side_only",
                     f"group {group_id} on the "
                     f"{'producer' if unchecked else 'consumer'} only",
                 )
@@ -546,7 +589,7 @@ class KVChecksumScheduler:
         fingerprint, sent_block_size, sent_start, sent_values = sent
         if fingerprint != pending.fingerprint(group_id):
             raise _Unverified(
-                "a group holds other layers, dtypes or states on the producer",
+                "layout_mismatch",
                 f"group {group_id}",
             )
         start, block_ids = pending.blocks.groups[group_id]
@@ -558,7 +601,7 @@ class KVChecksumScheduler:
         chunk_size = max(block_size, sent_block_size)
         if chunk_size % min(block_size, sent_block_size):
             raise _Unverified(
-                "block sizes are not multiples of each other",
+                "block_size_mismatch",
                 f"group {group_id}: {sent_block_size} on the producer, "
                 f"{block_size} on the consumer",
             )
@@ -566,7 +609,7 @@ class KVChecksumScheduler:
         if start % blocks_per_chunk:
             # Its producer block also holds tokens the consumer did not load.
             raise _Unverified(
-                "the first loaded block starts inside a producer block",
+                "unaligned_start",
                 f"group {group_id}",
             )
         num_tokens = pending.blocks.num_tokens
@@ -582,7 +625,7 @@ class KVChecksumScheduler:
         first, num_chunks = checks[0][0], len(checks[0][1])
         if sent_first > first or sent_first + len(sent_sums) < first + num_chunks:
             raise _Unverified(
-                "producer checksums do not cover all loaded blocks",
+                "partial_coverage",
                 f"group {group_id}: producer chunks "
                 f"[{sent_first}, {sent_first + len(sent_sums)}), "
                 f"consumer chunks [{first}, {first + num_chunks})",
@@ -596,7 +639,7 @@ class KVChecksumScheduler:
             == num_valid_tokens(chunk, chunk_size, expected.num_tokens)
         ]
         if not chunks:
-            raise _Unverified("a group has no block in common", f"group {group_id}")
+            raise _Unverified("no_common_block", f"group {group_id}")
         index = np.array(chunks)
         bad = np.zeros(len(chunks), dtype=bool)
         for _, sums in checks:
@@ -679,7 +722,7 @@ def _sum_replicas(
         for replicas in replica_counts:
             if (total := totals.get((replicas, k % replicas))) is None:
                 raise _Unverified(
-                    "a replica was not checksummed",
+                    "replica_missing",
                     f"replica {k % replicas} of {replicas}",
                 )
             check += total
