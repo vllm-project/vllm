@@ -119,6 +119,15 @@ void moe_w4a8_decode_rdna3(
     const torch::stable::Tensor& w2, const torch::stable::Tensor& w2_scale,
     const std::optional<torch::stable::Tensor>& w2_zp);
 
+void moe_w4_gemm_cdna(torch::stable::Tensor a, torch::stable::Tensor c,
+                      torch::stable::Tensor wd, torch::stable::Tensor sz,
+                      torch::stable::Tensor topk_weights,
+                      torch::stable::Tensor sorted_token_ids,
+                      torch::stable::Tensor expert_ids,
+                      torch::stable::Tensor num_tokens_post_padded,
+                      int64_t a_div, int64_t output_topk, int64_t block_size_m,
+                      bool act);
+
 // RDNA decode and prefill attention: the fields of every build of the current
 // GPU's family (none on other GPUs), and a launch of one build by its index.
 std::vector<int64_t> rdna_decode_configs();
