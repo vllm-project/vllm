@@ -363,12 +363,19 @@ class Base(
 
         Both come from a single throwaway model, since building one is not cheap.
         """
-        with torch.device("meta"):
-            model: PreTrainedModel = AutoModel.from_config(**self._from_config_kwargs)
-        model_classes = PreTrainedModelClasses(
-            decoder=type(model.get_decoder()),
-            encoders=self._find_encoder_classes(model),
-        )
+        try:
+            with torch.device("meta"):
+                model: PreTrainedModel = AutoModel.from_config(
+                    **self._from_config_kwargs
+                )
+            model_classes = PreTrainedModelClasses(
+                decoder=type(model.get_decoder()),
+                encoders=self._find_encoder_classes(model),
+            )
+        except AttributeError as e:
+            # `nn.Module.__getattr__` would report an AttributeError raised here as
+            # this property being missing, hiding the error from the model's code
+            raise RuntimeError(f"Failed to build the Transformers model: {e}") from e
         del model
 
         logger.debug("Identified model classes as: %s", model_classes)

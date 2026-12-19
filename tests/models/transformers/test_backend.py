@@ -879,6 +879,25 @@ def test_marking_skipped_without_tokenizer():
     assert not isinstance(vision_tower, StageMissingLayer)
 
 
+def test_attribute_error_from_model_code_is_not_hidden(monkeypatch):
+    """An AttributeError while building the model (e.g. remote code reading a config
+    field that no longer exists) is reported, not turned by `nn.Module.__getattr__`
+    into "no attribute '_pre_trained_model_classes'"."""
+
+    def from_config(**kwargs):
+        raise AttributeError("'OuroConfig' object has no attribute 'pad_token_id'")
+
+    monkeypatch.setattr(
+        "vllm.model_executor.models.transformers.base.AutoModel.from_config",
+        from_config,
+    )
+    stub = MarkingStub()
+    stub.config = None
+    stub.model_config = SimpleNamespace(dtype=torch.float32, trust_remote_code=True)
+    with pytest.raises(RuntimeError, match="no attribute 'pad_token_id'"):
+        _ = stub._pre_trained_model_classes
+
+
 def test_missing_encoders_are_skipped():
     """Gemma 4 31B has no audio tower, so `get_encoder` returns `None` for audio."""
 
