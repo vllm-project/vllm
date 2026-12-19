@@ -154,7 +154,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.gpu.spec_decode.mtp.config import MTPSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.multi_module_mtp.config import (
@@ -9834,6 +9834,114 @@ def _sparse_mamba_runner_output(request, completed_stores=()):
     if request.num_computed_tokens < request.num_tokens:
         result.sampled_token_ids = [[]]
     return result
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("scheduler_block_size", [16, 32])
+@pytest.mark.parametrize("abort_before_handoff", [False, True])
+def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
+    scheduler_block_size, abort_before_handoff
+):
+    block_size = 16
+    config = create_vllm_config(
+        block_size=block_size,
+        max_num_batched_tokens=160,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 20,
+            "offload_prompt_only": False,
+        },
+    )
+    config.scheduler_config.async_scheduling = True
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    config.cache_config.prefix_cache_retention_interval = None
+    set_mtp_config(config, num_lookahead=3)
+    assert config.num_hash_lookahead_tokens == 3
+    caches = make_kv_cache_config(
+        block_size=block_size, mamba_enabled=True, enable_prefix_caching=True
+    )
+    caches.kv_cache_groups[0] = make_kv_cache_group(
+        ["attention"],
+        AttentionSpec(
+            block_size=scheduler_block_size,
+            num_kv_heads=4,
+            head_size=16,
+            dtype=torch.float16,
+        ),
+    )
+    caches.prefix_cache_retention_interval = None
+    caches.cache_hit_alignment_tokens = scheduler_block_size
+    init_none_hash(sha256)
+    engine = create_scheduler(
+        config,
+        kv_cache_config=caches,
+        hash_block_size=block_size,
+        scheduler_block_size=scheduler_block_size,
+    )
+    req = Request(
+        "lookahead",
+        list(range(52)),
+        SamplingParams(max_tokens=100),
+        None,
+        block_hasher=get_request_block_hasher(block_size, sha256, 3),
+    )
+
+    def step(sampled: list[int] | None = None) -> OffloadingConnectorMetadata:
+        output = engine.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        result = _sparse_mamba_runner_output(req, meta.store_jobs)
+        if sampled is not None:
+            assert len(output.scheduled_spec_decode_tokens[req.request_id]) == 2
+            result.sampled_token_ids = [sampled]
+        engine.update_from_output(output, result)
+        return meta
+
+    def boundary_block_id() -> int:
+        return engine.kv_cache_manager.get_block_ids(req.request_id)[1][5]
+
+    engine.add_request(req)
+    try:
+        for _ in range(64):
+            step()
+            if req.num_tokens == 96:
+                break
+        assert req.num_tokens == 96
+        engine.update_draft_token_ids(DraftTokenIds([req.request_id], [[96, 97]]))
+        step([96, 98])  # Accept one draft; reject the other and sample correction.
+        assert req.num_computed_tokens == 97
+        assert req.num_tokens == 98 and len(req.block_hashes) == 5
+        source_id = boundary_block_id()
+        assert source_id != 0
+        step()  # Token 99 is sampled, making the 96-token hash available.
+        assert req.num_tokens == 99 and len(req.block_hashes) == 6
+        source_at_registration = boundary_block_id()
+        connector = engine.connector
+        assert isinstance(connector, OffloadingConnector)
+        key = make_offload_key(req.block_hashes[5], 1)
+        ctx = ReqContext(req_id=req.request_id)
+        if abort_before_handoff:
+            engine.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+            cleanup = engine.schedule()
+            _report_jobs(engine, cleanup, set(cleanup.kv_connector_metadata.store_jobs))
+            assert connector.scheduler.manager.lookup(key, ctx) is LookupResult.MISS
+            assert not engine.has_requests()
+            assert engine.reset_prefix_cache(reset_connector=True)
+        else:
+            meta = step()  # Consume the hand-off and report its store complete.
+            assert not req.is_finished()
+            assert connector.scheduler.manager.lookup(key, ctx) is LookupResult.HIT
+            assert source_at_registration == source_id
+            assert any(
+                isinstance(job.src_spec, GPULoadStoreSpec)
+                and source_id in job.src_spec.block_ids
+                for job in meta.store_jobs.values()
+            )
+            step()
+            assert boundary_block_id() == 0  # Normal retirement resumes.
+    finally:
+        engine.shutdown()
 
 
 def _finish_sparse_mamba_producer(engine, max_offload_tokens=None, max_tokens=56):

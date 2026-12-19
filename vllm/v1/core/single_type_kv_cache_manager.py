@@ -2115,6 +2115,18 @@ class MambaManager(SingleTypeKVCacheManager):
                 vllm_config.cache_config.prefix_cache_retention_interval == 0
                 and attn_block_size * dcp_size > block_size
             )
+            lookahead = vllm_config.num_hash_lookahead_tokens
+            if (
+                vllm_config.cache_config.prefix_cache_retention_interval is None
+                and lookahead > 1
+            ):
+                # Retirement can lag for missing hashes and for confirmed
+                # decode outputs not yet drained by the next schedule.
+                decode_hold += cdiv(lookahead, block_size) + cdiv(
+                    vllm_config.max_concurrent_batches
+                    * vllm_config.uniform_decode_query_len,
+                    block_size,
+                )
             return (
                 2
                 + decode_hold
@@ -2166,6 +2178,12 @@ class MambaManager(SingleTypeKVCacheManager):
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval == 0
         )
+        self._keep_dense_decode_handoffs = (
+            self.enable_caching
+            and self.retention_interval is None
+            and self.block_pool.num_hash_lookahead_tokens > 1
+        )
+        self._first_pending_decode_boundary: dict[str, int] = {}
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
             # Mapping from request ID to the index of the block
@@ -2363,6 +2381,20 @@ class MambaManager(SingleTypeKVCacheManager):
         processed_computed_tokens: int,
         num_prompt_tokens: int | None = None,
     ) -> None:
+        if self._keep_dense_decode_handoffs and num_prompt_tokens is not None:
+            # Decode may retire a state before its lookahead hash exists.
+            # Keep its table entry until caching and the boundary hand-off.
+            published_tokens = (
+                self.num_cached_block.get(request_id, 0) * self.block_size
+            )
+            previous_boundary = max(num_prompt_tokens, published_tokens)
+            retire_limit = (
+                previous_boundary // self.scheduler_block_size + 1
+            ) * self.scheduler_block_size
+            pending_boundary = self._first_pending_decode_boundary.get(request_id)
+            if pending_boundary is not None:
+                retire_limit = min(retire_limit, pending_boundary)
+            processed_computed_tokens = min(processed_computed_tokens, retire_limit)
         if self.keep_decode_resume_state and num_prompt_tokens is not None:
             resume_idx = self._decode_resume_block_idx(
                 request_id, processed_computed_tokens, num_prompt_tokens
@@ -2789,6 +2821,7 @@ class MambaManager(SingleTypeKVCacheManager):
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
+            self._first_pending_decode_boundary.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
             # the pool now, so drop its not-yet-offered hand-offs rather than
@@ -2822,6 +2855,12 @@ class MambaManager(SingleTypeKVCacheManager):
             (request_id, self.kv_cache_group_id, block, block.block_hash_num_tokens)
         )
 
+    def take_pending_boundary_state_offloads(
+        self,
+    ) -> list[tuple[str, int, KVCacheBlock, int]]:
+        self._first_pending_decode_boundary.clear()
+        return super().take_pending_boundary_state_offloads()
+
     def cache_blocks(
         self,
         request: Request,
@@ -2851,6 +2890,15 @@ class MambaManager(SingleTypeKVCacheManager):
                     if block.is_null or block.block_hash is None:
                         continue
                     self._record_cached_boundary(request.request_id, block)
+                    if self._keep_dense_decode_handoffs:
+                        boundary = (idx + 1) * self.block_size
+                        if (
+                            boundary > request.num_prompt_tokens
+                            and boundary % self.scheduler_block_size == 0
+                        ):
+                            self._first_pending_decode_boundary.setdefault(
+                                request.request_id, boundary
+                            )
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
