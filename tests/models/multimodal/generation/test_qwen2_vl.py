@@ -3,7 +3,6 @@
 
 from typing import Any, TypedDict
 
-import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
@@ -286,13 +285,12 @@ def run_embedding_input_test(
     tensor_parallel_size: int,
     distributed_executor_backend: str | None = None,
     encoder_cudagraph: bool = False,
-    original_input_replays: bool = True,
 ):
     """Inference result should be the same between
     original image/video input and image/video embeddings input.
 
     With `encoder_cudagraph`, the original input replays the encoder CUDA graph
-    if `original_input_replays`, and the embeddings input does not.
+    and the embeddings input does not.
     """
     from transformers import AutoProcessor
 
@@ -334,8 +332,7 @@ def run_embedding_input_test(
 
         if encoder_cudagraph:
             hits_after_original_input = graph_hits()
-            replayed = hits_after_original_input > hits_at_start
-            assert replayed == original_input_replays
+            assert hits_after_original_input > hits_at_start
 
         outputs_per_case_for_embeddings_input = [
             vllm_model.generate_greedy_logprobs(
@@ -514,32 +511,4 @@ def test_qwen2_vl_embeddings_input_with_encoder_cudagraph(
         mm_limit=1,
         tensor_parallel_size=1,
         encoder_cudagraph=True,
-    )
-
-
-@pytest.mark.core_model
-@pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
-)
-@pytest.mark.parametrize("model", models)
-def test_qwen2_vl_float_image_with_encoder_cudagraph(
-    vllm_runner,
-    image_assets,
-    model,
-) -> None:
-    """Float pixels don't fit the uint8 encoder CUDA graph buffer, so they run
-    eagerly."""
-    image = rescale_image_size(image_assets[0].pil_image, 0.5)
-
-    run_embedding_input_test(
-        vllm_runner,
-        [([IMAGE_PROMPTS[0]], [np.asarray(image, dtype=np.float32)], [])],
-        model,
-        dtype=target_dtype,
-        max_tokens=128,
-        num_logprobs=10,
-        mm_limit=1,
-        tensor_parallel_size=1,
-        encoder_cudagraph=True,
-        original_input_replays=False,
     )

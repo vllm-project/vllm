@@ -298,7 +298,9 @@ print("caption:", caption_out)
 You can pass a list of NumPy arrays directly to the `'video'` field of the multi-modal dictionary
 instead of using multi-image input.
 
-Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL:
+Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown in this example using Qwen2.5-VL.
+When `mm_device_do_normalize` is enabled (the default for models that support it), the arrays and tensors must be `uint8`.
+`qwen_vl_utils` returns `float32` frames, so the example turns it off:
 
 ??? code
 
@@ -314,6 +316,7 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         model=model_path,
         enforce_eager=True,
         limit_mm_per_prompt={"video": 1},
+        mm_device_do_normalize=False,
     )
 
     sampling_params = SamplingParams(max_tokens=1024)
@@ -345,7 +348,9 @@ Instead of NumPy arrays, you can also pass `'torch.Tensor'` instances, as shown 
         add_generation_prompt=True,
     )
 
-    image_inputs, video_inputs = process_vision_info(messages)
+    image_inputs, video_inputs = process_vision_info(
+        messages, return_video_metadata=True
+    )
     mm_data = {}
     if video_inputs is not None:
         mm_data["video"] = video_inputs
