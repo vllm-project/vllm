@@ -15,12 +15,6 @@ from vllm.tracing.utils import TRACE_HEADERS, LoadingSpanAttributes
 try:
     from opentelemetry import trace
     from opentelemetry.context.context import Context
-    from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
-        OTLPSpanExporter as OTLPGrpcExporter,
-    )
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-        OTLPSpanExporter as OTLPHttpExporter,
-    )
     from opentelemetry.propagate import inject
     from opentelemetry.sdk.environment_variables import (
         OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,
@@ -91,8 +85,16 @@ def init_otel_tracer(
 def get_span_exporter(endpoint):
     protocol = os.environ.get(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "grpc")
     if protocol == "grpc":
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
+            OTLPSpanExporter as OTLPGrpcExporter,
+        )
+
         exporter = OTLPGrpcExporter(endpoint=endpoint, insecure=True)
     elif protocol == "http/protobuf":
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter as OTLPHttpExporter,
+        )
+
         exporter = OTLPHttpExporter(endpoint=endpoint)
     else:
         raise ValueError(f"Unsupported OTLP protocol '{protocol}' is configured")

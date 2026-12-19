@@ -43,3 +43,10 @@ assert _FUSION_PASS not in sys.modules, (
     "PassConfig.flashinfer_max_size() imported the allreduce fusion pass "
     "module, which initializes CUDA as an import side effect"
 )
+
+# The OTLP exporters (and grpc) are only needed once a tracer is initialized.
+import vllm.tracing  # noqa
+
+assert not any(m.startswith("opentelemetry.exporter") for m in sys.modules), (
+    "importing vllm.tracing imported the OTLP exporters"
+)
