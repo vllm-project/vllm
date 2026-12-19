@@ -778,6 +778,9 @@ def test_decode_metadata_update_needs_draft_decode_steps(
     update (and its fallback log) does not apply even on a capable backend."""
     speculator = object.__new__(_TestSpeculator)
     speculator.num_speculative_steps = num_speculative_steps
+    speculator.speculative_config = SimpleNamespace(
+        resolved_drafter_num_speculative_tokens=num_speculative_steps
+    )
     speculator.attn_groups = [
         [
             SimpleNamespace(  # type: ignore[list-item]  # stand-in group

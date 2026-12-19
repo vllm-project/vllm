@@ -96,6 +96,7 @@ from vllm.v1.metrics.stats import (
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output.grammar_drafter import GrammarDrafter
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
@@ -381,6 +382,34 @@ class Scheduler(SchedulerInterface):
                 speculative_config.num_speculative_tokens_per_batch_size,
                 vllm_max_batch_size=self.scheduler_config.max_num_seqs,
                 vllm_num_speculative_tokens=self.num_spec_tokens,
+            )
+        self.grammar_drafter: GrammarDrafter | None = None
+        self.drafter_num_spec_tokens = self.num_spec_tokens
+        if (
+            speculative_config is not None
+            and speculative_config.use_grammar_drafter
+            and self.num_spec_tokens > 0
+        ):
+            if self.scheduler_config.async_scheduling:
+                raise ValueError(
+                    "speculative_config.grammar_drafter_mode requires "
+                    "async_scheduling=False."
+                )
+            self.grammar_drafter = GrammarDrafter(
+                num_speculative_tokens=self.num_spec_tokens,
+                fast=speculative_config.grammar_drafter_mode == "fast",
+                structured_output_manager=self.structured_output_manager,
+            )
+            self.drafter_num_spec_tokens = min(
+                self.num_spec_tokens,
+                speculative_config.resolved_drafter_num_speculative_tokens,
+            )
+            logger.info(
+                "Grammar-as-a-Drafter enabled: mode=%s, row_width=%d, "
+                "drafter_num_speculative_tokens=%d.",
+                speculative_config.grammar_drafter_mode,
+                self.num_spec_tokens,
+                self.drafter_num_spec_tokens,
             )
 
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
@@ -1976,6 +2005,8 @@ class Scheduler(SchedulerInterface):
             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
                 len(num_scheduled_tokens)
             ]
+        elif self.grammar_drafter is not None:
+            num_spec_tokens_to_schedule = self.drafter_num_spec_tokens
 
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
@@ -2657,6 +2688,16 @@ class Scheduler(SchedulerInterface):
             structured_output_request_ids,
             scheduler_output.scheduled_spec_decode_tokens,
         )
+        if (
+            self.grammar_drafter is not None
+            and self.grammar_drafter.fast
+            and bitmask is not None
+        ):
+            self.grammar_drafter.force_grammar_slots(
+                bitmask,
+                structured_output_request_ids,
+                scheduler_output.scheduled_spec_decode_tokens,
+            )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
     def update_from_output(
@@ -3431,6 +3472,9 @@ class Scheduler(SchedulerInterface):
             self.ec_connector.update_state_after_free(request, input_id)
 
     def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
+        grammar_drafter = self.grammar_drafter
+        if grammar_drafter is not None:
+            grammar_drafter.begin_round()
         for req_id, spec_token_ids in zip(
             draft_token_ids.req_ids,
             draft_token_ids.draft_token_ids,
@@ -3445,6 +3489,11 @@ class Scheduler(SchedulerInterface):
                 if request.spec_token_ids:
                     request.spec_token_ids = []
                 continue
+
+            if grammar_drafter is not None and request.use_structured_output:
+                request.spec_token_ids = spec_token_ids
+                if grammar_drafter.plan(request):
+                    continue
 
             # Add newly generated spec token ids to the request.
             request.spec_token_ids = self.structured_output_manager.trim_spec_tokens(

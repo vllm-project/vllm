@@ -115,10 +115,16 @@ class SpeculatorCudaGraphManager(CudaGraphManager):
                 self.decode_query_len == 1
                 and self.vllm_config.num_spec_tokens_for_verification > 0
             ):
+                spec_config = self.vllm_config.speculative_config
+                default_num_spec_steps = (
+                    spec_config.resolved_drafter_num_speculative_tokens
+                    if spec_config is not None
+                    else self.vllm_config.num_speculative_tokens
+                )
                 forward_kwargs["num_speculative_steps"] = (
                     desc.num_speculative_tokens
                     if isinstance(desc, SpeculatorBatchDescriptor)
-                    else self.vllm_config.num_speculative_tokens
+                    else default_num_spec_steps
                 )
             return lambda cg_mode: forward_fn(
                 num_reqs,
