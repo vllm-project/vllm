@@ -151,7 +151,7 @@ class PoolingMetadata:
                 device="cpu",
             )
             torch.cumsum(num_scheduled_tokens_cpu, dim=0, out=cumsum[1:])
-            cumsum = cumsum.to(device, non_blocking=True)
+            cumsum = cumsum.to(device, non_blocking=PIN_MEMORY)
         else:
             if query_start_loc_gpu.shape[0] != n_seq + 1:
                 raise ValueError(
