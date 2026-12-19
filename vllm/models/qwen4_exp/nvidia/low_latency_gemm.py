@@ -24,6 +24,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 QWEN4_EXP_SM103_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
@@ -745,8 +746,13 @@ QWEN4_EXP_SM121_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
 
 QWEN4_EXP_SM120_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
     # --- TP=1 shapes on SM120 (RTX PRO 6000 Blackwell) ---
+    # Shared-expert scalar gate (dispatches M <= 8 to _qwen4_dot_n1_k2048_kernel).
+    (1, 2048): {},
+    # Final HyperConnection mixer down projection (dispatches M <= 64 to BN=32 TC Triton).
+    (256, 8192): {},
     # GDN fused B/A projection (avoids SM80 cutlass_80_wmma grid=[4,1,1] fallback).
     (64, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=4, vector_width=4, static_k=2048),
         2: SkinnyGemmConfig(2, 64, 1, k_unroll=4, vector_width=4, static_k=2048),
         3: SkinnyGemmConfig(3, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
         4: SkinnyGemmConfig(4, 128, 2, k_unroll=2, vector_width=4, static_k=2048),
@@ -757,6 +763,7 @@ QWEN4_EXP_SM120_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] =
     },
     # MoE router gate (avoids SM80 cutlass_80_wmma grid=[8,2,1] critical-path stall).
     (256, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
         2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
         3: SkinnyGemmConfig(3, 64, 4, k_unroll=2, vector_width=4, static_k=2048),
         4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4, static_k=2048),
@@ -1096,23 +1103,225 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
     pass
 
 
+@triton.jit
+def _qwen4_dot_n1_k2048_kernel(
+    X,
+    W,
+    Y,
+    stride_xm,
+    BLOCK_K: tl.constexpr,
+):
+    m = tl.program_id(0)
+    offs_k = tl.arange(0, BLOCK_K)
+    x = tl.load(X + m.to(tl.int64) * stride_xm + offs_k).to(tl.float32)
+    w = tl.load(W + offs_k).to(tl.float32)
+    acc = tl.sum(x * w, axis=0)
+    tl.store(Y + m, acc.to(Y.dtype.element_ty))
+
+
+@triton.jit(do_not_specialize=["M"])
+def _qwen4_tc_gemm_nosplit_kernel(
+    X,
+    W,
+    Y,
+    M,
+    stride_xm,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+    row_mask = rows < M
+
+    x_ptrs = X + rows[:, None].to(tl.int64) * stride_xm + offs_k[None, :]
+    w_ptrs = W + cols[None, :].to(tl.int64) * K + offs_k[:, None]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in range(0, K, BK):
+        w = tl.load(w_ptrs)
+        x = tl.load(x_ptrs, mask=row_mask[:, None], other=0.0)
+        acc = tl.dot(x, w, acc)
+        x_ptrs += BK
+        w_ptrs += BK
+    tl.store(
+        Y + rows[:, None].to(tl.int64) * N + cols[None, :],
+        acc.to(Y.dtype.element_ty),
+        mask=row_mask[:, None],
+    )
+
+
+@triton.jit(do_not_specialize=["M"])
+def _qwen4_tc_gemm_splitk_partial_kernel(
+    X,
+    W,
+    P,
+    M,
+    stride_xm,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    K_PER_SPLIT: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    s = tl.program_id(1)
+    rows = tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    k_start = s * K_PER_SPLIT
+    offs_k = k_start + tl.arange(0, BK)
+    row_mask = rows < M
+
+    x_ptrs = X + rows[:, None].to(tl.int64) * stride_xm + offs_k[None, :]
+    w_ptrs = W + cols[None, :].to(tl.int64) * K + offs_k[:, None]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in range(0, K_PER_SPLIT, BK):
+        w = tl.load(w_ptrs)
+        x = tl.load(x_ptrs, mask=row_mask[:, None], other=0.0)
+        acc = tl.dot(x, w, acc)
+        x_ptrs += BK
+        w_ptrs += BK
+    p_ptrs = (
+        P
+        + (s.to(tl.int64) * tl.full((), M, tl.int64) + rows[:, None].to(tl.int64)) * N
+        + cols[None, :]
+    )
+    tl.store(p_ptrs, acc, mask=row_mask[:, None])
+
+
+@triton.jit(do_not_specialize=["M"])
+def _qwen4_tc_gemm_splitk_reduce_kernel(
+    P,
+    Y,
+    M,
+    N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    m = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    base = m.to(tl.int64) * N + cols
+    step = tl.full((), M, tl.int64) * N
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(P + base + s * step)
+    tl.store(Y + base, acc.to(Y.dtype.element_ty))
+
+
+# Heavy-bandwidth SM120 BF16 shapes for M <= 64 where CuteSkinnyGemm has no plan,
+# standardized on BN=32 (0 spills, 24 KiB SMEM); discrete router/decay gates
+# (256, 2048) and (64, 2048) stay on unsplit cuBLAS above their CuteSkinnyGemm M.
+_TRITON_SM120_SHAPES: dict[tuple[int, int], tuple[int, int, int, int]] = {
+    (2048, 4096): (32, 2, 32, 2),
+    (2048, 2048): (32, 1, 32, 1),
+    (256, 8192): (32, 2, 32, 2),
+    (1024, 2048): (32, 1, 32, 1),
+}
+
+
+def _triton_gemm_ok(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        HAS_TRITON
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.dim() == 2
+        and x.stride(1) == 1
+        and x.stride(0) % 8 == 0
+        and _is_packed_row_major(weight)
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_cuda
+        and weight.is_cuda
+        and x.device == weight.device
+        and x.shape[1] == weight.shape[1]
+    )
+
+
 @functools.cache
 def _zero_bias(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     return torch.zeros(n, dtype=dtype, device=device)
 
 
 def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
-    plan = plans.get((weight.shape[0], weight.shape[1]))
-    config = None if plan is None else plan.get(x.shape[0])
+    m = x.shape[0]
+    n, k = weight.shape[0], weight.shape[1]
+    cap = current_platform.get_device_capability()
+    if cap == (12, 0) and n == 1 and k == 2048 and 1 <= m <= 8 and _triton_gemm_ok(x, weight):
+        out = x.new_empty((m, 1))
+        _qwen4_dot_n1_k2048_kernel[(m,)](
+            x,
+            weight,
+            out,
+            x.stride(0),
+            BLOCK_K=2048,
+            num_warps=8,
+            num_stages=1,
+        )
+        return out
+
+    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(cap, {})
+    plan = plans.get((n, k))
+    config = None if plan is None else plan.get(m)
     if (
         config is not None
         and _runtime_ok(x, weight, config)
         and shape_dynamic_skinny_gemm.is_available()
     ):
         return shape_dynamic_skinny_gemm(x, weight, config)
+
+    tc_spec = _TRITON_SM120_SHAPES.get((n, k)) if cap == (12, 0) else None
+    if tc_spec is not None and 1 <= m <= 64 and _triton_gemm_ok(x, weight):
+        bm = 16 if m <= 16 else (32 if m <= 32 else 64)
+        bn, split_k = (tc_spec[0], tc_spec[1]) if m <= 32 else (tc_spec[2], tc_spec[3])
+        out = x.new_empty((m, n))
+        if split_k == 1:
+            _qwen4_tc_gemm_nosplit_kernel[(n // bn, 1)](
+                x,
+                weight,
+                out,
+                m,
+                x.stride(0),
+                N=n,
+                K=k,
+                BM=bm,
+                BN=bn,
+                BK=128,
+                num_warps=4,
+                num_stages=3,
+            )
+            return out
+        partials = torch.empty((split_k, m, n), dtype=torch.float32, device=x.device)
+        _qwen4_tc_gemm_splitk_partial_kernel[(n // bn, split_k)](
+            x,
+            weight,
+            partials,
+            m,
+            x.stride(0),
+            N=n,
+            K=k,
+            BM=bm,
+            BN=bn,
+            BK=128,
+            K_PER_SPLIT=k // split_k,
+            num_warps=4,
+            num_stages=3,
+        )
+        red_bn = 64 if n % 64 == 0 else n
+        _qwen4_tc_gemm_splitk_reduce_kernel[(m, n // red_bn)](
+            partials,
+            out,
+            m,
+            N=n,
+            SPLIT_K=split_k,
+            BLOCK_N=red_bn,
+            num_warps=2,
+            num_stages=1,
+        )
+        return out
     # SM120 BF16 TP1 lm_head: at M=17..31 cuBLAS picks an nvjet kernel that takes
     # ~2 ms vs ~0.7 ms (still in cuBLAS 13.10). A 1-D bias routes F.linear through
     # cuBLASLt, which is faster up to M=127 and 3-7% slower from M=128 (cuBLAS 13.4).
