@@ -39,6 +39,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     SupportsHMA,
+    SupportsKVHandoffChecksum,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     KVConnectorPromMetrics,
@@ -1675,12 +1676,19 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
 
-class MooncakeConnector(MooncakeBaseConnector):
+class MooncakeConnector(MooncakeBaseConnector, SupportsKVHandoffChecksum):
     """Push-based (WRITE) Mooncake KV transfer connector.
 
     A decoder asks the prefiller for its blocks and the prefiller writes them
     into the decoder's registered KV cache.
     """
+
+    @classmethod
+    def validate_checksum_config(cls, kv_transfer_config: KVTransferConfig) -> None:
+        if _use_layerwise(kv_transfer_config):
+            raise ValueError(
+                "MooncakeConnector layerwise mode does not support enable_kv_checksum"
+            )
 
     def __init__(
         self,

@@ -9,14 +9,14 @@ import copy
 from collections.abc import Iterable
 from dataclasses import replace
 from itertools import product
-from types import SimpleNamespace
+from typing import Any
 
 import msgspec
 import numpy as np
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum import checksum
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
@@ -46,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -248,20 +249,41 @@ def _recv(worker: KVChecksumWorker, blocks=BLOCKS):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("platform_supported", [False, True])
-def test_unsupported_setups_fail_validation(monkeypatch, platform_supported):
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_unsupported_setups_fail_validation(monkeypatch, platform_supported, depth):
     """Enabling KV checksums where they cannot run fails startup rather than
     silently leaving loads unverified."""
     monkeypatch.setattr(
         checksum, "kv_checksum_platform_supported", lambda: platform_supported
     )
-    config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(enable_kv_checksum=True)
-    )
+    connector: dict[str, Any] = {
+        "kv_connector": "NixlConnector",
+        "kv_role": "kv_consumer",
+        "enable_kv_checksum": True,
+    }
+    for _ in range(depth):
+        connector = {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_consumer",
+            "kv_connector_extra_config": {"connectors": [connector]},
+        }
+    config = KVTransferConfig(**connector)
     if platform_supported:
-        VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
+        VllmConfig(kv_transfer_config=config)
     else:
         with pytest.raises(ValueError, match="need Triton"):
-            VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
+            VllmConfig(kv_transfer_config=config)
+
+
+@pytest.mark.cpu_test
+def test_kv_checksum_validates_derived_offload_connector():
+    with pytest.raises(
+        NotImplementedError, match="Offload.*Connector.*enable_kv_checksum"
+    ):
+        VllmConfig(
+            cache_config=CacheConfig(kv_offloading_size=1),
+            kv_transfer_config=KVTransferConfig(enable_kv_checksum=True),
+        )
 
 
 @pytest.mark.cpu_test
@@ -442,6 +464,29 @@ def test_gqa_replicas_are_checked_per_replica():
             received[replica].values[:, 0] + received[replica + 2].values[:, 0],
             expected,
         )
+
+
+@_NEEDS_TRITON
+def test_replicas_save_the_same_block_checksums():
+    """Ranks that replicate a head save the same checksum for a block, so a
+    store can keep one copy that every replica checks its load against."""
+    logical = _logical_kv(heads=2)
+    saved = []
+    for rank in range(4):
+        worker = _worker(
+            _config(_group(_spec(1))),
+            {_name(0): _cache(logical[:, rank // 2 : rank // 2 + 1])},
+            tp_rank=rank,
+            tp_size=4,
+            uniform_kv_heads=2,
+        )
+        checksums = worker.init_block_checksums()
+        worker.save_block_checksums([(0, 0, [3, 1], [b"block0hash", b"block1hash"])])
+        saved.append(checksums.cpu())
+
+    assert torch.equal(saved[0], saved[1])
+    assert torch.equal(saved[2], saved[3])
+    assert not torch.equal(saved[0], saved[2])
 
 
 def _mla_spec(declared: bool = True) -> MLAAttentionSpec:
@@ -868,6 +913,25 @@ def test_unsupported_groups_are_skipped(make_group, make_caches, worker_kwargs):
     np.testing.assert_array_equal(checksums[1].values[:, 0], _reference({9: _LOGICAL}))
 
 
+@pytest.mark.cpu_test
+def test_store_rejects_unsupported_prefix_group():
+    group = _group(_spec(2, num_head_slots=2))
+    worker = _worker(_config(group), {_name(0): _LOGICAL.view(torch.bfloat16)})
+    with pytest.raises(ValueError, match="KV cache group 0"):
+        worker.init_block_checksums()
+
+
+@pytest.mark.cpu_test
+def test_store_allows_groups_without_local_target_layers():
+    packed = _spec(2, num_head_slots=2)
+    ring = _group(packed, manager_config=CircularBufferManager.config())
+    draft = _group(packed, _name(1))
+    other_stage = _group(packed, _name(2)).for_layers(())
+    caches = {_name(i): _LOGICAL.view(torch.bfloat16) for i in range(2)}
+    worker = _worker(_config(ring, draft, other_stage), caches, draft_layers={_name(1)})
+    assert worker.init_block_checksums().shape == (NUM_BLOCKS,)
+
+
 @_NEEDS_TRITON
 def test_recv_checksummed_only_when_its_load_finishes():
     """A request to receive is checksummed in the step its load finishes, not
@@ -884,6 +948,26 @@ def test_recv_checksummed_only_when_its_load_finishes():
 
     worker.bind(None)
     assert worker.post_forward(_results("b", "c"), set()) is None
+
+
+@_NEEDS_TRITON
+def test_delayed_store_load_and_pd_load_in_one_step():
+    """The same group can have store tags and P/D replica columns in one step."""
+    worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(_LOGICAL)})
+    worker.init_block_checksums()
+    worker.save_block_checksums([(0, 1, [1], [b"abcdefgh"])])
+    stored = KVChecksumBlocks(num_tokens=32, groups={0: (1, [1])}, offloaded=True)
+    worker.bind(KVChecksumScheduled(reqs_to_recv={"store": stored}))
+    assert worker.post_forward(_results(), set()) is None
+
+    worker.bind(KVChecksumScheduled(reqs_to_recv={"pd": BLOCKS}))
+    record = _finish(worker.post_forward(_results("pd", "store"), set()))
+    tag = int.from_bytes(b"abcdefgh", "little") ^ record.fingerprints[0]
+    np.testing.assert_array_equal(record.checksums["store"][0].values, [tag])
+    np.testing.assert_array_equal(
+        record.checksums["pd"][0].values[:, 0], _reference({0: _LOGICAL})
+    )
+    assert worker.post_forward(_results("store"), set()) is None
 
 
 @_NEEDS_TRITON
