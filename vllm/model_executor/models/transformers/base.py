@@ -285,8 +285,10 @@ class Base(
         # Later pipeline ranks pass their received hidden states to the first layer
         self._intermediate_hidden_states: torch.Tensor | None = None
         self._copy_intermediate_hidden_states = False
+        hidden_size = self.text_config.hidden_size
+        hc_mult = getattr(self.text_config, "hc_mult", None)
+        hidden_shape = (hidden_size,) if hc_mult is None else (hc_mult, hidden_size)
         if not self.pp_group.is_first_rank and (layers := self._decoder_layers):
-            hidden_size = self.text_config.hidden_size
             # Run eagerly, compiling here would trace the probe
             with set_forward_context(None, vllm_config, skip_compiled=True):
                 mutates = decoder_mutates_inputs_embeds(
@@ -300,7 +302,7 @@ class Base(
                 # Piecewise CUDA graphs require a stable address for the saved input
                 self.register_buffer(
                     "_intermediate_hidden_states_buffer",
-                    torch.zeros(1, max_tokens, hidden_size),
+                    torch.zeros(1, max_tokens, *hidden_shape),
                     persistent=False,
                 )
                 self._copy_intermediate_hidden_states = True
@@ -310,7 +312,7 @@ class Base(
 
         # Pipeline parallel intermediate tensors
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states"], self.text_config.hidden_size
+            ["hidden_states"], hidden_shape
         )
 
     def _patch_config(self):
@@ -1011,6 +1013,10 @@ class Base(
                 buffer = self._intermediate_hidden_states_buffer
                 buffer[:, : inputs_embeds.shape[1]].copy_(inputs_embeds)
             self._intermediate_hidden_states = inputs_embeds
+            if inputs_embeds.ndim == 4:
+                # The saved streams and their 3D view are separate graph inputs.
+                torch._dynamo.mark_dynamic(inputs_embeds, 1)
+                inputs_embeds = inputs_embeds[:, :, 0]
 
         # Add batch dimension before entering Transformers model
         if input_ids is not None and input_ids.ndim == 1:

@@ -481,6 +481,34 @@ def test_distributed(
     )
 
 
+class _MultiStreamDecoder(nn.Module):
+    """Expands its input to 4 streams before its layer, as mHC decoders do."""
+
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Identity()])
+
+    def forward(self, inputs_embeds, **kwargs):
+        return (self.layers[0](inputs_embeds.unsqueeze(2).expand(-1, -1, 4, -1)),)
+
+
+def test_later_pp_rank_receives_all_streams():
+    decoder = _MultiStreamDecoder()
+    stub = SimpleNamespace(
+        pp_group=SimpleNamespace(is_first_rank=False, is_last_rank=True),
+        model=decoder,
+        model_config=SimpleNamespace(uses_mrope=False),
+        _copy_intermediate_hidden_states=False,
+        _aux_hidden_states=[],
+    )
+    decoder.layers[0].register_forward_pre_hook(
+        partial(Base._inject_intermediate_hidden_states, stub), with_kwargs=True
+    )
+    streams = torch.randn(5, 4, 8)
+    output = Base.forward(stub, None, torch.arange(5), {"hidden_states": streams})
+    assert torch.equal(output, streams)
+
+
 @pytest.mark.parametrize(
     "model, quantization_kwargs",
     [
