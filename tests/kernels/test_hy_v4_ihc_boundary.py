@@ -2,6 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The CUDA iHC boundary must match the unfused post, pre and RMSNorm path."""
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -259,3 +263,55 @@ def test_layers_run_post_and_head_on_the_boundary(
     diff = (hidden.float() - ref.float()).abs()
     one_flip = (diff > 0).sum() <= 1 and (diff <= ref.float().abs() * 2.0**-7).all()
     assert diff.norm() / ref.float().norm() < 2e-4 or one_flip
+
+
+def test_boundary_batch_invariant():
+    """Under VLLM_BATCH_INVARIANT=1, hy_v4_ihc_boundary must produce bit-identical
+    outputs for the same tokens across small, medium, and large batch sizes."""
+    script = """
+import torch
+from vllm import _custom_ops as ops
+
+torch.manual_seed(42)
+hc, h, m_max = 4, 6144, 1025
+res = (torch.randn(m_max, hc, h, device="cuda") * 2).to(torch.bfloat16)
+xa = torch.randn(m_max, h, device="cuda").to(torch.bfloat16)
+post = torch.rand(m_max, hc, device="cuda") * 2
+weight = torch.randn(2 * hc, hc * h, device="cuda") * 6e-3
+scale = torch.tensor([0.5, 0.5], device="cuda")
+base = torch.randn(2 * hc, device="cuda") * 0.5
+nw = (1 + 0.1 * torch.randn(h, device="cuda")).to(torch.bfloat16)
+
+ref_r, ref_h, ref_p, _ = ops.hy_v4_ihc_boundary(
+    res[:1].contiguous(),
+    xa[:1].contiguous(),
+    post[:1].contiguous(),
+    weight,
+    scale,
+    base,
+    nw,
+    2.0,
+    1e-6,
+    1e-5,
+    1e-5,
+)
+for m in (16, 17, 128, 129, 513, 1025):
+    r, hid, p, _ = ops.hy_v4_ihc_boundary(
+        res[:m].contiguous(),
+        xa[:m].contiguous(),
+        post[:m].contiguous(),
+        weight,
+        scale,
+        base,
+        nw,
+        2.0,
+        1e-6,
+        1e-5,
+        1e-5,
+    )
+    assert torch.equal(r[:1], ref_r), f"residual mismatch at m={m}"
+    assert torch.equal(hid[:1], ref_h), f"hidden mismatch at m={m}"
+    assert torch.equal(p[:1], ref_p), f"post mismatch at m={m}"
+"""
+    env = {**os.environ, "VLLM_BATCH_INVARIANT": "1"}
+    subprocess.run([sys.executable, "-c", script], env=env, check=True)
