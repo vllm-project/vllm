@@ -2869,8 +2869,15 @@ class MambaManager(SingleTypeKVCacheManager):
         return idx
 
     def cache_retained_blocks(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state."""
+        """Refresh the prompt state of a request that finished normally, then
+        cache the held latest decode-crossed boundary state."""
         if self.keep_decode_resume_state:
+            if request.status in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_REPETITION,
+            ):
+                self._refresh_prompt_state(request)
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
                 request.request_id,
@@ -2904,6 +2911,27 @@ class MambaManager(SingleTypeKVCacheManager):
         self.cache_retained_blocks(request)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
+
+    def _refresh_prompt_state(self, request: Request) -> None:
+        """Move the request's prompt state to the evict-last end of the free
+        queue. It was freed when decode moved past it, so it looks old at the
+        finish, yet the next request resumes there when the output crossed no
+        block boundary or when the next prompt does not repeat the output.
+
+        Runs before the output state is recorded as the request's newest state
+        (the tip); a tip past the prompt is not a prompt state and is skipped.
+        Falls back to the state the request resumed from if it cached none.
+        """
+        rid = request.request_id
+        tip = self._req_tip.get(rid)
+        if tip is not None:
+            if tip[0] > request.num_prompt_tokens:
+                return
+            state = tip[1]
+        elif (state := self._req_hit.get(rid)) is None:
+            return
+        if cached := self.block_pool.get_cached_block(state, [self.kv_cache_group_id]):
+            self.block_pool.refresh_blocks(cached)
 
     def _record_tip(self, request_id: str, block: KVCacheBlock) -> None:
         if block.block_hash is None or block.block_hash_num_tokens is None:
