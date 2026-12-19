@@ -4327,9 +4327,21 @@ class TestTieringOffloadingManagerWithFsTier:
         manager.on_schedule_end(ctx)  # flush pending lookups to thread pool
         for tier in fs_tiers:
             pool = tier._pool
+            work_pool = pool._work_pool
             with pool._idle:
-                if pool._idle.wait_for(lambda: pool._inflight_jobs == 0, timeout=5):  # noqa: B023
-                    continue
+                preparation_idle = pool._idle.wait_for(
+                    lambda: pool._inflight_jobs == 0,  # noqa: B023
+                    timeout=5,
+                )
+
+            if preparation_idle:
+                with work_pool._idle:
+                    if work_pool._idle.wait_for(
+                        lambda: work_pool._inflight_jobs == 0,  # noqa: B023
+                        timeout=5,
+                    ):
+                        continue
+
             # Teardown must not join a worker that failed to finish.
             self.exit_on_failure = True
             pool.shutdown(wait=False)
@@ -4353,28 +4365,18 @@ class TestTieringOffloadingManagerWithFsTier:
     def _gate_fs_load_materialization(
         fs_tier, monkeypatch
     ) -> Generator[tuple[threading.Event, threading.Event]]:
-        """Hold back every task of the fs tier's next load job: each task
-        waits on the gate before running, so the job is in flight
-        (wait_idle() blocks on it) while load_task has not reached
-        materialize() yet. The second event is set once a worker has entered
-        a gated task. The gate opens on exit or when the first event is set."""
+        """Hold back load materialization"""
         load_gate = threading.Event()
         worker_entered = threading.Event()
-        real_enqueue_load = fs_tier._pool.enqueue_load
+        real_materialize = fs_tier._materialize_under_lock
 
-        def gated_enqueue_load(job_id, n_tasks, tasks):
-            def with_gate(task):
-                def run() -> None:
-                    worker_entered.set()
-                    load_gate.wait()
-                    task()
-
-                return run
-
-            real_enqueue_load(job_id, n_tasks, [with_gate(t) for t in tasks])
+        def gated_materialize(transfer_job):
+            worker_entered.set()
+            load_gate.wait()
+            return real_materialize(transfer_job)
 
         with monkeypatch.context() as patcher:
-            patcher.setattr(fs_tier._pool, "enqueue_load", gated_enqueue_load)
+            patcher.setattr(fs_tier, "_materialize_under_lock", gated_materialize)
             try:
                 yield load_gate, worker_entered
             finally:
