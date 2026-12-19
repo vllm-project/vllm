@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
@@ -497,6 +498,140 @@ def test_encoder_timing_stats_registry():
     assert stats["r1"]["num_encoder_calls"] == 2
     assert stats["r1"]["encoder_forward_secs"] >= 0
     assert runner.get_encoder_timing_stats() == {}
+
+
+class _LimitedCloneAllocator(TorchDispatchMode):
+    def __init__(self, successful_copies):
+        super().__init__()
+        self.successful_copies = successful_copies
+        self.attempts = 0
+        self.copy_refs = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten._foreach_clone.default:
+            tensors = args[0]
+            results = []
+            for t in tensors:
+                self.attempts += 1
+                if self.attempts > self.successful_copies:
+                    raise torch.OutOfMemoryError("Compaction allocation exhausted")
+                c = func([t])[0]
+                self.copy_refs.append(weakref.ref(c))
+                results.append(c)
+            return results
+        return func(*args, **(kwargs or {}))
+
+
+def test_encoder_connector_avoids_full_batch_copies_and_never_relocates():
+    """With EC connector active, full batches stay zero-copy and registered
+    entries (both local and externally inserted pool views) never move."""
+    cache = EncoderCache()
+    cache.allow_storage_relocation = False
+    outputs = list(torch.arange(16).reshape(2, 8).unbind(0))
+    with _LimitedCloneAllocator(0) as allocator:
+        cache.add_encoder_outputs(["local_a", "local_b"], outputs)
+    assert allocator.attempts == 0
+    assert cache.encoder_outputs["local_a"] is outputs[0]
+    assert cache.encoder_outputs["local_b"] is outputs[1]
+    # Cropped insertion still compacts before any connector registers it.
+    cropped = list(torch.arange(16).reshape(2, 8).unbind(0))[:1]
+    cache.add_encoder_outputs(["cropped"], cropped)
+    assert (
+        cache.encoder_outputs["cropped"].untyped_storage().nbytes()
+        == cache.encoder_outputs["cropped"].nbytes
+    )
+    # External connector pool views are never tracked or relocated on eviction.
+    pool_views = list(torch.arange(32).reshape(4, 8).unbind(0))
+    cache.encoder_outputs.update(zip(("remote_a", "remote_b"), pool_views[:2]))
+    # Overwriting a hash must not relocate surviving siblings from an earlier batch.
+    replacement = torch.ones(8)
+    with _LimitedCloneAllocator(0) as allocator:
+        cache.add_encoder_outputs(["local_a"], [replacement])
+        cache.free_encoder_caches(["local_a", "remote_a"])
+    assert allocator.attempts == 0
+    assert cache.encoder_outputs["local_b"] is outputs[1]
+    assert cache.encoder_outputs["remote_b"] is pool_views[1]
+    assert not cache._storage_groups
+    assert not cache._hash_to_storage
+
+
+@pytest.mark.parametrize("duplicate_hash", [False, True])
+def test_encoder_insertion_does_not_retain_unowned_storage(duplicate_hash):
+    cache = EncoderCache()
+    outputs = list(torch.arange(16).reshape(2, 8).unbind(0))
+    hashes = ["same", "same"] if duplicate_hash else ["cropped"]
+    cache.add_encoder_outputs(hashes, outputs if duplicate_hash else outputs[:1])
+    assert len(cache.encoder_outputs) == 1
+    output = next(iter(cache.encoder_outputs.values()))
+    torch.testing.assert_close(output, outputs[1 if duplicate_hash else 0])
+    assert output.untyped_storage().nbytes() == output.nbytes
+
+
+@pytest.mark.parametrize(
+    ("operation", "successful_copies"),
+    [("evict", 0), ("evict", 1), ("insert", 1)],
+)
+def test_encoder_compaction_oom_preserves_entries_and_releases_partial_copies(
+    operation, successful_copies
+):
+    """Compaction must fail atomically at both insertion and eviction."""
+    cache = EncoderCache()
+    independent = torch.ones(8)
+    cache.add_encoder_outputs(["other"], [independent])
+    outputs = list(torch.arange(48).reshape(6, 8).unbind(0))
+    hashes = ["a", "b", "c", "d", "e", "f"]
+    if operation == "evict":
+        cache.add_encoder_outputs(hashes, outputs)
+        hashes, outputs = hashes[3:], outputs[3:]
+    else:
+        hashes, outputs = hashes[:3], outputs[:3]
+    expected = dict(zip(hashes, outputs))
+    with _LimitedCloneAllocator(successful_copies) as allocator:
+        if operation == "evict":
+            cache.free_encoder_caches(["a", "b", "c"])
+        else:
+            cache.add_encoder_outputs(hashes, outputs)
+    assert allocator.attempts == successful_copies + 1
+    assert all(ref() is None for ref in allocator.copy_refs)
+    assert set(cache.encoder_outputs) == set(expected) | {"other"}
+    assert cache.encoder_outputs["other"] is independent
+    for key, original in expected.items():
+        assert cache.encoder_outputs[key] is original
+
+
+@pytest.mark.parametrize("partial_insertion", [False, True])
+def test_encoder_compaction_does_not_copy_more_than_it_reclaims(partial_insertion):
+    """Small evictions retain views until enough backing storage is unused."""
+    cache = EncoderCache()
+    independent = torch.ones(8)
+    cache.add_encoder_outputs(["other"], [independent])
+    outputs = list(torch.arange(32).reshape(4, 8).unbind(0))
+    keys = ["a", "b", "c", "d"]
+    with _LimitedCloneAllocator(0) as allocator:
+        cache.add_encoder_outputs(
+            keys[1:] if partial_insertion else keys,
+            outputs[1:] if partial_insertion else outputs,
+        )
+        cache.free_encoder_cache("a")
+    assert allocator.attempts == 0
+    assert all(cache.encoder_outputs[keys[i]] is outputs[i] for i in range(1, 4))
+
+    cache.free_encoder_cache("b")
+    for i in range(2, 4):
+        current = cache.encoder_outputs[keys[i]]
+        torch.testing.assert_close(current, outputs[i])
+        assert current.untyped_storage().nbytes() == current.nbytes
+    assert cache.encoder_outputs["other"] is independent
+
+    # Evicting an entire shared allocation together needs no copy.
+    full_batch = list(torch.arange(32).reshape(4, 8).unbind(0))
+    full_keys = ["w", "x", "y", "z"]
+    with _LimitedCloneAllocator(0) as allocator:
+        cache.add_encoder_outputs(full_keys, full_batch)
+        cache.free_encoder_caches(full_keys)
+    assert allocator.attempts == 0
+    assert not cache._storage_groups
+    assert not cache._hash_to_storage
 
 
 def test_consumed_cpu_input_updates_are_request_local_and_replayable():
