@@ -111,8 +111,6 @@ class _CPUPaddedIntermediateMixin:
     @classmethod
     def _padded_intermediate_size(cls, moe_config: FusedMoEConfig) -> int:
         intermediate_size = moe_config.intermediate_size_per_partition
-        if moe_config.activation == MoEActivation.SWIGLUOAI:
-            return intermediate_size
         return round_up(intermediate_size, cls._intermediate_alignment())
 
     def _pad_moe_intermediate(self, layer: torch.nn.Module) -> None:
@@ -124,10 +122,16 @@ class _CPUPaddedIntermediateMixin:
             return
 
         is_gated = self.moe_config.activation.is_gated
+        # SWIGLUOAI w13 rows are interleaved [gate0, up0, ...], not [gate | up].
+        interleaved = self.moe_config.activation == MoEActivation.SWIGLUOAI
         num_experts, _, hidden_size = layer.w13_weight.shape
 
         def pad_w13(t: torch.Tensor, fill: float) -> torch.Tensor:
             # Pads dim 1, which holds [gate | up] halves for gated activations.
+            if interleaved:
+                new_t = t.new_full((num_experts, 2 * padded_size, *t.shape[2:]), fill)
+                new_t[:, : 2 * intermediate_size] = t
+                return new_t
             new_t = t.new_full((num_experts, padded_size, *t.shape[2:]), fill)
             new_t[:, :intermediate_size] = t[:, :intermediate_size]
             if not is_gated:
