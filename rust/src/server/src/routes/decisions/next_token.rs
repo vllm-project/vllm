@@ -120,9 +120,10 @@ impl NextTokenReads {
         state: &str,
         options: ReadOptions,
     ) -> Result<Vec<QuestionRead>, ApiError> {
+        // Preparing a read rejects an `enable_thinking` that is not a boolean.
         if (options.chat_template_kwargs.as_ref())
             .and_then(|kwargs| kwargs.get("enable_thinking"))
-            .is_some_and(is_truthy)
+            .is_some_and(|value| value.as_bool() == Some(true))
         {
             bail_invalid_request!("a read is the reply's first token, so thinking must be off");
         }
@@ -229,18 +230,6 @@ fn thinking_off(kwargs: Option<HashMap<String, Value>>) -> HashMap<String, Value
     // `null` leaves a value unset, as on every chat route.
     merged.extend((kwargs.unwrap_or_default().into_iter()).filter(|(_, value)| !value.is_null()));
     merged
-}
-
-/// Python's truthiness of a JSON value.
-fn is_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-    }
 }
 
 /// A chat request that ends at the generation prompt, tokenized without
