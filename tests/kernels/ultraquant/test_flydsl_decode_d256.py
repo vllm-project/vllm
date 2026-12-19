@@ -452,3 +452,66 @@ def test_flydsl_verify_cache_past_4gib():
         query=query, key=key, value=value, scale=scale
     )
     assert _cosine(actual, expected) > 0.995
+
+
+@pytest.mark.parametrize("variant", ["turboquant", "ultraquant"])
+def test_reduce_partitions_past_int32(variant):
+    """Token offset past INT32_MAX elements must not wrap in _reduce_partitions."""
+    from vllm.v1.attention.ops.flydsl_turboquant_decode import (
+        _reduce_partitions as tq_reduce,
+    )
+    from vllm.v1.attention.ops.flydsl_ultraquant_decode import (
+        _reduce_partitions as uq_reduce,
+    )
+
+    n_tokens, hk, parts, qg, head_size = 4097, 8, 64, 8, 128
+    hq = hk * qg
+    # Per-token element stride is 524,288, so n=4096 reaches element offset 2^31.
+    # uint8 exercises the same >INT32_MAX element offset in ~2.2 GiB of device memory.
+    nbytes = n_tokens * hk * parts * qg * head_size + (256 << 20)
+    free_bytes, _total = torch.accelerator.get_memory_info()
+    if free_bytes < nbytes + (512 << 20):
+        pytest.skip("need ~2.8 GiB free device memory")
+
+    device = torch.device("cuda")
+    segm_out = torch.ones(
+        (n_tokens, hk, parts, qg, head_size), dtype=torch.uint8, device=device
+    )
+    segm_out[-1] = 3
+    segm_max = torch.zeros(
+        (n_tokens, hk, parts, qg), dtype=torch.float32, device=device
+    )
+    segm_sum = torch.ones((n_tokens, hk, parts, qg), dtype=torch.float32, device=device)
+    out = torch.empty((n_tokens, hq, head_size), dtype=torch.bfloat16, device=device)
+
+    if variant == "turboquant":
+        tq_reduce[(n_tokens, hq)](
+            out,
+            segm_out,
+            segm_max,
+            segm_sum,
+            out.stride(0),
+            out.stride(1),
+            NUM_KV_HEADS=hk,
+            QG=qg,
+            NUM_PARTS=parts,
+            HEAD_SIZE=head_size,
+        )
+    else:
+        block_d = 64
+        uq_reduce[(n_tokens, hq, head_size // block_d)](
+            out,
+            segm_out,
+            segm_max,
+            segm_sum,
+            out.stride(0),
+            out.stride(1),
+            NUM_KV_HEADS=hk,
+            QG=qg,
+            NUM_PARTS=parts,
+            HEAD_SIZE=head_size,
+            BLOCK_D=block_d,
+        )
+    torch.accelerator.synchronize()
+    assert torch.equal(out[0], torch.ones_like(out[0]))
+    assert torch.equal(out[-1], torch.full_like(out[-1], 3.0))
