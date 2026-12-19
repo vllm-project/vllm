@@ -11,7 +11,7 @@ import torch
 
 from vllm import PromptType, TextPrompt, envs
 from vllm.config import ModelConfig
-from vllm.connections import media_fetch_cancel_event
+from vllm.connections import global_http_connection
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.multimodal.media.connector import global_thread_pool
@@ -225,7 +225,7 @@ async def score_data_to_prompts_async(
             if cancelled[i].is_set():
                 raise asyncio.CancelledError
             _, role, data = batch[i]
-            media_fetch_cancel_event.set(cancelled[i])
+            global_http_connection.media_fetch_cancel_event.set(cancelled[i])
             try:
                 return _score_prompt(
                     content_parts(data, cancelled[i]),

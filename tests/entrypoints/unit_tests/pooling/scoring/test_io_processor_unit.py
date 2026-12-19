@@ -7,7 +7,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BytesIO
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import cast
 
@@ -26,7 +26,7 @@ from transformers import (
 
 from vllm import PoolingParams, TokensPrompt
 from vllm.config import ModelConfig, VllmConfig
-from vllm.connections import MediaRequestDownloadSizeExceededError
+from vllm.connections import HTTPConnection, MediaRequestDownloadSizeExceededError
 from vllm.entrypoints.pooling.base.io_processor import PoolingIOProcessor
 from vllm.entrypoints.pooling.scoring.io_processor import (
     BiEncoderIOProcessor,
@@ -53,7 +53,7 @@ from vllm.entrypoints.pooling.types import (
 )
 from vllm.exceptions import VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.model_executor.models.jina_vl import JinaVLForSequenceClassification
-from vllm.multimodal.media.connector import merge_media_io_kwargs
+from vllm.multimodal.media.connector import MediaConnector, merge_media_io_kwargs
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput, RequestError
 from vllm.renderers import TokenizeParams
@@ -839,6 +839,33 @@ def _call_score_data_to_prompts(
         processor.model_config,
         media_io_kwargs=merged_media_io_kwargs,
     )
+
+
+@pytest.mark.asyncio
+async def test_media_cancellation_is_local_to_one_connection(monkeypatch):
+    monkeypatch.setenv("VLLM_MEDIA_CACHE", "")
+
+    async def serve_image(request):
+        return web.Response(body=_png_bytes(), content_type="image/png")
+
+    app = web.Application()
+    app.router.add_get("/image", serve_image)
+    async with TestServer(app) as media:
+        url = str(media.make_url("/image"))
+
+        def load_images():
+            scoring = HTTPConnection()
+            other = HTTPConnection()
+            cancelled = Event()
+            cancelled.set()
+            scoring.media_fetch_cancel_event.set(cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                MediaConnector(connection=scoring).fetch_image(url)
+            with other.get_sync_client():
+                return MediaConnector(connection=other).fetch_image(url)
+
+        image = await asyncio.wait_for(asyncio.to_thread(load_images), timeout=3)
+        assert image.size == (2, 2)
 
 
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
