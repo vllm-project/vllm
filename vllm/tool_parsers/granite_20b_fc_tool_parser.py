@@ -176,7 +176,7 @@ class Granite20bFCToolParser(ToolParser):
                 # streamed to the client yet.
                 if self.current_tool_id >= 0:
                     cur_arguments = current_tool_call.get("arguments")
-                    if cur_arguments:
+                    if cur_arguments is not None:
                         cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
                         sent = len(self.streamed_args_for_tool[self.current_tool_id])
                         argument_diff = cur_args_json[sent:]
@@ -233,7 +233,7 @@ class Granite20bFCToolParser(ToolParser):
                 cur_arguments = current_tool_call.get("arguments")
                 delta = None
 
-                if cur_arguments:
+                if cur_arguments is not None:
                     sent = len(self.streamed_args_for_tool[self.current_tool_id])
                     cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)
                     prev_arguments = self.prev_tool_call_arr[self.current_tool_id].get(
