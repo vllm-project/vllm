@@ -369,3 +369,45 @@ def test_inkling2_sharded_sampling_outputs_match(
     _assert_outputs_match(
         ref_outputs, shard_outputs, sampling_params + sampling_params[::-1]
     )
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "Qwen3MoeForCausalLM",
+        "DeepseekV2ForCausalLM",
+    ],
+)
+def test_compute_logits_local_is_the_shard_of_compute_logits(
+    monkeypatch: pytest.MonkeyPatch, arch: str
+):
+    """compute_logits_local returns each rank's vocabulary shard of
+    compute_logits (random weights, the fewest layers the model allows)."""
+    from functools import partial
+
+    from tests.models.registry import HF_EXAMPLE_MODELS
+    from tests.models.utils import dummy_hf_overrides
+
+    _configure_test_environment(monkeypatch)
+    info = HF_EXAMPLE_MODELS.get_hf_info(arch)
+    info.check_available_online(on_fail="skip")
+    llm = LLM(
+        model=info.default,
+        tensor_parallel_size=2,
+        load_format="dummy",
+        hf_overrides=partial(dummy_hf_overrides, model_arch=arch),
+        skip_tokenizer_init=True,
+        trust_remote_code=info.trust_remote_code,
+        max_model_len=1024,
+        max_num_seqs=8,
+        enforce_eager=True,
+        gpu_memory_utilization=0.7,
+    )
+    try:
+        checks = llm.llm_engine.collective_rpc(_local_logits_match_full)
+        assert any(check["has_full_logits"] for check in checks)
+        assert all(check["matches"] for check in checks), checks
+    finally:
+        del llm
+        cleanup_dist_env_and_memory()
