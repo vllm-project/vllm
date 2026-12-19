@@ -324,6 +324,7 @@ steps:
   - vllm/models/minimax_m3/amd/
   - tests/models/minimax_m3/amd_specialized_decode/
   - tests/models/minimax_m3/test_mono_host.py
+  - tests/models/minimax_m3/test_gfx1250_mono_host.py
   - tests/models/minimax_m3/test_dspark_drafter.py
   commands:
   # Named one by one, not as a directory: a directory selection silently adopts
@@ -335,6 +336,7 @@ steps:
     tests/models/minimax_m3/amd_specialized_decode/test_model.py
     tests/models/minimax_m3/amd_specialized_decode/test_runtime.py
   - pytest -v -s tests/models/minimax_m3/test_mono_host.py
+  - pytest -v -s tests/models/minimax_m3/test_gfx1250_mono_host.py
   - pytest -v -s tests/models/minimax_m3/test_dspark_drafter.py
 
 - label: ':amd: (MI355) Kimi-K3 Specialized Decode'
