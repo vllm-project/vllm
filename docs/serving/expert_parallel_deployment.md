@@ -631,6 +631,36 @@ Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
 
+Engines can refuse stale instructions, such as a former leader's, with a
+fencing token: send `ft_orchestrator_epoch` (the epoch) and `ft_request_seq`
+(the request number) as top-level fields next to `request_id`. Both are
+integers from `0` to `2**63 - 1`; a missing or `null` field counts as not
+sent, and any other value gets HTTP 400. Send both or neither; an instruction
+with only one of them also gets HTTP 400. The epoch stays the same for every
+instruction one leader sends, and increases each time a replica becomes
+leader. An orchestrator without leader election needs both fields too, since
+the request number stops a late `pause` from the same leader. The request
+number increases with every instruction the leader sends, pauses and recovery
+rounds alike, and may restart in a new epoch. If an orchestrator restarts its
+numbers, for example after its process restarts, it must also take a higher
+epoch. Otherwise every engine that received its earlier instructions refuses
+the new ones as stale.
+
+Each engine keeps the highest (epoch, request number) pair it has received.
+Pairs compare by epoch first, then by request number. An engine refuses an
+instruction whose pair is lower, or that omits the pair after one has been
+received. Once an engine has received an instruction from a new leader, it
+therefore refuses the former leader's instructions. Within one epoch, the
+request number orders the leader's instructions: a recovery round is numbered
+above every `pause` sent before it. Such a `pause` can still be in transit
+when the engine detects the fault itself and reports `unhealthy`, and arrive
+after the round has recovered the engine. Its number is lower than the
+round's, so the engine refuses it. An instruction that is already running is
+not interrupted. A refused `retry` or `scale_down` appears in
+`GET /v1/fault_tolerance/status`, as for other failed instructions. A refused
+`pause` does not appear there; it shows only in the logs. Engines keep the
+pair in memory only; a restarted engine accepts any pair.
+
 With EPLB enabled, an async EPLB worker error is also a fault. `retry` resumes
 rebalancing unless an earlier `scale_down` disabled it. A failed EPLB policy
 process is not restarted: the fault returns at each rearrangement until the

@@ -276,16 +276,21 @@ def _apply_ft(
     instruction: str,
     params: dict | None = None,
     request_id: str | None = None,
+    pair: tuple[int, int] | None = None,
 ) -> dict:
-    """POST an FT instruction; assert it is accepted (202) and return the body."""
+    """POST an FT instruction; assert it is accepted (202) and return the body.
+
+    `pair` is sent as `ft_orchestrator_epoch` and `ft_request_seq`.
+    """
+    body: dict[str, Any] = {
+        "instruction": instruction,
+        "params": params or {},
+        "request_id": request_id or str(uuid.uuid4()),
+    }
+    if pair is not None:
+        body["ft_orchestrator_epoch"], body["ft_request_seq"] = pair
     resp = requests.post(
-        server.url_for("v1/fault_tolerance/apply"),
-        json={
-            "instruction": instruction,
-            "params": params or {},
-            "request_id": request_id or str(uuid.uuid4()),
-        },
-        timeout=10,
+        server.url_for("v1/fault_tolerance/apply"), json=body, timeout=10
     )
     assert resp.status_code == 202, resp.text
     return resp.json()
@@ -488,6 +493,9 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
     worker between two layer transfers instead, so rank 0's worker blocks in
     the next layer's collective until it times out. Whether that error lands
     before or after retry, it must not fault the recovered engine.
+
+    The retry round carries the pair (1, 2). After recovery, every engine
+    must refuse a late order numbered (1, 1) as stale.
     """
     _install_fault_injection(monkeypatch, tmp_path, rank=1, target=target)
     dp_size = 2
@@ -560,10 +568,25 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
         # 4. retry every engine.
         round_id = str(uuid.uuid4())
         for server in servers_by_rank.values():
-            _apply_ft(server, "retry", {"abort": False}, request_id=round_id)
+            _apply_ft(
+                server, "retry", {"abort": False}, request_id=round_id, pair=(1, 2)
+            )
 
         # 5. Recovery completes: every engine returns to healthy and serves again.
         _assert_serving_and_healthy(list(servers_by_rank.values()))
+
+        # A late order numbered below the round, such as a pause sent before
+        # it, is refused. A retry stands in for that pause, because a refused
+        # pause leaves no trace in the status.
+        for server in servers_by_rank.values():
+            _apply_ft(server, "retry", pair=(1, 1))
+        stale = (
+            "stale order (ft_orchestrator_epoch=1, ft_request_seq=1), "
+            "expected at least (1, 2)"
+        )
+        for server in servers_by_rank.values():
+            ft_error = _wait_for_ft_failure(server, FAULT_DETECTION_DEADLINE_S)
+            assert ft_error is not None and stale in ft_error, ft_error
 
         # The stalled stream must complete without lost or duplicated tokens.
         # Async EPLB can commit a layer on every step, which slows the stream,
