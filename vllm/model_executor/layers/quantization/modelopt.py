@@ -2379,19 +2379,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 if key.startswith(prefix_dot):
                     return value(info)
 
-        # RoutedExperts expert prefix is e.g. "...moe.experts", while ModelOpt's
-        # quantized_layers entries use "...moe.gate_proj" / "...moe.up_proj".
-        if prefix.endswith(".experts"):
-            parent_dot = prefix.rsplit(".experts", 1)[0] + "."
-            for key, info in self.quantized_layers.items():
-                if key.startswith(parent_dot):
-                    return value(info)
-
         # 4. Parent-prefix fallback for fused projections whose config lists
         # shard names instead of vLLM's packed module name.
         fused_projection_shards = {
             "qkv_proj": ("q_proj", "k_proj", "v_proj"),
             "gate_up_proj": ("gate_proj", "up_proj"),
+            # Match routed projections only. Shared experts use a separate recipe.
+            "experts": (
+                "gate_proj",
+                "up_proj",
+                "down_proj",
+                "gate_up_proj",
+                "w1",
+                "w2",
+                "w3",
+            ),
         }
         shard_names = fused_projection_shards.get(proj_name)
         if shard_names is not None:
