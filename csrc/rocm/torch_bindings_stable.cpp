@@ -108,6 +108,19 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "int output_topk, int block_size_m, bool use_v2_format) -> ()");
 #endif
 
+#ifdef VLLM_ROCM_RDNA4
+  rocm_ops.def(
+      "mxfp4_moe_block_size_rdna4(int num_tokens, int top_k, "
+      "int num_experts) -> int");
+  rocm_ops.def(
+      "moe_mxfp4_gemm_rdna4(Tensor a_fp8, Tensor a_scale, Tensor! c, "
+      "Tensor b_q, Tensor b_scales, Tensor topk_weights, "
+      "Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, int top_k, int block_size_m, "
+      "bool mul_topk_weight, Tensor? bias, Tensor b_base, "
+      "bool direct_routing=False, bool reduce_output=False) -> ()");
+#endif  // VLLM_ROCM_RDNA4
+
 #ifdef VLLM_ROCM_GFX11
   // Fused int4 x int8 (W4A8) MoE decode for RDNA3/RDNA3.5 (gfx11).
   rocm_ops.def(
@@ -166,6 +179,10 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("moe_gptq_gemm_rdna3", TORCH_BOX(&moe_gptq_gemm_rdna3));
   rocm_ops.impl("moe_q4_wmma_gemm_rdna3", TORCH_BOX(&moe_q4_wmma_gemm_rdna3));
 #endif
+#ifdef VLLM_ROCM_RDNA4
+  rocm_ops.impl("moe_mxfp4_gemm_rdna4", TORCH_BOX(&moe_mxfp4_gemm_rdna4));
+#endif  // VLLM_ROCM_RDNA4
+
 #ifdef VLLM_ROCM_GFX11
   rocm_ops.impl("moe_w4a8_decode_rdna3", TORCH_BOX(&moe_w4a8_decode_rdna3));
 #endif
@@ -177,6 +194,13 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
 #endif
 }
+
+#ifdef VLLM_ROCM_RDNA4
+STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CompositeExplicitAutograd, rocm_ops) {
+  rocm_ops.impl("mxfp4_moe_block_size_rdna4",
+                TORCH_BOX(&mxfp4_moe_block_size_rdna4));
+}
+#endif  // VLLM_ROCM_RDNA4
 
 #ifdef VLLM_ROCM_RDNA_ATTN
 // The config tables take no tensors, so there is no device to dispatch on.
