@@ -62,6 +62,15 @@ class DefaultModelState(ModelState):
         """Pre-allocated inputs_embeds buffer for dummy runs (contents unused)."""
         return self.encoder_runner.inputs_embeds[:num_tokens]
 
+    def profile_inputs_embeds(self, input_batch: InputBatch) -> torch.Tensor | None:
+        if not self.supports_mm_inputs or input_batch.num_tokens == 0:
+            return None
+        input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
+        inputs_embeds = self.encoder_runner.profile_inputs_embeds(input_ids_unpadded)
+        if inputs_embeds is None:
+            return None
+        return inputs_embeds[: input_batch.num_tokens_after_padding]
+
     def prepare_inputs_embeds(
         self,
         scheduled_encoder_inputs: dict[str, list[int]],
