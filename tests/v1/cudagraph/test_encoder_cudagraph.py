@@ -2092,6 +2092,188 @@ class TestSharedCaptureBuffers:
         assert self.mgr._shared_input_keys == {}
 
 
+def _make_molmo(tmp_path, device, dtype):
+    from transformers import LlamaConfig
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.model_executor.models.molmo import MolmoForCausalLM
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    LlamaConfig(
+        architectures=["MolmoForCausalLM"],
+        vocab_size=256,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        max_position_embeddings=4096,
+        embedding_size=256,
+        weight_tying=False,
+        norm_after=False,
+        layer_norm_type="rms",
+        layer_norm_eps=1e-5,
+        attention_layer_norm=False,
+        qkv_bias=False,
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            str(tmp_path),
+            dtype=dtype,
+            max_model_len=4096,
+            skip_tokenizer_init=True,
+        ),
+        compilation_config=CompilationConfig(
+            encoder_cudagraph_token_budgets=[432, 864],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+        ),
+    )
+    with set_current_vllm_config(config), set_default_torch_dtype(dtype), device:
+        model = MolmoForCausalLM(vllm_config=config).eval()
+    return model, config
+
+
+def test_molmo_crop_budget_and_output_assembly(dist_init, tmp_path):
+    model, _ = _make_molmo(tmp_path, torch.device("meta"), torch.float32)
+    # Different crop counts and prompt orders, with most positions masked out.
+    img_idx = torch.full((3, 144), -1)
+    img_idx[0, :2] = torch.tensor([3, 0])
+    img_idx[1, :2] = torch.tensor([4, 2])
+    img_idx[2, 0] = 1
+    kwargs = {
+        "images": torch.arange(3).view(3, 1, 1),
+        "image_masks": torch.arange(3).view(3, 1),
+        "image_input_idx": img_idx,
+        "num_crops": torch.tensor([1, 2]),
+    }
+    specs = model.get_encoder_cudagraph_item_specs(kwargs)
+    assert [spec.output_tokens for spec in specs] == [2, 3]
+    assert [spec.get_path_output_tokens("default") for spec in specs] == [144, 288]
+
+    batch = model.select_encoder_cudagraph_items(kwargs, [1, 0])
+    assert batch["images"].flatten().tolist() == [1, 2, 0]
+    assert batch["image_masks"].flatten().tolist() == [1, 2, 0]
+    empty = model.select_encoder_cudagraph_items(kwargs, [])
+    assert model.get_encoder_cudagraph_item_specs(empty) == []
+
+    without_masks = model.select_encoder_cudagraph_items(
+        {**kwargs, "image_masks": None}, [1]
+    )
+    assert without_masks["image_masks"] is None
+    assert without_masks["images"].flatten().tolist() == [1, 2]
+    replay = model.prepare_encoder_cudagraph_replay_buffers(without_masks, 2, 0)
+    torch.testing.assert_close(
+        replay.values["image_masks"], torch.ones(2, 1, dtype=torch.float32)
+    )
+
+    raw = torch.arange(4 * 144).view(-1, 1)
+    dest = {}
+    model.postprocess_encoder_output(
+        {"default": raw}, [1, 0], [2, 3], dest, clone=True, batch_mm_kwargs=batch
+    )
+    raw.zero_()
+    assert dest[0].flatten().tolist() == [289, 288]
+    assert dest[1].flatten().tolist() == [144, 1, 0]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.parametrize(
+    ("dtype", "disable_pin_memory"),
+    [(torch.bfloat16, False), (torch.float16, True)],
+    ids=["bf16", "fp16_no_pin_memory"],
+)
+@torch.inference_mode()
+def test_molmo_encoder_cudagraph_replay(
+    dist_init, tmp_path, monkeypatch, dtype, disable_pin_memory
+):
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.utils import gpu_sync_debug, torch_utils
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(0)
+    model, config = _make_molmo(tmp_path, device, dtype)
+    for name, param in model.vision_backbone.named_parameters():
+        if name.endswith("norm.weight") or name == "image_vit.pre_ln.weight":
+            param.fill_(1)
+        elif name.endswith("bias"):
+            param.zero_()
+        else:
+            param.normal_(std=0.02)
+
+    manager = EncoderCudaGraphManager(config, device, dtype, model)
+    with graph_capture(device=device):
+        manager.capture(graph_pool=current_platform.graph_pool_handle())
+
+    graphs = manager.budget_graphs["default"]
+    for key in ("images", "image_masks"):
+        assert graphs[432].input_buffers[key].shape[0] == 3
+        assert graphs[864].input_buffers[key].shape[0] == 6
+        assert graphs[432].input_buffers[key].data_ptr() == (
+            graphs[864].input_buffers[key].data_ptr()
+        )
+    assert graphs[432].output_buffer.data_ptr() == graphs[864].output_buffer.data_ptr()
+
+    if disable_pin_memory:
+        monkeypatch.setattr(torch_utils, "PIN_MEMORY", False)
+    monkeypatch.setattr(gpu_sync_debug, "_SYNC_CHECK_MODE", "error")
+    monkeypatch.setattr(gpu_sync_debug, "_sync_check_enabled", False)
+    gpu_sync_debug.enable_gpu_sync_check()
+    execute = gpu_sync_debug.with_gpu_sync_check(manager.execute)
+    assert execute({}) == []
+    retained = []
+    for crops, use_mask, empty, hits, misses in (
+        ([2, 3], True, False, 2, 0),
+        ([2], True, False, 3, 0),
+        ([2], False, False, 4, 0),
+        ([2], False, True, 5, 0),
+        ([7], False, False, 5, 1),
+    ):
+        images = torch.randn(sum(crops), 576, 588, device=device, dtype=dtype)
+        masks = torch.ones(sum(crops), 576, device=device, dtype=torch.float32)
+        if use_mask:
+            masks[:, :288] = 0
+            masks[:, 288:] = 0.5
+        img_idx = torch.arange(sum(crops) * 144).view(-1, 144).flip(1)
+        if empty:
+            img_idx.fill_(-1)
+        else:
+            img_idx[:, ::2] = -1
+        kwargs = {
+            "images": images,
+            "image_masks": masks if use_mask else None,
+            "image_input_idx": img_idx,
+            "num_crops": torch.tensor(crops),
+            "img_patch_id": 1,
+        }
+        actual = execute(kwargs)
+        if not use_mask and misses == 0:
+            torch.testing.assert_close(
+                graphs[432].input_buffers["image_masks"][: sum(crops)], masks
+            )
+        expected = model.embed_multimodal(**{**kwargs, "image_masks": masks})
+        assert len(actual) == len(crops)
+        for output, reference, count in zip(actual, expected, crops):
+            assert output.dtype == dtype
+            if empty:
+                assert output.shape == (0, 128)
+                torch.testing.assert_close(output, reference)
+                continue
+            assert output.shape == (count * 72, 128)
+            scale = reference.abs().max()
+            assert scale > 0
+            torch.testing.assert_close(
+                output / scale, reference / scale, rtol=0.016, atol=0.016
+            )
+        for output, snapshot in retained:
+            torch.testing.assert_close(output, snapshot, rtol=0, atol=0)
+        retained.extend((output, output.clone()) for output in actual)
+        assert (manager.graph_hits, manager.graph_misses) == (hits, misses)
+
+
 class VarShapeMockViTModel(SimpleMockViTModel):
     """Adds capture buffers that exercise the sharing fallback.
 

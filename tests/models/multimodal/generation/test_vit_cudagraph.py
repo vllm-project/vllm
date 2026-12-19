@@ -15,7 +15,7 @@ from vllm.platforms import current_platform
 from vllm.tokenizers.mistral import MistralTokenizer
 
 from ....conftest import IMAGE_ASSETS, VIDEO_ASSETS
-from ...utils import dummy_hf_overrides
+from ...utils import check_logprobs_close, dummy_hf_overrides
 from .vlm_utils.builders import sample_frames_with_video_metadata
 
 
@@ -367,6 +367,18 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "molmo": VitCudagraphTestConfig(
+        model="allenai/Molmo-7B-D-0924",
+        modalities=["image"],
+        image_prompt="What is in this image?",
+        # Up to 13 crops per image, including the global crop.
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [1872, 3744],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        vllm_runner_kwargs={"trust_remote_code": True},
+        marks=[pytest.mark.core_model],
+    ),
     "nemotron_vl": VitCudagraphTestConfig(
         model="nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
         modalities=["image"],
@@ -676,12 +688,19 @@ def get_compilation_config(config: VitCudagraphTestConfig):
 # ---------------------------------------------------------------------------
 
 
+def _get_encoder_cudagraph_hits(worker):
+    runner = worker.model_runner
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    return manager.get_cumulative_stats()["graph_hits"]
+
+
 @pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
 @pytest.mark.skipif(
     not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
     reason="Skip if not cuda, rocm or xpu",
 )
-def test_vit_cudagraph_image(model_id, vllm_runner, image_assets):
+def test_vit_cudagraph_image(model_id, vllm_runner, image_assets, monkeypatch):
     config = MODEL_CONFIGS[model_id]
 
     if config.skip:
@@ -691,6 +710,9 @@ def test_vit_cudagraph_image(model_id, vllm_runner, image_assets):
         pytest.skip(f"{model_id} does not support the image modality.")
 
     images = [[asset.pil_image] for asset in image_assets]
+    graph_outputs = None
+    if model_id == "molmo":
+        monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     with vllm_runner(
         config.model,
@@ -731,9 +753,17 @@ def test_vit_cudagraph_image(model_id, vllm_runner, image_assets):
                     "cherry_blossom": config.image_prompt,  # type: ignore[typeddict-item]
                 }
             )
-        outputs = vllm_model.generate_greedy(
-            image_prompts, config.max_tokens, images=images
-        )
+        if model_id == "molmo":
+            graph_outputs = vllm_model.generate_greedy_logprobs(
+                image_prompts, config.max_tokens, num_logprobs=5, images=images
+            )
+            graph_hits = vllm_model.llm.collective_rpc(_get_encoder_cudagraph_hits)
+            assert graph_hits and all(hits > 0 for hits in graph_hits)
+            outputs = [output[:2] for output in graph_outputs]
+        else:
+            outputs = vllm_model.generate_greedy(
+                image_prompts, config.max_tokens, images=images
+            )
 
         # Basic validation that we got a response
         assert len(outputs) == 2
@@ -745,6 +775,26 @@ def test_vit_cudagraph_image(model_id, vllm_runner, image_assets):
 
         # Ensure the output is a string
         assert isinstance(output_text, str)
+
+    if graph_outputs is not None:
+        with vllm_runner(
+            config.model,
+            dtype=config.dtype,
+            max_model_len=config.max_model_len,
+            max_num_seqs=config.max_num_seqs,
+            limit_mm_per_prompt={"image": 1},
+            compilation_config={"cudagraph_mm_encoder": False},
+            **config.vllm_runner_kwargs,
+        ) as eager_model:
+            eager_outputs = eager_model.generate_greedy_logprobs(
+                image_prompts, config.max_tokens, num_logprobs=5, images=images
+            )
+        check_logprobs_close(
+            outputs_0_lst=eager_outputs,
+            outputs_1_lst=graph_outputs,
+            name_0="eager encoder",
+            name_1="encoder CUDA graph",
+        )
 
 
 @pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
