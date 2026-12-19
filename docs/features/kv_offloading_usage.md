@@ -672,6 +672,41 @@ A `submit_load()` implementation receives its `TransferJob` un-materialized: pro
 - FS thread counts: tune `n_read_threads` and `n_write_threads` to the parallelism your storage can sustain. Reads are latency-sensitive on the prefill path, so prefer more read threads when prefill hit rates are high.
 - Sharing `root_dir` across runs: runs with the same model, `block_size`, parallelism layout, dtype, and KV cache layout share files under the same `<digest>` subdirectory. Changing any of these produces a new subdirectory. Namespaces created before the KV cache layout was recorded are no longer reused and can be deleted to reclaim storage; namespaces written with the canonical host byte format (`canonical_layout`) keep their previous identity. During a rolling upgrade, `p2p` peers without `canonical_layout` reject only peers on the other side of the upgrade. To share files between instances with different TP sizes, see [`canonical_layout`](#canonical-layout).
 
+### Benchmarks
+
+The [tiering benchmark](https://github.com/vllm-project/vllm/blob/main/benchmarks/kv_offload/benchmark_tiering.py) starts a vLLM server and runs GuideLLM against `openai/gpt-oss-120b` with tensor parallel size 2. Choose `--mode gpu` for a GPU-only baseline, `--mode cpu` for CPU offloading, or `--mode fs --fs-dir PATH` to add a filesystem tier.
+
+Use `list` to see the scenarios, `bench` to run the quick suite, `bench-scenario` to select scenarios, or `run` to define one. Use `compare` with two session directories to compare matching scenarios.
+
+In CPU and filesystem modes, pass `--connector-options` a JSON object before the subcommand to override keys in `kv_connector_extra_config`. For example, `--connector-options '{"eviction_policy":"arc"}'` changes the eviction policy.
+
+!!! note
+    Overrides apply after the benchmark generates the scenario configuration. Each supplied key replaces its entire value, including lists such as `secondary_tiers`. The scenario description still shows the original settings. To inspect the effective configuration, resolve each run's `config_path` in `results.json` relative to the session directory. GPU-only runs have no connector configuration.
+
+#### Comparing same-step load budgets
+
+`sync_load_budget_bytes` limits how many bytes each GPU can load synchronously per scheduler step. Zero disables same-step loads. Omitting the option preserves the connector default. You can also use `--sync-load-budget-bytes` as a shorthand. Specify the budget only once.
+
+To compare asynchronous loads with a 2 GiB budget per GPU per scheduler step, run the same mixed prefill and decode scenario twice from the repository root. It requests 256 output tokens per turn so you can measure both time to first token (TTFT) and inter-token latency (ITL).
+
+```bash
+bench=benchmarks/kv_offload/benchmark_tiering.py
+python "$bench" --mode cpu --connector-options '{"sync_load_budget_bytes":0}' bench-scenario --scenario overflow-c64-mixed
+python "$bench" --mode cpu --connector-options '{"sync_load_budget_bytes":2147483648}' bench-scenario --scenario overflow-c64-mixed
+```
+
+Replace the example directories with the session directories printed by the two runs, in order.
+
+```bash
+python "$bench" compare benchmark_session_20261201_090000 benchmark_session_20261201_091000
+```
+
+Check that both runs completed successfully and recorded positive KV load bytes. The byte count sums `vllm:kv_offload_load_bytes_total` deltas across both load paths. Hits that exceed the remaining budget still load asynchronously.
+
+Compare `ttft_p95` and `itl_p95` (both in milliseconds) alongside throughput. A same-step load can reduce the time to the first token for one request while delaying the next token for others in the batch.
+
+The benchmark reports GuideLLM's mean, p50, p95 and p99 ITL for successful requests. GuideLLM averages the time between tokens within each request, excluding the first token. One-token prefill runs have no intervals to measure. Missing measurements appear as `None` in comparisons, `null` in JSON and blank cells in CSV. The percentage change is `n/a` when either value is missing or the baseline is zero.
+
 ## Per-Request Selective Offload
 
 Individual requests can cap how many of their tokens are eligible for offload by setting `max_offload_tokens` in the request's `kv_transfer_params`. Only the first `max_offload_tokens` tokens of the request are offloaded; blocks beyond that point are skipped on the store path. This is useful when a known prefix (e.g., a system prompt or shared context) is worth caching but later request-specific tokens are not.

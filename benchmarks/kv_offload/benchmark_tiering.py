@@ -363,7 +363,10 @@ class BenchmarkRun:
         port: int,
         max_seconds: int,
         fs_options: FsOptions | None = None,
+        connector_options: dict | None = None,
     ) -> None:
+        self.connector_options = connector_options
+        self.config_path: str | None = None
         self.fs_options = fs_options
         self.spec = spec
         self.port = port
@@ -386,6 +389,8 @@ class BenchmarkRun:
         self._cleanup()
         print("  [2/5] Writing KV transfer config...")
         config_path = self._write_config(self.run_dir / "kv_transfer_config.json")
+        if config_path is not None:
+            self.config_path = config_path.relative_to(self.run_dir.parent).as_posix()
         print("  [3/5] Starting vLLM server...")
         with VLLMServer(
             MODEL,
@@ -405,6 +410,7 @@ class BenchmarkRun:
             result = {
                 "name": self.spec.name,
                 "spec": asdict(self.spec),
+                "config_path": self.config_path,
                 "status": status,
                 "vllm_metrics": vllm_metrics,
                 **guidellm_result,
@@ -437,6 +443,8 @@ class BenchmarkRun:
         if self.mode == "fs":
             assert self.fs_options is not None
             extra["secondary_tiers"] = [self.fs_options.tier_config()]
+        if self.connector_options:
+            extra.update(self.connector_options)
         config = {
             "kv_connector": "OffloadingConnector",
             "kv_role": "kv_both",
@@ -457,7 +465,9 @@ class BenchmarkSession:
         port: int,
         max_seconds: int,
         fs_options: FsOptions | None = None,
+        connector_options: dict | None = None,
     ) -> None:
+        self.connector_options = connector_options
         self.fs_options = fs_options
         self.specs = specs
         self.port = port
@@ -481,20 +491,24 @@ class BenchmarkSession:
         for i, spec in enumerate(self.specs, 1):
             spec.describe()
             print(f"\n[{i}/{len(self.specs)}]")
+            run = None
             try:
-                result = BenchmarkRun(
+                run = BenchmarkRun(
                     spec,
                     self.mode,
                     self.session_dir,
                     self.port,
                     self.max_seconds,
                     self.fs_options,
-                ).execute()
+                    self.connector_options,
+                )
+                result = run.execute()
             except Exception as exc:
                 self.results.append(
                     {
                         "name": spec.name,
                         "spec": asdict(spec),
+                        "config_path": run.config_path if run else None,
                         "status": "failed",
                         "error": str(exc),
                     }
@@ -521,9 +535,8 @@ class BenchmarkSession:
         tmp_path.replace(csv_path)
 
     def _checkpoint(self) -> None:
-        (self.session_dir / "results.json").write_text(
-            json.dumps({"mode": self.mode, "results": self.results}, indent=2)
-        )
+        data = {"mode": self.mode, "results": self.results}
+        (self.session_dir / "results.json").write_text(json.dumps(data, indent=2))
         self._write_table()
 
 
@@ -582,6 +595,13 @@ def parse_fs_options(
     return FsOptions(args.fs_dir, args.fs_read_threads, args.fs_write_threads)
 
 
+def parse_connector_options(value: str) -> dict:
+    options = json.loads(value)
+    if not isinstance(options, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return options
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -603,6 +623,19 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["gpu", "cpu", "fs"],
         default="fs",
         help="tier configuration (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--connector-options",
+        type=parse_connector_options,
+        metavar="JSON",
+        help="JSON object overriding generated kv_connector_extra_config keys "
+        "for cpu or fs benchmarks",
+    )
+    parser.add_argument(
+        "--sync-load-budget-bytes",
+        type=int,
+        help="per-GPU byte budget per step for same-step KV loads in cpu or fs "
+        "mode (0 disables, omitted uses the connector default)",
     )
     add_fs_args(parser)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -671,6 +704,23 @@ def build_parser() -> argparse.ArgumentParser:
 def _main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    options = args.connector_options or {}
+    if args.connector_options is not None or args.sync_load_budget_bytes is not None:
+        if args.command not in ("bench", "bench-scenario", "run") or args.mode == "gpu":
+            parser.error(
+                "--connector-options and --sync-load-budget-bytes require a "
+                "cpu or fs benchmark"
+            )
+        if args.sync_load_budget_bytes is not None:
+            if "sync_load_budget_bytes" in options:
+                parser.error("specify sync_load_budget_bytes only once")
+            options["sync_load_budget_bytes"] = args.sync_load_budget_bytes
+        budget = options.get("sync_load_budget_bytes", 0)
+        if type(budget) is not int or budget < 0:
+            parser.error(
+                "--sync-load-budget-bytes (sync_load_budget_bytes) must be a "
+                "non-negative integer"
+            )
 
     by_name = {sc.name: sc for sc in SCENARIOS}
     if args.command == "list":
@@ -734,7 +784,14 @@ def _main() -> None:
     except (RuntimeError, subprocess.CalledProcessError) as e:
         sys.exit(f"Preflight failed: {e}")
 
-    BenchmarkSession(args.mode, specs, args.port, args.bench_seconds, fs_options).run()
+    BenchmarkSession(
+        args.mode,
+        specs,
+        args.port,
+        args.bench_seconds,
+        fs_options,
+        connector_options=options,
+    ).run()
 
 
 if __name__ == "__main__":
