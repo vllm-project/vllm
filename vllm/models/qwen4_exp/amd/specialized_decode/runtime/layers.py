@@ -264,7 +264,8 @@ def gdn_verify_core(a, x) -> torch.Tensor:
     """`QwenGatedDeltaNetAttention.forward_hip` up to out_proj's input on an
     MTP verify step (vLLM's GDN core applies the spec-decode metadata: each
     draft's state slot, the accepted-token offsets) -> core [S, NV HD] bf16,
-    the gdn_back launch's input; the gated norm as the stock forward runs it."""
+    the gdn_back launch's input; the core and gated norm as the stock forward
+    runs them (`forward_cuda`'s fused MTP decode when the layer enables it)."""
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         _encode_layer_name,
     )
@@ -275,6 +276,15 @@ def gdn_verify_core(a, x) -> torch.Tensor:
     qkvz = qkvz.view(n, -1)
     heads = a.num_v_heads // a.tp_size
     core = x.new_empty(n, heads, a.head_v_dim)
+    if (
+        a.enable_fused_gdn_spec_decode
+        and x.dtype == torch.bfloat16
+        and a.norm.weight.dtype in (torch.bfloat16, torch.float32)
+    ):
+        torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
+            qkvz, ba.view(n, -1), core, layer_name=_encode_layer_name(a.prefix)
+        )
+        return core.view(n, -1)
     z = torch.empty_like(core)
     torch.ops.vllm.qwen_gdn_attention_core(
         qkvz,
