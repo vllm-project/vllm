@@ -164,6 +164,7 @@ class EngineCoreOutputs(
     start_wave: int | None = None
     weight_version: str | None = None
     packed_logprobs: object | None = None
+    dp_shutdown: bool = False
 
 
 def token_ids(ids: list[int]) -> list:

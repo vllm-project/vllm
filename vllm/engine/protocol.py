@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -71,6 +71,11 @@ class EngineClient(ABC):
     @property
     @abstractmethod
     def dead_error(self) -> BaseException: ...
+
+    def set_dp_shutdown_callback(self, callback: Callable[[], None]) -> None:
+        """Set a callback for when a DP engine starts a drain shutdown, which
+        drains the whole DP group even if this server was not signalled."""
+        return
 
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         """KV-event publisher config of each engine, keyed by DP rank."""

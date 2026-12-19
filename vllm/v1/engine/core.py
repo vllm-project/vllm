@@ -101,6 +101,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.coordinator import coordinates_dp_lifecycle
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -1369,6 +1370,10 @@ _INPUTS_HANDLED_DURING_STEP = (
     EngineCoreRequestType.EXECUTOR_FAILED,
     EngineCoreRequestType.WAKEUP,
 )
+_DP_LIVENESS_REQUESTS = (
+    EngineCoreRequestType.DP_HEARTBEAT,
+    EngineCoreRequestType.DP_PEER_LOST,
+)
 # While waiting for a step's output, how long to busy-poll for new inputs
 # before falling back to a blocking wait for the output.
 _INPUT_SPIN_DURATION_S = 1.0
@@ -2200,6 +2205,11 @@ class EngineCoreProc(EngineCore):
             for v, p in zip(args, arg_types)
         )
 
+    def _on_dp_liveness_message(
+        self, request_type: EngineCoreRequestType, request: Any
+    ) -> None:
+        pass
+
     def _send_engine_dead(self):
         """Send EngineDead status to the EngineCoreClient."""
         # Put ENGINE_CORE_DEAD in the queue.
@@ -2387,6 +2397,12 @@ class EngineCoreProc(EngineCore):
                         assert input_socket == coord_socket
                         continue
                     request_type = EngineCoreRequestType(bytes(type_frame.buffer))
+                    if request_type in _DP_LIVENESS_REQUESTS:
+                        # Handled here: the busy loop may be stuck in a collective.
+                        self._on_dp_liveness_message(
+                            request_type, generic_decoder.decode(data_frames)
+                        )
+                        continue
 
                     # Deserialize the request data.
                     request: Any
@@ -2785,8 +2801,23 @@ class DPEngineCoreProc(EngineCoreProc):
 
         self.eep_scaling_state: ElasticEPScalingState | None = None
 
+        # A drain shutdown of any rank drains the whole group, and ranks fail
+        # when a peer stops responding. Both need the DP coordinator.
+        parallel_config = vllm_config.parallel_config
+        coordinates_lifecycle = coordinates_dp_lifecycle(parallel_config)
+        self.dp_group_drain = coordinates_lifecycle and vllm_config.shutdown_timeout > 0
+        self.dp_peer_timeout_s = (
+            parallel_config.data_parallel_peer_timeout_seconds
+            if coordinates_lifecycle
+            else 0
+        )
+        # Set once the coordinator's first heartbeat arrives.
+        self._coordinator_heartbeat_at: float | None = None
+        self._dp_liveness_stopped = threading.Event()
+        self._dp_failed = threading.Lock()
+
         # Initialize the engine.
-        dp_rank = vllm_config.parallel_config.data_parallel_rank
+        dp_rank = parallel_config.data_parallel_rank
         super().__init__(
             vllm_config,
             local_client,
@@ -2797,6 +2828,13 @@ class DPEngineCoreProc(EngineCoreProc):
             engine_index=dp_rank,
             tensor_queue=tensor_queue,
         )
+
+        if self.has_coordinator and self.dp_peer_timeout_s:
+            threading.Thread(
+                target=self._monitor_dp_coordinator,
+                name="DPLivenessMonitor",
+                daemon=True,
+            ).start()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         # Configure GPUs and stateless process group for data parallel.
@@ -2815,9 +2853,61 @@ class DPEngineCoreProc(EngineCoreProc):
         self.dp_group, self.dp_store = dp_group, dp_store
 
     def shutdown(self):
+        self._dp_liveness_stopped.set()
         super().shutdown()
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
+
+    def _handle_shutdown(self) -> bool:
+        if self.shutdown_state == EngineShutdownState.REQUESTED:
+            # Ranks leave on their own schedule from here on.
+            self._dp_liveness_stopped.set()
+            if self.dp_group_drain and self.has_coordinator:
+                # Drain every rank and stop every front-end admitting requests.
+                logger.info("[shutdown] EngineCore: draining all DP engines")
+                for client_index in range(-1, len(self.addresses.outputs)):
+                    self.output_queue.put_nowait(
+                        (client_index, EngineCoreOutputs(dp_shutdown=True))
+                    )
+                # Sync with the other ranks once more, so that none exits while
+                # a peer still has requests.
+                self.engines_running = True
+        return super()._handle_shutdown()
+
+    def _monitor_dp_coordinator(self) -> None:
+        """Send this engine's heartbeat to the coordinator, and fail when the
+        coordinator goes silent. Starts once the coordinator's first heartbeat
+        arrives, since not every coordinator sends them."""
+        interval_s = min(5.0, self.dp_peer_timeout_s / 3)
+        while not self._dp_liveness_stopped.wait(interval_s):
+            heartbeat_at = self._coordinator_heartbeat_at
+            if heartbeat_at is None:
+                continue
+            self.output_queue.put_nowait((-1, EngineCoreOutputs()))
+            silent_s = time.monotonic() - heartbeat_at
+            if silent_s > self.dp_peer_timeout_s:
+                self._fail_dp_group(
+                    f"no heartbeat from the DP coordinator for {silent_s:.0f}s"
+                )
+
+    def _on_dp_liveness_message(
+        self, request_type: EngineCoreRequestType, request: Any
+    ) -> None:
+        if request_type == EngineCoreRequestType.DP_HEARTBEAT:
+            self._coordinator_heartbeat_at = time.monotonic()
+        elif not self._dp_liveness_stopped.is_set():
+            self._fail_dp_group(
+                f"DP engine {request} sent no heartbeat for {self.dp_peer_timeout_s}s"
+            )
+
+    def _fail_dp_group(self, reason: str) -> None:
+        """Exit so the deployment can be restarted. The busy loop cannot be
+        unwound, since it may be blocked in a collective with the lost peer."""
+        if not self._dp_failed.acquire(blocking=False):
+            return
+        logger.error("DP group lost a peer: %s. Exiting engine core.", reason)
+        self._send_engine_dead()
+        os._exit(1)
 
     def _pause_complete(self) -> bool:
         """Two-phase DP-aware pause.
@@ -2903,7 +2993,14 @@ class DPEngineCoreProc(EngineCoreProc):
     def _handle_client_request(
         self, request_type: EngineCoreRequestType, request: Any
     ) -> None:
-        if request_type == EngineCoreRequestType.START_DP_WAVE:
+        if request_type == EngineCoreRequestType.DP_SHUTDOWN:
+            if self.shutdown_state == EngineShutdownState.RUNNING:
+                logger.info(
+                    "[shutdown] EngineCore: trigger received from DP engine %d",
+                    request,
+                )
+                self.shutdown_state = EngineShutdownState.REQUESTED
+        elif request_type == EngineCoreRequestType.START_DP_WAVE:
             if self.ignore_start_dp_wave:
                 return
             new_wave, exclude_eng_index = request

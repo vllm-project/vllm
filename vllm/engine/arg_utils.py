@@ -542,6 +542,9 @@ class EngineArgs:
     data_parallel_coordinator_startup_timeout_seconds: int = (
         ParallelConfig.data_parallel_coordinator_startup_timeout_seconds
     )
+    data_parallel_peer_timeout_seconds: int = (
+        ParallelConfig.data_parallel_peer_timeout_seconds
+    )
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
@@ -1320,6 +1323,10 @@ class EngineArgs:
         parallel_group.add_argument(
             "--data-parallel-coordinator-startup-timeout-seconds",
             **parallel_kwargs["data_parallel_coordinator_startup_timeout_seconds"],
+        )
+        parallel_group.add_argument(
+            "--data-parallel-peer-timeout-seconds",
+            **parallel_kwargs["data_parallel_peer_timeout_seconds"],
         )
         parallel_group.add_argument(
             "--data-parallel-backend",
@@ -2718,6 +2725,7 @@ class EngineArgs:
             data_parallel_coordinator_startup_timeout_seconds=(
                 self.data_parallel_coordinator_startup_timeout_seconds
             ),
+            data_parallel_peer_timeout_seconds=self.data_parallel_peer_timeout_seconds,
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
             is_moe_model=model_config.is_moe,

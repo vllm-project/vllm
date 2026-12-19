@@ -281,6 +281,9 @@ async def serve_http(
     app.state.request_shutdown = request_shutdown
 
     engine_client = app.state.engine_client
+    if engine_client is not None:
+        # A drain shutdown of a peer DP rank drains this server too.
+        engine_client.set_dp_shutdown_callback(request_shutdown)
     watchdog_task = (
         loop.create_task(watchdog_loop(server, engine_client))
         if engine_client is not None

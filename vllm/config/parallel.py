@@ -300,6 +300,12 @@ class ParallelConfig:
     """Seconds the frontend waits for the DP coordinator to report its ZMQ
     socket addresses at startup. The wait must fit in a signed 32-bit
     millisecond count."""
+    data_parallel_peer_timeout_seconds: int = Field(default=30, ge=0)
+    """Seconds without a heartbeat after which a DP MoE rank, or the DP
+    coordinator, is treated as lost. The surviving ranks then fail instead of
+    blocking in their next collective, so the deployment can be restarted.
+    Applies with the `mp` DP backend once engines are running. 0 disables the
+    check."""
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
     data_parallel_master_port: int = 29500
@@ -1253,6 +1259,7 @@ class ParallelConfig:
             "_coord_store_port",
             "data_parallel_rpc_port",
             "data_parallel_coordinator_startup_timeout_seconds",
+            "data_parallel_peer_timeout_seconds",
             "rank",
             "master_addr",
             "master_port",
