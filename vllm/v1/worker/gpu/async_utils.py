@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import ctypes
+import functools
+from collections import deque
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -11,6 +14,12 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
+from vllm.utils.inflight_d2h import (
+    _INFLIGHT_D2H_DONE_CHECKS,
+    has_inflight_d2h,
+)
+from vllm.utils.platform_utils import is_uva_available
+from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -142,7 +151,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
-        self._has_fault: torch.Tensor | None = None
+        self._has_fault: np.ndarray | None = None
         self._has_fault_gpu: torch.Tensor | None = None
         if check_ep_fault:
             # Computed on the main stream: the copy stream only carries copies.
@@ -190,7 +199,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
                     num_rejected=async_copy_to_np(sampler_output.num_rejected),
                 )
             if self._has_fault_gpu is not None:
-                self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+                self._has_fault = async_copy_to_np(self._has_fault_gpu)
             self.copy_event.record(copy_stream)
 
     def wait_for_stream(self, main_stream: torch.Stream) -> None:
@@ -355,7 +364,241 @@ class AsyncKVChecksumOutput(AsyncModelRunnerOutput):
         return self.output.get_kv_connector_output()
 
 
+# Small D2H control payloads (<= 64 KiB) are routed through UVA-mapped pinned
+# host memory via an SM elementwise kernel (PCIe posted writes) while a bulk
+# D2H DMA transfer (e.g. KV-cache offload) is in flight. When no bulk D2H is
+# active, `async_copy_to_np` stays on `.to("cpu", non_blocking=True, copy=True)`
+# so idle steps incur zero extra host overhead.
+_UVA_D2H_MAX_BYTES = 64 * 1024
+_UVA_D2H_SMALL_BUCKET = 4 * 1024
+_UVA_D2H_MED_BUCKET = 16 * 1024
+_UVA_D2H_MAX_SLOTS_PER_BUCKET = 64
+
+_NP_INT64 = np.dtype(np.int64)
+_NP_INT32 = np.dtype(np.int32)
+_TORCH_TO_NP_DTYPE: dict[torch.dtype, np.dtype[Any]] = {
+    torch.bool: np.dtype(np.bool_),
+    torch.uint8: np.dtype(np.uint8),
+    torch.int8: np.dtype(np.int8),
+    torch.int16: np.dtype(np.int16),
+    torch.int32: _NP_INT32,
+    torch.int64: _NP_INT64,
+    torch.float16: np.dtype(np.float16),
+    torch.float32: np.dtype(np.float32),
+    torch.float64: np.dtype(np.float64),
+}
+
+
+class _UvaD2HSlot:
+    __slots__ = (
+        "cpu_u8",
+        "uva_u8",
+        "uva_i32",
+        "uva_i64",
+        "ready_event",
+        "data_ptr",
+    )
+
+    def __init__(self, size_bytes: int):
+        self.cpu_u8 = torch.empty(
+            size_bytes, dtype=torch.uint8, device="cpu", pin_memory=True
+        )
+        self.uva_u8 = get_accelerator_view_from_cpu_tensor(self.cpu_u8)
+        # Pre-build typed UVA views once per slot to avoid per-call `.view()`
+        # overhead on the hot `int32`/`int64` control-plane paths.
+        self.uva_i32 = self.uva_u8.view(torch.int32)
+        self.uva_i64 = self.uva_u8.view(torch.int64)
+        self.ready_event = torch.Event(blocking=False)
+        self.data_ptr = self.cpu_u8.data_ptr()
+
+
+@functools.cache
+def _make_lease_buf_cls(bucket_bytes: int) -> Any:
+    base: Any = ctypes.c_uint8 * bucket_bytes
+
+    class _UvaD2HLeaseBuf(base):
+        __slots__ = ("_slot", "_pool")
+
+        def __del__(self) -> None:
+            slot = getattr(self, "_slot", None)
+            pool = getattr(self, "_pool", None)
+            if slot is not None and pool is not None:
+                self._slot = None
+                self._pool = None
+                pool.release(slot)
+
+    return _UvaD2HLeaseBuf
+
+
+class _UvaD2HPool:
+    """Per-(device, bucket) pool of UVA-mapped host slots with view-tracked
+    lifetimes.
+
+    Each returned NumPy array (and any slice/view derived from it) holds a
+    buffer reference to a lightweight lease object; the slot returns to the
+    free queue only once all NumPy views drop to refcount 0, and is reused
+    only after its previous GPU write event has retired.
+    """
+
+    def __init__(self, bucket_bytes: int):
+        self.bucket_bytes = bucket_bytes
+        self._free: deque[_UvaD2HSlot] = deque()
+        self._allocated = 0
+        self._lease_cls = _make_lease_buf_cls(bucket_bytes)
+
+    def acquire(self) -> _UvaD2HSlot | None:
+        # Prefer a freed slot whose prior GPU write has already retired.
+        for _ in range(len(self._free)):
+            try:
+                slot = self._free.popleft()
+            except IndexError:
+                break
+            if slot.ready_event.query():
+                return slot
+            self._free.append(slot)
+
+        if self._allocated < _UVA_D2H_MAX_SLOTS_PER_BUCKET:
+            slot = _UvaD2HSlot(self.bucket_bytes)
+            self._allocated += 1
+            return slot
+
+        # At pool cap: wait on the oldest freed slot if one is available.
+        try:
+            slot = self._free.popleft()
+        except IndexError:
+            return None
+        slot.ready_event.synchronize()
+        return slot
+
+    def release(self, slot: _UvaD2HSlot) -> None:
+        self._free.append(slot)
+
+    def make_view(
+        self,
+        slot: _UvaD2HSlot,
+        shape: tuple[int, ...],
+        np_dtype: np.dtype[Any],
+        count: int,
+    ) -> np.ndarray:
+        lease = self._lease_cls.from_address(slot.data_ptr)
+        lease._slot = slot
+        lease._pool = self
+        arr = np.frombuffer(lease, dtype=np_dtype, count=count)
+        return arr if len(shape) == 1 else arr.reshape(shape)
+
+
+_UVA_D2H_POOLS: dict[tuple[int, int], _UvaD2HPool] = {}
+_UVA_D2H_UNSUPPORTED_DEVICES: set[int] = set()
+_DEFAULT_4K_DEV_IDX: int | None = None
+_DEFAULT_4K_POOL: _UvaD2HPool | None = None
+
+
+def _get_uva_d2h_pool(dev_idx: int, nbytes: int) -> _UvaD2HPool:
+    global _DEFAULT_4K_DEV_IDX, _DEFAULT_4K_POOL
+    if nbytes <= _UVA_D2H_SMALL_BUCKET:
+        if dev_idx == _DEFAULT_4K_DEV_IDX and _DEFAULT_4K_POOL is not None:
+            return _DEFAULT_4K_POOL
+        bucket_bytes = _UVA_D2H_SMALL_BUCKET
+    elif nbytes <= _UVA_D2H_MED_BUCKET:
+        bucket_bytes = _UVA_D2H_MED_BUCKET
+    else:
+        bucket_bytes = _UVA_D2H_MAX_BYTES
+
+    key = (dev_idx, bucket_bytes)
+    pool = _UVA_D2H_POOLS.get(key)
+    if pool is None:
+        pool = _UvaD2HPool(bucket_bytes)
+        _UVA_D2H_POOLS[key] = pool
+    if bucket_bytes == _UVA_D2H_SMALL_BUCKET and _DEFAULT_4K_POOL is None:
+        _DEFAULT_4K_DEV_IDX = dev_idx
+        _DEFAULT_4K_POOL = pool
+    return pool
+
+
+def _sm_write_slot(x: torch.Tensor, slot: _UvaD2HSlot, nbytes: int) -> None:
+    # Fast path for contiguous int64/int32 control tensors (sampled_token_ids,
+    # num_sampled, num_drafted, num_verified, num_nans, num_rejected, drafts):
+    # uses pre-built typed UVA views and skips `.view(uint8)` / alignment checks.
+    # An SM elementwise op (`torch.add` / `torch.bitwise_or`) is used instead
+    # of `.copy_()`, because PyTorch dispatches `.copy_()` on UVA buffers to
+    # `cudaMemcpyAsync`, which still stalls behind bulk D2H DMA transfers.
+    dtype = x.dtype
+    if x.is_contiguous():
+        if dtype is torch.int64:
+            src = x if x.ndim == 1 else x.reshape(-1)
+            torch.add(src, 0, out=slot.uva_i64[: src.numel()])
+            return
+        if dtype is torch.int32:
+            src = x if x.ndim == 1 else x.reshape(-1)
+            torch.add(src, 0, out=slot.uva_i32[: src.numel()])
+            return
+        src = x
+    else:
+        src = x.contiguous()
+
+    src_u8 = src.reshape(-1).view(torch.uint8)
+    if nbytes % 8 == 0 and (src_u8.data_ptr() & 7) == 0:
+        torch.bitwise_or(src_u8.view(torch.int64), 0, out=slot.uva_i64[: nbytes >> 3])
+    elif nbytes % 4 == 0 and (src_u8.data_ptr() & 3) == 0:
+        torch.bitwise_or(src_u8.view(torch.int32), 0, out=slot.uva_i32[: nbytes >> 2])
+    else:
+        torch.bitwise_or(src_u8, 0, out=slot.uva_u8[:nbytes])
+
+
+def _try_uva_sm_copy_to_np(
+    x: torch.Tensor, nbytes: int, np_dtype: np.dtype[Any]
+) -> np.ndarray | None:
+    cur_dev = torch.accelerator.current_device_index()
+    dev_idx = x.device.index if x.device.index is not None else cur_dev
+    if dev_idx in _UVA_D2H_UNSUPPORTED_DEVICES:
+        return None
+
+    pool = _get_uva_d2h_pool(dev_idx, nbytes)
+    if dev_idx == cur_dev:
+        try:
+            slot = pool.acquire()
+        except (RuntimeError, ValueError, NotImplementedError):
+            _UVA_D2H_UNSUPPORTED_DEVICES.add(dev_idx)
+            return None
+        if slot is None:
+            return None
+        _sm_write_slot(x, slot, nbytes)
+        slot.ready_event.record()
+    else:
+        with torch.accelerator.device_index(dev_idx):
+            try:
+                slot = pool.acquire()
+            except (RuntimeError, ValueError, NotImplementedError):
+                _UVA_D2H_UNSUPPORTED_DEVICES.add(dev_idx)
+                return None
+            if slot is None:
+                return None
+            _sm_write_slot(x, slot, nbytes)
+            slot.ready_event.record()
+
+    return pool.make_view(slot, tuple(x.shape), np_dtype, x.numel())
+
+
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
+    if (
+        _INFLIGHT_D2H_DONE_CHECKS
+        and x.is_cuda
+        and current_platform.is_cuda()
+        and is_uva_available()
+        and has_inflight_d2h()
+    ):
+        np_dtype = _TORCH_TO_NP_DTYPE.get(x.dtype)
+        if np_dtype is not None:
+            nbytes = x.nbytes
+            if nbytes == 0:
+                return np.empty(x.shape, dtype=np_dtype)
+            if (
+                nbytes <= _UVA_D2H_MAX_BYTES
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                arr = _try_uva_sm_copy_to_np(x, nbytes, np_dtype)
+                if arr is not None:
+                    return arr
     return x.to("cpu", non_blocking=True, copy=True).numpy()
 
 
