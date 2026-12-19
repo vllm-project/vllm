@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import os
 from typing import TYPE_CHECKING
 
@@ -240,6 +241,61 @@ def parse_fine_tuned_lora_name(
         return new_name, parts[-1] == "lora_embedding_A"
 
     raise ValueError(f"{name} is unsupported LoRA weight")
+
+
+def get_transformers_renames(hf_config: PreTrainedConfig) -> "WeightsMapper | None":
+    """Transformers' load-time renames for this model, reversed.
+
+    PEFT saves adapters under the module names Transformers uses at runtime, which
+    its `conversion_mapping` may have renamed from the checkpoint's (e.g. GLM-5.3's
+    `self_attn.f_a_proj` -> `self_attn.forget_gate.f_a_proj`). As in Transformers'
+    `revert_weight_conversion`, the model is created on the meta device so that each
+    sub-model's renames are scoped, and they are undone in reverse order. If it
+    cannot be created, the unscoped renames of the `model_type` are used instead.
+    """
+    import torch
+    import transformers
+    from transformers.conversion_mapping import (
+        get_checkpoint_conversion_mapping,
+        get_model_conversion_mapping,
+    )
+    from transformers.core_model_loading import PrefixChange, WeightRenaming
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
+
+    from vllm.model_executor.models.utils import WeightsMapper
+
+    model_type = hf_config.model_type
+    if model_type not in CONFIG_MAPPING_NAMES:
+        return None
+    transforms = get_checkpoint_conversion_mapping(model_type) or []
+    archs = hf_config.architectures or []
+    if model_cls := next(
+        (c for a in archs if (c := getattr(transformers, a, None))), None
+    ):
+        config_cls = getattr(transformers, CONFIG_MAPPING_NAMES[model_type])
+        try:
+            # vLLM may replace the config class with one Transformers can't use
+            if type(hf_config) is config_cls:
+                config = copy.deepcopy(hf_config)
+            else:
+                config = config_cls.from_pretrained(hf_config.name_or_path)
+            with torch.device("meta"):
+                model = model_cls._from_config(config)
+            transforms = get_model_conversion_mapping(model, add_legacy=False)
+        except Exception as e:
+            logger.warning(
+                "Failed to create %s to get its checkpoint renamings, using those "
+                "of model type %r instead: %s",
+                model_cls.__name__,
+                model_type,
+                e,
+            )
+    renames = [
+        t.reverse_transform()
+        for t in reversed(transforms)
+        if isinstance(t, WeightRenaming) and not isinstance(t, PrefixChange)
+    ]
+    return WeightsMapper(orig_to_new_renaming=renames) if renames else None
 
 
 def is_base_embedding_weights(name: str) -> bool:
