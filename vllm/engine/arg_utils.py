@@ -2046,7 +2046,9 @@ class EngineArgs:
             type=int,
             default=0,
             help="Shutdown timeout in seconds. 0 = abort in-flight requests, "
-            ">0 = wait up to this long for them, then abort the rest.",
+            ">0 = wait up to this long for them, then abort the rest. Endpoint "
+            "plugin drains run during the first --endpoint-plugin-drain-timeout "
+            "seconds of it (default half).",
         )
 
         parser.add_argument(

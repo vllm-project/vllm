@@ -1015,6 +1015,10 @@ class AsyncLLM(EngineClient):
         if self.log_requests:
             logger.info("Aborted request(s) %s.", ",".join(request_ids))
 
+    async def abort_all(self) -> None:
+        """Abort every unfinished request of this client."""
+        await self.abort(list(self.output_processor.request_states), internal=True)
+
     async def notify_kv_transfer_request_rejected(
         self,
         request_id: str,

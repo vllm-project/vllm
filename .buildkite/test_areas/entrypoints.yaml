@@ -158,7 +158,11 @@ steps:
     --ignore=tests/entrypoints/e2e/serve/dev/rpc
   - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/e2e/serve/dev/rpc
   - pytest -v -s tests/entrypoints/e2e/scale_out
-  - pytest -v -s tests/entrypoints/e2e/launchers
+  # The Plugin Integration step runs this module with the plugin it needs.
+  - >-
+    pytest -v -s
+    tests/entrypoints/e2e/launchers
+    --ignore=tests/entrypoints/e2e/launchers/test_shutdown_plugin_drain.py
   - pytest -v -s tests/entrypoints/e2e/rl
   mirror:
     amd:
