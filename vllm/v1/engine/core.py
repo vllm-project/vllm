@@ -1841,13 +1841,10 @@ class EngineCoreProc(EngineCore):
             if engine_core is not None:
                 engine_core.shutdown()
             if clean_shutdown:
-                from vllm.platforms import current_platform
-
-                if current_platform.is_rocm():
-                    # Cleanup above already unfreezes and collects the heap.
-                    # Freeze the surviving graph to skip another slow cyclic-GC
-                    # scan during finalization; process exit reclaims it.
-                    gc.freeze()
+                # Cleanup above already unfreezes and collects the heap.
+                # Freeze the surviving graph to skip another slow cyclic-GC
+                # scan during finalization; process exit reclaims it.
+                gc.freeze()
 
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
