@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator
 from typing import TYPE_CHECKING
 
+import torch
 import torch.nn as nn
 
 import vllm.envs as envs
@@ -59,6 +60,32 @@ class BaseOffloader(ABC):
     stack (e.g. `PrefetchOffloader`, which schedules prefetches over a
     circular layer stack) must keep this `False`.
     """
+
+    offload_params: set[str]
+    """Parameter name segments selected for offloading; empty selects all."""
+
+    def targets(self, param_name: str) -> bool:
+        """Whether `offload_params` selects the parameter `param_name`."""
+        # Dots match full segments only: "experts.w2_weight" matches
+        # "mlp.experts.w2_weight" but not "mlp.experts.w2_weight_scale".
+        return not self.offload_params or any(
+            f".{param}." in f".{param_name}." for param in self.offload_params
+        )
+
+    def should_offload(self, param_name: str, param: torch.Tensor) -> bool:
+        """Whether to offload `param`: selected, and holding data."""
+        if not self.targets(param_name):
+            return False
+        # Online quantization creates meta weights and replaces them after
+        # loading; they have no data to offload.
+        # TODO: offload the quantized weights once they exist.
+        if param.is_meta:
+            logger.warning_once(
+                "CPU offloading skips weights that online quantization "
+                "creates at load time: they stay in GPU memory."
+            )
+            return False
+        return True
 
     @abstractmethod
     def wrap_modules(

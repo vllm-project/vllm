@@ -165,7 +165,7 @@ def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
     if not (
         isinstance(offloader, UVAOffloader)
         and offloader.uva_offloading
-        and offloader.cpu_offload_params
+        and offloader.offload_params
     ):
         return
 
