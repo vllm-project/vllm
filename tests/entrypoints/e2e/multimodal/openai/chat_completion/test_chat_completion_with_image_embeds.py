@@ -17,7 +17,6 @@ from vllm.utils.serial_utils import tensor2base64
 
 # any model with a chat template should work here
 MODEL_NAME = "llava-hf/llava-1.5-7b-hf"
-CONFIG = AutoConfig.from_pretrained(MODEL_NAME)
 MAXIMUM_IMAGES = 2
 
 
@@ -92,7 +91,8 @@ async def test_chat_completions_with_image_embeds(
 async def test_chat_completions_with_mixed_image_embed_dtypes(
     client_with_image_embeds: openai.AsyncOpenAI,
 ):
-    first = torch.zeros((1, CONFIG.text_config.hidden_size), dtype=torch.uint8)
+    hidden_size = AutoConfig.from_pretrained(MODEL_NAME).text_config.hidden_size
+    first = torch.zeros((1, hidden_size), dtype=torch.uint8)
     second = tensor2base64(torch.full_like(first, 0.5, dtype=torch.bfloat16))
 
     async def complete(first_embed: torch.Tensor):
