@@ -33,7 +33,7 @@ import inspect
 from argparse import Namespace
 from copy import copy
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
@@ -50,6 +50,10 @@ if TYPE_CHECKING:
     from vllm.tasks import SupportedTask
 
 logger = init_logger(__name__)
+
+# A top level app route that serves at most one `APIRoute`, with the full path
+# and the `APIRoute` it serves.
+_Entry = tuple[BaseRoute, str | None, APIRoute | None]
 
 
 @runtime_checkable
@@ -146,44 +150,115 @@ def attach_endpoint_plugins(
     from vllm.plugins import load_endpoint_plugins
 
     endpoint_plugins = load_endpoint_plugins(supported_tasks)
+    app.state.endpoint_plugins = endpoint_plugins
+    if not endpoint_plugins:
+        return
     existing_routes = {id(route): route for route in app.routes}
     for plugin in endpoint_plugins:
         plugin.attach_router(app)
 
-    routes: list[BaseRoute] = []
-    for route in app.routes:
-        if id(route) in existing_routes or not isinstance(route, APIRoute):
-            routes.append(route)
-            continue
+    plugin_paths = {
+        path
+        for route in app.routes
+        if id(route) not in existing_routes
+        for _, path, _ in _flatten(route)
+    }
+    routes: list[_Entry] = []
+    for top_level_route in app.routes:
+        is_new = id(top_level_route) not in existing_routes
+        entries = _flatten(top_level_route)
+        if not is_new and all(path not in plugin_paths for _, path, _ in entries):
+            # Nothing to replace here, keep the route as it is.
+            entries = [(top_level_route, None, None)]
+        for route, path, api_route in entries:
+            if not is_new or api_route is None:
+                routes.append((route, path, api_route))
+                continue
 
-        insert_at = len(routes)
-        retained: list[BaseRoute] = []
-        for previous in routes:
-            if (
-                isinstance(previous, APIRoute)
-                and previous.path == route.path
-                and previous.methods & route.methods
-            ):
-                logger.info(
-                    "Endpoint plugin overrides %s %s",
-                    ", ".join(sorted(previous.methods & route.methods)),
-                    route.path,
-                )
-                # Keep replacements ahead of mounts, preserving other methods.
-                insert_at = min(insert_at, len(retained))
-                methods = previous.methods - route.methods
-                if not methods:
-                    continue
-                previous = copy(previous)
-                previous.methods = methods
-            retained.append(previous)
-        retained.insert(insert_at, route)
-        routes = retained
+            insert_at = len(routes)
+            retained: list[_Entry] = []
+            for previous in routes:
+                _, previous_path, previous_api_route = previous
+                if (
+                    previous_api_route is not None
+                    and previous_path == path
+                    and previous_api_route.methods & api_route.methods
+                ):
+                    logger.info(
+                        "Endpoint plugin overrides %s %s",
+                        ", ".join(
+                            sorted(previous_api_route.methods & api_route.methods)
+                        ),
+                        path,
+                    )
+                    # Keep replacements ahead of mounts, preserving other methods.
+                    insert_at = min(insert_at, len(retained))
+                    methods = previous_api_route.methods - api_route.methods
+                    if not methods:
+                        continue
+                    previous = _with_methods(previous, methods)
+                retained.append(previous)
+            retained.insert(insert_at, (route, path, api_route))
+            routes = retained
 
-    app.router.routes[:] = routes
-    if endpoint_plugins:
-        app.openapi_schema = None
-    app.state.endpoint_plugins = endpoint_plugins
+    app.router.routes[:] = [route for route, _, _ in routes]
+    app.openapi_schema = None
+
+
+def _flatten(route: BaseRoute, prefix: str = "") -> list[_Entry]:
+    """Split `route` into entries that each serve at most one `APIRoute`,
+    in matching order.
+
+    FastAPI < 0.137 copies the routes of `include_router()` into `app.routes`,
+    so they are already flat. FastAPI >= 0.137 keeps each include as one entry
+    that wraps the original router. Such an entry is split into one entry per
+    route of the router, each wrapping a copy of the router that holds only
+    that route, so the original router is never modified. FastAPI has no
+    public API for this, so it rebuilds the entry the way `include_router()`
+    does, from the private `original_router` and `include_context`.
+    """
+    if isinstance(route, APIRoute):
+        return [(route, prefix + route.path, route)]
+    router = getattr(route, "original_router", None)
+    context = getattr(route, "include_context", None)
+    if router is None or context is None or not router.routes:
+        return [(route, None, None)]
+    included: Any = route
+    child_prefix = prefix + context.prefix
+    return [
+        (_wrap(included, child), path, api_route)
+        for router_route in router.routes
+        for child, path, api_route in _flatten(router_route, child_prefix)
+    ]
+
+
+def _wrap(included: Any, route: BaseRoute) -> BaseRoute:
+    """Return a copy of the include entry `included` that serves only `route`."""
+    router = copy(included.original_router)
+    router.routes = [route]
+    return type(included)(
+        original_router=router, include_context=included.include_context
+    )
+
+
+def _with_methods(entry: _Entry, methods: set[str]) -> _Entry:
+    """Return a copy of an entry from `_flatten` whose `APIRoute` serves only
+    `methods`."""
+    route, path, api_route = entry
+    assert api_route is not None
+    api_route = copy(api_route)
+    api_route.methods = methods
+    return _replace_api_route(route, api_route), path, api_route
+
+
+def _replace_api_route(route: BaseRoute, api_route: APIRoute) -> BaseRoute:
+    """Return a copy of an entry from `_flatten` that serves `api_route`."""
+    if isinstance(route, APIRoute):
+        return api_route
+    # Each router in an entry from `_flatten` holds exactly one route.
+    included: Any = route
+    child = _replace_api_route(included.original_router.routes[0], api_route)
+    return _wrap(included, child)
 
 
 async def init_endpoint_plugins_state(
