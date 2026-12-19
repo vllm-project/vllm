@@ -194,6 +194,39 @@ class MuseReasoningParser(ReasoningParser):
     ) -> bool:
         return self.is_reasoning_end(list(input_ids))
 
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        """Whether the grammar may constrain the token after `input_ids`.
+
+        `is_reasoning_end` stays tool-only because `DelegatingParser` reads it
+        as the hand-off to the tool parser. A `to=user` answer is where a
+        constrained response starts, so the structured-output gate asks this
+        instead and a plain answer turn still gets its grammar.
+        """
+        if self.is_reasoning_end(input_ids):
+            return True
+        try:
+            text = self.model_tokenizer.decode(input_ids)
+        except Exception:
+            return False
+        return self._answer_channel_open(text)
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        return self.is_structured_output_start(list(input_ids))
+
+    @classmethod
+    def _answer_channel_open(cls, text: str) -> bool:
+        """True once the current turn has opened a `to=user` body that is still
+        open. A closed answer from an earlier turn (the prompt) must not start
+        the grammar, and neither must an answer that already ended.
+        """
+        scoped = _current_assistant_turn(text)
+        headers = list(_MUSE_HEADER_RE.finditer(scoped))
+        if not headers or headers[-1].group("recipient") != "user":
+            return False
+        return _MUSE_BOUNDARY_RE.search(scoped, headers[-1].end()) is None
+
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving
         # path uses extract_reasoning() for the final split.
