@@ -108,6 +108,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `intern-s2-mobius`         | `InternS2MobiusForConditionalGeneration`      | `internlm/Intern-S2-Mobius`                           |
 | `internvl`                 | `InternVLChatModel`                           | `OpenGVLab/InternVL3-1B`, etc.                        |
 | `internvl-hf`              | `InternVLForConditionalGeneration`            | `OpenGVLab/InternVL3-1B-hf`, etc.                     |
+| `kanana-v`                 | `KananaVForConditionalGeneration`             | `kakaocorp/kanana-1.5-v-3b-instruct`                  |
 | `kimi-k2.5`                | `KimiK25ForConditionalGeneration`             | `moonshotai/Kimi-K2.5`, etc.                          |
 | `kimi-k3`                  | `KimiK3ForConditionalGeneration`              | `moonshotai/Kimi-K3`                                  |
 | `lfm2-vl`                  | `Lfm2VlForConditionalGeneration`              | `LiquidAI/LFM2-VL-450M`, etc.                         |
