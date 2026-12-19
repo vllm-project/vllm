@@ -45,6 +45,28 @@ def _call(city: str) -> str:
     return f"\n<tool_call>\n{json.dumps(body)}\n</tool_call>"
 
 
+def _fenced_call_example(city: str) -> str:
+    return (
+        "Example format:\n```\n"
+        f"<tool_call>\n"
+        f"{json.dumps({'name': 'get_weather', 'arguments': {'city': city}})}\n"
+        f"</tool_call>\n"
+        "```\nDone."
+    )
+
+
+def _fenced_python_with_literal_backticks() -> str:
+    return 'Here is an example:\n```python\nprint("```")\n```'
+
+
+def _fenced_with_info_string_line() -> str:
+    return "Example:\n```\n```json" + _call("Paris") + "\n```"
+
+
+def _unclosed_fence() -> str:
+    return "Example:\n```\ncode" + _call("Paris")
+
+
 # (model output, reasoning, content, tool-call cities)
 CASES = {
     "direct_answer": ("17*23 = 391.", "", "17*23 = 391.", []),
@@ -73,6 +95,33 @@ CASES = {
         "Need the tool.",
         "\nChecking now.",
         ["Paris"],
+    ),
+    # A quoted example of the call format must not run as a real call.
+    "fenced_tool_call_example": (
+        _fenced_call_example("Paris"),
+        "",
+        _fenced_call_example("Paris"),
+        [],
+    ),
+    # A ``` inside a fenced string must not hide the next real tool call.
+    "fence_literal_then_tool": (
+        _fenced_python_with_literal_backticks() + _call("Paris"),
+        "",
+        _fenced_python_with_literal_backticks(),
+        ["Paris"],
+    ),
+    # A fence line with an info string cannot close an open fence.
+    "info_string_line_inside_fence": (
+        _fenced_with_info_string_line(),
+        "",
+        _fenced_with_info_string_line(),
+        [],
+    ),
+    "unclosed_fence_then_tool": (
+        _unclosed_fence(),
+        "",
+        _unclosed_fence(),
+        [],
     ),
 }
 
