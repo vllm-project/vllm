@@ -190,7 +190,7 @@ class PreparedMla:
     def process_weights_after_loading(self, attention):
         """After a weight reload: refill the gathered "proj" W_UV in place
         (collective, as at build)."""
-        if self.uv_gathered is not None:
+        if self.dcp is not None and self.uv_gathered is not None:
             self.uv_gathered[0].copy_(self.dcp.gather_heads(attention.W_UV))
 
     def prepare_cache(self, kv):

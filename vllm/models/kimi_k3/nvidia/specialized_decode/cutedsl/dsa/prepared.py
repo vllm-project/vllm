@@ -405,7 +405,7 @@ class PreparedDsa:
     def process_weights_after_loading(self, attention):
         """After a weight reload: refill the gathered "proj" W_UV in place
         (collective, as at build)."""
-        if self.uv_gathered is not None:
+        if self.box is not None and self.uv_gathered is not None:
             self.uv_gathered[0].copy_(self.box.gather_heads(self.layer.W_UV))
 
     @property
