@@ -804,6 +804,7 @@ def make_kv_cache_config(
     sw_size: int = 128,
     num_blocks: int = 100,
     enable_prefix_caching: bool = False,
+    mamba_block_size: int | None = None,
 ) -> KVCacheConfig:
     kv_cache_groups = [
         make_kv_cache_group(
@@ -835,7 +836,7 @@ def make_kv_cache_config(
             make_kv_cache_group(
                 ["mamba0", "mamba1"],
                 MambaSpec(
-                    block_size=block_size,
+                    block_size=mamba_block_size or block_size,
                     shapes=((16,), (16,)),
                     dtypes=(torch.float16,),
                 ),
