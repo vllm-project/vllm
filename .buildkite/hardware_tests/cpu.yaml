@@ -229,10 +229,13 @@ steps:
   - vllm/platforms/cpu.py
   - vllm/distributed/parallel_state.py
   - vllm/distributed/device_communicators/cpu_communicator.py
+  - vllm/v1/worker/gpu/pp_utils.py
+  - tests/v1/worker/cpu/test_pp_sampled_recv.py
   - .buildkite/scripts/hardware_ci/run-cpu-distributed-smoke-test.sh
   commands:
     - |
       bash .buildkite/scripts/hardware_ci/run-cpu-test.sh 10m "
+      pytest -x -v -s tests/v1/worker/cpu/test_pp_sampled_recv.py &&
       bash .buildkite/scripts/hardware_ci/run-cpu-distributed-smoke-test.sh tp_pp"
 
 - label: CPU-Distributed Tests (DP+TP)
