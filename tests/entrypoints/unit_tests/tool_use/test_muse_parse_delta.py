@@ -228,3 +228,69 @@ def test_parse_delta_commentary_tool_and_answer(parser_cls, tok, chunk):
     assert len(tools) == 1
     assert tools[0][1] == "weather.get"
     assert json.loads(tools[0][2]) == {"city": "Paris"}
+
+
+_CALL = (
+    "<|start|>assistant to=weather.get<|message|>"
+    '<atem:function_calls><atem:invoke name="weather.get">'
+    '<atem:parameter name="city">Paris</atem:parameter>'
+    "</atem:invoke></atem:function_calls><|eom|>"
+)
+_USER = "<|start|>user<|message|>Weather in Paris?<|eom|>"
+_THINK = "<|start|>assistant to=self<|message|>Check it.<|eom|>"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        PROMPT,
+        _USER * 3 + "<|start|>assistant",  # multi-turn, generation prompt
+        _USER + _THINK + "<|start|>assistant to=user<|message|>Sunny",  # assistant last
+        _USER + _THINK + _CALL,  # tool call in the current turn: reasoning ended
+        _USER + _CALL + "<|start|>tool<|message|>20C<|eom|><|start|>assistant",
+        _USER + _CALL + _CALL,  # assistant turns after the last role header
+        " to=self<|message|>x<|eom|>" + _CALL,  # output ids: no role header
+        "no framing at all",
+    ],
+)
+@pytest.mark.parametrize("glimmer", [False, True])
+def test_is_reasoning_end_tail_decode_matches_full_decode(tok, raw, glimmer):
+    from vllm.reasoning.muse_glimmer_reasoning_parser import (
+        MuseGlimmerReasoningParser,
+    )
+    from vllm.reasoning.muse_reasoning_parser import MuseReasoningParser
+
+    parser = (MuseGlimmerReasoningParser if glimmer else MuseReasoningParser)(tok)
+    ids = tok.encode(raw, add_special_tokens=False)
+    full = tok.decode(ids)
+    assert full.endswith(parser._decode_scoped_tail(ids))
+    remainder = parser._tool_channel_remainder(full)
+    old = "<atem:function_calls>" in remainder or "<atem:invoke" in remainder
+    assert parser.is_reasoning_end(ids) == old
+
+
+@pytest.mark.skipif(
+    not os.path.isfile(os.environ.get("MUSE_PROMPT_BODY", "")),
+    reason="set MUSE_PROMPT_BODY to a chat request JSON (e.g. a long AgentX turn)",
+)
+@pytest.mark.parametrize("glimmer", [False, True])
+def test_is_reasoning_end_tail_decode_real_prompt(tok, glimmer):
+    from vllm.reasoning.muse_glimmer_reasoning_parser import (
+        MuseGlimmerReasoningParser,
+    )
+    from vllm.reasoning.muse_reasoning_parser import MuseReasoningParser
+
+    with open(os.environ["MUSE_PROMPT_BODY"]) as f:
+        messages = json.load(f)["messages"]
+    parser = (MuseGlimmerReasoningParser if glimmer else MuseReasoningParser)(tok)
+    for cut in (len(messages), 3, 2, 1):  # whole request, short prefixes
+        for gen in (True, False):
+            text = tok.apply_chat_template(
+                messages[:cut], tokenize=False, add_generation_prompt=gen
+            )
+            ids = tok.encode(text, add_special_tokens=False)
+            full = tok.decode(ids)
+            assert full.endswith(parser._decode_scoped_tail(ids))
+            remainder = parser._tool_channel_remainder(full)
+            old = "<atem:function_calls>" in remainder or "<atem:invoke" in remainder
+            assert parser.is_reasoning_end(ids) == old
