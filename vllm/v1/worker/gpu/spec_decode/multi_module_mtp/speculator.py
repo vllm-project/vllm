@@ -16,6 +16,7 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.model_states.interface import PromptEmbedsOverlay
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
@@ -27,6 +28,8 @@ logger = init_logger(__name__)
 
 
 class MultiModuleMTPSpeculator(DraftModelSpeculator):
+    inputs_embeds: torch.Tensor | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -37,8 +40,6 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         self.last_token_indices = torch.zeros(
             self.max_num_reqs, dtype=torch.int64, device=device
         )
-
-        self.inputs_embeds: torch.Tensor | None = None
 
         # Input id overrides for the last num_speculative_steps - 1 draft steps.
         # Used by chunked-prefilling requests to swap in the future prefill token
@@ -87,19 +88,21 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
-        if not self.supports_mm_inputs:
+        if self.inputs_embeds_size != self.hidden_size:
+            self.supports_prompt_embeds = False
+        if not (self.supports_mm_inputs or self.supports_prompt_embeds):
             return
 
         self.inputs_embeds = torch.zeros(
             self.max_num_tokens,
-            self.hidden_size,
+            self.inputs_embeds_size,
             dtype=self.dtype,
             device=self.device,
         )
         self.cached_draft_input_embeds = torch.zeros(
             self.max_num_reqs,
             self.num_speculative_steps - 1,
-            self.hidden_size,
+            self.inputs_embeds_size,
             dtype=self.dtype,
             device=self.device,
         )
@@ -178,6 +181,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> torch.Tensor:
         num_reqs = input_batch.num_reqs
         seq_lens_cpu_upper_bound = input_batch.seq_lens_cpu_upper_bound
@@ -208,6 +212,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
             last_sampled,
             next_prefill_tokens,
             mm_inputs,
+            prompt_embeds_overlay=prompt_embeds_overlay if not dummy_run else None,
         )
 
         # When all requests are decoding (no true prefills), each has
@@ -353,6 +358,7 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # [num_prefill_lookahead, max_num_reqs]
         next_prefill_tokens: torch.Tensor,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        prompt_embeds_overlay: PromptEmbedsOverlay | None = None,
     ) -> None:
         num_reqs = input_batch.num_reqs
         prepare_input_buffers(
@@ -384,12 +390,11 @@ class MultiModuleMTPSpeculator(DraftModelSpeculator):
         # embeddings, or the rejection re-prefill gap would be re-embedded
         # from token ids incorrectly.
         if self.inputs_embeds is not None:
-            mm_embeds, is_mm_embed = mm_inputs or (None, None)
-            self.inputs_embeds[:num_tokens] = self.model.embed_input_ids(
-                self.input_buffers.input_ids[:num_tokens],
-                multimodal_embeddings=mm_embeds,
-                is_multimodal=is_mm_embed,
+            self.inputs_embeds[:num_tokens] = self._embed_input_ids(
+                self.input_buffers.input_ids[:num_tokens], mm_inputs
             )
+            if prompt_embeds_overlay is not None:
+                prompt_embeds_overlay(input_batch, self.inputs_embeds)
 
         prepare_input_hidden_states_and_embeddings(
             num_reqs,

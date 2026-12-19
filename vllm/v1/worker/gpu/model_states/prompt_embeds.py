@@ -42,7 +42,9 @@ class PromptEmbedsState:
         self.device = device
 
         # UVA is also reported as available on CPU, which cannot pin memory.
-        self.use_uva = is_pin_memory_available() and is_uva_available()
+        self.use_uva = (
+            device.type != "cpu" and is_pin_memory_available() and is_uva_available()
+        )
         # req_id -> (embeds, is_token_ids mask or None). Holds the references
         # that keep the pointer table below valid.
         self.tensors: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
@@ -56,12 +58,24 @@ class PromptEmbedsState:
         self.embeds_ptrs = UvaBackedTensor(max_num_reqs, dtype=torch.uint64)
         self.mask_ptrs = UvaBackedTensor(max_num_reqs, dtype=torch.uint64)
         self.embeds_lens = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
+        self._embeds_ptrs_gpu = torch.zeros(
+            max_num_reqs, dtype=torch.uint64, device=device
+        )
+        self._mask_ptrs_gpu = torch.zeros(
+            max_num_reqs, dtype=torch.uint64, device=device
+        )
+        self._embeds_lens_gpu = torch.zeros(
+            max_num_reqs, dtype=torch.int32, device=device
+        )
+        self._dirty = False
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         self.remove_request(new_req_data.req_id)
         prompt_embeds = new_req_data.prompt_embeds
         if prompt_embeds is None or len(prompt_embeds) == 0:
-            self.embeds_lens.np[req_index] = 0
+            if self.embeds_lens.np[req_index] != 0:
+                self.embeds_lens.np[req_index] = 0
+                self._dirty = True
             return
 
         embeds = self._device_readable(prompt_embeds, self.dtype)
@@ -77,6 +91,7 @@ class PromptEmbedsState:
         self.embeds_ptrs.np[req_index] = embeds.data_ptr() - offset * row_bytes
         self.mask_ptrs.np[req_index] = 0 if mask is None else mask.data_ptr() - offset
         self.embeds_lens.np[req_index] = offset + embeds.shape[0]
+        self._dirty = True
 
     def _device_readable(self, x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         if not self.use_uva:
@@ -86,58 +101,76 @@ class PromptEmbedsState:
         # With UVA, a pinned host pointer is also a valid device pointer.
         return x
 
+    def _drain_pending_free(self) -> None:
+        while self.pending_free and self.pending_free[0][0].query():
+            self.pending_free.popleft()
+
     def remove_request(self, req_id: str) -> None:
+        self._drain_pending_free()
         tensors = self.tensors.pop(req_id, None)
         event = self.last_apply_event
         if tensors is not None and event is not None and not event.query():
             self.pending_free.append((event, tensors))
 
     def apply_staged_writes(self) -> None:
-        self.embeds_ptrs.copy_to_uva()
-        self.mask_ptrs.copy_to_uva()
-        self.embeds_lens.copy_to_uva()
+        if not self._dirty:
+            return
+        self._dirty = False
+        # The stream orders table updates after any queued draft overlay.
+        self._embeds_ptrs_gpu.copy_(self.embeds_ptrs.copy_to_uva(), non_blocking=True)
+        self._mask_ptrs_gpu.copy_(self.mask_ptrs.copy_to_uva(), non_blocking=True)
+        self._embeds_lens_gpu.copy_(self.embeds_lens.copy_to_uva(), non_blocking=True)
 
     def apply(
         self,
         input_batch: InputBatch,
-        num_computed_tokens: torch.Tensor,
         inputs_embeds: torch.Tensor,
+        draft_lookahead: int = 0,
+        defer_free: bool = False,
     ) -> None:
         """Overlay prompt embeddings onto `inputs_embeds` for the batch."""
-        while self.pending_free and self.pending_free[0][0].query():
-            self.pending_free.popleft()
-        if not self.tensors:
+        self._drain_pending_free()
+        if not self.tensors or input_batch.num_tokens == 0:
             return
         # The kernel reinterprets raw source pointers as inputs_embeds' dtype.
         assert inputs_embeds.dtype == self.dtype
+        assert inputs_embeds.shape[-1] == self.hidden_size
         num_reqs = input_batch.num_reqs
         max_query_len = int(input_batch.num_scheduled_tokens.max())
         grid = (num_reqs, triton.cdiv(max_query_len, TOKEN_BLOCK))
         _apply_prompt_embeds_kernel[grid](
             inputs_embeds,
             inputs_embeds.stride(0),
-            self.embeds_ptrs.gpu,
-            self.mask_ptrs.gpu,
-            self.embeds_lens.gpu,
+            self._embeds_ptrs_gpu,
+            self._mask_ptrs_gpu,
+            self._embeds_lens_gpu,
             input_batch.idx_mapping,
             input_batch.query_start_loc,
-            num_computed_tokens,
+            input_batch.seq_lens,
             self.hidden_size,
+            draft_lookahead=draft_lookahead,
             TOKEN_BLOCK=TOKEN_BLOCK,
             BLOCK_SIZE=1024,
         )
         self.last_apply_event = torch.Event()
         self.last_apply_event.record()
-        if self.free_after_prefill:
-            idx_mapping = input_batch.idx_mapping_np[:num_reqs]
-            ends = (
-                input_batch.num_computed_tokens_np[:num_reqs]
-                + input_batch.num_scheduled_tokens[:num_reqs]
-            )
-            embeds_lens = self.embeds_lens.np[idx_mapping]
-            for i in np.flatnonzero((embeds_lens > 0) & (ends >= embeds_lens)):
-                self.remove_request(input_batch.req_ids[i])
-                self.embeds_lens.np[idx_mapping[i]] = 0
+        if self.free_after_prefill and not defer_free:
+            self.free_finished_prefills(input_batch)
+
+    def free_finished_prefills(self, input_batch: InputBatch) -> None:
+        if not self.free_after_prefill or not self.tensors:
+            return
+        num_reqs = input_batch.num_reqs
+        idx_mapping = input_batch.idx_mapping_np[:num_reqs]
+        ends = (
+            input_batch.num_computed_tokens_np[:num_reqs]
+            + input_batch.num_scheduled_tokens[:num_reqs]
+        )
+        embeds_lens = self.embeds_lens.np[idx_mapping]
+        for i in np.flatnonzero((embeds_lens > 0) & (ends >= embeds_lens)):
+            self.remove_request(input_batch.req_ids[i])
+            self.embeds_lens.np[idx_mapping[i]] = 0
+            self._dirty = True
 
 
 @triton.jit
@@ -149,22 +182,23 @@ def _apply_prompt_embeds_kernel(
     embeds_lens_ptr,  # int32 [max_num_reqs], prompt-embeds end position
     idx_mapping_ptr,
     query_start_loc_ptr,
-    num_computed_tokens_ptr,
+    seq_lens_ptr,
     hidden_size: tl.constexpr,
+    draft_lookahead: tl.constexpr,
     TOKEN_BLOCK: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
     req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
     embeds_len = tl.load(embeds_lens_ptr + req_state_idx)
-    num_computed = tl.load(num_computed_tokens_ptr + req_state_idx)
-    if num_computed >= embeds_len:
-        # No prompt embeds for this request, or they are fully consumed.
-        return
-
     query_start = tl.load(query_start_loc_ptr + batch_idx)
     query_end = tl.load(query_start_loc_ptr + batch_idx + 1)
-    num_rows = tl.minimum(query_end - query_start, embeds_len - num_computed)
+    query_len = query_end - query_start
+    seq_len = tl.load(seq_lens_ptr + batch_idx)
+    start_pos = seq_len - query_len + draft_lookahead
+    if start_pos >= embeds_len:
+        return
+    num_rows = tl.minimum(query_len, embeds_len - start_pos)
 
     t_start = tl.program_id(1) * TOKEN_BLOCK
     if t_start >= num_rows:
@@ -179,7 +213,7 @@ def _apply_prompt_embeds_kernel(
     for t_offset in tl.static_range(TOKEN_BLOCK):
         t = t_start + t_offset
         if t < num_rows:
-            src_row = (num_computed + t).to(tl.int64)
+            src_row = (start_pos + t).to(tl.int64)
             is_token_id = 0
             if mask_int != 0:
                 is_token_id = tl.load(mask_ptr + src_row).to(tl.int32)

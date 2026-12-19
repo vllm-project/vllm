@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
@@ -26,6 +27,8 @@ from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
+PromptEmbedsOverlay = Callable[[InputBatch, torch.Tensor], None]
+
 
 class ModelSpecificAttnMetadata:
     """Base class for model-specific attention metadata."""
@@ -44,6 +47,8 @@ class ModelSpecificAttnMetadata:
 class ModelState(ABC):
     supports_prompt_embeds: ClassVar[bool] = False
     """Whether this state implements user-provided prompt embeddings."""
+
+    defer_prompt_embeds_free: bool = False
 
     positions_depend_on_encoder: bool = False
     """Whether the positions this state prepares depend on encoder outputs.
@@ -242,6 +247,14 @@ class ModelState(ABC):
             input_batch.num_computed_tokens_np,
             draft_lookahead=draft_lookahead,
         )
+
+    def prepare_draft_prompt_embeds(
+        self, input_batch: InputBatch
+    ) -> PromptEmbedsOverlay | None:
+        return None
+
+    def finish_draft_prompt_embeds(self, input_batch: InputBatch) -> None:
+        return None
 
     @abstractmethod
     def prepare_inputs(
