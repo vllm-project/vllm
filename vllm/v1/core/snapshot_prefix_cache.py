@@ -30,11 +30,13 @@ repairs the node from another cached copy or drops it and its subtree.
 import itertools
 from collections import OrderedDict
 from collections.abc import (
+    Callable,
     Iterable,
     Iterator,
     Mapping,
     Sequence,
 )
+from functools import partial
 from math import lcm
 from typing import Protocol, cast
 
@@ -81,6 +83,9 @@ def snapshot_layout_error(
     if not has_prefix:
         return "models without full-attention layers"
     return None
+
+
+CachePartialBlock = Callable[[KVCacheBlock, int, int, int], BlockHashWithGroupId | None]
 
 
 class Snapshot:
@@ -134,6 +139,63 @@ class Snapshot:
         # it, or its unpin.
         self.last_use = 0
         gc_untrack(self)
+
+    @classmethod
+    def from_block_tables(
+        cls,
+        layout: "SnapshotLayout",
+        parent: "Snapshot | None",
+        prefix_hash: BlockHash,
+        position: int,
+        block_tables: Sequence[list[KVCacheBlock]],
+        state_blocks: list[KVCacheBlock] | None,
+    ) -> "Snapshot | None":
+        """Borrow the tables and keep only the KV beyond the parent."""
+        start = parent.position if parent is not None else 0
+        blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
+        for gid in layout.kv_group_ids:
+            bs = layout.block_sizes[gid]
+            first, stop = start // bs, cdiv(position, bs)
+            delta = block_tables[gid][first:stop]
+            if len(delta) != stop - first:
+                return None
+            for i, block in enumerate(delta, first):
+                if block.is_null:
+                    return None
+                if (i + 1) * bs > position:
+                    # A hybrid checkpoint can supply a missing partial key.
+                    if not layout.hybrid and make_block_hash_with_group_id(
+                        prefix_hash, gid
+                    ) not in layout.pool.block_keys(block):
+                        return None
+                elif (
+                    block.block_hash is None
+                    or block.block_hash_num_tokens != (i + 1) * bs
+                    or block.cache_ref_cnt
+                    and not (i == first and start % bs)
+                ):
+                    return None
+            blocks[gid] = delta
+        snapshot = cls(prefix_hash, parent, position, tuple(blocks))
+        snapshot.state = state_blocks
+        return snapshot
+
+    def publish_partial_blocks(
+        self, layout: "SnapshotLayout", cache_partial_block: CachePartialBlock | None
+    ) -> bool:
+        """Register missing partial keys only after all groups passed validation."""
+        published = False
+        for gid in layout.kv_group_ids:
+            block_size = layout.block_sizes[gid]
+            if self.position % block_size == 0:
+                continue
+            block = self.blocks[gid][-1]
+            key = make_block_hash_with_group_id(self.key, gid)
+            if key not in layout.pool.block_keys(block):
+                assert cache_partial_block is not None
+                cache_partial_block(block, self.position, gid, block_size)
+                published = True
+        return published
 
     def group_blocks(
         self, layout: "SnapshotLayout", gid: int
@@ -252,15 +314,6 @@ class SnapshotCachePool(Protocol):
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None: ...
-
-    def cache_partial_block(
-        self,
-        request: Request,
-        block: KVCacheBlock,
-        num_tokens: int,
-        kv_cache_group_id: int,
-        block_size: int,
-    ) -> BlockHashWithGroupId | None: ...
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]: ...
 
@@ -425,51 +478,6 @@ class SnapshotLayout:
         for gid, window in draft.items():
             blocks[gid] = window
         return True
-
-    def prefix_blocks(
-        self,
-        request: Request,
-        tables: Sequence[list[KVCacheBlock]],
-        start: int,
-        end: int,
-        covered: set[BlockHash],
-    ) -> list[list[KVCacheBlock]] | None:
-        """Keep only KV beyond the parent. Publish partial keys after all
-        groups pass, so a rejected snapshot cannot leave a key behind."""
-        blocks: list[list[KVCacheBlock]] = [[] for _ in self.block_sizes]
-        partial = []
-        for gid in self.kv_group_ids:
-            bs = self.block_sizes[gid]
-            first, stop = start // bs, cdiv(end, bs)
-            delta = tables[gid][first:stop]
-            if len(delta) != stop - first:
-                return None
-            for i, block in enumerate(delta, first):
-                if block.is_null:
-                    return None
-                if (i + 1) * bs > end:
-                    key = self.key(request.block_hashes, end)
-                    if make_block_hash_with_group_id(
-                        key, gid
-                    ) not in self.pool.block_keys(block):
-                        if not self.hybrid:
-                            return None
-                        partial.append((gid, block))
-                elif (
-                    block.block_hash is None
-                    or block.block_hash_num_tokens != (i + 1) * bs
-                    or block.cache_ref_cnt
-                    and not (i == first and start % bs)
-                ):
-                    return None
-            blocks[gid] = delta
-        for gid, block in partial:
-            self.pool.cache_partial_block(
-                request, block, end, gid, self.block_sizes[gid]
-            )
-        if partial:
-            covered.add(self.key(request.block_hashes, end))
-        return blocks
 
 
 class SnapshotLRU:
@@ -815,52 +823,57 @@ class SnapshotCache:
 
     def commit(
         self,
-        request: Request,
+        request_id: str,
+        *,
+        prefix_hash: BlockHash,
         position: int,
-        tables: Sequence[list[KVCacheBlock]],
-        state: list[KVCacheBlock] | None,
+        block_tables: Sequence[list[KVCacheBlock]],
+        state_blocks: list[KVCacheBlock] | None,
+        cache_partial_block: CachePartialBlock | None = None,
     ) -> Released:
-        """Save one boundary. Only a new snapshot needs to collect prefix KV.
+        """Advance this request to the snapshot for the prefix ending at position.
 
-        Request tables are borrowed for this call and never stored in the tree.
+        The request ID selects the parent. The hash identifies the prefix
+        across requests. Borrow the tables only to build a new segment or
+        fill missing draft blocks. A KV-only tail does not advance the pin.
         """
-        rid = request.request_id
-        rs = self.reqs.get(rid)
-        if rs is None:
-            rs = self.reqs[rid] = _ReqState()
-        parent = rs.current_snapshot
-        if not rs.committing or (parent is not None and not parent.alive):
-            rs.committing = False
+        request_state = self.reqs.get(request_id)
+        if request_state is None:
+            request_state = self.reqs[request_id] = _ReqState()
+        parent = request_state.current_snapshot
+        if not request_state.committing or (parent is not None and not parent.alive):
+            request_state.committing = False
             return []
-        key = self.layout.key(request.block_hashes, position)
-        node = self.nodes.get(key)
-        tail = self.hybrid and state is None
+        node = self.nodes.get(prefix_hash)
+        kv_only = self.hybrid and state_blocks is None
         if node is None:
+            # A shortened local hit can still supply KV to a deeper snapshot.
+            cut = request_state.cut
             start = parent.position if parent is not None else 0
-            # A shortened local hit can still supply shared KV to a deeper
-            # snapshot. Its original state is not needed to resume the child.
-            cut = rs.cut
             if cut is not None and cut.alive and start < cut.position < position:
                 parent = cut
-                start = cut.position
-            delta = self.layout.prefix_blocks(
-                request, tables, start, position, self._covered
+            node = Snapshot.from_block_tables(
+                self.layout, parent, prefix_hash, position, block_tables, state_blocks
             )
-            if delta is None:
-                rs.committing = False
+            if node is None:
+                request_state.committing = False
                 return []
-            node = Snapshot(key, parent, position, tuple(delta))
-            node.state = state
-            node.add_draft_blocks(self.layout, tables)
+            if (
+                self.sub_block
+                and self.hybrid
+                and node.publish_partial_blocks(self.layout, cache_partial_block)
+            ):
+                self._covered.add(prefix_hash)
+            node.add_draft_blocks(self.layout, block_tables)
             self._insert_snapshot(node)
-            if tail:
+            if kv_only:
                 self.eviction.touch(node)
-        elif not tail:
-            if state is not None and node.state is None:
-                node.attach_state(state)
-            node.add_draft_blocks(self.layout, tables)
-        if not tail:
-            self._move_pin(rs, node)
+        elif not kv_only:
+            if state_blocks is not None and node.state is None:
+                node.attach_state(state_blocks)
+            node.add_draft_blocks(self.layout, block_tables)
+        if not kv_only:
+            self._move_pin(request_state, node)
         return self._take_released()
 
     def new_step_starts(self) -> None:
@@ -1232,6 +1245,10 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
 
         # A later pass can use newly loaded blocks or a sibling's window.
         blocked_until = start + layout.alignment
+        # Only partial-block events need the original request's token metadata.
+        cache_partial_block = (
+            partial(pool.cache_partial_block, request) if layout.sub_block else None
+        )
         for p in positions:
             if p < blocked_until:
                 continue
@@ -1250,7 +1267,14 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
                 )
                 if state is None:
                     continue
-            released = cache.commit(request, p, tables, state)
+            released = cache.commit(
+                rid,
+                prefix_hash=layout.key(request.block_hashes, p),
+                position=p,
+                block_tables=tables,
+                state_blocks=state,
+                cache_partial_block=cache_partial_block,
+            )
             if released:
                 pool.release_cache_held(released)
 
@@ -1259,7 +1283,14 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             last = round_down(final_length, self.scheduler_block_size)
             end = round_down(final_length, layout.kv_tail_unit)
             if last <= cache.committed_length(rid) < end:
-                pool.release_cache_held(cache.commit(request, end, tables, None))
+                released = cache.commit(
+                    rid,
+                    prefix_hash=layout.key(request.block_hashes, end),
+                    position=end,
+                    block_tables=tables,
+                    state_blocks=None,
+                )
+                pool.release_cache_held(released)
         if checkpoints:
             # Discard states from incomplete recovery points.
             pool.evict_blocks(

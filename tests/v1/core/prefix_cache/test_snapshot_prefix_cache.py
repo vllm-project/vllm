@@ -1166,6 +1166,24 @@ def test_state_inside_a_full_attention_block_is_kept(dcp: int):
     assert hits == {"block": [32, 48], "snapshot": [48, 48]}
 
 
+def test_partial_snapshot_event_describes_the_checkpoint_prefix():
+    """The MLA block spans 64 tokens, but the checkpoint ends at 48."""
+    scheduler = _scheduler(_kimi_groups(), num_blocks=128, dcp=4)
+    events = []
+    scheduler.kv_cache_manager.block_pool.enable_kv_cache_events = True
+    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
+    request = _request(list(range(48)), max_tokens=2)
+    _run(scheduler, request)
+    key = maybe_convert_block_hash(request.block_hashes[2])
+    (event,) = [
+        e
+        for e in events
+        if isinstance(e, BlockStored) and e.group_idx == 3 and key in e.block_hashes
+    ]
+    assert event.parent_block_hash == maybe_convert_block_hash(request.block_hashes[1])
+    assert event.token_ids == list(range(32, 48))
+
+
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_window_hit_from_blocks_two_requests_cached(mode: str):
     """Sliding window 40: R1 (80 tokens) caches window blocks 1 to 4 at its
@@ -1839,8 +1857,11 @@ def test_each_request_commits_its_own_states_across_chunks():
     for prompt in prompts:
         scheduler.add_request(_request(prompt, max_tokens=3))
     _drain(scheduler)
-    nodes = sorted((n.position, n.key) for n in cache.nodes.values())
-    assert [p for p, _ in nodes] == [128, 144, 144]
+    parent, *branches = sorted(cache.nodes.values(), key=lambda n: n.position)
+    assert parent.position == 128 and len(branches) == 2
+    for node in branches:
+        assert node.parent is parent and node.position == 144
+        assert len(node.blocks[0]) == 1
     for prompt in prompts:
         assert _hit(scheduler, prompt + [1]) == 144
     assert _hit(scheduler, shared + list(range(4000, 4030))) == 128
@@ -2704,7 +2725,13 @@ def test_rejected_commit_adds_no_key():
     (tail, state) = pool.get_new_blocks(2)
     num_keys = len(pool.cached_block_hash_to_block)
 
-    released = cache.commit(request, 24, ([held, tail], []), [state])
+    released = cache.commit(
+        request.request_id,
+        prefix_hash=cache.layout.key(request.block_hashes, 24),
+        position=24,
+        block_tables=([held, tail], []),
+        state_blocks=[state],
+    )
     pool.release_cache_held(released)
     assert not cache.reqs[request.request_id].committing
     assert tail.block_hash is None
@@ -2751,9 +2778,6 @@ class _TwoClassPool:
             for gid in kv_cache_group_ids
         ]
         return None if None in blocks else blocks
-
-    def cache_partial_block(self, *args, **kwargs):
-        raise NotImplementedError  # No hits inside a block here.
 
     def iter_cached_idle_blocks(self):
         return iter(self.idle.values())
@@ -2830,7 +2854,14 @@ def test_cache_runs_on_a_two_class_pool():
         (1, (i + 1) * BS): pool.allocate(1, keys[1][i], (i + 1) * BS) for i in range(2)
     }
     for (_, pos), block in states.items():
-        pool.release(cache.commit(request, pos, (kv, []), [block]))
+        released = cache.commit(
+            request.request_id,
+            prefix_hash=layout.key(request.block_hashes, pos),
+            position=pos,
+            block_tables=(kv, []),
+            state_blocks=[block],
+        )
+        pool.release(released)
     pool.release(cache.finish_request(request))
     pool.free([*kv, *states.values()])
     check_cache(cache, quiescent=True)
