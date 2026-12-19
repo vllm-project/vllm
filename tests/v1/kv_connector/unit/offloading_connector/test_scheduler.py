@@ -3,6 +3,7 @@
 import mmap
 import threading
 import weakref
+from array import array
 from collections.abc import Callable, Iterable
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
@@ -22,10 +23,12 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
     MockLoadStoreSpec,
     MockOffloadingSpec,
+    create_worker_offload_region,
     generate_store_output,
     make_kv_cache_group,
     mamba_layer,
     record_transfers,
+    release_worker_region_on_shutdown,
     sliding_window_layer,
     to_keys,
 )
@@ -566,7 +569,7 @@ def _schedule_new_request(
             mm_features=[],
             sampling_params=request.sampling_params,
             pooling_params=None,
-            block_ids=block_ids,
+            packed_block_ids=tuple(array("i", g) for g in block_ids),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=request.prompt_token_ids,
@@ -2415,6 +2418,8 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         cpu_page_size=page,
         populate=False,
         mmap_path=str(tmp_path / "primary.mmap"),
+        # Caller-owned path: success does not unlink it.
+        unlink_owner=False,
     )
     primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
     manager = TieringOffloadingManager(
@@ -3003,7 +3008,42 @@ def _make_tiering_engine_scheduler(
             "secondary_tiers": secondary_tiers,
         },
     )
-    scheduler = create_scheduler(vllm_config, num_blocks=64)
+    worker_region = None
+    kv_cache_config = None
+    if secondary_tiers:
+        # Same default cache create_scheduler would build. The worker file
+        # has to match the region the scheduler joins.
+        from tests.v1.kv_connector.unit.utils import (
+            make_kv_cache_group as scheduler_kv_cache_group,
+        )
+
+        block_size = vllm_config.cache_config.block_size
+        kv_cache_config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                scheduler_kv_cache_group(
+                    ["layer"],
+                    AttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                )
+            ],
+        )
+        worker_region = create_worker_offload_region(vllm_config, kv_cache_config)
+    try:
+        scheduler = create_scheduler(
+            vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
+        )
+    except Exception:
+        if worker_region is not None:
+            worker_region.cleanup()
+        raise
+    if worker_region is not None:
+        release_worker_region_on_shutdown(scheduler, worker_region)
     connector = scheduler.connector
     assert isinstance(connector, OffloadingConnector)
     assert connector.connector_scheduler is not None
@@ -6747,11 +6787,13 @@ def test_async_load_fences_block_writes(
     )
     load_destinations = set(load.dst_spec.block_ids.tolist())
     reserved_blocks = set(reserved_group_blocks) - load_destinations - {0}
-    overlapping_stores = {
-        store_id
-        for store_id, sources in sources_by_job.items()
-        if sources & reserved_blocks
-    }
+
+    def stores_overwritten_by(blocks: set[int]) -> set[int]:
+        return {
+            store_id for store_id, sources in sources_by_job.items() if sources & blocks
+        }
+
+    overlapping_stores = stores_overwritten_by(reserved_blocks)
     assert overlapping_stores
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
@@ -6760,7 +6802,10 @@ def test_async_load_fences_block_writes(
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        consumer_blocks = scheduler.kv_cache_manager.get_block_ids(consumer.request_id)
+        assert metadata.jobs_to_flush == stores_overwritten_by(
+            set().union(*consumer_blocks)
+        )
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -6794,7 +6839,9 @@ def test_async_load_fences_block_writes(
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
     assert metadata.jobs_to_flush == (
-        set() if store_finishes_during_load else overlapping_stores
+        set()
+        if store_finishes_during_load
+        else stores_overwritten_by(set().union(*new_req.block_ids))
     )
 
 
@@ -8791,7 +8838,10 @@ class TestEagle:
                 mm_features=[],
                 sampling_params=None,
                 pooling_params=None,
-                block_ids=(full_block_ids, swa_block_ids),
+                packed_block_ids=(
+                    array("i", full_block_ids),
+                    array("i", swa_block_ids),
+                ),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=[],
@@ -9055,7 +9105,7 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (1, 0)),
-        expected_flushed=((1, 0),),
+        expected_flushed=((0, 0), (1, 0)),
     )
 
     # Verify fence is empty after full lifecycle (cleanup happened).
