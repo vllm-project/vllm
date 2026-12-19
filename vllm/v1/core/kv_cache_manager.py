@@ -677,6 +677,12 @@ class KVCacheManager:
             request.shared_prefix_boundary,
         )
 
+        if request.shared_prefix_boundary > request.num_computed_tokens:
+            for manager in self.coordinator.single_type_managers:
+                manager.note_shared_prefix_boundary(
+                    request.request_id, request.shared_prefix_boundary
+                )
+
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
