@@ -1690,11 +1690,49 @@ def test_gdn_verify_core_gate(monkeypatch, interleaved):
         value_dim=value_dim,
         prefix="model.layers.0.linear_attn",
         gqa_interleaved_layout=interleaved,
+        enable_fused_gdn_spec_decode=False,
         norm=lambda core_out, z: core_out + z,
     )
     out = layers.gdn_verify_core(a, torch.zeros(n, 8))
     want = z_core if interleaved else qkvz[:, qkv_size:].view(n, heads, hv)
     torch.testing.assert_close(out, want.reshape(n, -1), rtol=0, atol=0)
+
+
+def test_gdn_verify_core_fused_mtp(monkeypatch):
+    """With the fused spec-decode GDN enabled, a verify step runs the stock
+    forward's fused MTP decode (conv, recurrence, gated norm in one op) and
+    returns its output unchanged."""
+    from types import SimpleNamespace
+
+    # registers the qwen_gdn_attention_core* custom ops
+    import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn  # noqa: F401
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import layers
+
+    n, heads, hv = 4, 2, 5
+    normed = torch.randn(n, heads, hv, dtype=torch.bfloat16)
+
+    def fused(qkvz, ba, core_out, layer_name):
+        core_out.copy_(normed)
+
+    def generic(*args, **kwargs):
+        raise AssertionError("the generic GDN core ran")
+
+    monkeypatch.setattr(
+        torch.ops.vllm, "qwen_gdn_attention_core_fused_norm_packed", fused
+    )
+    monkeypatch.setattr(torch.ops.vllm, "qwen_gdn_attention_core", generic)
+    a = SimpleNamespace(
+        in_proj_qkvz=lambda x: (torch.zeros(n, 8, dtype=x.dtype), None),
+        in_proj_ba=lambda x: (torch.zeros(n, 2 * heads, dtype=x.dtype), None),
+        num_v_heads=heads,
+        tp_size=1,
+        head_v_dim=hv,
+        prefix="model.layers.0.linear_attn",
+        enable_fused_gdn_spec_decode=True,
+        norm=SimpleNamespace(weight=torch.ones(hv, dtype=torch.bfloat16)),
+    )
+    out = layers.gdn_verify_core(a, torch.zeros(n, 8, dtype=torch.bfloat16))
+    torch.testing.assert_close(out, normed.reshape(n, -1), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("rows", [4, 16, 128])
