@@ -129,6 +129,22 @@ class ReasoningParser:
         """
         return self.is_reasoning_end(input_ids)
 
+    def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
+        """Whether the grammar may constrain the token after `input_ids`.
+
+        This is a separate question from `is_reasoning_end`: a parser can leave
+        the reasoning phase for its own routing reasons (a tool hand-off) while
+        a constrained answer has not started yet, and vice versa. The default
+        keeps every parser that does not distinguish the two unchanged.
+        """
+        return self.is_reasoning_end(input_ids)
+
+    def is_structured_output_start_streaming(
+        self, input_ids: Sequence[int], delta_ids: Iterable[int]
+    ) -> bool:
+        """Decode-step variant of `is_structured_output_start`."""
+        return self.is_reasoning_end_streaming(input_ids, delta_ids)
+
     @abstractmethod
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         """Extract content token ids from the input_ids.
