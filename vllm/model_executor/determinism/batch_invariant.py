@@ -124,7 +124,7 @@ def matmul_kernel_persistent(
                     mask=offs_k_for_mask[:, None] < K - ki * BLOCK_SIZE_K,
                     other=0.0,
                 )
-                seg_acc = tl.dot(a, b, seg_acc)
+                seg_acc = tl.dot(a, b, seg_acc, input_precision="ieee")
             accumulator = seg_acc if seg == 0 else accumulator + seg_acc
 
         tile_id_c += NUM_SMS
@@ -211,7 +211,7 @@ def matmul_kernel_descriptor_persistent(
             offs_k = ki * BLOCK_SIZE_K
             a = a_desc.load([offs_am, offs_k])
             b = b_desc.load([offs_bn, offs_k])
-            accumulator = tl.dot(a, b.T, accumulator)
+            accumulator = tl.dot(a, b.T, accumulator, input_precision="ieee")
 
         tile_id_c += NUM_SMS
         pid_m, pid_n = _compute_pid(
@@ -331,7 +331,7 @@ def matmul_kernel_split_k(
         offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
         a = tl.load(a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
         b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
-        seg_acc = tl.dot(a, b, seg_acc)
+        seg_acc = tl.dot(a, b, seg_acc, input_precision="ieee")
     ws_ptrs = ws_ptr + (seg * M + offs_m[:, None]) * N + offs_n[None, :]
     tl.store(ws_ptrs, seg_acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
@@ -578,7 +578,7 @@ def bmm_kernel(
             k_valid = offs_k_mask < (K - ki * BLOCK_SIZE_K)
             a = tl.load(a_ptrs, mask=mask_m[:, None] & k_valid[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_valid[:, None] & mask_n[None, :], other=0.0)
-        accumulator = tl.dot(a, b, accumulator)
+        accumulator = tl.dot(a, b, accumulator, input_precision="ieee")
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
 

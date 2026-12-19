@@ -401,3 +401,33 @@ def test_tuned_split_k_shapes_batch_invariance(monkeypatch, family, n, k):
     assert table is not None
     monkeypatch.setitem(table, (n, k), table[(n, k)]._replace(split_k=1))
     assert not torch.equal(bi.linear_batch_invariant(x[:16], w, bias), full[:16])
+
+
+@skip_unsupported
+def test_fp32_no_tf32_truncation():
+    """Verify FP32 bmm_batch_invariant and matmul_persistent preserve IEEE FP32."""
+    device = torch.device(DEVICE_TYPE)
+    pos = torch.arange(0, 32768, device=device, dtype=torch.float32)
+
+    out_bmm = bmm_batch_invariant(
+        torch.ones((1, 1, 1), device=device, dtype=torch.float32),
+        pos.view(1, 1, -1),
+    ).view(-1)
+    assert torch.equal(out_bmm, pos)
+
+    out_mm = matmul_persistent(
+        torch.ones((1, 1), device=device, dtype=torch.float32),
+        pos.view(1, -1),
+    ).view(-1)
+    assert torch.equal(out_mm, pos)
+
+    torch.manual_seed(0)
+    x = torch.randn((64, 4096), device=device, dtype=torch.float32)
+    w = torch.randn((4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref = (x.cpu() @ w.cpu()).to(device)
+    torch.testing.assert_close(matmul_persistent(x, w), ref, rtol=1e-4, atol=1e-4)
+
+    xb = torch.randn((4, 64, 4096), device=device, dtype=torch.float32)
+    wb = torch.randn((4, 4096, 128), device=device, dtype=torch.float32) * (4096**-0.5)
+    ref_b = torch.bmm(xb.cpu(), wb.cpu()).to(device)
+    torch.testing.assert_close(bmm_batch_invariant(xb, wb), ref_b, rtol=1e-4, atol=1e-4)
