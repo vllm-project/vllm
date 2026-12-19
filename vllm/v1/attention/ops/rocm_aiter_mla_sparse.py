@@ -15,7 +15,7 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config
 from vllm.distributed import get_tp_group
-from vllm.distributed.parallel_state import get_pcp_group
+from vllm.distributed.parallel_state import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
@@ -1538,6 +1538,140 @@ def rocm_aiter_sparse_attn_indexer_fake(
     return topk_indices_buffer
 
 
+@triton.jit(do_not_specialize=["out_stride", "num_rows"])
+def _dcp_topk_select_kernel(
+    gathered_ptr,  # int32 [2 * DCP_WORLD_SIZE, num_rows, TOPK]
+    out_ptr,  # int32 [num_rows, >= TOPK]
+    out_stride,
+    num_rows,
+    DCP_WORLD_SIZE: tl.constexpr,
+    CP_INTERLEAVE: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOPK_BLOCK: tl.constexpr,
+):
+    # Planes 2r and 2r + 1 hold rank r's local top-k: the fp32 score bits,
+    # then the local KV position (-1 for padding).
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK)
+    in_range = offs < DCP_WORLD_SIZE * TOPK
+    rank = offs // TOPK
+    plane_stride = num_rows.to(tl.int64) * TOPK
+    src = gathered_ptr + 2 * rank * plane_stride + row * TOPK + offs % TOPK
+    bits = tl.load(src, mask=in_range, other=0)
+    local = tl.load(src + plane_stride, mask=in_range, other=-1)
+    valid = local >= 0
+    token = (
+        (local // CP_INTERLEAVE) * (DCP_WORLD_SIZE * CP_INTERLEAVE)
+        + rank * CP_INTERLEAVE
+        + local % CP_INTERLEAVE
+    )
+    # Order-preserving int32 image of the fp32 score. Padding takes the
+    # minimum, which no candidate threshold below reaches.
+    key = tl.where(valid, bits ^ ((bits >> 31) & 0x7FFFFFFF), -(1 << 31))
+
+    # The TOPK-th largest key: the largest t with count(key >= t) >= TOPK,
+    # found bit by bit from the sign bit.
+    count = tl.sum((key >= 0).to(tl.int32), axis=0)
+    kth = tl.where(count >= TOPK, 0, -(1 << 31))
+    for bit in tl.static_range(30, -1, -1):
+        cand = kth + (1 << bit)
+        count = tl.sum((key >= cand).to(tl.int32), axis=0)
+        kth = tl.where(count >= TOPK, cand, kth)
+    selected = valid & (key > kth)
+    need = TOPK - tl.sum(selected.to(tl.int32), axis=0)
+    tied = valid & (key == kth)
+    if tl.sum(tied.to(tl.int32), axis=0) > need:
+        # Ties at the k-th score keep the `need` lowest request positions.
+        # `last` ends as the largest position with fewer than `need` tied
+        # ones below it.
+        last = tl.zeros((), tl.int32)
+        for bit in tl.static_range(30, -1, -1):
+            bound = last + (1 << bit)
+            below = tl.sum((tied & (token < bound)).to(tl.int32), axis=0)
+            last = tl.where(below < need, bound, last)
+        tied = tied & (token <= last)
+    selected = tl.where(
+        tl.sum(valid.to(tl.int32), axis=0) <= TOPK, valid, selected | tied
+    )
+
+    out_row = out_ptr + row * out_stride
+    pos = tl.cumsum(selected.to(tl.int32), axis=0) - 1
+    tl.store(out_row + pos, token, mask=selected)
+    num_selected = tl.sum(selected.to(tl.int32), axis=0)
+    cols = tl.arange(0, TOPK_BLOCK)
+    tl.store(
+        out_row + cols,
+        tl.full((TOPK_BLOCK,), -1, tl.int32),
+        mask=(cols >= num_selected) & (cols < TOPK),
+    )
+
+
+def dcp_topk_select(
+    gathered: torch.Tensor,
+    out: torch.Tensor,
+    dcp_world_size: int,
+    cp_interleave: int,
+) -> None:
+    """Select each row's global top-k from every DCP rank's local top-k.
+
+    `gathered` is int32 `[2 * dcp_world_size, num_rows, topk]` in rank order:
+    for each rank the fp32 score bits of its local top-k, then their local KV
+    positions (-1 for padding). Writes request-level token positions into
+    `out[:, :topk]`, best by score with ties to the lowest position, then -1.
+
+    Exact when each rank's local top-k is stable (ties to the lowest
+    position): a token of the global top-k has at most `topk - 1` tokens above
+    it, so its own rank keeps it.
+    """
+    num_planes, num_rows, topk = gathered.shape
+    assert num_planes == 2 * dcp_world_size
+    assert gathered.dtype == torch.int32 and gathered.is_contiguous()
+    assert out.dtype == torch.int32 and out.stride(1) == 1
+    assert out.shape[0] >= num_rows and out.shape[1] >= topk
+    if num_rows == 0:
+        return
+    _dcp_topk_select_kernel[(num_rows,)](
+        gathered,
+        out,
+        out.stride(0),
+        num_rows,
+        DCP_WORLD_SIZE=dcp_world_size,
+        CP_INTERLEAVE=cp_interleave,
+        TOPK=topk,
+        BLOCK=triton.next_power_of_2(dcp_world_size * topk),
+        TOPK_BLOCK=triton.next_power_of_2(topk),
+        num_warps=8,
+    )
+
+
+def _merge_dcp_decode_topk(
+    logits: torch.Tensor,
+    seq_lens: torch.Tensor,
+    topk_indices: torch.Tensor,
+    topk_tokens: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+) -> None:
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    num_rows = logits.shape[0]
+    local = torch.empty(
+        (2, num_rows, topk_tokens), dtype=torch.int32, device=logits.device
+    )
+    rocm_aiter_ops.indexer_top_k_decode(
+        logits,
+        1,
+        seq_lens,
+        local[1],
+        topk_tokens,
+        stable=True,
+        values=local[0].view(torch.float32),
+    )
+    gathered = get_dcp_group().all_gather(local, dim=0)
+    dcp_topk_select(gathered, topk_indices, dcp_world_size, cp_interleave)
+
+
 @eager_break_during_capture
 def rocm_aiter_sparse_attn_indexer(
     hidden_states: torch.Tensor,
@@ -1963,7 +2097,7 @@ def rocm_aiter_sparse_attn_indexer(
             max_compressed_seq_len = decode_max_model_len
         else:
             max_compressed_seq_len = layer_attn_metadata.max_seq_len // compress_ratio
-        if rocm_aiter_ops.is_indexer_top_k_supported(
+        use_aiter_top_k = rocm_aiter_ops.is_indexer_top_k_supported(
             is_prefill=False,
             compress_ratio=compress_ratio,
             num_rows=num_rows,
@@ -1973,7 +2107,17 @@ def rocm_aiter_sparse_attn_indexer(
             num_rows=num_rows,
             num_columns=logits.shape[1],
             topk_tokens=topk_tokens,
-        ):
+        )
+        if dcp_world_size > 1 and use_aiter_top_k:
+            _merge_dcp_decode_topk(
+                logits,
+                decode_metadata.seq_lens.reshape(-1),
+                topk_indices,
+                topk_tokens,
+                dcp_world_size,
+                cp_interleave,
+            )
+        elif use_aiter_top_k:
             rocm_aiter_ops.indexer_top_k_decode(
                 logits,
                 1,
@@ -1993,14 +2137,16 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_tokens,
             )
 
-        _merge_dcp_topk_global(
-            logits,
-            topk_indices,
-            topk_tokens,
-            dcp_rank,
-            dcp_world_size,
-            cp_interleave,
-        )
+        if dcp_world_size > 1 and not use_aiter_top_k:
+            _merge_dcp_topk_global(
+                logits,
+                topk_indices,
+                topk_tokens,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+            )
+
         if decode_metadata.requires_padding:
             # if padded, we need to unpack
             # the topk indices removing padded tokens
