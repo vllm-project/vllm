@@ -9,6 +9,7 @@ from weakref import WeakMethod
 import torch
 
 from vllm import envs
+from vllm.distributed.utils import verify_group_size_divides_partition
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
@@ -54,6 +55,9 @@ from vllm.model_executor.layers.quantization.online.requantization import (
 )
 from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     dequantize_mxfp4_moe_weights,
+)
+from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import (
+    OCP_MX_BLOCK_SIZE,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -1040,6 +1044,16 @@ class PackedMxfp4MoEMethod(Mxfp4MoEMethod):
         return self.mxfp4_backend in FLASHINFER_MOE_EP_MXFP4_BACKENDS
 
     def create_weights(self, layer: RoutedExperts, *args, **kwargs):
+        if self.moe.tp_size > 1 and not self.moe.tp_shard_with_padding:
+            # The checkpoint's TP offsets use the unpadded width.
+            shard_size = self.moe.intermediate_size_per_partition_unpadded
+            assert shard_size is not None
+            verify_group_size_divides_partition(
+                shard_size,
+                OCP_MX_BLOCK_SIZE,
+                getattr(layer, "layer_name", None),
+                " or enabling expert parallelism",
+            )
         super().create_weights(layer, *args, **kwargs)
         for name in ("w13_weight", "w2_weight"):
             param = getattr(layer, name)
