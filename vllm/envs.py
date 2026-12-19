@@ -150,8 +150,6 @@ if TYPE_CHECKING:
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
-    VLLM_ROCM_HIER_CA_MIN_BYTES: int = 65536
-    VLLM_ROCM_HIER_CA_MAX_BYTES: int = 573440
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
     VLLM_ROCM_MUSE_SP_MIN_TOKENS: int = 1024
@@ -1385,15 +1383,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CudaCommunicator on ROCm. Also enables AITER AG/RS for DP communication.
     "VLLM_ROCM_USE_AITER_CUSTOM_AR": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "True").lower() in ("true", "1")
-    ),
-    # Small-message hierarchical custom all-reduce (4+2 AITER FlyDSL one-shot)
-    # byte window [MIN, MAX) on two-socket PCIe-only gfx950 (MI350P).
-    # Set MAX <= MIN (e.g. 0) to disable.
-    "VLLM_ROCM_HIER_CA_MIN_BYTES": lambda: int(
-        os.getenv("VLLM_ROCM_HIER_CA_MIN_BYTES", "65536")
-    ),
-    "VLLM_ROCM_HIER_CA_MAX_BYTES": lambda: int(
-        os.getenv("VLLM_ROCM_HIER_CA_MAX_BYTES", "573440")
     ),
     # Muse Spark on ROCm: dtype of the TP reduction before the post-expert norm.
     "VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE": lambda: os.getenv(

@@ -229,18 +229,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # an MI300 series.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
+        from vllm.distributed.parallel_state import _HIER_CUSTOM_ALL_REDUCE_BYTES
+
+        hier_min_bytes, hier_max_bytes = _HIER_CUSTOM_ALL_REDUCE_BYTES
         if (
             self.world_size == 8
             and "tp" in unique_name
             and current_platform.is_rocm()
             and not envs.VLLM_BATCH_INVARIANT
-            and envs.VLLM_ROCM_HIER_CA_MAX_BYTES > envs.VLLM_ROCM_HIER_CA_MIN_BYTES >= 0
+            and hier_max_bytes > hier_min_bytes >= 0
         ):
             self.hier_ca_comm = HierarchicalCustomAllReduce(
                 group=self.cpu_group,
                 device=self.device,
-                min_bytes=envs.VLLM_ROCM_HIER_CA_MIN_BYTES,
-                max_bytes=envs.VLLM_ROCM_HIER_CA_MAX_BYTES,
+                min_bytes=hier_min_bytes,
+                max_bytes=hier_max_bytes,
             )
 
         if self.world_size > 1:

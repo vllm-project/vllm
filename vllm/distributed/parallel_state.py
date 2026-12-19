@@ -1824,11 +1824,19 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
 logger = init_logger(__name__)
 
 _ENABLE_CUSTOM_ALL_REDUCE = True
+# (min_bytes, max_bytes) window for the ROCm two-lap hierarchical custom
+# all-reduce; see ParallelConfig.hier_custom_all_reduce_*_bytes.
+_HIER_CUSTOM_ALL_REDUCE_BYTES: tuple[int, int] = (65536, 573440)
 
 
 def set_custom_all_reduce(enable: bool):
     global _ENABLE_CUSTOM_ALL_REDUCE
     _ENABLE_CUSTOM_ALL_REDUCE = enable
+
+
+def set_hier_custom_all_reduce_bytes(min_bytes: int, max_bytes: int):
+    global _HIER_CUSTOM_ALL_REDUCE_BYTES
+    _HIER_CUSTOM_ALL_REDUCE_BYTES = (min_bytes, max_bytes)
 
 
 def _init_process_group_for_split_group(
