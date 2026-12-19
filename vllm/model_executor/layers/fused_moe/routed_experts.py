@@ -1038,8 +1038,14 @@ class RoutedExperts(PluggableLayer):
         mapping_by_expert = _index_expert_mapping(expert_mapping)
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
+        load_stacked_weight = getattr(quant_method, "load_stacked_weight", None)
 
         for expert_name, loaded_weight in weights:
+            if load_stacked_weight and (
+                param_name := load_stacked_weight(self, expert_name, loaded_weight)
+            ):
+                yield param_name
+                continue
             # checkpoint names do not depend on LoRA wrapping; accept PEFT's too
             qual_name = f"{self.layer_name}.{expert_name.replace('.base_layer.', '.')}"
             has_single_experts_component = qual_name.count("experts.") == 1
