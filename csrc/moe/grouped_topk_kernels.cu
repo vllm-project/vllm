@@ -1462,10 +1462,12 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> grouped_topk(
       scores, {num_tokens, topk}, torch::headeronly::ScalarType::Float);
   auto topk_indices = torch::stable::new_empty(
       scores, {num_tokens, topk}, torch::headeronly::ScalarType::Int);
-  const bool pdl_flag = num_tokens <= vllm::moe::PDLEnableTokens;
 
   const torch::stable::accelerator::DeviceGuard device_guard(
       scores.get_device_index());
+  // PDL adds a programmatic graph edge even on devices below SM90.
+  const bool pdl_flag =
+      num_tokens <= vllm::moe::PDLEnableTokens && get_device_prop()->major >= 9;
   const cudaStream_t stream =
       get_current_cuda_stream(scores.get_device_index());
   auto const sf = static_cast<vllm::moe::ScoringFunc>(scoring_func);
