@@ -303,14 +303,21 @@ def _fill_hisparse_groups(
 
     current: list[tuple[str, AttentionSpec]] = []
     current_page = 0
+    current_page_key = None
     for unit in hot_units:
         unit_page = sum(spec.page_size_bytes for _, spec in unit)
-        if current and current_page + unit_page > hot_group_page_limit:
+        _, unit_spec = unit[0]
+        page_key = (unit_spec.page_size_bytes, unit_spec.block_stride_alignment)
+        if current and (
+            current_page + unit_page > hot_group_page_limit
+            or page_key != current_page_key
+        ):
             append_hot_group(current)
             current = []
             current_page = 0
         current.extend(unit)
         current_page += unit_page
+        current_page_key = page_key
     if current:
         append_hot_group(current)
 
