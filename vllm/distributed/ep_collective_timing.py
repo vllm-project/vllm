@@ -33,13 +33,13 @@ iteration reports the sum over its microbatches.
 
 import weakref
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 import torch
 
 from vllm.distributed import parallel_state
-from vllm.forward_context import get_forward_context
+from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.triton_utils import tl, triton
 from vllm.v1.metrics.stats import ALL_LAYERS
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -81,7 +81,8 @@ class _Microbatch:
     def __init__(self, rows: torch.Tensor) -> None:
         self.rows = rows
         self.row = rows[0]  # the timed layer's type
-        self.forward = lambda: None  # weak reference to the current forward
+        # Weak reference to the current forward.
+        self.forward: Callable[[], ForwardContext | None] = lambda: None
         self.layer = 0
         self.timed = False
         self.open: int | None = None  # DISPATCH or COMBINE while timed
@@ -210,8 +211,7 @@ def untimed_ep_collectives() -> Generator[None]:
     """Leaves the enclosed EP collectives untimed. A drafter's forward pass
     would count its MoE layers as the model's first ones."""
     ep_group = parallel_state._EP
-    timer = ep_group.collective_timer if ep_group is not None else None
-    if timer is None:
+    if ep_group is None or (timer := ep_group.collective_timer) is None:
         yield
         return
     ep_group.collective_timer = None

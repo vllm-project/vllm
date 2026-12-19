@@ -746,7 +746,9 @@ class Worker(WorkerBase):
                     tag="runtime"
                 ),
             )
-        timer = self.iteration_timer and self.iteration_timer.ep_collective_timer
+        timer = None
+        if self.iteration_timer is not None:
+            timer = self.iteration_timer.ep_collective_timer
         if timer is not None:
             # Before CUDA graph capture, which repeats the timed layers.
             timer.set_layers(

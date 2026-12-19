@@ -88,16 +88,16 @@ class _TimedIteration:
         ep_ms: list[dict[str, float] | None] = [None, None]
         if self.ep_collective_ns is not None:
             microbatches = self.ep_collective_ns.tolist()
-            ep_ms = [{}, {}]
+            timed: list[dict[str, float]] = [{}, {}]
             for t, layer_type in enumerate(self.ep_layer_types):
                 # Microbatches add up; one that timed no layer is skipped.
                 rows = [rows[t] for rows in microbatches if rows[t][2]]
                 if rows:
                     scale = self.ep_num_layers[t] / 1e6
-                    for i, ms in enumerate(ep_ms):
+                    for i, ms in enumerate(timed):
                         ms[layer_type] = sum(row[i] * scale / row[2] for row in rows)
-            if not ep_ms[0]:
-                ep_ms = [None, None]
+            if timed[0]:
+                ep_ms = [timed[0], timed[1]]
         details = self.details
         return SchedulerIterationDetails(
             iteration_index=self.index,
