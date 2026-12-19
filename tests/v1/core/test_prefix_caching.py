@@ -4469,6 +4469,45 @@ def test_maybe_evict_cached_block():
     assert cache._cache == {}
 
 
+def test_evict_duplicate_block_emits_removed_when_hash_unmapped():
+    """Removing one duplicate must keep the hash mapping and emit no removal."""
+    block_size = 4
+    pool = BlockPool(
+        num_gpu_blocks=4,
+        enable_caching=True,
+        hash_block_size=block_size,
+        enable_kv_cache_events=True,
+    )
+    tokens = [0, 1, 2, 3, 4]
+    blocks = []
+    for i in range(2):
+        request = make_request(str(i), tokens, block_size, sha256)
+        block = pool.get_new_blocks(1)[0]
+        pool.cache_full_blocks(request, [block], 0, 1, block_size, 0)
+        blocks.append(block)
+    block_hash = blocks[0].block_hash
+    assert block_hash is not None
+    assert blocks[1].block_hash == block_hash
+    pool.take_events()
+
+    # Evicting one duplicate leaves the other cached under the same key.
+    pool.evict_blocks({blocks[0].block_id})
+    assert pool.take_events() == []
+    assert pool.cached_block_hash_to_block.get_one_block(block_hash) is blocks[1]
+
+    # Removing the last block with the key emits one BlockRemoved event.
+    pool.evict_blocks({blocks[1].block_id})
+    events = pool.take_events()
+    assert len(events) == 1
+    event = events[0]
+    assert isinstance(event, BlockRemoved)
+    assert event.block_hashes == [
+        kv_cache_utils.maybe_convert_block_hash(
+            kv_cache_utils.get_block_hash(block_hash)
+        )
+    ]
+
+
 @pytest.mark.parametrize("blocks_to_cache", [2, 3, 10])
 def test_kv_cache_events(blocks_to_cache: int):
     block_size = 16

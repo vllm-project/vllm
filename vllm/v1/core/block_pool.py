@@ -635,9 +635,12 @@ class BlockPool:
 
         removed_hashes: list[BlockHashWithGroupId] = []
         for block_hash in block_hashes:
-            if (
+            removed = (
                 self.cached_block_hash_to_block.pop(block_hash, block.block_id)
                 is not None
+            )
+            if removed and (
+                self.cached_block_hash_to_block.get_one_block(block_hash) is None
             ):
                 removed_hashes.append(block_hash)
         block.reset_hash()
