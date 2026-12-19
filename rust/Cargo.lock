@@ -2000,6 +2000,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "qoi",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -2300,8 +2301,8 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-multimodal"
-version = "1.16.0"
-source = "git+https://github.com/smg-project/smg?rev=f23bf087be275375580718c57067d5ad5e66fc49#f23bf087be275375580718c57067d5ad5e66fc49"
+version = "2.0.2"
+source = "git+https://github.com/smg-project/smg?rev=1ca0bd4993d1f38e59f220ebb217e7d548e76d89#1ca0bd4993d1f38e59f220ebb217e7d548e76d89"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2311,12 +2312,14 @@ dependencies = [
  "cc",
  "fast_image_resize",
  "futures",
+ "gif",
  "image",
  "libloading",
  "multiversion",
  "ndarray",
  "once_cell",
  "pkg-config",
+ "rand 0.10.3",
  "rayon",
  "reqwest 0.13.4",
  "rustfft",
@@ -3301,6 +3304,15 @@ name = "pxfm"
 version = "0.1.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0c5ccf5294c6ccd63a74f1565028353830a9c2f5eb0c682c355c471726a6e3f"
+
+[[package]]
+name = "qoi"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "quick-error"

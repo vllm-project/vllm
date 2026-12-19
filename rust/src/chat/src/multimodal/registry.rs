@@ -4,9 +4,45 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use llm_multimodal::{EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry};
+use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
+use llm_multimodal::{
+    EncoderInputFormat, ModelMetadata, ModelProcessorSpec, ModelRegistry, TokenId,
+};
 
 use super::MmModality;
+
+/// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
+/// for its own specs.
+#[easy_ext::ext(ModelMetadataExt)]
+pub(crate) impl ModelMetadata<'_> {
+    fn token_id(&self, token: &str) -> RegistryResult<TokenId> {
+        self.tokenizer.token_to_id(token).map(|id| id as TokenId).ok_or_else(|| {
+            ModelRegistryError::TokenNotFound {
+                token: token.to_string(),
+            }
+        })
+    }
+
+    /// `text` encoded on its own, failing rather than splicing nothing.
+    fn encode_plain(&self, spec: &'static str, text: &str) -> RegistryResult<Vec<TokenId>> {
+        let ids = self.tokenizer.encode_text(text).ok_or_else(|| {
+            ModelRegistryError::TextEncodingFailed {
+                spec,
+                text: text.to_string(),
+            }
+        })?;
+        Ok(ids.into_iter().map(|id| id as TokenId).collect())
+    }
+
+    fn config_u32(&self, path: &[&str]) -> Option<u32> {
+        let value = path.iter().try_fold(self.config, |value, key| value.get(*key))?;
+        value.as_u64().map(|v| v as u32)
+    }
+
+    fn config_model_type(&self) -> Option<&str> {
+        self.config.get("model_type")?.as_str()
+    }
+}
 
 /// Model-specific multimodal facts: processor specs consulted before the
 /// `llm-multimodal` registry, model type aliases, and default item limits.
@@ -115,7 +151,7 @@ mod tests {
     };
     use serde_json::json;
 
-    use super::MultimodalRegistry;
+    use super::{ModelMetadataExt, MultimodalRegistry};
     use crate::multimodal::MmModality;
     use crate::multimodal::models::test_helpers::TestTokenizer;
 
