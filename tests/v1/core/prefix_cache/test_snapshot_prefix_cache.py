@@ -2288,12 +2288,11 @@ def test_partial_tail_key_left_in_a_lost_hit_block():
     ("name", "role"),
     [
         ("NixlConnector", "kv_producer"),
-        ("MooncakeStoreConnector", "kv_both"),
         ("OffloadingConnector", "kv_both"),
     ],
 )
 def test_connectors_run_block_mode(name: str, role: str):
-    """KV connectors keep block prefix caching: `auto` falls back to it and
+    """Unverified connectors keep block prefix caching: `auto` falls back to it and
     an explicit snapshot request is rejected."""
     vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role=role)
     vllm_config.cache_config.prefix_caching_mode = "auto"
@@ -2302,6 +2301,57 @@ def test_connectors_run_block_mode(name: str, role: str):
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
     with pytest.raises(ValueError, match=f"KV connectors \\({name}\\).*#supported"):
         vllm_config._verify_prefix_caching_mode()
+
+
+@pytest.mark.parametrize("mode", ["auto", "snapshot", "block"])
+def test_mooncake_store_keeps_local_cache_mode(mode):
+    config = pd_utils.create_vllm_config(
+        kv_connector="MooncakeStoreConnector", kv_role="kv_both"
+    )
+    config.cache_config.prefix_caching_mode = mode
+    config._verify_prefix_caching_mode()
+    assert config.cache_config.prefix_caching_mode == mode
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_mooncake_load_extends_local_snapshot(monkeypatch, failed):
+    from unittest.mock import Mock
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import scheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        MooncakeLookupResult,
+    )
+
+    client = Mock()
+    monkeypatch.setattr(scheduler, "LookupKeyClient", lambda config: client)
+    s = _scheduler(
+        [_fa_group(), _mamba_group()],
+        num_blocks=64,
+        mode="auto",
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="MooncakeStoreConnector",
+            kv_role="kv_consumer",
+            kv_load_failure_policy="recompute",
+        ),
+    )
+    client.lookup.return_value = MooncakeLookupResult(0, ())
+    _run(s, _request(list(range(40))))
+    tokens = list(range(32)) + list(range(500, 569))
+    client.lookup.return_value = MooncakeLookupResult(64, (64, 64))
+    req = _request(tokens, max_tokens=2)
+    s.add_request(req)
+    _step(s)
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert _hit(s, tokens) == 32
+    _step(
+        s,
+        finished_recving={req.request_id},
+        failed_recving={req.request_id} if failed else set(),
+    )
+    output, _ = _step(s)
+    assert output.scheduled_new_reqs[0].num_computed_tokens == (32 if failed else 64)
+    _drain(s)
+    check_cache(_cache(s), quiescent=True)
 
 
 def test_connector_check_holds_where_snapshot_mode_runs_block_mode():
