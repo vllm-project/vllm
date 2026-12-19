@@ -53,6 +53,10 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
+from vllm.utils.torch_utils import (
+    direct_register_custom_op,
+    eager_bypass_custom_op,
+)
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -570,17 +574,46 @@ def _fused_qkv_kv_chunk_rows(
     return cdiv(k_rows + v_rows, block) * block
 
 
+def _gather_padded_kv(
+    qkv: torch.Tensor, q_size: int, k_size: int, v_size: int, kv_chunk_rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather K and V out of the padded `[K_1 V_1 pad | ... | K_g V_g pad]` tail.
+
+    A custom op so that Inductor cannot fuse the gather with neighboring ops
+    into a kernel that some `ptxas` versions miscompile (#66387).
+    """
+    kv = qkv[..., q_size:].unflatten(-1, (-1, kv_chunk_rows))
+    k_rows, v_rows = k_size // kv.shape[-2], v_size // kv.shape[-2]
+    k = kv[..., :k_rows].flatten(-2).contiguous()
+    v = kv[..., k_rows : k_rows + v_rows].flatten(-2).contiguous()
+    return k, v
+
+
+def _gather_padded_kv_fake(
+    qkv: torch.Tensor, q_size: int, k_size: int, v_size: int, kv_chunk_rows: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    lead = qkv.shape[:-1]
+    return qkv.new_empty(*lead, k_size), qkv.new_empty(*lead, v_size)
+
+
+direct_register_custom_op(
+    op_name="mimo_v2_gather_padded_kv",
+    op_func=_gather_padded_kv,
+    fake_impl=_gather_padded_kv_fake,
+)
+_gather_padded_kv_op = eager_bypass_custom_op(
+    "mimo_v2_gather_padded_kv", _gather_padded_kv
+)
+
+
 def _split_qkv(
     qkv: torch.Tensor, q_size: int, k_size: int, v_size: int, kv_chunk_rows: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Split a rank's fused QKV output (see _fused_qkv_kv_chunk_rows)."""
     if not kv_chunk_rows:
         return qkv.split([q_size, k_size, v_size], dim=-1)
-    q, kv = qkv.split([q_size, qkv.shape[-1] - q_size], dim=-1)
-    kv = kv.unflatten(-1, (-1, kv_chunk_rows))
-    k_rows, v_rows = k_size // kv.shape[-2], v_size // kv.shape[-2]
-    k = kv[..., :k_rows].flatten(-2)
-    v = kv[..., k_rows : k_rows + v_rows].flatten(-2)
+    q = qkv[..., :q_size]
+    k, v = _gather_padded_kv_op(qkv, q_size, k_size, v_size, kv_chunk_rows)
     return q, k, v
 
 
