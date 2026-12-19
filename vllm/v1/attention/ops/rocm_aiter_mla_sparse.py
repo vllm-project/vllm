@@ -1876,6 +1876,8 @@ def rocm_aiter_sparse_attn_indexer(
                     cp_interleave,
                     chunk.cu_seqlen_ks,
                 )
+            # Free this chunk's logits before the next chunk allocates its own.
+            del logits
 
         exchange_shardq_topk(
             k_cache_prefix, prefill_metadata, topk_indices_buffer, topk_tokens
