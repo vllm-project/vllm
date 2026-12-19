@@ -365,6 +365,11 @@ class KVChecksumScheduler:
             if pending is not None and not self._verify(req_id, pending):
                 failed_req_ids.add(req_id)
 
+    def cancel_recv(self, req_id: str) -> None:
+        """Forget a load that was cancelled before it started."""
+        self._recvs.pop(req_id, None)
+        self._reqs_to_recv.pop(req_id, None)
+
     def request_finished(
         self, request: "Request", kv_transfer_params: dict[str, Any] | None
     ) -> None:
