@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import weakref
 from unittest.mock import patch
 
 import pytest
@@ -10,11 +9,9 @@ from packaging.version import Version
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
-from vllm.model_executor.model_loader import get_model_cls
-from vllm.model_executor.models.transformers import multimodal as tf_multimodal
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
-from vllm.renderers.chat_utils.chat_message import parse_chat_messages
+from vllm.renderers.chat_utils import MultiModalItemTracker
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
@@ -341,58 +338,22 @@ def test_nested_image_fields_split_per_image():
 
 
 @pytest.mark.parametrize(
-    "model_id",
-    ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "Qwen/Qwen3-VL-2B-Instruct"],
-)
-def test_placeholder_str_is_replaced(model_id, monkeypatch):
-    """With string content, the chat frontend writes `get_placeholder_str` into
-    the prompt text, so the prompt replacement must find it there."""
-    # Only the processors created in this test may register placeholders
-    monkeypatch.setattr(tf_multimodal, "_PLACEHOLDERS", weakref.WeakKeyDictionary())
-    model_config = ModelConfig(model=model_id, model_impl="transformers")
-    mm_processor = MULTIMODAL_REGISTRY.create_processor(model_config)
-    placeholder = get_model_cls(model_config).get_placeholder_str("image", 1)
-    assert placeholder
-
-    image = ImageAsset("cherry_blossom").pil_image
-    processed = mm_processor(
-        prompt=f"{placeholder}\nWhat is the content of this image?",
-        mm_items=mm_processor.info.parse_mm_data({"image": image}),
-        hf_processor_mm_kwargs={},
-    )
-
-    assert len(processed["mm_placeholders"]["image"]) == 1
-
-
-def test_two_models_keep_openai_content_format(monkeypatch):
-    """The chat frontend asks for the placeholder whatever the content format is,
-    so two models with different placeholders in one process must not fail
-    requests which do not need one."""
-    monkeypatch.setattr(tf_multimodal, "_PLACEHOLDERS", weakref.WeakKeyDictionary())
-    model_configs = [
-        ModelConfig(model=model_id, model_impl="transformers")
-        for model_id in (
-            "llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+    ("model_id", "modality", "placeholder"),
+    [
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "image", "<image>"),
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "image_embeds", "<image>"),
+        (
             "Qwen/Qwen3-VL-2B-Instruct",
-        )
-    ]
-    for model_config in model_configs:
-        MULTIMODAL_REGISTRY.create_processor(model_config)
-    image = ImageAsset("cherry_blossom").pil_image
-    messages = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "image_pil", "image_pil": image},
-                {"type": "text", "text": "What is this?"},
-            ],
-        }
-    ]
-
-    for model_config in model_configs:
-        conversation, mm_data, _ = parse_chat_messages(
-            messages, model_config, content_format="openai"
-        )
-        content = conversation[0]["content"]
-        assert content is not None and content[0] == {"type": "image"}
-        assert mm_data is not None and len(mm_data["image"]) == 1
+            "video",
+            "<|vision_start|><|video_pad|><|vision_end|>",
+        ),
+        ("ibm-granite/granite-speech-3.3-2b", "audio", "<|audio|>"),
+    ],
+)
+def test_placeholder_str(model_id, modality, placeholder):
+    """With string content, the chat frontend writes this placeholder into the
+    prompt text, so the prompt replacement must find it there."""
+    tracker = MultiModalItemTracker(
+        ModelConfig(model=model_id, model_impl="transformers", enable_mm_embeds=True)
+    )
+    assert tracker.add(modality, (None, None)) == placeholder

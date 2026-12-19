@@ -17,7 +17,6 @@
 """Transformers modeling backend mixin for multi-modal models."""
 
 import math
-import weakref
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -69,7 +68,7 @@ from .base import Base
 from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
-    from transformers import BatchFeature, PreTrainedModel, ProcessorMixin
+    from transformers import BatchFeature, PreTrainedModel
 
     from vllm.config import VllmConfig
     from vllm.config.multimodal import MultiModalDummyOptions
@@ -220,16 +219,23 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return ids[0] if len(ids) == 1 else None
 
     @cached_property
-    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
-        """For each modality, the text the chat template writes for one item and the
-        part of it the HF processor replaces. Both can be more than
-        `<modality>_token`: HunYuanVL requires its image start/end markers, and
-        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
-        return {
-            modality: placeholder
-            for modality in self._get_supported_modalities()
-            if (placeholder := self._render_placeholder(modality))
-        }
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder | None]:
+        """Filled by `_get_template_placeholder`, one modality at a time, because the
+        chat frontend builds a processor for each request and asks for one."""
+        return {}
+
+    def _get_template_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
+        """The text the chat template writes for one `modality` item and the part of
+        it the HF processor replaces. Both can be more than `<modality>_token`:
+        HunYuanVL requires its image start/end markers, and Qwen3-VL replaces the
+        whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        if modality not in self._template_placeholders:
+            self._template_placeholders[modality] = (
+                self._render_placeholder(modality)
+                if modality in self._get_supported_modalities()
+                else None
+            )
+        return self._template_placeholders[modality]
 
     def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
         processor = self.get_hf_processor()
@@ -280,12 +286,16 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         return f"{start}{matched}{end}"
 
     def _get_placeholder_text(self, modality: str) -> str:
-        if placeholder := self._template_placeholders.get(modality):
+        if placeholder := self._get_template_placeholder(modality):
             return placeholder.text
         return getattr(self.get_hf_processor(), f"{modality}_token", "")
 
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        # Embedding inputs take the same placeholder as the media they replace
+        return self._get_placeholder_text(modality.removesuffix("_embeds")) or None
+
     def _get_prompt_target(self, modality: str) -> list[int]:
-        if placeholder := self._template_placeholders.get(modality):
+        if placeholder := self._get_template_placeholder(modality):
             tokenizer, target = self.get_tokenizer(), placeholder.target
             return cached_encode(tokenizer, target, add_special_tokens=False)
         return self._get_placeholder_ids(modality)
@@ -597,14 +607,6 @@ class MultiModalDummyInputsBuilder(BaseDummyInputsBuilder[MultiModalProcessingIn
         return data
 
 
-_PLACEHOLDERS = weakref.WeakKeyDictionary["ProcessorMixin", dict[str, str]]()
-"""The placeholder text of each modality, by the HF processor of every
-`MultiModalProcessor` created in this process. `MultiModalMixin.get_placeholder_str`
-cannot tell which model it is called for, so it reads them from here. Keyed by the
-cached HF processor so that the processors created for each request do not render
-the chat template again."""
-
-
 class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
     """Locates placeholders from the `text_replacement_offsets` the HF processor
     reports, expressing each one as a `PromptUpdate`.
@@ -613,16 +615,6 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
     unexpanded prompt, so this processor takes the base class's processing path
     and with it the multi-modal processor cache.
     """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        hf_processor = self.info.get_hf_processor()
-        if hf_processor not in _PLACEHOLDERS:
-            _PLACEHOLDERS[hf_processor] = {
-                modality: placeholder
-                for modality in self.info._get_supported_modalities()
-                if (placeholder := self.info._get_placeholder_text(modality))
-            }
 
     def _get_hf_mm_inputs(
         self,
@@ -1254,29 +1246,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
         self._init_deepstack(vllm_config)
         self._init_per_layer_inputs(vllm_config)
-
-    @classmethod
-    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        """Used when the chat template takes string content, so the chat frontend
-        writes the placeholder into the text itself."""
-        placeholders = {
-            placeholder
-            for by_modality in _PLACEHOLDERS.values()
-            if (placeholder := by_modality.get(modality))
-        }
-        if len(placeholders) > 1:
-            # The chat frontend asks for the placeholder whatever the content format
-            # is, so raising here would also fail requests that do not need it
-            logger.warning_once(
-                "Cannot tell which %s placeholder to use out of %s, because more "
-                "than one model on the Transformers modeling backend was loaded in "
-                "this process. Chat templates which take string content will not "
-                "get one.",
-                modality,
-                tuple(sorted(placeholders)),
-            )
-            return None
-        return next(iter(placeholders), None)
 
     def _init_deepstack(self, vllm_config: "VllmConfig"):
         """DeepStack models add extra vision features to the image tokens after
