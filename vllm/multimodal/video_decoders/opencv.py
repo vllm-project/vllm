@@ -6,6 +6,7 @@ from __future__ import annotations
 import atexit
 import multiprocessing
 import threading
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from io import BytesIO
@@ -117,14 +118,149 @@ def _decode_opencv_worker(
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     check_frame_pixel_limit(width, height)
+    cap_at_start = True
+
+    charged_count = 0
+
+    def charge(num_frames: int) -> None:
+        nonlocal charged_count
+        extra = num_frames - charged_count
+        if extra > 0:
+            charge_sampled_frames(extra, width, height)
+            charged_count = num_frames
+
+    # End-of-stream metadata probes decode the tail again. When sampling reaches
+    # the header's last frame, validate with the read instead and only probe on
+    # ambiguous timestamps.
+    header_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    header_fps = cap.get(cv2.CAP_PROP_FPS)
+    if (
+        not frame_recovery
+        and header_total > 1
+        and header_fps > 0
+        and _uses_sequential_reader(loader_cls)
+    ):
+        header_source = loader_cls._prepare_source(
+            VideoSourceMetadata(
+                header_total,
+                header_fps,
+                header_total / header_fps,
+            )
+        )
+        frame_idx = loader_cls.compute_frames_index_to_sample(
+            source=header_source, target=target, **sampling_kwargs
+        )
+        if frame_idx and min(frame_idx) >= 0 and max(frame_idx) == header_total - 1:
+            try:
+                charge(len(set(frame_idx)))
+            except ValueError:
+                # Header count can overstate visible frames; let metadata decide.
+                can_fast_read = False
+            else:
+                can_fast_read = True
+            if can_fast_read:
+                cap_at_start = False
+                read_result = _read_frames_without_end_seek(
+                    cap, frame_idx, header_total, width, height
+                )
+                if read_result is not None:
+                    frames, valid, timestamps = read_result
+                    if _frames_on_average_fps_grid(timestamps, header_fps):
+                        return frames, header_source, frame_idx, valid
+
+                    checked_source = loader_cls._prepare_source(
+                        OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
+                    )
+                    if checked_source.total_frames_num < header_source.total_frames_num:
+                        if not cap.set(cv2.CAP_PROP_POS_FRAMES, 0):
+                            cap = OpenCVVideoBackendMixin.open_video_capture(data)
+                        frame_idx = loader_cls.compute_frames_index_to_sample(
+                            source=checked_source, target=target, **sampling_kwargs
+                        )
+                        charge(len(set(frame_idx)))
+                        frames, valid = loader_cls.read_frames(
+                            cap,
+                            frame_idx,
+                            total_frames_num=checked_source.total_frames_num,
+                            frame_recovery=False,
+                        )
+                        return frames, checked_source, frame_idx, valid
+                    if checked_source == header_source:
+                        return frames, header_source, frame_idx, valid
+
+    return _decode_with_metadata(
+        loader_cls,
+        data,
+        target,
+        sampling_kwargs,
+        frame_recovery,
+        charge,
+        cap=cap if cap_at_start else None,
+    )
+
+
+def _uses_sequential_reader(loader_cls) -> bool:
+    from vllm.multimodal.video import VideoLoader
+
+    read_frames = getattr(loader_cls.read_frames, "__func__", None)
+    return read_frames is VideoLoader.read_frames.__func__
+
+
+def _frames_on_average_fps_grid(timestamps: Sequence[float], fps: float) -> bool:
+    frame_ms = 1000.0 / fps
+    tolerance = min(1.0, 0.05 * frame_ms)
+    return all(
+        abs(timestamp - idx * frame_ms) <= tolerance
+        for idx, timestamp in enumerate(timestamps)
+    )
+
+
+def _read_frames_without_end_seek(
+    cap: cv2.VideoCapture,
+    frame_idx: Sequence[int],
+    total_frames: int,
+    width: int,
+    height: int,
+) -> tuple[npt.NDArray, list[int], list[float]] | None:
+    frame_idx_set = set(frame_idx)
+    frames = np.empty((len(frame_idx_set), height, width, 3), dtype=np.uint8)
+    valid_frame_indices: list[int] = []
+    timestamps: list[float] = []
+
+    for idx in range(total_frames):
+        if not cap.grab():
+            return None
+        timestamps.append(cap.get(cv2.CAP_PROP_POS_MSEC))
+        if idx not in frame_idx_set:
+            continue
+        ret, frame = cap.retrieve()
+        if not ret or frame is None:
+            return None
+        frames[len(valid_frame_indices)] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        valid_frame_indices.append(idx)
+
+    return frames, valid_frame_indices, timestamps
+
+
+def _decode_with_metadata(
+    loader_cls,
+    data: bytes,
+    target: VideoTargetMetadata,
+    sampling_kwargs: dict,
+    frame_recovery: bool,
+    charge: Callable[[int], None],
+    *,
+    cap: cv2.VideoCapture | None = None,
+) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
+    if cap is None:
+        cap = OpenCVVideoBackendMixin.open_video_capture(data)
     source = loader_cls._prepare_source(
         OpenCVVideoBackendMixin.get_video_metadata(data, cap=cap)
     )
     frame_idx = loader_cls.compute_frames_index_to_sample(
         source=source, target=target, **sampling_kwargs
     )
-    # OpenCV reads each distinct index once.
-    charge_sampled_frames(len(set(frame_idx)), width, height)
+    charge(len(set(frame_idx)))
     frames, valid = loader_cls.read_frames(
         cap,
         frame_idx,
