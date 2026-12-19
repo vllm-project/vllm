@@ -155,7 +155,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 #### Resizing on the Device (Nemotron VL)
 
-With `mm_device_do_normalize`, most models still resize images and video frames on the CPU, in `uint8`. Nemotron VL models (`NemotronH_Nano_VL_V2` and the Nemotron Omni architectures above) can resize them on the GPU instead, with [CV-CUDA](https://github.com/CVCUDA/CV-CUDA). This is opt-in and needs CV-CUDA, which the `cvcuda` extra installs (`cvcuda-cu13`, or `cvcuda-cu12` for vLLM built with CUDA 12):
+With `mm_device_do_normalize`, most models still resize images and video frames on the CPU, in `uint8`. Nemotron VL models (`NemotronH_Nano_VL_V2` and the Nemotron Omni architectures above) can resize them on the GPU instead, with [CV-CUDA](https://github.com/CVCUDA/CV-CUDA). This is opt-in and needs CV-CUDA, which the `cvcuda` extra installs (`cvcuda-cu13`, on Linux). For vLLM built with CUDA 12, install `cvcuda-cu12==0.19.0` instead:
 
 ```bash
 pip install "vllm[cvcuda]"
