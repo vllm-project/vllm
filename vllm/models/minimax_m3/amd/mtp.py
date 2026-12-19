@@ -137,6 +137,10 @@ class MiniMaxM3MultiTokenPredictorLayer(nn.Module):
         super().__init__()
 
         assert vllm_config.speculative_config is not None
+        if vllm_config.kernel_config.moe_backend == "mori_mega_moe":
+            raise NotImplementedError(
+                "MiniMax M3 MoRI MegaMoE does not support MTP draft layers."
+            )
         config = vllm_config.speculative_config.draft_model_config.hf_config
         cache_config = vllm_config.cache_config
         quant_config = vllm_config.quant_config
