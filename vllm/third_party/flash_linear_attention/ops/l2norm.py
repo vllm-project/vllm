@@ -41,7 +41,7 @@ def l2norm_fwd_kernel1(
     BD: tl.constexpr,
     eps,
 ):
-    i_t = tl.program_id(0)
+    i_t = tl.program_id(0).to(tl.int64)
     x += i_t * D
     y += i_t * D
     # Compute mean and variance
@@ -93,17 +93,18 @@ def l2norm_fwd_kernel(
 def l2norm_fwd_kernel2(
     X, Y, eps, M, N: tl.constexpr, BD: tl.constexpr, MBLOCK: tl.constexpr
 ):
-    xoffset = tl.program_id(0) * MBLOCK
+    xoffset = tl.program_id(0).to(tl.int64) * MBLOCK
     row_idx = xoffset + tl.arange(0, MBLOCK)[:, None]
     xmask = row_idx < M
     rindex = tl.arange(0, BD)[None, :]
     cmask = rindex < N
     mask = xmask & cmask
-    xs = tl.load(X + (rindex + N * row_idx), mask, other=0.0).to(tl.float32)
+    offsets = rindex + N * row_idx
+    xs = tl.load(X + offsets, mask, other=0.0).to(tl.float32)
     square = tl.broadcast_to(xs * xs, [MBLOCK, BD])
     square_sum = tl.sum(tl.where(xmask, square, 0), 1)[:, None]
     rsqrt = tl.rsqrt(square_sum + eps)
-    tl.store(Y + (rindex + N * row_idx), xs * rsqrt, mask)
+    tl.store(Y + offsets, xs * rsqrt, mask)
 
 
 def _l2norm_block_dim(element_size: int, dim: int) -> int:
