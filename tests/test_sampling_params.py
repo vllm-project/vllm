@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 
 import pytest
@@ -18,9 +18,25 @@ class MockModelConfig:
     max_logprobs: int = 20
     logits_processors: list | None = None
     return_sampling_mask: bool = False
+    _vocab_size: int = 1024
 
     def get_vocab_size(self) -> int:
-        return 1024
+        return self._vocab_size
+
+
+@dataclass
+class MockTokenizer:
+    """Minimal tokenizer mock for update_from_tokenizer tests."""
+
+    _max_token_id: int = 1023
+    _vocab: dict[str, list[int]] = field(default_factory=dict)
+
+    @property
+    def max_token_id(self) -> int:
+        return self._max_token_id
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return self._vocab[text.lstrip()]
 
 
 def _admit(params: SamplingParams, async_scheduling: bool = False) -> None:
@@ -315,3 +331,50 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     assert params.extra_args is not None
     assert params.extra_args["first"][0] is custom
     assert params.extra_args["first"] is params.extra_args["second"]
+
+
+class TestBadWordsVocabValidation:
+    """Input-only tokenizer IDs can exceed the model's output vocabulary."""
+
+    def test_rejects_token_exceeding_model_vocab(self):
+        tokenizer = MockTokenizer(
+            _max_token_id=128256,
+            _vocab={"<|audio|>": [128256]},
+        )
+        model_config = MockModelConfig(_vocab_size=128256)
+
+        params = SamplingParams(bad_words=["<|audio|>"])
+        with pytest.raises(VLLMValidationError, match="specified as bad"):
+            params.update_from_tokenizer(tokenizer, model_config)
+
+    def test_accepts_token_at_model_vocab_boundary(self):
+        tokenizer = MockTokenizer(
+            _max_token_id=128256,
+            _vocab={"<|reserved|>": [128255]},
+        )
+        model_config = MockModelConfig(_vocab_size=128256)
+
+        params = SamplingParams(bad_words=["<|reserved|>"])
+        params.update_from_tokenizer(tokenizer, model_config)
+        assert params.bad_words_token_ids == [[128255]]
+
+    def test_fallback_to_tokenizer_vocab_without_model_config(self):
+        tokenizer = MockTokenizer(
+            _max_token_id=128256,
+            _vocab={"<|audio|>": [128256]},
+        )
+
+        params = SamplingParams(bad_words=["<|audio|>"])
+        params.update_from_tokenizer(tokenizer)
+        assert params.bad_words_token_ids == [[128256]]
+
+    def test_rejects_negative_token_ids(self):
+        tokenizer = MockTokenizer(
+            _max_token_id=1023,
+            _vocab={"bad": [-1]},
+        )
+        model_config = MockModelConfig(_vocab_size=1024)
+
+        params = SamplingParams(bad_words=["bad"])
+        with pytest.raises(VLLMValidationError, match="specified as bad"):
+            params.update_from_tokenizer(tokenizer, model_config)

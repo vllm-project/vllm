@@ -206,12 +206,12 @@ pub(crate) fn validate_vocab_range(
         validate_param(
             "bad_words_token_ids",
             raw.iter().flatten().copied(),
-            limits.tokenizer_vocab_size,
+            limits.model_vocab_size,
         )?;
         validate_param(
             "bad_words",
             tokenized.iter().flatten().copied(),
-            limits.tokenizer_vocab_size,
+            limits.model_vocab_size,
         )?;
     }
 
