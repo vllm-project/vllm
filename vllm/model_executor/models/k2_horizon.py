@@ -1319,10 +1319,7 @@ class K2HorizonModel(nn.Module, EagleModelMixin):
                             )
 
                     param = params_dict[qk_name]
-                    weight_loader = getattr(
-                        param, "weight_loader", default_weight_loader
-                    )
-                    weight_loader(
+                    param.weight_loader(
                         param, loaded_weight, 0 if weight_name == "q_proj" else 1
                     )
                     loaded_params.add(qk_name)
@@ -1351,7 +1348,7 @@ class K2HorizonModel(nn.Module, EagleModelMixin):
                 if weight_loader == default_weight_loader:
                     weight_loader(param, loaded_weight)
                 else:
-                    weight_loader(param, loaded_weight, shard_id)
+                    param.weight_loader(param, loaded_weight, shard_id)
                 break
             else:
                 is_expert_weight = False

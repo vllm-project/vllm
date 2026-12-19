@@ -187,12 +187,17 @@ def get_token_prompt(
     mm_counts = {k: len(vs) for k, vs in parsed_data.items()}
 
     if is_mistral_tokenizer(tokenizer):
+        from vllm.model_executor.models.pixtral import PixtralMultiModalProcessor
+        from vllm.model_executor.models.voxtral import VoxtralMultiModalProcessor
+
+        assert isinstance(
+            processor, (PixtralMultiModalProcessor, VoxtralMultiModalProcessor)
+        )
         inputs = processor.get_dummy_inputs(
             model_config.max_model_len,
             mm_counts,
             mm_options=MultiModalDummyOptions(),
-            # Assume all Mistral models define this extra argument
-            mm_data=mm_data,  # type: ignore[call-arg]
+            mm_data=mm_data,
         )
     else:
         inputs = processor.get_dummy_inputs(

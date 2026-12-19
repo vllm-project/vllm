@@ -27,6 +27,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     RoutingMethodType,
 )
+from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
 from vllm.model_executor.layers.linear import (
     LinearBase,
     ReplicatedLinear,
@@ -374,39 +375,43 @@ def test_auto_gptq_moe_creates_zero_initialized_expert_biases():
     assert torch.count_nonzero(layer.w2_bias) == 0
 
 
-def test_routed_experts_loads_per_expert_biases():
-    class Loader:
-        quant_config = None
-        quant_method = object()
-        shared_expert_online_loader = None
-        moe_config = SimpleNamespace(
-            is_act_and_mul=True,
-            tp_rank=0,
-            num_experts=1,
-            moe_parallel_config=SimpleNamespace(tp_size=1),
-        )
-        expert_map_manager = SimpleNamespace(num_fused_shared_experts=0)
-        _get_hidden_dim = staticmethod(RoutedExperts._get_hidden_dim)
-        _narrow_expert_data_for_padding = staticmethod(
-            RoutedExperts._narrow_expert_data_for_padding
-        )
-        _load_w13 = RoutedExperts._load_w13
-        _loaded_expert_biases = set()
+def test_routed_experts_loads_per_expert_biases(default_vllm_config):
+    parallel_config = FusedMoEParallelConfig.make_no_parallel()
+    config = FusedMoEConfig(
+        num_experts=1,
+        experts_per_token=1,
+        hidden_dim=128,
+        intermediate_size=128,
+        num_local_experts=1,
+        num_logical_experts=1,
+        moe_parallel_config=parallel_config,
+        activation=MoEActivation.SILU,
+        in_dtype=torch.float32,
+        device="cpu",
+        routing_method=RoutingMethodType.TopK,
+        has_bias=True,
+    )
+    expert_map = ExpertMapManager(
+        max_num_batched_tokens=1,
+        top_k=1,
+        global_num_experts=1,
+        num_redundant_experts=0,
+        num_expert_group=None,
+        moe_parallel_config=parallel_config,
+        placement_strategy="linear",
+        enable_eplb=False,
+    )
+    experts = RoutedExperts(
+        "model.layers.0.mlp.experts", torch.float32, config, None, expert_map
+    )
+    w13_bias = experts.get_parameter("w13_bias")
+    w2_bias = experts.get_parameter("w2_bias")
+    gate = torch.arange(1, 129, dtype=torch.float32)
+    up = gate + 128
+    down = gate + 256
 
-        @staticmethod
-        def _map_global_expert_id_to_local_expert_id(expert_id):
-            return expert_id
-
-    loader = Loader()
-    w13_bias = torch.nn.Parameter(torch.zeros(1, 8), requires_grad=False)
-    w2_bias = torch.nn.Parameter(torch.zeros(1, 4), requires_grad=False)
-
-    for shard_id, loaded in (
-        ("w1", torch.tensor([1.0, 2.0, 3.0, 4.0])),
-        ("w3", torch.tensor([5.0, 6.0, 7.0, 8.0])),
-    ):
-        assert RoutedExperts.weight_loader(  # type: ignore[call-overload]
-            loader,
+    for shard_id, loaded in (("w1", gate), ("w3", up)):
+        assert experts.weight_loader(
             w13_bias,
             loaded,
             weight_name="model.layers.0.mlp.experts.w13_bias",
@@ -415,15 +420,14 @@ def test_routed_experts_loads_per_expert_biases():
             return_success=True,
         )
 
-    assert RoutedExperts.weight_loader(  # type: ignore[call-overload]
-        loader,
+    assert experts.weight_loader(
         w2_bias,
-        torch.tensor([9.0, 10.0, 11.0, 12.0]),
+        down,
         weight_name="model.layers.0.mlp.experts.w2_bias",
         shard_id="w2",
         expert_id=0,
         return_success=True,
     )
-    assert torch.equal(w13_bias, torch.arange(1, 9, dtype=torch.float32).reshape(1, 8))
-    assert torch.equal(w2_bias, torch.arange(9, 13, dtype=torch.float32).reshape(1, 4))
-    assert loader._loaded_expert_biases == {"w13_bias", "w2_bias"}
+    assert torch.equal(w13_bias, torch.cat((gate, up)).unsqueeze(0))
+    assert torch.equal(w2_bias, down.unsqueeze(0))
+    assert experts._loaded_expert_biases == {"w13_bias", "w2_bias"}

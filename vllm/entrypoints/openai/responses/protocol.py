@@ -4,7 +4,7 @@
 # Adapted from
 # https://github.com/lm-sys/FastChat/blob/168ccc29d3f7edc50823016105c024fe2282732a/fastchat/protocol/openai_api_protocol.py
 import time
-from typing import Annotated, Any, ClassVar, Literal, TypeAlias
+from typing import Annotated, Any, ClassVar, Literal, TypeAlias, TypedDict, TypeGuard
 
 from openai.types.responses import (
     ResponseCodeInterpreterCallCodeDeltaEvent,
@@ -200,6 +200,12 @@ def _tool_field(tool: Any, field: str) -> Any:
     return tool.get(field) if isinstance(tool, dict) else getattr(tool, field, None)
 
 
+class _NamespaceToolDefinition(TypedDict):
+    type: Literal["namespace"]
+    name: str
+    tools: list[object]
+
+
 def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     """Append `added` to `tools`, keeping one definition per tool.
 
@@ -209,7 +215,7 @@ def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
     present is updated and gains only its new tools.
     """
 
-    def is_namespace(tool: Any) -> bool:
+    def is_namespace(tool: object) -> TypeGuard[_NamespaceToolDefinition]:
         return (
             isinstance(tool, dict)
             and tool.get("type") == "namespace"
@@ -217,7 +223,7 @@ def _merge_additional_tools(tools: list[Any], added: list[Any]) -> list[Any]:
             and isinstance(tool.get("tools"), list)
         )
 
-    def key(tool: Any, namespace: str | None = None) -> tuple | None:
+    def key(tool: object, namespace: str | None = None) -> tuple | None:
         if isinstance(tool, dict) and isinstance(tool.get("name"), str):
             return (tool.get("type"), namespace, tool["name"])
         return None
