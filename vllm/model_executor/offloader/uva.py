@@ -12,10 +12,10 @@ from torch.func import functional_call
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
+from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.platform_utils import is_uva_available
-from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 logger = init_logger(__name__)
 
@@ -71,6 +71,14 @@ class UVAOffloader(BaseOffloader):
             )
         return modules
 
+    def targets(self, param_name: str) -> bool:
+        """Whether `cpu_offload_params` selects the parameter `param_name`."""
+        # Dots match full segments only: "experts.w2_weight" matches
+        # "mlp.experts.w2_weight" but not "mlp.experts.w2_weight_scale".
+        return not self.cpu_offload_params or any(
+            f".{param}." in f".{param_name}." for param in self.cpu_offload_params
+        )
+
     def _maybe_offload_to_cpu(self, module: nn.Module, prefix: str = "") -> nn.Module:
         """Offload module parameters to CPU using UVA if budget allows."""
         if (params := next(module.parameters(), None)) is None:
@@ -98,18 +106,17 @@ class UVAOffloader(BaseOffloader):
             # memory), so the marker is the only way to recognize those.
             if p.device.type == "cpu" or getattr(p, "_vllm_is_uva_offloaded", False):
                 continue
-
-            if self.cpu_offload_params:
-                # Check if parameter belongs to the offloading set
-                # Add dots here to ensure we match full segments only
-                # e.g., "experts.w2_weight" matches "mlp.experts.w2_weight"
-                # but not "mlp.experts.w2_weight_scale"
-                should_offload = any(
-                    f".{param}." in f".{prefix}{name}."
-                    for param in self.cpu_offload_params
+            if not self.targets(f"{prefix}{name}"):
+                continue
+            # Online quantization creates meta weights and replaces them after
+            # loading; they have no data to offload.
+            # TODO: offload the quantized weights once they exist.
+            if p.is_meta:
+                logger.warning_once(
+                    "CPU offloading skips weights that online quantization "
+                    "creates at load time: they stay in GPU memory."
                 )
-                if not should_offload:
-                    continue
+                continue
 
             cpu_data = p.data.to(device="cpu")
             if self.pin_memory:
@@ -118,7 +125,7 @@ class UVAOffloader(BaseOffloader):
             if not self.uva_offloading:
                 p.data = cpu_data
             else:
-                p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
+                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 
             self.cpu_offload_bytes += p.data.numel() * p.data.element_size()

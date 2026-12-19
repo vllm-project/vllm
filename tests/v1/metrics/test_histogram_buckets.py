@@ -11,6 +11,7 @@ import pytest
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.observability import ObservabilityConfig
+from vllm.config.watermarking import WatermarkConfig
 from vllm.v1.metrics.buckets import (
     BUCKET_FAMILY_KEYS,
     build_1_2_5_buckets,
@@ -148,6 +149,7 @@ METRIC_FAMILIES: dict[str, str] = {
     "vllm:inter_token_latency_seconds": "inter_token_latency",
     "vllm:request_time_per_output_token_seconds": "inter_token_latency",
     "vllm:iteration_tokens_total": "iteration_tokens",
+    "vllm:cudagraph_step_tokens": "iteration_tokens",
     "vllm:request_params_n": "request_params_n",
     "vllm:request_num_preemptions": "request_num_preemptions",
     "vllm:request_prompt_tokens": "request_tokens",
@@ -347,5 +349,18 @@ def test_kv_residency_long_lifetimes():
         assert samples[("vllm:kv_block_lifetime_seconds_bucket", "7200.0")] == 1.0
         assert samples[("vllm:kv_block_idle_before_evict_seconds_sum", None)] == 3600.0
         assert samples[("vllm:kv_block_reuse_gap_seconds_count", None)] == 1.0
+    finally:
+        unregister_vllm_metrics()
+
+
+@pytest.mark.parametrize("with_config", [True, False])
+def test_watermark_requests_counter_registration(with_config: bool):
+    """The watermark counter must exist only with watermark_config."""
+    config = build_logger_config(ObservabilityConfig())
+    config.watermark_config = WatermarkConfig(key=42) if with_config else None
+    try:
+        PrometheusStatLogger(config)
+        names = {m.name for m in prometheus_client.REGISTRY.collect()}
+        assert ("vllm:watermark_requests" in names) == with_config
     finally:
         unregister_vllm_metrics()

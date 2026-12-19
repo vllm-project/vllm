@@ -1,10 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 import threading
 import time
+import types
 
 import pytest
+import torch
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.gpu_ipc_memory import (
@@ -18,8 +21,28 @@ from vllm.multimodal.video_decoders import PYNVVIDEOCODEC_VIDEO_BACKEND
 from vllm.multimodal.video_decoders.pynvvideocodec import (
     PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES,
     PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES,
+    _pynv_decoder_pool,
+    get_pynvvideocodec_decoder_gpu_memory_bytes,
 )
+from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_constants import GiB_bytes
+
+NVDEC_ENGINES = 7
+
+
+@pytest.fixture(autouse=True)
+def restore_decoder_pool(monkeypatch: pytest.MonkeyPatch):
+    for name in ("max_slots", "api_process_count"):
+        monkeypatch.setattr(_pynv_decoder_pool, name, getattr(_pynv_decoder_pool, name))
+
+
+@pytest.fixture
+def nvdec_engines(monkeypatch: pytest.MonkeyPatch):
+    nvc = types.SimpleNamespace(
+        GetDecoderCaps=lambda device: {"num_decoder_engines": NVDEC_ENGINES}
+    )
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", nvc)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
 
 
 def _mm_config(
@@ -27,12 +50,18 @@ def _mm_config(
     mm_ipc_gpu_memory_gb: float = 0,
     video_backend: str | None = None,
     hw_decoders: int | None = None,
+    max_width: int | None = None,
+    max_height: int | None = None,
 ) -> MultiModalConfig:
     video_kwargs: dict[str, object] = (
         {} if video_backend is None else {"video_backend": video_backend}
     )
     if hw_decoders is not None:
         video_kwargs["hw_decoders"] = hw_decoders
+    if max_width is not None:
+        video_kwargs["max_width"] = max_width
+    if max_height is not None:
+        video_kwargs["max_height"] = max_height
 
     return MultiModalConfig(
         mm_ipc_gpu_memory_gb=mm_ipc_gpu_memory_gb,
@@ -42,10 +71,14 @@ def _mm_config(
 
 def _pynvvideocodec_decoder_budget(
     api_process_count: int = 1,
-    hw_decoders: int = 2,
+    hw_decoders: int | None = None,
+    max_width: int | None = None,
+    max_height: int | None = None,
 ) -> int:
+    if hw_decoders is None:
+        hw_decoders = cdiv(NVDEC_ENGINES, api_process_count)
     return api_process_count * (
-        PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES * hw_decoders
+        get_pynvvideocodec_decoder_gpu_memory_bytes(max_width, max_height) * hw_decoders
         + PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES
     )
 
@@ -194,6 +227,7 @@ def test_reserve_mm_ipc_gpu_memory_raw_frame_budget_only(
     assert reserve_mm_ipc_gpu_memory(GiB_bytes, mm_config) == int(0.75 * GiB_bytes)
 
 
+@pytest.mark.usefixtures("nvdec_engines")
 def test_reserve_mm_ipc_gpu_memory_includes_pynvvideocodec_decoder_budget(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -202,29 +236,31 @@ def test_reserve_mm_ipc_gpu_memory_includes_pynvvideocodec_decoder_budget(
         mm_ipc_gpu_memory_gb=0.25,
         video_backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
     )
-    available_bytes = 4 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
 
     assert reserve_mm_ipc_gpu_memory(available_bytes, mm_config) == (
         available_bytes - int(0.25 * GiB_bytes) - _pynvvideocodec_decoder_budget()
     )
 
 
+@pytest.mark.usefixtures("nvdec_engines")
 def test_reserve_mm_ipc_gpu_memory_uses_env_video_backend(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", PYNVVIDEOCODEC_VIDEO_BACKEND)
-    available_bytes = 4 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
 
     assert reserve_mm_ipc_gpu_memory(available_bytes, _mm_config()) == (
         available_bytes - _pynvvideocodec_decoder_budget()
     )
 
 
+@pytest.mark.usefixtures("nvdec_engines")
 def test_reserve_mm_ipc_gpu_memory_scales_decoder_budget_by_api_servers(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", PYNVVIDEOCODEC_VIDEO_BACKEND)
-    available_bytes = 8 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
 
     assert reserve_mm_ipc_gpu_memory(
         available_bytes,
@@ -237,7 +273,7 @@ def test_reserve_mm_ipc_gpu_memory_uses_configured_hw_decoders(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
-    available_bytes = 4 * GiB_bytes
+    available_bytes = 64 * GiB_bytes
     mm_config = _mm_config(
         video_backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
         hw_decoders=3,
@@ -246,3 +282,44 @@ def test_reserve_mm_ipc_gpu_memory_uses_configured_hw_decoders(
     assert reserve_mm_ipc_gpu_memory(available_bytes, mm_config) == (
         available_bytes - _pynvvideocodec_decoder_budget(hw_decoders=3)
     )
+
+
+@pytest.mark.usefixtures("nvdec_engines")
+def test_reserve_mm_ipc_gpu_memory_scales_for_configured_decoder_dimensions(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
+    available_bytes = 64 * GiB_bytes
+    max_width = 7680
+    max_height = 4320
+    mm_config = _mm_config(
+        video_backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
+        max_width=max_width,
+        max_height=max_height,
+    )
+
+    assert reserve_mm_ipc_gpu_memory(available_bytes, mm_config) == (
+        available_bytes
+        - _pynvvideocodec_decoder_budget(
+            max_width=max_width,
+            max_height=max_height,
+        )
+    )
+    assert (
+        get_pynvvideocodec_decoder_gpu_memory_bytes(max_width, max_height)
+        > PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES
+    )
+
+
+@pytest.mark.usefixtures("nvdec_engines")
+def test_frontend_decoder_slots_match_reservation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", PYNVVIDEOCODEC_VIDEO_BACKEND)
+    monkeypatch.setattr(_pynv_decoder_pool, "max_slots", None)
+    maybe_init_mm_gpu_ipc_pool(0, api_process_count=3)
+    _pynv_decoder_pool.configure(None)
+    hw_decoders = _pynv_decoder_pool.max_slots
+
+    assert hw_decoders == 3  # 7 NVDEC engines over 3 API servers, rounded up
+    assert reserve_mm_ipc_gpu_memory(
+        64 * GiB_bytes, _mm_config(), api_process_count=3
+    ) == 64 * GiB_bytes - _pynvvideocodec_decoder_budget(3, hw_decoders)
