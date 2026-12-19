@@ -253,10 +253,20 @@ class Inkling2Experts(nn.Module):
             getattr(self, f"{name}_weight_outer_scale_denominator"),
         )
 
-    def _gemm(self, quantized, name: str, tiles, plan, projection: int):
+    def _gemm(
+        self,
+        quantized,
+        name: str,
+        tiles,
+        plan,
+        projection: int,
+        actual_rows: int | None = None,
+    ):
         if self.humming_nvfp4:
             assert isinstance(self.humming, HummingNVFP4Experts)
-            return self.humming.bmm(quantized, name, tiles, plan)
+            return self.humming.bmm(
+                quantized, name, tiles, plan, actual_rows=actual_rows
+            )
         act, act_scale, row_scale = quantized
         gemm = bmm_sm120 if self.sm120 else bmm
         return gemm(
@@ -289,7 +299,10 @@ class Inkling2Experts(nn.Module):
         token shard owners."""
         if self.sm100 or self.sm120:
             src2dst, gammas, rows, tiles = routing
-            gate_up = self._gemm(quantized, "w13", tiles, plan, 0)
+            actual_rows = src2dst.numel()
+            gate_up = self._gemm(
+                quantized, "w13", tiles, plan, 0, actual_rows=actual_rows
+            )
             m = plan.max_ctas
             activated = swiglu_quantize(
                 gate_up,
@@ -301,7 +314,9 @@ class Inkling2Experts(nn.Module):
                 *self.scales("w2"),
             )
             del gate_up
-            down = self._gemm(activated, "w2", tiles, plan, 1)
+            down = self._gemm(
+                activated, "w2", tiles, plan, 1, actual_rows=actual_rows
+            )
         else:
             assert self.humming is not None, "process_weights_after_loading"
             ids, gammas, src2dst = routing
