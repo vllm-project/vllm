@@ -179,6 +179,7 @@ steps:
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Small Models"
   key: lm-eval-small-models-1xb200
+  gpu_memory_gib: 35
   automatic_shard: true
   timeout_in_minutes: 50
   device: b200-k8s
