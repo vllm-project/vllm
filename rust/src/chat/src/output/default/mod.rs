@@ -31,6 +31,8 @@ use crate::{Error, Result as ChatResult};
 pub struct DefaultChatOutputProcessor {
     parser: Box<dyn UnifiedParser>,
     max_tool_calls: Option<usize>,
+    /// Whether text and reasoning deltas carry the rows of their tokens.
+    attach_logprobs: bool,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -74,8 +76,9 @@ impl DefaultChatOutputProcessor {
         Ok(Self {
             parser,
             max_tool_calls: request.max_tool_calls(),
+            attach_logprobs: request.attach_logprobs_to_blocks,
             grammar_inputs: Some(GrammarInputs {
-                tools: request.tools().to_vec(),
+                tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
@@ -93,6 +96,7 @@ impl DefaultChatOutputProcessor {
         Self {
             parser: Box::new(CombinedParser::plain_text_only()),
             max_tool_calls: None,
+            attach_logprobs: false,
             grammar_inputs: None,
         }
     }
@@ -131,7 +135,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
-        let parsed = unified_event_stream(decoded, self.parser);
+        let parsed = unified_event_stream(decoded, self.parser, self.attach_logprobs);
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 
         Ok(structured.boxed())
@@ -158,7 +162,8 @@ mod tests {
     use crate::parser::unified::{HfTemplateError, ResponseTemplate};
     use crate::parser::{ParserSelection, ToolStrictLevel};
     use crate::request::{
-        AllowedToolsMode, ChatRequest, ChatTool, ChatToolChoice, ResolvedToolContext,
+        AllowedToolsMode, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+        ResolvedToolContext,
     };
 
     /// Resolve the selections for `model_id` and build one request's processor.
@@ -197,6 +202,7 @@ mod tests {
             response_template,
             tool_call_parser,
             reasoning_parser,
+            &crate::registry::builtin(),
         )?;
         DefaultChatOutputProcessor::new(request, &parsers, tool_strict_level)
     }
@@ -279,6 +285,52 @@ mod tests {
         assert!(build(ToolStrictLevel::Parameter, None, ChatToolChoice::None).is_none());
     }
 
+    /// A tool that a tool response loaded constrains the output like a
+    /// declared one, though it is never listed in the prompt.
+    #[test]
+    fn output_grammar_covers_loaded_tools() {
+        let search = ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: Some(true),
+            defer_loading: None,
+        };
+        let grammar = |messages: Vec<ChatMessage>, tools| {
+            let tool_context =
+                ResolvedToolContext::new(&messages, tools, Some(ChatToolChoice::Required), true)
+                    .unwrap();
+            let mut request = ChatRequest {
+                messages,
+                tool_context,
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                tokenizer(),
+                &ParserSelection::Explicit("qwen3_coder".to_string()),
+                &ParserSelection::None,
+                None,
+            )
+            .unwrap();
+            processor.initialize(&[]).unwrap();
+            processor.build_output_grammar().unwrap()
+        };
+        let loading = ChatMessage::ToolResponse {
+            content: vec![ChatContentPart::tool_reference("search")].into(),
+            tool_call_id: "call_0".to_string(),
+            tools: Some(vec![search.clone()]),
+        };
+
+        let declared = grammar(vec![ChatMessage::user("hi")], vec![search]);
+        assert!(declared.is_some());
+        assert_eq!(
+            grammar(vec![ChatMessage::user("hi"), loading], Vec::new()),
+            declared
+        );
+    }
+
     #[tokio::test]
     async fn tool_choice_none_drops_parsed_tool_calls() {
         let tools = vec![ChatTool {
@@ -323,6 +375,7 @@ mod tests {
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             })]);
@@ -628,7 +681,7 @@ mod tests {
     #[test]
     fn explicit_beam_uses_the_model_response_template() {
         let beam = ParserSelection::Explicit("beam".to_string());
-        crate::parser::validate_parser_overrides(&beam, &beam).unwrap();
+        crate::registry::builtin().validate_parser_overrides(&beam, &beam).unwrap();
         assert!(keeps_special_tokens("other-model", &loaded_template(), &beam, &beam).unwrap());
 
         let error =
@@ -674,9 +727,12 @@ mod tests {
     #[test]
     fn auto_selects_qwen4_parsers() {
         let auto = ParserSelection::Auto;
-        assert_eq!(auto.resolve_tool_name("Qwen/Qwen4-35B-A3B"), Some("qwen4"));
         assert_eq!(
-            auto.resolve_reasoning_name("Qwen/Qwen4-35B-A3B"),
+            crate::registry::builtin().resolve_tool_parser(&auto, "Qwen/Qwen4-35B-A3B"),
+            Some("qwen4")
+        );
+        assert_eq!(
+            crate::registry::builtin().resolve_reasoning_parser(&auto, "Qwen/Qwen4-35B-A3B"),
             Some("qwen4")
         );
 
