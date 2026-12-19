@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from transformers import PreTrainedConfig
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.utils import getattr_iter
@@ -36,12 +38,17 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     RoutedScaleMode,
 )
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.utils import (
     resolve_layer_fused_shared_expert,
 )
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.transformers.fuser import get_fuser
-from vllm.model_executor.models.transformers.fusers.glu import GLUFuser
+from vllm.model_executor.models.transformers.fusers.glu import (
+    GLUFuser,
+    get_act_names,
+    get_situ_betas,
+)
 from vllm.model_executor.models.transformers.fusers.moe import MoEBlockFuser
 from vllm.model_executor.models.utils import (
     WeightsMapper,
@@ -198,6 +205,86 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
+def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str, Any]:
+    """`FusedMoE` kwargs read from Transformers `experts`: the width of their
+    `down_proj` (latent MoEs, e.g. Nemotron-H, run their experts narrower than
+    the model), and the activation of their `act_fn`, on the gate if they have
+    one (plus the checkpoint names of a lone `up_proj` if not), or a softcapped
+    SwiGLU. The clamp and SwiGLU-OAI parameters of an overridden `_apply_gate`
+    are read as Transformers' own `FP8Experts._apply_gate` reads them."""
+    from transformers.integrations.moe import _default_apply_gate
+
+    hidden_size = config.hidden_size
+    if isinstance(experts, nn.ModuleList):
+        # Naive experts: the activation of a GLU, else SiLU
+        expert, has_gate = experts[0], True
+        glu = get_fuser(expert, GLUFuser)
+        act_fn = expert.get_submodule(glu.act_name) if glu else F.silu
+        down_proj = getattr_iter(expert, ("down_proj", "w2"), None)
+        hidden_size = getattr(down_proj, "out_features", hidden_size)
+    else:
+        expert, has_gate = experts, getattr(experts, "has_gate", True)
+        act_fn = getattr(experts, "act_fn", F.silu)
+        # In the layout the loader uses
+        if (down_proj := getattr(experts, "down_proj", None)) is not None:
+            is_transposed = getattr(experts, "is_transposed", False)
+            hidden_size = down_proj.shape[2 if is_transposed else 1]
+    kwargs: dict[str, Any] = dict(hidden_size=hidden_size)
+    if not getattr(experts, "is_concatenated", True):
+        return kwargs | dict(activation="swigluoai")  # gpt-oss interleaves gate and up
+    if (betas := get_situ_betas(act_fn)) is not None:
+        beta, linear_beta = betas
+        return kwargs | dict(
+            activation="situ",
+            activation_situ_beta=beta,
+            activation_situ_linear_beta=linear_beta,
+        )
+    limit, after_act = None, False
+    if getattr(type(experts), "_apply_gate", None) not in (None, _default_apply_gate):
+        config = getattr(experts, "config", config)
+        limit = getattr_iter(
+            experts, ("limit", "swiglu_limit"), getattr(config, "swiglu_limit", None)
+        )
+        alpha = getattr_iter(
+            experts, ("swiglu_alpha", "alpha"), getattr(config, "swiglu_alpha", None)
+        )
+        if alpha is not None:
+            return kwargs | dict(
+                activation="swigluoai_uninterleave",
+                swiglu_limit=limit,
+                swiglu_alpha=alpha,
+                swiglu_beta=1.0,
+            )
+        after_act = getattr(config, "limit_after_act", False)
+        if limit is None and not hasattr(experts, "act_fn"):
+            raise ValueError(
+                "The Transformers backend can't read the activation of "
+                f"{type(experts).__name__}._apply_gate"
+            )
+    name = get_act_names(act_fn)[0]
+    try:
+        # "swish" is `nn.SiLU`'s Transformers name
+        activation = MoEActivation.from_str("silu" if name == "swish" else name)
+    except ValueError as e:
+        raise ValueError(
+            f"{type(expert).__name__} runs {name!r}, which `FusedMoE` doesn't have"
+        ) from e
+    if not has_gate:
+        return kwargs | dict(
+            activation=activation.without_mul().value,
+            ckpt_names=("up_proj", "down_proj", None),
+        )
+    if limit is None:
+        return kwargs | dict(activation=activation.value)
+    if activation is not MoEActivation.SILU:
+        raise ValueError(
+            f"{type(expert).__name__} clips {name!r}, but `FusedMoE` only clips SiLU"
+        )
+    return kwargs | dict(
+        activation="swiglustep" if after_act else "silu", swiglu_limit=limit
+    )
+
+
 class TransformersRoutedExperts(RoutedExperts):
     _is_mixtral_format: bool | None = None
     """Does the checkpoint use Mixtral style naming. `None` until weights are loaded."""
@@ -210,19 +297,21 @@ class TransformersRoutedExperts(RoutedExperts):
         include_fused: bool = False,
     ) -> list[tuple[str, str, int, str]]:
         common_map = super().get_expert_mapping(
-            ckpt_gate_proj_name or "gate_proj",
-            ckpt_down_proj_name or "down_proj",
-            ckpt_up_proj_name or "up_proj",
-            include_fused,
+            ckpt_gate_proj_name, ckpt_down_proj_name, ckpt_up_proj_name, include_fused
         )
-        mixtral_map = super().get_expert_mapping("w1", "w2", "w3", include_fused)
+        gated = self.moe_config.is_act_and_mul
+        mixtral_map = super().get_expert_mapping(
+            "w1", "w2", "w3" if gated else None, include_fused
+        )
         if not include_fused:
-            # LoRA expects one triplet per expert, so only return the loaded naming
+            # LoRA expects each expert's names once, so only return the loaded naming
             if self._is_mixtral_format is not None:
                 return mixtral_map if self._is_mixtral_format else common_map
             return common_map + mixtral_map
-        common_fused, common_unfused = common_map[:3], common_map[3:]
-        mixtral_fused, mixtral_unfused = mixtral_map[:3], mixtral_map[3:]
+        # Gate and up, or up alone, then down
+        n = 3 if gated else 2
+        common_fused, common_unfused = common_map[:n], common_map[n:]
+        mixtral_fused, mixtral_unfused = mixtral_map[:n], mixtral_map[n:]
         return common_fused + mixtral_fused + common_unfused + mixtral_unfused
 
     def load_weights(
@@ -252,6 +341,9 @@ class MoEMixin(MixtureOfExperts, Base):
             self.check_version("5.23.0", "A.X-K1")
         elif model_type == "param2moe":
             self.check_version("5.25.0", "Param2MoE")
+        elif model_type == "step3p7":
+            # Its experts declare clipping after the activation from 5.25
+            self.check_version("5.25.0", "Step3p7")
         # Skip MixtureOfExperts.__init__ and call the next class in MRO
         super(MixtureOfExperts, self).__init__(vllm_config=vllm_config, prefix=prefix)
 
@@ -275,18 +367,22 @@ class MoEMixin(MixtureOfExperts, Base):
         fuser: MoEBlockFuser,
         moe_block: nn.Module,
         prefix: str,
-        intermediate_size: int,
+        routed_kwargs: dict[str, Any],
         fused_layers: dict[tuple[str, str], set[int]],
     ) -> dict[str, Any] | None:
         """`FusedMoE` kwargs running the block's shared expert as extra routed
-        experts (ROCm AITER), if it can.
+        experts (ROCm AITER), if it can: the routed experts run plain SiLU.
 
         Records the layer index in `fused_layers` under the block's
         `(shared expert, experts)` names, relative to the layer."""
         name = fuser.shared_name
         if name is None or fuser.scoring_func is None:
             return None
+        # The shared expert would run the routed experts' activation
+        if routed_kwargs["activation"] != "silu" or "swiglu_limit" in routed_kwargs:
+            return None
         shared = getattr(moe_block, name)
+        intermediate_size = routed_kwargs["intermediate_size"]
         if not _fusable_shared_expert(
             shared, intermediate_size, self.num_shared_experts
         ):
@@ -322,7 +418,6 @@ class MoEMixin(MixtureOfExperts, Base):
         top_k_names = CONFIG_FIELD_ALIASES["num_experts_per_token"]
         top_k = getattr_iter(text_config, top_k_names, None)
         assert top_k is not None
-        hidden_size = text_config.hidden_size
         intermediate_size_names = CONFIG_FIELD_ALIASES["moe_intermediate_size"]
         intermediate_size = getattr_iter(text_config, intermediate_size_names, None)
         assert intermediate_size is not None
@@ -361,12 +456,6 @@ class MoEMixin(MixtureOfExperts, Base):
             topk_group=topk_group,
         )
 
-        # MoE activation function
-        activation = "silu"
-        wrapped_arch = self.config.architectures[0].lower()
-        if "gptoss" in wrapped_arch:
-            activation = "swigluoai"
-
         # Expert parallel load balancing kwargs
         enable_eplb = self.parallel_config.enable_eplb
         num_redundant_experts = self.parallel_config.eplb_config.num_redundant_experts
@@ -399,7 +488,7 @@ class MoEMixin(MixtureOfExperts, Base):
                 is_modulelist = isinstance(child_module, nn.ModuleList)
                 # Packed implementations will have experts as 3D tensors of shapes like:
                 # gate_up_proj = (num_experts, 2 * intermediate_size, hidden_size)
-                # down_proj = (num_experts, intermediate_size, hidden_size)
+                # down_proj = (num_experts, hidden_size, intermediate_size)
                 params = list(child_module.parameters())
                 is_3d = len(params) > 0 and all(p.ndim == 3 for p in params)
                 if child_name == experts_name and (is_modulelist or is_3d):
@@ -442,17 +531,16 @@ class MoEMixin(MixtureOfExperts, Base):
                     kwargs: dict[str, Any] = dict(
                         num_experts=num_experts,
                         top_k=layer_top_k,
-                        hidden_size=hidden_size,
                         intermediate_size=maybe_per_layer(intermediate_size, layer_idx),
                         renormalize=layer_renormalize,
                         quant_config=self.quant_config,
                         prefix=qual_name,
-                        activation=activation,
                         enable_eplb=enable_eplb,
                         num_redundant_experts=num_redundant_experts,
                         has_bias=has_bias,
                         is_fused_checkpoint_transposed=is_transposed,
                         routed_experts_cls=TransformersRoutedExperts,
+                        **experts_moe_kwargs(experts, text_config),
                     )
                     fuser = MoEBlockFuser.match(
                         moe_block, experts_name, routed_scaling_factor
@@ -462,11 +550,7 @@ class MoEMixin(MixtureOfExperts, Base):
                         # gate/router and shared expert (if any) runs in MoERunner.
                         shared_experts = None
                         fse_kwargs = self._fused_shared_expert_kwargs(
-                            fuser,
-                            moe_block,
-                            prefix,
-                            kwargs["intermediate_size"],
-                            fused_shared_layers,
+                            fuser, moe_block, prefix, kwargs, fused_shared_layers
                         )
                         if fse_kwargs is not None:
                             kwargs |= fse_kwargs
