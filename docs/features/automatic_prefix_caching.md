@@ -12,6 +12,10 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Pooling models
+
+Prefix caching is enabled by default for causal pooling models that produce sequence-level outputs (`embed` or `classify`). It is disabled by default for pooling models that only support token-level tasks (`token_embed` or `token_classify`), since those requests do not read the prefix cache, and for hybrid pooling models.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

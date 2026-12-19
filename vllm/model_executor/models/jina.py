@@ -26,6 +26,7 @@ from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 
 class JinaForRanking(nn.Module, SupportsLateInteraction):
     is_pooling_model = True
+    supported_pooling_tasks = ("token_embed",)
 
     hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"lm_head.": None})
 
