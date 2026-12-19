@@ -455,6 +455,26 @@ def _real_request(
     )
 
 
+@pytest.mark.parametrize("truncated", [False, True])
+@pytest.mark.parametrize("retired", [False, True])
+def test_store_uses_request_truncation_state(truncated, retired):
+    request = _real_request("req", [1, 2, 3, 4], [_hash(0)])
+    request.kv_transfer_params = {"_p_side_truncated": not truncated}
+    group = _group_config()
+    key = make_offload_key(_hash(0), group.group_idx)
+    tracker = _tracker()
+    tracker.on_new_request(request, (group,))
+    # A later connector in MultiConnector can still truncate the prompt.
+    request.prefill_truncated = truncated
+    if retired:
+        tracker.on_request_removed("req")
+        del request
+
+    [stored] = tracker.take_events([_stored_event([key], req_id="req", positions=[4])])
+    assert isinstance(stored, BlockStored)
+    assert stored.token_ids == ([] if truncated else [1, 2, 3, 4])
+
+
 def test_retired_request_context_survives_until_pruned():
     block_hashes = [_hash(i) for i in range(4)]
     request = _real_request("req", list(range(1, 17)), block_hashes)

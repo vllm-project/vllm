@@ -1868,14 +1868,14 @@ class MooncakeConnectorScheduler:
         recomputes locally. For Mamba that is the single token needed to yield
         h(N-1), or the tail past a prefix-cache checkpoint.
 
-        Guarded by `_p_side_truncated` to avoid repeated truncation if the
+        Guarded by `request.prefill_truncated` to avoid repeated truncation if the
         request is preempted and rescheduled."""
         backoff = self._num_prefill_backoff_tokens(request.num_prompt_tokens)
         params = request.kv_transfer_params
         if (
             backoff
             and params is not None
-            and not params.get("_p_side_truncated")
+            and not request.prefill_truncated
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
@@ -1895,7 +1895,7 @@ class MooncakeConnectorScheduler:
             request.truncate_block_hashes(
                 hash_block_size, self.vllm_config.num_hash_lookahead_tokens
             )
-            params["_p_side_truncated"] = True
+            request.prefill_truncated = True
 
     def on_new_request(self, request: "Request") -> None:
         params = request.kv_transfer_params
