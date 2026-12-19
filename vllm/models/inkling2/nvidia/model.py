@@ -41,6 +41,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     _merge_multimodal_embeddings,
 )
+from vllm.model_executor.offloader import NoopOffloader, UVAOffloader, get_offloader
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
@@ -67,6 +68,7 @@ from .lora import (
 )
 from .lora import register as register_lora
 from .moe import Inkling2MoE, QuantFormat
+from .ops import use_sm100_kernels
 from .ops.allreduce import Inkling2AllReduceWorkspace
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
@@ -262,10 +264,28 @@ class Inkling2Model(nn.Module):
         self.embed_norm = Inkling2RMSNorm(
             config.hidden_size, config.rms_norm_eps, out_dtype=None
         )
-        self.layers = nn.ModuleList(
+        layers = (
             self._make_layer(config, i, quant_config, f"{prefix}.layers.{i}")
             for i in range(config.num_hidden_layers)
         )
+        offloader = get_offloader()
+        # Decoder submodule calls bypass layer forward hooks, so offload needs UVA.
+        # SM100 loading preserves expert storage. Humming repacks the weights.
+        if isinstance(offloader, NoopOffloader) or (
+            isinstance(offloader, UVAOffloader) and offloader.cpu_offload_max_bytes == 0
+        ):
+            self.layers = nn.ModuleList(layers)
+        elif (
+            isinstance(offloader, UVAOffloader)
+            and offloader.uva_offloading
+            and use_sm100_kernels()
+        ):
+            self.layers = nn.ModuleList(offloader.wrap_modules(layers))
+        else:
+            raise NotImplementedError(
+                "NVIDIA Inkling2 weight offloading requires active UVA and "
+                "SM100-family kernels"
+            )
         self.attn_res = Inkling2AttnRes(config)
         self.norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
         # Large batches keep a token shard of the hidden stream on each rank.

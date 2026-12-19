@@ -693,6 +693,13 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR | T + I<sup>+</sup> | `baidu/Unlimited-OCR`, etc. | ✅︎ | ✅︎ |
 | `UnlimitedOCRForCausalLM` | Unlimited-OCR-2 | T + I<sup>+</sup> | `baidu/Unlimited-OCR-2` | | |
 
+!!! note "Inkling 2 Small CPU weight offloading on NVIDIA GB300"
+
+    Inkling 2 Small supports UVA CPU weight offloading on SM100-family GPUs,
+    including GB300. To target the decoder expert weights, set
+    `--cpu-offload-params experts` and a positive `--cpu-offload-gb` budget.
+    The default budget of zero keeps the weights on the GPU.
+
 !!! note "Inkling 2 on NVIDIA Rubin"
 
     Inkling 2 automatically selects Rubin-specific expert GEMM kernels on
