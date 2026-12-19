@@ -326,8 +326,23 @@ fn ergo_unexpected_framing_tokens_stay_channel_text() {
     "#]]
     .assert_eq(&parse(
         &mut thinking(),
-        whole("a<ctrl0><ctrl1><ctrl3>x<ctrl4>b<ctrl2>c<ctrl0><ctrl2><ctrl4>d"),
+        whole("a<ctrl0><ctrl1><ctrl3>x<ctrl4>b<ctrl2>c<ctrl0><ctrl4>d"),
     ));
+}
+
+#[test]
+fn ergo_reasoning_end_in_content_is_dropped() {
+    let ids = [
+        structural("a<ctrl2>b<ctrl2>c"),
+        ordinary("<ctrl2>"),
+        structural("d"),
+    ]
+    .concat();
+    expect![[r#"
+        reasoning "a"
+        text "bc<ctrl2>d"
+    "#]]
+    .assert_eq(&parse(&mut thinking(), token_deltas(&ids, 1)));
 }
 
 #[test]
