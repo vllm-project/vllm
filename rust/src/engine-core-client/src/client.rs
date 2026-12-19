@@ -10,9 +10,10 @@ use futures::future::join_all;
 use itertools::Itertools;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use thiserror_ext::AsReport as _;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 use crate::client::imp::{ClientInner, run_abort_loop, run_output_dispatcher_loop};
 use crate::client::readiness::{RecheckGuard, run_readiness_loop};
@@ -886,10 +887,25 @@ impl EngineCoreClient {
         let all_request_ids: Vec<String> = abortable.values().flatten().cloned().collect();
         self.inner.abort_requests_locally(&all_request_ids);
 
+        let mut first_error = None;
         for (engine_id, request_ids) in abortable {
-            self.inner.do_abort_requests(&engine_id, &request_ids).await?;
+            if let Err(error) = self.inner.do_abort_requests(&engine_id, &request_ids).await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                } else {
+                    warn!(
+                        ?engine_id,
+                        ?request_ids,
+                        error = %error.as_report(),
+                        "failed to abort request streams"
+                    );
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Call a typed utility method on all connected engines, returning one
@@ -1339,4 +1355,108 @@ pub(crate) fn valid_profile_prefix(prefix: &str) -> bool {
         && bytes[1..]
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+    use zeromq::prelude::{Socket as _, SocketRecv as _, SocketSend as _};
+    use zeromq::util::PeerIdentity;
+    use zeromq::{DealerSocket, PullSocket, RouterSocket, SocketOptions};
+
+    use super::*;
+    use crate::EngineId;
+    use crate::mock_engine::default_ready_response;
+    use crate::protocol::output::EngineCoreFinishReason;
+    use crate::protocol::request::EngineCoreRequestType;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_still_notifies_other_engines_after_send_error() {
+        let engine_0 = EngineId::from_engine_index(0);
+        let engine_1 = EngineId::from_engine_index(1);
+        assert!(engine_0 < engine_1);
+
+        let mut router = RouterSocket::new();
+        let input_events = router.monitor();
+        let input_endpoint = router.bind("tcp://127.0.0.1:0").await.unwrap();
+
+        let mut output_socket = PullSocket::new();
+        let output_endpoint = output_socket.bind("tcp://127.0.0.1:0").await.unwrap();
+
+        // Connect only engine 1 so sending to engine 0 fails immediately while
+        // engine 1 remains reachable on the shared ROUTER socket.
+        let mut options = SocketOptions::default();
+        options.peer_identity(PeerIdentity::try_from(engine_1.clone()).unwrap());
+        let mut dealer_1 = DealerSocket::with_options(options);
+        dealer_1.connect(&input_endpoint.to_string()).await.unwrap();
+        dealer_1.send("ready".into()).await.unwrap();
+        let ready = router.recv().await.unwrap().into_vec();
+        assert_eq!(EngineId::from(ready[0].to_vec()), engine_1);
+
+        let (input_send, input_recv) = router.split();
+        let connected = transport::ConnectedTransport {
+            input_address: input_endpoint.to_string(),
+            output_address: output_endpoint.to_string(),
+            engines: vec![
+                ConnectedEngine {
+                    engine_id: engine_0.clone(),
+                    ready_response: default_ready_response(),
+                },
+                ConnectedEngine {
+                    engine_id: engine_1.clone(),
+                    ready_response: default_ready_response(),
+                },
+            ],
+            coordinator: None,
+            input_send,
+            input_recv,
+            input_events,
+            output_socket,
+        };
+
+        let config = EngineCoreClientConfig::new_single("tcp://127.0.0.1:0")
+            .with_model_name("test-model")
+            .with_engine_stats_enabled(false);
+        let client = EngineCoreClient::from_connected(config, connected, build_zmq_runtime())
+            .await
+            .unwrap();
+
+        let (routed_0, mut rx_0) = client
+            .inner
+            .register_request("req-0".to_string(), None, Some(0), NonZeroU32::MIN, None)
+            .unwrap();
+        assert_eq!(routed_0, engine_0);
+        let (routed_1, mut rx_1) = client
+            .inner
+            .register_request("req-1".to_string(), None, Some(1), NonZeroU32::MIN, None)
+            .unwrap();
+        assert_eq!(routed_1, engine_1);
+
+        let result = client.abort(&["req-0".to_string(), "req-1".to_string()]).await;
+        assert!(result.is_err(), "abort must surface engine 0 send failure");
+
+        for (rx, expected_id) in [(&mut rx_0, "req-0"), (&mut rx_1, "req-1")] {
+            match rx.try_recv().unwrap().unwrap() {
+                EngineCoreStreamDelivery::One(output) => {
+                    assert_eq!(output.request_id, expected_id);
+                    assert_eq!(output.finish_reason, Some(EngineCoreFinishReason::Abort));
+                }
+                other => panic!("expected single terminal abort output, got {other:?}"),
+            }
+        }
+
+        let abort = timeout(Duration::from_secs(2), dealer_1.recv())
+            .await
+            .expect("healthy engine 1 must still receive Abort")
+            .unwrap()
+            .into_vec();
+        assert_eq!(abort[0], EngineCoreRequestType::Abort.to_frame());
+        let aborted_ids: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
+        assert_eq!(aborted_ids, vec!["req-1".to_string()]);
+
+        client.shutdown().await.unwrap();
+    }
 }
