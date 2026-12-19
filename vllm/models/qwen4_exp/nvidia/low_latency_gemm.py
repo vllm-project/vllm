@@ -7,8 +7,6 @@ Plans contain measured CUDA graph capture sizes; other token counts use the
 standard linear implementation.
 """
 
-import functools
-
 import torch
 from torch import nn
 
@@ -1074,6 +1072,9 @@ def _runtime_ok(
     )
 
 
+_SM120_LM_HEAD_SHAPE = (248320, 2048)
+
+
 class _Qwen4ExpLowLatencyApply:
     def apply(
         self,
@@ -1082,7 +1083,8 @@ class _Qwen4ExpLowLatencyApply:
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if bias is None and not envs.VLLM_BATCH_INVARIANT:
-            return torch.ops.vllm.qwen4_exp_low_latency_gemm(x, layer.weight)
+            zero_bias = getattr(layer, "_qwen4_exp_zero_bias", None)
+            return torch.ops.vllm.qwen4_exp_low_latency_gemm(x, layer.weight, zero_bias)
         return super().apply(layer, x, bias)  # type: ignore[misc]
 
 
@@ -1096,12 +1098,11 @@ class Qwen4ExpLowLatencyEmbeddingMethod(
     pass
 
 
-@functools.cache
-def _zero_bias(n: int, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
-    return torch.zeros(n, dtype=dtype, device=device)
-
-
-def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def _qwen4_exp_low_latency_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    zero_bias: torch.Tensor | None = None,
+) -> torch.Tensor:
     plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
         current_platform.get_device_capability(), {}
     )
@@ -1125,15 +1126,28 @@ def _qwen4_exp_low_latency_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.
         and weight.dtype == torch.bfloat16
         and x.is_cuda
         and weight.is_cuda
-        and weight.shape == (248320, 2048)
+        and x.device == weight.device
+        and weight.shape == _SM120_LM_HEAD_SHAPE
     ):
-        bias = _zero_bias(weight.shape[0], weight.dtype, weight.device)
+        if (
+            zero_bias is not None
+            and zero_bias.shape == (weight.shape[0],)
+            and zero_bias.dtype == weight.dtype
+            and zero_bias.device == weight.device
+        ):
+            bias = zero_bias
+        else:
+            bias = torch.zeros(
+                weight.shape[0], dtype=weight.dtype, device=weight.device
+            )
         return torch.nn.functional.linear(x, weight, bias)
     return torch.nn.functional.linear(x, weight)
 
 
 def _qwen4_exp_low_latency_gemm_fake(
-    x: torch.Tensor, weight: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    zero_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -1149,9 +1163,8 @@ def enable_qwen4_exp_low_latency_gemm(
     module: nn.Module,
     dtype: torch.dtype,
 ) -> None:
-    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(
-        current_platform.get_device_capability(), {}
-    )
+    capability = current_platform.get_device_capability()
+    plans = QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY.get(capability, {})
     if dtype != torch.bfloat16 or not plans:
         return
     if not shape_dynamic_skinny_gemm.is_available():
@@ -1180,6 +1193,19 @@ def enable_qwen4_exp_low_latency_gemm(
             child.quant_method = Qwen4ExpLowLatencyLinearMethod()
         else:
             child.quant_method = Qwen4ExpLowLatencyEmbeddingMethod()
+            if (
+                capability == (12, 0)
+                and weight.dtype == torch.bfloat16
+                and (weight.shape[0], weight.shape[1]) == _SM120_LM_HEAD_SHAPE
+                and getattr(child, "bias", None) is None
+            ):
+                child.register_buffer(
+                    "_qwen4_exp_zero_bias",
+                    torch.zeros(
+                        weight.shape[0], dtype=weight.dtype, device=weight.device
+                    ),
+                    persistent=False,
+                )
         warmup_configs.update(plan.values())
 
     if warmup_configs:
