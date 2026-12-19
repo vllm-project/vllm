@@ -583,6 +583,11 @@ These restrictions apply to MoE models with data parallel size greater than
 one, with or without expert parallelism. Dense models and single-DP-rank
 deployments retain the usual LoRA behavior.
 
+With expert parallelism, MoE LoRA supports the `allgather_reducescatter`,
+`flashinfer_nvlink_two_sided` and `flashinfer_nvlink_one_sided` all2all
+backends. The FlashInfer backends send each token's adapter slot with its
+dispatch; `flashinfer_nvlink_one_sided` then always uses the fence protocol.
+
 MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load
 balancing. External/hybrid load balancing and the synchronous `LLM` engine
 (offline SPMD, including `external_launcher`) are not supported.

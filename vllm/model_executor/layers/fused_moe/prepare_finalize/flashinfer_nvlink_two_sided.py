@@ -11,6 +11,9 @@ from vllm.distributed.device_communicators.all2all import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
+from vllm.model_executor.layers.fused_moe.prepare_finalize.lora import (
+    LoRADispatchMixin,
+)
 from vllm.model_executor.layers.fused_moe.utils import (
     moe_kernel_quantize_input,
     restore_dispatched_scale_layout,
@@ -26,7 +29,9 @@ def get_local_sizes():
     return dp_metadata.get_chunk_sizes_across_dp_rank()
 
 
-class FlashInferNVLinkTwoSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
+class FlashInferNVLinkTwoSidedPrepareAndFinalize(
+    LoRADispatchMixin, mk.FusedMoEPrepareAndFinalizeModular
+):
     """Base class for FlashInfer MoE prepare and finalize operations."""
 
     all2all_manager: FlashInferNVLinkTwoSidedManager
@@ -100,7 +105,8 @@ class FlashInferNVLinkTwoSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
         )
         global_num_tokens_cpu = get_local_sizes()
 
-        topk_ids, topk_weights, a1q, a1q_scale = flashinfer_alltoall_dispatch(
+        lora_ids = self._token_lora_ids(a1.shape[0])
+        topk_ids, topk_weights, a1q, a1q_scale, lora_ids = flashinfer_alltoall_dispatch(
             self.communication,
             global_num_tokens_cpu,
             a1,
@@ -109,7 +115,10 @@ class FlashInferNVLinkTwoSidedPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeMo
             topk_weights,
             quant_config,
             defer_input_quant=defer_input_quant,
+            lora_ids=lora_ids,
         )
+        if lora_ids is not None:
+            self._set_dispatched_lora_ids(lora_ids)
 
         return a1q, a1q_scale, None, topk_ids, topk_weights
 
@@ -134,6 +143,7 @@ def flashinfer_alltoall_dispatch(
     topk_weights: torch.Tensor,
     quant_config: FusedMoEQuantConfig,
     defer_input_quant: bool = False,
+    lora_ids: torch.Tensor | None = None,
 ):
     max_num_token = (
         max(global_num_tokens_cpu) if global_num_tokens_cpu is not None else x.shape[0]
@@ -146,6 +156,8 @@ def flashinfer_alltoall_dispatch(
             (1, topk_ids.shape[1]), communication.params.num_experts
         )
         topk_weights = topk_weights.new_zeros(1, topk_weights.shape[1])
+        if lora_ids is not None:
+            lora_ids = lora_ids.new_full((1,), -1)
         max_num_token = max(max_num_token, 1)
 
     if not defer_input_quant:
@@ -166,20 +178,32 @@ def flashinfer_alltoall_dispatch(
         # Block-scale path: pass activations through without quantization
         x_sf = None
 
+    # Two-sided payload rows must be a multiple of 16 bytes: pad each id to 4.
     received = communication.dispatch(
         x,
         topk_ids,
         topk_weights,
         hidden_states_scale=x_sf,
         runtime_max_tokens_per_rank=max_num_token,
+        extra_payloads=()
+        if lora_ids is None
+        else (lora_ids[:, None].expand(-1, 4).contiguous(),),
     )
+    if lora_ids is not None:
+        lora_ids = received.extra_payloads[0][:, 0].contiguous()
     x_sf = received.hidden_states_scale
 
     # Swizzle after the A2A if MoE kernel expects swizzled scales.
     x_sf = restore_dispatched_scale_layout(
         x_sf, quant_config.quant_dtype, quant_config.is_scale_swizzled
     )
-    return received.topk_ids, received.topk_weights, received.hidden_states, x_sf
+    return (
+        received.topk_ids,
+        received.topk_weights,
+        received.hidden_states,
+        x_sf,
+        lora_ids,
+    )
 
 
 def flashinfer_alltoall_combine(
