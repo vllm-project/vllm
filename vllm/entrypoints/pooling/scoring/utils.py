@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 from collections.abc import Iterable
+from contextvars import copy_context
 from itertools import groupby
+from threading import Event
 from typing import Any, cast
 
 import torch
 
-from vllm import PromptType, TextPrompt
+from vllm import PromptType, TextPrompt, envs
 from vllm.config import ModelConfig
+from vllm.connections import global_http_connection
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
+from vllm.multimodal.media.connector import global_thread_pool
 from vllm.renderers.chat_utils import (
     BaseMultiModalItemTracker,
     ChatCompletionContentPartParam,
@@ -190,16 +195,116 @@ def score_data_to_prompts(
         if isinstance(data, str):
             prompts.append(data)
         else:
-            text, mm_data, mm_uuids = parse_score_data_single(
-                data, role, model_config, media_io_kwargs
-            )
-            prompt: TextPrompt = TextPrompt(prompt=text)
-            if mm_data is not None:
-                prompt["multi_modal_data"] = mm_data
-            if mm_uuids is not None:
-                prompt["multi_modal_uuids"] = mm_uuids
-            prompts.append(prompt)
+            prompts.append(_score_prompt(data, role, model_config, media_io_kwargs))
     return prompts
+
+
+async def score_data_to_prompts_async(
+    scoring_data: ScoringData,
+    model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+) -> list[PromptType]:
+    prompts: list[PromptType] = []
+    loop = asyncio.get_running_loop()
+    batch: list[tuple[int, str, list[ScoreContentPartParam]]] = []
+    use_cache = bool(envs.VLLM_MEDIA_CACHE)
+
+    def content_parts(
+        data: list[ScoreContentPartParam],
+        cancelled: Event,
+    ) -> Iterable[ScoreContentPartParam]:
+        for part in data:
+            if cancelled.is_set():
+                raise asyncio.CancelledError
+            yield part
+
+    async def collect() -> None:
+        cancelled = [Event() for _ in batch]
+
+        def resolve(i: int) -> TextPrompt:
+            if cancelled[i].is_set():
+                raise asyncio.CancelledError
+            _, role, data = batch[i]
+            global_http_connection.media_fetch_cancel_event.set(cancelled[i])
+            try:
+                return _score_prompt(
+                    content_parts(data, cancelled[i]),
+                    role,
+                    model_config,
+                    media_io_kwargs,
+                )
+            except BaseException:
+                # Earlier prompts can still determine the reported error.
+                for event in cancelled[i + 1 :]:
+                    event.set()
+                raise
+
+        pending: list[asyncio.Future[TextPrompt]] = []
+        try:
+            for i in range(len(batch)):
+                pending.append(
+                    loop.run_in_executor(
+                        global_thread_pool, copy_context().run, resolve, i
+                    )
+                )
+            for (index, _, _), future in zip(batch, pending):
+                prompts[index] = await future
+        except BaseException:
+            for event in cancelled:
+                event.set()
+            for future in pending:
+                future.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            raise
+        batch.clear()
+
+    for role, items in (
+        ("query", scoring_data.data_1),
+        ("document", scoring_data.data_2),
+    ):
+        for data in items:
+            if isinstance(data, str):
+                prompts.append(data)
+                continue
+            # A later HTTP fetch can evict an earlier prompt's cached image.
+            ordered = use_cache and _has_http_media(data)
+            if batch and ordered:
+                await collect()
+            batch.append((len(prompts), role, data))
+            prompts.append("")
+            if ordered or len(batch) >= envs.VLLM_MEDIA_LOADING_THREAD_COUNT:
+                await collect()
+    if batch:
+        await collect()
+    return prompts
+
+
+def _has_http_media(data: list[ScoreContentPartParam]) -> bool:
+    for part in data:
+        if not isinstance(part, dict):
+            continue
+        source = part.get("image_url") or part.get("video_url")
+        url = source.get("url") if isinstance(source, dict) else None
+        if isinstance(url, str) and url[:8].lower().startswith(("http://", "https://")):
+            return True
+    return False
+
+
+def _score_prompt(
+    data: Iterable[ScoreContentPartParam],
+    role: str,
+    model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None,
+) -> TextPrompt:
+    text, mm_data, mm_uuids = parse_score_data_single(
+        data, role, model_config, media_io_kwargs
+    )
+    prompt = TextPrompt(prompt=text)
+    if mm_data is not None:
+        prompt["multi_modal_data"] = mm_data
+    if mm_uuids is not None:
+        prompt["multi_modal_uuids"] = mm_uuids
+    return prompt
 
 
 def _ensure_str(content: list[ConversationMessage]) -> str:
@@ -213,7 +318,7 @@ def _ensure_str(content: list[ConversationMessage]) -> str:
 
 def _parse_score_content(
     role: str,
-    data: ScoreData,
+    data: str | Iterable[ScoreContentPartParam],
     mm_tracker: BaseMultiModalItemTracker,
     content_format: ChatTemplateContentFormat = "string",
 ) -> list[ConversationMessage]:
@@ -234,7 +339,7 @@ def _parse_score_content(
 
 
 def parse_score_data_single(
-    data: ScoreData,
+    data: str | Iterable[ScoreContentPartParam],
     role: str,
     model_config: ModelConfig,
     media_io_kwargs: dict[str, dict[str, Any]] | None = None,

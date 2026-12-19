@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
+
+import pybase64
 import pytest
 import requests
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 
 from tests.entrypoints.unit_tests.pooling.scoring.util import (
     make_base64_image,
@@ -16,8 +21,49 @@ MODEL_NAME = "vidore/colpali-v1.3-hf"
 
 @pytest.fixture(scope="module")
 def server():
-    with RemoteOpenAIServer(MODEL_NAME, []) as remote_server:
+    with RemoteOpenAIServer(
+        MODEL_NAME,
+        [],
+        env_dict={"VLLM_MEDIA_LOADING_THREAD_COUNT": "2", "VLLM_MEDIA_CACHE": ""},
+    ) as remote_server:
         yield remote_server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["score", "rerank"])
+async def test_health_during_scoring_image_fetch(
+    server: RemoteOpenAIServer, route: str
+):
+    image = pybase64.b64decode(make_base64_image().split(",", 1)[1])
+    health_statuses: list[int] = []
+    both_fetches = asyncio.Barrier(2)
+
+    async def serve_image(request: web.Request) -> web.Response:
+        # Both fetches must start before either can finish.
+        await asyncio.wait_for(both_fetches.wait(), timeout=3)
+        async with client.get(server.url_for("health")) as health:
+            health_statuses.append(health.status)
+        return web.Response(body=image, content_type="image/png")
+
+    app = web.Application()
+    app.router.add_get("/image.png", serve_image)
+    async with ClientSession() as client, TestServer(app) as media:
+        first = make_image_mm_param(str(media.make_url("/image.png?id=1")))
+        second = make_image_mm_param(str(media.make_url("/image.png?id=2")))
+        inputs = (
+            {"queries": first, "documents": [second]}
+            if route == "score"
+            else {"query": "red", "documents": [first, second]}
+        )
+        async with client.post(
+            server.url_for(route), json={"model": MODEL_NAME, **inputs}
+        ) as response:
+            response.raise_for_status()
+            body = await response.json()
+    assert health_statuses == [200, 200]
+    assert len(body["data" if route == "score" else "results"]) == len(
+        inputs["documents"]
+    )
 
 
 @pytest.mark.asyncio

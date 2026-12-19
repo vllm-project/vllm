@@ -30,8 +30,8 @@ from vllm.utils.async_utils import make_async, merge_async_iterators
 
 from ...serve.engine.protocol import ErrorResponse
 from ..pooling.protocol import IOProcessorRequest
-from ..types import AnyPoolingRequest, AnyRenderParam, PoolingServeContext
-from .io_processor import PoolingIOProcessor
+from ..types import AnyPoolingRequest, PoolingServeContext
+from .io_processor import PoolingIOProcessor, PreparedRequests
 
 
 class PoolingBaseServing(ABC, BaseServing):
@@ -117,9 +117,9 @@ class PoolingBaseServing(ABC, BaseServing):
         io_processor: PoolingIOProcessor,
         ctx: PoolingServeContext,
         budgets: MediaRequestBudgets,
-    ) -> Sequence[AnyRenderParam]:
+    ) -> PreparedRequests:
         with use_media_request_budgets(budgets):
-            return io_processor.get_request_factory_online(ctx)
+            return io_processor.prepare_requests(ctx)
 
     async def _preprocessing(
         self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
@@ -134,6 +134,9 @@ class PoolingBaseServing(ABC, BaseServing):
             )
         else:
             requests = self._get_render_requests(io_processor, ctx, budgets)
+        if not isinstance(requests, Sequence):
+            with use_media_request_budgets(budgets):
+                requests = await requests()
 
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")

@@ -437,11 +437,12 @@ class MediaConnector:
             self._assert_url_in_allowed_media_domains(url_spec)
             max_bytes = media_io.get_max_bytes()
 
+            connection = self.connection
             cached = self._get_cached_bytes(url)
             if cached is not None:
+                connection.check_media_fetch_cancelled()
                 return media_io.load_bytes(cached)
 
-            connection = self.connection
             budget_kwargs = (
                 {"request_budget": self.download_budget}
                 if self.download_budget is not None
@@ -474,7 +475,9 @@ class MediaConnector:
                     raise wrapped from e
                 raise
 
+            connection.check_media_fetch_cancelled()
             self._put_cached_bytes(url, data)
+            connection.check_media_fetch_cancelled()
             return media_io.load_bytes(data)
 
         if url_spec.scheme == "file":
