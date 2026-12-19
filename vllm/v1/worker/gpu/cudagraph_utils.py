@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
+from vllm.v1.worker.gpu.cudagraph_persistence import get_cuda_graph_persistence
 from vllm.v1.worker.gpu.cudagraph_warmup import descs_to_warm
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -546,25 +547,14 @@ class CudaGraphManager:
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
-                        graph = torch.cuda.CUDAGraph()
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
-                        with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
-                        ):
-                            forward_fn(CUDAGraphMode.FULL)
-                            # Join offloader's copy stream after forward to avoid
-                            # unjoined stream error. The last layer's start_prefetch
-                            # forks copy_stream, but wait_prefetch only happens in
-                            # the next forward pass.
-                            get_offloader().join_after_forward()
+                        with capture_pool(self.pool, self.vllm_config) as pool:
+                            graph = self._capture_full_graph(desc, forward_fn, pool)
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
                             free_after = torch.accelerator.get_memory_info()[0]
@@ -573,6 +563,36 @@ class CudaGraphManager:
                         compilation_counter.num_cudagraph_captured += 1
 
         self._graphs_captured = True
+
+    def _capture_full_graph(
+        self,
+        desc: BatchExecutionDescriptor,
+        forward_fn: Callable[[CUDAGraphMode], None],
+        pool: Any,
+    ) -> Any:
+        def forward() -> Any:
+            forward_fn(CUDAGraphMode.FULL)
+            # Join offloader's copy stream after forward to avoid
+            # unjoined stream error. The last layer's start_prefetch
+            # forks copy_stream, but wait_prefetch only happens in
+            # the next forward pass.
+            get_offloader().join_after_forward()
+            return self._full_graph_outputs(desc)
+
+        if self._capture_mem_samples is None:  # the memory profile is throwaway
+            # A persisted graph's outputs alias this manager's buffers: the
+            # warm-up allocated them where SAVE's did.
+            persisted = get_cuda_graph_persistence().capture_one(desc, forward, pool)
+            if persisted is not None:
+                return persisted[0]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool, stream=self._capture_stream(desc)):
+            forward()
+        return graph
+
+    def _full_graph_outputs(self, desc: BatchExecutionDescriptor) -> Any:
+        """The buffers a FULL graph of `desc` writes (for persistence)."""
+        return None
 
     def captured_token_counts(self) -> list[int]:
         """Sorted token counts with a captured graph, ignoring LoRA variants."""
@@ -917,6 +937,15 @@ class ModelCudaGraphManager(CudaGraphManager):
             return forward_fn
 
         super().capture(create_forward_fn, progress_bar_desc)
+
+    def _full_graph_outputs(self, desc: BatchExecutionDescriptor) -> Any:
+        if not self.is_last_pp_rank:
+            assert self.intermediate_tensors is not None
+            return list(self.intermediate_tensors.tensors.values())
+        hidden_states, aux_hidden_states = self.graph_outputs.get(
+            desc, (self.hidden_states, self.aux_hidden_states)
+        )
+        return [hidden_states, *aux_hidden_states]
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
