@@ -151,9 +151,15 @@ def _sbw_bias_from_seeds(
 def _sbw_key_tensors(
     key: int, gamma_int: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build the (hash_key, gamma_int) scalar tensors for one device."""
+    """Build the (hash_key, gamma_int) scalar tensors for one device.
+
+    The key is an unsigned 64-bit value. Use its signed int64 equivalent
+    to preserve the bit pattern and keep the existing signed arithmetic.
+    """
     return (
-        torch.tensor(key, dtype=torch.int64, device=device),
+        torch.tensor(
+            key - 2**64 if key >= 2**63 else key, dtype=torch.int64, device=device
+        ),
         torch.tensor(gamma_int, dtype=torch.int64, device=device),
     )
 
