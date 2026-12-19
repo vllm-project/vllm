@@ -22,9 +22,6 @@ from ..vllm_inductor_pass import VllmFusionPatternMatcherPass, VllmPatternReplac
 from .matcher_utils import MatcherQuantFP8, MatcherSiluAndMul
 from .rms_quant_fusion import QUANT_OPS, empty_bf16, empty_fp32, empty_i32
 
-FP8_DTYPE = current_platform.fp8_dtype()
-FP4_DTYPE = torch.uint8
-
 SILU_MUL_OP = torch.ops._C.silu_and_mul.default
 
 FUSED_OPS: dict[QuantKey, OpOverload] = {
