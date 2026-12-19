@@ -833,6 +833,29 @@ class BlockPool:
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
+    def protect_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> int:
+        """Refresh free cached blocks owned by this pool to the MRU tail in
+        O(1) per block without mutating reference counts or emitting events."""
+        if not self.enable_caching:
+            return 0
+        moved: list[KVCacheBlock] = []
+        seen: set[int] = set()
+        for block in ordered_blocks:
+            if (
+                not block.is_null
+                and (block.pool is None or block.pool is self._weak_self)
+                and block.ref_cnt == 0
+                and block.block_hash is not None
+                and block.prev_free_block is not None
+                and block.block_id not in seen
+            ):
+                seen.add(block.block_id)
+                self.free_block_queue.remove(block)
+                moved.append(block)
+        if moved:
+            self.free_block_queue.append_n(moved)
+        return len(moved)
+
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
