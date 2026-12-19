@@ -951,10 +951,9 @@ class EplbState:
                     eplb_model_state._move_to_workspace(ep_rank=ep_group.rank())
                     if not self._async_rearrangement_in_progress():
                         # Discard steps recorded under partially moved layouts.
-                        if self.policy.window_planner is not None:
-                            for ms in self.model_states.values():
-                                if isinstance(ms.eplb_stats, WindowContext):
-                                    ms.expert_load_window.zero_()
+                        for ms in self.model_states.values():
+                            if isinstance(ms.eplb_stats, WindowContext):
+                                ms.expert_load_window.zero_()
                         # Start the next interval after the final commit, allowing
                         # the load window to fill under the new placement.
                         self.expert_rearrangement_step = 0
@@ -1146,7 +1145,6 @@ class EplbState:
             and not is_profile
             and rank_mapping is None
             and not use_last_expert_load
-            and self.expert_load_window_size > 0
         ):
             for key, ms in self.model_states.items():
                 assert ms.communicator is not None

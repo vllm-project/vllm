@@ -1118,16 +1118,16 @@ class MoERunner(MoERunnerInterface):
     def eplb_route_copies(self) -> int:
         # Pre-gathered routes use local valid lengths, so there is no uniform
         # duplication factor. Sequence-parallel ranks route distinct tokens.
-        if self.do_naive_dispatch_combine or (
-            self.moe_config.pcp_size > 1
-            and not self.moe_config.moe_parallel_config.use_all2all_kernels
+        if (
+            self.moe_config.is_sequence_parallel
+            or self.do_naive_dispatch_combine
+            or (
+                self.moe_config.pcp_size > 1
+                and not self.moe_config.moe_parallel_config.use_all2all_kernels
+            )
         ):
             return 1
-        return (
-            1
-            if self.moe_config.is_sequence_parallel
-            else get_tensor_model_parallel_world_size()
-        )
+        return get_tensor_model_parallel_world_size()
 
     @property
     def eplb_state(self) -> EplbLayerState | None:

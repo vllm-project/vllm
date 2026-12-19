@@ -102,10 +102,7 @@ class EplbCommunicator(ABC):
         ranks this reconfiguration removed. Default is a no-op.
         """
 
-    @property
-    def single_nvlink_domain(self) -> bool:
-        """Whether all EP ranks share a verified NVLink domain."""
-        return False
+    single_nvlink_domain: bool = False
 
     @property
     def needs_recv_rows(self) -> bool:
@@ -875,9 +872,7 @@ class SymmMemEplbCommunicator(EplbCommunicator):
     def needs_recv_rows(self) -> bool:
         return True
 
-    @property
-    def single_nvlink_domain(self) -> bool:
-        return True
+    single_nvlink_domain = True
 
     @property
     def owned_expert_buffer(self) -> list[torch.Tensor]:
