@@ -141,17 +141,23 @@ class Ernie45ReasoningParser(BaseThinkingReasoningParser):
             abc\n</think>\n\n\n<response>\ndef\n</response>\n
         or  abc\n</think>\ndef
         - 'abc' goes to reasoning
-        - 'def' goes to content
+        - 'def' goes to content, followed by any non-blank text after
+          </response> (e.g. a tool call)
+
         Returns:
             tuple[Optional[str], Optional[str]]: reasoning content and content
+
         """
         reasoning, content = super().extract_reasoning(model_output, request)
         if content:
             start_idx = content.find(self.response_start_token)
-            end_idx = content.rfind(self.response_end_token)
+            end_idx = content.find(self.response_end_token, start_idx)
             # Simultaneously existing and in the correct order
             if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
+                tail = content[end_idx + len(self.response_end_token) :]
                 content = content[start_idx + len(self.response_start_token) : end_idx]
+                if tail.strip():
+                    content += tail
         final_content = content or None
 
         return reasoning, final_content
