@@ -61,6 +61,7 @@ async def build_async_engine_client(
         engine_args,
         usage_context=usage_context,
         client_config=client_config,
+        engine_snapshot_dir=getattr(args, "engine_snapshot_dir", None),
     ) as engine:
         yield engine
 
@@ -71,6 +72,7 @@ async def build_async_engine_client_from_engine_args(
     *,
     usage_context: UsageContext = UsageContext.OPENAI_API_SERVER,
     client_config: dict[str, Any] | None = None,
+    engine_snapshot_dir: str | None = None,
 ) -> AsyncGenerator[EngineClient]:
     """Create EngineClient, either:
         - in-process using the AsyncLLMEngine Directly
@@ -82,6 +84,15 @@ async def build_async_engine_client_from_engine_args(
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
 
     from vllm.v1.engine.async_llm import AsyncLLM
+
+    snapshot_controller = None
+    if engine_snapshot_dir is not None:
+        from vllm.snapshot.lifecycle import prepare_engine_snapshot
+        from vllm.v1.executor import Executor
+
+        snapshot_controller = prepare_engine_snapshot(
+            vllm_config, Executor.get_class(vllm_config), engine_snapshot_dir
+        )
 
     async_llm: AsyncLLM | None = None
 
@@ -100,16 +111,25 @@ async def build_async_engine_client_from_engine_args(
             client_addresses=client_config,
             client_count=client_count,
             client_index=client_index,
+            enable_engine_snapshot=engine_snapshot_dir is not None,
         )
 
         # Don't keep the dummy data in memory
         assert async_llm is not None
         await async_llm.reset_mm_cache()
 
+        if snapshot_controller is not None:
+            snapshot_controller.attach_engine(async_llm)
+            async_llm._snapshot_controller = snapshot_controller
+
         yield async_llm
     finally:
-        if async_llm:
-            async_llm.shutdown(timeout=vllm_config.shutdown_timeout)
+        try:
+            if snapshot_controller is not None:
+                await asyncio.to_thread(snapshot_controller.close)
+        finally:
+            if async_llm:
+                async_llm.shutdown(timeout=vllm_config.shutdown_timeout)
 
 
 async def build_and_serve(
@@ -135,6 +155,10 @@ async def build_and_serve(
     logger.info("Supported tasks: %s", supported_tasks)
     app = build_app(args, supported_tasks, model_config)
     await init_app_state(engine_client, app.state, args, supported_tasks)
+    if (
+        snapshot_controller := getattr(engine_client, "_snapshot_controller", None)
+    ) is not None:
+        snapshot_controller.attach_app(app)
 
     logger.info("Starting vLLM server on %s", listen_address)
 

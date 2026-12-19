@@ -81,17 +81,7 @@ class SnapshotSession:
         if refusal is not None:
             raise RuntimeError(refusal)
         self.phase = "wait for checkpoint prepare"
-        while True:
-            state, error = await self.engine.checkpoint_state()
-            if state == CheckpointState.PREPARED:
-                return
-            if state == CheckpointState.FAILED:
-                raise RuntimeError(error or "checkpoint preparation failed")
-            if state != CheckpointState.PREPARING:
-                raise RuntimeError(
-                    f"unexpected checkpoint state during preparation: {state}"
-                )
-            await asyncio.sleep(_CHECKPOINT_POLL_INTERVAL_S)
+        await wait_for_checkpoint_prepared(self.engine)
 
     async def _restore(self, phase: str) -> None:
         self.phase = f"{phase}: restore checkpoint"
@@ -106,6 +96,25 @@ class SnapshotSession:
         assert self._oracle is not None
         if not oracles_match(self._oracle, oracle):
             raise SnapshotCanaryError(f"snapshot {phase} changed canary output")
+
+
+async def wait_for_checkpoint_prepared(
+    engine: Any,
+    *,
+    poll_interval_s: float = _CHECKPOINT_POLL_INTERVAL_S,
+) -> None:
+    """Poll `checkpoint_state()` until preparation completes or fails."""
+    while True:
+        state, error = await engine.checkpoint_state()
+        if state == CheckpointState.PREPARED:
+            return
+        if state == CheckpointState.FAILED:
+            raise RuntimeError(error or "checkpoint preparation failed")
+        if state != CheckpointState.PREPARING:
+            raise RuntimeError(
+                f"unexpected checkpoint state during preparation: {state}"
+            )
+        await asyncio.sleep(poll_interval_s)
 
 
 def oracle_from_request_output(request_output: Any) -> Oracle:
