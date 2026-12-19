@@ -1391,7 +1391,7 @@ def test_verify_rejects_unproposed_drafts():
 
 def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
     torch.manual_seed(0)
-    device = "cuda"
+    device = DEVICE
     num_reqs, K, vocab_size, context_width = 4, 3, 256, 2
     temperatures = [1.0, 1.0, 1.0, 0.0]
     watermarker = GumbelWatermarker(key=42, context_width=context_width)
