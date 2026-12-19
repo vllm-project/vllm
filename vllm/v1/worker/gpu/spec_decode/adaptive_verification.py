@@ -413,18 +413,35 @@ class AdaptiveVerificationManager:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
 
+    @property
+    def max_profile_tokens(self) -> int:
+        """Largest step to profile: the largest decode step. Larger steps also
+        carry prefill tokens, so their costs are extrapolated instead."""
+        return min(
+            self.req_states.max_num_batched_tokens,
+            self.req_states.max_num_reqs
+            * (self.num_speculative_steps + self.num_bonus_tokens),
+        )
+
+    @staticmethod
+    def batch_to_profile(num_tokens: int) -> dict[str, int]:
+        """Dummy-run kwargs for one profiled step."""
+        return {
+            "num_tokens": num_tokens,
+            "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
+        }
+
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
 
         Run these inside StepTimingCollector.collect(), then hand the block's
         timings to set_initial_cost_curves."""
-        max_num_tokens = self.req_states.max_num_batched_tokens
+        max_num_tokens = self.max_profile_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
-        # Also profile beyond the capture limit: real steps run there
-        # (piecewise/eager) and linear extrapolation badly underestimates
-        # them. These runs double as JIT warmup for the piecewise shapes.
+        # Also profile decode steps beyond the capture limit: they run
+        # piecewise/eager, and extrapolating the graph costs underestimates them.
         tail_sizes: set[int] = set()
-        if size:
+        if 0 < size < max_num_tokens:
             tail_sizes.add(min(size + size // 2, max_num_tokens))
             while size < max_num_tokens:
                 size = min(size * 2, max_num_tokens)
@@ -432,10 +449,7 @@ class AdaptiveVerificationManager:
             tail_sizes -= set(capture_sizes)
         for num_tokens in capture_sizes + sorted(tail_sizes):
             for _ in range(_PROFILE_REPLAYS):
-                yield {
-                    "num_tokens": num_tokens,
-                    "context_len": envs.VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN,
-                }
+                yield self.batch_to_profile(num_tokens)
 
     def set_initial_cost_curves(self, samples: list[StepTimingSample]) -> None:
         def median_curve(

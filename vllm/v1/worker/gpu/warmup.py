@@ -646,6 +646,12 @@ def run_kv_cache_sizing_warmup(
         spread_prefills=True,
         mixed_step_context=_measure_sizing_step(model_runner),
     )
+    if (av := model_runner.adaptive_verification) is not None:
+        # The profile reruns on the sized cache: measure its largest step.
+        with _measure_sizing_step(model_runner):
+            model_runner._dummy_run(
+                **av.batch_to_profile(av.max_profile_tokens), skip_eplb=True
+            )
     if model_runner.model_config.use_mla:
         from vllm.model_executor.layers.attention.mla_attention import (
             MLACommonMetadataBuilder,
