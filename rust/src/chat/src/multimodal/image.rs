@@ -47,8 +47,9 @@ impl MultimodalModelInfo {
             Modality::Image,
             &support.placeholder,
             sources,
+            model_dtype,
             mm_cache,
-            async |misses| {
+            |misses| async move {
                 let (inputs, hashes): (Vec<_>, Vec<_>) = misses.into_iter().unzip();
                 let frames = futures::future::try_join_all(
                     inputs

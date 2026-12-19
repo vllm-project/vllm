@@ -146,6 +146,9 @@ pub struct MultimodalModelInfo {
     /// serves, so requests carrying them name the Rust frontend.
     unserved_modalities: Vec<MmModality>,
     media_connector: Arc<MediaConnector>,
+    /// Coalesces concurrent preprocessing of identical `content:` media items
+    /// across requests.
+    in_flight: Arc<cache::InFlightMedia>,
     /// Maximum number of input items allowed per prompt for each modality:
     /// the `--limit-mm-per-prompt` count, else the model's default, else 999.
     item_limits: HashMap<MmModality, usize>,
@@ -759,6 +762,7 @@ impl MultimodalModelInfo {
             audio,
             unserved_modalities,
             media_connector,
+            in_flight: Arc::default(),
             item_limits,
         }))
     }

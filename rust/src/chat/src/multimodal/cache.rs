@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Prepare multimodal items using the SHM processor cache.
+//! Prepare multimodal items using the SHM processor cache and in-flight coalescing.
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 
 use itertools::izip;
 use llm_multimodal::{Modality, PromptReplacement};
+use tokio::sync::watch;
+use vllm_engine_core_client::protocol::dtype::ModelDtype;
 #[cfg(test)]
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
@@ -18,38 +21,184 @@ use super::{
 };
 use crate::error::Result;
 
+type InFlightKey = (Modality, u8, String);
+type InFlightValue = Option<Arc<MmCacheItem>>;
+
+fn in_flight_key(modality: Modality, dtype: ModelDtype, key: String) -> InFlightKey {
+    let dtype_id = match dtype {
+        ModelDtype::Float16 => 0,
+        ModelDtype::BFloat16 => 1,
+        ModelDtype::Float32 => 2,
+    };
+    (modality, dtype_id, key)
+}
+
+/// Coalesces concurrent requests that miss on the same `content:` media item.
+#[derive(Default)]
+pub(super) struct InFlightMedia {
+    entries: Mutex<HashMap<InFlightKey, watch::Sender<InFlightValue>>>,
+}
+
+enum ClaimResult {
+    Leader(InFlightClaim),
+    Follower(watch::Receiver<InFlightValue>),
+}
+
+struct InFlightClaim {
+    in_flight: Arc<InFlightMedia>,
+    key: InFlightKey,
+    tx: Option<watch::Sender<InFlightValue>>,
+}
+
+impl InFlightMedia {
+    fn claim_or_subscribe(self: &Arc<Self>, key: InFlightKey) -> ClaimResult {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        match entries.entry(key.clone()) {
+            Entry::Occupied(entry) => ClaimResult::Follower(entry.get().subscribe()),
+            Entry::Vacant(entry) => {
+                let (tx, _rx) = watch::channel(None);
+                entry.insert(tx.clone());
+                ClaimResult::Leader(InFlightClaim {
+                    in_flight: Arc::clone(self),
+                    key,
+                    tx: Some(tx),
+                })
+            }
+        }
+    }
+
+    fn remove(&self, key: &InFlightKey) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    fn receiver_count(&self, modality: Modality, dtype: ModelDtype, key: &str) -> usize {
+        let key = in_flight_key(modality, dtype, key.to_owned());
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .map_or(0, watch::Sender::receiver_count)
+    }
+}
+
+impl InFlightClaim {
+    fn has_followers(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    fn complete(mut self, make_item: impl FnOnce() -> Option<Arc<MmCacheItem>>) {
+        if let Some(tx) = self.tx.take() {
+            self.in_flight.remove(&self.key);
+            if tx.receiver_count() > 0
+                && let Some(item) = make_item()
+            {
+                let _ = tx.send(Some(item));
+            }
+        }
+    }
+}
+
+impl Drop for InFlightClaim {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.in_flight.remove(&self.key);
+            drop(tx);
+        }
+    }
+}
+
+fn fill_slots(
+    key: String,
+    MmCacheItem { data, replacement }: MmCacheItem,
+    indices: &[usize],
+    slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
+) {
+    let item = PreparedItem { data, mm_hash: key };
+    let (&first, rest) = indices.split_first().expect("non-empty indices");
+    for &index in rest {
+        slots[index] = Some((Arc::clone(&replacement), item.clone()));
+    }
+    slots[first] = Some((replacement, item));
+}
+
+fn try_fill_shm_hit(
+    cache: &MmCachePins,
+    key: &str,
+    indices: &[usize],
+    slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
+) -> bool {
+    let Some(entry) = cache.get_cached(key) else {
+        return false;
+    };
+    fill_slots(key.to_owned(), entry, indices, slots);
+    true
+}
+
+fn store_and_fill_slots(
+    cache: Option<&MmCachePins>,
+    key: String,
+    entry: MmCacheItem,
+    indices: &[usize],
+    slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
+) -> usize {
+    let (entry, repeated_hits) = match cache {
+        Some(cache) => {
+            let stored = cache.put_or_inline(&key, entry);
+            // As in Python, a repeated item hits the first one's entry,
+            // unless that one could not be cached.
+            let repeated_hits = if indices.len() > 1 && cache.is_cached(&key) {
+                indices.len() - 1
+            } else {
+                0
+            };
+            (stored, repeated_hits)
+        }
+        None => (entry, 0),
+    };
+    fill_slots(key, entry, indices, slots);
+    repeated_hits
+}
+
 impl MultimodalModelInfo {
     /// Nemotron-H Omni's image resolution depends on the request token budget,
     /// which the cache key does not include.
     // TODO: use a processor capability flag once llm-multimodal exposes one.
+    fn is_item_cacheable(&self, modality: Modality) -> bool {
+        !(modality == Modality::Image
+            && self.image.as_ref().is_some_and(|image| {
+                matches!(image.spec.raw.name(), "nemotron_omni" | "nemotron_vl")
+            }))
+    }
+
     pub(super) fn mm_cache_for<'a>(
         &self,
         modality: Modality,
         cache: Option<&'a MmCachePins>,
     ) -> Option<&'a MmCachePins> {
-        let cache = cache?;
-        if modality == Modality::Image
-            && self.image.as_ref().is_some_and(|image| {
-                matches!(image.spec.raw.name(), "nemotron_omni" | "nemotron_vl")
-            })
-        {
-            return None;
-        }
-        Some(cache)
+        self.is_item_cacheable(modality).then_some(cache?)
     }
 
-    /// Prepare one modality in request order, computing only cache misses.
-    pub(super) async fn prepare_media<Source>(
+    /// Prepare one modality in request order, computing only cache misses and
+    /// coalescing concurrent identical `content:` items across requests.
+    pub(super) async fn prepare_media<Source, Fut>(
         &self,
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
+        model_dtype: ModelDtype,
         mm_cache: Option<&MmCachePins>,
-        compute: impl AsyncFnOnce(
-            Vec<(Source, String)>,
-        ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
-    ) -> Result<PreparedMedia> {
-        let Some(cache) = self.mm_cache_for(modality, mm_cache) else {
+        mut compute: impl FnMut(Vec<(Source, String)>) -> Fut,
+    ) -> Result<PreparedMedia>
+    where
+        Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
+    {
+        if !self.is_item_cacheable(modality) {
             let (replacements, items) = compute(sources).await?;
             return Ok(PreparedMedia::from_preprocessed(
                 modality,
@@ -57,64 +206,140 @@ impl MultimodalModelInfo {
                 replacements,
                 items,
             ));
-        };
-        let count = sources.len();
-        let mut slots = vec![None; count];
-        let mut pending = Vec::new();
-        let mut positions: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut content_misses = HashMap::<String, usize>::new();
-        let mut hits = 0;
-        for (index, (media, key)) in sources.into_iter().enumerate() {
-            if let Some(MmCacheItem { data, replacement }) = cache.get_cached(&key) {
-                slots[index] = Some((replacement, PreparedItem { data, mm_hash: key }));
-                hits += 1;
-                continue;
-            }
-            // A client UUID can name different media within the same cold batch.
-            if count > 1 && key.starts_with("content:") {
-                match content_misses.entry(key.clone()) {
-                    Entry::Occupied(entry) => {
-                        let (_, duplicates) = &mut positions[*entry.get()];
-                        duplicates.push(index);
-                        continue;
-                    }
-                    Entry::Vacant(entry) => {
-                        entry.insert(pending.len());
-                    }
-                }
-            }
-            pending.push((media, key));
-            positions.push((index, Vec::new()));
         }
 
-        if !pending.is_empty() {
-            let (replacements, items) = compute(pending).await?;
-            for ((first, duplicates), replacement, mut item) in
-                izip!(positions, replacements, items)
-            {
-                let MmCacheItem { data, replacement } = cache.put_or_inline(
-                    &item.mm_hash,
-                    MmCacheItem {
+        let cache = self.mm_cache_for(modality, mm_cache);
+        let count = sources.len();
+        let mut hits = 0usize;
+        let mut slots = vec![None; count];
+        let mut remaining: Vec<_> = sources
+            .into_iter()
+            .enumerate()
+            .map(|(i, (media, key))| (vec![i], media, key))
+            .collect();
+
+        while !remaining.is_empty() {
+            let mut pending = Vec::new();
+            let mut pending_meta: Vec<(Vec<usize>, Option<InFlightClaim>)> = Vec::new();
+            let mut local_leaders = HashMap::<String, usize>::new();
+            let mut awaited: Vec<(Vec<usize>, Source, String, watch::Receiver<InFlightValue>)> =
+                Vec::new();
+            let mut local_awaited = HashMap::<String, usize>::new();
+
+            for (indices, media, key) in remaining {
+                if let Some(cache) = cache
+                    && try_fill_shm_hit(cache, &key, &indices, &mut slots)
+                {
+                    hits += indices.len();
+                    continue;
+                }
+                // Only content-addressed keys can be deduplicated or coalesced.
+                if key.starts_with("content:") {
+                    if let Some(&idx) = local_leaders.get(&key) {
+                        pending_meta[idx].0.extend(indices);
+                        continue;
+                    }
+                    if let Some(&idx) = local_awaited.get(&key) {
+                        awaited[idx].0.extend(indices);
+                        continue;
+                    }
+                    let if_key = in_flight_key(modality, model_dtype, key.clone());
+                    match self.in_flight.claim_or_subscribe(if_key) {
+                        ClaimResult::Follower(rx) => {
+                            local_awaited.insert(key.clone(), awaited.len());
+                            awaited.push((indices, media, key, rx));
+                            continue;
+                        }
+                        ClaimResult::Leader(claim) => {
+                            if let Some(cache) = cache
+                                && try_fill_shm_hit(cache, &key, &indices, &mut slots)
+                            {
+                                hits += indices.len();
+                                drop(claim);
+                                continue;
+                            }
+                            local_leaders.insert(key.clone(), pending.len());
+                            pending.push((media, key));
+                            pending_meta.push((indices, Some(claim)));
+                            continue;
+                        }
+                    }
+                }
+                pending.push((media, key));
+                pending_meta.push((indices, None));
+            }
+
+            // Compute and publish all leader items before awaiting followers
+            // so overlapping batches cannot deadlock.
+            if !pending.is_empty() {
+                let (replacements, items) = compute(pending).await?;
+                for ((indices, claim), replacement, item) in
+                    izip!(pending_meta, replacements, items)
+                {
+                    let entry = MmCacheItem {
                         data: item.data,
                         replacement: Arc::new(replacement),
+                    };
+                    let clone_entry = |entry: &MmCacheItem| {
+                        Arc::new(MmCacheItem {
+                            data: entry.data.clone(),
+                            replacement: Arc::clone(&entry.replacement),
+                        })
+                    };
+                    if cache.is_some() {
+                        let published = claim
+                            .as_ref()
+                            .filter(|c| c.has_followers())
+                            .map(|_| clone_entry(&entry));
+                        hits +=
+                            store_and_fill_slots(cache, item.mm_hash, entry, &indices, &mut slots);
+                        if let Some(claim) = claim {
+                            claim.complete(|| published);
+                        }
+                    } else {
+                        if let Some(claim) = claim {
+                            claim.complete(|| Some(clone_entry(&entry)));
+                        }
+                        store_and_fill_slots(None, item.mm_hash, entry, &indices, &mut slots);
+                    }
+                }
+            }
+
+            remaining = Vec::new();
+            if !awaited.is_empty() {
+                let results = futures::future::join_all(awaited.into_iter().map(
+                    |(indices, media, key, mut rx)| async move {
+                        let done = rx.wait_for(Option::is_some).await.ok().and_then(|v| v.clone());
+                        (indices, media, key, done)
                     },
-                );
-                item.data = data;
-                // As in Python, a repeated item hits the first one's entry,
-                // unless that one could not be cached.
-                if !duplicates.is_empty() && cache.is_cached(&item.mm_hash) {
-                    hits += duplicates.len();
+                ))
+                .await;
+
+                for (indices, media, key, done) in results {
+                    let Some(done) = done else {
+                        remaining.push((indices, media, key));
+                        continue;
+                    };
+                    if let Some(cache) = cache
+                        && try_fill_shm_hit(cache, &key, &indices, &mut slots)
+                    {
+                        hits += indices.len();
+                        continue;
+                    }
+                    let entry = MmCacheItem {
+                        data: done.data.clone(),
+                        replacement: Arc::clone(&done.replacement),
+                    };
+                    hits += store_and_fill_slots(cache, key, entry, &indices, &mut slots);
                 }
-                for index in duplicates {
-                    slots[index] = Some((Arc::clone(&replacement), item.clone()));
-                }
-                slots[first] = Some((replacement, item));
             }
         }
         // Like Python, count only media that was prepared successfully.
-        cache.record_lookups(count, hits);
+        if let Some(cache) = cache {
+            cache.record_lookups(count, hits);
+        }
         let (replacements, items) =
-            slots.into_iter().map(|slot| slot.expect("one result per media item")).unzip();
+            slots.into_iter().map(|s| s.expect("one result per media item")).unzip();
         Ok(PreparedMedia {
             modality,
             placeholder: placeholder.clone(),
@@ -265,8 +490,9 @@ pub(super) mod tests {
                 Modality::Image,
                 placeholder,
                 sources,
+                ModelDtype::Float32,
                 Some(&pins),
-                async |misses| {
+                |misses| async move {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
                         [0, 1, 4]
@@ -314,8 +540,9 @@ pub(super) mod tests {
                 Modality::Image,
                 &info.image.as_ref().unwrap().placeholder,
                 vec![((), "content:a".to_string())],
+                ModelDtype::Float32,
                 Some(&cache.pins()),
-                async |_| Err(crate::Error::Multimodal("undecodable image".to_string())),
+                |_| async move { Err(crate::Error::Multimodal("undecodable image".to_string())) },
             )
             .await;
         assert!(result.is_err());
@@ -648,5 +875,382 @@ pub(super) mod tests {
         assert!(
             matches!(&parts[1], MediaContentPart::AudioUrl { url, uuid } if url.as_str() == "data:audio/wav;base64," && uuid.is_none())
         );
+    }
+
+    fn fake_results(misses: Vec<(i64, String)>) -> (Vec<PromptReplacement>, Vec<PreparedItem>) {
+        misses
+            .into_iter()
+            .map(|(v, mm_hash)| {
+                (
+                    test_replacement(),
+                    PreparedItem {
+                        data: test_item(v),
+                        mm_hash,
+                    },
+                )
+            })
+            .unzip()
+    }
+
+    async fn wait_subscribers(info: &MultimodalModelInfo, dtype: ModelDtype, key: &str, n: usize) {
+        while info.in_flight.receiver_count(Modality::Image, dtype, key) < n {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct Gate {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: tokio::sync::Notify,
+    }
+
+    impl Gate {
+        fn new() -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (
+                Arc::new(Self {
+                    entered: Mutex::new(Some(tx)),
+                    release: Default::default(),
+                }),
+                rx,
+            )
+        }
+        fn signal(&self) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+        async fn enter(&self) {
+            self.signal();
+            self.release.notified().await;
+        }
+    }
+
+    async fn prepare_fake<Fut>(
+        info: &MultimodalModelInfo,
+        sources: Vec<(i64, &str)>,
+        dtype: ModelDtype,
+        cache: Option<&MmCachePins>,
+        compute: impl FnMut(Vec<(i64, String)>) -> Fut,
+    ) -> Result<PreparedMedia>
+    where
+        Fut: Future<Output = Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>>,
+    {
+        let placeholder = &info.image.as_ref().unwrap().placeholder;
+        let sources = sources.into_iter().map(|(v, k)| (v, k.to_owned())).collect();
+        info.prepare_media(Modality::Image, placeholder, sources, dtype, cache, compute)
+            .await
+    }
+
+    fn spawn_gated(
+        info: &Arc<MultimodalModelInfo>,
+        sources: Vec<(i64, &'static str)>,
+        dtype: ModelDtype,
+        cache: Option<Arc<MmProcessorCache>>,
+        expected_misses: Option<usize>,
+        calls: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        gate: &Arc<Gate>,
+    ) -> tokio::task::JoinHandle<PreparedMedia> {
+        let (info, gate) = (Arc::clone(info), Arc::clone(gate));
+        tokio::spawn(async move {
+            let pins = cache.as_ref().map(|c| c.pins());
+            prepare_fake(&info, sources, dtype, pins.as_ref(), |m| {
+                let (gate, calls) = (Arc::clone(&gate), calls.clone());
+                async move {
+                    if let Some(c) = calls {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Some(n) = expected_misses {
+                        assert_eq!(m.len(), n);
+                    }
+                    gate.enter().await;
+                    Ok(fake_results(m))
+                }
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    fn spawn_follower(
+        info: &Arc<MultimodalModelInfo>,
+        sources: Vec<(i64, &'static str)>,
+        dtype: ModelDtype,
+        cache: Option<Arc<MmProcessorCache>>,
+        allow_compute: bool,
+    ) -> tokio::task::JoinHandle<PreparedMedia> {
+        let info = Arc::clone(info);
+        tokio::spawn(async move {
+            let pins = cache.as_ref().map(|c| c.pins());
+            prepare_fake(&info, sources, dtype, pins.as_ref(), |m| async move {
+                assert!(allow_compute, "follower must not recompute");
+                Ok(fake_results(m))
+            })
+            .await
+            .unwrap()
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_content_requests_coalesce_without_shm_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let info = Arc::new(qwen3_vl_info());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gate, entered) = Gate::new();
+        let srcs = || vec![(10, "content:a"), (20, "content:b"), (10, "content:a")];
+
+        let leader = spawn_gated(
+            &info,
+            srcs(),
+            ModelDtype::BFloat16,
+            None,
+            Some(2),
+            Some(Arc::clone(&calls)),
+            &gate,
+        );
+        entered.await.unwrap();
+        assert_eq!(info.in_flight.len(), 2);
+
+        let followers: Vec<_> = (0..7)
+            .map(|_| spawn_follower(&info, srcs(), ModelDtype::BFloat16, None, false))
+            .collect();
+        wait_subscribers(&info, ModelDtype::BFloat16, "content:a", 7).await;
+        gate.release.notify_one();
+
+        let leader_res = leader.await.unwrap();
+        for f in followers {
+            let res = f.await.unwrap();
+            assert_eq!(
+                res.items.iter().map(|i| &i.data).collect::<Vec<_>>(),
+                vec![&test_item(10), &test_item(20), &test_item(10)]
+            );
+            assert!(Arc::ptr_eq(
+                &res.replacements[0],
+                &leader_res.replacements[0]
+            ));
+            assert!(Arc::ptr_eq(&res.replacements[0], &res.replacements[2]));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(info.in_flight.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_content_requests_coalesce_and_share_shm_addresses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let info = Arc::new(qwen3_vl_info());
+        let cache = test_shm_cache();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (gate, entered) = Gate::new();
+        let srcs = || vec![(11, "content:shared"); 2];
+
+        let leader = spawn_gated(
+            &info,
+            srcs(),
+            ModelDtype::Float32,
+            Some(Arc::clone(&cache)),
+            Some(1),
+            Some(Arc::clone(&calls)),
+            &gate,
+        );
+        entered.await.unwrap();
+
+        let followers: Vec<_> = (0..3)
+            .map(|_| {
+                spawn_follower(
+                    &info,
+                    srcs(),
+                    ModelDtype::Float32,
+                    Some(Arc::clone(&cache)),
+                    false,
+                )
+            })
+            .collect();
+        wait_subscribers(&info, ModelDtype::Float32, "content:shared", 3).await;
+        gate.release.notify_one();
+
+        let leader_res = leader.await.unwrap();
+        let expected_addr = address_of(&leader_res.items[0].data);
+        assert!(is_address_item(&leader_res.items[0].data));
+        assert_eq!(address_of(&leader_res.items[1].data), expected_addr);
+        for f in followers {
+            for item in &f.await.unwrap().items {
+                assert!(is_address_item(&item.data));
+                assert_eq!(address_of(&item.data), expected_addr);
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.cached_len(), 1);
+        assert_eq!(info.in_flight.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn overlapping_concurrent_batches_do_not_deadlock() {
+        let info = Arc::new(qwen3_vl_info());
+        let (a_gate, a_entered) = Gate::new();
+        let (b_gate, b_done) = Gate::new();
+
+        let req1 = spawn_gated(
+            &info,
+            vec![(1, "content:a")],
+            ModelDtype::Float32,
+            None,
+            None,
+            None,
+            &a_gate,
+        );
+        a_entered.await.unwrap();
+
+        let req2 = {
+            let (info, b_gate) = (Arc::clone(&info), Arc::clone(&b_gate));
+            tokio::spawn(async move {
+                prepare_fake(
+                    &info,
+                    vec![(1, "content:a"), (2, "content:b")],
+                    ModelDtype::Float32,
+                    None,
+                    |m| {
+                        let b_gate = Arc::clone(&b_gate);
+                        async move {
+                            assert_eq!(m.len(), 1);
+                            assert_eq!(m[0].1, "content:b");
+                            b_gate.signal();
+                            Ok(fake_results(m))
+                        }
+                    },
+                )
+                .await
+                .unwrap()
+            })
+        };
+
+        // `content:b` must complete while `content:a` is still blocked.
+        b_done.await.unwrap();
+        a_gate.release.notify_one();
+        let (r1, r2) = (req1.await.unwrap(), req2.await.unwrap());
+        assert_eq!(r1.items[0].data, test_item(1));
+        assert_eq!(r2.items[0].data, test_item(1));
+        assert_eq!(r2.items[1].data, test_item(2));
+        assert_eq!(info.in_flight.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn follower_recovers_when_leader_is_cancelled_or_errors() {
+        let info = Arc::new(qwen3_vl_info());
+
+        // Case 1: cancelled leader releases its claim so follower retries.
+        let (gate, entered) = Gate::new();
+        let leader = {
+            let (info, gate) = (Arc::clone(&info), Arc::clone(&gate));
+            tokio::spawn(async move {
+                prepare_fake(
+                    &info,
+                    vec![(7, "content:cancel")],
+                    ModelDtype::Float32,
+                    None,
+                    |_| {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            gate.signal();
+                            std::future::pending().await
+                        }
+                    },
+                )
+                .await
+            })
+        };
+        entered.await.unwrap();
+        let follower = spawn_follower(
+            &info,
+            vec![(7, "content:cancel")],
+            ModelDtype::Float32,
+            None,
+            true,
+        );
+        wait_subscribers(&info, ModelDtype::Float32, "content:cancel", 1).await;
+        leader.abort();
+        let _ = leader.await;
+        assert_eq!(follower.await.unwrap().items[0].data, test_item(7));
+        assert_eq!(info.in_flight.len(), 0);
+
+        // Case 2: failing leader (bad sibling) does not poison follower's good key.
+        let (gate, entered) = Gate::new();
+        let failing = {
+            let (info, gate) = (Arc::clone(&info), Arc::clone(&gate));
+            tokio::spawn(async move {
+                prepare_fake(
+                    &info,
+                    vec![(9, "content:good"), (0, "content:bad")],
+                    ModelDtype::Float32,
+                    None,
+                    |_| {
+                        let gate = Arc::clone(&gate);
+                        async move {
+                            gate.enter().await;
+                            Err(crate::error::Error::Multimodal("bad sibling".to_owned()))
+                        }
+                    },
+                )
+                .await
+            })
+        };
+        entered.await.unwrap();
+        let follower = spawn_follower(
+            &info,
+            vec![(9, "content:good")],
+            ModelDtype::Float32,
+            None,
+            true,
+        );
+        wait_subscribers(&info, ModelDtype::Float32, "content:good", 1).await;
+        gate.release.notify_one();
+        assert!(failing.await.unwrap().is_err());
+        assert_eq!(follower.await.unwrap().items[0].data, test_item(9));
+        assert_eq!(info.in_flight.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn uuid_and_nemotron_items_do_not_coalesce_across_requests() {
+        let qwen = Arc::new(qwen3_vl_info());
+        let (gate, entered) = Gate::new();
+        let first = spawn_gated(
+            &qwen,
+            vec![(1, "uuid:same")],
+            ModelDtype::Float32,
+            None,
+            None,
+            None,
+            &gate,
+        );
+        entered.await.unwrap();
+        assert_eq!(qwen.in_flight.len(), 0);
+        let second = prepare_fake(
+            &qwen,
+            vec![(2, "uuid:same")],
+            ModelDtype::Float32,
+            None,
+            |m| async move { Ok(fake_results(m)) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.items[0].data, test_item(2));
+        gate.release.notify_one();
+        assert_eq!(first.await.unwrap().items[0].data, test_item(1));
+
+        let nem = nemotron_omni_info();
+        let res = prepare_fake(
+            &nem,
+            vec![(1, "content:nem"), (2, "content:nem")],
+            ModelDtype::Float32,
+            None,
+            |m| async move {
+                assert_eq!(m.len(), 2);
+                Ok(fake_results(m))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.items[0].data, test_item(1));
+        assert_eq!(res.items[1].data, test_item(2));
     }
 }
