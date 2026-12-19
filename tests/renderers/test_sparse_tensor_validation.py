@@ -474,6 +474,13 @@ class TestEmbeddingDecodeSizeLimit:
         assert dense.shape == (3, 3)
         assert not dense.is_sparse
 
+    def test_strided_view_is_charged_for_retained_storage(self, small_decode_limit):
+        backing = torch.zeros(TEST_LIMIT_BYTES // 4 + 1)
+        view = backing[:1]
+
+        with pytest.raises(VLLMValidationError):
+            safe_to_dense(view, parameter="prompt_embeds")
+
     def test_limit_is_configurable(self, monkeypatch: pytest.MonkeyPatch):
         # 32 x 32 float32 == 4096 bytes, exactly at the limit.
         monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(TEST_LIMIT_BYTES))

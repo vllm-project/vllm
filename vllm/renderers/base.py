@@ -54,9 +54,14 @@ from vllm.tokenizers.hf import HfTokenizer, get_encoding_offsets, maybe_make_thr
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
+from vllm.utils.sparse_utils import TensorDecodeBudget
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
+from .chat_utils.item_tracker import (
+    get_prompt_embeds_budget,
+    use_media_request_budgets_if_needed,
+)
 from .embed_utils import safe_load_prompt_embeds
 from .inputs import (
     DictPrompt,
@@ -748,10 +753,16 @@ class BaseRenderer(ABC, Generic[_T]):
     def render_prompt(
         self,
         prompt: DictPrompt | bytes,
+        *,
+        prompt_embeds_budget: TensorDecodeBudget | None = None,
     ) -> DictPrompt:
         if isinstance(prompt, bytes):
-            embeds = safe_load_prompt_embeds(self.model_config, prompt)
-            return EmbedsPrompt(prompt_embeds=embeds)
+            embeds = safe_load_prompt_embeds(
+                self.model_config,
+                prompt,
+                budget=prompt_embeds_budget or get_prompt_embeds_budget(),
+            )
+            prompt = EmbedsPrompt(prompt_embeds=embeds)
 
         return self._copy_prompt_dict(prompt)
 
@@ -764,15 +775,20 @@ class BaseRenderer(ABC, Generic[_T]):
                 "You must pass at least one prompt", parameter="prompt"
             )
 
-        return [self.render_prompt(prompt) for prompt in prompts]
+        with use_media_request_budgets_if_needed():
+            return [self.render_prompt(prompt) for prompt in prompts]
 
     async def _render_prompt_async(
         self,
         prompt: DictPrompt | bytes,
+        *,
+        prompt_embeds_budget: TensorDecodeBudget | None = None,
     ) -> DictPrompt:
         if isinstance(prompt, bytes):
             embeds = await self._safe_load_prompt_embeds_async(
-                self.model_config, prompt
+                self.model_config,
+                prompt,
+                budget=prompt_embeds_budget or get_prompt_embeds_budget(),
             )
             return EmbedsPrompt(prompt_embeds=embeds)
 
@@ -787,9 +803,11 @@ class BaseRenderer(ABC, Generic[_T]):
                 "You must pass at least one prompt", parameter="prompt"
             )
 
-        return await asyncio.gather(
-            *(self._render_prompt_async(prompt) for prompt in prompts)
-        )
+        with use_media_request_budgets_if_needed():
+            rendered_prompts = []
+            for prompt in prompts:
+                rendered_prompts.append(await self._render_prompt_async(prompt))
+            return rendered_prompts
 
     @abstractmethod
     def render_messages(
@@ -805,6 +823,22 @@ class BaseRenderer(ABC, Generic[_T]):
         params: ChatParams,
     ) -> tuple[list["ConversationMessage"], DictPrompt]:
         return self.render_messages(messages, params)
+
+    def _render_messages_with_budget(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> tuple[list["ConversationMessage"], DictPrompt]:
+        return self.render_messages(messages, params)
+
+    async def _render_messages_async_with_budget(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: ChatParams,
+        tok_params: TokenizeParams,
+    ) -> tuple[list["ConversationMessage"], DictPrompt]:
+        return await self.render_messages_async(messages, params)
 
     # Step 2: Tokenize prompts if necessary
     def _can_produce_offsets(self) -> bool:
@@ -1711,10 +1745,11 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
-        rendered = [
-            self.render_messages(conversation, chat_params)
-            for conversation in conversations
-        ]
+        with use_media_request_budgets_if_needed():
+            rendered = [
+                self._render_messages_with_budget(conversation, chat_params, tok_params)
+                for conversation in conversations
+            ]
 
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
@@ -1753,16 +1788,15 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt_extras = dict(prompt_extras or {})
         chat_params = self._prepare_chat_params(chat_params, prompt_extras)
 
-        rendered = [
-            self.render_messages_async(conversation, chat_params)
-            for conversation in conversations
-        ]
-
         out_conversations = list[list["ConversationMessage"]]()
         dict_prompts = list[DictPrompt]()
-        for conv, prompt in await asyncio.gather(*rendered):
-            out_conversations.append(conv)
-            dict_prompts.append(prompt)
+        with use_media_request_budgets_if_needed():
+            for conversation in conversations:
+                conv, prompt = await self._render_messages_async_with_budget(
+                    conversation, chat_params, tok_params
+                )
+                out_conversations.append(conv)
+                dict_prompts.append(prompt)
 
         self._apply_chat_media_io_kwargs(dict_prompts, chat_params.media_io_kwargs)
 

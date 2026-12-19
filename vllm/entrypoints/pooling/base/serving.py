@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Sequence
 from concurrent.futures import Executor
 from http import HTTPStatus
-from typing import ClassVar
+from typing import ClassVar, cast
 
 import torch
 from fastapi import Request
@@ -30,8 +30,15 @@ from vllm.utils.async_utils import make_async, merge_async_iterators
 
 from ...serve.engine.protocol import ErrorResponse
 from ..pooling.protocol import IOProcessorRequest
-from ..types import AnyPoolingRequest, AnyRenderParam, PoolingServeContext
+from ..types import (
+    AnyPoolingRequest,
+    AnyRenderParam,
+    PoolingEngineInput,
+    PoolingServeContext,
+)
 from .io_processor import PoolingIOProcessor
+
+_MAX_CONCURRENT_BATCHED_RENDERS = 8
 
 
 class PoolingBaseServing(ABC, BaseServing):
@@ -138,9 +145,37 @@ class PoolingBaseServing(ABC, BaseServing):
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")
 
-        ctx.engine_inputs = await asyncio.gather(
-            *(io_processor.render_async(request, budgets) for request in requests)
-        )
+        engine_inputs: list[PoolingEngineInput | None] = [None] * len(requests)
+        next_request = 0
+        failed = False
+
+        async def render_requests() -> None:
+            nonlocal next_request, failed
+            while not failed and next_request < len(requests):
+                request_index = next_request
+                next_request += 1
+                try:
+                    engine_inputs[request_index] = await io_processor.render_async(
+                        requests[request_index], budgets
+                    )
+                except BaseException:
+                    failed = True
+                    raise
+
+        with use_media_request_budgets(budgets):
+            tasks = [
+                asyncio.create_task(render_requests())
+                for _ in range(min(_MAX_CONCURRENT_BATCHED_RENDERS, len(requests)))
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+        ctx.engine_inputs = cast(list[PoolingEngineInput], engine_inputs)
 
     @torch.inference_mode()
     def _postprocessing(

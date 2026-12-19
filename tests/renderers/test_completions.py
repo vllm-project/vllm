@@ -20,7 +20,11 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import SingletonPrompt, TokensPrompt
 from vllm.multimodal.processing import BaseProcessingInfo, InputProcessingContext
-from vllm.renderers import TokenizeParams
+from vllm.renderers import ChatParams, TokenizeParams
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
 from vllm.renderers.cohere import CohereRenderer
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
 from vllm.renderers.deepseek_v32 import DeepseekV32Renderer
@@ -1020,6 +1024,66 @@ class TestRenderEmbedPrompt:
         assert len(results) == 2
         for i, result in enumerate(results):
             assert torch.allclose(result["prompt_embeds"], tensor_inputs[i])
+
+    def test_prompt_embed_decode_budget_is_request_scoped(self, monkeypatch):
+        renderer = _build_renderer(MockModelConfig())
+        tensor = torch.randn(64, 768, dtype=torch.float32)
+        payload = self._create_test_embed_bytes(tensor)
+        tensor_bytes = tensor.numel() * tensor.element_size()
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(2 * tensor_bytes - 1))
+
+        with pytest.raises(VLLMValidationError, match="request limit"):
+            renderer.render_prompts(
+                _preprocess_prompt(renderer.model_config, [payload, payload])
+            )
+
+        results = renderer.render_prompts(
+            _preprocess_prompt(renderer.model_config, payload)
+        )
+        assert len(results) == 1
+
+    def test_render_chat_shares_budget_across_conversations(self, monkeypatch):
+        from vllm.renderers.chat_utils.item_tracker import get_prompt_embeds_budget
+
+        renderer = _build_renderer(MockModelConfig())
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", "1")
+
+        def reserve_prompt_embed_budget(messages, params, tok_params):
+            budget = get_prompt_embeds_budget()
+            assert budget is not None
+            budget.reserve(1, parameter="prompt_embeds")
+            return [], {}
+
+        monkeypatch.setattr(
+            renderer, "_render_messages_with_budget", reserve_prompt_embed_budget
+        )
+        with pytest.raises(VLLMValidationError, match="request limit"):
+            renderer.render_chat(
+                [[], []], ChatParams(), TokenizeParams(max_total_tokens=100)
+            )
+
+    def test_prompt_embed_budget_is_shared_across_render_calls(self, monkeypatch):
+        renderer = _build_renderer(MockModelConfig())
+        tensor = torch.randn(64, 768, dtype=torch.float32)
+        payload = self._create_test_embed_bytes(tensor)
+        tensor_bytes = tensor.numel() * tensor.element_size()
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(3 * tensor_bytes - 1))
+
+        with use_media_request_budgets(MediaRequestBudgets()):
+            renderer.render_prompts(_preprocess_prompt(renderer.model_config, payload))
+            with pytest.raises(VLLMValidationError, match="request limit"):
+                renderer.render_prompts(
+                    _preprocess_prompt(renderer.model_config, payload)
+                )
+
+        assert (
+            len(
+                renderer.render_prompts(
+                    _preprocess_prompt(renderer.model_config, payload)
+                )
+            )
+            == 1
+        )
 
     def test_prompt_embed_truncation(self):
         renderer = _build_renderer(MockModelConfig())
