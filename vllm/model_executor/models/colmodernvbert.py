@@ -17,6 +17,7 @@ from transformers import BatchFeature, ModernVBertConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_embed
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -186,12 +187,22 @@ class ColModernVBertMultiModalProcessor(
                 self.info.ctx.model_config.model,
                 revision=self.info.ctx.model_config.revision,
             )
+            mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
             image_outputs = image_processor(
                 images=images,
                 do_image_splitting=False,
                 return_tensors="pt",
+                **{
+                    key: mm_kwargs[key]
+                    for key in ("do_rescale", "do_normalize")
+                    if key in mm_kwargs
+                },
             )
             result.update(image_outputs)
+
+            # The HF processor pads into a float32 buffer; restore raw uint8 pixels.
+            if self.info.ctx.get_mm_config().mm_device_do_normalize:
+                result["pixel_values"] = result["pixel_values"].to(torch.uint8)
 
         processed_data = result
         return self._finalize_hf_mm_data(
@@ -256,6 +267,7 @@ class ColModernVBertForRetrieval(
     """
 
     is_pooling_model = True
+    supports_mm_device_do_normalize = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -269,6 +281,7 @@ class ColModernVBertForRetrieval(
             config.vision_config,
             quant_config,
             prefix=maybe_prefix(prefix, "vision_model"),
+            input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
         )
 
         # --- Connector (pixel shuffle + linear projection) ---
@@ -323,10 +336,7 @@ class ColModernVBertForRetrieval(
         if pixel_values.dim() == 5:
             b, t, c, h, w = pixel_values.shape
             pixel_values = pixel_values.reshape(b * t, c, h, w)
-        vision_outputs = self.vision_model(
-            pixel_values.to(dtype=self.vision_model.dtype),
-        )
-        return self.connector(vision_outputs)
+        return self.connector(self.vision_model(pixel_values))
 
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         pixel_values = kwargs.pop("pixel_values", None)
