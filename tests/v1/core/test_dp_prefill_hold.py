@@ -7,9 +7,11 @@ import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
-from vllm.config import ModelConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
-from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
+from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _Cost3D, _RankRow
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.executor import Executor
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -20,12 +22,7 @@ T_DEC = 0.025
 RANKS = 8
 # Extra ms of a mixed step: fixed F, slowest-rank a * M, total b * S.
 TRUTH = (15.0, 12.0, 3.0)
-
-
-@pytest.fixture(autouse=True)
-def _moe_model(monkeypatch):
-    """The hold needs DP on a MoE model; the dense test model stands in."""
-    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: True))
+ALONE_TRUTH = (20.0, 15.0, 0.0)
 
 
 def _row(
@@ -79,6 +76,20 @@ def _policy(max_wait: float = T) -> PrefillHoldPolicy:
     return PrefillHoldPolicy(
         max_wait, ttft_weight=1.0, token_budget=8192, input_budget=8192
     )
+
+
+def _alone_step(tokens: int, scale: float = 1.0) -> list[_RankRow]:
+    """A measured mixed step of an engine that steps alone, where `M == S`."""
+    period = T_DEC + scale * _extra_ms([tokens], ALONE_TRUTH) / 1e3
+    return [_row(done=1, period=period, done_tokens=tokens, decodes=16)]
+
+
+def _warm_alone(hold: PrefillHoldPolicy, rng: random.Random) -> None:
+    """`_warm` for an engine that steps alone."""
+    for _ in range(4):
+        hold.update([_row(done=1, period=T_DEC, decodes=16)])
+    for _ in range(100):
+        hold.update(_alone_step(rng.randint(256, 8192), rng.uniform(0.99, 1.01)))
 
 
 def _one_rank_queued(
@@ -306,12 +317,83 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
     return scheduler, hold
 
 
-@pytest.mark.parametrize(("dp_size", "is_moe"), [(1, True), (2, False)])
-def test_requires_dp_on_a_moe_model(monkeypatch, dp_size: int, is_moe: bool):
-    """Only the DP engine core of a MoE model feeds the hold."""
-    monkeypatch.setattr(ModelConfig, "is_moe", property(lambda self: is_moe))
-    with pytest.raises(ValueError, match="requires data parallelism"):
-        create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
+def test_scheduler_updates_the_hold_without_dp():
+    """Without DP the scheduler updates the hold from its own row before each
+    step and applies the decision in that step. Once it has no unfinished
+    request (all left, or the engine paused) the hold resets, so the idle gap is
+    not timed as a step."""
+    scheduler = create_scheduler(enable_prefill_hold=True)
+    hold = scheduler.prefill_hold
+    assert hold is not None and hold.local
+    _warm_alone(hold.policy, random.Random(0))
+
+    dec, new = create_requests(num_requests=2, num_tokens=8, req_ids=["d", "n"])
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+    scheduler.add_request(new)
+    # A negligible TTFT weight holds the new prefill behind the decode.
+    hold.policy.ttft_weight = 1e-9
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {"d"} and hold.hold
+    _finish_step(scheduler, output)
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert not hold.hold and hold.policy._skip_sample
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    hold.policy.ttft_weight = 1e4
+    output = scheduler.schedule()
+    assert "n" in output.num_scheduled_tokens and not hold.hold
+    _finish_step(scheduler, output)
+
+    # With nothing queued, a negligible TTFT weight holds idle.
+    hold.policy.ttft_weight = 1e-9
+    _finish_step(scheduler, scheduler.schedule())
+    assert hold.hold
+    scheduler.finish_requests(["d", "n"], RequestStatus.FINISHED_ABORTED)
+    assert not hold.hold and hold.policy._skip_sample
+    assert hold.local_row().done == 0
+
+
+def test_zero_2d_fit_learns_a_cost_from_collinear_batches():
+    """A 2D fit of samples clipped to zero has no ratio to keep, so identical
+    batches that start to cost time still raise it (as `F`)."""
+    cost = _Cost3D()
+    for m_ktok in (1.0, 2.0, 3.0, 4.0):
+        cost.update(m_ktok, m_ktok, 0.0)
+    for _ in range(2500):
+        cost.update(8.0, 8.0, 0.0)
+    assert cost.has_2d and cost.predict_ms(8.0, 8.0) == 0.0
+    for _ in range(500):
+        cost.update(8.0, 8.0, 30.0)
+    assert cost.predict_ms(8.0, 8.0) == pytest.approx(30.0, rel=0.1)
+
+
+def test_single_rank_collinear_batches_keep_2d_fit():
+    """On one engine (M == S) the fit is 2D (F + a * M); sustained identical
+    full batches (var(M) -> 0) keep its ratio instead of folding a * M into F."""
+    hold = _policy()
+    _warm_alone(hold, random.Random(0))
+    f_true, a_true, _ = ALONE_TRUTH
+    cost = hold._cost
+    assert cost.has_2d and not cost.has_3d and cost.b == 0.0
+    assert cost.f == pytest.approx(f_true, rel=0.1)
+    assert cost.a == pytest.approx(a_true, rel=0.1)
+
+    f0, a0 = cost.f, cost.a
+    for _ in range(2500):
+        hold.update(_alone_step(8192))
+    assert cost.f > 0 and cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
+
+
+@pytest.mark.timeout(120, method="thread")
+def test_rejects_dp_in_an_in_process_engine():
+    """Nothing syncs the hold across DP ranks without `DPEngineCoreProc`. Past
+    a missing check, init blocks in C++ waiting for the other DP rank, which only
+    a thread timeout interrupts."""
+    vllm_config = create_scheduler(
+        enable_prefill_hold=True, data_parallel_size=2
+    ).vllm_config
+    with pytest.raises(ValueError, match="VLLM_ENABLE_V1_MULTIPROCESSING=1"):
+        LLMEngine(vllm_config, executor_class=Executor, log_stats=False)
 
 
 def test_rejects_pipeline_parallelism():
