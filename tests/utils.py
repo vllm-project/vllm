@@ -2426,3 +2426,31 @@ def core_dumped_bytes(start: int, end: int) -> int:
             elif fields[0] == "VmFlags:" and "dd" not in fields[1:]:
                 total += overlap
     return total
+
+
+def anon_huge_pages_bytes(start: int, end: int) -> int:
+    """Bytes of [start, end) backed by anonymous transparent huge pages."""
+    total, overlap = 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            fields = line.split()
+            if ":" not in fields[0]:
+                lo, hi = (int(value, 16) for value in fields[0].split("-"))
+                overlap = max(0, min(hi, end) - max(lo, start))
+            elif fields[0] == "AnonHugePages:" and overlap:
+                total += min(int(fields[1]) * 1024, overlap)
+    return total
+
+
+def huge_page_advised_bytes(start: int, end: int) -> int:
+    """Bytes of [start, end) in mappings advised MADV_HUGEPAGE (`hg` VmFlag)."""
+    total, overlap = 0, 0
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            fields = line.split()
+            if ":" not in fields[0]:
+                lo, hi = (int(value, 16) for value in fields[0].split("-"))
+                overlap = max(0, min(hi, end) - max(lo, start))
+            elif fields[0] == "VmFlags:" and "hg" in fields[1:]:
+                total += overlap
+    return total

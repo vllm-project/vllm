@@ -587,6 +587,9 @@ steps:
   source_file_dependencies:
   - vllm/models/qwen4_exp/
   - vllm/config/compilation.py
+  - vllm/config/engram.py
+  - vllm/utils/host_memory.py
+  - vllm/model_executor/model_loader/weight_utils.py
   - vllm/v1/attention/backends/short_conv_attn.py
   - vllm/model_executor/layers/mamba/checkpoint.py
   - vllm/v1/hisparse/
@@ -594,6 +597,7 @@ steps:
   - vllm/v1/attention/backends/mla/index_group.py
   - vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
   - tests/models/qwen4_exp/
+  - tests/utils.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-

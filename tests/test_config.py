@@ -2792,6 +2792,14 @@ def test_engram_thp_rejects_explicit_shared_memory():
         EngramConfig(use_thp=True, dp_shared_memory=True)
 
 
+@pytest.mark.skip_global_cleanup
+def test_engram_thp_rejects_disk_offload():
+    with pytest.raises(
+        ValueError, match="use_thp requires a host-resident table, not disk_offload"
+    ):
+        EngramConfig(use_thp=True, disk_offload=True)
+
+
 _PEER_GROUP = {
     "cpu_offload": False,
     "peer_group_size": 4,
