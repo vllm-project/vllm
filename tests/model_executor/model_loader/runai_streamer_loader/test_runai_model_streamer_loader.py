@@ -185,23 +185,71 @@ def test_runai_model_loader_download_files_gcs(
         assert deserialized_outputs
 
 
-def test_runai_passes_revision_by_name():
+def test_runai_mixed_checkpoint_generation(vllm_runner, tmp_path):
+    from vllm.transformers_utils.repo_utils import hf_api
+
+    # Use real GPT-2 weights and an incompatible alternate layout.
+    weights = hf_api().hf_hub_download(test_model, "model.safetensors")
+    (tmp_path / "consolidated.safetensors").symlink_to(weights)
+    save_file({"unknown.weight": torch.zeros(1)}, tmp_path / "model.safetensors")
+    with vllm_runner(
+        test_model, model_weights=str(tmp_path), load_format=load_format
+    ) as llm:
+        [(tokens, _)] = llm.generate_greedy([[15496]], max_tokens=1)
+        assert len(tokens) == 2
+
+
+def test_runai_mixed_checkpoint(tmp_path):
+    save_file({"hf": torch.zeros(1)}, tmp_path / "model-00001-of-00001.safetensors")
+    for i in range(2):
+        path = tmp_path / f"consolidated.{i:02}.safetensors"
+        save_file({f"layer.{i}": torch.tensor([i])}, path)
+
+    loader = get_runai_model_loader()
+    weights = dict(loader._get_weights_iterator(str(tmp_path), None))
+    assert set(weights) == {"layer.0", "layer.1"}
+    for i in range(2):
+        torch.testing.assert_close(weights[f"layer.{i}"], torch.tensor([i]))
+
+
+@pytest.mark.parametrize("scheme", ["s3", "gs", "az"])
+@pytest.mark.parametrize("has_consolidated", [True, False])
+def test_runai_remote_checkpoint_without_params_json(scheme, has_consolidated):
+    source = f"{scheme}://bucket/model"
+    native = f"{source}/consolidated.safetensors"
+    hf = f"{source}/model.safetensors"
+    files = [hf, native] if has_consolidated else [hf]
+    expected = [native] if has_consolidated else [hf]
+    with patch.object(rsl, "list_safetensors", return_value=files):
+        assert get_runai_model_loader()._prepare_weights(source, None) == expected
+
+
+@pytest.mark.parametrize("mistral", [False, True])
+def test_runai_passes_revision_by_name(mistral):
     # revision must reach download_safetensors_index_file_from_hf as the
     # ``revision`` keyword, not the positional ``subfolder`` slot.
+    prefix = "consolidated" if mistral else "model"
     fake_self = types.SimpleNamespace(
         load_config=types.SimpleNamespace(download_dir="/cache", ignore_patterns=[])
     )
     with (
         patch.object(rsl, "is_runai_obj_uri", return_value=False),
-        patch.object(rsl, "download_weights_from_hf", return_value="/folder"),
+        patch.object(rsl, "is_mistral_model_repo", return_value=mistral),
         patch.object(
-            rsl, "list_safetensors", return_value=["/folder/model.safetensors"]
+            rsl, "download_weights_from_hf", return_value="/folder"
+        ) as download,
+        patch.object(
+            rsl, "list_safetensors", return_value=[f"/folder/{prefix}.safetensors"]
         ),
         patch.object(rsl, "download_safetensors_index_file_from_hf") as mock_idx,
     ):
         rsl.RunaiModelStreamerLoader._prepare_weights(fake_self, "org/model", "myrev")
 
     mock_idx.assert_called_once()
+    assert mock_idx.call_args.args[1] == f"{prefix}.safetensors.index.json"
+    assert download.call_args.args[2] == [
+        "consolidated*.safetensors" if mistral else "*.safetensors"
+    ]
     assert mock_idx.call_args.kwargs.get("revision") == "myrev"
     assert "myrev" not in mock_idx.call_args.args
 
