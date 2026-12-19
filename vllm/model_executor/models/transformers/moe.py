@@ -118,7 +118,8 @@ def _transformers_moe_forward(
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
     self._moe_state.topk_ids = topk_ids
-    return self._forward_super(hidden_states, topk_weights)
+    # Kernels that pad hidden_size (e.g. Marlin MXFP4) return a strided view
+    return self._forward_super(hidden_states, topk_weights).contiguous()
 
 
 def _transformers_moe_forward_fake(
@@ -400,7 +401,10 @@ class MoEMixin(MixtureOfExperts, Base):
                 # Packed implementations will have experts as 3D tensors of shapes like:
                 # gate_up_proj = (num_experts, 2 * intermediate_size, hidden_size)
                 # down_proj = (num_experts, intermediate_size, hidden_size)
-                params = list(child_module.parameters())
+                # Biases, e.g. gpt-oss's, are 2D and do not affect packing
+                params = [
+                    p for n, p in child_module.named_parameters() if "bias" not in n
+                ]
                 is_3d = len(params) > 0 and all(p.ndim == 3 for p in params)
                 if child_name == experts_name and (is_modulelist or is_3d):
                     # Alias for readability
