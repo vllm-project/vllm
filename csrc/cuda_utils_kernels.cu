@@ -1,23 +1,36 @@
 #include "cuda_utils.h"
+#include <map>
+#include <mutex>
+
 #ifdef USE_ROCM
   #include <hip/hip_runtime.h>
   #include <hip/hip_runtime_api.h>
 #endif
 
 int64_t get_device_attribute(int64_t attribute, int64_t device_id) {
-  // Return the cached value on subsequent calls
-  static int value = [=]() {
-    int device = static_cast<int>(device_id);
-    if (device < 0) {
-      CUDA_CHECK(cudaGetDevice(&device));
-    }
-    int value;
-    CUDA_CHECK(cudaDeviceGetAttribute(
-        &value, static_cast<cudaDeviceAttr>(attribute), device));
-    return static_cast<int>(value);
-  }();
+  int device = static_cast<int>(device_id);
+  if (device < 0) {
+    CUDA_CHECK(cudaGetDevice(&device));
+  }
 
-  return value;
+  using CacheKey = std::pair<int, int>;
+  static std::map<CacheKey, int> cache;
+  static std::mutex cache_mutex;
+  const CacheKey key{device, static_cast<int>(attribute)};
+  {
+    const std::lock_guard<std::mutex> lock(cache_mutex);
+    const auto it = cache.find(key);
+    if (it != cache.end()) {
+      return it->second;
+    }
+  }
+
+  int value;
+  CUDA_CHECK(cudaDeviceGetAttribute(
+      &value, static_cast<cudaDeviceAttr>(attribute), device));
+
+  const std::lock_guard<std::mutex> lock(cache_mutex);
+  return cache.emplace(key, value).first->second;
 }
 
 int64_t get_max_shared_memory_per_block_device_attribute(int64_t device_id) {

@@ -22,7 +22,6 @@ vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.is_triton_unified_attn_enabled
 vllm/_aiter_ops.py:unused-method:rocm_aiter_ops.pa_fwd_asm
 vllm/_cpu_ops.py:unused-attribute:CPUQuantMethod.UNQUANT
 vllm/_cpu_ops.py:unused-function:is_onednn_acl_supported
-vllm/_custom_ops.py:unused-function:get_device_attribute
 vllm/_custom_ops.py:unused-function:mxfp4_w4a8_gemv_rdna3
 vllm/assets/video.py:unused-method:VideoAsset.pil_images
 vllm/benchmarks/lib/endpoint_request_func.py:unused-variable:AIOHTTP_TIMEOUT

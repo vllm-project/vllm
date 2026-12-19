@@ -526,6 +526,37 @@ def test_copy_weight_prefault_maps_the_mmap_view(
 
 
 @pytest.mark.parametrize(
+    "integrated,pageable,expected",
+    [
+        (True, False, True),
+        (False, True, True),
+        (False, False, False),
+    ],
+)
+def test_copy_weight_prefault_predicate(
+    monkeypatch: pytest.MonkeyPatch,
+    integrated: bool,
+    pageable: bool,
+    expected: bool,
+) -> None:
+    monkeypatch.setattr(
+        "vllm.model_executor.utils.current_platform.is_integrated_gpu",
+        lambda device_id: integrated,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.utils.current_platform.supports_pageable_memory_access",
+        lambda device_id: pageable,
+    )
+    from vllm.model_executor import utils
+
+    utils._is_integrated_gpu.cache_clear()
+    try:
+        assert utils._is_integrated_gpu(torch.device("cuda:0")) is expected
+    finally:
+        utils._is_integrated_gpu.cache_clear()
+
+
+@pytest.mark.parametrize(
     "held,shape,in_place",
     [(True, (2, 3), True), (True, (3, 3), False), (False, (2, 3), False)],
     ids=["same", "new", "absent"],
