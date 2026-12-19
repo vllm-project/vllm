@@ -8,6 +8,7 @@ import os
 import random
 import time
 import warnings
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -34,6 +35,20 @@ from vllm.sampling_params import BeamSearchParams
 from vllm.tokenizers import TokenizerLike, get_tokenizer
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.async_utils import merge_async_iterators
+
+
+@dataclass
+class _TokenCounts:
+    prompt: int = 0
+    output: int = 0
+
+    def add(self, result: RequestOutput) -> None:
+        # Cumulative streams can finish individual samples in different steps.
+        if result.finished:
+            self.prompt += len(result.prompt_token_ids or ())
+        for completion in result.outputs:
+            if completion.finished():
+                self.output += len(completion.token_ids)
 
 
 def run_vllm(
@@ -306,7 +321,7 @@ async def run_vllm_async(
     do_profile: bool,
     disable_detokenize: bool = False,
     warmup_requests: list[SampleRequest] | None = None,
-) -> float:
+) -> tuple[float, _TokenCounts]:
     from vllm.entrypoints.launchers.api_server.entry import (
         build_async_engine_client_from_engine_args,
     )
@@ -336,7 +351,7 @@ async def run_vllm_async(
                 request_id_prefix="warmup",
             )
 
-        elapsed_time, _ = await _run_vllm_async_requests(
+        return await _run_vllm_async_requests(
             llm,
             requests,
             n,
@@ -344,7 +359,6 @@ async def run_vllm_async(
             do_profile=do_profile,
             request_id_prefix="test",
         )
-        return elapsed_time
 
 
 async def _run_vllm_async_requests(
@@ -354,7 +368,7 @@ async def _run_vllm_async_requests(
     disable_detokenize: bool,
     do_profile: bool,
     request_id_prefix: str,
-) -> tuple[float, None]:
+) -> tuple[float, _TokenCounts]:
     from vllm import SamplingParams
 
     prompts: list[TextPrompt | TokensPrompt] = []
@@ -386,6 +400,7 @@ async def _run_vllm_async_requests(
         prompts.append(prompt)
         lora_requests.append(request.lora_request)
 
+    counts = _TokenCounts()
     generators = []
     start = time.perf_counter()
     if do_profile:
@@ -398,12 +413,12 @@ async def _run_vllm_async_requests(
         )
         generators.append(generator)
     all_gens = merge_async_iterators(*generators)
-    async for _i, _res in all_gens:
-        pass
+    async for _, result in all_gens:
+        counts.add(result)
     if do_profile:
         await llm.stop_profile()
     end = time.perf_counter()
-    return end - start, None
+    return end - start, counts
 
 
 def run_hf(
@@ -1048,11 +1063,11 @@ def main(args: argparse.Namespace):
         warmup_requests = get_requests(warmup_args, tokenizer)
 
     requests = get_requests(args, tokenizer)
-    is_multi_modal = any(request.multi_modal_data is not None for request in requests)
+    counts = None
     request_outputs: list[RequestOutput] | None = None
     if args.backend == "vllm":
         if args.async_engine:
-            elapsed_time = uvloop.run(
+            elapsed_time, counts = uvloop.run(
                 run_vllm_async(
                     requests,
                     args.n,
@@ -1101,45 +1116,25 @@ def main(args: argparse.Namespace):
     else:
         raise ValueError(f"Unknown backend: {args.backend}")
 
-    if request_outputs:
-        # Note: with the vllm and vllm-chat backends,
-        # we have request_outputs, which we use to count tokens.
-        total_prompt_tokens = 0
-        total_output_tokens = 0
-        for ro in request_outputs:
-            if not isinstance(ro, RequestOutput):
-                continue
-            total_prompt_tokens += (
-                len(ro.prompt_token_ids) if ro.prompt_token_ids else 0
-            )
-            total_output_tokens += sum(
-                len(o.token_ids)
-                for o in ro.outputs
-                if o is not None and o.token_ids is not None
-            )
-        total_num_tokens = total_prompt_tokens + total_output_tokens
-    else:
-        total_num_tokens = sum(r.prompt_len + r.expected_output_len for r in requests)
-        total_output_tokens = sum(r.expected_output_len for r in requests)
-        total_prompt_tokens = total_num_tokens - total_output_tokens
-
-    if is_multi_modal and args.backend != "vllm-chat":
-        print(
-            "\033[91mWARNING\033[0m: Multi-modal request with "
-            f"{args.backend} backend detected. The "
-            "following metrics are not accurate because image tokens are not"
-            " counted. See vllm-project/vllm/issues/9778 for details."
+    if request_outputs is not None:
+        counts = _TokenCounts()
+        for result in request_outputs:
+            counts.add(result)
+    if counts is None:
+        # The HF backend only returns the elapsed time.
+        counts = _TokenCounts(
+            prompt=sum(r.prompt_len for r in requests),
+            output=sum(r.expected_output_len for r in requests),
         )
-        # TODO(vllm-project/vllm/issues/9778): Count multi-modal token length.
-        # vllm-chat backend counts the image tokens now
+    total_num_tokens = counts.prompt + counts.output
 
     print(
         f"Throughput: {len(requests) / elapsed_time:.2f} requests/s, "
         f"{total_num_tokens / elapsed_time:.2f} total tokens/s, "
-        f"{total_output_tokens / elapsed_time:.2f} output tokens/s"
+        f"{counts.output / elapsed_time:.2f} output tokens/s"
     )
-    print(f"Total num prompt tokens:  {total_prompt_tokens}")
-    print(f"Total num output tokens:  {total_output_tokens}")
+    print(f"Total num prompt tokens:  {counts.prompt}")
+    print(f"Total num output tokens:  {counts.output}")
 
     # Output JSON results if specified
     if args.output_json:

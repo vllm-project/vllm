@@ -905,6 +905,8 @@ Using KV cache metrics for load pattern configuration:
 
 ### 📈 Offline Throughput Benchmark
 
+With the vLLM backends, including `--async-engine`, the benchmark counts each prompt once and all `--n` completions. Token counts come from the engine and exclude warmup requests.
+
 <details class="admonition abstract" markdown="1">
 <summary>Show more</summary>
 
