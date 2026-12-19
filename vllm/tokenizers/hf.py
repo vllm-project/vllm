@@ -4,8 +4,10 @@ import contextlib
 import copy
 import json
 import queue
+import re
+import types
 from pathlib import Path
-from typing import TypeAlias, TypeGuard, TypeVar
+from typing import Any, TypeAlias, TypeGuard, TypeVar
 
 from tokenizers import Encoding
 from transformers import (
@@ -105,10 +107,335 @@ def get_encoding_offsets(
     return list(spans)
 
 
+_PARALLEL_MIN_CHARS = 16384
+_PARALLEL_MAX_CHUNKS = 64
+_PARALLEL_MIN_CHUNK_CHARS = 4096
+
+_SAFE_PRE_TOKENIZER_TYPES = frozenset(
+    {"Split", "Digits", "Punctuation", "WhitespaceSplit"}
+)
+_SAFE_NORMALIZER_TYPES = frozenset({"NFC", "NFD", "NFKC", "NFKD"})
+_STANDARD_HF_ENCODE_METHODS = (
+    "encode",
+    "__call__",
+    "_encode_plus",
+    "_batch_encode_plus",
+    "_convert_encoding",
+    "_get_padding_truncation_strategies",
+    "set_truncation_and_padding",
+    "_switch_to_input_mode",
+    "prepare_for_model",
+)
+_PARALLEL_ENCODE_KWARGS = frozenset(
+    {
+        "text_pair",
+        "add_special_tokens",
+        "padding",
+        "truncation",
+        "max_length",
+        "stride",
+        "return_tensors",
+        "split_special_tokens",
+    }
+)
+
+
+class _CachedHFTokenizerMixin:
+    """Marker mixin for cached HF tokenizers."""
+
+
 class ThreadSafeHFTokenizerMixin:
     """Mixin class for thread-safe HF fast tokenizers."""
 
-    pass
+
+def _has_standard_hf_encode(tokenizer: TokenizerLike) -> TypeGuard[TokenizersBackend]:
+    # Never wrap an outer cache around a TokenizerPool: calls must go through
+    # the pool's borrow/return wrapper instead of touching self._tokenizer.
+    if not isinstance(tokenizer, TokenizersBackend) or isinstance(
+        tokenizer, ThreadSafeHFTokenizerMixin
+    ):
+        return False
+    cls = type(tokenizer)
+    while issubclass(cls, _CachedHFTokenizerMixin):
+        cls = cls.__bases__[0]
+    return all(
+        getattr(cls, name, None) is getattr(TokenizersBackend, name, None)
+        for name in _STANDARD_HF_ENCODE_METHODS
+    )
+
+
+def _read_component_state(
+    inner_rust: Any, attr: str
+) -> tuple[bool, str | bytes | None]:
+    if not hasattr(inner_rust, attr):
+        return False, None
+    comp = getattr(inner_rust, attr)
+    if comp is None:
+        return True, None
+    try:
+        state = comp.__getstate__()
+    except Exception:
+        return False, None
+    if not isinstance(state, (str, bytes)):
+        return False, None
+    return True, state
+
+
+def _parse_component_state(
+    state: str | bytes | None,
+) -> tuple[bool, dict[str, Any] | None]:
+    if state is None:
+        return True, None
+    try:
+        cfg = json.loads(state)
+    except Exception:
+        return False, None
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("type"), str):
+        return False, None
+    return True, cfg
+
+
+def _is_safe_pre_tokenizer(config: Any) -> bool:
+    if config is None:
+        return True
+    if not isinstance(config, dict):
+        return False
+    kind = config.get("type")
+    if kind == "ByteLevel":
+        return config.get("add_prefix_space") is False
+    if kind in _SAFE_PRE_TOKENIZER_TYPES:
+        return True
+    if kind == "Sequence":
+        children = config.get("pretokenizers")
+        return isinstance(children, list) and all(
+            _is_safe_pre_tokenizer(child) for child in children
+        )
+    return False
+
+
+def _is_safe_normalizer(config: Any) -> bool:
+    if config is None:
+        return True
+    if not isinstance(config, dict):
+        return False
+    kind = config.get("type")
+    if kind in _SAFE_NORMALIZER_TYPES:
+        return True
+    if kind == "Sequence":
+        children = config.get("normalizers")
+        return isinstance(children, list) and all(
+            _is_safe_normalizer(child) for child in children
+        )
+    return False
+
+
+def _post_processor_modes(config: Any) -> tuple[bool, bool]:
+    """Return `(safe_when_add_special_false, safe_when_add_special_true)`.
+
+    When `add_special_tokens=False`, Rust `TemplateProcessing` still executes
+    all `Sequence` items per chunk (only skipping `SpecialToken` items), so we
+    require exactly one `$A` sequence after removing special tokens.
+    """
+    if config is None:
+        return True, True
+    if not isinstance(config, dict):
+        return False, False
+    kind = config.get("type")
+    if kind == "ByteLevel":
+        return True, True
+    if kind == "TemplateProcessing":
+        single = config.get("single")
+        if not isinstance(single, list):
+            return False, False
+        seq_items: list[Any] = []
+        for item in single:
+            if not isinstance(item, dict) or len(item) != 1:
+                return False, False
+            if "Sequence" in item:
+                seq_items.append(item["Sequence"])
+            elif "SpecialToken" not in item:
+                return False, False
+        if seq_items != [{"id": "A", "type_id": 0}]:
+            return False, False
+        is_identity = len(single) == 1 and not config.get("special_tokens")
+        return True, is_identity
+    if kind == "Sequence":
+        children = config.get("processors")
+        if not isinstance(children, list):
+            return False, False
+        allow_false, allow_true = True, True
+        for child in children:
+            c_false, c_true = _post_processor_modes(child)
+            allow_false = allow_false and c_false
+            allow_true = allow_true and c_true
+        return allow_false, allow_true
+    return False, False
+
+
+def _inspect_parallel_states(
+    inner_rust: Any,
+    pre_state: str | bytes | None,
+    norm_state: str | bytes | None,
+    post_state: str | bytes | None,
+) -> tuple[bool, bool]:
+    """Return `(allow_add_special_false, allow_add_special_true)`."""
+    if not (
+        callable(getattr(inner_rust, "encode_batch_fast", None))
+        and callable(getattr(inner_rust, "get_added_tokens_decoder", None))
+    ):
+        return False, False
+
+    ok_pre, pre_cfg = _parse_component_state(pre_state)
+    ok_norm, norm_cfg = _parse_component_state(norm_state)
+    ok_post, post_cfg = _parse_component_state(post_state)
+    if not (ok_pre and ok_norm and ok_post):
+        return False, False
+
+    if not (_is_safe_pre_tokenizer(pre_cfg) and _is_safe_normalizer(norm_cfg)):
+        return False, False
+
+    allow_false, allow_true = _post_processor_modes(post_cfg)
+    if allow_true:
+        try:
+            allow_true = inner_rust.encode("", add_special_tokens=True).ids == []
+        except Exception:
+            allow_true = False
+    return allow_false, allow_true
+
+
+def _try_parallel_encode_ids(
+    tokenizer: Any,
+    text: str,
+    kwargs: dict[str, Any],
+) -> list[int] | None:
+    """Split long text on safe added-token boundaries and call `encode_batch_fast`."""
+    if len(text) < _PARALLEL_MIN_CHARS or not kwargs.keys() <= _PARALLEL_ENCODE_KWARGS:
+        return None
+    if any(name in tokenizer.__dict__ for name in _STANDARD_HF_ENCODE_METHODS):
+        return None
+    if (
+        kwargs.get("text_pair") is not None
+        or kwargs.get("return_tensors") is not None
+        or getattr(tokenizer, "split_special_tokens", False)
+    ):
+        return None
+    split_special = kwargs.get("split_special_tokens")
+    if split_special is not None and split_special is not False:
+        return None
+    if "padding" in kwargs and kwargs["padding"] is not False:
+        return None
+    if "stride" in kwargs and (
+        type(kwargs["stride"]) is not int or kwargs["stride"] != 0
+    ):
+        return None
+
+    add_special_tokens = kwargs.get("add_special_tokens", True)
+    if type(add_special_tokens) is not bool:
+        return None
+
+    truncation = kwargs.get("truncation", False)
+    max_length = kwargs.get("max_length")
+    if truncation is False or truncation is None:
+        if max_length is not None:
+            return None
+        do_truncate, trunc_side = False, None
+    elif truncation is True or truncation in ("longest_first", "only_first"):
+        if type(max_length) is not int or max_length <= 0:
+            return None
+        trunc_side = getattr(tokenizer, "truncation_side", None)
+        if trunc_side not in ("left", "right"):
+            return None
+        do_truncate = True
+    else:
+        return None
+
+    inner_rust = getattr(tokenizer, "_tokenizer", None)
+    if inner_rust is None:
+        return None
+    # A prior fallback call with `split_special_tokens=True` leaves the Rust
+    # `encode_special_tokens` bit set; fall back so HF re-synchronizes it.
+    if getattr(inner_rust, "encode_special_tokens", True) is not False:
+        return None
+
+    ok_pre, pre_state = _read_component_state(inner_rust, "pre_tokenizer")
+    ok_norm, norm_state = _read_component_state(inner_rust, "normalizer")
+    ok_post, post_state = _read_component_state(inner_rust, "post_processor")
+    if not (ok_pre and ok_norm and ok_post):
+        return None
+
+    if getattr(inner_rust, "padding", None) is not None:
+        no_padding = getattr(inner_rust, "no_padding", None)
+        if not callable(no_padding):
+            return None
+        no_padding()
+    if getattr(inner_rust, "truncation", None) is not None:
+        no_truncation = getattr(inner_rust, "no_truncation", None)
+        if not callable(no_truncation):
+            return None
+        no_truncation()
+
+    struct_key = (inner_rust, pre_state, norm_state, post_state)
+    struct_cache = getattr(tokenizer, "_parallel_struct_cache", None)
+    if struct_cache is None or struct_cache[0] != struct_key:
+        allow_false, allow_true = _inspect_parallel_states(
+            inner_rust, pre_state, norm_state, post_state
+        )
+        struct_cache = (struct_key, allow_false, allow_true)
+        tokenizer._parallel_struct_cache = struct_cache
+    _, allow_false, allow_true = struct_cache
+    if not (allow_true if add_special_tokens else allow_false):
+        return None
+
+    decoder = inner_rust.get_added_tokens_decoder()
+    if not decoder:
+        return None
+    sig = tuple(
+        (
+            tid,
+            at.content,
+            at.single_word,
+            at.lstrip,
+            at.rstrip,
+            at.normalized,
+            at.special,
+        )
+        for tid, at in sorted(decoder.items())
+    )
+    pat_cache = getattr(tokenizer, "_parallel_pat_cache", None)
+    if pat_cache is None or pat_cache[0] != sig:
+        if any(e[1] == "" or e[2] or e[3] or e[4] or e[5] for e in sig):
+            pat: re.Pattern[str] | None = None
+        else:
+            tokens = sorted({e[1] for e in sig}, key=len, reverse=True)
+            pat = re.compile("|".join(re.escape(tok) for tok in tokens))
+        pat_cache = (sig, pat)
+        tokenizer._parallel_pat_cache = pat_cache
+    pat = pat_cache[1]
+    if pat is None:
+        return None
+
+    target_chunks = min(
+        _PARALLEL_MAX_CHUNKS, max(8, len(text) // _PARALLEL_MIN_CHUNK_CHARS)
+    )
+    step_chars = max(_PARALLEL_MIN_CHUNK_CHARS, len(text) // target_chunks)
+    chunks: list[str] = []
+    start = 0
+    for match in pat.finditer(text):
+        pos = match.start()
+        if pos - start >= step_chars:
+            chunks.append(text[start:pos])
+            start = pos
+    if start < len(text):
+        chunks.append(text[start:])
+    if len(chunks) < 2:
+        return None
+
+    out: list[int] = []
+    for enc in inner_rust.encode_batch_fast(chunks, add_special_tokens=False):
+        out.extend(enc.ids)
+    if do_truncate and max_length is not None and len(out) > max_length:
+        out = out[-max_length:] if trunc_side == "left" else out[:max_length]
+    return out
 
 
 def _has_standard_hf_decode(tokenizer: TokenizerLike) -> TypeGuard[TokenizersBackend]:
@@ -273,6 +600,13 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
             with _borrow_from_pool() as tok:
                 return tok.encode(*args, **kwargs)
 
+        def _encode_input_ids_only(self, text, **kwargs):
+            with _borrow_from_pool() as tok:
+                fn = vars(type(tok)).get("_encode_input_ids_only")
+                if isinstance(fn, types.FunctionType):
+                    return fn(tok, text, **kwargs)
+                return tok(text, **kwargs)["input_ids"]
+
         def __call__(self, *args, **kwargs):
             with _borrow_from_pool() as tok:
                 return tok(*args, **kwargs)
@@ -315,7 +649,11 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         with contextlib.suppress(NotImplementedError):
             max_token_id = max(max_token_id, tokenizer.vocab_size - 1)
 
-    class CachedTokenizer(tokenizer.__class__):
+    enable_parallel = _has_standard_hf_encode(tokenizer) and not isinstance(
+        tokenizer, _CachedHFTokenizerMixin
+    )
+
+    class CachedTokenizer(tokenizer.__class__, _CachedHFTokenizerMixin):  # type: ignore[misc,valid-type]
         @property
         def all_special_ids(self) -> list[int]:
             return tokenizer_all_special_ids
@@ -344,6 +682,27 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
 
         def __reduce__(self):
             return get_cached_tokenizer, (tokenizer,)
+
+    if enable_parallel:
+
+        def _parallel_encode(self, *args: Any, **kwargs: Any):
+            if len(args) == 1 and isinstance(args[0], str) and "text" not in kwargs:
+                ids = _try_parallel_encode_ids(self, args[0], kwargs)
+                if ids is not None:
+                    return ids
+            return super(CachedTokenizer, self).encode(*args, **kwargs)
+
+        def _encode_input_ids_only(self, text: Any, **kwargs: Any) -> list[int]:
+            if isinstance(text, str):
+                ids = _try_parallel_encode_ids(self, text, kwargs)
+                if ids is not None:
+                    return ids
+            return self(text, **kwargs)["input_ids"]
+
+        CachedTokenizer.encode = _parallel_encode  # type: ignore[method-assign]
+        CachedTokenizer._encode_input_ids_only = (  # type: ignore[attr-defined]
+            _encode_input_ids_only
+        )
 
     CachedTokenizer.__name__ = f"Cached{tokenizer.__class__.__name__}"
 
