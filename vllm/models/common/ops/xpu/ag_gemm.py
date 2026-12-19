@@ -43,19 +43,26 @@ def _can_import_peer_memory() -> bool:
 
     try:
         pidfd = os.pidfd_open(os.getpid())
-    except (AttributeError, OSError):
-        return False
-    fd = ctypes.CDLL(None, use_errno=True).syscall(_SYS_PIDFD_GETFD, pidfd, pidfd, 0)
-    os.close(pidfd)
-    if fd < 0:
-        logger.warning_once(
-            "pidfd_getfd is unavailable (%s); disabling fused all-gather GEMMs "
-            "for sequence parallelism.",
-            os.strerror(ctypes.get_errno()),
+    except (AttributeError, OSError) as e:
+        reason = e.strerror or str(e) if isinstance(e, OSError) else str(e)
+    else:
+        fd = ctypes.CDLL(None, use_errno=True).syscall(
+            _SYS_PIDFD_GETFD, pidfd, pidfd, 0
         )
-        return False
-    os.close(fd)
-    return True
+        os.close(pidfd)
+        if fd >= 0:
+            os.close(fd)
+            return True
+        reason = os.strerror(ctypes.get_errno())
+
+    logger.warning_once(
+        "pidfd_getfd is unavailable (%s); falling back to unfused all-gather "
+        "GEMMs for sequence parallelism, which may degrade performance. "
+        "To enable the fused path in a container, start it with "
+        "--cap-add=SYS_PTRACE (or --security-opt seccomp=unconfined).",
+        reason,
+    )
+    return False
 
 
 @lru_cache
