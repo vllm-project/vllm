@@ -752,7 +752,8 @@ def test_async_eplb_apply_failure_fails_retry_on_every_engine(monkeypatch, tmp_p
         )
         assert all(failed), failed
         # The healthy rank's own recovery passed; the vote failed it.
-        assert "Recovery vote failed" in failed[1 - faulted_rank]["ft_error"], failed
+        status = failed[1 - faulted_rank]
+        assert status and "Recovery vote failed" in status["ft_error"], failed
         assert [_get_ft_status(s)["engines"][0]["status"] for s in engines] == [
             "unhealthy",
             "unhealthy",
