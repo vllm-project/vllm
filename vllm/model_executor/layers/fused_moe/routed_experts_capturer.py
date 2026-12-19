@@ -8,16 +8,19 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from functools import partial
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import torch
 
 from vllm.config import VllmConfig
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +91,8 @@ class RoutedExpertsCapturer:
           `set_capture_layers` before the first step, and covers the
           worst-case step (`max_num_batched_tokens` tokens).
         - Every routed layer overwrites the current step's token rows.
+        - Under PCP, layers write this PCP rank's padded rows and
+          `restore_pcp_rows` maps them to the global batch after the forward.
     """
 
     # Layer id -> row on the layer axis; `None` indexes rows by layer id.
@@ -123,6 +128,8 @@ class RoutedExpertsCapturer:
         self.restore_rows: Callable[[torch.Tensor, ForwardContext], torch.Tensor] = (
             self._restore_local_topk_ids
         )
+        self.pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
+        self.pcp_rank = get_pcp_group().rank_in_group if self.pcp_size > 1 else 0
 
     def set_capture_layers(self, layer_ids: list[int]) -> None:
         """Keep one row per bound layer visit, in layer-visit order."""
@@ -148,53 +155,84 @@ class RoutedExpertsCapturer:
                 f"layer count {self.device_buffer.shape[1]}"
             )
 
-        ctx = get_forward_context()
-        local_topk_ids = self.restore_rows(topk_ids, ctx)
+        local_topk_ids = self.restore_rows(topk_ids, get_forward_context())
         offset = dbo_current_ubatch_token_offset()
         self.device_buffer[offset : offset + len(local_topk_ids), slot] = local_topk_ids
+
+    def restore_pcp_rows(self, pcp_manager: PCPManager, write: bool) -> None:
+        """Map the step's PCP rank rows to global batch order, written to
+        `device_buffer` if `write`.
+
+        Every rank of the output PCP group calls this after the forward,
+        outside CUDA graphs. One all-gather covers every layer.
+        """
+        num_local_tokens = pcp_manager.num_gathered_tokens // self.pcp_size
+        gathered = get_pcp_group().all_gather(
+            self.device_buffer[:num_local_tokens], dim=0
+        )
+        if write:
+            rows = pcp_manager.restore_gathered(gathered)
+            self.device_buffer[: len(rows)] = rows
 
     def _restore_local_topk_ids(
         self, topk_ids: torch.Tensor, ctx: ForwardContext
     ) -> torch.Tensor:
-        """Restore this DP rank's token rows, trimming trailing SP padding.
+        """Restore this DP/PCP rank's token rows, trimming trailing SP padding.
 
-        Layout priority: cross-DP batch, local batch, gathered DP/TP shards,
-        then a local TP shard. Gathered rows are DP-major/TP-minor; preserve
-        this priority when layout sizes coincide. PCP is unsupported.
+        Layout priority: cross-DP(/PCP) batch, local batch, PCP-gathered batch,
+        gathered DP/PCP/TP shards, then a local TP shard. Gathered rows are
+        DP-major, PCP-middle, TP-minor; preserve this priority when layout sizes
+        coincide.
 
         Without DP metadata, use the pre-SP batch descriptor. Unknown counts
-        pass through; known counts must match a full, sharded or padded batch.
-        A full local batch avoids gathering, including zero/one-token batches
-        where only the publishing TP0 rank needs the real rows.
+        pass through when PCP is disabled; known counts must match a full,
+        sharded or padded batch. A full local batch avoids gathering, including
+        zero/one-token batches where only the publishing TP0 rank needs the
+        real rows.
         """
         n = topk_ids.shape[0]
+        pcp_size = self.pcp_size
+        pcp_rank = self.pcp_rank if pcp_size > 1 else 0
         dp_metadata = ctx.dp_metadata
         if dp_metadata is None:
             if ctx.batch_descriptor is None:
+                assert pcp_size == 1, (
+                    "RoutedExpertsCapturer: PCP capture requires "
+                    "batch_descriptor when dp_metadata is None"
+                )
                 return topk_ids
             num_local_tokens = ctx.batch_descriptor.num_tokens
         else:
             num_tokens_dp = dp_metadata.num_tokens_across_dp_cpu
             num_local_tokens = int(num_tokens_dp[self.dp_rank].item())
-            if n == int(num_tokens_dp.sum().item()):
-                end = int(num_tokens_dp[: self.dp_rank + 1].sum().item())
-                return topk_ids[end - num_local_tokens : end]
+            if n == pcp_size * int(num_tokens_dp.sum().item()):
+                dp_start = int(num_tokens_dp[: self.dp_rank].sum().item())
+                start = pcp_size * dp_start + pcp_rank * num_local_tokens
+                return topk_ids[start : start + num_local_tokens]
 
         if n == num_local_tokens:
             return topk_ids
 
+        if pcp_size > 1 and n == pcp_size * num_local_tokens:
+            start = pcp_rank * num_local_tokens
+            return topk_ids[start : start + num_local_tokens]
+
         if dp_metadata is not None:
             shard_sizes = dp_metadata.local_sizes
             if shard_sizes is not None and n == sum(shard_sizes):
-                num_dp_ranks = len(num_tokens_dp)
-                if len(shard_sizes) % num_dp_ranks != 0:
+                num_ranks = len(num_tokens_dp) * pcp_size
+                if len(shard_sizes) % num_ranks != 0:
+                    rank_label = (
+                        "DP/PCP rank count" if pcp_size > 1 else "DP rank count"
+                    )
                     raise ValueError(
                         "RoutedExpertsCapturer: gathered shard count "
-                        f"{len(shard_sizes)} is not divisible by DP rank count "
-                        f"{num_dp_ranks}"
+                        f"{len(shard_sizes)} is not divisible by {rank_label} "
+                        f"{num_ranks}"
                     )
-                shards_per_dp_rank = len(shard_sizes) // num_dp_ranks
-                first_shard = self.dp_rank * shards_per_dp_rank
+                shards_per_rank = len(shard_sizes) // num_ranks
+                rank = self.dp_rank * pcp_size + pcp_rank
+                first_shard = rank * shards_per_rank
                 start = sum(shard_sizes[:first_shard])
                 return topk_ids[start : start + num_local_tokens]
 
@@ -203,13 +241,14 @@ class RoutedExpertsCapturer:
             return get_tp_group().all_gather(topk_ids.contiguous(), dim=0)[
                 :num_local_tokens
             ]
-        if dp_metadata is None and n == shard_n * self.tp_size:
-            return topk_ids[:num_local_tokens]
+        if dp_metadata is None and n == shard_n * self.tp_size * pcp_size:
+            start = pcp_rank * shard_n * self.tp_size
+            return topk_ids[start : start + num_local_tokens]
 
         raise AssertionError(
             f"RoutedExpertsCapturer: unexpected topk_ids batch dim {n} "
-            f"(local_tokens={num_local_tokens}, "
-            f"dp_rank={self.dp_rank}, tp_size={self.tp_size})"
+            f"(local_tokens={num_local_tokens}, dp_rank={self.dp_rank}, "
+            f"pcp_size={pcp_size}, tp_size={self.tp_size})"
         )
 
     def snapshot_routing_data(self, num_tokens: int) -> torch.Tensor:
@@ -224,8 +263,13 @@ class RoutedExpertsSink:
     def __init__(
         self, moe_config: FusedMoEConfig, capture_fn: Callable[[torch.Tensor], None]
     ) -> None:
-        # Sized for per-rank batches gathered across the DP or EP group.
-        group_size = moe_config.ep_size if moe_config.use_ep else moe_config.dp_size
+        # Sized for per-rank batches gathered across the EP group, or else
+        # across the DP and PCP ranks.
+        group_size = (
+            moe_config.ep_size
+            if moe_config.use_ep
+            else moe_config.dp_size * moe_config.pcp_size
+        )
         self.buffer = torch.empty(
             (moe_config.max_num_tokens * group_size, moe_config.experts_per_token),
             dtype=torch.int16,
@@ -252,6 +296,11 @@ def bind_routed_experts_capturer(
         if not isinstance(module, (MoERunner, RoutedExpertsCaptureSource)):
             continue
         if not restorer_bound and isinstance(module, RoutedExpertsRowRestorer):
+            if capturer.pcp_size > 1:
+                raise ValueError(
+                    "Routed-experts row restorers do not support prefill "
+                    "context parallelism."
+                )
             capturer.restore_rows = module.restore_routed_experts_rows
             restorer_bound = True
         if isinstance(module, RoutedExpertsCaptureSource):

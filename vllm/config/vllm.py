@@ -1462,15 +1462,19 @@ class VllmConfig:
                 "--enable-return-routed-experts is incompatible with "
                 "pipeline parallelism (PP > 1)."
             )
-        # DCP shards only the KV cache: every DCP rank routes the full batch, and
-        # rows are keyed by logical token position and DCP-scaled block hashes.
-        # PCP shards the tokens themselves, which capture cannot restore.
         if self.parallel_config.prefill_context_parallel_size > 1:
-            raise ValueError(
-                "AuxOutput Connector is incompatible with "
-                "prefill context parallelism (PCP > 1): auxiliary capture "
-                "does not gather PCP-sharded token rows."
-            )
+            if self.aux_output_config.aux_fields:
+                raise ValueError(
+                    "AuxOutput Connector is incompatible with "
+                    "prefill context parallelism (PCP > 1): auxiliary field "
+                    "capture does not gather PCP-sharded token rows."
+                )
+            if self.parallel_config.distributed_executor_backend == "external_launcher":
+                raise ValueError(
+                    "--enable-return-routed-experts is incompatible with "
+                    "external_launcher and prefill context parallelism "
+                    "(PCP > 1)."
+                )
 
     def _verify_direct_reload_compat(self) -> None:
         """Reject configurations that direct weight reload cannot support."""

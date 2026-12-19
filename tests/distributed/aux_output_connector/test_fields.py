@@ -224,6 +224,10 @@ def test_worker_tp_collective_and_non_owning_rank_isolation(monkeypatch):
         lambda: SimpleNamespace(is_first_rank=False),
     )
     monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
         "vllm.distributed.aux_output_connector.worker.get_pp_group",
         lambda: SimpleNamespace(is_last_rank=True),
     )
@@ -311,6 +315,10 @@ def test_worker_standalone_hidden_states_end_to_end_and_cp_read(monkeypatch):
     )
     monkeypatch.setattr(
         "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
         lambda: SimpleNamespace(is_first_rank=True),
     )
     monkeypatch.setattr(
@@ -431,6 +439,10 @@ def test_worker_topk_logprobs_end_to_end(monkeypatch):
         lambda: SimpleNamespace(is_first_rank=True),
     )
     monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
         "vllm.distributed.aux_output_connector.worker.get_pp_group",
         lambda: SimpleNamespace(is_last_rank=True),
     )
@@ -530,6 +542,10 @@ def test_worker_topk_logprobs_end_to_end(monkeypatch):
 def test_non_owning_pp_rank_skips_field_binding_and_writer(monkeypatch):
     monkeypatch.setattr(
         "vllm.distributed.aux_output_connector.worker.get_tp_group",
+        lambda: SimpleNamespace(is_first_rank=True),
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.aux_output_connector.worker.get_pcp_group",
         lambda: SimpleNamespace(is_first_rank=True),
     )
     monkeypatch.setattr(
