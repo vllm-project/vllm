@@ -291,6 +291,35 @@ def test_decorated_op_traces_without_graph_break(
 # ---------------------------------------------------------------------------
 
 
+def test_replay_polls_until_ready_once_without_skipping_segments():
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    capture = BreakableCUDAGraphCapture()
+    seen = []
+    capture.segments.extend(lambda i=i: seen.append(i) for i in range(9))
+
+    with capture.on_ready_during_replay(
+        lambda: 2 in seen, lambda: seen.append("ready")
+    ):
+        capture.replay()
+        capture.replay()
+    assert seen == [0, 1, 2, 3, "ready", *range(4, 9), *range(9)]
+
+
+def test_unfinished_replay_does_not_notify_the_next_batch():
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    capture = BreakableCUDAGraphCapture()
+    seen = []
+    capture.segments.append(lambda: seen.append("segment"))
+    with capture.on_ready_during_replay(
+        lambda: bool(seen), lambda: seen.append("stale")
+    ):
+        capture.replay()
+    capture.replay()
+    assert seen == ["segment", "segment"]
+
+
 def test_current_is_none_when_inactive():
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
 

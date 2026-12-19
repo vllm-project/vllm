@@ -463,6 +463,45 @@ def test_engine_core_concurrent_batches():
         expected_num_tokens[request_id] += 1
 
 
+def test_cc_prefill_pair_requires_independent_complete_prompts():
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.engine.cc_prefill import is_independent_prefill_pair
+
+    def prompt(rid: str):
+        step = SchedulerOutput.make_empty()
+        step.scheduled_new_reqs.append(
+            NewRequestData(
+                req_id=rid,
+                prompt_token_ids=[1, 2],
+                mm_features=[],
+                sampling_params=None,
+                pooling_params=None,
+                packed_block_ids=(),
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=[1, 2],
+            )
+        )
+        step.num_scheduled_tokens[rid] = step.total_num_scheduled_tokens = 2
+        return step
+
+    a, b = prompt("a"), prompt("b")
+    assert is_independent_prefill_pair(a, b)
+    assert not is_independent_prefill_pair(a, prompt("a"))
+    assert not is_independent_prefill_pair(a, SchedulerOutput.make_empty())
+
+    # The same single token can be a decode or the tail of a chunked prompt.
+    b.scheduled_cached_reqs.req_ids.append("a")
+    b.scheduled_cached_reqs.num_output_tokens.append(1)
+    b.num_scheduled_tokens["a"] = 1
+    b.total_num_scheduled_tokens += 1
+    assert is_independent_prefill_pair(a, b)
+    b.scheduled_cached_reqs.num_output_tokens[0] = 0
+    assert not is_independent_prefill_pair(a, b)
+    a.num_scheduled_tokens["a"] = a.total_num_scheduled_tokens = 1
+    assert not is_independent_prefill_pair(a, prompt("b"))
+
+
 def _mock_batch_queue_core() -> MagicMock:
     """A mock EngineCore for step_with_batch_queue, without PP admission."""
     core = MagicMock()
@@ -470,6 +509,8 @@ def _mock_batch_queue_core() -> MagicMock:
     core.batch_queue_size = 2
     core.deferred_step = None
     core._pp_admission = False
+    core._on_prefill_ready = None
+    core._finish_oldest_batch = partial(EngineCore._finish_oldest_batch, core)
     core._wait_for_new_request = partial(EngineCore._wait_for_new_request, core)
     return core
 
