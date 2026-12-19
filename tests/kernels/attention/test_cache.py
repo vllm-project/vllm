@@ -785,6 +785,173 @@ def test_reshape_and_cache_flash_unaligned_rows(
     )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_empty_and_non_pow2_block_size(
+    kv_cache_factory_flashinfer,
+    kv_cache_dtype: str,
+    kv_cache_layout: str,
+) -> None:
+    """Verify empty batches do not trigger invalid-grid launches and
+    non-power-of-2 block sizes match the reference implementation."""
+    device = CUDA_DEVICES[0]
+    dtype = torch.bfloat16
+    num_heads, head_size, block_size, num_blocks = 4, 128, 12, 16
+
+    key_caches, value_caches = kv_cache_factory_flashinfer(
+        num_blocks,
+        block_size,
+        1,
+        num_heads,
+        head_size,
+        kv_cache_dtype,
+        dtype,
+        device=device,
+        cache_layout=kv_cache_layout,
+    )
+    key_cache, value_cache = key_caches[0], value_caches[0]
+    empty_k = torch.empty((0, num_heads, head_size), dtype=dtype, device=device)
+    empty_v = torch.empty((0, num_heads, head_size), dtype=dtype, device=device)
+    empty_slots = torch.empty((0,), dtype=torch.long, device=device)
+    scale = torch.ones((1,), dtype=torch.float32, device=device)
+    ops.reshape_and_cache_flash(
+        empty_k,
+        empty_v,
+        key_cache,
+        value_cache,
+        empty_slots,
+        kv_cache_dtype,
+        scale,
+        scale,
+    )
+    torch.accelerator.synchronize()
+
+    test_reshape_and_cache_flash(
+        kv_cache_factory_flashinfer,
+        num_tokens=36,
+        num_heads=num_heads,
+        head_size=head_size,
+        block_size=block_size,
+        num_blocks=num_blocks,
+        dtype=dtype,
+        seed=0,
+        device=device,
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_layout=kv_cache_layout,
+        kv_scale_type="attn_head",
+        implementation="cuda",
+    )
+
+
+@pytest.mark.parametrize("kv_cache_layout", CACHE_LAYOUTS)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@torch.inference_mode()
+def test_reshape_and_cache_flash_fp8_scales(
+    kv_cache_factory_flashinfer,
+    kv_cache_layout: str,
+    dtype: torch.dtype,
+) -> None:
+    """Verify FP8 elementwise accuracy (<= 1 FP8 code vs division reference)
+    with non-trivial per-tensor/per-head scales, exact zeros, and subnormal
+    extreme scales where 1.0f / scale overflows to inf."""
+    device = CUDA_DEVICES[0]
+    num_tokens, num_heads, head_size, block_size, num_blocks = 16, 4, 128, 16, 4
+    fp8_dtype = current_platform.fp8_dtype()
+    fp8_max = torch.finfo(fp8_dtype).max
+
+    torch.manual_seed(0)
+    slots = torch.arange(num_tokens, dtype=torch.long, device=device)
+
+    for k_scales, v_scales in [
+        ([0.1], [3.0]),
+        ([0.05, 0.1, 0.7, 3.0], [3.0, 0.7, 0.1, 0.05]),
+    ]:
+        key = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device=device)
+        value = torch.randn(
+            num_tokens, num_heads, head_size, dtype=dtype, device=device
+        )
+        key[0].zero_()
+        value[0].zero_()
+        k_scale = torch.tensor(k_scales, dtype=torch.float32, device=device)
+        v_scale = torch.tensor(v_scales, dtype=torch.float32, device=device)
+
+        key_caches, value_caches = kv_cache_factory_flashinfer(
+            num_blocks,
+            block_size,
+            1,
+            num_heads,
+            head_size,
+            "fp8",
+            dtype,
+            device=device,
+            cache_layout=kv_cache_layout,
+        )
+        key_cache, value_cache = key_caches[0], value_caches[0]
+        ops.reshape_and_cache_flash(
+            key,
+            value,
+            key_cache,
+            value_cache,
+            slots,
+            "fp8",
+            k_scale,
+            v_scale,
+        )
+
+        for src, cache, scale in (
+            (key, key_cache, k_scale),
+            (value, value_cache, v_scale),
+        ):
+            actual = cache[0, :num_tokens].view(torch.uint8)
+            s_view = scale.view(1, -1, 1)
+            ref = (
+                (src.float() / s_view)
+                .clamp(-fp8_max, fp8_max)
+                .to(fp8_dtype)
+                .view(torch.uint8)
+            )
+            # Signed-magnitude FP8 code distance <= 1 ULP, exact zero preserved.
+            diff = (actual.to(torch.int16) - ref.to(torch.int16)).abs()
+            assert int(diff.max().item()) <= 1
+            assert torch.equal(actual[0], torch.zeros_like(actual[0]))
+
+    # Subnormal scale (< 1 / FLT_MAX): 1.0f / scale overflows to inf;
+    # fallback must keep 0 / scale == 0 (no NaN) and tiny nonzeros accurate.
+    if dtype == torch.float32:
+        tiny_scale = torch.tensor([1e-39], dtype=torch.float32, device=device)
+        k_tiny = torch.zeros(
+            num_tokens, num_heads, head_size, dtype=torch.float32, device=device
+        )
+        k_tiny[:, :, 1] = 1e-42
+        v_tiny = k_tiny.clone()
+        key_caches, value_caches = kv_cache_factory_flashinfer(
+            num_blocks,
+            block_size,
+            1,
+            num_heads,
+            head_size,
+            "fp8",
+            torch.float32,
+            device=device,
+            cache_layout=kv_cache_layout,
+        )
+        ops.reshape_and_cache_flash(
+            k_tiny,
+            v_tiny,
+            key_caches[0],
+            value_caches[0],
+            slots,
+            "fp8",
+            tiny_scale,
+            tiny_scale,
+        )
+        actual = key_caches[0][0, :num_tokens]
+        ref = (k_tiny / tiny_scale.view(1, 1, 1)).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+        assert not torch.isnan(actual.view(fp8_dtype).float()).any()
+        assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
+
+
 @pytest.mark.parametrize("direction", COPYING_DIRECTION)
 @pytest.mark.parametrize("num_mappings", NUM_MAPPINGS)
 @pytest.mark.parametrize("num_heads", NUM_HEADS)
