@@ -25,8 +25,13 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.quantization.online.lm_head import _SOURCES
 from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.utils.torch_utils import canonicalize_singleton_dim_strides
 from vllm.v1.attention.backends.flash_attn import (
@@ -48,6 +53,7 @@ from .ops.dspark import (
     silu_and_mul,
 )
 from .ops.linear import linear
+from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 
 
 class _RMSNorm(nn.Module):
@@ -382,6 +388,12 @@ class Inkling2MarkovHead(nn.Module):
         weight = self.rnn_proj.weight[:, : 2 * self.markov_rank]
         raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
         state, latent = markov_gate(raw, state)
+        if latent.shape[0] <= 4 and use_sm12x_bf16_ll_gemm(
+            latent, self.fold_weight, self.fold_bias
+        ):
+            return state, sm12x_bf16_ll_gemm(
+                latent, self.fold_weight, self.fold_bias
+            )
         return state, torch.addmm(self.fold_bias, latent, self.fold_weight.T)
 
 
@@ -482,12 +494,19 @@ class Inkling2DSparkModel(nn.Module):
         )
         self.lm_head: nn.Module | None = None
 
+    def _source_lm_head(self) -> nn.Module:
+        assert self.lm_head is not None
+        if self.lm_head in _SOURCES:
+            return _SOURCES[self.lm_head][0]
+        return self.lm_head
+
     @torch.no_grad()
     def attach_target(self, target_model: nn.Module) -> None:
         """Finish sharing the target's normalized embeddings and LM head (its
         `embed_tokens` and `lm_head` are aliased by `load_dspark_model`)
         and derive the weights that depend on them."""
-        assert self.lm_head is not None and self.lm_head.weight.dtype == torch.bfloat16
+        source_head = self._source_lm_head()
+        assert source_head.weight.dtype == torch.bfloat16
         self.model.embed_norm = target_model.model.embed_norm
         head = self.model.markov_head
         head.rnn_bias = torch.empty_like(head.rnn_proj.bias, dtype=torch.float32)
@@ -498,10 +517,10 @@ class Inkling2DSparkModel(nn.Module):
         """Re-derive, in place, the weights computed from the target's LM head
         and the draft's own weights; called again after the target's weights
         are replaced (reload, RL weight transfer)."""
-        assert self.lm_head is not None
+        source_head = self._source_lm_head()
         head = self.model.markov_head
         assert head.rnn_bias is not None
-        head.fold(self.lm_head.weight)
+        head.fold(source_head.weight)
         head.rnn_bias.copy_(head.rnn_proj.bias)
         self.model.fuse_alpha.copy_(
             torch.softmax(self.model.fuse_weight.float(), dim=-1)
@@ -542,8 +561,13 @@ class Inkling2DSparkModel(nn.Module):
         return self.model(input_ids, positions)
 
     def compute_base_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """TP-local bf16 base logits (bf16 GEMM, as the reference)."""
+        """TP-local bf16 base logits (bf16 GEMM, or quantized draft lm_head copy)."""
         assert self.lm_head is not None
+        quant_method = getattr(self.lm_head, "quant_method", None)
+        if quant_method is not None and not isinstance(
+            quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+        ):
+            return quant_method.apply(self.lm_head, hidden_states)
         return linear(hidden_states, self.lm_head.weight)
 
     def markov_step(

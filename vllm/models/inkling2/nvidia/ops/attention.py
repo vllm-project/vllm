@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from packaging import version
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
@@ -400,12 +401,31 @@ def plan_decode_attention(
     """
     if max_query_len > _VERIFY_BLOCK_M // (num_heads // num_kv_heads):
         return 0
+    if envs.VLLM_BATCH_INVARIANT:
+        return 1
     work = num_reqs * num_kv_heads
     num_sms = num_compute_units()
     if is_local:
         if work <= (16 if max_query_len <= 2 else 8):
             return triton.cdiv(rel_extent - 1, _FA4_BLOCK_N) + 1
-        return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
+        return (
+            5
+            if work <= 16
+            else 4
+            if work <= 32
+            else 3
+            if work <= 64
+            else 2
+            if work <= 128
+            else 1
+        )
+    if current_platform.is_device_capability_family(120) and num_sms == 188:
+        # 2-CTA/SM (376 CTAs/wave) full-attention wave alignment on 188-SM
+        # RTX PRO 6000 (keeps c=8 work==64 at stock 17 splits).
+        if work <= 8:
+            return 32
+        if work == 128:
+            return 11
     return max(num_sms // work, min(num_sms // 8, 6 * num_sms // work))
 
 
