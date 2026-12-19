@@ -18,14 +18,20 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    CompletedTransfer,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
     OffloadingWorker,
+    ReqContext,
+    StepEndContext,
+    StoreTrigger,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
 )
+from vllm.v1.kv_offload.cpu import shared_offload_region
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -35,6 +41,9 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
+from vllm.v1.kv_offload.tiering.p2p import manager as p2p_manager
+from vllm.v1.kv_offload.tiering.p2p.data import nixl
+from vllm.v1.kv_offload.tiering.p2p.manager import P2PSecondaryTierManager
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 
@@ -363,6 +372,72 @@ def test_tiering_spec_passes_the_cpu_facts_to_the_primary_tier():
             # 32 tokens for each chunk, over a request of 32 chunks.
             "cpu_kv_cache_size_tokens": spec.num_chunks * 32,
         }
+    finally:
+        manager.shutdown()
+
+
+class CustomP2PTier(P2PSecondaryTierManager):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("secondary_tiers", "expected_scope"),
+    [
+        pytest.param([], "instance", id="cpu-only"),
+        pytest.param([{"type": "example"}], "instance", id="non-p2p"),
+        pytest.param([{"type": "p2p", "host": "127.0.0.1", "port": 0}], None, id="p2p"),
+        pytest.param(
+            [
+                {"type": "example"},
+                {
+                    "type": CustomP2PTier.__name__,
+                    "module_path": __name__,
+                    "host": "127.0.0.1",
+                    "port": 0,
+                },
+            ],
+            None,
+            id="p2p-subclass-via-module-path",
+        ),
+    ],
+)
+def test_primary_cpu_event_scope_with_secondary_tiers(
+    tmp_path, monkeypatch, secondary_tiers, expected_scope
+):
+    monkeypatch.setattr(shared_offload_region, "SHM_PATH", str(tmp_path))
+    monkeypatch.setattr(nixl, "_NixlAgent", None)
+    monkeypatch.setattr(
+        p2p_manager,
+        "NixlTransport",
+        lambda *args, **kwargs: MagicMock(
+            block_len=SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        ),
+    )
+    config = make_offloading_config(
+        cpu_bytes_to_use=SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        extra_config={"secondary_tiers": secondary_tiers, "tier_poll_interval_s": 0},
+    )
+    spec = TieringOffloadingSpec(replace(config, enable_kv_cache_events=True))
+    monkeypatch.setattr(type(spec), "_scheduler_maps_region", property(lambda _: False))
+    manager = spec.get_manager(None)
+    context = ReqContext(req_id="scope")
+    first = make_offload_key(b"first", 0)
+    second = make_offload_key(b"second", 0)
+    trigger = StoreTrigger.ON_COMPUTE
+    try:
+        events = []
+        with manager.lock:
+            manager.on_new_request(context)
+            for key in (first, second):
+                prepared = manager.prepare_store([key], context, trigger=trigger)
+                assert prepared is not None and prepared.keys_to_store == [key]
+                transfer = CompletedTransfer([key], context, trigger)
+                events.extend(manager.on_step_end(StepEndContext([transfer])).events)
+        assert [(e.keys, e.removed, e.sharing_scope) for e in events] == [
+            ([first], False, expected_scope),
+            ([first], True, expected_scope),
+            ([second], False, expected_scope),
+        ]
     finally:
         manager.shutdown()
 

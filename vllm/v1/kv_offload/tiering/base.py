@@ -297,6 +297,9 @@ class SecondaryTierManager(ABC):
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False
 
+    # Whether peers can fetch chunks directly from this tier's primary cache.
+    serves_primary_tier_to_peers: ClassVar[bool] = False
+
     def start_background_init(self) -> None:
         """Start deferred registration after all CPU workers finish pinning."""
         return

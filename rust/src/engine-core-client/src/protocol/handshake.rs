@@ -36,6 +36,8 @@ pub struct KvEventsConfig {
     pub hwm: u32,
     pub max_queue_size: u32,
     pub topic: String,
+    #[serde(default, skip_serializing_if = "crate::protocol::is_false")]
+    pub enable_kv_event_metadata: bool,
     /// The private events address this frontend asked the engine to bind, as
     /// bound.
     #[serde(default, rename = "_frontend_endpoint")]

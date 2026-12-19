@@ -11,6 +11,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
+    Literal,
     NamedTuple,
     NewType,
     Protocol,
@@ -48,6 +49,9 @@ def get_offload_block_hash(key: OffloadKey) -> bytes:
 def get_offload_group_idx(key: OffloadKey) -> int:
     """Extract the group index from an `OffloadKey`."""
     return int.from_bytes(key[-4:], "big", signed=False)
+
+
+SharingScope = Literal["instance", "shared"]
 
 
 class Medium(Enum):
@@ -244,6 +248,7 @@ class OffloadingEvent:
     # A key without a recorded position has None.
     req_id: str | None = None
     positions: list[int | None] | None = field(default=None, repr=False)
+    sharing_scope: SharingScope | None = None
 
 
 @dataclass(frozen=True, slots=True)

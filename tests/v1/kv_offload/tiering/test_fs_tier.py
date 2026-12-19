@@ -27,6 +27,7 @@ from tests.v1.kv_offload.tiering.conftest import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     Locality,
     LookupResult,
     Medium,
@@ -35,6 +36,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -1477,6 +1479,169 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     finally:
         for tier in tiers:
             tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    "scope_config",
+    [
+        {},
+        {"sharing_scope": "instance"},
+        {"sharing_scope": "shared"},
+    ],
+)
+def test_fs_factory_scope_reaches_successful_store(tmp_path, scope_config):
+    from tests.v1.kv_offload.conftest import make_offloading_config
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    spec = CPUOffloadingSpec(
+        replace(make_offloading_config(), enable_kv_cache_events=True)
+    )
+    tensor = _page_aligned_zero_tensor(2, mmap.PAGESIZE)
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {
+            "type": "fs",
+            "root_dir": str(tmp_path),
+            "locality": "LOCAL",
+            "enable_kv_events": True,
+            **scope_config,
+        },
+        _parent_ctx(memoryview(tensor.numpy())),
+        spec,
+    )
+    try:
+        tier.submit_store(make_job(1, [key(1)], [0]))
+        results = drain(tier)
+        assert len(results) == 1 and results[0].success
+        events = list(tier.take_events())
+        [event] = events
+        assert event.sharing_scope == scope_config.get("sharing_scope")
+        assert event.locality is Locality.LOCAL
+        assert event.medium is Medium.STORAGE
+        assert event.keys == [key(1)]
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("scope", ["local", "", "SHARED", True, 1, [], {}])
+def test_fs_factory_rejects_invalid_scope_before_io(tmp_path, scope):
+    from tests.v1.kv_offload.conftest import make_offloading_config
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    root = tmp_path / "uncreated"
+    with pytest.raises(ValueError, match="sharing_scope"):
+        SecondaryTierFactory.create_secondary_tier(
+            {"type": "fs", "root_dir": str(root), "sharing_scope": scope},
+            _parent_ctx(memoryview(np.zeros((1, mmap.PAGESIZE), dtype=np.uint8))),
+            CPUOffloadingSpec(make_offloading_config()),
+        )
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("tier_type", ["fs", "obj"])
+@pytest.mark.parametrize("self_describing", [False, True])
+def test_private_cpu_and_shared_tier_keep_scope_through_translation(
+    tmp_path, manager_lock, tier_type, self_describing
+):
+    """A real cascade preserves each resource's scope in one logical drain."""
+    from tests.v1.kv_connector.unit.offloading_connector.test_events import (
+        _group_config,
+    )
+    from tests.v1.kv_offload.conftest import make_offloading_config
+    from tests.v1.kv_offload.tiering.test_obj_tier import _make_tier
+    from vllm import SamplingParams
+    from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+        OffloadingEventsTracker,
+    )
+    from vllm.v1.core.kv_cache_utils import BlockHash
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+    from vllm.v1.kv_offload.tiering.manager import (
+        CPUPrimaryTierOffloadingManager,
+        TieringOffloadingManager,
+    )
+    from vllm.v1.request import Request
+
+    region = SharedOffloadRegion(
+        "scope-cascade",
+        2,
+        0,
+        mmap.PAGESIZE,
+        mmap.PAGESIZE,
+        mmap_path=str(tmp_path / "scope.mmap"),
+    )
+    primary = CPUPrimaryTierOffloadingManager(2, region, enable_events=True)
+    spec = CPUOffloadingSpec(
+        replace(make_offloading_config(), enable_kv_cache_events=True)
+    )
+    view = primary.get_kv_memoryview()
+    if tier_type == "fs":
+        tier = SecondaryTierFactory.create_secondary_tier(
+            {
+                "type": "fs",
+                "root_dir": str(tmp_path / "fs"),
+                "enable_kv_events": True,
+                "locality": "LOCAL",
+                "sharing_scope": "shared",
+            },
+            _parent_ctx(view, manager_lock),
+            spec,
+        )
+    else:
+        tier, _ = _make_tier(
+            offloading_spec=spec,
+            primary_kv_view=view,
+            lock=manager_lock,
+            enable_kv_events=True,
+            locality="LOCAL",
+            sharing_scope="shared",
+        )
+    manager = TieringOffloadingManager(manager_lock, primary, [tier])
+    hashes = [BlockHash(b"a"), BlockHash(b"b")]
+    request = Request(
+        request_id="scope",
+        prompt_token_ids=list(range(8)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hashes=hashes,
+    )
+    offload_key = make_offload_key(hashes[-1], 0)
+    context = ReqContext(req_id="scope", _offload_key_positions={offload_key: 8})
+    tracker = OffloadingEventsTracker(OffloadingKVEventsConfig(True, self_describing))
+    tracker.on_new_request(request, (_group_config(blocks_per_chunk=2),))
+    try:
+        trigger = StoreTrigger.ON_COMPUTE
+        with manager.lock:
+            manager.on_new_request(context)
+            prepared = manager.prepare_store([offload_key], context, trigger=trigger)
+            assert prepared is not None
+            transfer = CompletedTransfer([offload_key], context, trigger)
+            result = manager.on_step_end(StepEndContext([transfer]))
+        events: list[KVCacheEvent] = list(tracker.take_events(result.events))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with manager.lock:
+                manager.on_schedule_end(ScheduleEndContext([], (), ()))
+                result = manager.on_step_end(StepEndContext())
+            events.extend(tracker.take_events(result.events))
+            if any(event.medium == "STORAGE" for event in events):
+                break
+            threading.Event().wait(0.001)
+        assert [(event.medium, event.sharing_scope) for event in events] == [
+            ("CPU", "instance"),
+            ("STORAGE", "shared"),
+        ]
+        assert events[1].locality == "LOCAL"
+        assert events[1].ownership is None
+        assert events[0].block_hashes == events[1].block_hashes
+        assert len(events[0].block_hashes) == (2 if self_describing else 1)
+        assert (
+            events[0].token_ids
+            == events[1].token_ids
+            == (list(range(8)) if self_describing else [])
+        )
+    finally:
+        manager.shutdown()
 
 
 def test_direct_head_sharded_fs_misses_across_tp_sizes(tmp_path):

@@ -197,6 +197,29 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
 
+## KV event metadata
+
+[KV event metadata](kv_event_metadata.md) is disabled by default. To publish
+logical source and resource sharing scope, add this argument to an offloading
+launch command:
+
+```bash
+--kv-events-config '{"enable_kv_cache_events":true,"enable_kv_event_metadata":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
+```
+
+The native primary CPU cache declares `instance` scope when there is no `p2p`
+secondary tier. With a `p2p` tier, peers can fetch chunks from that cache, so its
+scope is omitted. The `CPU` medium describes where the chunks are stored.
+With metadata enabled, a standalone connector uses `source_id: "connector/0"`
+and its configured connector name.
+
+`self_describing_kv_events` independently controls complete versus hash-only
+placeholder payloads. Disabling metadata omits `source` and `sharing_scope` from
+both forms and from existing remove events, without changing their hashes,
+tokens, group, locality, ownership, or session fields. Metadata does not repair
+chunk matching or change the removal contract and reference-counting rules
+above.
+
 ## Canonical Layout
 
 By default, each worker copies its own GPU page to the CPU tier unchanged, so an offloaded block is stored in whatever form that worker happens to hold it.
@@ -373,6 +396,48 @@ Secondary tiers, such as `fs` and `obj`, accept an optional `access_mode` field 
 
 A block held only by a secondary tier is promoted to the CPU tier when a request commits to loading it, not when it is looked up, so a request the scheduler skips moves nothing. A request commits all of its blocks or none: if the CPU tier cannot take every promotion the request needs, nothing is promoted and the request recomputes. A peer's P2P lookup promotes such a block through the same claim that pins resident blocks.
 
+### Declaring filesystem and object-store sharing
+
+Both `fs` and `obj` tiers accept an optional `sharing_scope` property. Set it to
+`instance` for a private resource or `shared` for a resource shared across
+instances. Omission or JSON `null` means unknown. Empty strings, other strings
+(including uppercase variants), and non-string values are rejected at tier
+initialization, even when metadata publication is disabled. vLLM does not infer
+scope from a directory or bucket.
+
+For example, these entries in `secondary_tiers` describe a private filesystem
+tier and a shared object-store tier:
+
+```json
+[
+  {
+    "type": "fs",
+    "root_dir": "/mnt/private-kv-cache",
+    "enable_kv_events": true,
+    "locality": "LOCAL",
+    "sharing_scope": "instance"
+  },
+  {
+    "type": "obj",
+    "store_config": {"bucket": "kv", "endpoint_override": "s3.example:9000"},
+    "enable_kv_events": true,
+    "locality": "REMOTE",
+    "sharing_scope": "shared"
+  }
+]
+```
+
+Either tier accepts either scope; a shared filesystem can also have
+`locality: "LOCAL"`. Locality is relative to the publisher, `ownership` is the
+tier identifier, and scope describes resource sharing. None of these fields is
+a storage-domain ID or permission grant.
+
+Each tier's `enable_kv_events` and global `enable_kv_cache_events` must both be
+true to generate its events. A valid scope declaration does not enable metadata:
+only global `enable_kv_event_metadata: true` publishes it. Default/false mode
+still publishes eligible events with both new fields omitted. Tier resource
+validation and internal scope propagation apply in both modes.
+
 ### Threading model
 
 Tier methods run in the scheduler process, under the tiering manager's lock, so they are never entered concurrently. They are not always called from the same thread, though.
@@ -399,6 +464,7 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `sharing_scope` | no | unspecified | `instance`, `shared`, or `null`. A resource declaration; published only with global `enable_kv_event_metadata: true`. |
 
 Each thread group prefers its own queue but pulls from the other when its primary queue is empty, so a write-heavy or read-heavy burst won't leave the off-priority queue waiting. Size the totals to your storage's effective concurrency.
 
@@ -444,6 +510,7 @@ Set `type: "obj"` to use the object-storage tier. The `client` field selects the
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `sharing_scope` | no | unspecified | `instance`, `shared`, or `null`. A resource declaration; published only with global `enable_kv_event_metadata: true`. |
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
 

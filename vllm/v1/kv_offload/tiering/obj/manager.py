@@ -20,6 +20,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadKey,
     ReqContext,
+    SharingScope,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -159,6 +160,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
+        sharing_scope: SharingScope | None = None,
     ):
         """Args:
         offloading_spec: Offloading configuration.
@@ -178,6 +180,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             does both.
         client: Object store client: nixl-obj, nixl-azure-blob, or
             nixl-infinia.
+        sharing_scope: Resource sharing contract. Use `instance`, `shared`, or
+            `None` for unknown.
 
         """
         super().__init__(
@@ -188,6 +192,9 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             access_mode=access_mode,
         )
         self.locality = Locality(locality) if locality is not None else None
+        if sharing_scope is not None and sharing_scope not in ("instance", "shared"):
+            raise ValueError("sharing_scope must be instance, shared, or None")
+        self.sharing_scope = sharing_scope
         if client not in _CLIENTS:
             raise ValueError(
                 f"Unsupported object store client {client!r}; "
@@ -492,6 +499,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                                 job.req_context.get_offload_key_position(k)
                                 for k in keys
                             ],
+                            sharing_scope=self.sharing_scope,
                         )
                     )
             # Mark only the keys that did not load as a miss; the request

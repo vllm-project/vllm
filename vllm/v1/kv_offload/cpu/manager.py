@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    SharingScope,
     StepEndContext,
     StepResult,
     StoreTrigger,
@@ -89,6 +90,7 @@ class CPUOffloadingManager(OffloadingManager):
         info: CPUOffloadingInfo | None = None,
     ):
         self.medium: Medium = Medium.CPU
+        self.sharing_scope: SharingScope | None = "instance"
         self._num_chunks: int = num_chunks
         self._config_info: ConfigInfoMapping = (
             info.as_config_info() if info is not None else {}
@@ -165,7 +167,12 @@ class CPUOffloadingManager(OffloadingManager):
     def _add_removed_event(self, keys: list[OffloadKey]) -> None:
         if keys and self.events is not None:
             self.events.append(
-                OffloadingEvent(keys=keys, medium=self.medium, removed=True)
+                OffloadingEvent(
+                    keys=keys,
+                    medium=self.medium,
+                    removed=True,
+                    sharing_scope=self.sharing_scope,
+                )
             )
 
     def _count_hint_keys(self, action_type: str, outcomes: HintKeyOutcomes) -> None:
@@ -662,6 +669,7 @@ class CPUOffloadingManager(OffloadingManager):
                     positions=[
                         req_context.get_offload_key_position(key) for key in stored_keys
                     ],
+                    sharing_scope=self.sharing_scope,
                 )
             )
         return removed_keys

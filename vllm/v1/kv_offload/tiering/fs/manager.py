@@ -31,6 +31,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadKey,
     ReqContext,
+    SharingScope,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -105,6 +106,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        sharing_scope: SharingScope | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -123,6 +125,8 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        sharing_scope: Resource sharing contract. Use `instance`, `shared`, or
+            `None` for unknown.
 
         """
         super().__init__(
@@ -133,6 +137,9 @@ class FileSystemTierManager(SecondaryTierManager):
             access_mode=access_mode,
         )
         self.locality = Locality(locality) if locality is not None else None
+        if sharing_scope is not None and sharing_scope not in ("instance", "shared"):
+            raise ValueError("sharing_scope must be instance, shared, or None")
+        self.sharing_scope = sharing_scope
 
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
@@ -309,6 +316,7 @@ class FileSystemTierManager(SecondaryTierManager):
                             positions=[
                                 req_ctx.get_offload_key_position(k) for k in store_keys
                             ],
+                            sharing_scope=self.sharing_scope,
                         )
                     )
 

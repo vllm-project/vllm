@@ -1111,7 +1111,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       CUTLASS_ENABLE_DIRECT_CUDA_DRIVER_CALL=1)
   elseif(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(_C_stable_libtorch PRIVATE USE_ROCM)
-    
+
     # The paged attention units are identical whatever the arch list is; whether the
     # Navi (gfx11/gfx12) kernel set is needed is decided here, as a compile
     # definition, so no generated file has to be rewritten for a different build

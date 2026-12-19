@@ -47,8 +47,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
+from msgspec.structs import replace
 
 from vllm.config.kv_transfer import KVCacheAccess
+from vllm.distributed.kv_events import KVEventSource
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -328,6 +330,7 @@ class KVConnectorBase_V1(ABC):
         self._kv_cache_config = kv_cache_config
         self._kv_cache_manager: KVCacheManager | None = None
         self._role = role
+        self._kv_event_source: KVEventSource | None = None
 
     @property
     def role(self) -> KVConnectorRole:
@@ -870,6 +873,20 @@ class KVConnectorBase_V1(ABC):
 
         """
         return ()
+
+    def bind_event_source(self, source_id: str | None = None) -> None:
+        """Assign the configured position before collecting scheduler events."""
+        self._kv_event_source = KVEventSource(
+            source_id=source_id or "connector/0",
+            connector_name=self._kv_transfer_config.kv_connector,
+        )
+
+    def take_events_with_metadata(self) -> Iterable["KVCacheEvent"]:
+        """Attribute events without changing producer-owned objects."""
+        source = self._kv_event_source
+        if source is None:
+            return self.take_events()
+        return (replace(event, source=source) for event in self.take_events())
 
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""

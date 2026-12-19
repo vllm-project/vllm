@@ -3599,6 +3599,7 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
         hwm: 100_000,
         max_queue_size: 100_000,
         topic: "kv".to_string(),
+        enable_kv_event_metadata: false,
         frontend_endpoint: None,
     });
 
@@ -3618,11 +3619,14 @@ fn kv_event_sources_expose_the_zmq_publisher_and_this_frontends_stream() {
     assert_eq!(source.buffer_steps, 10_000);
     assert_eq!(source.hwm, 100_000);
     assert_eq!(source.max_queue_size, 100_000);
+    assert!(!source.enable_kv_event_metadata);
 
     let config = ready.kv_events_config.as_mut().unwrap();
+    config.enable_kv_event_metadata = true;
     config.frontend_endpoint = Some("ipc:///tmp/vllm-rs-i-kv0".to_string());
     let [zmq, grpc] = kv_event_sources(&ready).try_into().expect("both sources");
     assert_eq!(zmq.transport, "zmq");
+    assert!(zmq.enable_kv_event_metadata);
     assert_eq!(
         grpc,
         pb::KvEventSource {
