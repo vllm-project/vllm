@@ -3,6 +3,7 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -12,13 +13,17 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
+    _all_rows_select_topk,
     _use_rocm_sparse_triton,
     fit_kpool_indices_to_aiter,
+    generate_sparse_seqlen_triton,
 )
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+    _get_aiter_sparse_mla_pp,
     _sparse_kv_row_offset,
     _validate_dsv4_sparse_dims,
     _validate_sparse_dims,
+    rocm_sparse_attn_prefill,
 )
 from vllm.v1.kv_cache_interface import KVCacheLayout
 
@@ -206,6 +211,7 @@ def test_rocm_long_bf16_prefill_dispatch(
         max_query_len=2,
         prefill_max_seq_len=prefill_max_seq_len,
         topk_tokens=128,
+        uniform_topk=False,
         work_meta_data=None,
         qo_indptr=torch.arange(3, dtype=torch.int32),
         paged_kv_indices=torch.empty(0, dtype=torch.int32),
@@ -263,6 +269,7 @@ def test_rocm_sparse_triton_route_preserves_padded_sinks(
         num_decodes=0,
         num_decode_tokens=0,
         max_query_len=2,
+        uniform_topk=False,
         paged_kv_indices=torch.empty(0, dtype=torch.int32),
         paged_kv_indptr=torch.zeros(3, dtype=torch.int32),
     )
@@ -280,6 +287,40 @@ def test_rocm_sparse_triton_route_preserves_padded_sinks(
         impl.sinks.expand(2, -1),
     )
     assert lse is None
+
+
+@pytest.mark.parametrize("uniform_topk", [False, True])
+def test_rocm_sparse_triton_route_forwards_uniform_topk(monkeypatch, uniform_topk):
+    """_forward_mla passes topk_tokens to the prefill op only for uniform batches."""
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: False)
+    captured = {}
+    monkeypatch.setattr(
+        sparse_mod, "rocm_sparse_attn_prefill", lambda **kwargs: captured.update(kwargs)
+    )
+
+    impl = object.__new__(sparse_mod.ROCMAiterMLASparseImpl)
+    impl.num_heads = 16
+    impl.kv_lora_rank = 512
+    impl.kv_cache_dtype = "auto"
+    impl.scale = 512**-0.5
+    impl.sinks = None
+    metadata = SimpleNamespace(
+        attn_out_dtype=torch.bfloat16,
+        num_prefills=1,
+        num_decodes=0,
+        num_decode_tokens=0,
+        max_query_len=2,
+        topk_tokens=2048,
+        uniform_topk=uniform_topk,
+        paged_kv_indices=torch.empty(0, dtype=torch.int32),
+        paged_kv_indptr=torch.zeros(3, dtype=torch.int32),
+    )
+    q = torch.zeros(2, 16, 512, dtype=torch.bfloat16)
+    kv = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+
+    impl._forward_mla(SimpleNamespace(), q, kv, metadata)
+
+    assert captured["uniform_topk"] == (2048 if uniform_topk else None)
 
 
 def test_rocm_sparse_attention_accepts_glm_nope_dimensions():
@@ -308,3 +349,85 @@ def test_sparse_prefill_kv_row_offset_does_not_overflow_int32():
     _store_sparse_kv_row_offset_kernel[(1,)](slot, output, stride=512)
 
     assert output.item() == 6554 * 640 * 512
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "query_lens", "slack", "expected"),
+    [
+        pytest.param([18431], [16384], 0, True, id="second_prefill_chunk"),
+        pytest.param([16384], [16384], 0, False, id="first_prefill_chunk"),
+        pytest.param([18436, 2058], [16384, 6], 5, True, id="spec_row_at_bound"),
+        pytest.param([18436, 2057], [16384, 6], 5, False, id="spec_row_below_bound"),
+    ],
+)
+def test_all_rows_select_topk(seq_lens, query_lens, slack, expected):
+    seq_lens, query_lens = np.array(seq_lens), np.array(query_lens)
+    assert _all_rows_select_topk(seq_lens, query_lens, 2048, slack) is expected
+    if not current_platform.is_rocm():
+        return
+    # Check against the per-row key counts the builder writes to paged_kv_indptr.
+    query_start_loc = np.concatenate([[0], np.cumsum(query_lens)])
+    counts = generate_sparse_seqlen_triton(
+        torch.tensor(seq_lens - slack, dtype=torch.int32, device="cuda"),
+        torch.tensor(query_start_loc, dtype=torch.int32, device="cuda"),
+        2048,
+        int(query_start_loc[-1]),
+        int(query_lens.max()),
+    )
+    assert bool((counts == 2048).all()) is expected
+
+
+@pytest.fixture
+def aiter_mla_enabled():
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("VLLM_ROCM_USE_AITER", "1")
+        rocm_aiter_ops.refresh_env_variables()
+        _get_aiter_sparse_mla_pp.cache_clear()
+        yield
+    rocm_aiter_ops.refresh_env_variables()
+    _get_aiter_sparse_mla_pp.cache_clear()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm required")
+def test_uniform_topk_prefill_matches_stock_path(aiter_mla_enabled, monkeypatch):
+    pp = _get_aiter_sparse_mla_pp()
+    num_tokens, topk, dim = 512, 2048, 512
+    if pp is None or not pp.sparse_mla_pp_preferred(num_tokens, topk):
+        pytest.skip("needs gfx942 and AITER sparse_mla_pp")
+    calls = []
+    pp_fwd = pp.sparse_mla_pp_fwd_flydsl
+
+    def spy(q, *args, **kwargs):
+        calls.append(q.shape[0])
+        return pp_fwd(q, *args, **kwargs)
+
+    monkeypatch.setattr(pp, "sparse_mla_pp_fwd_flydsl", spy)
+    set_random_seed(0)
+    kv = torch.randn(65536, 1, dim, dtype=torch.bfloat16, device="cuda")
+    indices = torch.randint(
+        0, kv.shape[0], (num_tokens * topk,), dtype=torch.int32, device="cuda"
+    )
+    indptr = torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda") * topk
+    q = torch.randn(num_tokens, 16, dim, dtype=torch.bfloat16, device="cuda")
+    expected, actual = torch.empty_like(q), torch.empty_like(q)
+    for output, uniform_topk in ((expected, None), (actual, topk)):
+        rocm_sparse_attn_prefill(
+            q=q,
+            kv=kv,
+            indices=None,
+            topk_length=None,
+            scale=dim**-0.5,
+            head_dim=dim,
+            nope_head_dim=dim,
+            rope_head_dim=0,
+            attn_sink=None,
+            output=output,
+            ragged_indices=indices,
+            ragged_indptr=indptr,
+            uniform_topk=uniform_topk,
+        )
+    assert calls == [num_tokens]
+    rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert rel_err < 1e-2
