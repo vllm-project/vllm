@@ -75,7 +75,8 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     # BLOCK_N elements along the feature-dimension (channel)
     idx_feats = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    if idx_seq == pad_slot_id:
+    # The schedule pads sequence indices with -1, independent of cache slots.
+    if idx_seq < 0:
         if launch_pdl:
             tl.extra.cuda.gdc_launch_dependents()
         return
@@ -98,12 +99,14 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         conv_state_indices_ptr + idx_seq * stride_cache_indices
     ).to(tl.int64)
 
+    # Skip padding before forming a state pointer from the cache index.
+    skip_padded_seq = conv_states_input_coord == pad_slot_id
     if HAS_NULL_BLOCK:  # noqa
-        if conv_states_input_coord == null_block_id:
-            # not processing as this is a null block (padding)
-            if launch_pdl:
-                tl.extra.cuda.gdc_launch_dependents()
-            return
+        skip_padded_seq = skip_padded_seq or (conv_states_input_coord == null_block_id)
+    if skip_padded_seq:
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
+        return
     conv_states_base = (
         conv_states_ptr
         + (conv_states_input_coord * stride_conv_state_seq)
