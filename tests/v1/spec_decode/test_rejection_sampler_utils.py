@@ -2133,3 +2133,33 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+def test_synthetic_rejection_keeps_draft_when_residual_is_empty():
+    """Synthetic acceptance can reject a draft that the target distribution
+    puts all of its mass on (top-p leaves only that token), so the residual is
+    empty. The draft token must be kept instead of the block-0 tie-break
+    emitting token 0."""
+    draft_token = VOCAB_SIZE - 1
+    target_logits = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    target_logits[draft_token] = 0.0
+    draft_logits = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    draft_logits[draft_token] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits,
+        draft_logits,
+        num_speculative_steps=1,
+        temperature=1.0,
+        num_trials=32,
+        draft_temperature=0.0,
+    )
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        synthetic_conditional_rates=torch.zeros(1, device=DEVICE),
+        skip_masked_vocab_blocks=True,
+    )
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert torch.equal(sampled[:, 0], torch.full_like(sampled[:, 0], draft_token))
