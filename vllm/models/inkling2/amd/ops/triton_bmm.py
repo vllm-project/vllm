@@ -135,9 +135,20 @@ def bmm(
     assert weight.is_contiguous() and weight_scale.is_contiguous()
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile
-    bm = min(max(tile, 16), 128)
-    bn = 128 if n % 128 == 0 else 64
-    bk = 256 if k % 256 == 0 and bm >= 64 else 128
+   
+    if on_gfx950():
+        bm = min(max(tile, 16), 256)
+        bn = 256 if (bm >= 256 and n % 256 == 0) else (128 if n % 128 == 0 else 64)
+        if bm >= 256:
+            bk = 128
+        elif bm >= 128:
+            bk = 256 if k % 256 == 0 else 128
+        else:
+            bk = 512 if k % 512 == 0 else (256 if k % 256 == 0 else 128)
+    else:
+        bm = min(max(tile, 16), 128)
+        bn = 128 if n % 128 == 0 else 64
+        bk = 256 if k % 256 == 0 and bm >= 64 else 128
     assert n % bn == 0 and k % bk == 0
     sub = tile // bm if tile >= bm else 1
     _mxfp8_bmm_kernel[(n // bn, plan.max_ctas * sub)](
@@ -154,10 +165,7 @@ def bmm(
         BM=bm,
         BN=bn,
         BK=bk,
-        num_warps=8 if bm == 128 and bk == 256 else 4,
-        # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
-        # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
-        # but they slowed decode by 4-13% from 16 requests up on MI300X.
-        num_stages=2 if on_gfx950() else 1,
+        num_warps=4 if on_gfx950() else (8 if bm == 128 and bk == 256 else 4),
+        num_stages=(2 if bm >= 256 else 1) if on_gfx950() else 1,
     )
     return out
