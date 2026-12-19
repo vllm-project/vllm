@@ -415,6 +415,7 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        drain_evictable_keys: Collection[OffloadKey] = (),
     ) -> PrepareStoreOutput | None:
         return self._prepare_store(
             keys,
@@ -422,6 +423,7 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            drain_evictable_keys=drain_evictable_keys,
         )
 
     def _prepare_store(
@@ -431,6 +433,7 @@ class CPUOffloadingManager(OffloadingManager):
         *,
         allow_partial: bool = False,
         drain: bool = False,
+        drain_evictable_keys: Collection[OffloadKey] = (),
         record_stored: bool = False,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
@@ -492,9 +495,9 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's prefix, inserted or reused; evicting
-            # that prefix would make the stored suffix unreachable.
-            protected |= state.seen_keys
+            # A drain protects the request's prefix unless the caller confirmed
+            # that another readable copy exists.
+            protected |= state.seen_keys.difference(drain_evictable_keys)
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:

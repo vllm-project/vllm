@@ -110,6 +110,8 @@ class RequestState:
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
+    # Keys with a confirmed readable copy in a secondary tier.
+    confirmed_replicated_keys: set[OffloadKey] = field(default_factory=set)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Commit pins held on readable chunks of the committed plan.
@@ -850,6 +852,14 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
+                    if (
+                        completed_job.success
+                        and tier.access_mode.can_read
+                        and tier.access_mode.can_write
+                    ):
+                        state = self._req_state.get(transfer_job.req_context.req_id)
+                        if state is not None:
+                            state.confirmed_replicated_keys.update(transfer_job.keys)
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
@@ -1595,7 +1605,11 @@ class TieringOffloadingManager(OffloadingManager):
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
         primary_result = self.primary_tier.prepare_store(
-            keys, req_context, trigger=trigger, drain=drain
+            keys,
+            req_context,
+            trigger=trigger,
+            drain=drain,
+            drain_evictable_keys=(state.confirmed_replicated_keys if drain else ()),
         )
 
         if primary_result is None:
@@ -2091,6 +2105,7 @@ class TieringOffloadingManager(OffloadingManager):
         for req_id, state in self._req_state.items():
             state.pending_primary_stores = 0
             state.pending_cascade_keys.clear()
+            state.confirmed_replicated_keys.clear()
             if not state.is_finished:
                 continue
             for tier in self.secondary_tiers:

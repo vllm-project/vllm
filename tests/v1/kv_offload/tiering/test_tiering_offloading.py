@@ -1130,6 +1130,79 @@ class TestTieringOffloadingManager:
         assert len(self.secondary_tier1.completed_jobs) == 0
         assert len(self.secondary_tier2.completed_jobs) == 0
 
+    def test_drain_stores_tail_after_prefix_reaches_secondary(self, manager_setup):
+        """A request larger than primary drains all chunks once prefixes cascade."""
+        chunks = to_keys(range(12))
+        ctx = ReqContext(
+            req_id="drain-to-secondary",
+            _offload_key_positions={
+                key: (idx + 1) * 16 for idx, key in enumerate(chunks)
+            },
+        )
+        self._start_request(ctx)
+
+        for start in range(0, len(chunks), 4):
+            offer = chunks[start : start + 4]
+            result = self.manager.prepare_store(
+                offer, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+            )
+            assert result is not None
+            assert result.keys_to_store == offer
+            assert result.keys_to_retry == []
+            self.manager.complete_store(
+                result.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+
+        for tier in (self.secondary_tier1, self.secondary_tier2):
+            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in chunks)
+
+    @pytest.mark.parametrize(
+        "cascade_state", ["read_only", "write_only", "failed", "in_flight"]
+    )
+    def test_drain_keeps_prefix_without_readable_secondary_copy(
+        self, manager_setup, cascade_state
+    ):
+        """Unconfirmed or unreadable lower copies do not release protection."""
+        if cascade_state == "read_only":
+            self.secondary_tier1.access_mode = OffloadAccessMode.READ
+            self.secondary_tier2.access_mode = OffloadAccessMode.READ
+        elif cascade_state == "write_only":
+            self.secondary_tier1.access_mode = OffloadAccessMode.WRITE
+            self.secondary_tier2.access_mode = OffloadAccessMode.WRITE
+
+        ctx = ReqContext(req_id=f"drain-{cascade_state}")
+        prefix = to_keys(range(5))
+        tail = to_keys([5])
+        self._start_request(ctx)
+        result = self.manager.prepare_store(
+            prefix, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert result is not None
+        self.manager.complete_store(prefix, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+        if cascade_state == "failed":
+            for tier in (self.secondary_tier1, self.secondary_tier2):
+                tier.completed_jobs = [
+                    JobResult(job_id=job.job_id, success=False)
+                    for job in tier.completed_jobs
+                ]
+        elif cascade_state == "in_flight":
+            for tier in (self.secondary_tier1, self.secondary_tier2):
+                tier.completed_jobs.clear()
+
+        result = self.manager.prepare_store(
+            tail, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+        )
+        assert result is not None
+        assert result.keys_to_store == []
+        assert result.keys_to_retry == tail
+        assert result.evicted_keys == []
+        assert all(
+            self.primary_tier.lookup(key, ctx) is LookupResult.HIT for key in prefix
+        )
+
     def test_lookup_from_primary(self, manager_setup):
         """Test lookup when chunks are in primary tier."""
         chunks = to_keys(range(3))
