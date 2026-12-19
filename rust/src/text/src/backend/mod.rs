@@ -91,6 +91,8 @@ pub struct SamplingLimits {
     ///
     /// `-1` means allowing requests up to the model vocabulary size.
     pub max_logprobs: i32,
+    /// Inherits `max_logprobs` when absent. Explicit zero disables prompt scoring.
+    pub max_prompt_logprobs: Option<i32>,
 
     /// Model vocabulary size from the model config, used to bound generated
     /// token IDs and logits-domain sampling controls.

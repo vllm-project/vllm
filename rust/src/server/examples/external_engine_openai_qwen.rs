@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
         media_concurrency: NonZeroUsize::new(4).unwrap(),
         chat_template_content_format: ChatTemplateContentFormatOption::Auto,
         max_logprobs: None,
+        max_prompt_logprobs: None,
         api_server_options: ApiServerOptions::default(),
         fingerprint_mode: Default::default(),
         cors: CorsConfig::default(),
