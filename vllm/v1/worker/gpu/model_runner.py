@@ -1600,6 +1600,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Get the number of draft tokens for each request.
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
+        # Only steps with drafts prime compact_batch's budget. On those steps
+        # reallocate_drafts replaces cu_num_logits and overwrites query_start_loc
+        # in full, including padding, so both uploads can be skipped.
+        adaptive_verification = self.adaptive_verification if draft_tokens else None
         num_draft_tokens_per_req = None
         if not draft_tokens and self.model_state.num_new_sampled_tokens_per_step == 1:
             # No draft token scheduled (common case).
@@ -1628,11 +1632,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            if adaptive_verification is None:
+                cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
 
-        # The general branch also serves a no-draft batch with k != 1, and
-        # compact_batch's budget is only primed when drafts are scheduled.
-        adaptive_verification = self.adaptive_verification if draft_tokens else None
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification is not None:
@@ -1657,8 +1659,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
-        if adaptive_verification is not None:
+        if adaptive_verification is None:
+            async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        else:
             (
                 cu_num_logits,
                 query_start_loc,

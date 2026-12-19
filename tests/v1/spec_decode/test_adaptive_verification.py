@@ -329,6 +329,59 @@ def test_budgets_read_confidences_of_oldest_in_flight_step() -> None:
     assert record_and_read(7) == pytest.approx([0.5, 0.5])
 
 
+@pytest.mark.skipif(
+    not torch.accelerator.is_available(), reason="needs an accelerator device"
+)
+@pytest.mark.parametrize("num_bonus_tokens", [1, 0])
+def test_offsets_alternate_draft_and_no_draft_steps(
+    gpu_model_runner_for_requests, num_bonus_tokens
+):
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.states import RequestState
+
+    runner = gpu_model_runner_for_requests
+    # Without drafts, one bonus token uses arange and zero uses the upload.
+    runner.model_state.num_new_sampled_tokens_per_step = num_bonus_tokens
+    runner.decode_query_len = 2 + num_bonus_tokens
+    runner.req_states = RequestState(
+        max_num_reqs=runner.max_num_reqs,
+        max_model_len=runner.max_model_len,
+        max_num_batched_tokens=runner.max_num_tokens,
+        num_speculative_steps=2,
+        vocab_size=runner.vocab_size,
+        device=runner.device,
+    )
+    runner.req_states.add_request("r", 1, [1], num_computed_tokens=1, max_tokens=16)
+    runner.req_states.apply_staged_writes()
+    offsets = runner.input_buffers.query_start_loc
+    manager = AdaptiveVerificationManager(
+        runner.req_states,
+        offsets,
+        num_bonus_tokens=num_bonus_tokens,
+        max_total_logits=num_bonus_tokens + 1,
+    )
+    runner.adaptive_verification = manager
+    manager.add_request(runner.req_states.req_id_to_index["r"])
+    manager.set_cost_curves([(1, 1.0)], [(1, 1.0), (3, 1.0)])
+
+    # The logit cap admits one of two drafts. Both paths must write the padded tail.
+    for drafts, admitted in (([2, 3], 1), ([], 0), ([2, 3], 1)):
+        output = SchedulerOutput.make_empty()
+        output.num_scheduled_tokens = {"r": 1 + len(drafts)}
+        output.total_num_scheduled_tokens = 1 + len(drafts)
+        if drafts:
+            output.scheduled_spec_decode_tokens = {"r": drafts}
+        state, _ = runner.gather_batch_req_state(output, dummy_run=False)
+        assert state is not None
+        desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, num_tokens=4, num_reqs=4)
+        offsets.fill_(-938)
+        batch = runner.prepare_inputs(output, state, desc, num_active_loras=0)
+        assert batch.query_start_loc.data_ptr() == offsets.data_ptr()
+        assert offsets.tolist() == [0] + [1 + admitted] * runner.max_num_reqs, drafts
+        assert batch.cu_num_logits.tolist() == [0, num_bonus_tokens + admitted], drafts
+
+
 def test_budget_stops_where_marginal_drafts_stop_paying_for_themselves():
     # Only the high-confidence request has drafts. Its confidence lives in
     # slot 1 even though it is first in batch order.
