@@ -7,7 +7,7 @@ import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import islice
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 from torch import nn
@@ -59,6 +59,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
 from vllm.model_executor.layers.fused_moe.router.base_router import get_moe_padding_mask
@@ -1283,7 +1284,8 @@ class MuseSparkAttention(nn.Module):
     def can_fuse_sp_gather(self, x: torch.Tensor) -> bool:
         """Whether the sequence all-gather can be fused into the QKV GEMM."""
         return (
-            isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            not isinstance(self.qkv_proj, BaseLayerWithLoRA)
+            and isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
             and self.qkv_proj.bias is None
             and can_sp_all_gather_matmul(x, self.qkv_proj.weight)
         )
@@ -1985,6 +1987,7 @@ class MuseSparkModel(LlamaModel):
 
 
 class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
+    is_3d_moe_weight: ClassVar[bool] = True
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -1997,7 +2000,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     )
 
     packed_modules_mapping = {
-        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "qkv_proj": ["q_proj", "k_proj", "v_proj", "gate_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
@@ -2010,6 +2013,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         prefix: str = "",
         layer_type: type[MuseSparkDecoderLayer] | None = None,
     ):
+        lora = vllm_config.lora_config
+        if (
+            lora is not None
+            and lora.lora_dtype == torch.float32
+            and current_platform.is_device_capability_family(90)
+            and set(lora.target_modules or ()) != {"experts"}
+        ):
+            raise ValueError(
+                "Muse Spark on Hopper supports FP32 LoRA factors only with "
+                "lora_target_modules=['experts']. For attention projections, "
+                "use the model activation dtype for LoRA."
+            )
         config = vllm_config.model_config.hf_text_config
         gated_delta_net = getattr(config, "gated_delta_net", None)
         if gated_delta_net is not None and getattr(gated_delta_net, "enable", False):
@@ -2030,11 +2045,6 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             layer_type = self.decoder_layer_cls
 
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
-
-        # qkv_proj fuses Q+K+V+OG, so LoRA must treat it as one module.
-        self.packed_modules_mapping = {  # type: ignore[misc]
-            k: v for k, v in self.packed_modules_mapping.items() if k != "qkv_proj"
-        }
 
         self.metap_output_multiplier = config.output_multiplier
         self.output_soft_cap_temp = config.final_logit_softcapping
