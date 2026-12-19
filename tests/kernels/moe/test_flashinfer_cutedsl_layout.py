@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Weight-layout normalization for the FlashInfer CuTeDSL MoE backends."""
 
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -16,6 +19,20 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 _GATE = torch.tensor([[[1], [2], [3], [4]]])
 _UP = torch.tensor([[[10], [20], [30], [40]]])
 _EXPECTED = torch.cat([_UP, _GATE], dim=1)
+
+
+@pytest.mark.parametrize("preload_moe", [False, True], ids=["direct", "moe-first"])
+def test_flashinfer_utils_import_order(preload_moe):
+    code = (
+        "from vllm.model_executor.layers.quantization.utils.flashinfer_utils "
+        "import align_moe_weights_for_fi"
+    )
+    if preload_moe:
+        code = "import vllm.model_executor.layers.fused_moe.layer\n" + code
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_reorder_w13_swigluoai_interleaved():
