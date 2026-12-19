@@ -712,11 +712,7 @@ class FunASRProcessingInfo(BaseProcessingInfo):
         feature_extractor = self.get_feature_extractor()
         return MultiModalDataParser(
             target_sr=feature_extractor.sampling_rate,
-            target_channels=self.get_target_channels(),
         )
-
-    def get_target_channels(self) -> int:
-        return 1
 
 
 class FunASRDummyInputsBuilder(BaseDummyInputsBuilder[FunASRProcessingInfo]):
