@@ -26,6 +26,8 @@ class RuntimeCapabilities:
     shared_region: bool = False
     # Whether host setup may be deferred and run while the engine serves.
     async_init: bool = False
+    # Budget for live host registrations across the engine's local workers.
+    max_host_register_ranges: int | None = None
 
 
 class DeviceRuntime(ABC):
