@@ -98,8 +98,6 @@ def _make_serving_for_build_input() -> tuple[
 ]:
     serving = cast(Any, ServingTokens.__new__(ServingTokens))
     serving.model_config = MagicMock()
-    validate_cache_handles = MagicMock(return_value=None)
-    serving._validate_mm_cache_handles = validate_cache_handles
 
     tracker = MagicMock()
     parser = MagicMock()
@@ -108,6 +106,9 @@ def _make_serving_for_build_input() -> tuple[
     serving._tracker = tracker
 
     renderer = MagicMock()
+    # Forwarded items are checked against the renderer's processor cache.
+    validate_cache_handles = renderer.mm_processor_cache.validate_input_item
+    validate_cache_handles.return_value = None
     renderer.render_cmpl_async = AsyncMock(
         return_value=[
             {
@@ -129,6 +130,8 @@ def _make_serving_for_build_input() -> tuple[
 # =====================================================================
 
 SERVING_MOD = "vllm.entrypoints.scale_out.token_in_token_out.serving"
+# Placeholder rebuilding and item checks live in the shared builder.
+MM_FEATURES_MOD = "vllm.entrypoints.scale_out.token_in_token_out.mm_features"
 
 
 class TestBuildEngineInputSkipMmCache:
@@ -149,7 +152,7 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
@@ -200,7 +203,7 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
@@ -259,7 +262,7 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
@@ -299,7 +302,7 @@ class TestBuildEngineInputSkipMmCache:
 
         with (
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 side_effect=lambda p: p,
             ),
             patch(
@@ -358,7 +361,7 @@ class TestBuildEngineInputSkipMmCache:
                 return_value=tracker,
             ),
             patch(
-                f"{SERVING_MOD}.rebuild_mm_placeholders",
+                f"{MM_FEATURES_MOD}.rebuild_mm_placeholders",
                 return_value=fake_placeholders,
             ),
             patch(

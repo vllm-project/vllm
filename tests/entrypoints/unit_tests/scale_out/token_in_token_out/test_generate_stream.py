@@ -15,6 +15,8 @@ from tokenizers.models import WordLevel
 from transformers import SmolVLMConfig, TokenizersBackend
 
 from vllm.config import ModelConfig, VllmConfig
+from vllm.config.ec_transfer import ECTransferConfig
+from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import DeltaMessage, StreamOptions
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
@@ -22,6 +24,7 @@ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.token_in_token_out.mm_features import (
     mm_hashes_from_engine_input,
     placeholder_ranges_from_engine_input,
+    require_metadata_only_consumer,
 )
 from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     encode_mm_kwargs_item,
@@ -37,7 +40,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 )
 from vllm.entrypoints.scale_out.token_in_token_out.serving import ServingTokens
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import GenerationError
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
@@ -2084,3 +2087,72 @@ async def test_serve_tokens_returns_the_final_aux_objects(stream: bool):
         assert isinstance(response, GenerateTokensResponse)
         choice = response.model_dump(mode="json")["choices"][0]
         assert choice["aux_objects"] == expected
+
+
+def _metadata_only_features() -> MultiModalFeatures:
+    item = encode_mm_kwargs_item(
+        MultiModalKwargsItem(
+            {
+                "image_grid_thw": MultiModalFieldElem(
+                    data=torch.tensor([1, 2, 2]), field=MultiModalBatchedField()
+                ),
+            }
+        )
+    )
+    return MultiModalFeatures(
+        mm_hashes={"image": ["image_A"]},
+        mm_placeholders={"image": [PlaceholderRangeInfo(offset=0, length=1)]},
+        mm_metadata={"image": [item]},
+    )
+
+
+_KV_CONSUMER = KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer")
+_EC_CONSUMER = ECTransferConfig(
+    ec_connector="ECExampleConnector", ec_role="ec_consumer"
+)
+_ALLOW_MISSING = MultiModalConfig(allow_missing_mm_embeddings=True)
+
+
+@pytest.mark.parametrize(
+    ("mm_config", "kv_config", "ec_params", "remote_prefill", "match"),
+    [
+        (_ALLOW_MISSING, _KV_CONSUMER, None, False, "do_remote_prefill"),
+        (_ALLOW_MISSING, None, None, True, "multimodal KV consumer"),
+        (MultiModalConfig(), _KV_CONSUMER, None, True, "multimodal KV consumer"),
+        (_ALLOW_MISSING, None, {"ec": 1}, False, "EC consumer"),
+    ],
+)
+def test_metadata_only_items_need_a_consumer(
+    mm_config, kv_config, ec_params, remote_prefill, match
+):
+    """Metadata-only items carry no tensors, so a server must be the right
+    kind of consumer, with --allow-missing-mm-embeddings, to accept them."""
+    with pytest.raises(VLLMValidationError, match=match):
+        require_metadata_only_consumer(
+            _metadata_only_features(),
+            ec_transfer_params=ec_params,
+            remote_prefill=remote_prefill,
+            ec_transfer_config=None,
+            kv_transfer_config=kv_config,
+            mm_config=mm_config,
+        )
+
+
+@pytest.mark.parametrize(
+    ("kv_config", "ec_config", "ec_params", "remote_prefill"),
+    [
+        (_KV_CONSUMER, None, None, True),
+        (None, _EC_CONSUMER, {"ec": 1}, False),
+    ],
+)
+def test_metadata_only_items_accepted_by_a_consumer(
+    kv_config, ec_config, ec_params, remote_prefill
+):
+    assert require_metadata_only_consumer(
+        _metadata_only_features(),
+        ec_transfer_params=ec_params,
+        remote_prefill=remote_prefill,
+        ec_transfer_config=ec_config,
+        kv_transfer_config=kv_config,
+        mm_config=_ALLOW_MISSING,
+    ) == {"image": {0}}
