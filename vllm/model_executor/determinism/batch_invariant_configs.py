@@ -1473,6 +1473,23 @@ _HOPPER_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
 )
 
 
+_ADA_GENERIC_MATMUL_CONFIG = _MatmulShapeConfig(
+    block_k=64,
+    m_buckets=(
+        (16, _MatmulMConfig(16, 32, 4, 5)),
+        (32, _MatmulMConfig(32, 32, 4, 5)),
+        (64, _MatmulMConfig(64, 32, 4, 5)),
+        (128, _MatmulMConfig(128, 128, 8, 3)),
+    ),
+)
+
+# Families whose untuned bf16 shapes use M-bucketed generic tiles.
+_GENERIC_MATMUL_CONFIGS: dict[str, _MatmulShapeConfig] = {
+    "hopper": _HOPPER_GENERIC_MATMUL_CONFIG,
+    "ada": _ADA_GENERIC_MATMUL_CONFIG,
+}
+
+
 class _MoEConfig(NamedTuple):
     block_m: int
     block_n: int
@@ -1568,12 +1585,11 @@ def _get_matmul_config(
     device_configs = _TUNED_MATMUL_CONFIGS_FOR_DEVICE
     if device_configs is None:
         return default
-    shape_config = device_configs.get((N, K))
+    shape_config = device_configs.get((N, K)) or _GENERIC_MATMUL_CONFIGS.get(
+        _TUNED_MATMUL_ARCH_FAMILY
+    )
     if shape_config is None:
-        if _TUNED_MATMUL_ARCH_FAMILY == "hopper":
-            shape_config = _HOPPER_GENERIC_MATMUL_CONFIG
-        else:
-            return default
+        return default
     # Values above the tuned range reuse the largest bucket;
     # shape-wide BLOCK_K keeps this batch-invariant.
     m_config = shape_config.m_buckets[-1][1]
