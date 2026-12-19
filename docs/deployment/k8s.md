@@ -410,6 +410,10 @@ readinessProbe:
 
 Set `timeoutSeconds` above the `timeout_s` query parameter (20 s by default); the Kubernetes default of 1 s can be shorter than an idle GPU probe. Don't use `/health_generate` for the liveness probe: it returns 503 while the engine sleeps, so the container would be restarted during a weight sync.
 
+## Requests during shutdown
+
+After `SIGTERM`, `vllm serve` lets in-flight requests finish for up to `--shutdown-timeout` seconds (default `0`, which aborts them). A request that arrives during this time gets HTTP 503 with a `Connection: close` header, so a gateway or client can retry it on another replica. `/health`, `/ping`, `/metrics`, `/load` and `/version` keep responding until the process exits. The Rust frontend closes its listener when shutdown starts instead, so new connections are refused.
+
 ## Serving with gRPC
 
 vLLM can serve models over gRPC instead of HTTP by passing the `--grpc` flag. This requires the optional gRPC dependencies:
