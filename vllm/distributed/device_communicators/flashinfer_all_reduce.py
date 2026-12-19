@@ -13,7 +13,7 @@ import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
-from vllm.config.compilation import PassConfig
+from vllm.config.compilation import PassConfig, fi_ar_backend_max_size
 from vllm.distributed.device_communicators.all_reduce_utils import (
     FI_MNNVL_ALLREDUCE_MAX_SIZE_MB,
 )
@@ -110,8 +110,19 @@ def _create_workspace(
     hidden_dim: int,
     dtype: torch.dtype,
     group: ProcessGroup,
+    min_token_num: int = 0,
+    fusion_size_explicit: bool = False,
 ):
-    """Create a flashinfer allreduce workspace, returning None on failure."""
+    """Create a flashinfer allreduce workspace, returning None on failure.
+
+    A trtllm workspace is sized for the fusion sizes it runs (unless the fusion
+    pass says the fusion size was set explicitly), but never below
+    `min_token_num`, the tuned standalone all-reduce request."""
+    max_size = fi_ar_backend_max_size(world_size, backend)
+    if max_size is not None and not fusion_size_explicit:
+        element_size = torch.empty((), dtype=dtype, device="cpu").element_size()
+        max_token_num = min(max_token_num, max_size // (hidden_dim * element_size))
+    max_token_num = max(max_token_num, min_token_num)
     comm_backend = TorchDistBackend(group=group)
     rng_state = random.getstate()
     try:
@@ -227,12 +238,14 @@ def get_fi_ar_workspace(
     hidden_dim: int,
     dtype: torch.dtype,
     group: ProcessGroup,
+    fusion_size_explicit: bool = False,
 ):
     """Return the allreduce workspace for non-quant patterns, initializing if needed.
 
     Used by AllReduceFusionPass (non-quant patterns) and FlashInferAllReduce
     for standalone allreduce. Backend is controlled by
-    VLLM_FLASHINFER_ALLREDUCE_BACKEND env var.
+    VLLM_FLASHINFER_ALLREDUCE_BACKEND env var. Only the fusion pass sets
+    `fusion_size_explicit`, when `fi_allreduce_fusion_max_size_mb` is set.
     """
     global _fi_ar_workspace, _fi_ar_workspace_failed
     if _fi_ar_workspace is not None or _fi_ar_workspace_failed:
@@ -249,20 +262,29 @@ def get_fi_ar_workspace(
             "'trtllm' backend. Please use 'mnnvl' backend instead."
         )
 
+    min_token_num = 0
     if (
         envs.VLLM_ALLREDUCE_USE_FLASHINFER
         and (max_size := _get_tuned_standalone_max_size(world_size, backend, group))
         is not None
     ):
         element_size = torch.empty((), dtype=dtype, device="cpu").element_size()
-        max_token_num = max(max_token_num, max_size // (hidden_dim * element_size))
+        min_token_num = max_size // (hidden_dim * element_size)
 
     def _get_or_create(be: str):
         # Reuse the quant workspace if it was already created with the same backend
         if _fi_ar_quant_workspace is not None and _fi_ar_quant_workspace.backend == be:
             return _fi_ar_quant_workspace
         return _create_workspace(
-            be, world_size, rank, max_token_num, hidden_dim, dtype, group
+            be,
+            world_size,
+            rank,
+            max_token_num,
+            hidden_dim,
+            dtype,
+            group,
+            min_token_num,
+            fusion_size_explicit,
         )
 
     _fi_ar_workspace = _get_or_create(backend)
@@ -296,6 +318,7 @@ def get_fi_ar_quant_workspace(
     hidden_dim: int,
     dtype: torch.dtype,
     group: ProcessGroup,
+    fusion_size_explicit: bool = False,
 ):
     """Return the allreduce workspace for quant patterns, initializing if needed.
 
@@ -335,7 +358,14 @@ def get_fi_ar_quant_workspace(
         return _fi_ar_quant_workspace
 
     _fi_ar_quant_workspace = _create_workspace(
-        backend, world_size, rank, max_token_num, hidden_dim, dtype, group
+        backend,
+        world_size,
+        rank,
+        max_token_num,
+        hidden_dim,
+        dtype,
+        group,
+        fusion_size_explicit=fusion_size_explicit,
     )
     if _fi_ar_quant_workspace is None and allow_trtllm_fallback and backend != "trtllm":
         logger.warning_once(
@@ -348,7 +378,14 @@ def get_fi_ar_quant_workspace(
             _fi_ar_quant_workspace = _fi_ar_workspace
         else:
             _fi_ar_quant_workspace = _create_workspace(
-                backend, world_size, rank, max_token_num, hidden_dim, dtype, group
+                backend,
+                world_size,
+                rank,
+                max_token_num,
+                hidden_dim,
+                dtype,
+                group,
+                fusion_size_explicit=fusion_size_explicit,
             )
 
     if _fi_ar_quant_workspace is not None:
@@ -487,6 +524,8 @@ class FlashInferAllReduce:
             if tuned_max_size is not None
             else int(default_max_size_mb * MiB)
         )
+        # The tuned standalone size also holds on the trtllm fallback, as on main.
+        self.uses_tuned_max_size = tuned_max_size is not None
         self.max_num_tokens = 0
         self.disabled = False
 
@@ -557,6 +596,13 @@ class FlashInferAllReduce:
             group=self.group,
         )
         assert workspace is not None
+        backend_max_size = fi_ar_backend_max_size(self.world_size, workspace.backend)
+        if (
+            not self.uses_tuned_max_size
+            and backend_max_size is not None
+            and input_tensor.nbytes > backend_max_size
+        ):
+            return False
         # The token bound above uses the full allocation budget, but mnnvl's
         # Lamport buffers rotate through three slots, so only ~1/3 is usable per
         # call. Asking the workspace directly to reject sizes the kernel can't fit.

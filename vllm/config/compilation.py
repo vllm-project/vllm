@@ -252,11 +252,31 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
     },
 }
 
-# trtllm (set explicitly; the auto fallback is not covered): fused two-shot is
-# slower than unfused at SM100 TP8 decode sizes.
-FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
-    100: {8: 1},
+# Lower limit for a trtllm workspace, keyed (compute capability, world size):
+# above 1 MB at SM100 TP8 its fused kernel runs two-shot, slower than unfused.
+FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[tuple[int, int], float] = {
+    (100, 8): 1,
 }
+
+
+def fi_ar_backend_max_size(world_size: int, backend: str) -> int | None:
+    """Byte limit of FlashInfer all-reduce fusion on a workspace of `backend`
+    below the default, or None. Decided on the backend of the workspace that
+    exists (explicit trtllm or the auto fallback), not on the env var.
+
+    Readers check it before asking the workspace: FlashInfer logs a warning for
+    every call a workspace rejects."""
+    from vllm.platforms import current_platform
+
+    if backend != "trtllm" or not current_platform.is_cuda():
+        return None
+    capability = current_platform.get_device_capability()
+    if capability is None:
+        return None
+    max_size_mb = FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB.get(
+        (capability.to_int(), world_size)
+    )
+    return None if max_size_mb is None else int(max_size_mb * 1024 * 1024)
 
 
 @config
@@ -342,11 +362,7 @@ class PassConfig:
         capability = current_platform.get_device_capability()
         if capability is None:
             return {}
-        sizes = FI_ALLREDUCE_FUSION_MAX_SIZE_MB.get(capability.to_int(), {})
-        if envs.VLLM_FLASHINFER_ALLREDUCE_BACKEND == "trtllm":
-            overrides = FI_TRTLLM_ALLREDUCE_FUSION_MAX_SIZE_MB
-            sizes = sizes | overrides.get(capability.to_int(), {})
-        return sizes
+        return FI_ALLREDUCE_FUSION_MAX_SIZE_MB.get(capability.to_int(), {})
 
     def compile_factors(self) -> CompileFactors:
         """Produces a hash unique to the pass configuration.
