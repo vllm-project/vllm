@@ -6,6 +6,18 @@ toc_depth: 2
 
 ## Pre-built images
 
+!!! warning "Restrict access to the published port"
+
+    The examples below publish the vLLM HTTP port on the host. The `--api-key`
+    option protects only some endpoints. Configure network access controls before
+    making the port reachable from an untrusted network. See
+    [API Key Authentication Limitations](../usage/security.md#api-key-authentication-limitations).
+
+    The examples bind the published port to `127.0.0.1`, so it is reachable only
+    from the local machine. Change this to `0.0.0.0` (or drop the address) only
+    if you need remote access and have network controls in place. Docker-published
+    ports bypass host firewalls such as UFW and firewalld.
+
 --8<-- "docs/getting_started/installation/gpu.md:pre-built-images"
 
 ### Short image names
@@ -48,7 +60,7 @@ docker run --rm --gpus all \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     -v "$PWD/config.yaml:/recipe/config.yaml:ro" \
     -v "$PWD/env.sh:/recipe/env.sh:ro" \
-    -p 8000:8000 \
+    -p 127.0.0.1:8000:8000 \
     --ipc=host \
     --entrypoint /bin/bash \
     vllm/vllm-openai:latest \
@@ -67,7 +79,7 @@ the second container onward:
 docker run --rm --gpus all \
     -v ~/.cache/huggingface:/root/.cache/huggingface \
     -v vllm-cache:/root/.cache/vllm \
-    -p 8000:8000 \
+    -p 127.0.0.1:8000:8000 \
     vllm/vllm-openai:latest \
     meta-llama/Llama-3.1-8B-Instruct
 ```
@@ -84,7 +96,7 @@ compatibility. It is also prepared to run as the built-in `vllm` user
 ```bash
 docker run --rm --gpus all \
     --user 2000:0 \
-    -p 8000:8000 \
+    -p 127.0.0.1:8000:8000 \
     vllm/vllm-openai:latest \
     meta-llama/Llama-3.1-8B-Instruct
 ```
@@ -98,7 +110,7 @@ writable by group 0.
 docker run --rm --gpus all \
     --user 2000:0 \
     -v ~/.cache/huggingface:/home/vllm/.cache/huggingface \
-    -p 8000:8000 \
+    -p 127.0.0.1:8000:8000 \
     vllm/vllm-openai:latest \
     meta-llama/Llama-3.1-8B-Instruct
 ```
@@ -112,7 +124,7 @@ docker build --target vllm-openai-nonroot \
     -f docker/Dockerfile .
 
 docker run --rm --gpus all \
-    -p 8000:8000 \
+    -p 127.0.0.1:8000:8000 \
     vllm-openai-nonroot:local \
     meta-llama/Llama-3.1-8B-Instruct
 ```
