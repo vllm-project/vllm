@@ -487,18 +487,18 @@ class FlashInferAllReduce:
             if tuned_max_size is not None
             else int(default_max_size_mb * MiB)
         )
-        self.max_num_tokens = 0
         self.disabled = False
+
+    def max_num_tokens(self, hidden_dim: int, dtype: torch.dtype) -> int:
+        """Return how many rows of this width and dtype fit in the size cutoff."""
+        return self.max_workspace_size // (hidden_dim * dtype.itemsize)
 
     def _ensure_workspace(self, hidden_dim: int, dtype: torch.dtype) -> bool:
         """Ensure the all reduce workspace is initialized."""
-        if self.max_num_tokens == 0:
-            element_size = torch.tensor([], dtype=dtype, device="cpu").element_size()
-            self.max_num_tokens = self.max_workspace_size // (hidden_dim * element_size)
         workspace = get_fi_ar_workspace(
             world_size=self.world_size,
             rank=self.rank,
-            max_token_num=self.max_num_tokens,
+            max_token_num=self.max_num_tokens(hidden_dim, dtype),
             hidden_dim=hidden_dim,
             dtype=dtype,
             group=self.group,
@@ -535,14 +535,8 @@ class FlashInferAllReduce:
         element_size = input_tensor.element_size()
 
         # The fusion kernels load each token row as float4, so a row must be a
-        # whole number of 16-byte vectors. MNNVL asserts on this.
-        if hidden_dim * element_size % 16 != 0:
-            return False
-
-        if not self.max_num_tokens:
-            self.max_num_tokens = self.max_workspace_size // (hidden_dim * element_size)
-
-        if num_tokens > self.max_num_tokens:
+        # nonzero whole number of 16-byte vectors. MNNVL asserts on this.
+        if hidden_dim == 0 or hidden_dim * element_size % 16 != 0:
             return False
 
         if not self._ensure_workspace(hidden_dim, input_tensor.dtype):
@@ -551,13 +545,13 @@ class FlashInferAllReduce:
         workspace = get_fi_ar_workspace(
             world_size=self.world_size,
             rank=self.rank,
-            max_token_num=self.max_num_tokens,
+            max_token_num=self.max_num_tokens(hidden_dim, input_tensor.dtype),
             hidden_dim=hidden_dim,
             dtype=input_tensor.dtype,
             group=self.group,
         )
         assert workspace is not None
-        # The token bound above uses the full allocation budget, but mnnvl's
+        # The size bound above uses the full allocation budget, but mnnvl's
         # Lamport buffers rotate through three slots, so only ~1/3 is usable per
         # call. Asking the workspace directly to reject sizes the kernel can't fit.
         return workspace.is_buffer_size_sufficient(
@@ -572,7 +566,7 @@ class FlashInferAllReduce:
         workspace = get_fi_ar_workspace(
             world_size=self.world_size,
             rank=self.rank,
-            max_token_num=self.max_num_tokens,
+            max_token_num=self.max_num_tokens(hidden_dim, input_tensor.dtype),
             hidden_dim=hidden_dim,
             dtype=input_tensor.dtype,
             group=self.group,

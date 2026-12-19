@@ -542,7 +542,7 @@ def stock_all_reduce(communicator) -> tuple[Any, str | None]:
     workspace = get_fi_ar_workspace(
         world_size=wrapper.world_size,
         rank=wrapper.rank,
-        max_token_num=wrapper.max_num_tokens,
+        max_token_num=wrapper.max_num_tokens(HIDDEN, torch.bfloat16),
         hidden_dim=HIDDEN,
         dtype=torch.bfloat16,
         group=wrapper.group,
