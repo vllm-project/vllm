@@ -11,10 +11,16 @@ import torch.nn as nn
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
-from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.forward_context import (
+    BatchDescriptor,
+    DPMetadata,
+    ForwardContext,
+    create_forward_context,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
+    ReplayParts,
 )
 from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
@@ -540,7 +546,8 @@ class DeepseekV41ModelState(DefaultModelState):
         """Set the replay layers' batch for this forward, or none. Eager steps trim;
         captures and PIECEWISE graphs at the trim threshold or above break out to a
         replay batch, trimmed or not; FULL and smaller PIECEWISE graphs keep the
-        whole batch. Under DP every rank replays if any does."""
+        whole batch. Under DP every rank replays if any does. An eager step's
+        replay batch that has no graph may run by parts (`_replay_parts`)."""
         layers = self.decoder_replay_layers
         assert layers is not None
         layers.replay_batch = None
@@ -645,31 +652,6 @@ class DeepseekV41ModelState(DefaultModelState):
             kv_floor.astype(np.int32),
             num_padded,
         )
-        assert self._replay_attn_groups is not None
-        replay_groups, first_swa_groups = self._replay_attn_groups
-        attn_metadata = super().prepare_attn(
-            kept_batch,
-            CUDAGraphMode.NONE,
-            block_tables,
-            kept_slot_mappings,
-            replay_groups,
-            kv_cache_config,
-            model_specific_attn_metadata=ReplayAttnMetadata(
-                self._kept_kv_start[:num_reqs]
-            ),
-        )
-        # The first replay layer wrote every row's window KV: its window starts
-        # are the batch's.
-        first_swa = layers.first_swa_prefix
-        attn_metadata[first_swa] = super().prepare_attn(
-            kept_batch,
-            CUDAGraphMode.NONE,
-            block_tables,
-            kept_slot_mappings,
-            first_swa_groups,
-            kv_cache_config,
-            model_specific_attn_metadata=ReplayAttnMetadata(replay_start),
-        )[first_swa]
         if self.pcp_size > 1:
             is_padding = kept_batch.is_padding
         else:
@@ -679,22 +661,96 @@ class DeepseekV41ModelState(DefaultModelState):
             is_padding = self._kept_is_padding[:num_padded]
             is_padding[:num_real].fill_(False)
             is_padding[num_real:].fill_(True)
+        parts = None
+        if run_graph is None and cudagraph_mode == CUDAGraphMode.NONE:
+            parts = self._replay_parts(
+                kept_batch,
+                block_tables,
+                kept_slot_mappings,
+                kv_cache_config,
+                replay_start,
+            )
+        if parts is None:
+            context = self._replay_forward_context(
+                kept_batch,
+                block_tables,
+                kept_slot_mappings,
+                kv_cache_config,
+                self._kept_kv_start[:num_reqs],
+                replay_start,
+                is_padding,
+                dp_metadata=dp_metadata,
+                cudagraph_runtime_mode=cg_mode,
+            )
+        else:
+            # Each part brings its own attention metadata.
+            context = create_forward_context({}, self.vllm_config)
         layers.replay_batch = ReplayBatch(
             self._kept_rows[:num_tokens],
-            create_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                dp_metadata=dp_metadata,
-                is_padding=is_padding,
-                cudagraph_runtime_mode=cg_mode,
-                batch_descriptor=BatchDescriptor(num_tokens=num_padded),
-                slot_mapping=build_slot_mappings_by_layer(
-                    kept_slot_mappings, kv_cache_config
-                ),
-            ),
+            context,
             run_graph,
             num_padded if self.pcp_size > 1 else None,
+            parts,
         )
+
+    def _replay_forward_context(
+        self,
+        batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        kv_cache_config: KVCacheConfig,
+        kv_start: torch.Tensor,
+        first_kv_start: torch.Tensor,
+        is_padding: torch.Tensor,
+        dp_metadata: DPMetadata | None = None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+    ) -> ForwardContext:
+        """The forward context of a replay batch, with its attention metadata.
+        The replay layers read window KV from `kv_start` on; the first one wrote
+        every row's, so its windows start at the step's `first_kv_start`."""
+        layers = self.decoder_replay_layers
+        assert layers is not None and self._replay_attn_groups is not None
+        replay_groups, first_swa_groups = self._replay_attn_groups
+        attn_metadata = super().prepare_attn(
+            batch,
+            CUDAGraphMode.NONE,
+            block_tables,
+            slot_mappings,
+            replay_groups,
+            kv_cache_config,
+            model_specific_attn_metadata=ReplayAttnMetadata(kv_start),
+        )
+        first_swa = layers.first_swa_prefix
+        attn_metadata[first_swa] = super().prepare_attn(
+            batch,
+            CUDAGraphMode.NONE,
+            block_tables,
+            slot_mappings,
+            first_swa_groups,
+            kv_cache_config,
+            model_specific_attn_metadata=ReplayAttnMetadata(first_kv_start),
+        )[first_swa]
+        return create_forward_context(
+            attn_metadata,
+            self.vllm_config,
+            dp_metadata=dp_metadata,
+            is_padding=is_padding,
+            cudagraph_runtime_mode=cudagraph_runtime_mode,
+            batch_descriptor=BatchDescriptor(num_tokens=batch.num_tokens_after_padding),
+            slot_mapping=build_slot_mappings_by_layer(slot_mappings, kv_cache_config),
+        )
+
+    def _replay_parts(
+        self,
+        kept_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        kept_slot_mappings: torch.Tensor,
+        kv_cache_config: KVCacheConfig,
+        replay_start: torch.Tensor,
+    ) -> ReplayParts | None:
+        """The parts an eager step's replay batch runs as (`ReplayBatch.parts`),
+        or None to run it whole."""
+        return None
 
     def capture_inner_cudagraphs(
         self,

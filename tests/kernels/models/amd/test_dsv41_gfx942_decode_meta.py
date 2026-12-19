@@ -205,6 +205,86 @@ def test_swa_decode_meta_matches_vllm_ops(noncausal, max_reqs, cases):
     )
 
 
+@pytest.mark.parametrize("decodes", [[], [6], [1, 6, 6]])
+def test_swa_decode_meta_of_replay_parts(decodes):
+    """A prefill's replay batch run as parts (`split_replay_rows`): a part is a
+    decode-only step whose last request ends where the part does, and every
+    row gets the window that vLLM's ops give it in the whole batch."""
+    from vllm.models.deepseek_v41.amd.model_state import split_replay_rows
+    from vllm.models.deepseek_v41.amd.ops import swa_decode_meta
+
+    part_rows, block_size = swa_decode_meta.GFX942_MAX_ROWS, 64
+    g = torch.Generator().manual_seed(len(decodes))
+    # the decodes' rows, then the prefill's last WINDOW rows
+    kept = torch.tensor([*decodes, WINDOW])
+    num_reqs, n = len(kept), int(kept.sum())
+    seq_lens = torch.tensor(
+        [int(torch.randint(k, 5000, (1,), generator=g)) for k in decodes] + [4000],
+        dtype=torch.int32,
+    )
+    starts = torch.zeros(num_reqs + 1, dtype=torch.int32)
+    starts[1:] = kept.cumsum(0)
+    block_table = torch.randint(
+        1, 200000, (MAX_SEQS, 5000 // block_size + 2), generator=g, dtype=torch.int32
+    ).cuda()
+    slot_mapping = torch.randint(0, 1 << 30, (n,), generator=g).cuda()
+    replay = torch.zeros(MAX_SEQS + 1, dtype=torch.int32)
+    replay[num_reqs - 1] = 4000 - 100  # a replay start inside the prefill's window
+    replay = replay.cuda()
+
+    def token_to_req(lens):
+        return torch.repeat_interleave(
+            torch.arange(len(lens), dtype=torch.int32), lens
+        ).cuda()
+
+    whole = dict(
+        n=n,
+        block_size=block_size,
+        slot_mapping=slot_mapping,
+        query_start_loc=starts.cuda(),
+        seq_lens=seq_lens.cuda(),
+        token_to_req=token_to_req(kept),
+        block_table=block_table,
+        replay_start=replay,
+    )
+    b = _swa_buffers(WINDOW, False)
+    _swa_old_ops(whole, b)
+    want_indices, want_lens = b["indices"][:n].clone(), b["lens"][:n].clone()
+
+    before, last = n - WINDOW, num_reqs - 1
+    parts = split_replay_rows(kept.numpy(), part_rows, 6, WINDOW)
+    assert parts is not None and len(parts) == (5 if decodes else 4)
+    for p, (lo, hi) in enumerate(parts):
+        first_req, lo = (0, 0) if p == 0 else (last, before + lo)
+        hi += before
+        part_starts = (starts[first_req:] - lo).clamp(0, part_rows)
+        part_seq_lens = seq_lens[first_req:].clone()
+        part_seq_lens[-1] -= n - hi
+        b = _swa_buffers(WINDOW, False)
+        for key in ("indices", "lens", "ragged", "indptr"):
+            b[key].fill_(-7)
+        swa_decode_meta.launch(
+            slot_mapping[lo:hi].clone(),
+            b["is_valid"][:part_rows],
+            b["indices"],
+            b["lens"],
+            b["ragged"],
+            b["indptr"],
+            b["counts"],
+            part_starts.cuda(),
+            part_seq_lens.cuda(),
+            token_to_req(part_starts.diff()),
+            block_table[first_req:].clone(),
+            replay[first_req:].clone(),
+            part_rows,
+            WINDOW,
+            block_size,
+            noncausal=False,
+        )
+        assert torch.equal(b["lens"][:part_rows], want_lens[lo:hi]), (p, lo, hi)
+        assert torch.equal(b["indices"][:part_rows], want_indices[lo:hi]), (p, lo, hi)
+
+
 def _topk_case(
     g, max_rows
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]:

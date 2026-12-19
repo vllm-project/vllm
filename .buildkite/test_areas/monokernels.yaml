@@ -119,6 +119,8 @@ steps:
   source_file_dependencies:
   - docker/Dockerfile.rocm_base
   - vllm/models/deepseek_v41/amd/
+  - vllm/models/deepseek_v41/decoder_replay_layers.py
+  - vllm/models/deepseek_v41/nvidia/model_state.py
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
   - tests/models/test_dsv41_mono_numerics.py
   - tests/models/test_dsv41_mono_layers.py
@@ -198,6 +200,7 @@ steps:
   - vllm/models/deepseek_v41/amd/ops/fused_markov.py
   - vllm/models/deepseek_v41/amd/rocm.py
   - vllm/models/deepseek_v41/amd/mhc.py
+  - vllm/models/deepseek_v41/amd/model_state.py
   - vllm/models/deepseek_v4/amd/silu_and_mul_mxfp8.py
   - vllm/models/deepseek_v4/amd/model.py
   - vllm/model_executor/layers/mhc.py
