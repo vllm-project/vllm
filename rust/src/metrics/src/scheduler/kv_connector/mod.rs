@@ -321,6 +321,7 @@ mod tests {
             num_kv_expired_reqs: vec![1],
             num_notifications_after_expiry: vec![2],
             num_declined_expired_reads: vec![1, 1],
+            num_kv_block_validation_failures: vec![1, 1, 1],
         }
     }
 
@@ -370,6 +371,7 @@ mod tests {
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 6.0
             vllm:nixl_num_failed_notifications_total{model_name="model",engine="0"} 1
             vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 2
+            vllm:nixl_num_kv_block_validation_failures_total{model_name="model",engine="0"} 3
             vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 1
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 2
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 2
@@ -439,6 +441,7 @@ mod tests {
             vllm:nixl_num_descriptors_sum{model_name="model",engine="0"} 0.0
             vllm:nixl_num_failed_notifications_total{model_name="model",engine="0"} 0
             vllm:nixl_num_failed_transfers_total{model_name="model",engine="0"} 0
+            vllm:nixl_num_kv_block_validation_failures_total{model_name="model",engine="0"} 0
             vllm:nixl_num_kv_expired_reqs_total{model_name="model",engine="0"} 0
             vllm:nixl_num_notifications_after_expiry_total{model_name="model",engine="0"} 0
             vllm:nixl_post_time_seconds_count{model_name="model",engine="0"} 0

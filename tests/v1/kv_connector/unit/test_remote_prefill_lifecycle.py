@@ -428,6 +428,36 @@ def test_pending_kv_transfers_while_aborted_load_in_flight():
     assert not scheduler.schedule().has_pending_kv_transfers
 
 
+def test_aborted_load_keeps_its_blocks_until_the_transfer_reports_done():
+    """A load aborted after the worker got it (queued behind a handshake or in
+    flight) can still write its blocks, so they must not be handed to another
+    request before the worker reports the transfer done."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_pool = scheduler.kv_cache_manager.block_pool
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    num_free = block_pool.get_num_free_blocks()
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    num_held = num_free - block_pool.get_num_free_blocks()
+    assert num_held > 0
+
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(scheduler_output, create_model_runner_output([]))
+    scheduler.schedule()
+    assert block_pool.get_num_free_blocks() == num_free - num_held
+
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        create_model_runner_output(reqs=[], finished_recving={request.request_id}),
+    )
+    assert block_pool.get_num_free_blocks() == num_free
+
+
 def test_interleaved_lifecycle():
     """Test Remote Prefills Work Well With Other Requests."""
     vllm_config = create_vllm_config()
