@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast
 
@@ -21,6 +22,7 @@ from .data import (
     BlockTransferPlan,
     KVLayoutPlanner,
     StoreEventResult,
+    TransferFailureReason,
     TransferJobState,
     TransferJobStatus,
     UMBPConnectorMetadata,
@@ -313,7 +315,7 @@ class UMBPStoreConnectorWorker:
             return
         for request_id in preempted:
             for job in self._load_jobs.pop(request_id, {}).values():
-                self._cancel_job(job)
+                self._observe_load_job(job, self._cancel_job)
         for jobs in [self._store_jobs, *(batch.jobs for batch in self._pending_stores)]:
             for request_id, job in jobs.items():
                 plan_request_id = (
@@ -347,9 +349,10 @@ class UMBPStoreConnectorWorker:
         return None, recving or None
 
     def _drain_load_jobs(self, *, wait: bool) -> None:
+        observe = self.runtime.wait if wait else self.runtime.poll
         for request_id, jobs in list(self._load_jobs.items()):
             for layer, job in list(jobs.items()):
-                result = self.runtime.wait(job) if wait else self.runtime.poll(job)
+                result = self._observe_load_job(job, observe)
                 if result is None:
                     continue
                 del jobs[layer]
@@ -358,6 +361,22 @@ class UMBPStoreConnectorWorker:
                 del self._load_jobs[request_id]
                 if self._report_load_completions:
                     self._finished_recving.add(request_id)
+
+    def _observe_load_job(
+        self,
+        job: TransferJobState,
+        observe: Callable[[TransferJobState], TransferJobState | None],
+    ) -> TransferJobState | None:
+        had_deadline = job.deadline_observed
+        try:
+            result = observe(job)
+        finally:
+            if job.deadline_observed and not had_deadline:
+                self._stats.record("load", deadline_exceeded_jobs=1)
+        if result is not None and result.status == TransferJobStatus.FAILED:
+            reason = result.failure_reason or TransferFailureReason.OTHER
+            self._stats.record("load", failed_jobs_by_reason={reason.value: 1})
+        return result
 
     def get_failed_recving(self) -> set[str]:
         failed = self._failed_recving - self._load_jobs.keys()

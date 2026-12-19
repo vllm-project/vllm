@@ -11,7 +11,13 @@ import socket
 import threading
 import time
 from collections.abc import Iterable, Sequence
-from concurrent.futures import Executor, Future, ThreadPoolExecutor, TimeoutError
+from concurrent.futures import (
+    CancelledError,
+    Executor,
+    Future,
+    ThreadPoolExecutor,
+    TimeoutError,
+)
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
@@ -29,6 +35,7 @@ from ..data import (
     BlockTransferPlan,
     KVLayoutDescriptor,
     RankTopology,
+    TransferFailureReason,
     TransferJobState,
     TransferJobStatus,
 )
@@ -606,19 +613,37 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
             sum(len(plan_sizes) for plan_sizes in sizes),
             sum(sum(plan_sizes) for plan_sizes in sizes),
         )
-        results = self.client.batch_get_ranges_into_ptr(keys, pointers, sizes, offsets)
+        try:
+            results = self.client.batch_get_ranges_into_ptr(
+                keys, pointers, sizes, offsets
+            )
+        except TimeoutError as exc:
+            # MORI returned control of the destinations, unlike a wait deadline.
+            job.fail(keys, str(exc), TransferFailureReason.BACKEND_TIMEOUT)
+            return job
         logger.debug(
             "MORI UMBP range load returned request=%s plans=%d elapsed=%.3fs",
             request_id,
             len(plans),
             time.monotonic() - started_at,
         )
+        if len(results) != len(keys):
+            job.fail(
+                keys,
+                f"MORI UMBP returned {len(results)} load results for {len(keys)} keys",
+                TransferFailureReason.INVALID_RESPONSE,
+            )
+            return job
         completed = [key for key, ok in zip(keys, results, strict=True) if ok]
         failed = [key for key, ok in zip(keys, results, strict=True) if not ok]
         if completed:
             job.complete(completed)
         if failed:
-            job.fail(failed, "MORI UMBP range load failed")
+            job.fail(
+                failed,
+                "MORI UMBP range load failed",
+                TransferFailureReason.BACKEND_FAILURE,
+            )
         return job
 
     def store_blocks(
@@ -721,25 +746,27 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
         if future is None:
             return job
         try:
-            return future.result(timeout=self._timeout_s)
+            # Wait for completion without raising an exception from the transfer.
+            future.exception(timeout=self._timeout_s)
+        except CancelledError:
+            pass  # Consume the terminal state below, just as poll() does.
         except TimeoutError as exc:
             if not future.done():
                 # The transfer still owns GPU pointers. Abort this engine step
                 # rather than reporting completion and allowing block reuse.
+                if future.running():
+                    job.deadline_observed = True
                 raise TimeoutError(
                     "MORI UMBP transfer timed out with buffers still in use"
                 ) from exc
-            job.fail([plan.key for plan in job.plans], str(exc))
-            return job
-        except Exception as exc:
-            job.fail([plan.key for plan in job.plans], str(exc))
-            return job
-        finally:
-            if future.done():
-                with self._job_lock:
-                    self._futures.pop(id(job), None)
-                    self._store_deadlines.pop(id(job), None)
-                    self._load_deadlines.pop(id(job), None)
+        return self._finish_future(job, future)
+
+    def _past_deadline(self, job: TransferJobState) -> bool:
+        with self._job_lock:
+            deadline = self._store_deadlines.get(
+                id(job), self._load_deadlines.get(id(job))
+            )
+        return deadline is not None and time.monotonic() >= deadline
 
     def poll(self, job: TransferJobState) -> TransferJobState | None:
         with self._job_lock:
@@ -753,24 +780,27 @@ class _MoriWorkerHandle(UMBPWorkerHandle):
                 return job
             return None
         if not future.done():
-            with self._job_lock:
-                deadline = self._store_deadlines.get(
-                    id(job), self._load_deadlines.get(id(job))
-                )
-            if deadline is not None and time.monotonic() >= deadline:
+            if self._past_deadline(job):
+                job.deadline_observed = True
                 raise TimeoutError(
                     "MORI UMBP transfer timed out with buffers still in use"
                 )
             return None
-        with self._job_lock:
-            self._futures.pop(id(job), None)
-            self._store_deadlines.pop(id(job), None)
-            self._load_deadlines.pop(id(job), None)
+        return self._finish_future(job, future)
+
+    def _finish_future(
+        self, job: TransferJobState, future: Future[TransferJobState]
+    ) -> TransferJobState:
         try:
             return future.result()
         except Exception as exc:
-            job.fail([plan.key for plan in job.plans], str(exc))
+            job.fail(job.keys, str(exc))
             return job
+        finally:
+            with self._job_lock:
+                self._futures.pop(id(job), None)
+                self._store_deadlines.pop(id(job), None)
+                self._load_deadlines.pop(id(job), None)
 
     def publish(self, job: TransferJobState) -> None:
         if job.status.value != "completed":
