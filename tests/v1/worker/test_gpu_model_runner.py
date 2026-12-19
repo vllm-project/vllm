@@ -939,3 +939,56 @@ def test_v2_runner_snapshots_late_interleave_adjustment(monkeypatch):
 
 def test_get_block_table_width_aligns_to_128_tokens():
     assert get_block_table_width(1875, 64) == 1876
+
+
+@pytest.mark.parametrize("first_backend", ["turboquant", "plain"])
+def test_turboquant_skip_layers_keep_the_mamba_page_small(first_backend):
+    """TurboQuant with full-precision skip layers on a hybrid model. Sizing the
+    hybrid block for lcm(TurboQuant page, skip page) per token (97 times the
+    skip page for Qwen3.5-9B) grew the block several times past what a Mamba
+    state needs, so few Mamba blocks fit and startup failed on max_num_seqs.
+    In serving the first backend is a plain (non-packing) one, so check both."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.utils.math_utils import cdiv
+    from vllm.v1.attention.backends.turboquant_attn import (
+        TurboQuantAttentionBackend,
+    )
+    from vllm.v1.kv_cache_interface import MambaSpec, get_kv_quant_mode
+
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+    cache_config = vllm_config.cache_config
+    cache_config.cache_dtype = "turboquant_k8v4"
+    cache_config.kv_cache_dtype_skip_layers = ["3"]
+    model_config = vllm_config.model_config
+    backend = (
+        TurboQuantAttentionBackend
+        if first_backend == "turboquant"
+        else _mock_backend([MultipleOf(16)])
+    )
+    packed_page = TurboQuantAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=1,
+            num_kv_heads=model_config.get_num_kv_heads(vllm_config.parallel_config),
+            head_size=model_config.get_head_size(),
+            dtype=torch.uint8,
+            kv_quant_mode=get_kv_quant_mode("turboquant_k8v4"),
+        )
+    ).page_size_bytes
+    model_cls, _ = ModelRegistry.resolve_model_cls(
+        model_config.architecture, model_config=model_config
+    )
+    mamba_page = MambaSpec(
+        shapes=model_cls.get_mamba_state_shape_from_config(vllm_config),
+        dtypes=model_cls.get_mamba_state_dtype_from_config(vllm_config),
+        block_size=-1,
+    ).page_size_bytes
+
+    Platform._align_hybrid_block_size(vllm_config, backend)
+    Platform._align_heterogeneous_kv_block_size(vllm_config, backend)
+
+    block_size = cache_config.block_size
+    # The smallest 16-token block whose packed page holds a Mamba state.
+    packed_block = 16 * cdiv(mamba_page, 16 * packed_page)
+    assert block_size * packed_page >= mamba_page
+    assert block_size <= 2 * packed_block, (block_size, packed_block)
