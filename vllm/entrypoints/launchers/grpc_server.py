@@ -42,7 +42,6 @@ except ImportError as e:
 
 import uvloop
 
-from vllm import envs
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.entrypoints.common.startup import log_version_and_model
 from vllm.logger import configure_logging_from_args, init_logger
@@ -245,7 +244,9 @@ async def serve_grpc(args: argparse.Namespace):
 
             async def _force_log():
                 while True:
-                    await asyncio.sleep(envs.VLLM_LOG_STATS_INTERVAL)
+                    # engine_args carries the env-resolved value; the raw
+                    # namespace does not.
+                    await asyncio.sleep(engine_args.log_stats_interval)
                     await async_llm.do_log_stats()
 
             stats_task = asyncio.create_task(_force_log())
