@@ -24,7 +24,7 @@ import vllm.envs as envs
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.transformers_utils.repo_utils import hf_api
+from vllm.transformers_utils.repo_utils import _WEIGHT_FILE_PATTERNS, hf_api
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.import_utils import PlaceholderModule
 
@@ -605,9 +605,7 @@ def serialize_extra_artifacts(
             revision=revision,
             local_dir=tmpdir,
             ignore_patterns=[
-                "*.pt",
-                "*.safetensors",
-                "*.bin",
+                *_WEIGHT_FILE_PATTERNS,
                 "*.cache",
                 "*.gitattributes",
                 "*.md",
