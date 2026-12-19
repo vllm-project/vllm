@@ -34,6 +34,7 @@ from vllm.v1.worker.cpu.topk_topp_sampler import apply_top_k_top_p
 
 if TYPE_CHECKING:
     from vllm.config.reasoning import ReasoningConfig
+    from vllm.v1.worker.gpu.sample import logits_processor as custom_lp
 
 logger = init_logger(__name__)
 
@@ -543,6 +544,7 @@ class CPUSampler:
         use_fp64_gumbel: bool = False,
         enable_trace_replay: bool = False,
         return_sampling_mask: bool = False,
+        custom_logits_processors: Sequence[custom_lp.LogitsProcessor] = (),
     ):
         self.logprobs_mode = logprobs_mode
         self.compute_nans = envs.VLLM_COMPUTE_NANS_IN_LOGITS  # False by default.
@@ -558,10 +560,12 @@ class CPUSampler:
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
-        self.logits_processors: list[LogitsProcessor] = [
+        self.custom_logits_processors = list(custom_logits_processors)
+        self.logits_processors: list[LogitsProcessor | custom_lp.LogitsProcessor] = [
             logit_bias_state,
             self.penalties_state,
             bad_words_state,
+            *self.custom_logits_processors,
         ]
 
         self.logprob_token_ids_state = LogprobTokenIdsState(max_num_reqs, device)
@@ -586,6 +590,10 @@ class CPUSampler:
         self.logprob_token_ids_state.add_request(req_idx, sampling_params)
         if self.trace_replay_state is not None:
             self.trace_replay_state.add_request(req_idx, sampling_params)
+
+    def apply_staged_writes(self) -> None:
+        for processor in self.custom_logits_processors:
+            processor.apply_staged_writes()
 
     def get_logprobs_dims(
         self, idx_mapping_np: np.ndarray, include_token_ids: bool = True
