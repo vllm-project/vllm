@@ -217,7 +217,11 @@ variants:
     # NVFP4 experts as stored (Blackwell runs them natively): 413.1B x 0.53
     # bytes + 17.5 GB of other weights ≈ 237 GB, x 1.2 ≈ 285 GB.
     vram_minimum_gb: 285
-    description: "MXFP8 dense layers + NVFP4 experts with NVFP4 KV and indexer K caches. Blackwell runs the NVFP4 experts natively; MI355X re-quantizes them to MXFP8 for the AITER MoE."
+    description: >-
+      MXFP8 dense layers and NVFP4 expert weights. NVIDIA runs the experts
+      natively; AMD re-quantizes them to MXFP8 for AITER MoE. The main and
+      indexer K caches default to BF16 on MI300X and MI325X, and to NVFP4
+      on MI355X and NVIDIA.
     hardware_overrides:
       # MI355X re-quantizes the experts to MXFP8 at load: 413.1B x 1.03 bytes
       # + 17.5 GB ≈ 444 GB (measured 105.0 GiB per TP4 rank), x 1.2 ≈ 533 GB.
