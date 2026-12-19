@@ -16,6 +16,8 @@
 # limitations under the License.
 """Transformers modeling backend mixin for multi-modal models."""
 
+import copy
+import inspect
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -33,6 +35,8 @@ from vllm.compilation.decorators import should_torch_compile_mm_encoder
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention import MMEncoderAttention
+from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsMRoPE,
@@ -40,6 +44,7 @@ from vllm.model_executor.models.interfaces import (
     _require_is_multimodal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.vision import get_vit_attn_backend
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalKwargsItems
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalFieldConfig
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, MultiModalDataParser
@@ -63,8 +68,10 @@ from vllm.multimodal.utils import get_load_audio_from_video
 from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .base import Base
+from .base import VLLM_ATTN_ATTR, Base, EncoderClasses
+from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
 from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
@@ -1229,6 +1236,21 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         )
 
 
+def requires_cu_seqlens(module: torch.nn.Module) -> bool:
+    """Does `module` always attend to sequences packed by `cu_seqlens`?"""
+    param = inspect.signature(module.forward).parameters.get("cu_seqlens")
+    return param is not None and param.default is param.empty
+
+
+def is_packed_attention(module: Any) -> bool:
+    """Is `module` an in-tree encoder attention which requires `cu_seqlens`?
+
+    Remote code may not follow the in-tree pattern, so it is left as it is."""
+    in_tree = type(module).__module__.startswith("transformers.")
+    has_heads = hasattr(module, "num_heads") and hasattr(module, "head_dim")
+    return in_tree and has_heads and requires_cu_seqlens(module)
+
+
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
@@ -1351,17 +1373,28 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _find_encoder_classes(
         self, model: "PreTrainedModel"
-    ) -> dict[str, type["PreTrainedModel"]]:
+    ) -> dict[str, EncoderClasses]:
         """Modalities whose encoder cannot be told apart from the model itself are
         omitted, as are those `get_encoder` rejects or has no encoder for."""
-        encoder_classes: dict[str, type[PreTrainedModel]] = {}
+        encoder_classes: dict[str, EncoderClasses] = {}
         for modality in _MODALITY_TO_TOKEN_TYPE_ID:
             try:
                 encoder = model.get_encoder(modality=modality)
             except (TypeError, ValueError):
                 continue
             if encoder is not None and type(encoder) is not type(model):
-                encoder_classes[modality] = type(encoder)
+                # Modules are visited outermost first. If that is the attention, its
+                # layer is compiled instead, as `QKVFuser` replaces its projections
+                blocks = (
+                    type(encoder.get_submodule(n.rpartition(".")[0]))
+                    if is_packed_attention(m)
+                    else type(m)
+                    for n, m in encoder.named_modules()
+                    if requires_cu_seqlens(m)
+                )
+                encoder_classes[modality] = EncoderClasses(
+                    type(encoder), next(blocks, None)
+                )
         return encoder_classes
 
     @contextmanager
@@ -1397,7 +1430,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # One encoder often serves several modalities, and may only be skipped when
         # all of them are disabled, so mark it once for the whole set
         modalities_by_encoder = defaultdict(set)
-        for modality, encoder_cls in encoder_classes.items():
+        for modality, (encoder_cls, _) in encoder_classes.items():
             if modality in supported_modalities:
                 modalities_by_encoder[encoder_cls].add(modality)
 
@@ -1435,21 +1468,92 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
             logger.warning_once(
                 "Multimodal encoder compilation with the Transformers modeling backend "
                 "is an experimental feature. It relies on:\n"
-                "- The encoder being torch compilable.\n"
-                "- The encoder's non-tensor inputs being type hinted, because "
-                "unannotated inputs are assumed to be tensors.\n"
-                "- The 0-th dimension of all tensor inputs to the encoder being the "
-                "dynamic dimension (e.g. sequence length, number of patches).\n"
+                "- The encoder being torch compilable, or its blocks for encoders "
+                "which batch images by `cu_seqlens`.\n"
+                "- The non-tensor inputs of the compiled modules being type hinted, "
+                "because unannotated inputs are assumed to be tensors.\n"
+                "- The 0-th dimension of all tensor inputs to the encoder (-2 for "
+                "blocks) being the dynamic dimension (e.g. sequence length).\n"
                 "Please report any issues you encounter to help us improve it."
             )
+            # With FlashInfer, encoders batching images by `cu_seqlens` keep splitting
+            # them per image (see `_create_model`), which cannot be compiled
+            mm_config = self.model_config.get_multimodal_config()
+            flashinfer = (
+                mm_config.mm_encoder_attn_backend == AttentionBackendEnum.FLASHINFER
+            )
             # One encoder can serve several modalities, and must only be decorated once
-            for encoder_cls in dict.fromkeys(encoder_classes.values()):
+            for encoder_cls, block_cls in dict.fromkeys(encoder_classes.values()):
+                if block_cls is not None and flashinfer:
+                    logger.warning_once(
+                        "%s is not compiled with the FlashInfer encoder attention "
+                        "backend, as it splits the images to attend to them.",
+                        encoder_cls.__name__,
+                    )
+                    continue
+                # Encoders batching images by `cu_seqlens` derive it with data-dependent
+                # ops, so only their blocks are compiled, like native vLLM
+                if block_cls is None:
+                    dynamic_arg_dims = infer_dynamic_arg_dims(encoder_cls)
+                else:
+                    # The sequence is dim -2 whether or not there is a batch dimension
+                    dynamic_arg_dims = infer_dynamic_arg_dims(
+                        block_cls, dim=-2, var_keyword=True
+                    )
+                    dynamic_arg_dims["cu_seqlens"] = 0
                 self._decorate_cls_for_torch_compile(
-                    cls=encoder_cls,
-                    dynamic_arg_dims=infer_dynamic_arg_dims(encoder_cls),
+                    cls=block_cls or encoder_cls,
+                    dynamic_arg_dims=dynamic_arg_dims,
                     enable_if=should_torch_compile_mm_encoder,
                     is_encoder=True,
                 )
+
+    def _create_model(self) -> "PreTrainedModel":
+        """Encoders batching images by `cu_seqlens` are switched to attend to them all
+        in one call, as by default they sync to split them and call once per image."""
+        model = super()._create_model()
+        # Transformers can't build a model from a config with this implementation, so
+        # set it afterwards, on a copy as `self.config` may be used to build others
+        for module in model.modules():
+            if not is_packed_attention(module):
+                continue
+            config = module.config
+            if config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL:
+                continue
+            # FlashInfer needs a `cu_seqlens` layout only native models precompute
+            backend = get_vit_attn_backend(module.head_dim, torch.get_default_dtype())
+            if backend == AttentionBackendEnum.FLASHINFER:
+                continue
+            packed_config = copy.deepcopy(config)
+            packed_config._attn_implementation = VLLM_MM_ENCODER_ATTN_IMPL
+            # The whole encoder shares it, to compute `max_seqlen` once for all layers
+            for other in model.modules():
+                if getattr(other, "config", None) is config:
+                    other.config = packed_config
+        return model
+
+    def _create_attention_instances(self, prefix: str = ""):
+        super()._create_attention_instances(prefix)
+        modules: Iterable[tuple[str, Any]] = self.model.named_modules(prefix="model")
+        for name, module in modules:
+            if (
+                is_packed_attention(module)
+                and module.config._attn_implementation == VLLM_MM_ENCODER_ATTN_IMPL
+            ):
+                kv_groups = getattr(module, "num_key_value_groups", 1)
+                num_heads = module.num_heads
+                num_kv_heads = num_heads // kv_groups
+                # Per rank, if `QKVFuser` sharded the projections
+                for qkv in module.children():
+                    if isinstance(qkv, QKVParallelLinear):
+                        num_heads, num_kv_heads = qkv.num_heads, qkv.num_kv_heads
+                attn = MMEncoderAttention(
+                    num_heads=num_heads,
+                    head_size=module.head_dim,
+                    num_kv_heads=num_kv_heads,
+                    prefix=f"{name}.{VLLM_ATTN_ATTR}",
+                )
+                setattr(module, VLLM_ATTN_ATTR, attn)
 
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate

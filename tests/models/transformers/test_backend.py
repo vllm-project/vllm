@@ -15,17 +15,22 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+from PIL import Image
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
     AutoModelForMultimodalLM,
+    AutoProcessor,
     PreTrainedConfig,
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.utils.generic import is_flash_attention_requested
 
+from vllm import SamplingParams
 from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
@@ -58,7 +63,10 @@ from vllm.model_executor.models.transformers.causal import (
     to_output_head,
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
-from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fusers.attention import (
+    VLLM_ATTN_IMPL,
+    VLLM_MM_ENCODER_ATTN_IMPL,
+)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -285,30 +293,102 @@ def test_output_head_fallback(
         assert has_head == [False]
 
 
+def save_tiny_llava_onevision_1_5(path) -> str:
+    """Its vision blocks get `position_embeddings` through `**kwargs`."""
+    repo = "Deep-VLM/LLaVA-OneVision-1.5-4B-Instruct-hf"
+    config = AutoConfig.from_pretrained(repo)
+    sizes = dict(hidden_size=64, num_attention_heads=4, intermediate_size=128)
+    config.vision_config.update(
+        sizes | dict(depth=2, num_hidden_layers=2, num_heads=4, out_hidden_size=64)
+    )
+    text = config.text_config
+    text.update(
+        sizes
+        | dict(num_hidden_layers=1, num_key_value_heads=2, head_dim=16)
+        | dict(layer_types=text.layer_types[:1])
+    )
+    model = AutoModelForImageTextToText.from_config(config)
+    # Same layout as the released checkpoints: the decoder is not nested twice
+    state_dict = model.state_dict()
+    state_dict = {
+        k.replace("model.model.", "model.", 1): v for k, v in state_dict.items()
+    }
+    save_file(state_dict, os.path.join(path, "model.safetensors"))
+    config.save_pretrained(path)
+    AutoProcessor.from_pretrained(repo).save_pretrained(path)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("model", "num_models", "overrides"),
+    [
+        # Unannotated and `torch.BoolTensor` inputs
+        ("HuggingFaceTB/SmolVLM-256M-Instruct", 2, {}),
+        # Batches images by `cu_seqlens`, so each of its 6 blocks is compiled
+        ("tiny-random/qwen3-vl", 7, {}),
+        # FlashInfer keeps its per-image split, so only the language model is compiled
+        ("tiny-random/qwen3-vl", 1, {"mm_encoder_attn_backend": "FLASHINFER"}),
+        # Its 2 blocks get `position_embeddings` through `**kwargs`
+        ("llava-onevision-1.5", 3, {}),
+        # Its 4 layers derive `max_seqlen` from `cu_seqlens`
+        ("optimum-intel-internal-testing/tiny-random-muse-glimmer", 5, {}),
+    ],
+)
 @create_new_process_for_each_test("spawn")
 def test_compile_mm_encoder(
-    vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
+    vllm_runner: type[VllmRunner],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    model: str,
+    num_models: int,
+    overrides: dict[str, Any],
 ) -> None:
-    """Idefics3's encoder has an unannotated and a `torch.BoolTensor` input."""
+    """The encoder compiles whatever the signature or attention it dispatches to,
+    and matches the uncompiled encoder."""
     # Disable multiprocessing so that the counter is in the same process
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    if model == "llava-onevision-1.5":
+        model = save_tiny_llava_onevision_1_5(tmp_path)
 
-    # One graph for the language model and one for the encoder
-    with (
-        compilation_counter.expect(num_models_seen=2),
-        vllm_runner(
-            "HuggingFaceTB/SmolVLM-256M-Instruct",
-            model_impl="transformers",
-            max_model_len=2048,
-            limit_mm_per_prompt={"image": 1},
-            gpu_memory_utilization=0.5,
-            compilation_config={
-                "mode": CompilationMode.VLLM_COMPILE,
-                "compile_mm_encoder": True,
-            },
-        ),
-    ):
-        pass
+    # The profile run compiles with one image, so serve two of different sizes
+    content: list[dict[str, Any]] = [
+        {"type": "image_pil", "image_pil": Image.new("RGB", size, color)}
+        for size, color in (((336, 336), "red"), ((224, 448), "green"))
+    ]
+    content.append({"type": "text", "text": "Describe the images."})
+    params = SamplingParams(temperature=0, max_tokens=4, logprobs=5)
+    kwargs: dict[str, Any] = dict(
+        model_impl="transformers",
+        max_model_len=2048,
+        limit_mm_per_prompt={"image": 2},
+        gpu_memory_utilization=0.5,
+        **overrides,
+    )
+    outputs = {}
+    # Compiled first: the counter only counts the first engine of the process
+    for compile_mm_encoder in (True, False):
+        compilation_config = {
+            "mode": CompilationMode.VLLM_COMPILE,
+            "compile_mm_encoder": compile_mm_encoder,
+        }
+        # One graph for the language model and one for each compiled encoder module
+        counter = compilation_counter.expect(num_models_seen=num_models)
+        with (
+            counter if compile_mm_encoder else contextlib.nullcontext(),
+            vllm_runner(model, compilation_config=compilation_config, **kwargs) as llm,
+        ):
+            output = llm.llm.chat([{"role": "user", "content": content}], params)
+        completion = output[0].outputs[0]
+        outputs[compile_mm_encoder] = [
+            (completion.token_ids, completion.text, completion.logprobs)
+        ]
+
+    check_logprobs_close(
+        outputs_0_lst=outputs[False],
+        outputs_1_lst=outputs[True],
+        name_0="eager",
+        name_1="compiled",
+    )
 
 
 def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
@@ -347,15 +427,23 @@ def test_infer_dynamic_arg_dims():
             mask: torch.BoolTensor | None = None,
             grid: tuple[int, int] = (1, 1),
             tiles: list[torch.Tensor] | None = None,
+            embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
             use_cache=False,
             logits_to_keep: int | torch.Tensor = 0,
             **kwargs,
         ):
             pass
 
-    dynamic = ("pixel_values", "position_ids", "mask")
+    dynamic = ("pixel_values", "position_ids", "mask", "embeddings")
     assert infer_dynamic_arg_dims(Encoder) == dict.fromkeys(dynamic, 0)
     assert infer_dynamic_arg_dims(Encoder, dim=1) == dict.fromkeys(dynamic, 1)
+
+
+def test_mm_encoder_attn_impl_flash():
+    """Transformers only takes the `cu_seqlens` branch if it thinks flash is used."""
+    assert is_flash_attention_requested(
+        requested_attention_implementation=VLLM_MM_ENCODER_ATTN_IMPL
+    )
 
 
 def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
@@ -886,7 +974,37 @@ def test_missing_encoders_are_skipped():
         def get_encoder(self, modality: str) -> nn.Module | None:
             return nn.Identity() if modality == "image" else None
 
-    assert MarkingStub()._find_encoder_classes(Model()) == {"image": nn.Identity}
+    assert MarkingStub()._find_encoder_classes(Model()) == {
+        "image": (nn.Identity, None)
+    }
+
+
+def test_attention_requiring_cu_seqlens_compiles_its_layer():
+    """HY-V4's vision attention is the outermost module requiring `cu_seqlens`, so its
+    layer is compiled instead, as `QKVFuser` replaces the attention's projections."""
+    from transformers.models.hy_v4_vl import modeling_hy_v4_vl as modeling
+
+    with torch.device("meta"):
+        model = AutoModel.from_config(AutoConfig.from_pretrained("tiny-random/hy4"))
+
+    stub = MarkingStub()  # ty: ignore[abstract-class-instantiation]
+    assert stub._find_encoder_classes(model) == {
+        "image": (modeling.HYV4VLVisionModel, modeling.HYV4VLVisionBlock)
+    }
+
+
+def test_remote_code_attention_is_left_as_is():
+    """Remote code attention which requires `cu_seqlens` may not follow the in-tree
+    pattern (e.g. have no `config`), so it keeps its own implementation."""
+    from vllm.model_executor.models.transformers.multimodal import is_packed_attention
+
+    class RemoteAttention(nn.Module):
+        num_heads, head_dim = 2, 8
+
+        def forward(self, hidden_states, cu_seqlens):
+            return hidden_states
+
+    assert not is_packed_attention(RemoteAttention())
 
 
 NUM_LAYERS = 4
