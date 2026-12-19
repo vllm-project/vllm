@@ -89,6 +89,14 @@ logger = init_logger(__name__)
 _KDA_GATE_LOGBOUND_MIN = -5.0
 
 
+def _aligned_contiguous_state_indices(state_indices: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous, 16-byte-aligned tensor for FlashInfer's CuTe-DSL
+    TVM-FFI ABI (zero-copy when already satisfied)."""
+    if not state_indices.is_contiguous() or state_indices.data_ptr() % 16 != 0:
+        return state_indices.clone(memory_format=torch.contiguous_format)
+    return state_indices
+
+
 def a_log_weight_loader(
     shard_axis: int,
 ) -> Callable[[torch.Tensor, torch.Tensor], None]:
@@ -1161,7 +1169,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 raw_beta=beta,
                 A_log=self.A_log,
                 dt_bias=self.dt_bias,
-                state_indices=spec_state_indices_tensor,
+                state_indices=_aligned_contiguous_state_indices(
+                    spec_state_indices_tensor
+                ),
                 query_start_loc=spec_query_start_loc,
                 num_accepted_tokens=num_accepted_tokens,
                 state=recurrent_state,
@@ -1192,7 +1202,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     raw_beta=beta,
                     A_log=self.A_log,
                     dt_bias=self.dt_bias,
-                    state_indices=state_indices,
+                    state_indices=_aligned_contiguous_state_indices(state_indices),
                     state=recurrent_state,
                     output_gate=g2[:num_actual_tokens],
                     norm_weight=self.decode_norm_weight,
