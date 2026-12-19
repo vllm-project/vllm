@@ -21,6 +21,7 @@ from vllm.utils.sparse_utils import (
     safe_to_dense,
 )
 
+from ..deepseek_v41_jpeg import DRAFT_INFO_KEY, VisionResizeConfig, draft_jpeg
 from ..image import (
     can_decode_with_torchcodec,
     convert_image_mode,
@@ -143,6 +144,15 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         # media loaders (e.g. custom implementations)
         # for flexible control.
         self.kwargs = kwargs
+        draft_config = kwargs.get("deepseek_v41_jpeg_draft")
+        if draft_config is not None and not isinstance(draft_config, dict):
+            raise ValueError("deepseek_v41_jpeg_draft must be an object or null")
+        try:
+            self.draft_config = (
+                VisionResizeConfig(**draft_config) if draft_config is not None else None
+            )
+        except TypeError as exc:
+            raise ValueError(f"Invalid deepseek_v41_jpeg_draft config: {exc}") from exc
 
         # Extract RGBA background color from kwargs if provided
         # Default to white background for backward compatibility
@@ -214,6 +224,11 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             ):
                 io_config = self._io_config(image.mode != self.image_mode)
                 return MediaWithBytes(tensor, data, io_config)
+            draft_info = (
+                draft_jpeg(image, self.draft_config)
+                if self.draft_config is not None
+                else None
+            )
             image = normalize_image(image)
             image.load()
             converted = self._convert_image_mode(image)
@@ -228,7 +243,17 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         ) as e:
             raise ValueError(f"Failed to load image: {e}") from e
 
-        return MediaWithBytes(converted, data, self._io_config(converted is not image))
+        io_config = self._io_config(converted is not image)
+        if draft_info is not None:
+            converted.info[DRAFT_INFO_KEY] = draft_info
+            io_config = io_config or {}
+            io_config["deepseek_v41_jpeg_draft"] = draft_info["config"]
+            logger.debug(
+                "MM_JPEG_DRAFT original_wh=%s decoded_wh=%s",
+                draft_info["original_wh"],
+                converted.size,
+            )
+        return MediaWithBytes(converted, data, io_config)
 
     def load_base64(
         self, media_type: str, data: str
