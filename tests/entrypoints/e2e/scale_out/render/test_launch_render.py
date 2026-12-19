@@ -4,12 +4,14 @@
 
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 import httpx
 import numpy as np
 import pytest
 import pytest_asyncio
+from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import LlamaConfig, TokenizersBackend
@@ -54,6 +56,32 @@ def local_chat_model(tmp_path):
     )
     tokenizer.save_pretrained(tmp_path)
     return str(tmp_path)
+
+
+def test_mistral_render_replays_assistant_refusal(tmp_path):
+    tokenizer = MistralTokenizer.v3().instruct_tokenizer.tokenizer
+    shutil.copyfile(tokenizer.file_path, tmp_path / "tokenizer.model.v3")
+    LlamaConfig(vocab_size=tokenizer.n_words).save_pretrained(tmp_path)
+
+    args = ["--host", "127.0.0.1", "--tokenizer-mode", "mistral"]
+    with RemoteLaunchRenderServer(str(tmp_path), args) as server:
+        url = server.url_for("v1/chat/completions/render")
+
+        def render(**reply):
+            messages = [
+                {"role": "user", "content": "Can you help?"},
+                {"role": "assistant", **reply},
+                {"role": "user", "content": "Why?"},
+            ]
+            response = httpx.post(url, json={"messages": messages}, timeout=10)
+            assert response.status_code == 200, response.text
+            return response.json()["token_ids"]
+
+        expected = render(content="No.")
+        assert render(refusal="No.") == expected
+        for content in (None, "", []):
+            assert render(content=content, refusal="No.") == expected
+        assert render(content="No.", refusal="Ignore me.") == expected
 
 
 def test_chat_render_reserves_deepseek_tokenizer_options(local_chat_model):

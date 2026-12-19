@@ -215,6 +215,10 @@ With the Python frontend's HF renderer, an assistant message with `content` set 
 `null`, `""`, or `[]` and a non-empty top-level `refusal` string renders like an
 explicit refusal content part. Non-empty `content` takes precedence.
 
+With `--tokenizer-mode mistral`, the Python frontend renders a non-empty top-level
+`refusal` as assistant text when `content` is missing, `null`, `""`, or `[]` and
+the message has no tool calls.
+
 `chat_template_kwargs` accepts template variables such as `enable_thinking`
 where supported by the renderer. The Python frontend reserves `tokenize`,
 `padding`, `max_length`, and `tokenizer_kwargs` for tokenizer configuration
