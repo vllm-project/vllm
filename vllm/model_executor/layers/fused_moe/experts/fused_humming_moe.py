@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused MoE utilities for Humming."""
 
+import copy
 import json
 import math
 from dataclasses import replace
@@ -178,6 +179,37 @@ def _humming_fp8_weight_schema(
     return config
 
 
+def _tune_sm120_indexed_humming_table(
+    table: list[tuple[int, int, dict[str, Any]]],
+    *,
+    shape_n: int,
+) -> list[tuple[int, int, dict[str, Any]]]:
+    """Disable Stream-K on SM120 indexed MoE (avoiding unordered cross-CTA BF16
+    atomicAdd partial reductions) while keeping N=1024 w13 saturated across 188
+    SMs up to M=48 via (8, 128, 64)."""
+    out: list[tuple[int, int, dict[str, Any]]] = []
+    for lo, hi, raw_cfg in table:
+        cfg = copy.deepcopy(raw_cfg)
+        cfg["use_stream_k"] = False
+        block_shape = tuple(cfg.get("block_shape", ()))
+        warp_shape = tuple(cfg.get("warp_shape", ()))
+        if (
+            shape_n == 1024
+            and lo == 16
+            and hi > 48
+            and block_shape == (8, 256, 32)
+            and warp_shape == (8, 32, 32)
+        ):
+            cfg_small = copy.deepcopy(cfg)
+            cfg_small["block_shape"] = (8, 128, 64)
+            cfg_small["warp_shape"] = (8, 32, 32)
+            out.append((16, 48, cfg_small))
+            out.append((48, hi, cfg))
+        else:
+            out.append((lo, hi, cfg))
+    return out
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
     @staticmethod
     def prepare_mxfp4_weights(
@@ -303,6 +335,20 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        if (
+            current_platform.is_device_capability_family(120)
+            and self.humming_gemm_type() == _hm.GemmType.INDEXED
+        ):
+            w13_cfg = self.humming_configs["w13"]
+            w2_cfg = self.humming_configs["w2"]
+            self.w13_tuning_config = _tune_sm120_indexed_humming_table(
+                self.w13_tuning_config,
+                shape_n=w13_cfg.shape_n - w13_cfg.pad_shape_n,
+            )
+            self.w2_tuning_config = _tune_sm120_indexed_humming_table(
+                self.w2_tuning_config,
+                shape_n=w2_cfg.shape_n - w2_cfg.pad_shape_n,
+            )
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)

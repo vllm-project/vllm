@@ -834,6 +834,10 @@ class QSAIndexerBackend(AttentionBackend):
         return QSAIndexerMetadataBuilder
 
     @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
+    @classmethod
     def get_supported_kernel_block_sizes(
         cls, kv_cache_spec: KVCacheSpec | None = None
     ) -> list[int | MultipleOf]:
