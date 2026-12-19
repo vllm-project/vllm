@@ -331,6 +331,8 @@ class TrtLlmFp8ExpertsModular(TrtLlmFp8ExpertsBase, mk.FusedMoEExpertsModular):
         from flashinfer.fused_moe import Fp8QuantizationType, WeightLayout
 
         topk_ids = topk_ids.to(dtype=torch.int32)
+        if apply_router_weight_on_input:
+            topk_weights = torch.ones_like(topk_weights)
 
         if a1q_scale is None:
             raise RuntimeError(
