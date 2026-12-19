@@ -31,6 +31,10 @@ To choose the kernel backend of quantized linear layers, for all of them with
 `--linear-backend` or per quantization type with `linear_backend_per_quant`,
 see [Kernel Backends](kernels.md#selecting-a-backend).
 
+On SM121 (DGX Spark), automatic selection uses Humming instead of Marlin
+for weight-only NVFP4 (W4A16) linear layers. Pass `--linear-backend marlin`
+to keep Marlin.
+
 ### RDNA4 MXFP4 with FlyDSL
 
 The `flydsl` linear backend supports dense MXFP4 weights on ROCm
