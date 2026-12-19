@@ -8,6 +8,7 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request, Response, Status};
+use vllm_engine_core_client::kv_events::connectable_snapshot_endpoint;
 use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::utility::{PauseMode as EnginePauseMode, SleepLevel};
 use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
@@ -599,6 +600,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         return Vec::new();
     }
 
+    let has_snapshot = connectable_snapshot_endpoint(config).is_some();
     let mut sources = vec![pb::KvEventSource {
         transport: "zmq".to_string(),
         endpoint: config.endpoint.clone(),
@@ -610,6 +612,8 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
         buffer_steps: config.buffer_steps,
         hwm: config.hwm,
         max_queue_size: config.max_queue_size,
+        snapshot_endpoint: config.snapshot_endpoint.clone().unwrap_or_default(),
+        grpc_snapshot: false,
     }];
     if config.frontend_endpoint.is_some() {
         sources.push(pb::KvEventSource {
@@ -617,6 +621,7 @@ pub(super) fn kv_event_sources(response: &EngineCoreReadyResponse) -> Vec<pb::Kv
             data_parallel_rank: Some(response.data_parallel_rank),
             encoding: "protobuf".to_string(),
             schema_version: 1,
+            grpc_snapshot: has_snapshot,
             ..Default::default()
         });
     }

@@ -14,8 +14,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
-use zeromq::prelude::{Socket, SocketSend};
-use zeromq::{DealerSocket, PubSocket, PushSocket, ZmqMessage};
+use zeromq::prelude::{Socket, SocketRecv, SocketSend};
+use zeromq::{DealerSocket, PubSocket, PushSocket, RouterSocket, ZmqMessage};
 
 use crate::EngineId;
 pub use crate::mock_engine::{MockCoordinatorSockets, MockEngineSockets};
@@ -325,6 +325,7 @@ impl MockKvEventPublisher {
                 publisher: "zmq".to_string(),
                 endpoint: "tcp://*:5557".to_string(),
                 replay_endpoint: None,
+                snapshot_endpoint: None,
                 buffer_steps: 10_000,
                 hwm: 100_000,
                 max_queue_size: 100_000,
@@ -343,5 +344,41 @@ impl MockKvEventPublisher {
         ];
         let message = ZmqMessage::try_from(frames).expect("KV event frames");
         self.events.send(message).await.expect("publish KV event batch");
+    }
+}
+
+/// Stand-in for `KVEventSnapshotRecorder`'s ZMQ ROUTER socket.
+pub struct MockKvSnapshotRouter {
+    router: RouterSocket,
+    pub endpoint: String,
+}
+
+impl MockKvSnapshotRouter {
+    pub async fn bind(ipc: &IpcNamespace) -> Self {
+        let endpoint = ipc.endpoint("kv-snapshot.sock");
+        let mut router = RouterSocket::new();
+        router.bind(&endpoint).await.expect("bind KV snapshot router");
+        Self { router, endpoint }
+    }
+
+    /// Receive one REQ snapshot request and reply with `(seq, publisher_id, chunks)`.
+    pub async fn serve_once(&mut self, seq: i64, publisher_id: [u8; 16], chunks: &[KvEventBatch]) {
+        let request = self.router.recv().await.expect("recv snapshot request").into_vec();
+        assert_eq!(request.len(), 3);
+        assert!(request[1].is_empty());
+        assert_eq!(request[2].as_ref(), b"snapshot");
+
+        let mut reply = vec![
+            request[0].clone(),
+            Bytes::new(),
+            Bytes::copy_from_slice(&seq.to_be_bytes()),
+            Bytes::copy_from_slice(&publisher_id),
+        ];
+        for chunk in chunks {
+            let payload = rmp_serde::to_vec_named(chunk).expect("encode snapshot chunk");
+            reply.push(Bytes::from(payload));
+        }
+        let message = ZmqMessage::try_from(reply).expect("snapshot reply frames");
+        self.router.send(message).await.expect("send snapshot reply");
     }
 }
