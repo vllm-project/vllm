@@ -1437,6 +1437,7 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     endif()
     include(cmake/external_projects/fmha_sm100.cmake)
     include(cmake/external_projects/flashkda.cmake)
+    include(cmake/octave_cuda.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 
     # vllm-flash-attn should be last as it overwrites some CMake functions
