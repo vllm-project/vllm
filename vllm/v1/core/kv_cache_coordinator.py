@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    make_block_hash_with_group_id,
     null_head_len,
     partial_hash_hits_enabled,
     trim_null_head,
@@ -372,17 +373,36 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+        self,
+        request: Request,
+        computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        snapshot_length: int | None = None,
     ) -> None:
-        for group_idx, group_blocks in enumerate(computed_blocks):
-            if group_blocks:
-                manager = self.single_type_managers[group_idx]
-                manager.block_pool.emit_cached_block_events(
-                    request,
-                    len(group_blocks),
-                    manager.block_size,
-                    group_idx,
+        for gid, blocks in enumerate(computed_blocks):
+            if not blocks:
+                continue
+            manager = self.single_type_managers[gid]
+            pool = manager.block_pool
+            size = manager.block_size
+            if snapshot_length is None:
+                pool.emit_cached_block_events(request, len(blocks), size, gid)
+                continue
+            # A snapshot can skip the head of a window and end inside a block.
+            first = null_head_len(blocks)
+            full, tail = divmod(snapshot_length, size)
+            stop = min(full, len(blocks))
+            if first < stop:
+                pool.emit_cached_block_events(
+                    request, stop - first, size, gid, start_block=first
                 )
+            if tail and first <= full < len(blocks):
+                # A longer physical block need not have a key at this boundary.
+                idx = snapshot_length // pool.hash_block_size - 1
+                key = make_block_hash_with_group_id(request.block_hashes[idx], gid)
+                if key in pool.block_keys(blocks[full]):
+                    pool.emit_cached_block_events(
+                        request, 1, pool.hash_block_size, gid, start_block=idx
+                    )
 
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""

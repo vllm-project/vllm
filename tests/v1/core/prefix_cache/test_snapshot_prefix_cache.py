@@ -775,6 +775,19 @@ def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     assert event.parent_block_hash == maybe_convert_block_hash(request.block_hashes[1])
     assert event.token_ids == list(range(32, 48))
 
+    manager = scheduler.kv_cache_manager
+    manager.enable_kv_cache_events = True
+    retry = _request(list(range(49)))
+    retry.kv_cache_report_mode = "full"
+    assert manager.get_computed_blocks(retry)[1] == 48
+    replayed = manager.block_pool.take_events()
+    assert {e.group_idx for e in replayed if isinstance(e, BlockStored)} == set(
+        range(4)
+    )
+    assert all(
+        isinstance(e, BlockStored) and e.token_ids == event.token_ids for e in replayed
+    )
+
 
 def test_cache_creation_counts_detached_checkpoint():
     scheduler = _scheduler(LAYOUTS["mamba32"](), num_blocks=64)
