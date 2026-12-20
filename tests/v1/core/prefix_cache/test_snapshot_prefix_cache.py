@@ -47,7 +47,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.core.snapshot import Snapshot
 from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
-from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, SnapshotLRU
+from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -446,7 +446,7 @@ def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
 
 
 def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
-    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
     roots = [_turn(scheduler, [i] * 17) for i in range(4)]
     cache = _cache(scheduler)
     pool = scheduler.kv_cache_manager.block_pool
@@ -481,7 +481,7 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
 
 
 def test_decode_eviction_order():
-    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
     cache = _cache(scheduler)
     prompt = list(range(40))
     _run(scheduler, _request(prompt, max_tokens=30))
@@ -490,41 +490,29 @@ def test_decode_eviction_order():
     assert _eviction_order(scheduler, labels) == ["32", "64"]
 
 
-@pytest.mark.parametrize("layout", ["mamba", "full", "swa"])
+@pytest.mark.parametrize("layout", ["mamba", "fa2", "swa"])
 def test_superseded_turn_goes_first(layout: str):
     """Block mode's `_deprioritize_superseded_state`: a superseded state goes
     first; without a Mamba group, eviction is plain LRU."""
-    extra = {
-        "mamba": [_mamba_group()],
-        "full": [_fa_group(name="attn2")],
-        "swa": [_swa_group()],
-    }[layout]
-    groups = [_fa_group(), *extra]
-    scheduler = _scheduler(groups, num_blocks=48)
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
     cache = _cache(scheduler)
     labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
     for name, base in (("a", 0), ("c", 1000)):
         for turn, end in enumerate((37, 53, 69)):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
-    if layout != "mamba":
-        assert isinstance(cache.eviction, SnapshotLRU)
+    if layout == "mamba":
+        expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
+    else:
         assert not cache.eviction.deprioritized and not cache.eviction.tips
-    order = _eviction_order(scheduler, labels)
-    assert (
-        order
-        == {
-            "mamba": ["a1", "c1", "b", "a2", "a3", "c2", "c3"],
-            "full": ["b", "a3", "a2", "a1", "c3", "c2", "c1"],
-            "swa": ["b", "a3", "a2", "a1", "c3", "c2", "c1"],
-        }[layout]
-    )
+        expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
+    assert _eviction_order(scheduler, labels) == expected
 
 
 def test_fork_point_is_not_deprioritized():
     """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
     LRU order when a branch moves on (`x3`), as in block mode."""
-    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
     cache = _cache(scheduler)
     a = list(range(32))
     x = a + list(range(1000, 1037))
@@ -533,7 +521,6 @@ def test_fork_point_is_not_deprioritized():
     labels[_turn(scheduler, x[:53])] = "x2"
     labels[_turn(scheduler, a + [2] * 21)] = "y2"
     labels[_turn(scheduler, x)] = "x3"
-    assert isinstance(cache.eviction, SnapshotLRU)
     assert not cache.eviction.deprioritized
     assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
 
@@ -831,7 +818,6 @@ def test_window_probe_borrows_until_allocation():
     assert _hit(scheduler, probe) < 48
     _run(scheduler, _request(prompt[:40]))
     cache = _cache(scheduler)
-    assert isinstance(cache.eviction, SnapshotLRU)
     before = list(cache.eviction.lru)
     request = _request(probe)
     manager = scheduler.kv_cache_manager
@@ -883,7 +869,6 @@ def test_shared_window_blocks_are_reclaimed():
     _run(scheduler, _request(prompt))
     _run(scheduler, _request(prompt[:96] + list(range(500, 533))))
     n96, n112, n128 = sorted(cache.nodes.values(), key=lambda n: n.position)
-    assert isinstance(cache.eviction, SnapshotLRU)
     assert list(cache.eviction.lru) == [n96, n112, n128]
     readers = [b for n in cache.eviction.lru for b in n.blocks[0]]
     readers += [
@@ -1046,26 +1031,21 @@ def test_duplicate_copies_and_repair():
     _run(scheduler)
 
     stored = _replay(events)
-    cached = Counter(
-        (
-            get_group_id(b.block_hash),
-            maybe_convert_block_hash(get_block_hash(b.block_hash)),
+    cached = set()
+    owned = Counter()
+    for block in pool.blocks:
+        if block.block_hash is None:
+            continue
+        key = (
+            get_group_id(block.block_hash),
+            maybe_convert_block_hash(get_block_hash(block.block_hash)),
         )
-        for b in pool.blocks
-        if b.block_hash is not None
-    )
-    assert (+stored).keys() == cached.keys()
-    # Each group holds one copy. Extra copies can keep their hashes on
-    # the free queue until the pool reuses them.
-    owned = Counter(
-        (
-            get_group_id(b.block_hash),
-            maybe_convert_block_hash(get_block_hash(b.block_hash)),
-        )
-        for b in pool.blocks
-        if b.cache_ref_cnt and b.block_hash is not None
-    )
-    assert owned == Counter(dict.fromkeys(cached, 1))
+        cached.add(key)
+        if block.cache_ref_cnt:
+            owned[key] += 1
+    assert (+stored).keys() == cached
+    # Only one copy per key is held. The others can remain on the free queue.
+    assert owned == Counter(cached)
     check_cache(cache, quiescent=True)
     pool.get_new_blocks(pool.get_num_free_blocks())
     assert not _hashed(scheduler)
@@ -1234,7 +1214,7 @@ def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int
 
 
 def test_reset_clears_the_index_only_when_the_pool_resets():
-    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64)
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
     cache = _cache(scheduler)
     prompt = list(range(53))
     _run(scheduler, _request(prompt))
@@ -1247,7 +1227,6 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     check_cache(cache)
     _run(scheduler)
     assert scheduler.reset_prefix_cache()
-    assert isinstance(cache.eviction, SnapshotLRU)
     assert not cache.nodes and not cache.eviction.lru
     assert not any(
         b.cache_ref_cnt for b in scheduler.kv_cache_manager.block_pool.blocks
@@ -1293,9 +1272,8 @@ class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
 def _load_scheduler(
     hybrid: bool, mode: str, policy: str = "recompute", **kwargs
 ) -> Scheduler:
-    kwargs.setdefault(
-        "groups", [_fa_group(), _mamba_group()] if hybrid else [_fa_group()]
-    )
+    if "groups" not in kwargs:
+        kwargs["groups"] = LAYOUTS["mamba" if hybrid else "fa"]()
     kwargs.setdefault("num_blocks", 32)
     return _scheduler(
         mode=mode,
@@ -1586,21 +1564,10 @@ def test_rejected_commit_adds_no_key():
     check_cache(cache, quiescent=True)
 
 
-def _sparse_swa_group() -> KVCacheGroup:
-    """A sliding window that snapshot mode does not classify."""
+def _unsupported_group(manager_cls, **params) -> KVCacheGroup:
+    """A subclass with no declared snapshot support."""
     return new_kv_cache_group(
-        ["sparse_swa"],
-        SparseSlidingWindowManager.layer_config(
-            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1),
-            sliding_window=40,
-        ),
-    )
-
-
-def _full_attention_subclass_group(manager_cls, **params) -> KVCacheGroup:
-    """A `FullAttentionManager` subclass snapshot mode does not classify."""
-    return new_kv_cache_group(
-        ["fa_subclass"],
+        [manager_cls.__name__],
         manager_cls.layer_config(
             new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1), **params
         ),
@@ -1611,11 +1578,17 @@ ROUTING = {
     **{name: (make, 1) for name, make in LAYOUTS.items()},
     "fa+replay": (lambda: [_fa_group(), _swa_group(bounded_replay=True)], 1),
     "mamba-only": (lambda: [_mamba_group()], 1),
-    "swa-dcp": (lambda: [_fa_group(), _swa_group()], 2),
-    "sparse-swa": (lambda: [_fa_group(), _sparse_swa_group()], 1),
-    "hisparse": (lambda: [_full_attention_subclass_group(HiSparseHostManager)], 1),
+    "swa-dcp": (LAYOUTS["swa"], 2),
+    "sparse-swa": (
+        lambda: [
+            _fa_group(),
+            _unsupported_group(SparseSlidingWindowManager, sliding_window=40),
+        ],
+        1,
+    ),
+    "hisparse": (lambda: [_unsupported_group(HiSparseHostManager)], 1),
     "sink": (
-        lambda: [_full_attention_subclass_group(SinkFullAttentionManager, sink_len=BS)],
+        lambda: [_unsupported_group(SinkFullAttentionManager, sink_len=BS)],
         1,
     ),
 }

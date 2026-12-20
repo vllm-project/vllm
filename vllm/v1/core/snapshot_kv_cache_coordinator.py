@@ -9,10 +9,7 @@ from typing import cast
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.kv_cache_coordinator import MultiGroupKVCacheCoordinator
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    KVCacheBlock,
-)
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
 from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
@@ -135,10 +132,10 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         pool = self.block_pool
         rid = request.request_id
         layout = self.layout
-        checkpoints = self._checkpoints.pop(rid, {})
+        checkpoints = self._checkpoints.pop(rid, None)
         start = cache.committed_length(rid)
         if layout.pending_group_ids:
-            positions: Sequence[int] = sorted(checkpoints)
+            positions: Sequence[int] = sorted(checkpoints) if checkpoints else ()
         else:
             end = min(
                 self.single_type_managers[gid].num_cached_block.get(rid, 0)
@@ -169,7 +166,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     request.block_hashes,
                     p,
                     tables,
-                    checkpoints.get(p),
+                    checkpoints[p] if checkpoints else None,
                     indexed_through=cache.max_position,
                 )
                 if state is None:
@@ -256,7 +253,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         """Finish cache bookkeeping while the managers still hold the blocks."""
         cache = self.snapshot_cache
         tables = self.get_blocks(request.request_id)
-        hit_length = cache.local_hit_length(request.request_id)
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         # Hash lookahead can leave a computed tail without a prefix key.
@@ -269,23 +265,16 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         self._commit_snapshots(request, tables, final_length=processed)
         if cache.sub_block:
             self._discard_unused_hashes(tables)
-        # Aborts and preemptions release the request without ending a turn.
-        end_turn = False
-        hit = junction = None
-        if self.layout.pending_group_ids and request.status in (
+        # Only a completed turn can supersede a previous checkpoint.
+        completed_turn = bool(self.layout.pending_group_ids) and request.status in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_REPETITION,
-        ):
-            end_turn = True
-            hashes = request.block_hashes
-            if hit_length:
-                hit = self.layout.key(hashes, hit_length)
-            fork = round_down(request.shared_prefix_boundary, self.layout.alignment)
-            if 0 < fork <= len(hashes) * self.layout.hash_block_size:
-                junction = self.layout.key(hashes, fork)
+        )
         released = cache.finish_request(
-            request.request_id, end_turn=end_turn, hit=hit, junction=junction
+            request.request_id,
+            completed_turn_hashes=request.block_hashes if completed_turn else None,
+            shared_prefix_boundary=request.shared_prefix_boundary,
         )
         self.block_pool.release_cache_held(released)
 

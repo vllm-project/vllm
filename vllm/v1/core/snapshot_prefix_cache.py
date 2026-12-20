@@ -13,12 +13,7 @@ from another cached copy or drops it and its subtree.
 
 import itertools
 from collections import OrderedDict
-from collections.abc import (
-    Iterable,
-    Iterator,
-    Mapping,
-    Sequence,
-)
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import Released
@@ -55,10 +50,7 @@ class SnapshotLRU:
         self.lru.pop(node, None)
         self.deprioritized.pop(node, None)
 
-    def add(self, node: Snapshot, *, accessed: bool = True) -> None:
-        if not accessed:
-            self._restore_order(node)
-            return
+    def add(self, node: Snapshot) -> None:
         self.clock += 1
         node.last_use = self.clock
         self.lru[node] = None
@@ -68,11 +60,7 @@ class SnapshotLRU:
             self.clock += 1
             node.last_use = self.clock
 
-    def _deprioritize(self, node: Snapshot) -> None:
-        self.discard(node)
-        self.deprioritized[node] = None
-
-    def _restore_order(self, node: Snapshot) -> None:
+    def restore_order(self, node: Snapshot) -> None:
         """Make `node` a candidate at its place by `last_use`."""
         if node.pins or node in self.lru:
             return
@@ -106,7 +94,8 @@ class SnapshotLRU:
             and not node.pins
             and (node.state is not None or not node.children)
         ):
-            self._deprioritize(node)
+            self.discard(node)
+            self.deprioritized[node] = None
 
         if len(tips) > max_entries:
             self.tips = {
@@ -368,11 +357,6 @@ class SnapshotCache:
         if node is not None and node.alive:
             self._move_pin(rs, node)
 
-    def local_hit_length(self, request_id: str) -> int:
-        """Length borrowed from the cache, which rollback must preserve."""
-        rs = self.reqs.get(request_id)
-        return rs.num_hit if rs is not None else 0
-
     def _move_pin(self, rs: _ReqState, node: Snapshot | None) -> None:
         """Move the request's single pin. Only unpinned tips rejoin the LRU."""
         old = rs.current_snapshot
@@ -484,9 +468,8 @@ class SnapshotCache:
         self,
         request_id: str,
         *,
-        end_turn: bool = False,
-        hit: BlockHash | None = None,
-        junction: BlockHash | None = None,
+        completed_turn_hashes: Sequence[BlockHash] | None = None,
+        shared_prefix_boundary: int = 0,
     ) -> Released:
         """Drop the request pin. Only completed turns affect retention."""
         rs = self.reqs.pop(request_id, None)
@@ -496,7 +479,13 @@ class SnapshotCache:
         if not self.hybrid and tip is not None and tip.alive:
             self.eviction.refresh_chain(tip)
         self._move_pin(rs, None)
-        if end_turn:
+        if completed_turn_hashes is not None:
+            hashes = completed_turn_hashes
+            hit = self.layout.key(hashes, rs.num_hit) if rs.num_hit else None
+            fork = round_down(shared_prefix_boundary, self.alignment)
+            junction = None
+            if 0 < fork <= len(hashes) * self.layout.hash_block_size:
+                junction = self.layout.key(hashes, fork)
             self.eviction.finish_turn(
                 tip, hit, junction, self.nodes, self.pool.num_gpu_blocks
             )
@@ -603,7 +592,7 @@ class SnapshotCache:
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
-                self.eviction.add(parent, accessed=False)
+                self.eviction.restore_order(parent)
                 break
             node, parent = parent, parent.parent
             moved += self._delete(node)

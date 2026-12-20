@@ -2,12 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Blocks and group requirements for resuming a cached prefix."""
 
-from collections.abc import (
-    Callable,
-    Iterator,
-    Mapping,
-    Sequence,
-)
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from math import lcm
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
