@@ -11,6 +11,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     PartialTransferError,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+    PeerAddr,
     build_block_descs_array,
     deserialize_region_layout,
     serialize_region_layout,
@@ -83,12 +84,13 @@ class NixlDataTransport(DataTransport):
         # blocks tensor). Held so that if this transport is retained in
         # _UNSETTLED at shutdown, the backing mmap stays alive until exit.
         self._region = region
-        # agent_name → remote dlist handle (from add_remote_peer, used by post_read)
-        self._peer_handles: dict[str, int] = {}
+        # agent_name → remote dlist handle and its descriptor count.
+        self._peer_handles: dict[str, tuple[int, int]] = {}
         # Active/unsettled READ handle → remote agent_name. Used to defer
         # remove_remote_agent() while orphaned READs remain in flight so NIXL
         # does not fail check_xfer_state() with NOT_FOUND before UCX finishes.
         self._handle_peers: dict[Any, str] = {}
+        self._handle_addrs: dict[Any, PeerAddr] = {}
         # Remote agents whose removal was deferred until their READs settle.
         self._deferred_peer_removals: set[str] = set()
         # Transfer handles that could not be safely released while still in
@@ -163,15 +165,14 @@ class NixlDataTransport(DataTransport):
         # Drain any already-settled parked handles first so a peer that just
         # finished draining can be re-registered immediately.
         self._reap_parked()
+        remote_blocks = build_block_descs_array(
+            *deserialize_region_layout(mem_descriptor)
+        )
+        remote_xfer_descs = self._nixl.get_xfer_descs(remote_blocks, _NIXL_DRAM)
         agent_name = self._nixl.add_remote_agent(metadata)
         try:
-            remote_blocks = build_block_descs_array(
-                *deserialize_region_layout(mem_descriptor)
-            )
-            remote_xfer_descs = self._nixl.get_xfer_descs(remote_blocks, _NIXL_DRAM)
-            self._peer_handles[agent_name] = self._nixl.prep_xfer_dlist(
-                agent_name, remote_xfer_descs
-            )
+            handle = self._nixl.prep_xfer_dlist(agent_name, remote_xfer_descs)
+            self._peer_handles[agent_name] = (handle, len(remote_blocks))
         except Exception:
             if agent_name not in self._peer_handles:
                 self.remove_remote_peer(agent_name)
@@ -191,6 +192,7 @@ class NixlDataTransport(DataTransport):
             )
 
     def _clear_handle_peer(self, handle: Any) -> None:
+        self._handle_addrs.pop(handle, None)
         agent_name = self._handle_peers.pop(handle, None)
         if (
             agent_name is not None
@@ -213,6 +215,11 @@ class NixlDataTransport(DataTransport):
         self._deferred_peer_removals.discard(agent_name)
         self._remove_remote_agent(agent_name)
 
+    def can_submit_read(self, peer: PeerAddr) -> bool:
+        return not any(
+            self._handle_addrs.get(handle) == peer for handle in self._parked
+        )
+
     def post_read(
         self,
         local_indices: list[int],
@@ -220,13 +227,21 @@ class NixlDataTransport(DataTransport):
         remote_indices: list[int],
         notif_msg: bytes,
         deadline: float | None = None,
+        *,
+        peer_addr: PeerAddr | None = None,
     ) -> Any:
+        if (peer_addr is not None and not self.can_submit_read(peer_addr)) or any(
+            self._handle_peers.get(handle) == agent_name for handle in self._parked
+        ):
+            raise RuntimeError("EC: NIXL READs suspended for this peer")
         if len(local_indices) != len(remote_indices):
             raise ValueError(
                 f"EC: local/remote block count mismatch "
                 f"({len(local_indices)} vs {len(remote_indices)})"
             )
-        remote_handle = self._peer_handles[agent_name]
+        remote_handle, num_blocks = self._peer_handles[agent_name]
+        if any(not 0 <= index < num_blocks for index in remote_indices):
+            raise ValueError("EC: remote block index outside registered descriptors")
         handle = self._nixl.make_prepped_xfer(
             "READ",
             self._local_xfer_handle,
@@ -247,8 +262,11 @@ class NixlDataTransport(DataTransport):
                 )
             return None
         self._handle_peers[handle] = agent_name
+        if peer_addr is not None:
+            self._handle_addrs[handle] = peer_addr
         try:
-            self._nixl.transfer(handle)
+            if self._nixl.transfer(handle) == "ERR":
+                raise RuntimeError("EC: NIXL READ submission returned ERR")
         except Exception as exc:
             # NIXL/UCX transfer() can raise after posting part of the request
             # without issuing/completing an endpoint flush fence, and NIXL 1.5.2
@@ -328,6 +346,9 @@ class NixlDataTransport(DataTransport):
             )
             self._park_handle(handle)
             return
+        if handle in self._unconfirmed_post_handles and state != "DONE":
+            self._park_handle(handle)
+            return
         if state == "PROC":
             # Do not call NIXL's release_xfer_handle() while the READ is still
             # in progress: NIXL/UCX <= 1.5.2 (before ai-dynamo/nixl#2540) can
@@ -353,7 +374,7 @@ class NixlDataTransport(DataTransport):
                 )
                 self._park_handle(handle)
                 return
-            if retry_state == "PROC":
+            if retry_state == "PROC" or handle in self._handle_peers:
                 self._park_handle(handle)
             else:
                 self._unpark_handle(handle)
@@ -386,15 +407,16 @@ class NixlDataTransport(DataTransport):
                 "keeping transfer quarantined",
             )
             return True
-        if state == "PROC":
+        if state == "PROC" or (
+            handle in self._unconfirmed_post_handles and state != "DONE"
+        ):
             return True
         try:
             self._nixl.release_xfer_handle(handle)
         except Exception:
-            logger.warning(
-                "EC: deferred release_xfer_handle failed after transfer settled",
-                exc_info=True,
-            )
+            logger.warning_once("EC: deferred READ release failed")
+            if handle in self._handle_peers:
+                return True
         self._unpark_handle(handle)
         self._clear_handle_peer(handle)
         return False

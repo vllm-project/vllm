@@ -36,7 +36,11 @@ def vqa_ppl_test(
         mm_processor_kwargs = {}
 
     processor = (
-        AutoProcessor.from_pretrained(model_info.name, revision=model_info.revision)
+        AutoProcessor.from_pretrained(
+            model_info.name,
+            revision=model_info.revision,
+            trust_remote_code=model_info.trust_remote_code,
+        )
         if model_info.image_placeholder is None
         else AutoTokenizer.from_pretrained(
             model_info.name,
@@ -98,6 +102,8 @@ def vqa_ppl_test(
 
         model_config = vllm_model.llm.llm_engine.model_config
         mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
+        requested = vllm_extra_kwargs.get("mm_device_do_normalize")
+        assert requested is None or mm_device_do_normalize == requested
 
         # Confirm whether vllm is using the correct architecture
         if model_info.architecture:
