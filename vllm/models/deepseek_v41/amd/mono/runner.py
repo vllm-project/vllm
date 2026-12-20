@@ -29,8 +29,9 @@ from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
 from .common.arch import GFX942, k2_ctas
 from .common.numa import numa_k
-from .common.plan import BLOCKS
+from .common.plan import BLOCKS, FAST_CTAS
 from .layer import (
+    DRAFT_ROUTING,
     DUAL_EXTRA,
     EPOCH_WORDS,
     K2_POINTS,
@@ -65,12 +66,20 @@ UG_GROUPS_DEFAULT = 2
 UG_GROUPS_AT: dict[int, dict[int, int]] = {
     8: {12: 1},
 }
+# gfx942's fast build (`arch.k2_ctas`) takes 1 at steps of up to this many rows
+# (three token tiles), a w13 tile a wave (`RouteShape.ug_wave_tiles`): the
+# block chains of 2 groups, on nine tasks an expert in place of five. So does
+# a DSpark draft layer's FFN launch beside it, at every width; a target
+# layer's keeps 2, as its MoE regions at 1 do not fit that launch's scratch
+# (`layer.run_ffn`).
+UG_ONE_GROUP_ROWS_942 = 18
 
 
 def ug_groups_at(tp: int, rows: int) -> int:
     """The target runner's FP4 groups an ug task at step width `rows`."""
     if GFX942:
-        return UG_GROUPS_DEFAULT
+        one = k2_ctas(tp) == FAST_CTAS and rows <= UG_ONE_GROUP_ROWS_942
+        return 1 if one else UG_GROUPS_DEFAULT
     return UG_GROUPS_AT.get(tp, {}).get(rows, UG_GROUPS_DEFAULT)
 
 
@@ -596,18 +605,21 @@ class DSV41MonoLayer:
     def ffn_kernel(self, tokens: int, experts: int, topk: int):
         key = (tokens, "ffn", experts, topk)
         if key not in self._kernels:
-            self._kernels[key] = build_mono_ffn(
-                MonoBuild(
-                    tokens,
-                    self.tp,
-                    0,
-                    timeline=self.timeline,
-                    experts=experts,
-                    topk=topk,
-                    generic=self.generic,
-                    ffn=True,
-                )
+            b = MonoBuild(
+                tokens,
+                self.tp,
+                0,
+                timeline=self.timeline,
+                experts=experts,
+                topk=topk,
+                generic=self.generic,
+                ffn=True,
             )
+            # one FP4 group an ug task in a draft layer's launch beside
+            # gfx942's fast K2
+            if b.k2 == FAST_CTAS and (experts, topk) == DRAFT_ROUTING:
+                b = replace(b, ug_groups=1)
+            self._kernels[key] = build_mono_ffn(b)
         return self._kernels[key]
 
     @staticmethod

@@ -561,7 +561,9 @@ def stage_reduce_slice_sq(c, task):
     4 j .. 4 j + 3, whose sums it takes in the norm's order and the quad's two
     butterfly levels -> NSQ (token, j). The 64 partials of a token in the
     remaining levels (a 64-lane butterfly) are the norm's sum, bit for bit
-    (`moe.stage_router_sq`)."""
+    (`moe.stage_router_sq`). Without owners (no `ag_own`: gfx942's FFN
+    launch, `layer._ffn_sq`) a thread polls its columns' pairs of every rank
+    in the ATTN region, the TP sum `stage_reduce_slice` takes."""
     s, tid, a = c["S"], c["tid"], c["args"]
     c0 = task * COLS
     n = s * COLS // QUAD
@@ -586,8 +588,19 @@ def stage_reduce_slice_sq(c, task):
     postv = ld_vec(a["post_in"], t * HC, 4, True)
     prev = ld_vec(a["pre_in"], t * HC, 4, True)
     sql, nsq, poll = c["sq_lds"], c["nsq"], c["poll"]
+    ag = c.get("ag_own")
+    # (without owners: the tagged pairs, which a tag-free push does not write)
+    assert ag is not None or c.get("dense_own") is None
+    reg = ag if ag is not None else preg(c["sym"], 0, "attn")
     if live:
-        got = poll([(c["ag_own"], dense_pair(0, t, s, col), 2)])
+        if const_expr(ag is not None):
+            ws = [(reg, dense_pair(0, t, s, col), 2)]
+        else:
+            # every rank's partials, in rank order
+            ws = [
+                (reg, attn_region_pair(src, t, s, col), 2) for src in range(c["d"].tp)
+            ]
+        got = poll(ws)
         outs = reduce_slice_quad(
             c, task, t, col, got, rw, cmv, postv, prev, own=sel == 0
         )

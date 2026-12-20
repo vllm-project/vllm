@@ -58,11 +58,14 @@ HC = 4
 DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
 # `test_mono_fast_build_matches_main_942`'s steps, as (requests, tokens a
 # request, compress ratio): one and two rows, the widest step of one token tile
-# in every ratio and the first step past it, full tiles and a row more, both
-# sides of 24 rows, the widest step. Each runs on this many inputs.
+# in every ratio and the first step past it, full tiles and a row more, the
+# widest step of one FP4 group an ug task (`runner.UG_ONE_GROUP_ROWS_942`), both
+# sides of 24 rows, the widest step; and the widths of a DSpark draft layer's
+# FFN launch at one and two requests (5 rows a request). Each runs on this many
+# inputs.
 EXACT_STEPS = (
-    (1, 1, 2), (2, 1, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2), (2, 6, 2),
-    (13, 1, 2), (4, 6, 2), (5, 5, 2), (7, 6, 2),
+    (1, 1, 2), (2, 1, 2), (1, 5, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2),
+    (2, 5, 2), (2, 6, 2), (13, 1, 2), (3, 6, 2), (4, 6, 2), (5, 5, 2), (7, 6, 2),
 )  # fmt: skip
 EXACT_INPUTS = int(os.environ.get("DSV41_MONO_EXACT_INPUTS", "4"))
 # More steps of that test, on key lists that the indexer's selection ops wrote
@@ -1225,7 +1228,10 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
 
     if digests is not None:
         from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, _k2_sq
+        from vllm.models.deepseek_v41.amd.mono.runner import UG_ONE_GROUP_ROWS_942
+        from vllm.models.deepseek_v41.amd.mono.stages.dims import Dims as MoeDims
 
+        d = MoeDims(tp)
         found, zero, experts = {}, {}, 0
         key_lists = torch.load(os.path.join(os.path.dirname(digests), "lists.pt"))
         steps = [(ratio, R, T, None, None, "") for R, T, ratio in EXACT_STEPS]
@@ -1258,10 +1264,20 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 # the router's logit partial sums: the sq seam's router has a
                 # region of its own
                 vals["router logits"] = scratch["rlogit" if _k2_sq(b) else "logit"]
-                # the routed mid values' codes: the fast build keeps a code
-                # as the f32 2^(code - 120), a positive power of two; a word
-                # no group wrote is 0
+                # the routed mid values' codes, a row a pick. Past an odd
+                # count of real groups an ug task of two groups also writes
+                # the first padding group's code, which nothing reads, and one
+                # of one group does not: at the widths where the fast build
+                # takes one group its padding words are 0, and the real
+                # groups' codes are compared. The fast build keeps a code as
+                # the f32 2^(code - 120), a positive power of two; a word no
+                # group wrote is 0
                 mids = scratch["mids"]
+                if M <= UG_ONE_GROUP_ROWS_942:
+                    real = d.inter_real // 32
+                    mids = mids.view(-1, d.inter // 32)
+                    assert not (b.fast and bool(mids[:, real:].any())), step
+                    mids = mids[:, :real]
                 if b.fast:
                     assert bool((mids >= 0).all()), step
                     assert not bool((mids & 0x7FFFFF).any()), step

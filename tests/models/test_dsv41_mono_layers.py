@@ -353,6 +353,7 @@ class MonoProbe:
 
     def mono_layers(self) -> dict:
         from vllm.models.deepseek_v41.amd import mono_decode
+        from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 
         def copies(m) -> bool:
             """Whether the layer holds the gfx942 copies of its weights, which
@@ -377,6 +378,7 @@ class MonoProbe:
             ]
             for i, m in self._decoder_layers().items()
         }
+        worker: Any = self
         runner = mono_decode._runner
         return {
             "layers": layers,
@@ -392,6 +394,17 @@ class MonoProbe:
             "large_captured": {
                 i: _LARGE_CAPTURED.get(i) for i in self._decoder_layers()
             },
+            # The step glue: whether a launch wrote the SWA groups' decode
+            # metadata of a step (`swa_group_meta` keeps a table of the groups
+            # it launched), and whether the SWA builders refresh a draft's.
+            "glue": bool(swa_group_meta._tables),
+            "draft_update": all(
+                builder.supports_draft_decode_metadata_update
+                for groups in worker.model_runner.attn_groups
+                for group in groups
+                for builder in group.metadata_builders
+                if type(builder).__name__.endswith("SparseSWAMetadataBuilder")
+            ),
         }
 
     def compare_merged_replays(self) -> None:
@@ -847,6 +860,15 @@ def test_mono_decode_matches_the_model(
     assert all(set(r["layers"].values()) == {None} for r in probe_off)
     assert all(r["requantized"] == requantized for r in probe_on + probe_off)
     assert all(set(r["large_steps"].values()) == {None} for r in probe_off)
+    # The step glue is on with the mono path: one launch writes the SWA groups'
+    # decode metadata of a step of up to GROUPS_MAX_ROWS rows, and the SWA
+    # metadata builders refresh a draft's in place (gfx950's do without it).
+    from vllm.models.deepseek_v41.amd.mono.swa_group_meta import GROUPS_MAX_ROWS
+
+    assert all(r["glue"] or rows > GROUPS_MAX_ROWS for r in probe_on)
+    assert all(r["draft_update"] for r in probe_on)
+    assert not any(r["glue"] for r in probe_off)
+    assert all(r["draft_update"] == (arch == "cdna4") for r in probe_off)
 
     def matching(mono_outs, ref_outs) -> set[tuple[int, int]]:
         """One mono decode against one vLLM decode: each decode token whose

@@ -476,11 +476,15 @@ def _fp4_values(wq, code):
     return E2M1.cuda()[nib] * scale
 
 
-def _build_ug(s, n_rows, k, slices, fold_experts=0):
-    """`fold_experts`: the experts of a folded copy (weights942.fold_copy),
-    read by gemv_fp4_pair_fast."""
+def _build_ug(rs, n_rows, k, fold=False):
+    """The ug GEMV of the waves of `rs` (a `RouteShape`: its experts those of
+    the weight copy, its tokens the rows of x): gemv_fp4_pair_fast on a folded
+    copy (weights942.fold_copy) with `fold`, else gemv_fp4_pair_942. A wave
+    runs both tiles of its pair, or 1 (`RouteShape.ug_wave_tiles`), tile wave
+    / (2 slices) of it (`moe.ug_wave_tile`), a CTA then taking half the pairs."""
+    s, slices, tiles = rs.tokens, rs.ug_k_slices, rs.ug_wave_tiles
     x_row, s_row = G.lds_row(k // 4), G.lds_row(k // 32)
-    pairs_cta = WAVES // slices
+    pairs_cta = WAVES // slices * tiles // 2
 
     @fx.struct
     class Lds:
@@ -491,7 +495,7 @@ def _build_ug(s, n_rows, k, slices, fold_experts=0):
     class U:
         t: Lds
 
-    name = f"test_ug942_{s}_{n_rows}_{k}_{slices}_{fold_experts}"
+    name = f"test_ug942_{s}_{n_rows}_{k}_{slices}_{tiles}_{int(fold)}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kern(w: Int64, ws: Int64, x8: Int64, x8s: Int64, out: Int64):
@@ -508,19 +512,21 @@ def _build_ug(s, n_rows, k, slices, fold_experts=0):
                 if u < s * width:
                     fx.ptr_store(_ld(src, u), dst + (u // width * row + u % width))
         gpu.barrier()
-        p = bid * pairs_cta + wave // slices
+        pair = wave // slices if tiles == 2 else wave // slices % pairs_cta
+        p = bid * pairs_cta + pair
         e = p // (n_rows // 32)
         rg0 = 2 * (p % (n_rows // 32))
         ks = wave % slices
         col = fx.min(lane % 16, s - 1)
-        rs = SimpleNamespace(ug_k_slices=slices, experts=fold_experts)
-        c = {"lane": lane, "rs": rs}
-        gemv = M.gemv_fp4_pair_fast if fold_experts else M.gemv_fp4_pair_942
+        c = {"lane": lane, "wave": wave, "rs": rs}
+        gemv = M.gemv_fp4_pair_fast if fold else M.gemv_fp4_pair_942
         acc = gemv(c, w, ws, e, n_rows, k, rg0, ks, lds.xl.ptr, lds.xsl.ptr, col)
+        # the first tile `acc` holds
+        tile0 = rg0 if tiles == 2 else rg0 + wave // (2 * slices)
         if lane % 16 < s:
-            for t in range_constexpr(2):
+            for t in range_constexpr(tiles):
                 for q in range_constexpr(4):
-                    row = (rg0 + t) * 16 + 4 * (lane // 16) + q
+                    row = (tile0 + t) * 16 + 4 * (lane // 16) + q
                     dst = ((ks * 64 + e) * s + lane % 16) * n_rows + row
                     _st(acc[4 * t + q], out, dst)
 
@@ -538,11 +544,22 @@ def _build_ug(s, n_rows, k, slices, fold_experts=0):
     return launch
 
 
+def _ug_shape(experts, tokens, ug_groups=2):
+    """The shape of an ug task over a copy of `experts` experts in gfx942's
+    fast deployment, where a task of one FP4 group runs one tile a wave."""
+    from vllm.models.deepseek_v41.amd.mono.common.plan import FAST_CTAS
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import TOPK, RouteShape
+
+    return RouteShape(experts, TOPK, tokens, 8, ug_groups, k2=FAST_CTAS)
+
+
 def test_moe_up_gate_matches_float64():
     """gemv_fp4_pair_942 with FP4 rows in the copy's fp4_tile_major byte
     order, e8m0 codes in codes_tile_rounds order, and activations in LDS as
     FNUZ bytes with each 8-byte chunk in even / odd order."""
-    s, experts, n_rows, k, slices = 6, 2, 1152, HIDDEN, 2
+    s, experts, n_rows, k = 6, 2, 1152, HIDDEN
+    rs = _ug_shape(experts, s)
+    slices = rs.ug_k_slices
     g = torch.Generator(device="cuda").manual_seed(2)
     wq, code, deq = _fp4_weights(experts * n_rows, k, g)
     x = torch.randn(s, k, device="cuda", generator=g) * 2
@@ -550,7 +567,7 @@ def test_moe_up_gate_matches_float64():
     x8, xcode, xdeq = _fnuz_rows(x, q_order=True)
     out = torch.zeros(slices, 64, s, n_rows, device="cuda", dtype=torch.float32)
     grid = experts * (n_rows // 32) // (WAVES // slices)
-    _build_ug(s, n_rows, k, slices)(
+    _build_ug(rs, n_rows, k)(
         fp4_tile_major(wq).data_ptr(),
         codes_tile_rounds(code, M.UG_ROUND_942).data_ptr(),
         x8.data_ptr(),
@@ -575,9 +592,11 @@ def test_moe_up_gate_on_the_folded_copy(s):
     any code, which the fold replaces). Expert 1's spread too widely for the
     fold (the exact path). Half the activations are scaled down by up to
     2^-12, so a group's bytes reach the subnormals and one MFMA mixes them
-    with the group's largest. This runs on one GPU, so CI covers the TP8
-    width without an 8-GPU node."""
-    experts, n_rows, k, slices = 2, 2 * 288, HIDDEN, 2
+    with the group's largest. A wave that runs one tile of its pair
+    (`RouteShape.ug_wave_tiles` 1: the fast build's one FP4 group an ug task)
+    gives the same partial sums on either copy. This runs on one GPU, so CI
+    covers the TP8 width without an 8-GPU node."""
+    experts, n_rows, k = 2, 2 * 288, HIDDEN
     g = torch.Generator(device="cuda").manual_seed(5)
     wq, code, _ = _fp4_weights(experts * n_rows, k, g)
     u8 = dict(device="cuda", dtype=torch.uint8, generator=g)
@@ -594,45 +613,53 @@ def test_moe_up_gate_on_the_folded_copy(s):
     x = x * torch.exp2(-down * (torch.rand(s, k, device="cuda", generator=g) < 0.5))
     x[:, 3] = 300.0
     x8, xcode, xdeq = _fnuz_rows(x, q_order=True)
-    grid = experts * (n_rows // 32) // (WAVES // slices)
     w3, code3 = wq.view(experts, n_rows, k // 2), code.view(experts, n_rows, k // 32)
     plain_copy = (fp4_tile_major(wq), codes_tile_rounds(code, M.UG_ROUND_942))
     fold = fold_copy(w3, code3)[:2]  # the ug reads the bases past the codes
     # expert 0 folds in every row half; expert 1 has row halves that do not
     bases = fold_bases(w3, code3)[1]
     assert bool((bases[0] != FOLD_NONE).all()) and bool((bases[1] == FOLD_NONE).any())
-    # (fold experts, copy): the plain copy and the folded one
+    # the plain copy and the folded one, each at two FP4 groups an ug task
+    # (two tiles a wave) and at one (one tile); a wave half of K either way
     outs = []
-    for fold_experts, (w, ws) in ((0, plain_copy), (experts, fold)):
-        out = torch.zeros(slices, 64, s, n_rows, device="cuda", dtype=torch.float32)
-        _build_ug(s, n_rows, k, slices, fold_experts)(
-            w.data_ptr(), ws.data_ptr(), x8.data_ptr(), xcode.data_ptr(),
-            out.data_ptr(), grid,
-        )  # fmt: skip
-        torch.accelerator.synchronize()
-        outs.append(out[:, :experts])
+    for on_fold, (w, ws) in ((False, plain_copy), (True, fold)):
+        for ug_groups in (2, 1):
+            rs = _ug_shape(experts, s, ug_groups)
+            slices, tiles = rs.ug_k_slices, rs.ug_wave_tiles
+            assert (slices, tiles) == (2, ug_groups)
+            out = torch.zeros(slices, 64, s, n_rows, device="cuda", dtype=torch.float32)
+            grid = experts * (n_rows // 32) // (WAVES // slices * tiles // 2)
+            _build_ug(rs, n_rows, k, on_fold)(
+                w.data_ptr(), ws.data_ptr(), x8.data_ptr(), xcode.data_ptr(),
+                out.data_ptr(), grid,
+            )  # fmt: skip
+            torch.accelerator.synchronize()
+            outs.append(out[:, :experts])
     plain = outs[0]
     deq = _fp4_values(wq, code).view(experts, n_rows, k)
     ref = torch.einsum("sk,erk->esr", xdeq, deq)
     assert not torch.isnan(plain).any()
     assert _rel_err(plain.sum(0), ref) < 1e-5
-    assert torch.equal(outs[1], plain)
+    assert all(torch.equal(out, plain) for out in outs[1:])
     # the stage adds a wave's K slices pairwise (`ug_gate_up_942`), the same
     # for both copies: equal partial sums give equal sums
-    assert torch.equal(outs[1].sum(0), plain.sum(0))
+    assert torch.equal(outs[2].sum(0), plain.sum(0))
 
 
 def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     """A whole layer's K1 and K2 take the fast build (K2 one CTA a CU, on the
-    folded copy of w13) only at TP8 on an MI300X (304 compute units), and not
-    under VLLM_BATCH_INVARIANT. The FFN launch, TP4 and every other deployment
-    keep the 256-CTA kernels, the plain copy and main's peer buffer: none of
-    their builds selects a fast path. So does an MI325X, a gfx942 GPU with the
-    same compute units, alone or in a TP group with MI300X
-    (`test_fast_build_is_for_an_mi300x_only`)."""
+    folded copy of w13, its ug tasks of one FP4 group up to 18 rows) only at
+    TP8 on an MI300X (304 compute units), and not under VLLM_BATCH_INVARIANT.
+    The FFN launch, TP4 and every other deployment keep the 256-CTA kernels,
+    the plain copy and main's peer buffer: none of their builds selects a fast
+    path, but for the tuned seam of a DSpark draft layer's FFN launch beside a
+    fast K2. So does an MI325X, a gfx942 GPU with the same compute units, alone
+    or in a TP group with MI300X (`test_fast_build_is_for_an_mi300x_only`)."""
     from vllm.models.deepseek_v41.amd.mono import layer
     from vllm.models.deepseek_v41.amd.mono.common import arch, plan
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild
+    from vllm.models.deepseek_v41.amd.mono.runner import ug_groups_at
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import route_shape
     from vllm.models.deepseek_v41.amd.mono.weights942 import folded
 
     def selected(key):
@@ -641,6 +668,18 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     def peer_regions():
         # the TP8 peer buffer past main's two tagged halves
         return layer.peer_alloc_bytes(8) - 2 * layer.peer_half_bytes(8)
+
+    def ug_split(tp):
+        # K2's FP4 groups an ug task at 6, 18 and 24 rows, then the w13 tiles
+        # a wave runs where a task takes one group
+        groups = [ug_groups_at(tp, rows) for rows in (6, 18, 24)]
+        one = route_shape(layer._moe_key(MonoBuild(6, tp, 0, ug_groups=1)))
+        return groups + [one.ug_wave_tiles]
+
+    def draft():
+        # a DSpark draft layer's FFN launch: its seam alone follows K2's grid
+        # (a key holds the grid of the process state it is made in)
+        return MonoBuild(6, 8, 0, ffn=True, experts=128, topk=3)
 
     names = {
         current_platform.get_device_name(i)
@@ -656,13 +695,22 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         assert folded(2304 // 8) == fast and not folded(2304 // 4)
         assert peer_regions() == (2 * layer.rsag_bytes() if fast else 0)
         assert selected(MonoBuild(6, 8, 0)) == (fast,) * 4
+        assert (draft().ctas, draft().k2) == (plan.BLOCKS, arch.k2_ctas(8))
+        assert selected(draft()) == (False, False, fast, False)
+        # (its tuned seam polls tagged pairs: gfx942's TP8 peer buffer has no
+        # tag-free regions)
+        assert not draft().dense_seam
         for off in (MonoBuild(6, 8, 0, ffn=True), MonoBuild(6, 4, 0)):
             assert off.ctas == plan.BLOCKS and not any(selected(off))
+        assert ug_split(8) == ([1, 1, 2, 1] if fast else [2] * 4)
+        assert ug_split(4) == [2] * 4
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == plan.BLOCKS
         assert not folded(2304 // 8) and peer_regions() == 0
-        assert not any(selected(MonoBuild(6, 8, 0)))
+        assert not any(selected(MonoBuild(6, 8, 0))) and not any(selected(draft()))
+        assert not draft().dense_seam
+        assert ug_split(8) == [2] * 4
         # a gfx942 GPU of another size (the mono layer itself needs 256 CUs)
         monkeypatch.delenv("VLLM_BATCH_INVARIANT")
         monkeypatch.setattr(
@@ -673,7 +721,9 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == plan.BLOCKS and not folded(2304 // 8)
         assert peer_regions() == 0
-        assert not any(selected(MonoBuild(6, 8, 0)))
+        assert not any(selected(MonoBuild(6, 8, 0))) and not any(selected(draft()))
+        assert not draft().dense_seam
+        assert ug_split(8) == [2] * 4
     finally:
         monkeypatch.undo()
         plan.one_cta_a_cu.cache_clear()
