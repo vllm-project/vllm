@@ -1139,6 +1139,12 @@ class TieringOffloadingManager(OffloadingManager):
         If the allocation fails, the request keeps no pins."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
         state = self._req_state.get(req_context.req_id)
+        # A job submitted for a plan since replaced leaves the new plan's pins.
+        if state is not None and not any(
+            key in state.plan_sources and key not in state.commit_pins
+            for key in offload_keys
+        ):
+            state = None
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(

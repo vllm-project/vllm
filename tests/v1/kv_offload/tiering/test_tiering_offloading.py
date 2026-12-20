@@ -2172,6 +2172,32 @@ class TestTieringOffloadingManager:
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
 
+    def test_superseded_promotion_keeps_the_new_plans_pins(
+        self, manager_setup, monkeypatch
+    ):
+        """A promotion submitted for an earlier plan that cannot claim a slot
+        leaves the request's current plan pinned."""
+        resident, secondary = to_keys([92, 93])
+        self._start_request()
+        self._write_primary([resident])
+        self.secondary_tier1.chunks[secondary] = True
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+
+        assert self.manager.commit_hits([resident, secondary], _CTX) is not None
+        self._simulate_on_schedule_end()
+        [job] = held_jobs
+        # The next plan reads only the resident, so it pins it now.
+        assert self.manager.commit_hits([resident], _CTX) is not None
+        state = self.manager._req_state[_CTX.req_id]
+        assert state.commit_pins == {resident}
+
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(to_keys(range(94, 98)), writer)
+        assert not job.materialize()
+        assert state.commit_pins == {resident}
+
     def test_unscheduled_plan_keeps_pins_while_promoting(self, manager_setup):
         """A plan's promotion pins its residents as it claims its slot, and the
         unscheduled plan keeps them while the promotion is in flight, so they
