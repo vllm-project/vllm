@@ -29,6 +29,7 @@ def vqa_ppl_test(
     chat_template: str | None = None,
     processor=None,
     vllm_image_prefix_len: int | None = None,
+    vllm_reference: bool = False,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -91,71 +92,88 @@ def vqa_ppl_test(
         )
         prompts.append(prompt)
 
-    with vllm_runner(
-        model_info.name,
-        revision=model_info.revision,
-        gpu_memory_utilization=0.7,
-        max_num_seqs=1,
-        max_model_len=model_info.max_model_len or 4096,
-        mm_processor_kwargs=mm_processor_kwargs,
-        **vllm_extra_kwargs,
-    ) as vllm_model:
-        # Use max_num_seqs=1 to avoid OOM,
-        # and avoid batch different requests together.
+    def score_vllm(extra_kwargs: dict) -> tuple[float, torch.dtype, torch.dtype, bool]:
+        with vllm_runner(
+            model_info.name,
+            revision=model_info.revision,
+            gpu_memory_utilization=0.7,
+            max_num_seqs=1,
+            max_model_len=model_info.max_model_len or 4096,
+            mm_processor_kwargs=mm_processor_kwargs,
+            **extra_kwargs,
+        ) as vllm_model:
+            # Use max_num_seqs=1 to avoid OOM,
+            # and avoid batch different requests together.
 
-        model_config = vllm_model.llm.llm_engine.model_config
-        mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
-        requested = vllm_extra_kwargs.get("mm_device_do_normalize")
-        assert requested is None or mm_device_do_normalize == requested
+            model_config = vllm_model.llm.llm_engine.model_config
+            device_normalize = model_config.multimodal_config.mm_device_do_normalize
+            requested = extra_kwargs.get("mm_device_do_normalize")
+            assert requested is None or device_normalize == requested
 
-        # Confirm whether vllm is using the correct architecture
-        if model_info.architecture:
-            assert model_info.architecture in model_config.architectures
+            # Confirm whether vllm is using the correct architecture
+            if model_info.architecture:
+                assert model_info.architecture in model_config.architectures
 
-        nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        n_tokens = 0
+            nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+            n_tokens = 0
 
-        outputs = vllm_model.generate_greedy_logprobs(
-            prompts=prompts,
-            images=images,
-            max_tokens=1,
-            num_logprobs=None,
-            num_prompt_logprobs=0,
-            use_tqdm=False,
-        )
+            outputs = vllm_model.generate_greedy_logprobs(
+                prompts=prompts,
+                images=images,
+                max_tokens=1,
+                num_logprobs=None,
+                num_prompt_logprobs=0,
+                use_tqdm=False,
+            )
 
-        for output in outputs:
-            output = cast(TokensTextLogprobsPromptLogprobs, output)
-            token_datas = cast(list[dict[int, Logprob] | None], output[3])
+            for output in outputs:
+                output = cast(TokensTextLogprobsPromptLogprobs, output)
+                token_datas = cast(list[dict[int, Logprob] | None], output[3])
 
-            assert token_datas[0] is None
-            token_log_probs = []
-            for pos, token_data in enumerate(token_datas[1:], start=1):
-                assert token_data is not None
-                assert len(token_data) == 1
-                token_id, token_log_prob = next(iter(token_data.items()))
+                assert token_datas[0] is None
+                token_log_probs = []
+                for pos, token_data in enumerate(token_datas[1:], start=1):
+                    assert token_data is not None
+                    assert len(token_data) == 1
+                    token_id, token_log_prob = next(iter(token_data.items()))
 
-                if token_id == image_token_id and (
-                    vllm_image_prefix_len is None or pos <= vllm_image_prefix_len
-                ):
-                    continue
-                if token_id in ignore_token_ids:
-                    continue
-                token_log_probs.append(token_log_prob.logprob)
+                    if token_id == image_token_id and (
+                        vllm_image_prefix_len is None or pos <= vllm_image_prefix_len
+                    ):
+                        continue
+                    if token_id in ignore_token_ids:
+                        continue
+                    token_log_probs.append(token_log_prob.logprob)
 
-            neg_log_likelihood = -torch.tensor(
-                token_log_probs, dtype=torch.float32, device="cpu"
-            ).sum()
-            nll_sum += neg_log_likelihood
-            n_tokens += len(token_log_probs)
-        print("vLLM scored tokens:", n_tokens)
-        vllm_ppl = float(torch.exp(nll_sum / n_tokens))
-        vllm_dtype = model_config.dtype
-        head_dtype = model_config.head_dtype
+                neg_log_likelihood = -torch.tensor(
+                    token_log_probs, dtype=torch.float32, device="cpu"
+                ).sum()
+                nll_sum += neg_log_likelihood
+                n_tokens += len(token_log_probs)
+            print("vLLM scored tokens:", n_tokens)
+            return (
+                float(torch.exp(nll_sum / n_tokens)),
+                model_config.dtype,
+                model_config.head_dtype,
+                device_normalize,
+            )
 
+    vllm_ppl, vllm_dtype, head_dtype, mm_device_do_normalize = score_vllm(
+        vllm_extra_kwargs
+    )
+
+    if vllm_reference:
+        # Transformers cannot load the checkpoint, so use the flag-off vLLM
+        # PPL on the same inputs as the reference.
+        if vllm_extra_kwargs.get("mm_device_do_normalize") is False:
+            hf_ppl = vllm_ppl
+        else:
+            off_kwargs = {**vllm_extra_kwargs, "mm_device_do_normalize": False}
+            hf_ppl, _, _, _ = score_vllm(off_kwargs)
+        hf_dtype = "vLLM (mm_device_do_normalize=False)"
     # Accelerate the PPL test by setting the Transformers PPL score to a
     # constant, if provided in model_info.
-    if model_info.hf_ppl is None:
+    elif model_info.hf_ppl is None:
         with hf_runner(
             model_info.name,
             dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
