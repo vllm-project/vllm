@@ -103,6 +103,8 @@ def swap_w13_to_w31_(x: torch.Tensor, max_chunk_bytes: int = 64 << 20) -> torch.
         w1 = chunk[:, 0].clone()
         chunk[:, 0].copy_(chunk[:, 1])
         chunk[:, 1].copy_(w1)
+        # Free the scratch before the next clone, or two chunks are live.
+        del w1
     return x
 
 

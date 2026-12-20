@@ -67,11 +67,13 @@ def test_cutlass_mxfp4_prepare_swaps_w13_in_place(monkeypatch):
     w2 = torch.zeros(4, 8, 8, dtype=torch.uint8)
     w2_scale = torch.zeros(4, 8, 1, dtype=torch.uint8)
     expected = swap_w13_to_w31(w13.clone())
+    expected_scale = swap_w13_to_w31(w13_scale.clone())
     ptr = w13.data_ptr()
 
-    out_w13, *_ = FlashInferExperts.prepare_mxfp4_weights(
+    out_w13, _, out_w13_scale, *_ = FlashInferExperts.prepare_mxfp4_weights(
         None, w13, w2, w13_scale, w2_scale, None, None, kMxfp8Dynamic
     )
 
     assert out_w13.data_ptr() == ptr
     assert torch.equal(out_w13, expected)
+    assert torch.equal(out_w13_scale, expected_scale)
