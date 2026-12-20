@@ -263,10 +263,13 @@ class AsyncEplbRunner:
         self.raise_if_failed()
         if (active := self._active) is None:
             return
-        logger.info("Draining the async EPLB cycle")
+        model_state, layer_idx, _ = active.layers_pending[0]
+        name, t0 = model_state.model_name, time.perf_counter()
+        logger.info("Draining the async EPLB cycle at layer %d of %s", layer_idx, name)
         while not self._all_ranks_done(active):
             time.sleep(0.001)
         self._state = NoRebalanceState()
+        logger.info("Drained the async EPLB cycle in %.2f s", time.perf_counter() - t0)
 
     def shutdown(self, timeout: float | None) -> None:
         """Stop the worker thread after its jobs; a reset stops them first."""
@@ -354,6 +357,7 @@ class AsyncEplbRunner:
             physical_to_logical_map=model_state.physical_to_logical_map,
             migration_batching=self._migration_batching,
             layer_idx=layer_idx,
+            model_name=model_state.model_name,
             expert_weights=model_state.model.expert_weights,
             expert_buffer=model_state.expert_buffer,
             communicator=model_state.communicator,
@@ -472,6 +476,7 @@ def transfer_layer_to_buffer(
     physical_to_logical_map: torch.Tensor,
     migration_batching: bool,
     layer_idx: int,
+    model_name: str,
     expert_weights: Sequence[Sequence[torch.Tensor]],
     expert_buffer: Sequence[torch.Tensor],
     communicator: EplbCommunicator | None,
@@ -516,6 +521,13 @@ def transfer_layer_to_buffer(
     # No rank starts a transfer before every rank's worker has a plan and is
     # not stopped, so no peer is left waiting in the transfer.
     if _any_rank_stopped(stop, ep_cpu_group, error):
+        logger.info(
+            "Async EPLB dropped the transfer of layer %d of %s after a reset or "
+            "shutdown (EP rank %d)",
+            layer_idx,
+            model_name,
+            get_ep_group().rank_in_group,
+        )
         return None
     assert plan is not None and communicator is not None
 
