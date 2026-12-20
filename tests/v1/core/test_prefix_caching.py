@@ -626,6 +626,38 @@ def test_hisparse_snapshot_eviction(evict_host):
     assert manager.reset_prefix_cache()
 
 
+def test_hisparse_host_pressure_skips_snapshots_with_pending_writes():
+    """Idle indexer blocks cannot satisfy a host allocation."""
+    manager = make_hisparse_kv_cache_manager(32, 6, enable_caching=True)
+    size = HISPARSE_BLOCK_SIZE
+    tokens = list(range(3 * size))
+    a = make_request("a", tokens, size, sha256)
+    assert _allocate_scheduled(manager, a, 2 * size)
+    _publish_hisparse_pages(manager)
+    a.num_computed_tokens = 2 * size
+    assert _allocate_scheduled(manager, a, size)
+    writes = _build_transfer_command(manager).page_transfers
+    a.num_computed_tokens += size
+    a.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    manager.free(a)
+
+    # B fills the host pool while A's last write keeps all its pages leased.
+    other = list(range(100, 100 + 2 * size))
+    b = make_request("b", other, size, sha256)
+    assert _allocate_scheduled(manager, b, 2 * size)
+    _publish_hisparse_pages(manager)
+    manager.free(b)
+    c = make_request("c", [42] * size, size, sha256)
+    assert _allocate_scheduled(manager, c, size)
+
+    counts = {transfer.transfer_id: 1 for transfer in writes}
+    get_hisparse_coordinator(manager).update_transfers(counts, counts)
+    branch = make_request("branch", tokens[: 2 * size] + [99], size, sha256)
+    resumed = make_request("resumed", other + [99], size, sha256)
+    assert manager.get_computed_blocks(branch)[1] == 2 * size
+    assert manager.get_computed_blocks(resumed)[1] == size
+
+
 def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     manager = make_hisparse_kv_cache_manager(
         32,

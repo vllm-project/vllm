@@ -165,7 +165,7 @@ class SnapshotBlockPool(BlockPool):
         if num_blocks > queue.num_free_blocks:
             assert self.snapshot_cache is not None
             # A snapshot can release blocks in several pools.
-            for _ in self.snapshot_cache.evict_in_order():
+            for _ in self.snapshot_cache.evict_in_order(self):
                 if queue.num_free_blocks >= num_blocks:
                     break
         ret = queue.popleft_n(num_blocks)
