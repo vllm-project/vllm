@@ -10,7 +10,10 @@ from typing import cast
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.kv_cache_coordinator import MultiGroupKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
-from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
+from vllm.v1.core.single_type_kv_cache_manager import (
+    SlidingWindowManager,
+    SnapshotStorage,
+)
 from vllm.v1.core.snapshot import SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import KVCacheGroup, PrefixLookupGroup
@@ -87,6 +90,17 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             pending_group_ids=pending_group_ids,
             tail_groups=tail_groups,
         )
+        # Keep the left edge of the last aligned window until the next
+        # boundary. For block-aligned in-flight budgets this fits the existing
+        # SWA reservation (whole window + in-flight blocks + one partial block).
+        bs = self.scheduler_block_size
+        if self.retention_interval == 0 and self._max_in_flight_tokens % bs == 0:
+            self._decode_windows = frozenset(
+                gid
+                for gid in state_groups
+                if groups[gid].manager_cls is SlidingWindowManager
+                and self.group_block_sizes[gid] == bs
+            )
         self.snapshot_cache = SnapshotCache(self.layout)
         # Previously checked window positions, valid until a sibling adds a window.
         self._checked_windows: dict[str, tuple[int, int]] = {}

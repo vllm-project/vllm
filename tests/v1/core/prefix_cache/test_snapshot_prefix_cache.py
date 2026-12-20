@@ -317,6 +317,17 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
+@pytest.mark.parametrize("layout", ["swa", "mamba", "swa+mamba"])
+@pytest.mark.parametrize("processed", [95, 96, 97, 127, 128, 129])
+def test_reuse_window_before_and_after_a_decode_boundary(layout: str, processed: int):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
+    prompt = list(range(40))
+    outputs = processed - len(prompt) + 1
+    _run(scheduler, _request(prompt, max_tokens=outputs))
+    continuation = prompt + [7] * outputs + list(range(1000, 1030))
+    assert _hit(scheduler, continuation) == processed // BS * BS
+
+
 @pytest.mark.parametrize(("completed", "expected"), [(95, 32), (96, 96)])
 def test_abort_keeps_only_completed_windows(completed: int, expected: int):
     scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=128)
