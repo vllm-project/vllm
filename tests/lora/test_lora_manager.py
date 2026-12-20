@@ -1531,3 +1531,56 @@ def test_target_modules_match_packed_runtime_modules(
         ],
         vllm_config=default_vllm_config,
     )
+
+
+@pytest.mark.parametrize("num_experts,intermediate", [(2, 8), (3, 7)])
+def test_convert_3d_to_2d_moe_lora_non_gated_keeps_full_up_proj(
+    num_experts, intermediate
+):
+    """Non-gated MoE has one up projection, so 3D-to-2D conversion must
+    keep the full tensor as w1 and alias it as w3 instead of splitting
+    it into gate/up halves and dropping half of the update."""
+    rank, hidden = 4, 8
+    module = FusedMoE3DWithLoRA.__new__(FusedMoE3DWithLoRA)
+    nn.Module.__init__(module)
+    module.moe_config = SimpleNamespace(
+        num_experts=num_experts,
+        moe_parallel_config=SimpleNamespace(ep_rank=0, ep_size=1),
+    )
+    gate_up_b = torch.arange(
+        intermediate * rank * num_experts, dtype=torch.float32
+    ).reshape(intermediate, rank * num_experts)
+    gate_up = LoRALayerWeights(
+        "experts.base_layer",
+        rank,
+        rank,
+        torch.randn(rank * num_experts, hidden),
+        gate_up_b,
+    )
+    down = LoRALayerWeights(
+        "experts",
+        rank,
+        rank,
+        torch.randn(rank * num_experts, intermediate),
+        torch.randn(hidden, rank * num_experts),
+    )
+    lora_model = LoRAModel(
+        1, rank, {"experts.base_layer": gate_up, "experts": down}
+    )
+    manager = _bare_manager(modules={"experts": module})
+    manager._is_non_gated_moe = True
+    manager.model = SimpleNamespace(
+        config=SimpleNamespace(architectures=["NemotronHForCausalLM"])
+    )
+
+    manager._convert_3d_to_2d_moe_lora(lora_model, module, "experts")
+
+    assert list(lora_model.loras) == ["experts"]
+    converted = lora_model.loras["experts"]
+    expected_up = gate_up_b.reshape(
+        intermediate, rank, num_experts
+    ).permute(2, 0, 1)
+    assert converted.lora_b[0].shape == (num_experts, intermediate, rank)
+    torch.testing.assert_close(converted.lora_b[0], expected_up)
+    assert converted.lora_b[2] is converted.lora_b[0]
+    assert converted.lora_a[0] is converted.lora_a[2]
