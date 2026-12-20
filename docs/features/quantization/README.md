@@ -31,10 +31,6 @@ To choose the kernel backend of quantized linear layers, for all of them with
 `--linear-backend` or per quantization type with `linear_backend_per_quant`,
 see [Kernel Backends](kernels.md#selecting-a-backend).
 
-On SM12x GPUs such as the RTX PRO 6000 and DGX Spark, automatic selection uses
-Humming instead of Marlin for int4 symmetric group-128 weights with bf16
-activations. Pass `--linear-backend marlin` to keep Marlin.
-
 ### RDNA4 MXFP4 with FlyDSL
 
 The `flydsl` linear backend supports dense MXFP4 weights on ROCm
