@@ -118,10 +118,12 @@ def _worker(store):
 
 
 def _input_batch(request_ids, starts, counts):
+    total = int(sum(counts))
     return SimpleNamespace(
         req_ids=request_ids,
         num_computed_tokens_np=np.array(starts),
         query_start_loc_np=np.cumsum([0, *counts]),
+        input_ids=torch.arange(total, dtype=torch.int32),
     )
 
 
@@ -590,21 +592,36 @@ def test_dropped_object_recomputes_through_worker_and_scheduler_output():
 def test_object_run_and_worker_step_batching(rows_first):
     # _ObjectRun writes rows in position order and keeps taken objects immutable.
     rows = np.arange(48 * 6, dtype=np.uint8).reshape(48, 3, 2)
+    tids = np.arange(48, dtype=np.int32)
     run = _ObjectRun(_BLOCK)
-    run.add(0, rows[:40])
+    run.add(0, {"routed_experts": rows[:40], "token_ids": tids[:40]})
     for pos in range(40, 47):
-        run.add(pos, rows[pos : pos + 1])
+        run.add(
+            pos,
+            {"routed_experts": rows[pos : pos + 1], "token_ids": tids[pos : pos + 1]},
+        )
     run.writes = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47)]
     objs = run.take_ready()
-    run.add(47, rows[47:])
+    run.add(47, {"routed_experts": rows[47:], "token_ids": tids[47:]})
     run.writes = [("b2", 32, 48)]
     objs += run.take_ready()
     spans = [("b0", 0, 16), ("b1", 16, 32), ("t", 32, 47), ("b2", 32, 48)]
-    assert [(k, save(f)) for k, f in objs] == [
-        (k, save({"routed_experts": rows[s:e]})) for k, s, e in spans
+    assert [(k, save(f), m) for k, f, m in objs] == [
+        (
+            k,
+            save({"routed_experts": rows[s:e], "token_ids": tids[s:e]}),
+            {"start": str(s)},
+        )
+        for k, s, e in spans
     ]
     saved_b2 = objs[-1][1]["routed_experts"].copy()
-    run.add(16, np.full((24, 3, 2), 255, dtype=np.uint8))
+    run.add(
+        16,
+        {
+            "routed_experts": np.full((24, 3, 2), 255, dtype=np.uint8),
+            "token_ids": np.zeros(24, dtype=np.int32),
+        },
+    )
     np.testing.assert_array_equal(objs[-1][1]["routed_experts"], saved_b2)
 
     # Worker batches all ready objects of a step into one writer.put call.
@@ -613,9 +630,9 @@ def test_object_run_and_worker_step_batching(rows_first):
     puts: list[list[str]] = []
     orig_put = worker._writer.put
 
-    def _record_put(o):
-        puts.append([k for k, _ in o])
-        return orig_put(o)
+    def _record_put(o, **kw):
+        puts.append([k for k, *_ in o])
+        return orig_put(o, **kw)
 
     worker._writer.put = _record_put
     worker.begin_step(

@@ -114,6 +114,24 @@ def test_tiering_metrics_tracker_records_lookup_sync_time():
     assert values[TieringOffloadingMetrics.LOOKUP_SYNC_DELAY][label] == [0.25, 0.5]
 
 
+def test_off_step_lookup_skips_blocking_metrics():
+    tracker = TieringMetricsTracker(
+        tier_types=["fs"],
+        num_primary_chunks=5,
+        primary_chunk_size=16,
+    )
+    tracker.on_new_request(_CTX)
+    label = tracker.tier_label(0)
+    key = to_keys([1])[0]
+    tracker.on_lookup(_CTX, key, label, LookupResult.HIT, 0.5, record_sync=False)
+
+    values = tracker.take_stats().data["data"]
+    assert TieringOffloadingMetrics.LOOKUP_SYNC_TIME not in values
+    assert TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED not in values
+    # The resolved lookup sample is still recorded.
+    assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 1
+
+
 def test_tiering_metrics_tracker_stops_lookup_metrics_after_allocation():
     tracker = TieringMetricsTracker(
         tier_types=["fs"],
