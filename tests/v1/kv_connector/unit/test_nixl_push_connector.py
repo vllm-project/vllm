@@ -727,6 +727,7 @@ def _sampling_children(
     children = []
     for i in range(n):
         child_id, child_params = parent.get_child_info(i)
+        assert child_params.extra_args is not None
         children.append((child_id, child_params.extra_args["kv_transfer_params"]))
     return children
 
