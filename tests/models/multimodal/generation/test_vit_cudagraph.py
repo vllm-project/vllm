@@ -1662,8 +1662,9 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             ),
             compilation_config=CompilationConfig(
                 cudagraph_mm_encoder=True,
-                # 4 tokens/tile -> budgets cover 1..2 tiles (8) and <=4 tiles (16).
-                encoder_cudagraph_token_budgets=[8, 16],
+                # 4 tokens/tile -> default path expands to exact tile multiples
+                # [4, 8, 12, 16] up to max budget 16.
+                encoder_cudagraph_token_budgets=[16],
                 encoder_cudagraph_max_vision_items_per_batch=3,
             ),
         )
@@ -1695,7 +1696,9 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             m, vllm_cfg = build(backend)
             last_model = m
             assert m.num_image_token == 4
-            assert m.get_encoder_cudagraph_config().modalities == ["image"]
+            cg_cfg = m.get_encoder_cudagraph_config()
+            assert cg_cfg.modalities == ["image"]
+            assert cg_cfg.paths["default"].min_token_budget == m.num_image_token
 
             input_dtype = m.vision_model.vision_model.input_norm.input_dtype or dtype
             gen = torch.Generator(device=device).manual_seed(42)
@@ -1727,6 +1730,7 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             mgr = EncoderCudaGraphManager(
                 vllm_config=vllm_cfg, device=device, dtype=dtype, model=m
             )
+            assert mgr.path_token_budgets == {"default": [4, 8, 12, 16]}
             with graph_capture(device=device):
                 mgr.capture(graph_pool=current_platform.graph_pool_handle())
 

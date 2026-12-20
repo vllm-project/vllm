@@ -449,7 +449,10 @@ class Eagle2_5_VLForConditionalGeneration(
     # -- SupportsEncoderCudaGraph protocol methods --
 
     def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
-        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
 
         out_hidden_size = int(self.config.text_config.hidden_size)
         if isinstance(self.vision_model, StageMissingLayer) or isinstance(
@@ -477,10 +480,12 @@ class Eagle2_5_VLForConditionalGeneration(
             modalities=modalities,
             buffer_keys=["pixel_values_flat"] if modalities else [],
             out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.num_image_token,
+                )
+            },
         )
-
-    def get_max_frames_per_video(self) -> int:
-        return 0
 
     def get_encoder_cudagraph_budget_range(
         self,
