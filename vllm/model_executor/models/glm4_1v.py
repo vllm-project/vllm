@@ -1090,6 +1090,14 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
         return int(longest_edge)
 
+    def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
+        vision_config = self.get_hf_config().vision_config
+        return max_pixels // (
+            vision_config.temporal_patch_size
+            * vision_config.patch_size**2
+            * vision_config.spatial_merge_size**2
+        )
+
     def get_mm_max_tokens_per_item(
         self,
         seq_len: int,
@@ -1111,18 +1119,14 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
         if mm_counts.get("video", 0) > 0:
             max_pixels = self._get_video_max_pixels()
-
-            vision_config = self.get_hf_config().vision_config
-            temporal_patch_size = vision_config.temporal_patch_size
-            patch_size = vision_config.patch_size
-            merge_size = vision_config.spatial_merge_size
-
-            max_vision_tokens = max_pixels // (
-                temporal_patch_size * patch_size**2 * merge_size**2
+            max_frames = 640
+            temporal_patch_size = self.get_hf_config().vision_config.temporal_patch_size
+            max_vision_tokens = self._get_max_video_vision_tokens(
+                max_pixels, max_frames
             )
 
             # GLMGA supports up to 640 frames (max_frames).
-            max_grid_t = 640 // temporal_patch_size
+            max_grid_t = max_frames // temporal_patch_size
 
             tokenizer = self.get_tokenizer()
             max_ts_tokens = max(
