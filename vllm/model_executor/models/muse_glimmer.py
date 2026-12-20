@@ -100,6 +100,7 @@ from .interfaces import (
     SupportsMultiModal,
     SupportsPP,
 )
+from .qwen2_vl import Qwen2VLMultiModalDataParser
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
@@ -182,7 +183,24 @@ class MuseGlimmerVideoPixelInputs(TensorSchema):
     video_grid_thw: Annotated[torch.Tensor, TensorShape("nv", 3)]
 
 
+class MuseGlimmerMultiModalDataParser(Qwen2VLMultiModalDataParser):
+    embedding_fields = {
+        "image": Qwen2VLMultiModalDataParser.embedding_fields["image"],
+        "video": Qwen2VLMultiModalDataParser.embedding_fields["video"],
+    }
+
+
 class MuseGlimmerProcessingInfo(BaseProcessingInfo):
+    def get_data_parser(self):
+        config = self.get_hf_config()
+        if not _muse_glimmer_has_vision(config):
+            return super().get_data_parser()
+        return MuseGlimmerMultiModalDataParser(
+            config.vision_config.merge_size,
+            expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
+        )
+
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         if not _muse_glimmer_has_vision(self.get_hf_config()):
             return {}
