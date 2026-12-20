@@ -886,20 +886,25 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
             worker._backend.shutdown()
 
 
-def _in_expandable_segment(tensor: torch.Tensor) -> bool:
+def _expandable_segment(tensor: torch.Tensor) -> dict | None:
+    """The allocator's expandable segment that holds `tensor`, if any."""
     ptr = tensor.data_ptr()
-    return any(
-        seg["address"] <= ptr < seg["address"] + seg["total_size"]
-        and seg.get("is_expandable", False)
-        for seg in torch.cuda.memory_snapshot()
-    )
+    for seg in torch.cuda.memory_snapshot():
+        if seg.get("is_expandable", False) and (
+            seg["address"] <= ptr < seg["address"] + seg["total_size"]
+        ):
+            return seg
+    return None
 
 
 def test_cpu_caches_round_trip_with_expandable_segments():
     """The KV cache sits in an expandable segment that maps and unmaps pages
-    around it between store and load. The copies use virtual addresses, so the
+    after it between store and load. The copies use virtual addresses, so the
     round trip still returns the same bytes."""
-    num_layers, num_blocks = 2, 4
+    # Allocations up to 1 MiB go to the small pool, which has its own
+    # segment. Use 32 MiB so the cache is in the large pool's segment, the
+    # same one the filler below grows and shrinks.
+    num_layers, num_blocks, block_bytes = 2, 4, 4 << 20
     names = [f"layer.{i}" for i in range(num_layers)]
     torch.cuda.synchronize()
     torch.cuda.empty_cache()
@@ -909,10 +914,12 @@ def test_cpu_caches_round_trip_with_expandable_segments():
     set_alloc_conf("expandable_segments:True")
     worker = None
     try:
-        raw = (
-            torch.arange(num_layers * num_blocks * BLOCK_BYTES, device="cuda") % 127
-        ).to(torch.int8)
-        if not _in_expandable_segment(raw):
+        raw = torch.empty(
+            num_layers * num_blocks * block_bytes, dtype=torch.int8, device="cuda"
+        )
+        raw.random_(-128, 128)
+        seg = _expandable_segment(raw)
+        if seg is None:
             pytest.skip("the allocator did not use an expandable segment")
         config = KVCacheConfig(
             num_blocks=num_blocks,
@@ -920,13 +927,13 @@ def test_cpu_caches_round_trip_with_expandable_segments():
                 KVCacheTensor(
                     size=raw.nbytes,
                     layers=names,
-                    layer_stride=num_blocks * BLOCK_BYTES,
-                    block_stride=BLOCK_BYTES,
+                    layer_stride=num_blocks * block_bytes,
+                    block_stride=block_bytes,
                 )
             ],
             kv_cache_groups=[],
         )
-        caches = dict(zip(names, raw.view(num_layers, num_blocks, BLOCK_BYTES)))
+        caches = dict(zip(names, raw.view(num_layers, num_blocks, block_bytes)))
         worker = SimpleCPUOffloadWorker(None, config, raw.nbytes)
         blocks = list(range(num_blocks))
         expected = raw.clone()
@@ -935,10 +942,16 @@ def test_cpu_caches_round_trip_with_expandable_segments():
         torch.cuda.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=True)
 
-        # Grow the segment past the cache, then release those pages again.
+        # Grow the cache's segment past it, then unmap those pages again.
         filler = torch.empty(64 << 20, dtype=torch.int8, device="cuda")
+        grown = _expandable_segment(filler)
+        if grown is None or grown["address"] != seg["address"]:
+            pytest.skip("the filler did not land in the cache's segment")
+        grown_size = grown["total_size"]
         del filler
         torch.cuda.empty_cache()
+        shrunk = _expandable_segment(raw)
+        assert shrunk is not None and shrunk["total_size"] < grown_size
 
         raw.zero_()
         torch.cuda.synchronize()
