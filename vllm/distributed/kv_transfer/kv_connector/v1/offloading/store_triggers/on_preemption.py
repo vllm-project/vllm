@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from typing_extensions import override
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -29,7 +30,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
     store_boundaries,
 )
 from vllm.logger import init_logger
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -54,11 +54,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         # req_id -> last known total computed tokens before preemption resets it.
         self._last_computed_tokens: dict[ReqId, int] = {}
         # Bound by the scheduler once its KV cache manager exists.
-        self._block_pool: BlockPool | None = None
+        self._cached_block_ids: CachedBlockIds | None = None
 
     @override
-    def bind_block_pool(self, block_pool: BlockPool) -> None:
-        self._block_pool = block_pool
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        self._cached_block_ids = cached_block_ids
 
     @override
     def on_load_scheduled(
@@ -149,9 +149,11 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         if self._config.supports_handoff:
             # Attention KV is reusable only up to a recurrent state, so spill
             # up to the latest one that Core still caches.
-            assert self._block_pool is not None, "bind_block_pool was not called"
+            assert self._cached_block_ids is not None, (
+                "bind_cached_block_ids was not called"
+            )
             states = resolve_cached_decode_states(
-                self._config, req_status, self._block_pool, num_offloadable
+                self._config, req_status, self._cached_block_ids, num_offloadable
             )
             if not states:
                 return

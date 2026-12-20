@@ -20,6 +20,7 @@ from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
@@ -53,7 +54,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -2300,15 +2300,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         self._core_block_ids = core_block_ids
 
-    def bind_block_pool(self, block_pool: BlockPool) -> None:
-        """Bind the scheduler's block pool for the store handlers.
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Bind the scheduler's lookup of cached blocks for the store handlers.
 
         Args:
-            block_pool: the block pool of the scheduler's KV cache manager.
+            cached_block_ids: returns the ids of the blocks cached under a hash.
 
         """
         for handler in self._store_handlers.values():
-            handler.bind_block_pool(block_pool)
+            handler.bind_cached_block_ids(cached_block_ids)
 
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""

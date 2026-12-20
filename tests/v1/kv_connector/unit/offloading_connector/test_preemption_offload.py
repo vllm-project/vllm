@@ -504,14 +504,20 @@ def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, lim
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
     manager = _attach_cpu_manager(runner)
-    pool = runner.scheduler.kv_cache_manager.block_pool
+    kv_cache_manager = runner.scheduler.kv_cache_manager
+    pool = kv_cache_manager.block_pool
     params = {"max_offload_tokens": limit} if limit is not None else None
     runner.new_request(token_ids=[7] * 16, kv_transfer_params=params)
-    runner.run(decoded_tokens=[8] * (10 if async_scheduling else 9))
-    assert runner.scheduler.running[0].num_computed_tokens == 24
+    runner.run(decoded_tokens=[8])
+    request = runner.scheduler.running[0]
+    prompt_states = set(kv_cache_manager.get_block_ids(request.request_id)[1]) - {0}
+    assert prompt_states
+    runner.run(decoded_tokens=[8] * (9 if async_scheduling else 8))
+    assert request.num_computed_tokens == 24
     assert not manager.seen_store_triggers
 
     held = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert prompt_states <= {block.block_id for block in held}
     blocks = (*((0, i) for i in range(6)), (1, 5)) if limit is None else ()
     runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=blocks)
     # The recurrent state and the attention KV are offered separately.

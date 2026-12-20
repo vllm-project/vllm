@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -14,7 +15,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -140,11 +140,11 @@ class StoreTriggerHandler(ABC):
         """Called when the scheduler resets the cache, after it clears the jobs."""
         return
 
-    def bind_block_pool(self, block_pool: BlockPool) -> None:
-        """Called once the block pool of the scheduler's KV cache manager exists.
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Called once the scheduler's KV cache manager exists.
 
         Args:
-            block_pool: the block pool that caches the scheduler's blocks by hash.
+            cached_block_ids: the scheduler's lookup of cached blocks by hash.
 
         """
         return

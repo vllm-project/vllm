@@ -261,7 +261,16 @@ def test_decode_state_sources_match_core_decode_resume_idx(
     req_status = _req_status(config, request)
     states = collect_finished_decode_states(config, req_status, block_ids)
     limit = req_status.num_offloadable_tokens(confirmed_tokens)
-    cached_states = resolve_cached_decode_states(config, req_status, block_pool, limit)
+
+    def cached_block_ids(block_hash, group_ids):
+        cached = block_pool.get_cached_block(block_hash, group_ids)
+        if not cached or any(map(block_pool.is_block_unmaterialized, cached)):
+            return None
+        return [block.block_id for block in cached]
+
+    cached_states = resolve_cached_decode_states(
+        config, req_status, cached_block_ids, limit
+    )
     assert cached_states == states
 
     if not cached_by_core:

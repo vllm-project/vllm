@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -16,9 +17,18 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
 )
 from vllm.utils.math_utils import round_down
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.request import RequestStatus
+
+
+def _last_decode_boundary(
+    config: SchedulerOffloadConfig, req_status: RequestOffloadState, num_tokens: int
+) -> int | None:
+    boundary = round_down(num_tokens, config.scheduler_block_size)
+    max_boundary = req_status.num_offloadable_tokens(num_tokens)
+    if req_status.req.num_prompt_tokens < boundary <= max_boundary:
+        return boundary
+    return None
 
 
 def collect_finished_decode_states(
@@ -45,17 +55,15 @@ def collect_finished_decode_states(
     confirmed_tokens = max(
         0, request.num_computed_tokens - request.num_in_flight_tokens
     )
-    max_boundary = req_status.num_offloadable_tokens(confirmed_tokens)
-    common_boundary = round_down(confirmed_tokens, config.scheduler_block_size)
+    boundary = _last_decode_boundary(config, req_status, confirmed_tokens)
+    if boundary is None:
+        return []
 
     states = []
     for group in config.kv_group_configs:
         if not group.requires_cow_source or group.group_idx >= len(block_ids):
             continue
-        boundary = common_boundary
         if boundary % group.tokens_per_block:
-            continue
-        if not request.num_prompt_tokens < boundary <= max_boundary:
             continue
         group_blocks = block_ids[group.group_idx]
         block_idx = boundary // group.tokens_per_block - 1
@@ -67,27 +75,26 @@ def collect_finished_decode_states(
 def resolve_cached_decode_states(
     config: SchedulerOffloadConfig,
     req_status: RequestOffloadState,
-    block_pool: BlockPool,
+    cached_block_ids: CachedBlockIds,
     num_offloadable: int,
 ) -> list[tuple[int, int, int]]:
     """Select the recurrent block states that Core caches at the last
     common-grid decode boundary within `num_offloadable` tokens."""
-    request = req_status.req
-    boundary = round_down(num_offloadable, config.scheduler_block_size)
-    if boundary <= request.num_prompt_tokens:
+    boundary = _last_decode_boundary(config, req_status, num_offloadable)
+    if boundary is None:
         return []
     group_ids = [
         group.group_idx
         for group in config.kv_group_configs
         if group.requires_cow_source
     ]
-    block_hash = request.block_hashes[boundary // config.tokens_per_hash - 1]
-    blocks = block_pool.get_cached_block(block_hash, group_ids)
-    if not blocks or any(block_pool.is_block_unmaterialized(b) for b in blocks):
+    block_hash = req_status.req.block_hashes[boundary // config.tokens_per_hash - 1]
+    block_ids = cached_block_ids(block_hash, group_ids)
+    if block_ids is None:
         return []
     return [
-        (group_idx, block.block_id, boundary)
-        for group_idx, block in zip(group_ids, blocks)
+        (group_idx, block_id, boundary)
+        for group_idx, block_id in zip(group_ids, block_ids)
     ]
 
 
