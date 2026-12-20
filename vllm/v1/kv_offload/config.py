@@ -10,6 +10,14 @@ from enum import Enum
 from typing import Any
 
 
+def get_bool_option(extra_config: Mapping[str, Any], key: str, default: bool) -> bool:
+    """Read a boolean option, rejecting any other type."""
+    value = extra_config.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean, got {value!r}")
+    return value
+
+
 class OffloadAccessMode(Enum):
     """Direction(s) in which an offloading connector may transfer data.
 

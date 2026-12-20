@@ -1433,6 +1433,46 @@ def test_blocks_per_chunk_must_be_positive():
         build_offloading_config(config, _make_kv_cache_config())
 
 
+@pytest.mark.parametrize("block_size", [0, -16])
+def test_block_size_must_be_positive(block_size):
+    config = _make_vllm_config(extra_config={"block_size": block_size})
+
+    with pytest.raises(ValueError, match="'block_size' must be greater than 0"):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["canonical_layout", "offload_prompt_only", "self_describing_kv_events"],
+)
+def test_boolean_option_rejects_a_string(option):
+    with pytest.raises(ValueError, match=f"{option} must be a boolean, got 'false'"):
+        _create_connector_spec(cpu_bytes_to_use=1 << 20, **{option: "false"})
+
+
+def test_fs_spec_boolean_option_rejects_a_string(tmp_path):
+    spec = _create_connector_spec(
+        spec_name="FSOffloadingSpec", root_dir=str(tmp_path), enable_kv_events="false"
+    )
+
+    with pytest.raises(ValueError, match="enable_kv_events must be a boolean"):
+        spec.get_manager(None)
+
+
+def test_cpu_bytes_to_use_must_not_be_negative():
+    with pytest.raises(ValueError, match="cpu_bytes_to_use must be >= 0, got -1"):
+        _create_connector_spec(cpu_bytes_to_use=-1)
+
+
+def test_store_threshold_needs_a_tracker():
+    spec = _create_connector_spec(
+        cpu_bytes_to_use=1 << 20, store_threshold=2, max_tracker_size=0
+    )
+
+    with pytest.raises(ValueError, match="max_tracker_size must be >= 1"):
+        spec.get_manager(None)
+
+
 @pytest.mark.parametrize(
     "spec_name,extra_config",
     [

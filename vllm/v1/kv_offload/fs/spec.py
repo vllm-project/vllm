@@ -17,7 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
 from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
@@ -88,7 +88,7 @@ class FSOffloadingSpec(OffloadingSpec):
                 index_size=self.index_size,
                 enable_events=resolve_enable_kv_events(
                     self.kv_events_config,
-                    bool(self.extra_config.get("enable_kv_events", False)),
+                    get_bool_option(self.extra_config, "enable_kv_events", False),
                     "FSOffloadingSpec",
                 ),
                 locality=self.locality,

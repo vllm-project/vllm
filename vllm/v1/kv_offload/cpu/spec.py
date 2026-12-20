@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -199,7 +199,7 @@ class CPUOffloadingSpec(OffloadingSpec):
 
         # Pre-fault and pin the region in the background; the engine serves
         # without offloading until every worker is ready.
-        self.async_init = bool(self.extra_config.get("async_init", False))
+        self.async_init = get_bool_option(self.extra_config, "async_init", False)
         if self.async_init and not self._runtime.capabilities.async_init:
             # Pinning would race graph capture without a capture-mode guard.
             logger.warning(
@@ -215,6 +215,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             raise ValueError("async_init_pin_pace must be a finite number >= 0")
 
         cpu_bytes_to_use = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+        if cpu_bytes_to_use < 0:
+            raise ValueError(f"cpu_bytes_to_use must be >= 0, got {cpu_bytes_to_use}")
         if not cpu_bytes_to_use and config.default_num_blocks is None:
             raise Exception(
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
