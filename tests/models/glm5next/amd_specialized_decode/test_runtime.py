@@ -1,27 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests of the GLM-5.3-Flash specialized decode: config refusals, the per-step
-plan, cache binding and the fail-stop. The layer builders are the kit's fakes."""
+"""CPU tests of the GLM-5.3-Flash specialized decode: config and model refusals per
+arch, the per-step plan, cache binding and the fail-stop. The layer builders are the
+kit's fakes."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.models.glm5next.amd.specialized_decode.runtime import (
     decode,
     failstop,
+    guards,
     spec,
 )
 from vllm.models.glm5next.amd.specialized_decode.runtime.decode import (
     SpecializedDecode,
 )
+from vllm.platforms import current_platform
 
 from . import kit
 
 STAGES = ("a", "b")
-PLATFORM = ("needs ROCm", "needs a CDNA4 (gfx950) GPU")
+PLATFORM = ("needs ROCm", "needs a gfx950 or gfx942 GPU")
+ARCHS = ("gfx950", "gfx942")
+
+
+def _on(monkeypatch, name: str | None) -> None:
+    monkeypatch.setattr(spec, "device_arch", lambda: name)
+    monkeypatch.setattr(guards, "device_arch", lambda: name)
+
+
+@pytest.fixture(autouse=True)
+def gfx950(monkeypatch):
+    """gfx950's row unless a test picks another, whichever GPU runs the tests."""
+    _on(monkeypatch, "gfx950")
 
 
 def _reasons(cfg) -> list[str]:
@@ -141,6 +159,154 @@ def test_monokernel_turns_it_on(monkeypatch, monokernel, backend, on):
     if backend is not None:
         cfg.additional_config = {"decode_backend": backend}
     assert (spec.specialized_decode_config(cfg) is not None) is on
+
+
+@pytest.mark.parametrize("name", [*ARCHS, None])
+def test_only_built_archs_run(monkeypatch, name):
+    """gfx950 and gfx942 run; any other GPU is refused."""
+    _on(monkeypatch, name)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    reasons = spec.refusal_reasons(kit.make_vllm_config())
+    assert ("needs a gfx950 or gfx942 GPU" in reasons) == (name is None), reasons
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_tp_sizes_per_arch(monkeypatch, name, tp):
+    _on(monkeypatch, name)
+    cfg = kit.make_vllm_config(parallel=dict(tensor_parallel_size=tp))
+    refused = any("tensor parallel size" in r for r in _reasons(cfg))
+    assert refused == (tp not in spec.ARCHS[name].tp_sizes)
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("cache", ["auto", "bfloat16", "fp8", "fp8_e4m3"])
+def test_kv_cache_per_arch(monkeypatch, name, cache):
+    """gfx942 serves the bf16 cache only."""
+    _on(monkeypatch, name)
+    ok = name == "gfx950" or not cache.startswith("fp8")
+    assert (_reasons(kit.make_vllm_config(cache=dict(cache_dtype=cache))) == []) is ok
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("requant", [None, "none", "NONE", "mxfp4"])
+def test_moe_requant_per_arch(monkeypatch, name, requant):
+    """gfx942 reads the block-FP8 experts in place, so refuses re-quantized ones."""
+    _on(monkeypatch, name)
+    if requant is None:
+        monkeypatch.delenv("VLLM_FP8_MOE_REQUANT", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_FP8_MOE_REQUANT", requant)
+    refused = any("VLLM_FP8_MOE_REQUANT" in r for r in _reasons(kit.make_vllm_config()))
+    assert refused == (name == "gfx942" and requant == "mxfp4")
+
+
+@pytest.mark.parametrize("name", ARCHS)
+def test_decode_config_takes_the_archs_widths(monkeypatch, name):
+    _on(monkeypatch, name)
+    monkeypatch.setattr(spec, "refusal_reasons", lambda cfg: [])
+    cfg = spec.specialized_decode_config(kit.make_vllm_config())
+    arch = spec.ARCHS[name]
+    assert (cfg.widths, cfg.tokens) == (arch.widths, arch.tokens)
+
+
+def test_fp8_max_is_the_archs_fp8_format():
+    assert spec.ARCHS["gfx950"].fp8_max == torch.finfo(torch.float8_e4m3fn).max
+    assert spec.ARCHS["gfx942"].fp8_max == torch.finfo(torch.float8_e4m3fnuz).max
+
+
+EXPERTS = {
+    "mxfp4": SimpleNamespace(mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4),
+    "fp8_block": SimpleNamespace(fp8_backend=Fp8MoeBackend.AITER, block_quant=True),
+}
+
+
+def _model_refusals(
+    monkeypatch,
+    name,
+    experts=None,
+    fused=False,
+    proj=torch.bfloat16,
+    target=None,
+    cus=256,
+):
+    """`guards.model_refusals` on a KDA and a sparse kernel layer, FlyDSL compiling
+    for `target` (default: the device)."""
+    _on(monkeypatch, name)
+    arch = SimpleNamespace(target_arch=lambda: target or name)
+    monkeypatch.setitem(sys.modules, "flydsl", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules, "aiter.ops.flydsl.kernels", SimpleNamespace(buffer_ops=None)
+    )
+    monkeypatch.setitem(
+        sys.modules, "vllm.models.glm5next.amd.specialized_decode.mono.arch", arch
+    )
+    monkeypatch.setattr(current_platform, "num_compute_units", lambda i: cus)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+
+    def layer(kind):
+        weight = SimpleNamespace(weight=torch.empty(0, dtype=proj))
+        attn = SimpleNamespace(
+            o_proj=weight, fused_qkv_a_proj=weight, q_b_proj=weight, indexer=object()
+        )
+        method = EXPERTS[experts or spec.ARCHS[name].experts]
+        mlp = SimpleNamespace(
+            is_fused_shared_expert_enabled=fused,
+            shared_experts=None if fused else object(),
+            experts=SimpleNamespace(
+                routed_experts=SimpleNamespace(quant_method=method)
+            ),
+        )
+        return SimpleNamespace(layer_kind=kind, mhc=True, self_attn=attn, mlp=mlp)
+
+    backbone = SimpleNamespace(
+        config=SimpleNamespace(
+            num_hidden_layers=4, mlp_layer_types=["dense", "sparse", "sparse", "sparse"]
+        ),
+        layers=[None, layer("kda"), layer("mla"), None],
+    )
+    return guards.model_refusals(backbone)
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("experts", ["mxfp4", "fp8_block"])
+@pytest.mark.parametrize("fused", [False, True])
+def test_expert_format_per_arch(monkeypatch, name, experts, fused):
+    """MXFP4 experts on gfx950, block-FP8 on gfx942; the shared expert fused or
+    apart on both."""
+    reasons = _model_refusals(monkeypatch, name, experts=experts, fused=fused)
+    assert (reasons == []) == (experts == spec.ARCHS[name].experts), reasons
+    assert all("MoE backend" in r for r in reasons), reasons
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("proj", [torch.bfloat16, torch.float8_e4m3fn])
+def test_fp8_attention_projections_per_arch(monkeypatch, name, proj):
+    reasons = _model_refusals(monkeypatch, name, proj=proj)
+    refused = any("FP8 attention projections" in r for r in reasons)
+    assert refused == (name == "gfx942" and proj != torch.bfloat16), reasons
+
+
+@pytest.mark.parametrize("name", ARCHS)
+@pytest.mark.parametrize("target", ARCHS)
+def test_flydsl_compiles_for_the_device(monkeypatch, name, target):
+    mismatch = f"FlyDSL compiles for {target}, the device is {name}"
+    reasons = _model_refusals(monkeypatch, name, target=target)
+    assert reasons == ([] if target == name else [mismatch])
+
+
+@pytest.mark.parametrize(
+    "name, cus, ok",
+    [
+        ("gfx950", 256, True),
+        ("gfx950", 64, False),
+        ("gfx942", 304, True),
+        ("gfx942", 80, False),
+    ],
+)
+def test_every_cta_resident(monkeypatch, name, cus, ok):
+    """A partitioned GPU (CPX) has fewer compute units than the 256-CTA grid."""
+    assert (_model_refusals(monkeypatch, name, cus=cus) == []) is ok
 
 
 def _decode(monkeypatch, log=None, rank=0, **fakes):

@@ -336,3 +336,64 @@ def _check(
         dist.barrier(group)
         rt.close()
     num.check()
+
+
+def _check_steps(
+    rank: int, tp: int, device, steps: tuple[int, ...], bounds: dict[str, Bound]
+) -> None:
+    """One request decoding `max(steps)` tokens at width 2 (the other row padding):
+    its conv and recurrent state after each of `steps` against fp64 and vLLM's ops,
+    both stepped on the kernel's own projection and gate rows."""
+    import torch.distributed as dist
+
+    from vllm.distributed import get_tp_group
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        HC_MULT,
+        HIDDEN,
+        FlashShard,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
+        FlashFfnOp,
+        FlashFfnRuntime,
+        FlashKdaState,
+    )
+
+    lay, kda = _Layer(rank, tp, device), _Kda(rank, tp, device)
+    S, P, n_in = 2, kda.P, FlashShard(tp).kda_in_rows
+    group = get_tp_group().cpu_group
+    rt = FlashFfnRuntime(
+        S, rank, tp, group, 2048 // tp, 1, POLL_TIMEOUT_US, False, kda=True
+    )
+    op = FlashFfnOp(rt, lay.weights(), 0, kda.weights())
+    idx = torch.tensor([1, -1], dtype=torch.int32, device=device)
+    state = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
+    conv64, rec64 = kda.conv0.to(F64), kda.rec0.to(F64)
+    conv_v, rec_v = kda.conv0.clone(), kda.rec0.clone()
+    kw = (kda.conv_w, kda.a_log, kda.dt_bias, kda.w_on)
+    num = Numerics(f"KDA state over {max(steps)} steps, TP{tp}", bounds, rank)
+    g = lay.g
+    dist.barrier(group)
+    for n in range(1, max(steps) + 1):
+        x = torch.randn(S, HIDDEN, generator=g, device=device).bfloat16()
+        res = torch.randn(S, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
+        post = torch.rand(S, HC_MULT, 1, generator=g, device=device) * 2
+        comb = torch.softmax(
+            torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
+        )
+        op.launch(x, res, post, comb, state, idx)
+        torch.accelerator.synchronize()
+        rt.advance_step()
+        proj = _box(rt, "proj", S * n_in).view(S, n_in)
+        gates = _box(rt, "gates", S * 2 * P).view(S, 2 * P)
+        kda_decode(proj, gates, conv64, rec64, idx, kw, True)
+        _kda_vllm(kda, proj.bfloat16(), gates.bfloat16(), conv_v, rec_v, idx, True)
+        if n in steps:
+            for name, got, want, v in (
+                ("conv", state.conv_state, conv64, conv_v),
+                ("recurrent", state.rec_state, rec64, rec_v),
+            ):
+                num.add(f"{name} state, {n} steps", S, got[1], want[1], v[1])
+    assert not rt.words.any(), f"expired waits {rt.words.tolist()}"
+    dist.barrier(group)
+    rt.close()
+    num.check()

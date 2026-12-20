@@ -194,6 +194,32 @@ def test_dsa_row_table_pads_and_follows_the_step():
     assert w.dsa_rows(step, ("mla", "ic", "tail"))[0, ROW_SLOT] == 70
 
 
+@pytest.mark.parametrize("width", [2, 4])
+def test_dsa_padding_rows_stay_inside_vllms_block_tables(width: int):
+    """With max_num_seqs 1, every row reads block-table row 0."""
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import ROW_BT
+
+    w = layers._Width(None, width, torch.device("cpu"), max_reqs=1)
+    assert w.rows[:, ROW_BT].tolist() == [0] * width
+
+
+@pytest.mark.parametrize("name", ["gfx942", "gfx950"])
+def test_narrow_step_reads_a_kernel_output_in_place(monkeypatch, name):
+    """gfx942 passes a width-wide buffer's leading rows in place; the rest copies."""
+    monkeypatch.setattr(spec, "device_arch", lambda: name)
+    w = layers._Width(None, 4, torch.device("cpu"))
+    step = DecodeStep(1, 4, torch.tensor([3]), {})
+    wide = [torch.randn(4, *t.shape[1:], dtype=t.dtype) for t in w.pad]
+    narrow = [torch.randn(1, *t.shape[1:], dtype=t.dtype) for t in w.pad]
+    for t, pad, src in zip(layers._pad(w, step, [t[:1] for t in wide]), w.pad, wide):
+        if name == "gfx942":
+            assert t.data_ptr() == src.data_ptr() and t.shape == src.shape
+        else:
+            assert t is pad and torch.equal(t[:1], src[:1])
+    for t, pad, src in zip(layers._pad(w, step, narrow), w.pad, narrow):
+        assert t is pad and torch.equal(t[:1], src)
+
+
 def test_dsa_row_table_clears_graph_padding_positions():
     from types import SimpleNamespace
 

@@ -15,6 +15,10 @@ import enum
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+    FNUZ_FP8_MAX,
+    FP8_MAX,
+)
 from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import POLL_STAGES
 
 if TYPE_CHECKING:
@@ -28,21 +32,29 @@ TP_MAX_WIDTH = {2: 4}
 STEP_TOKENS = (1, 2, 4, 8)
 # one persistent launch: 256 CTAs, every one resident
 GRID = 256
+_SPLIT_NUMERICS = (
+    "split-attention partial sums stored in bf16 before the merge",
+    (
+        "a 2048-token selection a tail overflows drops the last positions of its "
+        "lowest-scored pool (vLLM: the last of its top-k order)"
+    ),
+)
 NUMERICS = (
     "expert inputs quantized to MXFP8 (vLLM: MXFP4)",
     "attention TP reduce summed in BF16 inside the launch",
     "KDA conv taps, L2 norms, gates and recurrence in FP32, as vLLM's kernels",
     "sparse-attention FP8 projections on bf16 activations (vLLM: FP8 per 128)",
     "W_UK / W_UV in bf16 from kv_b_proj (vLLM: AITER FP4 / FP8 BMM)",
-    "split-attention partial sums stored in bf16 before the merge",
-    (
-        "a 2048-token selection a tail overflows drops the last positions of its "
-        "lowest-scored pool (vLLM: the last of its top-k order)"
-    ),
+    *_SPLIT_NUMERICS,
     (
         "an e4m3 KV cache is read back to bf16 for the attention (vLLM: fp8 query "
         "and fp8 MFMA)"
     ),
+)
+NUMERICS_GFX942 = (
+    "attention TP reduce summed in BF16 inside the launch",
+    "KDA conv taps, L2 norms, gates and recurrence in FP32, as vLLM's kernels",
+    *_SPLIT_NUMERICS,
 )
 # bf16, or e4m3 over a per-tensor scale as vLLM's ROCm sparse MLA stores it
 KV_DTYPES = ("auto", "bfloat16", "fp8", "fp8_e4m3")
@@ -66,6 +78,68 @@ GEOMETRY = {
     "linear_conv_kernel_dim": 4,
     "linear_lower_bound": -5.0,
 }
+
+
+@dataclass(frozen=True)
+class Arch:
+    """What the kernels serve on one GPU architecture."""
+
+    tp_sizes: tuple[int, ...]
+    widths: tuple[int, ...]
+    tokens: tuple[int, ...]
+    kv_dtypes: tuple[str, ...]
+    checkpoint: str
+    # routed-expert storage the kernels read: "mxfp4" or "fp8_block"
+    experts: str
+    fp8_max: float
+    fp8_projections: bool
+    numerics: tuple[str, ...] = NUMERICS
+    # a narrow step reads a kernel layer's output in place (else copies it)
+    pad_in_place: bool = False
+
+
+ARCHS = {
+    "gfx950": Arch(
+        tp_sizes=TP_SIZES,
+        widths=WIDTHS,
+        tokens=STEP_TOKENS,
+        kv_dtypes=KV_DTYPES,
+        checkpoint="amd/GLM-5.3-Flash-Quark-MXFP4",
+        experts="mxfp4",
+        fp8_max=FP8_MAX,
+        fp8_projections=True,
+    ),
+    "gfx942": Arch(
+        tp_sizes=(4,),
+        widths=(2, 4),
+        tokens=(1, 2, 4),
+        kv_dtypes=("auto", "bfloat16"),
+        checkpoint="zai-org/GLM-5.3-Flash",
+        experts="fp8_block",
+        fp8_max=FNUZ_FP8_MAX,
+        fp8_projections=False,
+        numerics=NUMERICS_GFX942,
+        pad_in_place=True,
+    ),
+}
+
+
+def device_arch() -> str | None:
+    """This GPU's `ARCHS` key; None off ROCm or on another GPU."""
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return None
+    from vllm.platforms.rocm import on_gfx942, on_gfx950
+
+    if on_gfx950():
+        return "gfx950"
+    return "gfx942" if on_gfx942() else None
+
+
+def arch_spec() -> Arch:
+    """This GPU's row (gfx950's off ROCm, where the platform is refused)."""
+    return ARCHS[device_arch() or "gfx950"]
 
 
 class Feature(enum.Enum):
@@ -190,36 +264,42 @@ def graph_reasons(vllm_config: VllmConfig, tokens: tuple[int, ...]) -> list[str]
 def refusal_reasons(vllm_config: VllmConfig) -> list[str]:
     """Every reason this deployment cannot run the specialized decode (empty: it
     can). Config only: the loaded weights are checked when the executor is built."""
+    from vllm import envs
     from vllm.platforms import current_platform
 
     hf = vllm_config.model_config.hf_text_config
     reasons = []
-    if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx950
-
-        if not on_gfx950():
-            reasons.append("needs a CDNA4 (gfx950) GPU")
-    else:
+    name = device_arch()
+    arch = arch_spec()
+    if not current_platform.is_rocm():
         reasons.append("needs ROCm")
+    elif name is None:
+        reasons.append("needs a gfx950 or gfx942 GPU")
     reasons += [f.value for f in features_in_use(vllm_config)]
-    reasons += graph_reasons(vllm_config, STEP_TOKENS)
+    reasons += graph_reasons(vllm_config, arch.tokens)
     if getattr(hf, "model_type", None) != "glm5_next_text":
         reasons.append("needs glm5_next")
     else:
         for key, want in GEOMETRY.items():
             if getattr(hf, key, None) != want:
                 reasons.append(f"needs {key} {want}, got {getattr(hf, key, None)}")
-    if vllm_config.parallel_config.tensor_parallel_size not in TP_SIZES:
-        reasons.append("needs tensor parallel size 2, 4 or 8")
+    if vllm_config.parallel_config.tensor_parallel_size not in arch.tp_sizes:
+        *head, last = map(str, arch.tp_sizes)
+        sizes = f"{', '.join(head)} or {last}" if head else last
+        reasons.append(f"needs tensor parallel size {sizes}")
     if vllm_config.parallel_config.use_sequence_parallel_moe:
         reasons.append("sequence-parallel MoE")
-    if vllm_config.cache_config.cache_dtype not in KV_DTYPES:
-        reasons.append(
-            f"{vllm_config.cache_config.cache_dtype} KV cache (needs bf16 or e4m3)"
-        )
+    if vllm_config.cache_config.cache_dtype not in arch.kv_dtypes:
+        kv = "bf16 or e4m3" if "fp8_e4m3" in arch.kv_dtypes else "bf16"
+        reasons.append(f"{vllm_config.cache_config.cache_dtype} KV cache (needs {kv})")
     ssm = getattr(vllm_config.cache_config, "mamba_ssm_cache_dtype", "auto")
     if ssm not in ("auto", "float32"):
         reasons.append(f"{ssm} KDA recurrent state (needs float32)")
+    if arch.experts == "fp8_block" and envs.VLLM_FP8_MOE_REQUANT.lower() != "none":
+        reasons.append(
+            f"reads the block-FP8 routed experts in place on {name} "
+            "(VLLM_FP8_MOE_REQUANT must be none)"
+        )
     return reasons
 
 
@@ -245,9 +325,13 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
             + "; ".join(reasons)
             + "."
         )
+    arch = arch_spec()
     return DecodeConfig(
         tp_size=vllm_config.parallel_config.tensor_parallel_size,
         vllm_config=vllm_config,
+        widths=arch.widths,
+        tokens=arch.tokens,
+        numerics=arch.numerics,
     )
 
 

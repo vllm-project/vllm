@@ -62,6 +62,7 @@ def _kernel_layers(model: nn.Module) -> list[int]:
 def pack(model: nn.Module, ctx: MonoContext) -> dict[int, Any]:
     """Per kernel layer (FFN weights, the attention weights, launch kind)."""
     inter = GLOBAL_INTER // ctx.tp_size
+    experts = flash_spec.arch_spec().experts
     packed: dict[int, Any] = {}
     reasons: list[str] = []
     for idx in _kernel_layers(model):
@@ -72,7 +73,7 @@ def pack(model: nn.Module, ctx: MonoContext) -> dict[int, Any]:
                 attn, kind = kda_weights(layer, ctx.tp_size), "kda"
             else:
                 attn, kind = dsa_weights(layer, ctx.tp_size), "dsa"
-            packed[idx] = (layer_weights(layer, inter), attn, kind)
+            packed[idx] = (layer_weights(layer, inter, experts), attn, kind)
         except ValueError as error:
             reasons.append(f"layer {idx}: {error}")
     if reasons:
@@ -236,7 +237,13 @@ class _Width:
     KDA, padded copies of the step's state indices; for sparse attention, the
     step's row table."""
 
-    def __init__(self, runtime, width: int, device: torch.device) -> None:
+    def __init__(
+        self,
+        runtime,
+        width: int,
+        device: torch.device,
+        max_reqs: int | None = None,
+    ) -> None:
         from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import (
             ROW_BT,
             ROW_WORDS,
@@ -250,12 +257,17 @@ class _Width:
             torch.zeros(width, HC_MULT, HC_MULT, dtype=torch.float32, device=device),
         )
         self.width, self.device = width, device
+        self.in_place = flash_spec.arch_spec().pad_in_place
         self.idx_pool: list[torch.Tensor] = []
         self.step: MonoStep | None = None
         self.idx_of: dict[int, torch.Tensor] = {}
         # decode rows are one token a request: row i reads block-table row i
+        req = torch.arange(width, dtype=torch.int32, device=device)
+        if max_reqs is not None:
+            # padding rows past max_num_seqs would read outside vLLM's block tables
+            req = req.clamp(max=max_reqs - 1)
         self.rows = torch.full((width, ROW_WORDS), -1, dtype=torch.int32, device=device)
-        self.rows[:, ROW_BT] = torch.arange(width, dtype=torch.int32, device=device)
+        self.rows[:, ROW_BT] = req
         self.rows_step: MonoStep | None = None
 
     def state_idx(self, step: MonoStep, src: torch.Tensor) -> torch.Tensor:
@@ -334,7 +346,9 @@ def _runtime(ctx: MonoContext, width: int, launches: int, kind: str):
             dsa_fp8=ctx.state.get("dsa_fp8", (True, True, True)),
             kv_fp8=kind == "dsa" and ctx.state.get("kv_fp8", False),
         )
-        widths[(width, kind)] = _Width(rt, width, ctx.device)
+        widths[(width, kind)] = _Width(
+            rt, width, ctx.device, ctx.vllm_config.scheduler_config.max_num_seqs
+        )
         if first is None and rt.flags is not None:
             ctx.state["flags"] = rt.flags
     return widths[(width, kind)]
@@ -343,10 +357,23 @@ def _runtime(ctx: MonoContext, width: int, launches: int, kind: str):
 def _pad(w: _Width, step: MonoStep, ins):
     n, S = step.tokens, step.width
     if n < S:
-        for dst, src in zip(w.pad, ins):
-            dst[:n].copy_(src)
-        return w.pad
+        return tuple(_widen(dst, src, n, w.in_place) for dst, src in zip(w.pad, ins))
     return tuple(t.contiguous() for t in ins)
+
+
+def _widen(
+    dst: torch.Tensor, src: torch.Tensor, n: int, in_place: bool
+) -> torch.Tensor:
+    """`src` at the width: in place, if `in_place`, when its storage holds the
+    padding rows (a kernel layer's output; the launch reads them and keeps each
+    row in its row), else copied into `dst`."""
+    end = src.storage_offset() * src.element_size() + dst.nbytes
+    same = src.dtype == dst.dtype and src.shape[1:] == dst.shape[1:]
+    fits = src.untyped_storage().nbytes() >= end
+    if in_place and same and src.is_contiguous() and fits:
+        return src.as_strided(dst.shape, dst.stride())
+    dst[:n].copy_(src)
+    return dst
 
 
 class FlashLayer:

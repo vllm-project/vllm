@@ -564,7 +564,7 @@ steps:
   - vllm/model_executor/layers/mamba/checkpoint.py
   working_dir: "/vllm-workspace/"
   commands:
-    # amd_specialized_decode/ is gated on gfx950 and run by its MI355 step in
+    # amd_specialized_decode/ is run by its MI355 and MI300 steps in
     # monokernels.yaml.
     - pytest -v -s tests/models/glm5next --ignore=tests/models/glm5next/amd_specialized_decode
     - pytest -v -s tests/models/deepseek_v32/test_glm53_decode_kernels.py -m 'not distributed'

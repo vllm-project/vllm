@@ -10,7 +10,8 @@ random weights (no checkpoint download beyond config.json), a small vocabulary.
 - layer 5: KDA + MoE, stock (the last layer's mHC post contracts the streams).
 
 Weights are drawn in the checkpoint's formats before post-load processing
-(MXFP4 experts with E8M0 scales, FP8 block-128 projections, bf16 elsewhere), so
+(MXFP4 experts with E8M0 scales, FP8 block-128 projections, bf16 elsewhere; on
+gfx942 the FP8 checkpoint's FP8 block-128 experts and projections), so
 vLLM's own post-load path builds every copy the kernels read. The engine runs
 teacher-forced decode (trace replay) with full-vocabulary logprobs, with the
 MonoKernel eager, under FULL graphs and with an e4m3 KV cache, against vLLM's
@@ -39,16 +40,17 @@ import torch
 from vllm.model_executor.model_loader import register_model_loader
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.models.glm5next.amd.specialized_decode.runtime.spec import (
-    STEP_TOKENS,
+    ARCHS,
     TP_MAX_WIDTH,
-    TP_SIZES,
 )
 from vllm.utils.torch_utils import set_random_seed
 
-from ._ffn import _ffn_input, _on_cdna4, _routed
-from .reference import Bound, Numerics, dequant, moe, rel, route
+from ._ffn import _ffn_input, _on_cdna4, _on_gfx942, _routed
+from .reference import Bound, Numerics, dequant, dequant_fp8, moe, rel, route
 
-MODEL = "amd/GLM-5.3-Flash-Quark-MXFP4"
+GFX942 = _on_gfx942()
+ARCH = ARCHS["gfx942" if GFX942 else "gfx950"]
+MODEL = ARCH.checkpoint
 LOAD_FORMAT = "glm5next_mono_random"
 LAYERS = 6
 KERNEL_LAYERS = (3, 4)
@@ -64,13 +66,18 @@ BOUNDS = {
     # each run's MoE against the fp64 MoE on its own input and experts: vLLM
     # quantizes the expert inputs to MXFP4 (0.19-0.21 seen), the kernels to MXFP8
     # (0.054 seen, as test_ops' MoE row); a row is the worst kernel token against
-    # the best vLLM one
-    **{f"L{i} MoE": Bound(0.1, 0.5) for i in KERNEL_LAYERS},
+    # the best vLLM one. On gfx942 both quantize them to FP8 per 128 (0.049
+    # against 0.039 seen)
+    **{f"L{i} MoE": Bound(0.1, 1.5 if GFX942 else 0.5) for i in KERNEL_LAYERS},
     # the residual streams after layers 3 and 4, kernels against vLLM: 0.0044
-    # seen at TP2, TP4 and TP8 (layer 4's carries layer 3's MoE difference)
-    **{f"L{i} residual vs vLLM": Bound(1e-2) for i in KERNEL_LAYERS},
-    # layer 5's output, vLLM's layer on each run's streams: 0.0065 seen
-    "L5 output vs vLLM": Bound(2e-2),
+    # seen at TP2, TP4 and TP8 (layer 4's carries layer 3's MoE difference); on
+    # gfx942, where both MoEs round to FP8 apart, 0.0022 and 0.022
+    **{
+        f"L{i} residual vs vLLM": Bound(5e-2 if GFX942 else 1e-2) for i in KERNEL_LAYERS
+    },
+    # layer 5's output, vLLM's layer on each run's streams: 0.0065 seen; on
+    # gfx942 vLLM's MoE varies run to run, 0.12 between two vLLM runs
+    "L5 output vs vLLM": Bound(0.2 if GFX942 else 2e-2),
 }
 # The kernels route in fp32 from bf16 inputs, so their 8 experts are the fp64
 # router's except where its 8th and 9th scores are closer than fp32 can tell
@@ -90,8 +97,12 @@ ENV = {
     "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
 }
 
-pytestmark = pytest.mark.skipif(not _on_cdna4(), reason="needs CDNA4 GPUs")
-TPS = [pytest.param(tp, marks=pytest.mark.distributed(num_gpus=tp)) for tp in TP_SIZES]
+pytestmark = pytest.mark.skipif(
+    not (_on_cdna4() or GFX942), reason="needs CDNA4 or gfx942 GPUs"
+)
+TPS = [
+    pytest.param(tp, marks=pytest.mark.distributed(num_gpus=tp)) for tp in ARCH.tp_sizes
+]
 
 
 @torch.no_grad()
@@ -141,6 +152,13 @@ def _fill(name: str, t: torch.Tensor) -> None:
         t.copy_(randn(0.02))
 
 
+SCALE = "_weight_scale_inv" if GFX942 else "_weight_scale"
+
+
+def _raw(t: torch.Tensor) -> torch.Tensor:
+    return t.data.clone() if GFX942 else t.data.view(torch.uint8).clone()
+
+
 @register_model_loader(LOAD_FORMAT)
 class RandomWeightLoader(DummyModelLoader):
     """Dummy loading with weights in the checkpoint's formats and ranges, before
@@ -161,15 +179,15 @@ class RandomWeightLoader(DummyModelLoader):
         for idx in KERNEL_LAYERS:
             moe = backbone.layers[idx].mlp
             e = moe.experts.routed_experts
-            names = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
-            shards = [getattr(e, n).data.view(torch.uint8).clone() for n in names]
+            names = ("w13_weight", "w13" + SCALE, "w2_weight", "w2" + SCALE)
+            shards = [_raw(getattr(e, n)) for n in names]
             shared = N_EXPERTS
             if moe.shared_experts is not None:
                 sh = moe.shared_experts
                 shared = tuple(
-                    t.data.view(torch.uint8).clone()
+                    _raw(getattr(lin, n))
                     for lin in (sh.gate_up_proj, sh.down_proj)
-                    for t in (lin.weight, lin.weight_scale)
+                    for n in ("weight", SCALE[1:])
                 )
             raw[idx] = (*shards, shared)
         backbone.raw_moe = raw
@@ -187,7 +205,8 @@ def _fp64_moe(x, gate, raw, ids) -> torch.Tensor:
             a13, b13, a2, b2 = shared
         else:
             a13, b13, a2, b2 = w13[e], s13[e], w2[e], s2[e]
-        return dequant(a13, b13), dequant(a2, b2)
+        deq = dequant_fp8 if GFX942 else dequant
+        return deq(a13, b13), deq(a2, b2)
 
     bias = gate.e_score_correction_bias
     return moe(x, gate.weight, bias, expert, N_EXPERTS, order=ids)[0]
@@ -283,7 +302,7 @@ class Probe:
             ids = scores.topk(top_k, dim=-1).indices
             moe_record(idx, positions[0], moe_in["x"], ids)
 
-        model = self.model_runner.model  # type: ignore[attr-defined]
+        model = self.model_runner.model  # ty: ignore[missing-attribute]
         backbone = next(m for m in model.modules() if isinstance(m, Glm5NextModel))
         top_k = backbone.config.num_experts_per_tok
         for idx, layer in enumerate(backbone.layers):
@@ -347,7 +366,7 @@ class Probe:
 
     def save_capture(self, path: str) -> None:
         captured = (self._captured, sorted(self._kernel_layers), self._moe)
-        torch.save(captured, f"{path}.rank{self.rank}")  # type: ignore[attr-defined]
+        torch.save(captured, f"{path}.rank{self.rank}")  # ty: ignore[missing-attribute]
 
 
 @pytest.fixture(scope="module")
@@ -375,7 +394,8 @@ def model_dir(tmp_path_factory):
 
 def _batches(tp: int) -> tuple[int, ...]:
     """Every kernel step size at this TP size (TP2: up to 4 rows)."""
-    return tuple(n for n in STEP_TOKENS if n <= TP_MAX_WIDTH.get(tp, max(STEP_TOKENS)))
+    tokens = ARCH.tokens
+    return tuple(n for n in tokens if n <= TP_MAX_WIDTH.get(tp, max(tokens)))
 
 
 def _requests(tp: int):
@@ -445,9 +465,12 @@ def _assert_close(got, want):
     so the logits are close but not equal. Seen on these weights, against vLLM
     in the same mode at TP2, TP4 and TP8: eager cos 0.9997, top-1 95-98%; FULL
     graphs (bf16 or e4m3 KV) cos 0.9995-1.0000, top-1 96-98%; the worst row at
-    most 9.4%. A kernel layer that breaks moves every row."""
+    most 9.4%. On gfx942 (two FP8 MoE layers each side; vLLM against itself:
+    cos 0.9994, top-1 0.96) eager cos 0.998, top-1 0.90-0.92, worst row 17.7%.
+    A kernel layer that breaks moves every row."""
     cos, rows, top1 = _logit_errors(got, want)
-    assert cos > 0.999 and top1 > 0.9 and rows.max() < 0.2
+    assert cos > (0.997 if GFX942 else 0.999)
+    assert top1 > (0.85 if GFX942 else 0.9) and rows.max() < 0.2
 
 
 def _engine(vllm_runner, model_dir, tp, mono, graphs=False, kv="auto"):
@@ -625,6 +648,8 @@ def test_e4m3_kv_cache_matches_native(vllm_runner, model_dir, monkeypatch):
     FULL graphs at TP4, against vLLM's layers on the same cache dtype."""
     if torch.accelerator.device_count() < 4:
         pytest.skip("needs 4 GPUs")
+    if "fp8" not in ARCH.kv_dtypes:
+        pytest.skip("the kernels read a bf16 KV cache on this GPU")
     # vLLM's own fp8 sparse-MLA decode needs the Gluon path on ROCm
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     want = _native(vllm_runner, model_dir, 4, True, kv="fp8")

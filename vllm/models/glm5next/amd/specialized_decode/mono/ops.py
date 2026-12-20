@@ -4,6 +4,8 @@
 # kernels/monokernel/ops.py, and ROCm/ATOM#2435 (@XiaobingSuper),
 # atom/model_ops/monokernel/ops.py (Apache-2.0 License),
 # Copyright (c) 2025 FlyDSL Project Contributors.
+# The gfx942 paths follow the Mistral Large 4 port (vllm#68982,
+# mono/common/device/ops.py) and vllm/models/deepseek_v41/amd/mono/common/gfx942.py.
 
 """Common AMD expression primitives for fused model-layer kernels."""
 
@@ -16,6 +18,8 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import math as fmath
 from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
+
+from vllm.models.glm5next.amd.specialized_decode.mono.arch import GFX942
 
 _UMAX_DPP_ASM = "\n".join(
     [
@@ -127,8 +131,9 @@ def wave_umax_dpp(value):
 
 
 def xred(value, offset, op):
-    """Combine a value with `lane ^ offset` using a symmetric operation."""
-    if offset < 16:
+    """Combine a value with `lane ^ offset` using a symmetric operation. gfx942
+    has no permlane swap and shuffles instead."""
+    if offset < 16 or GFX942:
         return op(value, xshfl(value, offset))
     is_float = isinstance(value, fx.Float32)
     source = as_ir_value(value.bitcast(fx.Int32) if is_float else fx.Int32(value))
@@ -140,6 +145,19 @@ def xred(value, offset, op):
     if is_float:
         return op(lhs.bitcast(fx.Float32), rhs.bitcast(fx.Float32))
     return op(type(value)(lhs), type(value)(rhs))
+
+
+def clamp_med3(value, bound):
+    """min(max(value, -bound), bound) of a finite value in one v_med3_f32."""
+    return fx.Float32(
+        llvm.call_intrinsic(
+            T.f32,
+            "llvm.amdgcn.fmed3.f32",
+            [as_ir_value(fx.Float32(v)) for v in (value, -bound, bound)],
+            [],
+            [],
+        )
+    )
 
 
 def fp8_roundtrip(lhs, rhs):
@@ -175,9 +193,77 @@ def f8_word(k):
     return (k // 64) * 16 + ((k % 32) // 8) * 4 + ((k % 64) // 32) * 2 + (k % 8) // 4
 
 
+def mfma_bf16(a, b, c):
+    """16x16x32 bf16 MFMA: lane l holds K 8 (l // 16) .. + 8 of its row in `a`
+    and of its column in `b`. gfx942 runs two 16x16x16 ones, on elements 0 .. 3
+    and 4 .. 7 of every lane."""
+    if GFX942:
+        a16 = fx.Vector(a).bitcast(fx.Int16)
+        b16 = fx.Vector(b).bitcast(fx.Int16)
+        for h in range(2):
+            ah = fx.Vector.from_elements([a16[4 * h + i] for i in range(4)], fx.Int16)
+            bh = fx.Vector.from_elements([b16[4 * h + i] for i in range(4)], fx.Int16)
+            c = fx.Vector(
+                rocdl.mfma_f32_16x16x16bf16_1k(T.vec(4, T.f32), [ah, bh, c, 0, 0, 0])
+            )
+        return c
+    return fx.Vector(rocdl.mfma_f32_16x16x32_bf16(T.vec(4, T.f32), [a, b, c]))
+
+
+def _pair_i64(lo, hi):
+    return fx.Vector.from_elements([fx.Int32(lo), fx.Int32(hi)], fx.Int32).bitcast(
+        fx.Int64
+    )[0]
+
+
+def mfma_f8f8_k128(a, b, c):
+    """One unscaled 16x16x128 FP8 product: `a` and `b` are a lane's 8 dwords of
+    its row and column in the same K order. gfx942 runs four 16x16x32 FP8
+    MFMAs on dword pairs; gfx950 one scaled MFMA with unit scales."""
+    if GFX942:
+        for j in range(4):
+            c = fx.Vector(
+                rocdl.mfma_f32_16x16x32_fp8_fp8(
+                    T.vec(4, T.f32),
+                    [
+                        _pair_i64(a[2 * j], a[2 * j + 1]),
+                        _pair_i64(b[2 * j], b[2 * j + 1]),
+                        c,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
+            )
+        return c
+    one = fx.Int32(127)
+    return fx.Vector(
+        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            T.vec(4, T.f32), [a, b, c, 0, 0, 0, one, 0, one]
+        )
+    )
+
+
+def _fp8x2_bf16_word(word, hi):
+    """Two FP8 bytes of a dword (2, 3 when `hi`) -> one dword of their bf16 on
+    gfx942; exact, as bf16 holds every FNUZ e4m3 value."""
+    p = fx.Vector(rocdl.cvt_pk_f32_fp8(T.vec(2, T.f32), fx.Int32(word), hi))
+    return fx.Int32(
+        rocdl.perm_b32(
+            p[1].bitcast(fx.Int32), p[0].bitcast(fx.Int32), fx.Int32(0x07060302)
+        )
+    )
+
+
 def fp8_to_bf16x8(word0, word1, scale=None):
     """Convert two dwords of eight FP8 values to a BF16 vector, times `scale`
     (an f32 value; 1 when omitted)."""
+    if GFX942:
+        assert scale is None, "gfx942 has no scaled FP8 conversion"
+        words = [
+            _fp8x2_bf16_word(w, hi) for w in (word0, word1) for hi in (False, True)
+        ]
+        return fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16)
     one = as_ir_value(fx.Float32(1.0) if scale is None else scale)
     parts = []
     for word in (word0, word1):
@@ -193,6 +279,7 @@ def fp8_to_bf16x8(word0, word1, scale=None):
 
 def mxfp4_to_bf16x8(word, scale):
     """Convert one packed dword of eight scaled E2M1 values to BF16."""
+    assert not GFX942, "MXFP4 needs gfx950's scaled conversions"
     parts = []
     for select in range_constexpr(4):
         pair = fx.Vector(

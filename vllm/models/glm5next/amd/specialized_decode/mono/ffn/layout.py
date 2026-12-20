@@ -122,7 +122,18 @@ assert N_EXPERTS % ROUTER_TILE == 0 and XQ_WAVES * 4 <= WAVES
 
 def dn_tile(samples: int) -> int:
     """Rows per expert-down / FFN-reduce task."""
+    from vllm.models.glm5next.amd.specialized_decode.mono.arch import GFX942
+
+    if GFX942:
+        return HIDDEN // BLOCKS
     return 32 if samples == 1 or samples > 4 else HIDDEN // BLOCKS
+
+
+def index_q_parts() -> int:
+    """CTAs an index-query head's wq_b product is split over (K parts)."""
+    from vllm.models.glm5next.amd.specialized_decode.mono.arch import GFX942
+
+    return 4 if GFX942 else 1
 
 
 def sample_wave_batches(samples: int) -> int:
@@ -133,9 +144,16 @@ def ug_task_rounds(inter: int) -> int:
     return (inter + BLOCKS - 1) // BLOCKS
 
 
-def down_prefetch_batch(samples: int) -> int:
+def ug_prefetch_depth(samples: int) -> int:
+    """Block-FP8 up/gate steps in flight past the one in the MMA (gfx942)."""
+    return 2
+
+
+def down_prefetch_batch(samples: int, fp8: bool = False) -> int:
     if samples <= 4:
         return 9
+    if fp8:
+        return 4
     return 4 if samples <= 6 else 3
 
 
@@ -194,6 +212,11 @@ def layout(
             ("sp_l", samples * N_SPLIT * H * pair_bytes),
             ("o_in", samples * H * V_DIM // 2 * pair_bytes),
         ]
+        # fp32 partials of the K parts after the first
+        parts = index_q_parts() - 1
+        if parts:
+            n = samples * INDEX_HEADS * parts * INDEX_DIM
+            items += [("iq_part", n * pair_bytes)]
     items += [
         ("rnew", samples * HC_MULT * HIDDEN // 2 * pair_bytes),
         ("pmix", samples * N_ROW_TILES * PMIX * pair_bytes),
@@ -244,7 +267,7 @@ def stage_tasks(
             ("qnorm", samples),
             ("cache", samples),
             ("q_b", H * NOPE_DIM // QB_TILE),
-            ("index_q", INDEX_HEADS),
+            ("index_q", INDEX_HEADS * index_q_parts()),
             ("uk", H * KV_LORA // UK_TILE),
             ("iscore", samples * 8),
             ("iselect", samples),

@@ -46,3 +46,25 @@ def pack_shared_expert(
         return shuffle_scale(t.view(torch.uint8).contiguous()).view(torch.uint8)
 
     return weight(gate_up), scale(gate_up_scale), weight(down), scale(down_scale)
+
+
+def pack_shared_expert_fp8(
+    gate_up: torch.Tensor,
+    gate_up_scale: torch.Tensor,
+    down: torch.Tensor,
+    down_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A block-FP8 SwiGLU MLP (`gate_up` `[2 * I, K]`, `down` `[N, I]`, rows may
+    be padded; f32 scales per 128 x 128) as one expert of the AITER-shuffled
+    MoE layout. Returns `(w_ug, s_ug, w_dn, s_dn)`."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    def weight(t):
+        return shuffle_weight(t.contiguous(), layout=(16, 16))
+
+    return (
+        weight(gate_up),
+        gate_up_scale.contiguous(),
+        weight(down),
+        down_scale.contiguous(),
+    )

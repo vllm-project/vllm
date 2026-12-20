@@ -42,6 +42,22 @@ def dequant(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     return v * torch.exp2(s.to(F64) - 127).repeat_interleave(32, -1)
 
 
+def dequant_fp8(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """FP8 `q` with f32 scales `s` per 128 x 128 block."""
+    s = s.to(F64).repeat_interleave(128, -2).repeat_interleave(128, -1)
+    return q.to(F64) * s
+
+
+def fp8_128(a: torch.Tensor) -> torch.Tensor:
+    """The MonoKernel's expert-input rounding on gfx942 (AITER's per-1x128 FP8
+    quant) of bf16 values: per 128 an f32 scale amax / 240, values to E4M3 FNUZ."""
+    shp, a = a.shape, a.to(torch.bfloat16).float().reshape(-1, 128)
+    amax = a.abs().amax(-1, keepdim=True).clamp(min=1e-10)
+    scale = amax * torch.tensor(1.0 / 240.0, dtype=torch.float32)
+    q = (a * (1.0 / scale)).clamp(-240, 240).to(torch.float8_e4m3fnuz).to(F64)
+    return (q * scale.to(F64)).reshape(shp)
+
+
 def mxfp8(a: torch.Tensor) -> torch.Tensor:
     """The MonoKernel's expert-input rounding (AITER's W4A8) of fp32 values: per 32
     an E8M0 scale, amax / 448 rounded up to a power of two, values to E4M3."""
@@ -112,6 +128,7 @@ def moe(
     expert: Callable[[int], tuple[torch.Tensor, torch.Tensor]],
     shared: int,
     order: torch.Tensor | None = None,
+    act: Callable[[torch.Tensor], torch.Tensor] = mxfp8,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The MoE on x [N, H]: sigmoid router scores, the bias only to pick the top 8,
     their unbiased scores renormalized and x2.5 as weights, the shared expert
@@ -120,7 +137,7 @@ def moe(
     `expert(e)` gives expert e's fp64 (gate_up [2n, H], down [H, n]); `order`
     [N, 8], experts to run instead of the top 8 (a run's own routing; their
     scores still weigh them). Returns (out with exact expert inputs, out with
-    both expert GEMMs' inputs rounded as `mxfp8`, the expert ids [N, 8])."""
+    both expert GEMMs' inputs rounded by `act`, the expert ids [N, 8])."""
     from vllm.models.glm5next.amd.specialized_decode.mono.config import (
         ROUTE_SCALE,
         SWIGLU_LIMIT,
@@ -143,14 +160,14 @@ def moe(
         w13, w2 = expert(e)
         rows = torch.tensor([n for n, _ in use], device=x.device)
         wt = torch.tensor([w for _, w in use], device=x.device, dtype=F64)[:, None]
-        for acc, act in ((out, None), (out8, mxfp8)):
-            xin = x[rows] if act is None else act(x[rows])
+        for acc, rnd in ((out, None), (out8, act)):
+            xin = x[rows] if rnd is None else rnd(x[rows])
             gu = xin @ w13.T
             half = gu.shape[-1] // 2
             gate = gu[:, :half].clamp(max=SWIGLU_LIMIT)
             up = gu[:, half:].clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
             mid = torch.nn.functional.silu(gate) * up
-            acc.index_add_(0, rows, wt * ((mid if act is None else act(mid)) @ w2.T))
+            acc.index_add_(0, rows, wt * ((mid if rnd is None else rnd(mid)) @ w2.T))
     return out, out8, order
 
 

@@ -10,8 +10,8 @@ import torch
 
 from vllm.platforms import current_platform
 
-from .spec import GRID, is_dsa, is_kda, kernel_layers
-from .weights import experts_backend_reason
+from .spec import GRID, arch_spec, device_arch, is_dsa, is_kda, kernel_layers
+from .weights import experts_backend_reason, fp8_projections
 
 if TYPE_CHECKING:
     from torch import nn
@@ -19,10 +19,11 @@ if TYPE_CHECKING:
 
 def model_refusals(backbone: nn.Module) -> list[str]:
     """Why the loaded layers or this GPU cannot run the kernels (empty: they can)."""
+    name, arch = device_arch(), arch_spec()
     reasons = []
     for idx in kernel_layers(backbone.config):
         layer = backbone.layers[idx]
-        why = experts_backend_reason(layer)
+        why = experts_backend_reason(layer, arch.experts)
         if why is not None:
             reasons.append(f"layer {idx}: {why}")
         if not getattr(layer, "mhc", False) or getattr(layer, "is_mtp_layer", False):
@@ -35,11 +36,26 @@ def model_refusals(backbone: nn.Module) -> list[str]:
             reasons.append(f"layer {idx}: KDA with speculative decoding")
         if is_dsa(layer) and getattr(layer.self_attn, "indexer", None) is None:
             reasons.append(f"layer {idx}: sparse attention without its indexer")
+        if is_dsa(layer) and not arch.fp8_projections:
+            fp8 = fp8_projections(layer)
+            if fp8:
+                reasons.append(
+                    f"layer {idx}: FP8 attention projections {fp8} on {name} "
+                    "(needs bf16)"
+                )
     try:
         import flydsl  # noqa: F401
         from aiter.ops.flydsl.kernels import buffer_ops  # noqa: F401
+
+        from vllm.models.glm5next.amd.specialized_decode.mono.arch import (
+            target_arch,
+        )
     except ImportError as err:
         reasons.append(f"needs FlyDSL and AITER's FlyDSL helpers ({err})")
+    else:
+        target = target_arch()
+        if name is not None and not target.startswith(name):
+            reasons.append(f"FlyDSL compiles for {target}, the device is {name}")
     cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
     if cus < GRID:
         # every CTA of a launch must stay resident (a partitioned GPU has fewer)

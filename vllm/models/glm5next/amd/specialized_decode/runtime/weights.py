@@ -48,7 +48,10 @@ def _bytes(name: str, t: torch.Tensor, shape: tuple) -> torch.Tensor:
     return t.view(torch.uint8)
 
 
-def experts_backend_reason(layer: nn.Module) -> str | None:
+def experts_backend_reason(layer: nn.Module, experts: str = "mxfp4") -> str | None:
+    """Why the routed experts are not stored as the kernels read them; `experts`
+    is the arch's format (`spec.Arch.experts`)."""
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 
     mlp = layer.mlp
@@ -58,6 +61,15 @@ def experts_backend_reason(layer: nn.Module) -> str | None:
     routed = getattr(getattr(mlp, "experts", None), "routed_experts", None)
     if routed is None:
         return "needs a routed MoE"
+    if experts == "fp8_block":
+        method = getattr(routed.quant_method, "old_quant_method", routed.quant_method)
+        backend = getattr(method, "fp8_backend", None)
+        if backend != Fp8MoeBackend.AITER or not getattr(method, "block_quant", False):
+            return (
+                "needs block-FP8 experts on the AITER MoE backend, not "
+                f"{type(method).__name__} on {backend}"
+            )
+        return None
     backend = getattr(routed.quant_method, "mxfp4_backend", None)
     if backend != Mxfp4MoeBackend.AITER_MXFP4_MXFP4:
         return f"needs the AITER_MXFP4_MXFP4 MoE backend, not {backend}"
@@ -96,30 +108,93 @@ def _shared_expert(mlp: nn.Module, inter: int):
     return pack_shared_expert(*gate_up, *down)
 
 
-def layer_weights(layer: nn.Module, inter: int) -> FlashFfnWeights:
+def _fp8_rows(name: str, linear: nn.Module, rows: int, k: int):
+    """A block-FP8 linear as vLLM keeps it on gfx942: FNUZ `[rows, K]` (rows may
+    be padded past K) and an f32 `[rows / 128, K / 128]` scale."""
+    w, sc = linear.weight, getattr(linear, "weight_scale_inv", None)
+    if (
+        sc is None
+        or w.dtype != torch.float8_e4m3fnuz
+        or tuple(w.shape) != (rows, k)
+        or w.stride(1) != 1
+        or sc.dtype != torch.float32
+        or tuple(sc.shape) != (rows // 128, k // 128)
+    ):
+        got = None if sc is None else f"{sc.dtype} {tuple(sc.shape)}"
+        raise ValueError(
+            f"needs shared_experts.{name} as e4m3fnuz {(rows, k)} with an f32 "
+            f"{(rows // 128, k // 128)} scale, got {w.dtype} {tuple(w.shape)} and "
+            f"scale {got}"
+        )
+    return w, sc
+
+
+def _shared_expert_fp8(mlp: nn.Module, inter: int):
+    from vllm.models.glm5next.amd.specialized_decode.mono.packing import (
+        pack_shared_expert_fp8,
+    )
+
+    gate_up = _fp8_rows("gate_up_proj", mlp.gate_up_proj, 2 * inter, HIDDEN)
+    down = _fp8_rows("down_proj", mlp.down_proj, HIDDEN, inter)
+    return pack_shared_expert_fp8(*gate_up, *down)
+
+
+def _routed_mxfp4(routed: nn.Module, E: int, inter: int):
+    return (
+        _bytes("w13_weight", routed.w13_weight, (E, 2 * inter, HIDDEN // 2)),
+        _bytes(
+            "w13_weight_scale", routed.w13_weight_scale, (E, 2 * inter, HIDDEN // 32)
+        ),
+        _bytes("w2_weight", routed.w2_weight, (E, HIDDEN, inter // 2)),
+        _bytes("w2_weight_scale", routed.w2_weight_scale, (E, HIDDEN, inter // 32)),
+    )
+
+
+def _routed_fp8(routed: nn.Module, E: int, inter: int):
+    fnuz, f32 = (torch.float8_e4m3fnuz,), (torch.float32,)
+    return (
+        _need("w13_weight", routed.w13_weight, (E, 2 * inter, HIDDEN), fnuz),
+        _need(
+            "w13_weight_scale_inv",
+            routed.w13_weight_scale_inv,
+            (E, 2 * inter // 128, HIDDEN // 128),
+            f32,
+        ),
+        _need("w2_weight", routed.w2_weight, (E, HIDDEN, inter), fnuz),
+        _need(
+            "w2_weight_scale_inv",
+            routed.w2_weight_scale_inv,
+            (E, HIDDEN // 128, inter // 128),
+            f32,
+        ),
+    )
+
+
+def layer_weights(
+    layer: nn.Module, inter: int, experts: str = "mxfp4"
+) -> FlashFfnWeights:
+    """`experts`: the arch's routed-expert format (`spec.Arch.experts`)."""
     from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import FlashFfnWeights
     from vllm.models.glm5next.amd.specialized_decode.mono.packing import pack_bf16
 
-    why = experts_backend_reason(layer)
+    why = experts_backend_reason(layer, experts)
     if why is not None:
         raise ValueError(why)
     mlp = layer.mlp
     routed = mlp.experts.routed_experts
     fused = mlp.is_fused_shared_expert_enabled
     E = N_EXPERTS + 1 if fused else N_EXPERTS
-    w_ug = _bytes("w13_weight", routed.w13_weight, (E, 2 * inter, HIDDEN // 2))
-    s_ug = _bytes(
-        "w13_weight_scale", routed.w13_weight_scale, (E, 2 * inter, HIDDEN // 32)
-    )
-    w_dn = _bytes("w2_weight", routed.w2_weight, (E, HIDDEN, inter // 2))
-    s_dn = _bytes("w2_weight_scale", routed.w2_weight_scale, (E, HIDDEN, inter // 32))
+    fp8 = experts == "fp8_block"
+    w_ug, s_ug, w_dn, s_dn = (_routed_fp8 if fp8 else _routed_mxfp4)(routed, E, inter)
     for name, t in (("w13_weight", routed.w13_weight), ("w2_weight", routed.w2_weight)):
         if not getattr(t, "is_shuffled", False):
             raise ValueError(f"needs {name} in AITER's shuffled layout")
     if fused:
         shared = (w_ug[N_EXPERTS], s_ug[N_EXPERTS], w_dn[N_EXPERTS], s_dn[N_EXPERTS])
     else:
-        shared = _shared_expert(mlp.shared_experts, inter)
+        shared = (_shared_expert_fp8 if fp8 else _shared_expert)(
+            mlp.shared_experts, inter
+        )
     gate = _need(
         "gate.weight",
         mlp.gate.weight,
@@ -185,6 +260,20 @@ def _proj(name: str, linear: nn.Module, rows: int, cols: int):
             f"{tuple(w.shape)} and scale {got}"
         )
     return w, sc
+
+
+DSA_PROJECTIONS = ("fused_qkv_a_proj", "q_b_proj", "o_proj")
+
+
+def fp8_projections(layer: nn.Module) -> list[str]:
+    """The sparse-attention projections (`_proj`) vLLM keeps quantized."""
+    attn = layer.self_attn
+    weights = {
+        n: getattr(getattr(attn, n, None), "weight", None) for n in DSA_PROJECTIONS
+    }
+    return [
+        n for n, w in weights.items() if w is not None and w.dtype != torch.bfloat16
+    ]
 
 
 def dsa_weights(layer: nn.Module, tp: int) -> FlashDsaWeights:

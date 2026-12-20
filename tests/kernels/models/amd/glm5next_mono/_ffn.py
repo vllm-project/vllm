@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.3-Flash FFN-layer MonoKernel on CDNA4, one process a TP rank.
+"""GLM-5.3-Flash FFN-layer MonoKernel on CDNA4 and gfx942, one process a TP rank.
 
-Random weights in the post-load AITER W4A4 layout. Every stage is measured
+Random weights in the post-load AITER layout: W4A4 on CDNA4, block FP8 (FNUZ)
+on gfx942. Every stage is measured
 against the fp64 reference of `reference.py` on the kernel's own input to it,
 and so are vLLM's ops on the same input; `Numerics` holds both errors to the
 stage's `Bound`."""
@@ -22,7 +23,17 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.platforms import current_platform
 
-from .reference import Bound, Numerics, dequant, mhc_post, mhc_pre, moe
+from .reference import (
+    Bound,
+    Numerics,
+    dequant,
+    dequant_fp8,
+    fp8_128,
+    mhc_post,
+    mhc_pre,
+    moe,
+    mxfp8,
+)
 
 REPLAYS = 300
 # serving waits time out after a minute; the stalled-rank checks after 0.5 s
@@ -36,6 +47,18 @@ def _on_cdna4() -> bool:
     from vllm.platforms.rocm import get_cdna_version
 
     return get_cdna_version() == 4
+
+
+def _on_gfx942() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx942
+
+    return on_gfx942()
+
+
+# the MoE with both expert GEMMs' inputs rounded as the kernel rounds them
+MOE_ROUNDED = "MoE (FP8 inputs)" if _on_gfx942() else "MoE (MXFP8 inputs)"
 
 
 class _Layer:
@@ -54,6 +77,15 @@ class _Layer:
 
         g = torch.Generator(device=device).manual_seed(0)
         E, full, self.inter = N_EXPERTS + 1, GLOBAL_INTER, GLOBAL_INTER // tp
+        self.fp8 = _on_gfx942()
+
+        def fp8(rows, k):
+            q = torch.randn(
+                E, rows, k, generator=g, device=device, dtype=torch.bfloat16
+            )
+            q = (q * 48).clamp(-240, 240).to(torch.float8_e4m3fnuz)
+            s = torch.rand(E, rows // 128, k // 128, generator=g, device=device)
+            return q, (s + 0.5) * 2**-10
 
         def mxfp4(rows, k):
             q = torch.randint(0, 256, (E, rows, k // 2), generator=g, device=device)
@@ -64,31 +96,51 @@ class _Layer:
             torch.randn(N_EXPERTS, HIDDEN, generator=g, device=device) * 0.02
         ).bfloat16()
         self.bias = (torch.rand(N_EXPERTS, generator=g, device=device) - 0.5) * 0.2
-        q13, s13 = mxfp4(2 * full, HIDDEN)
-        q2, s2 = mxfp4(HIDDEN, full)
+        q13, s13 = (fp8 if self.fp8 else mxfp4)(2 * full, HIDDEN)
+        q2, s2 = (fp8 if self.fp8 else mxfp4)(HIDDEN, full)
         self.q13, self.s13, self.q2, self.s2 = q13, s13, q2, s2
         lo, hi, n = rank * self.inter, (rank + 1) * self.inter, self.inter
         fp4 = torch.float4_e2m1fn_x2
 
-        def rows(t):
-            return torch.cat([t[:, lo:hi], t[:, full + lo : full + hi]], 1).contiguous()
+        def rows(t, b=1):
+            return torch.cat(
+                [t[:, lo // b : hi // b], t[:, (full + lo) // b : (full + hi) // b]], 1
+            ).contiguous()
 
-        self.k_w13 = shuffle_weight(rows(q13).view(fp4), layout=(16, 16))
-        self.k_s13 = shuffle_scale(rows(s13).view(E * 2 * n, -1)).view(E, 2 * n, -1)
-        self.k_w2 = shuffle_weight(
-            q2[:, :, lo // 2 : hi // 2].contiguous().view(fp4), layout=(16, 16)
-        )
-        self.k_s2 = shuffle_scale(
-            s2[:, :, lo // 32 : hi // 32].contiguous().view(E * HIDDEN, -1)
-        ).view(E, HIDDEN, -1)
+        if self.fp8:
+            self.k_w13 = shuffle_weight(rows(q13), layout=(16, 16))
+            self.k_s13 = rows(s13, 128)
+            self.k_w2 = shuffle_weight(q2[:, :, lo:hi].contiguous(), layout=(16, 16))
+            self.k_s2 = s2[:, :, lo // 128 : hi // 128].contiguous()
+            # the shared expert as vLLM stores it apart: row-major, its rows
+            # padded past K (`VLLM_ROCM_FP8_PADDING`)
+            gu = torch.zeros(2 * n, HIDDEN + 256, dtype=q13.dtype, device=device)
+            gu[:, :HIDDEN] = rows(q13)[N_EXPERTS]
+            dn = torch.zeros(HIDDEN, n + 256, dtype=q2.dtype, device=device)
+            dn[:, :n] = q2[N_EXPERTS, :, lo:hi]
+            self.sh_rows = (
+                gu[:, :HIDDEN],
+                rows(s13, 128)[N_EXPERTS],
+                dn[:, :n],
+                s2[N_EXPERTS, :, lo // 128 : hi // 128],
+            )
+        else:
+            self.k_w13 = shuffle_weight(rows(q13).view(fp4), layout=(16, 16))
+            self.k_s13 = shuffle_scale(rows(s13).view(E * 2 * n, -1)).view(E, 2 * n, -1)
+            self.k_w2 = shuffle_weight(
+                q2[:, :, lo // 2 : hi // 2].contiguous().view(fp4), layout=(16, 16)
+            )
+            self.k_s2 = shuffle_scale(
+                s2[:, :, lo // 32 : hi // 32].contiguous().view(E * HIDDEN, -1)
+            ).view(E, HIDDEN, -1)
+            # the shared expert as vLLM stores it apart: row-major, scale per row
+            self.sh_rows = (
+                rows(q13)[N_EXPERTS],
+                rows(s13)[N_EXPERTS],
+                q2[N_EXPERTS, :, lo // 2 : hi // 2].contiguous(),
+                s2[N_EXPERTS, :, lo // 32 : hi // 32].contiguous(),
+            )
         self.k_wr = pack_bf16(self.w_r)
-        # the shared expert as vLLM stores it apart: row-major, scale per row
-        self.sh_rows = (
-            rows(q13)[N_EXPERTS],
-            rows(s13)[N_EXPERTS],
-            q2[N_EXPERTS, :, lo // 2 : hi // 2].contiguous(),
-            s2[N_EXPERTS, :, lo // 32 : hi // 32].contiguous(),
-        )
         nmix = HC_MULT * (2 + HC_MULT)
         self.fn = torch.randn(nmix, HC_MULT * HIDDEN, generator=g, device=device) * 0.01
         self.scale = torch.rand(3, generator=g, device=device) + 0.5
@@ -100,13 +152,16 @@ class _Layer:
 
     def expert(self, e: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Expert `e`'s fp64 (gate_up, down), the shared expert at N_EXPERTS."""
-        return dequant(self.q13[e], self.s13[e]), dequant(self.q2[e], self.s2[e])
+        deq = dequant_fp8 if self.fp8 else dequant
+        return deq(self.q13[e], self.s13[e]), deq(self.q2[e], self.s2[e])
 
     def moe(self, x: torch.Tensor):
-        """The fp64 MoE on x: (exact, MXFP8 expert inputs, top-8 ids)."""
+        """The fp64 MoE on x: (exact, expert inputs rounded as the kernel's,
+        top-8 ids)."""
         from vllm.models.glm5next.amd.specialized_decode.mono.config import N_EXPERTS
 
-        return moe(x, self.w_r, self.bias, self.expert, N_EXPERTS)
+        act = fp8_128 if self.fp8 else mxfp8
+        return moe(x, self.w_r, self.bias, self.expert, N_EXPERTS, act=act)
 
     def weights(self, separate: bool = False):
         from vllm.models.glm5next.amd.specialized_decode.mono.config import N_EXPERTS
@@ -115,11 +170,13 @@ class _Layer:
         )
         from vllm.models.glm5next.amd.specialized_decode.mono.packing import (
             pack_shared_expert,
+            pack_shared_expert_fp8,
         )
 
         routed = (self.k_w13, self.k_s13, self.k_w2, self.k_s2)
         if separate:
-            shared = pack_shared_expert(*self.sh_rows)
+            pack = pack_shared_expert_fp8 if self.fp8 else pack_shared_expert
+            shared = pack(*self.sh_rows)
             routed = tuple(t[:N_EXPERTS].contiguous() for t in routed)
         else:
             shared = tuple(t[N_EXPERTS] for t in routed)
@@ -235,7 +292,7 @@ def add_ffn_half(num: Numerics, S: int, lay, r, p, c, y, rt, live: int) -> None:
         f"S={S}: the kernel routes other experts than the fp64 router"
     )
     num.add("MoE", S, y[:live], exact)
-    num.add("MoE (MXFP8 inputs)", S, y[:live], mx8)
+    num.add(MOE_ROUNDED, S, y[:live], mx8)
 
 
 def _runtime(width, rank, tp, poll_timeout_us, launches=1, early_out=False, fault=None):

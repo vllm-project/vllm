@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLM-5.3-Flash whole-layer sparse-attention MonoKernel on CDNA4, a process a rank.
+"""GLM-5.3-Flash whole-layer sparse-attention MonoKernel on CDNA4 and gfx942, a process
+a rank.
 
 Every stage is checked on the kernel's own inputs to it, against the fp64 math of
 `reference.py`: the attention-side mHC (and vLLM's mHC op beside it), the q_a /
@@ -9,8 +10,9 @@ scores, the sparse attention and W_UV, R'' on the TP sum of the o_proj partials
 and the FFN half. Three stages have no fp64 model here and are checked against
 the vLLM kernel the kernel replaces, on the same inputs (stage names end in "vs
 vLLM"): the kpool compression and tail ring, and the FWHT FP8 index query. The
-top-512 selection and its tail fit are checked exactly. Rows mix short (every
-token), long (scored), pool completing and padding rows."""
+top-512 selection and its tail fit are checked exactly, and its misses of the fp64
+top 512 against vLLM's. Rows mix short (every token), long (scored), pool completing
+and padding rows."""
 
 import torch
 
@@ -18,6 +20,7 @@ from ._ffn import (
     POLL_TIMEOUT_US,
     REPLAYS,
     _Layer,
+    _on_gfx942,
     _vllm_seam,
     add_ffn_half,
 )
@@ -28,6 +31,13 @@ MAX_LEN = 8192
 # tokens of each row including the new one (0: padding); 4100, 1500, 7000, 64 and
 # 6200 complete a pool, 2050 / 2049 / 3333 keep a 2 / 1 / 1-token tail
 LENS = (4100, 1500, 2050, 7000, 2049, 64, 3333)
+# 128k with no tail and with a 1-token tail, and 200k
+LONG_LENS = (131072, 131073, 200000)
+GFX942 = _on_gfx942()
+# the index cache's FP8, as vLLM stores it on this arch
+IDX_FP8, IDX_MAX = (
+    (torch.float8_e4m3fnuz, 240.0) if GFX942 else (torch.float8_e4m3fn, 448.0)
+)
 
 
 def _bf16(w):
@@ -59,7 +69,7 @@ def _icache_read(cache):
     nb, ipb = cache.shape[:2]
     flat = cache.view(nb, -1)
     vals = flat[:, _icache_perm(ipb, cache.device)].contiguous()
-    vals = vals.view(torch.float8_e4m3fn).float().view(nb, ipb, 128)
+    vals = vals.view(IDX_FP8).float().view(nb, ipb, 128)
     scales = flat[:, ipb * 128 :].contiguous().view(torch.float32)
     return vals, scales
 
@@ -196,7 +206,7 @@ class _Caches:
             self.k_scale = torch.tensor([0.5], device=device)
             self.kv = _e4m3(self.kv, self.k_scale)
         vals = (torch.randn(nb, ipb, INDEX_DIM, generator=g, device=device) * 64).clamp(
-            -448, 448
+            -IDX_MAX, IDX_MAX
         )
         scales = torch.exp2(
             -torch.randint(6, 10, (nb, ipb), generator=g, device=device).float()
@@ -204,7 +214,7 @@ class _Caches:
         idx = torch.zeros(nb, ipb, INDEX_DIM + 4, dtype=torch.uint8, device=device)
         flat = idx.view(nb, -1)
         flat[:, _icache_perm(ipb, device)] = (
-            vals.to(torch.float8_e4m3fn).view(torch.uint8).view(nb, -1)
+            vals.to(IDX_FP8).view(torch.uint8).view(nb, -1)
         )
         flat[:, ipb * INDEX_DIM :] = scales.view(torch.uint8).view(nb, -1)
         self.idx = idx
@@ -278,6 +288,7 @@ def _check(
     kv_fp8: bool,
     widths: tuple[int, ...],
     bounds: dict[str, Bound],
+    lens: tuple[int, ...] = LENS,
 ) -> None:
     import torch.distributed as dist
     import torch.nn.functional as F
@@ -309,7 +320,8 @@ def _check(
     lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fp8)
     H = dsa.H
     group = get_tp_group().cpu_group
-    max_pools = MAX_LEN // 4
+    max_len = max(MAX_LEN, -(-max(lens) // 1024) * 1024)
+    max_pools = max_len // 4
     wfmt = "/".join("fp8" if f else "bf16" for f in fp8)
     title = f"DSA layer, TP{tp}, q_a|kv_a/q_b/o_proj {wfmt}, KV cache "
     num = Numerics(title + ("fp8" if kv_fp8 else "bf16"), bounds, rank)
@@ -336,7 +348,9 @@ def _check(
         comb = torch.softmax(
             torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
         )
-        cache = _Caches(S, device, seed=10 + S, kv_fp8=kv_fp8)
+        cache = _Caches(
+            S, device, seed=10 + S, kv_fp8=kv_fp8, max_len=max_len, lens=lens
+        )
         before = cache.clone()
         rows, live = cache.rows, S - 1
         pos = rows[:, 0].long()
@@ -455,11 +469,11 @@ def _check(
         iq8 = rt.scratch[rt.sc["iq8"] :].view(torch.int32)[
             : 2 * S * INDEX_HEADS * 32 : 2
         ]
-        q8 = (
-            iq8.contiguous().view(torch.float8_e4m3fn).float().view(S, INDEX_HEADS, 128)
-        )
+        q8 = iq8.contiguous().view(IDX_FP8).float().view(S, INDEX_HEADS, 128)
         iqw = _box(rt, "iqw", S * INDEX_HEADS).view(S, INDEX_HEADS)
-        w_ref = iw * qs_ref.view(S, INDEX_HEADS) * (INDEX_DIM**-0.5 * INDEX_HEADS**-0.5)
+        w64 = iw.to(F64) * (INDEX_DIM**-0.5 * INDEX_HEADS**-0.5)
+        # gfx942: vLLM's query bytes read as FNUZ, half its values at twice its scale
+        w_ref = w64 * qs_ref.view(S, INDEX_HEADS) * (2 if GFX942 else 1)
         qs_got = iqw / (iw * (INDEX_DIM**-0.5 * INDEX_HEADS**-0.5))
         deq_q = q8 * qs_got[..., None]
         deq_ref = q8_ref.float().view(S, INDEX_HEADS, 128) * qs_ref.view(
@@ -478,6 +492,13 @@ def _check(
         sel = rt.scratch[rt.sc["tok_sel"] :].view(torch.int32)[: S * TOPK_TOKENS]
         sel = sel.view(S, TOPK_TOKENS)
         vals, kscale = _icache_read(cache.idx)
+        # the fp64 index query: Hadamard-128 of q_a norm @ w_iq, no FP8
+        had = torch.ones(1, 1, device=device, dtype=F64)
+        while had.shape[0] < INDEX_DIM:
+            had = torch.cat([torch.cat([had, had], 1), torch.cat([had, -had], 1)])
+        q64 = (q_an.to(F64) @ dsa.w_iq.to(F64).T).view(S, INDEX_HEADS, INDEX_DIM)
+        q64 = q64 @ had * INDEX_DIM**-0.5
+        misses = [0, 0]
         errs = []
         for r in range(live):
             L = int(pos[r]) + 1
@@ -506,8 +527,20 @@ def _check(
             if tail:
                 last = toks[keep - 1] // 4
                 assert got_s[last] == got_s[pools].min(), f"S={S} row {r}: fit drop"
+            # misses of the fp64 top 512: the kernel's selection and vLLM's query's
+            ks64 = kscale[blk, off].to(F64)
+            top64 = (torch.relu(k8 @ q64[r].T) @ w64[r] * ks64).topk(TOPK_POOLS).indices
+            v_s = torch.relu(k8 @ deq_ref[r].to(F64).T) @ w64[r] * ks64
+            for i, sel_p in enumerate((pools, v_s.topk(TOPK_POOLS).indices)):
+                misses[i] += TOPK_POOLS - int(torch.isin(top64, sel_p).sum())
         if errs:
             num.add_errors("pool scores (worst row)", S, max(errs))
+            n_long = len(errs) * TOPK_POOLS
+            num.add_errors(
+                "index top-512 miss", S, misses[0] / n_long, misses[1] / n_long
+            )
+            # near ties: a pool a row
+            assert misses[0] <= misses[1] + len(errs), f"S={S}: misses {misses}"
 
         # sparse attention + W_UV on the kernel's q_lat and selection
         o_in = _box(rt, "o_in", S * H * V_DIM, packed=True).view(S, H, V_DIM)
@@ -593,8 +626,9 @@ def _check_fault(rank: int, tp: int, device) -> None:
 
     from ._ffn import FAULT_POLL_TIMEOUT_US
 
-    S = 8
-    lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, FORMATS["mixed"])
+    S = 4 if GFX942 else 8
+    fmt = FORMATS["bf16" if GFX942 else "mixed"]
+    lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fmt)
     group = get_tp_group().cpu_group
     rt = FlashFfnRuntime(
         S,
@@ -607,7 +641,7 @@ def _check_fault(rank: int, tp: int, device) -> None:
         True,
         dsa=True,
         max_pools=MAX_LEN // 4,
-        dsa_fp8=FORMATS["mixed"],
+        dsa_fp8=fmt,
         fault=FaultSpec(rank=1, step=0, us=2_000_000),
     )
     op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
@@ -658,8 +692,9 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
         FlashFfnRuntime,
     )
 
-    S, max_len = 8, 65536
-    lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, FORMATS["mixed"])
+    S, max_len = 4 if GFX942 else 8, 65536
+    fmt = FORMATS["bf16" if GFX942 else "mixed"]
+    lay, dsa = _Layer(rank, tp, device), _Dsa(rank, tp, device, fmt)
     group = get_tp_group().cpu_group
     rt = FlashFfnRuntime(
         S,
@@ -672,7 +707,7 @@ def _check_ties(rank: int, tp: int, device, live: float) -> None:
         True,
         dsa=True,
         max_pools=max_len // 4,
-        dsa_fp8=FORMATS["mixed"],
+        dsa_fp8=fmt,
     )
     op = FlashFfnOp(rt, lay.weights(), 0, dsa=dsa.weights())
     g = lay.g

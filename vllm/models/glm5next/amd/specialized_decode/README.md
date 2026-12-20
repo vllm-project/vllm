@@ -26,6 +26,9 @@ post contracts the streams) run vLLM's code.
   replayed from a FULL CUDA graph. Prefill, mixed and larger steps and
   PIECEWISE replays run vLLM's layers.
 - KV cache bf16 or e4m3 (`--kv-cache-dtype fp8`); KDA recurrent state fp32.
+- gfx942 (MI325X): `zai-org/GLM-5.3-Flash`, block-FP8 experts on the `AITER`
+  MoE backend; TP 4; decode of 1, 2 or 4 rows (widths 2/4); KV cache and
+  attention projections bf16.
 
 ## Layout
 

@@ -18,6 +18,10 @@ SWIGLU_LIMIT = 10.0
 EPS = 1e-5
 SCALE_BM = 128
 FP8_MAX = 448.0
+# AITER's per-1x128 activation quant limit on gfx942 (e4m3fnuz)
+FNUZ_FP8_MAX = 240.0
+# gfx942 index query: the bytes of vLLM's e4m3 query, which its scorer reads as FNUZ
+INDEX_FNUZ_MAX = 224.0
 HC_MULT = 4
 HC_EPS = 1e-6
 HC_POST_MULT = 2.0
