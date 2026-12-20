@@ -23,6 +23,9 @@ import torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(__file__))
 import test_mono_gdn as G  # noqa: E402
 
+if G.GFX942:  # the split plan only there (README: MI300X)
+    pytest.skip("gfx942 does not build the full mode", allow_module_level=True)
+
 from vllm.models.qwen4_exp.amd.specialized_decode.mono import layout as LY  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.mono import packing  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.mono.config import (  # noqa: E402
