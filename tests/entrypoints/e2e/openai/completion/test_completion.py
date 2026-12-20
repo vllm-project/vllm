@@ -10,6 +10,7 @@ import regex as re
 from openai import BadRequestError
 
 from tests.utils import RemoteOpenAIServer
+from vllm import envs
 from vllm.tokenizers import get_tokenizer
 
 # any model with a chat template should work here
@@ -122,7 +123,8 @@ async def test_completion_truncation_side_controls_prompt_truncation(
 @pytest.mark.skip_rust_frontend("Only Python enforces the prompt character limit")
 async def test_default_truncation_rejects_oversized_text(client: openai.AsyncOpenAI):
     max_chars = max(
-        65_536, MAX_MODEL_LEN * get_tokenizer(MODEL_NAME).max_chars_per_token
+        envs.VLLM_MIN_TRUNCATION_CHAR_LIMIT,
+        MAX_MODEL_LEN * get_tokenizer(MODEL_NAME).max_chars_per_token,
     )
     with pytest.raises(BadRequestError, match="characters"):
         await client.completions.create(

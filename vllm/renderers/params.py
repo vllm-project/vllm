@@ -459,7 +459,7 @@ class TokenizeParams:
         elif self.truncation_side is None:
             # Allow long documents on short-context models. Slicing here can
             # change token boundaries or discard text the tokenizer normalizes.
-            max_chars = max(max_input_chars, 65_536)
+            max_chars = max(max_input_chars, envs.VLLM_MIN_TRUNCATION_CHAR_LIMIT)
             if len(text) > max_chars:
                 raise VLLMValidationError(
                     f"Your prompt contains {len(text)} characters, exceeding "

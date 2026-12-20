@@ -774,8 +774,17 @@ class TestRenderPrompt:
         assert results[0]["prompt_token_ids"] == list(range(50)) + [pad_id] * 50
 
     @pytest.mark.parametrize("limit", [0, 4, -1])
-    @pytest.mark.parametrize("chars_per_token,cap", [(1, 65_536), (1024, 102_400)])
-    def test_default_side_text_pretokenization_guard(self, limit, chars_per_token, cap):
+    @pytest.mark.parametrize(
+        "chars_per_token,floor,cap",
+        [(1, None, 65_536), (1, 256, 256), (1024, 256, 102_400)],
+    )
+    def test_default_side_text_pretokenization_guard(
+        self, monkeypatch, limit, chars_per_token, floor, cap
+    ):
+        if floor is None:
+            monkeypatch.delenv("VLLM_MIN_TRUNCATION_CHAR_LIMIT", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_MIN_TRUNCATION_CHAR_LIMIT", str(floor))
         renderer = _build_renderer(
             MockModelConfig(), max_chars_per_token=chars_per_token
         )

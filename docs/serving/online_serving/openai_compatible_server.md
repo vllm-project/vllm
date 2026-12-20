@@ -191,8 +191,9 @@ are sliced without this exception.
 
 When you set `truncate_prompt_tokens` and omit `truncation_side`, the Python
 renderer lets the tokenizer truncate the prompt. It limits each text input to
-the larger of 65,536 characters and the model's input token limit multiplied
-by the tokenizer's maximum characters per token. Longer text returns HTTP 400
+the larger of the `VLLM_MIN_TRUNCATION_CHAR_LIMIT` environment variable
+(default 65,536 characters) and the model's input token limit multiplied by
+the tokenizer's maximum characters per token. Longer text returns HTTP 400
 before tokenization. Set `truncation_side` to `"left"` or `"right"` to trim
 oversized text from that side before tokenization.
 
