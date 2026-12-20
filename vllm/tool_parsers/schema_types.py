@@ -9,9 +9,9 @@ the parameter's schema to decide whether to keep that text or decode it.
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from openai.types.responses import NamespaceTool
+from openai.types.responses import CustomTool, NamespaceTool
 
-from vllm.tool_parsers.utils import get_function_tools
+from vllm.tool_parsers.utils import get_function_tools, is_client_tool_search
 
 # Types admitted by each listed parameter of one tool, and by any other
 # parameter (additionalProperties). None means unconstrained.
@@ -88,7 +88,7 @@ def parameter_types(tools: Iterable[Any] | None) -> dict[str, ParameterTypes]:
     """Map rendered tool names to `ParameterTypes`, for Chat or Responses."""
     types: dict[str, ParameterTypes] = {}
     for tool in tools or []:
-        if isinstance(tool, NamespaceTool):
+        if isinstance(tool, (NamespaceTool, CustomTool)) or is_client_tool_search(tool):
             types.update(parameter_types(get_function_tools([tool])))
             continue
         function = getattr(tool, "function", None) or tool

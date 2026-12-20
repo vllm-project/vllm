@@ -145,33 +145,54 @@ def test_arguments_follow_the_registered_tool(chunk):
 
 
 @MODES
-@pytest.mark.parametrize("namespaced", [False, True])
+@pytest.mark.parametrize(
+    "kind",
+    ["function", "namespace", "custom", "namespace_custom", "search", "search_schema"],
+)
 @pytest.mark.parametrize(
     "text", ['{ "a": 1.50, "b": 1e3 }', "[1, 2]", "123", "true", "null", '{"a": NaN}']
 )
-def test_responses_string_arguments_preserve_raw_text(chunk, namespaced, text):
+def test_responses_string_arguments_preserve_raw_text(chunk, kind, text):
     function = {
         **_tool("echo", {"text": {"type": "string"}, "count": {"type": "integer"}})[
             "function"
         ],
         "type": "function",
     }
-    tools = [function]
+    tool = function
+    values = {"text": text, "count": "25"}
+    expected = {"text": text, "count": 25}
     name = "echo"
-    if namespaced:
+    if "custom" in kind:
+        tool = {"type": "custom", "name": name}
+        values = expected = {"input": text}
+    elif kind.startswith("search"):
+        tool = {"type": "tool_search", "execution": "client"}
+        name = "tool_search"
+        if kind == "search_schema":
+            tool["parameters"] = function["parameters"]
+        else:
+            values = expected = {"query": text}
+    tools = [tool]
+    if kind.startswith("namespace"):
         tools = [
             {
                 "type": "namespace",
                 "name": "mcp__files",
                 "description": "File tools",
-                "tools": [function],
+                "tools": [tool],
             },
             # The same leaf name must not override the namespace's schema.
-            {**function, "parameters": {"properties": {"text": {"type": "object"}}}},
+            {
+                **function,
+                "parameters": {
+                    "properties": {key: {"type": "object"} for key in values}
+                },
+            },
         ]
         name = "mcp__files__echo"
     request = ResponsesRequest(model="muse", input="Write a file", tools=tools)
-    raw = _call(name, text=text, count="25") + EOT
+    raw = _call(name, **values) + EOT
     tokens = _tokens(raw)
     parser_cls = ParserManager.get_parser(
         tool_parser_name="muse", reasoning_parser_name="muse", enable_auto_tools=True
@@ -205,7 +226,7 @@ def test_responses_string_arguments_preserve_raw_text(chunk, namespaced, text):
         parsed_name = output.tool_calls[0]["name"]
         arguments = output.tool_calls[0]["arguments"]
     assert parsed_name == name
-    assert json.loads(arguments) == {"text": text, "count": 25}
+    assert json.loads(arguments) == expected
 
 
 @MODES

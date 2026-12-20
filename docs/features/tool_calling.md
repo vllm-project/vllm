@@ -703,6 +703,9 @@ For the Python `muse` parser, Responses namespace members use their own
 parameter schemas, just like top-level function tools. A parameter declared
 as `string` keeps its raw ATEM text even when that text is a JSON object,
 array, number, boolean, or `null`; the client receives a JSON string value.
+Custom tools retain their string `input` both at the top level and inside
+namespaces. Client-executed `tool_search` tools use their declared parameter
+schema, or the default string `query` schema when none is provided.
 
 The Rust frontend also provides a Muse unified parser under `muse` and
 `musespark`, and selects it automatically for Muse Spark model names.
