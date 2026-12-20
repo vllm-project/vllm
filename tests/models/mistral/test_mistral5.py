@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for vLLM-native Mistral Large 5 config, pattern, and weight mapping."""
+"""Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
 
 import copy
 from types import SimpleNamespace
@@ -13,46 +13,46 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral.common.layer_pattern import (
     blocks_of_sublayers,
-    get_ml5_layer_specs,
+    get_mistral5_layer_specs,
     parse_hybrid_layer_pattern,
 )
-from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
+from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
     pick_geometry,
 )
-from vllm.models.mistral.mistral_large5.nvidia.indexer import packed_hybrid_block_size
-from vllm.models.mistral.mistral_large5.nvidia.model import (
-    map_ml5_weight_name,
-    prepare_ml5_weights,
+from vllm.models.mistral.mistral5.nvidia.indexer import packed_hybrid_block_size
+from vllm.models.mistral.mistral5.nvidia.model import (
+    map_mistral5_weight_name,
+    prepare_mistral5_weights,
 )
-from vllm.models.mistral.mistral_large5.nvidia.mtp import map_ml5_mtp_weight_name
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
+from vllm.models.mistral.mistral5.nvidia.mtp import map_mistral5_mtp_weight_name
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
 )
-from vllm.models.mistral.mistral_large5.quant_config import MistralLarge5QuantConfig
+from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
-    get_mistral_large_5_mtp_config,
+    get_mistral5_mtp_config,
 )
 
-ML5_FLASH_PATTERN = (
+MISTRAL5_FLASH_PATTERN = (
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM"
     "*EMEMEM*EMEMEM*EMEMEM*EMEM-M-"
 )
 
-ML5_NANO_PATTERN = (
+MISTRAL5_NANO_PATTERN = (
     "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 )
 
 
-def _ml5_flash_params(*, with_vision: bool = True) -> dict:
-    sharing = ["off"] * len(ML5_FLASH_PATTERN)
-    for idx, ch in enumerate(ML5_FLASH_PATTERN):
+def _mistral5_flash_params(*, with_vision: bool = True) -> dict:
+    sharing = ["off"] * len(MISTRAL5_FLASH_PATTERN)
+    for idx, ch in enumerate(MISTRAL5_FLASH_PATTERN):
         if ch == "*":
             sharing[idx] = "full"
     params = {
         "dim": 5632,
-        "n_layers": len(ML5_FLASH_PATTERN),
+        "n_layers": len(MISTRAL5_FLASH_PATTERN),
         "head_dim": 256,
         "hidden_dim": 22528,
         "n_heads": 32,
@@ -70,7 +70,7 @@ def _ml5_flash_params(*, with_vision: bool = True) -> dict:
         "norm_eps": 1e-5,
         "vocab_size": 262144,
         "tied_embeddings": False,
-        "hybrid_layer_pattern": ML5_FLASH_PATTERN,
+        "hybrid_layer_pattern": MISTRAL5_FLASH_PATTERN,
         "layer_naming_convention": "megatron",
         "nope": "nope",
         "gdp": {
@@ -145,8 +145,8 @@ def _ml5_flash_params(*, with_vision: bool = True) -> dict:
     return params
 
 
-def test_ml5_flash_pattern_parsing():
-    layer_types, ffn_types = parse_hybrid_layer_pattern(ML5_FLASH_PATTERN)
+def test_mistral5_flash_pattern_parsing():
+    layer_types, ffn_types = parse_hybrid_layer_pattern(MISTRAL5_FLASH_PATTERN)
     assert len(layer_types) == 52
     assert layer_types.count("full_attention") == 12
     assert layer_types.count("linear_attention") == 40
@@ -154,7 +154,7 @@ def test_ml5_flash_pattern_parsing():
     assert ffn_types.count("moe") == 36
     assert ffn_types.count("none") == 12
 
-    sublayer_blocks = blocks_of_sublayers(ML5_FLASH_PATTERN)
+    sublayer_blocks = blocks_of_sublayers(MISTRAL5_FLASH_PATTERN)
     assert len(sublayer_blocks) == 92
     # Slot 0 (M) + Slot 1 (-) -> block 0; Slot 2 (M) + Slot 3 (-) -> block 1;
     # Slot 4 (M) -> block 2; Slot 5 (*) + Slot 6 (E) -> block 3;
@@ -162,15 +162,15 @@ def test_ml5_flash_pattern_parsing():
     assert sublayer_blocks[:9] == [0, 0, 1, 1, 2, 3, 3, 4, 4]
 
 
-def test_ml5_flash_config_adaptation_multimodal():
-    config = adapt_config_dict(_ml5_flash_params(with_vision=True), defaults={})
-    assert config.architectures == ["MistralLarge5ForConditionalGeneration"]
+def test_mistral5_flash_config_adaptation_multimodal():
+    config = adapt_config_dict(_mistral5_flash_params(with_vision=True), defaults={})
+    assert config.architectures == ["Mistral5ForConditionalGeneration"]
     assert config.model_type == "pixtral"
     assert config.head_dtype == "float32"
 
     text = config.text_config
-    assert text.architectures == ["MistralLarge5ForCausalLM"]
-    assert text.model_type == "mistral_large5"
+    assert text.architectures == ["Mistral5ForCausalLM"]
+    assert text.model_type == "mistral5"
     assert text.dtype in ("bfloat16", torch.bfloat16)
     assert text.max_position_embeddings == 1048576
     assert text.num_hidden_layers == 52
@@ -203,7 +203,7 @@ def test_ml5_flash_config_adaptation_multimodal():
     assert text.index_topk_pattern.count("F") == 12
     assert text.index_topk_pattern.count("D") == 40
 
-    assert config.quantization_config["quant_method"] == "mistral_large5"
+    assert config.quantization_config["quant_method"] == "mistral5"
 
     vis = config.vision_config
     assert vis.hidden_size == 2048
@@ -213,7 +213,7 @@ def test_ml5_flash_config_adaptation_multimodal():
     assert vis.add_pre_mm_projector_layer_norm is True
     assert vis.projector_gelu_tanh_approximate is True
 
-    specs = get_ml5_layer_specs(text)
+    specs = get_mistral5_layer_specs(text)
     assert len(specs) == 52
     assert specs[0].is_linear_attention and specs[0].ffn_type == "dense"
     assert specs[2].is_linear_attention and not specs[2].has_ffn
@@ -221,39 +221,39 @@ def test_ml5_flash_config_adaptation_multimodal():
     assert specs[4].is_linear_attention and specs[4].is_moe
 
 
-def test_ml5_flash_config_adaptation_text_only_and_nano():
-    text_cfg = adapt_config_dict(_ml5_flash_params(with_vision=False), defaults={})
-    assert text_cfg.architectures == ["MistralLarge5ForCausalLM"]
+def test_mistral5_flash_config_adaptation_text_only_and_nano():
+    text_cfg = adapt_config_dict(_mistral5_flash_params(with_vision=False), defaults={})
+    assert text_cfg.architectures == ["Mistral5ForCausalLM"]
     assert text_cfg.num_hidden_layers == 52
 
-    nano_params = copy.deepcopy(_ml5_flash_params(with_vision=False))
+    nano_params = copy.deepcopy(_mistral5_flash_params(with_vision=False))
     nano_params["dim"] = 3072
     nano_params["hidden_dim"] = 12288
     nano_params["n_heads"] = 16
-    nano_params["n_layers"] = len(ML5_NANO_PATTERN)
-    nano_params["hybrid_layer_pattern"] = ML5_NANO_PATTERN
+    nano_params["n_layers"] = len(MISTRAL5_NANO_PATTERN)
+    nano_params["hybrid_layer_pattern"] = MISTRAL5_NANO_PATTERN
     nano_params["residual_in_fp32"] = False
     nano_params["gdp"]["n_qk_heads"] = 24
     nano_params["gdp"]["n_v_heads"] = 24
     nano_params["gdp"]["decay"]["lower_bound"] = None
     nano_params["dsa"]["n_heads"] = 4
     nano_params["dsa"]["sharing"] = ",".join(
-        "full" if ch == "*" else "off" for ch in ML5_NANO_PATTERN
+        "full" if ch == "*" else "off" for ch in MISTRAL5_NANO_PATTERN
     )
     nano_params["moe"]["expert_hidden_dim"] = 4096
     nano_params["moe"]["expert_latent_dim"] = 768
     nano_params["moe"]["router_bias_space"] = "score"
 
     nano_cfg = adapt_config_dict(nano_params, defaults={})
-    assert nano_cfg.architectures == ["MistralLarge5ForCausalLM"]
+    assert nano_cfg.architectures == ["Mistral5ForCausalLM"]
     assert nano_cfg.num_hidden_layers == 40
     assert nano_cfg.linear_decay_lower_bound is None
     assert nano_cfg.router_bias_space == "score"
     assert nano_cfg.index_topk_pattern.count("F") == 8
 
 
-def test_ml5_weight_name_mapping():
-    sublayer_blocks = blocks_of_sublayers(ML5_FLASH_PATTERN)
+def test_mistral5_weight_name_mapping():
+    sublayer_blocks = blocks_of_sublayers(MISTRAL5_FLASH_PATTERN)
 
     cases = {
         "mm_embeddings.tok_embeddings.weight": "model.embed_tokens.weight",
@@ -311,11 +311,11 @@ def test_ml5_weight_name_mapping():
         "mm_embeddings.vision_encoder.patch_conv.weight": None,
     }
     for src, expected in cases.items():
-        assert map_ml5_weight_name(src, sublayer_blocks) == expected
+        assert map_mistral5_weight_name(src, sublayer_blocks) == expected
 
 
-def test_ml5_dsa_sharing_pattern_and_packed_block_size():
-    params = _ml5_flash_params(with_vision=False)
+def test_mistral5_dsa_sharing_pattern_and_packed_block_size():
+    params = _mistral5_flash_params(with_vision=False)
     pattern = "M-*E*E*E"
     params["hybrid_layer_pattern"] = pattern
     params["n_layers"] = len(pattern)
@@ -327,7 +327,7 @@ def test_ml5_dsa_sharing_pattern_and_packed_block_size():
     cfg = adapt_config_dict(params, defaults={})
     assert cfg.index_topk_pattern == ["D", "F", "S", "D"]
 
-    specs = get_ml5_layer_specs(cfg)
+    specs = get_mistral5_layer_specs(cfg)
     assert [(s.mixer_type, s.use_sparse, s.has_indexer) for s in specs] == [
         ("linear_attention", False, False),
         ("full_attention", True, True),
@@ -354,12 +354,12 @@ def test_ml5_dsa_sharing_pattern_and_packed_block_size():
     assert bs_shared > bs_all_full
 
 
-def test_ml5_interleaved_is_moe_layer():
+def test_mistral5_interleaved_is_moe_layer():
     # Interleaved pattern: block 0 dense, block 1 none, block 2 moe,
     # block 3 none, block 4 none, block 5 moe.
     pattern = "M-M*EMM*E"
     for with_vision in (False, True):
-        params = _ml5_flash_params(with_vision=with_vision)
+        params = _mistral5_flash_params(with_vision=with_vision)
         params["hybrid_layer_pattern"] = pattern
         params["n_layers"] = len(pattern)
         params["dsa"]["sharing"] = None
@@ -396,8 +396,8 @@ def test_ml5_interleaved_is_moe_layer():
         assert isinstance(text_cfg.to_json_string(), str)
 
 
-def test_ml5_mtp_config_weight_mapping_and_packed_block_size():
-    params = _ml5_flash_params(with_vision=True)
+def test_mistral5_mtp_config_weight_mapping_and_packed_block_size():
+    params = _mistral5_flash_params(with_vision=True)
     params["mtp"] = {
         "n_layers": 1,
         "depth": 5,
@@ -420,9 +420,9 @@ def test_ml5_mtp_config_weight_mapping_and_packed_block_size():
     assert text.mtp_config["depth"] == 5
     assert text.mtp_config["norm_strategy"] == "megatron"
 
-    draft = get_mistral_large_5_mtp_config(text)
-    assert draft.model_type == "mistral_large5_mtp"
-    assert draft.architectures == ["MistralLarge5MTP"]
+    draft = get_mistral5_mtp_config(text)
+    assert draft.model_type == "mistral5_mtp"
+    assert draft.architectures == ["Mistral5MTP"]
     assert draft.num_hidden_layers == 1
     assert draft.n_predict == 1
     assert draft.mtp_depth == 5
@@ -434,41 +434,41 @@ def test_ml5_mtp_config_weight_mapping_and_packed_block_size():
 
     # Draft layer weight mapping (target has 52 layers -> offset 52).
     assert (
-        map_ml5_mtp_weight_name("mtp_linear.weight", 52, latent_moe_shortcut=False)
+        map_mistral5_mtp_weight_name("mtp_linear.weight", 52, latent_moe_shortcut=False)
         == "model.eagle_linear.weight"
     )
     assert (
-        map_ml5_mtp_weight_name("mtp_norm_e.weight", 52, latent_moe_shortcut=False)
+        map_mistral5_mtp_weight_name("mtp_norm_e.weight", 52, latent_moe_shortcut=False)
         == "model.norm_e.weight"
     )
     assert (
-        map_ml5_mtp_weight_name("mtp_norm_h.weight", 52, latent_moe_shortcut=False)
+        map_mistral5_mtp_weight_name("mtp_norm_h.weight", 52, latent_moe_shortcut=False)
         == "model.norm_h.weight"
     )
     assert (
-        map_ml5_mtp_weight_name("mtp_norm.weight", 52, latent_moe_shortcut=False)
+        map_mistral5_mtp_weight_name("mtp_norm.weight", 52, latent_moe_shortcut=False)
         == "model.norm.weight"
     )
     assert (
-        map_ml5_mtp_weight_name(
+        map_mistral5_mtp_weight_name(
             "mtp_layers.0.attention.wo.weight", 52, latent_moe_shortcut=False
         )
         == "model.layers.52.self_attn.o_proj.weight"
     )
     assert (
-        map_ml5_mtp_weight_name(
+        map_mistral5_mtp_weight_name(
             "mtp_layers.0.feed_forward.w1.weight", 52, latent_moe_shortcut=False
         )
         == "model.layers.52.mlp.w1.weight"
     )
     assert (
-        map_ml5_mtp_weight_name(
+        map_mistral5_mtp_weight_name(
             "layers.0.attention.wq.weight", 52, latent_moe_shortcut=False
         )
         is None
     )
     with pytest.raises(ValueError, match="shortcut_moe"):
-        map_ml5_mtp_weight_name(
+        map_mistral5_mtp_weight_name(
             "mtp_layers.0.shortcut_moe_pre_norm.weight",
             52,
             latent_moe_shortcut=False,
@@ -493,7 +493,7 @@ def test_ml5_mtp_config_weight_mapping_and_packed_block_size():
     assert bs_with_mtp < bs_no_mtp
 
 
-def test_ml5_kv_connector_and_ar_wide_geometry():
+def test_mistral5_kv_connector_and_ar_wide_geometry():
     assert MistralSparseMQABackend.supports_kv_connector() is True
     for hidden_size in (3072, 5632):
         for num_tokens in (1, 16, 48, 128):
@@ -502,18 +502,18 @@ def test_ml5_kv_connector_and_ar_wide_geometry():
             assert 32 <= th <= 1024 and th % 32 == 0
 
 
-# Model-variant coverage: behavior that differs between ML5 nano and flash, and
+# Model-variant coverage: behavior that differs between Mistral 5 nano and flash, and
 # vLLM-native helper plumbing.
 
 
-def _ml5_nano_params(*, with_vision: bool = True) -> dict:
-    params = copy.deepcopy(_ml5_flash_params(with_vision=with_vision))
+def _mistral5_nano_params(*, with_vision: bool = True) -> dict:
+    params = copy.deepcopy(_mistral5_flash_params(with_vision=with_vision))
     params.update(
         dim=3072,
         hidden_dim=12288,
         n_heads=16,
-        n_layers=len(ML5_NANO_PATTERN),
-        hybrid_layer_pattern=ML5_NANO_PATTERN,
+        n_layers=len(MISTRAL5_NANO_PATTERN),
+        hybrid_layer_pattern=MISTRAL5_NANO_PATTERN,
         residual_in_fp32=False,
         quantization={"qformat_weight": "fp8_e4m3", "qscheme_weight": "BLOCK"},
     )
@@ -521,7 +521,7 @@ def _ml5_nano_params(*, with_vision: bool = True) -> dict:
     params["gdp"]["decay"]["lower_bound"] = None
     params["dsa"]["n_heads"] = 4
     params["dsa"]["sharing"] = ",".join(
-        "full" if ch == "*" else "off" for ch in ML5_NANO_PATTERN
+        "full" if ch == "*" else "off" for ch in MISTRAL5_NANO_PATTERN
     )
     params["moe"].update(
         expert_hidden_dim=4096, expert_latent_dim=768, router_bias_space="score"
@@ -529,30 +529,30 @@ def _ml5_nano_params(*, with_vision: bool = True) -> dict:
     return params
 
 
-ML5_SIZES = {
-    "nano": (_ml5_nano_params, None, False),
-    "flash": (_ml5_flash_params, -20.0, True),
+MISTRAL5_SIZES = {
+    "nano": (_mistral5_nano_params, None, False),
+    "flash": (_mistral5_flash_params, -20.0, True),
 }
 
 
-@pytest.mark.parametrize("size", list(ML5_SIZES))
-def test_ml5_size_specific_config(size: str):
-    make_params, lower_bound, residual_in_fp32 = ML5_SIZES[size]
+@pytest.mark.parametrize("size", list(MISTRAL5_SIZES))
+def test_mistral5_size_specific_config(size: str):
+    make_params, lower_bound, residual_in_fp32 = MISTRAL5_SIZES[size]
     text = adapt_config_dict(make_params(with_vision=False), defaults={})
-    assert text.architectures == ["MistralLarge5ForCausalLM"]
+    assert text.architectures == ["Mistral5ForCausalLM"]
     assert text.linear_decay_lower_bound == lower_bound
     assert text.residual_in_fp32 is residual_in_fp32
 
 
-@pytest.mark.parametrize("size", list(ML5_SIZES))
-def test_ml5_vision_config_builds_pixtral_encoder_args(size: str):
+@pytest.mark.parametrize("size", list(MISTRAL5_SIZES))
+def test_mistral5_vision_config_builds_pixtral_encoder_args(size: str):
     """Upstream Pixtral's VisionEncoderArgs needs image_size and image_token_id,
-    which ML5 keeps as `max_image_size` and next to the encoder args."""
+    which Mistral 5 keeps as `max_image_size` and next to the encoder args."""
     from dataclasses import fields
 
     from vllm.model_executor.models.pixtral import VisionEncoderArgs
 
-    config = adapt_config_dict(ML5_SIZES[size][0](with_vision=True), defaults={})
+    config = adapt_config_dict(MISTRAL5_SIZES[size][0](with_vision=True), defaults={})
     names = {f.name for f in fields(VisionEncoderArgs)}
     vision_args = VisionEncoderArgs(
         **{k: v for k, v in config.vision_config.to_dict().items() if k in names}
@@ -563,15 +563,15 @@ def test_ml5_vision_config_builds_pixtral_encoder_args(size: str):
     assert vision_args.adapter_bias is False
 
 
-@pytest.mark.parametrize("size", list(ML5_SIZES))
+@pytest.mark.parametrize("size", list(MISTRAL5_SIZES))
 @pytest.mark.parametrize("fp8_indexer", [True, False])
-def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
-    from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+def test_mistral5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
+    from vllm.models.mistral.mistral5.nvidia.indexer import (
         _max_prefill_buffer_size,
         indexer_cache_row,
     )
 
-    params = ML5_SIZES[size][0](with_vision=False)
+    params = MISTRAL5_SIZES[size][0](with_vision=False)
     params["dsa"]["fp8_indexer"] = fp8_indexer
     text = adapt_config_dict(params, defaults={})
     head_dim, dtype = indexer_cache_row(text)
@@ -587,7 +587,7 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
             attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=5),
         )
 
-    # ML5 has no MLA latent: it uses DeepSeek-V3.2's sizing.
+    # Mistral 5 has no MLA latent: it uses DeepSeek-V3.2's sizing.
     assert _max_prefill_buffer_size(vllm_config(text), head_dim, dtype) == (
         65536 * (576 * 2 // 132) * 5
     )
@@ -603,14 +603,14 @@ def test_ml5_indexer_prefill_buffer_size(size: str, fp8_indexer: bool):
 
 @pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
 @pytest.mark.parametrize("cake_has_lower_bound", [True, False])
-def test_ml5_cake_gdp_gating_on_decay_lower_bound(
+def test_mistral5_cake_gdp_gating_on_decay_lower_bound(
     monkeypatch: pytest.MonkeyPatch,
     decay_lower_bound: float | None,
     cake_has_lower_bound: bool,
 ):
     """Released FlashInfer's Cake GDP kernel cannot clamp the log decay: flash's
     layers (lower bound -20) must leave those windows to FLA, nano's may use it."""
-    from vllm.models.mistral.mistral_large5.nvidia import gdp
+    from vllm.models.mistral.mistral5.nvidia import gdp
 
     monkeypatch.setattr(gdp, "_HAS_CAKE_GDP", True)
     monkeypatch.setattr(gdp, "_CAKE_HAS_DECAY_LOWER_BOUND", cake_has_lower_bound)
@@ -631,10 +631,10 @@ def test_ml5_cake_gdp_gating_on_decay_lower_bound(
 
 
 @pytest.mark.parametrize("decay_lower_bound", [None, -20.0])
-def test_ml5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
+def test_mistral5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
     monkeypatch: pytest.MonkeyPatch, decay_lower_bound: float | None
 ):
-    from vllm.models.mistral.mistral_large5.nvidia import gdp
+    from vllm.models.mistral.mistral5.nvidia import gdp
 
     calls: list[dict[str, Any]] = []
     monkeypatch.setattr(
@@ -665,10 +665,10 @@ def test_ml5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
         assert calls[0]["decay_lower_bound"] == decay_lower_bound
 
 
-def test_ml5_sparse_mqa_sm100_kernel_selection():
+def test_mistral5_sparse_mqa_sm100_kernel_selection():
     """Selects vLLM's FlashMLA sparse-MQA kernels when this build has them, else
     None (the Triton kernels)."""
-    from vllm.models.mistral.mistral_large5.nvidia import sparse_mqa
+    from vllm.models.mistral.mistral5.nvidia import sparse_mqa
 
     sparse_mqa._sm100_sparse_mqa_kernels.cache_clear()
     try:
@@ -691,7 +691,7 @@ def test_ml5_sparse_mqa_sm100_kernel_selection():
         sparse_mqa._sm100_sparse_mqa_kernels.cache_clear()
 
 
-def test_ml5_clamped_relu2_moe_activation_plumbing():
+def test_mistral5_clamped_relu2_moe_activation_plumbing():
     from vllm.model_executor.layers.fused_moe.activation import (
         ApplyMoEActivationConfig,
         MoEActivation,
@@ -715,7 +715,7 @@ def test_ml5_clamped_relu2_moe_activation_plumbing():
     assert config.activation_clamped_relu2_limit == 16.0
 
 
-def test_ml5_clamped_relu2_flashinfer_activation_type():
+def test_mistral5_clamped_relu2_flashinfer_activation_type():
     pytest.importorskip("flashinfer")
     from flashinfer.fused_moe.core import ActivationType
 
@@ -738,7 +738,7 @@ def test_ml5_clamped_relu2_flashinfer_activation_type():
     ("version", "safe"),
     [("0.7.6.post1", False), ("0.7.7", True), ("0.8.0rc1", True)],
 )
-def test_ml5_swap_ab_moe_pdl_gated_on_flashinfer_version(version: str, safe: bool):
+def test_mistral5_swap_ab_moe_pdl_gated_on_flashinfer_version(version: str, safe: bool):
     from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
         swap_ab_pdl_is_safe,
     )
@@ -749,7 +749,7 @@ def test_ml5_swap_ab_moe_pdl_gated_on_flashinfer_version(version: str, safe: boo
 @pytest.mark.parametrize(
     "device_name", ["NVIDIA_B300_SXM6_AC", "NVIDIA_GB300", "NVIDIA_H200"]
 )
-def test_ml5_moe_tactics_are_shared_by_board_variants(
+def test_mistral5_moe_tactics_are_shared_by_board_variants(
     monkeypatch: pytest.MonkeyPatch, device_name: str
 ):
     from vllm.model_executor.layers.fused_moe.experts import (
@@ -763,21 +763,21 @@ def test_ml5_moe_tactics_are_shared_by_board_variants(
 
 
 @pytest.mark.parametrize("max_seq_len", [335872, 1048576])
-def test_ml5_max_position_embeddings_from_max_seq_len(max_seq_len: int):
-    """Real ML5 params.json has `max_seq_len` but no `max_position_embeddings`;
+def test_mistral5_max_position_embeddings_from_max_seq_len(max_seq_len: int):
+    """Real Mistral 5 params.json has `max_seq_len` but no `max_position_embeddings`;
     the derived max length must follow `max_seq_len`, not the generic 128000."""
-    params = _ml5_nano_params(with_vision=False)
+    params = _mistral5_nano_params(with_vision=False)
     params["max_seq_len"] = max_seq_len
     params.pop("max_position_embeddings", None)
     text = adapt_config_dict(params, defaults={})
     assert text.max_position_embeddings == max_seq_len
 
 
-def test_ml5_cudnn_gdp_prefill_casts_beta_logits_to_fp32(
+def test_mistral5_cudnn_gdp_prefill_casts_beta_logits_to_fp32(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Verify cuDNN GDP prefill casts BF16 beta_logits to FP32 before the kernel."""
-    from vllm.models.mistral.mistral_large5.nvidia import gdp
+    from vllm.models.mistral.mistral5.nvidia import gdp
 
     captured: dict[str, torch.Tensor] = {}
 
@@ -824,11 +824,11 @@ def test_ml5_cudnn_gdp_prefill_casts_beta_logits_to_fp32(
     assert captured["beta_logits"].is_contiguous()
 
 
-def test_ml5_sigmoid_bias_routing_resolves_padding_mask(
+def test_mistral5_sigmoid_bias_routing_resolves_padding_mask(
     monkeypatch: pytest.MonkeyPatch,
 ):
     """CUDA-graph padding rows from get_moe_padding_mask must route to -1 / 0."""
-    from vllm.models.mistral.mistral_large5.nvidia import moe
+    from vllm.models.mistral.mistral5.nvidia import moe
 
     padding = torch.tensor([False, True, False, True])
     monkeypatch.setattr(moe, "get_moe_padding_mask", lambda n: padding[:n])
@@ -850,8 +850,8 @@ def test_ml5_sigmoid_bias_routing_resolves_padding_mask(
     assert torch.allclose(topk_weights[~padding].sum(dim=-1), torch.ones(2), atol=1e-5)
 
 
-def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatch):
-    """Blackwell ML5 multimodal defaults mm_encoder_attn_backend to TORCH_SDPA
+def test_mistral5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatch):
+    """Blackwell Mistral 5 multimodal defaults mm_encoder_attn_backend to TORCH_SDPA
     without clobbering an explicit user choice or changing non-Blackwell GPUs."""
     from vllm.model_executor.models import config as models_config
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -887,14 +887,14 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
         lambda fam: fam == 100,
     )
     cfg = _make_vllm_config(None)
-    models_config.MistralLarge5ForCausalLMConfig.verify_and_update_config(cfg)
+    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(cfg)
     assert (
         cfg.model_config.multimodal_config.mm_encoder_attn_backend
         == AttentionBackendEnum.TORCH_SDPA
     )
 
     explicit = _make_vllm_config(AttentionBackendEnum.FLASH_ATTN)
-    models_config.MistralLarge5ForCausalLMConfig.verify_and_update_config(explicit)
+    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(explicit)
     assert (
         explicit.model_config.multimodal_config.mm_encoder_attn_backend
         == AttentionBackendEnum.FLASH_ATTN
@@ -906,11 +906,11 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
         lambda _fam: False,
     )
     hopper = _make_vllm_config(None)
-    models_config.MistralLarge5ForCausalLMConfig.verify_and_update_config(hopper)
+    models_config.Mistral5ForCausalLMConfig.verify_and_update_config(hopper)
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
 
 
-def test_ml5_humming_clamped_relu2_activation():
+def test_mistral5_humming_clamped_relu2_activation():
     from vllm.model_executor.layers.fused_moe.activation import (
         ApplyMoEActivationConfig,
         MoEActivation,
@@ -930,12 +930,12 @@ def test_ml5_humming_clamped_relu2_activation():
     assert "__float2bfloat16_rn((16.0f) * tanhf(a / (16.0f)))" in act["activation_impl"]
 
 
-def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
-    from vllm.models.mistral.mistral_large5.nvidia import mtp as mtp_mod
-    from vllm.models.mistral.mistral_large5.nvidia.indexer import (
+def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
+    from vllm.models.mistral.mistral5.nvidia import mtp as mtp_mod
+    from vllm.models.mistral.mistral5.nvidia.indexer import (
         _max_prefill_buffer_size,
     )
-    from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
+    from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
         _prefill_workspace_rows,
     )
 
@@ -977,7 +977,7 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
                 vllm_config, 132, torch.uint8
             )
 
-    monkeypatch.setattr(mtp_mod, "MistralLarge5MTPModel", _DummyMTPModel)
+    monkeypatch.setattr(mtp_mod, "Mistral5MTPModel", _DummyMTPModel)
     monkeypatch.setattr(mtp_mod, "get_draft_quant_config", lambda _cfg: None)
     monkeypatch.setattr(
         mtp_mod, "ParallelLMHead", lambda *_a, **_kw: torch.nn.Identity()
@@ -986,7 +986,7 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
         mtp_mod, "LogitsProcessor", lambda *_a, **_kw: torch.nn.Identity()
     )
 
-    mtp_mod.MistralLarge5MTP(vllm_config=vllm_config)  # type: ignore[arg-type]
+    mtp_mod.Mistral5MTP(vllm_config=vllm_config)  # type: ignore[arg-type]
 
     assert observed["max_model_len"] == 1_048_576
     assert observed["workspace_rows"] == 1_048_576 * 2
@@ -997,23 +997,21 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.parametrize(
     ("make_params", "mxfp8_linears"),
-    [(_ml5_nano_params, True), (_ml5_flash_params, False)],
+    [(_mistral5_nano_params, True), (_mistral5_flash_params, False)],
 )
-def test_ml5_quantization_config(make_params: Any, mxfp8_linears: bool):
+def test_mistral5_quantization_config(make_params: Any, mxfp8_linears: bool):
     """Nano stores scales for its linears; Flash quantizes the experts only."""
     quant_cfg = adapt_config_dict(make_params(), defaults={}).quantization_config
-    assert (
-        get_quantization_config(quant_cfg["quant_method"]) is MistralLarge5QuantConfig
-    )
-    config = MistralLarge5QuantConfig.from_config(quant_cfg)
+    assert get_quantization_config(quant_cfg["quant_method"]) is Mistral5QuantConfig
+    config = Mistral5QuantConfig.from_config(quant_cfg)
     assert config.mxfp8_linears is mxfp8_linears
 
-    unpacked = {**_ml5_nano_params(), "converted": None}
+    unpacked = {**_mistral5_nano_params(), "converted": None}
     with pytest.raises(ValueError, match="packed MXFP4"):
         adapt_config_dict(unpacked, defaults={})
 
 
-def test_prepare_ml5_weights_pairs_weights_with_scales():
+def test_prepare_mistral5_weights_pairs_weights_with_scales():
     class _DummyLinear(LinearBase):
         def __init__(self, dtype: torch.dtype) -> None:
             torch.nn.Module.__init__(self)
@@ -1037,7 +1035,7 @@ def test_prepare_ml5_weights_pairs_weights_with_scales():
         ("wk.weight", weight),
         ("wq.qscale_weight", scale),
     ]
-    out = dict(prepare_ml5_weights(root, packed, stream, lambda n: n))
+    out = dict(prepare_mistral5_weights(root, packed, stream, lambda n: n))
     assert out.pop("bf16_proj.weight") is weight
     assert set(out) == {
         f"{name}.{leaf}" for name in ("wq", "wk") for leaf in ("weight", "weight_scale")
@@ -1051,7 +1049,7 @@ def test_prepare_ml5_weights_pairs_weights_with_scales():
         )
 
     with pytest.raises(AssertionError, match="wq"):
-        dict(prepare_ml5_weights(root, packed, stream[:1], lambda n: n))
+        dict(prepare_mistral5_weights(root, packed, stream[:1], lambda n: n))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
@@ -1059,7 +1057,7 @@ def test_prepare_ml5_weights_pairs_weights_with_scales():
     ("capability", "backend"),
     [((9, 0), "HUMMING"), ((10, 3), "FLASHINFER_CUTEDSL_MXFP4_MXFP8")],
 )
-def test_ml5_mxfp4_experts_backend(
+def test_mistral5_mxfp4_experts_backend(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int], backend: str
 ):
     from tests.kernels.moe.utils import make_dummy_moe_config

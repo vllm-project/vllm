@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CuTe DSL fused MNNVL Lamport all-reduce + ML5 wide-residual + RMSNorm (+ MXFP8).
+"""CuTe DSL MNNVL Lamport all-reduce + Mistral 5 wide-residual + RMSNorm (+ MXFP8).
 
 Adapted from vLLM's `all_reduce_mhc.py` (FlashInfer LL/BT MNNVL CuTe DSL kernels)
-for ML5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3,
+for Mistral 5 on Blackwell NVLink systems (e.g. H=5632, num_residual_streams=3,
 residual_in_fp32=True).
 
 Key adaptations over `all_reduce_mhc.py`:
@@ -66,7 +66,7 @@ from vllm.models.deepseek_v41.nvidia.ops.cute_dsl.all_reduce_mhc import (
     _OwnerReduceMulticastDeviceKernel,
     _SharedOnlyPublishDeviceKernel,
 )
-from vllm.models.mistral.mistral_large5.nvidia.all_reduce_wide_residual import (
+from vllm.models.mistral.mistral5.nvidia.all_reduce_wide_residual import (
     geometries_for_hidden,
 )
 
@@ -93,7 +93,7 @@ class WideResidualVariant:
 
 
 class _LamportWideResidualDeviceKernel:
-    """Single-trip Lamport all-reduce consumer fused with ML5 Flash wide-residual."""
+    """Single-trip Lamport all-reduce fused with Mistral 5 Flash wide-residual."""
 
     def __init__(
         self,
@@ -692,7 +692,7 @@ class _LamportWideResidualDeviceKernel:
 
 
 class AllReduceWideResidual:
-    """Fused MNNVL Lamport TP all-reduce + ML5 FP32 wide-residual + RMSNorm (+ MXFP8).
+    """MNNVL Lamport TP all-reduce + Mistral 5 FP32 wide-residual + RMSNorm (+ MXFP8).
 
     Supports both one-shot LL and two-shot BT protocols over shared `symm_mem`
     mailboxes, with lazily compiled consumer variants and configurable grid geometries.
