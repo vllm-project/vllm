@@ -71,6 +71,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     TYPE_KEY,
     ConnectMsg,
     DisconnectMsg,
+    FetchMsg,
 )
 from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
 
@@ -2697,18 +2698,14 @@ class TestPollOnce:
         assert mgr._kv_to_session["req-fast"] is sess
         assert sess.stores_added == []
 
-    def test_prefiller_first_pd_clears_kv_to_session_after_completion(
-        self, manager_lock
-    ):
+    def _make_bound_session(self, manager_lock, peer="10.0.0.1:8000"):
         from tests.v1.kv_offload.tiering.p2p.test_sessions import (
             FakeConnection,
             FakeDataTransport,
             _activate,
         )
         from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
-        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
 
-        peer = "10.0.0.1:8000"
         mgr = _make_manager(manager_lock)
         _attach_fake_transports(mgr)
         transport = FakeDataTransport()
@@ -2723,6 +2720,12 @@ class TestPollOnce:
         )
         _activate(session, conn, peer_id=peer)
         mgr._sessions[peer] = session
+        return mgr, session, conn, transport
+
+    def test_prefiller_first_pd_clears_kv_to_session_after_completion(
+        self, manager_lock
+    ):
+        mgr, _, conn, transport = self._make_bound_session(manager_lock)
 
         for i in range(10):
             kid = f"pd-{i}"
@@ -2762,30 +2765,8 @@ class TestPollOnce:
     def test_prefiller_first_pd_immediate_failure_does_not_retain_binding(
         self, manager_lock
     ):
-        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
-            FakeConnection,
-            FakeDataTransport,
-            _activate,
-        )
-        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
-        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
-
-        peer = "10.0.0.1:8000"
-        mgr = _make_manager(manager_lock)
-        _attach_fake_transports(mgr)
-        transport = FakeDataTransport()
-        transport.write_blocks = lambda *args, **kwargs: None  # type: ignore[method-assign]
-        conn = FakeConnection(peer_id=peer)
-        session = P2PSession(
-            peer_id=peer,
-            local_id=mgr._local_id,
-            transport=transport,
-            local_block_len=4096,
-            local_hash_seed="0",
-            conn=conn,
-        )
-        _activate(session, conn, peer_id=peer)
-        mgr._sessions[peer] = session
+        mgr, _, conn, transport = self._make_bound_session(manager_lock)
+        transport.write_blocks = lambda *a, **kw: None  # type: ignore[method-assign]
 
         kid = "pd-fail"
         key = OffloadKey(b"k-fail")
@@ -2819,29 +2800,7 @@ class TestPollOnce:
         assert mgr._kv_to_session == {}
 
     def test_symmetric_p2p_fetch_never_leaks_kv_to_session(self, manager_lock):
-        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
-            FakeConnection,
-            FakeDataTransport,
-            _activate,
-        )
-        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
-        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
-
-        peer = "10.0.0.1:8000"
-        mgr = _make_manager(manager_lock)
-        _attach_fake_transports(mgr)
-        transport = FakeDataTransport()
-        conn = FakeConnection(peer_id=peer)
-        session = P2PSession(
-            peer_id=peer,
-            local_id=mgr._local_id,
-            transport=transport,
-            local_block_len=4096,
-            local_hash_seed="0",
-            conn=conn,
-        )
-        _activate(session, conn, peer_id=peer)
-        mgr._sessions[peer] = session
+        mgr, session, conn, transport = self._make_bound_session(manager_lock)
 
         for i in range(10):
             kid = f"sym-{i}"
@@ -2868,29 +2827,7 @@ class TestPollOnce:
     def test_decoder_first_pd_binds_while_open_and_clears_on_complete(
         self, manager_lock
     ):
-        from tests.v1.kv_offload.tiering.p2p.test_sessions import (
-            FakeConnection,
-            FakeDataTransport,
-            _activate,
-        )
-        from vllm.v1.kv_offload.tiering.p2p.session import P2PSession
-        from vllm.v1.kv_offload.tiering.p2p.session.protocol import FetchMsg
-
-        peer = "10.0.0.1:8000"
-        mgr = _make_manager(manager_lock)
-        _attach_fake_transports(mgr)
-        transport = FakeDataTransport()
-        conn = FakeConnection(peer_id=peer)
-        session = P2PSession(
-            peer_id=peer,
-            local_id=mgr._local_id,
-            transport=transport,
-            local_block_len=4096,
-            local_hash_seed="0",
-            conn=conn,
-        )
-        _activate(session, conn, peer_id=peer)
-        mgr._sessions[peer] = session
+        mgr, session, conn, transport = self._make_bound_session(manager_lock)
 
         kid = "pd-dec-first"
         key = OffloadKey(b"k-dec")
