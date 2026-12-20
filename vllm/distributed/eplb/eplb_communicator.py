@@ -121,13 +121,12 @@ class EplbCommunicator(ABC):
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
 
-    def set_buffer_consumed_event(  # noqa: B027
-        self, event: torch.Event | None
-    ) -> None:
-        """Give the event recorded after the copies out of the expert buffer.
+    def record_buffer_consumed(self) -> None:  # noqa: B027
+        """Called right after the copies out of the expert buffer are queued.
 
-        Backends whose receives are not stream-ordered (e.g. NIXL) wait for it
-        before writing into the buffer again. Default is a no-op.
+        Backends whose receives are not stream-ordered (e.g. NIXL) record an
+        event here and wait for it before writing into the buffer again.
+        Default is a no-op.
         """
 
     def _log_initialized(self) -> None:
@@ -474,8 +473,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         uid = uuid.uuid4().hex[:8]
         return f"eplb-{self._rank}{pp_suffix}-{uid}"
 
-    def set_buffer_consumed_event(self, event: torch.Event | None) -> None:
-        self._buffer_consumed_event = event
+    def record_buffer_consumed(self) -> None:
+        self._buffer_consumed_event = torch.Event()
+        self._buffer_consumed_event.record()
 
     def add_send(
         self,

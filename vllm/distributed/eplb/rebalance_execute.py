@@ -804,9 +804,7 @@ def rearrange_expert_weights_inplace(
 
         # Lets the communicator wait for these copies before the next layer
         # reuses the buffer, as consumed_event does in async EPLB.
-        consumed_event = torch.Event()
-        consumed_event.record()
-        communicator.set_buffer_consumed_event(consumed_event)
+        communicator.record_buffer_consumed()
 
 
 def _map_old_expert_indices_with_rank_mapping(
