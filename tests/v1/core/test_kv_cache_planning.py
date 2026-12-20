@@ -2564,6 +2564,114 @@ def test_unify_kv_cache_spec_page_size_chunked_local_prefix_lookup():
     assert num_computed == 0
 
 
+def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
+    """Verify padded block scaling respects SinkFullAttentionManager sink_len
+    divisibility, leaves CircularBufferManager ring capacity untouched, and
+    skips compressed AttentionSpecs with tokens_per_state != 1."""
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.single_type_kv_cache_manager import SinkFullAttentionManager
+
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    small_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=72,
+        dtype=torch.uint8,
+        block_stride_alignment=MultipleOf(64),
+    )
+
+    # 1. SinkFullAttentionManager caps scaling to preserve sink_len % block_size == 0.
+    sink_128 = SinkFullAttentionManager.layer_config(small_spec, sink_len=128)
+    unified_sink_128 = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.sink": sink_128, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_sink_128["target.sink"].spec.block_size == 128
+    assert unified_sink_128["target.sink"].spec.page_size_padded == 131072
+
+    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=64))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    sink_groups = get_kv_cache_groups(
+        vllm_config, {"target.sink": sink_128, "draft.sw": draft_swa}
+    )
+    sink_group = next(g for g in sink_groups if "target.sink" in g.layer_names)
+    assert sink_group.block_size == 128
+    sink_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, sink_groups, num_blocks=16
+    )
+    KVCacheManager(
+        sink_kv_config,
+        max_model_len=1024,
+        enable_caching=False,
+        hash_block_size=64,
+        scheduler_block_size=128,
+    )
+
+    # 2. sink_len=64 keeps block_size=64.
+    sink_64 = SinkFullAttentionManager.layer_config(small_spec, sink_len=64)
+    unified_sink_64 = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.sink": sink_64, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_sink_64["target.sink"].spec.block_size == 64
+
+    # 3. CircularBufferManager keeps ring capacity untouched.
+    ring_layer = CircularBufferManager.layer_config(small_spec)
+    unified_ring = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.ring": ring_layer, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_ring["target.ring"].spec.block_size == 64
+
+    # 4. Compressed AttentionSpec (tokens_per_state != 1) skips scaling.
+    compressed = full_layer(replace(small_spec, tokens_per_state=2))
+    unified_compressed = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.comp": compressed, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_compressed["target.comp"].spec.block_size == 64
+
+    # 5. With Mamba prefix caching enabled, managers lacking fine-grained hash
+    # lookup (SWA) keep block_size=64 while full attention still scales so
+    # partial_hash_hits_enabled remains True.
+    mamba_spec = new_mamba_spec(
+        shapes=((2, 256), (3, 32, 32)),
+        block_size=256,
+        page_size_padded=131072,
+    )
+    mamba_pc = mamba_layer(mamba_spec, enable_prefix_caching=True)
+    full_small = full_layer(small_spec)
+    swa_small = sliding_window_layer(small_spec, sliding_window=2048)
+    unified_mamba_hybrid = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"mamba": mamba_pc, "full": full_small, "swa": swa_small},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_mamba_hybrid["full"].spec.block_size == 256
+    assert unified_mamba_hybrid["swa"].spec.block_size == 64
+
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    hybrid_groups = [
+        KVCacheGroup.from_layers({name: unified_mamba_hybrid[name]})
+        for name in ("mamba", "full", "swa")
+    ]
+    assert kv_cache_utils.partial_hash_hits_enabled(
+        hybrid_groups,
+        hash_block_size=64,
+        dcp_world_size=1,
+        manager_classes=[g.manager_cls for g in hybrid_groups],
+    )
+
+
 def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
     """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
     max_page_size."""

@@ -29,6 +29,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
+    SinkFullAttentionManager,
     SlidingWindowManager,
 )
 from vllm.v1.hisparse.layout import (
@@ -213,13 +214,27 @@ def _pool_bytes_per_block_from_builder(
     return backing_sizes.pop()
 
 
-def _largest_padded_block_scale(layer_spec: AttentionSpec, max_page_size: int) -> int:
+def _largest_padded_block_scale(
+    layer_config: KVCacheLayerConfig, max_page_size: int
+) -> int:
     """Largest power-of-2 block_size multiplier fitting in max_page_size
     whose per-token padded stride satisfies alignment for any kernel block
     size dividing the scaled block size."""
+    layer_spec = layer_config.spec
+    assert isinstance(layer_spec, AttentionSpec)
+    if (
+        layer_spec.tokens_per_state != 1
+        or not layer_spec.has_layer_views
+        or issubclass(layer_config.manager_cls, CircularBufferManager)
+    ):
+        return 1
     max_ratio = max_page_size // layer_spec.unpadded_page_size_bytes
     if max_ratio < 2:
         return 1
+    params = layer_config.manager_config.params
+    sink_len = (
+        params.sink_len if isinstance(params, SinkFullAttentionManager.Params) else None
+    )
     alignment = layer_spec.block_stride_alignment
     dtype_size = get_dtype_size(layer_spec.dtype)
     sub_page_align = (
@@ -228,7 +243,9 @@ def _largest_padded_block_scale(layer_spec: AttentionSpec, max_page_size: int) -
     ratio = 1 << (max_ratio.bit_length() - 1)
     while ratio > 1:
         new_block_size = layer_spec.block_size * ratio
-        if max_page_size % (new_block_size * sub_page_align) == 0:
+        if (sink_len is None or sink_len % new_block_size == 0) and max_page_size % (
+            new_block_size * sub_page_align
+        ) == 0:
             candidate = replace(
                 layer_spec,
                 block_size=new_block_size,
@@ -283,6 +300,13 @@ def unify_kv_cache_spec_page_size(
         issubclass(lc.manager_cls, ChunkedLocalAttentionManager)
         for lc in layer_configs.values()
     )
+    # Scaling a group whose manager lacks fine-grained hash lookup would
+    # disable Mamba sub-block prefix-cache hits.
+    has_mamba_prefix_caching = any(
+        isinstance(lc.manager_config.params, MambaManager.Params)
+        and lc.manager_config.params.enable_prefix_caching
+        for lc in layer_configs.values()
+    )
     new_layer_configs = {}
     for layer_name, layer_config in layer_configs.items():
         layer_spec = layer_config.spec
@@ -319,8 +343,12 @@ def unify_kv_cache_spec_page_size(
                 )
             else:
                 ratio = (
-                    _largest_padded_block_scale(layer_spec, max_page_size)
+                    _largest_padded_block_scale(layer_config, max_page_size)
                     if can_scale_padded_blocks
+                    and (
+                        not has_mamba_prefix_caching
+                        or layer_config.manager_cls.supports_fine_grained_hash_lookup
+                    )
                     else 1
                 )
                 new_spec = replace(
