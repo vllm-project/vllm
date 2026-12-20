@@ -982,7 +982,9 @@ def _supports_native_decode(next_n: int) -> bool:
         return next_n in (1, 2)
     if current_platform.is_device_capability_family(100):
         return True
-    if current_platform.is_device_capability_family(90):
+    if current_platform.is_device_capability_family(90) or (
+        current_platform.is_device_capability_family(120)
+    ):
         return native_next_n_supported(next_n)
     return next_n in (1, 2)
 

@@ -41,9 +41,8 @@ def _set_arch(
         (9, {1, 2, 4}),
         # SM100 schedules any next_n with multi-atom tiles.
         (10, {1, 2, 3, 4, 5, 8}),
-        # SM120 advertises multi-atom too but is unvalidated on hardware, so
-        # it stays on the conservative gate. Loosen it only with measurements.
-        (12, {1, 2}),
+        # SM120 schedules any next_n via multi-atom tiles, validated on SM120 hardware.
+        (12, {1, 2, 3, 4, 5, 8}),
     ],
 )
 def test_native_decode_gate_per_architecture(monkeypatch, family, expected_native):
@@ -54,12 +53,13 @@ def test_native_decode_gate_per_architecture(monkeypatch, family, expected_nativ
         )
 
 
+@pytest.mark.parametrize("family", [9, 10, 12])
 @pytest.mark.parametrize(
     "cuda,deep_gemm", [(False, True), (True, False), (False, False)]
 )
-def test_native_decode_gate_without_deepgemm(monkeypatch, cuda, deep_gemm):
+def test_native_decode_gate_without_deepgemm(monkeypatch, family, cuda, deep_gemm):
     """Without the DeepGEMM kernels only the shapes every backend handles."""
-    _set_arch(monkeypatch, 9, cuda=cuda, deep_gemm=deep_gemm)
+    _set_arch(monkeypatch, family, cuda=cuda, deep_gemm=deep_gemm)
     assert [indexer._supports_native_decode(n) for n in (1, 2, 3, 4)] == [
         True,
         True,

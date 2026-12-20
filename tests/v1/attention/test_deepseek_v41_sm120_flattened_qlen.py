@@ -112,8 +112,10 @@ def test_sm120_indexer_backend_rejects_without_deep_gemm(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("num_spec_tokens", [1, 2, 3])
 def test_sm120_adaptive_verification_selects_flattening(
     monkeypatch: pytest.MonkeyPatch,
+    num_spec_tokens: int,
 ) -> None:
     """With the allowlist widened, the adaptive branch of `_use_flattening`
     has to hold on SM120 — that is what the gate was blocking."""
@@ -122,13 +124,13 @@ def test_sm120_adaptive_verification_selects_flattening(
 
     adaptive = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        num_speculative_tokens=1,
+        num_speculative_tokens=num_spec_tokens,
     )
     fixed = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=False),
-        num_speculative_tokens=1,
+        num_speculative_tokens=num_spec_tokens,
     )
 
     assert indexer._use_flattening(adaptive)
-    # next_n == 2 is native off SM90/SM100, so the fixed arm does not flatten.
+    # SM120 supports native multi-token decode for fixed MTP (next_n >= 2).
     assert not indexer._use_flattening(fixed)
