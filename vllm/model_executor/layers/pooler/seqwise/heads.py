@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from collections.abc import Set
 from typing import TypeAlias
 
 import torch
 import torch.nn as nn
 
+from vllm import envs
 from vllm.model_executor.layers.pooler import ActivationFn, ClassifierFn, ProjectorFn
+from vllm.model_executor.layers.pooler.activations import PoolerNormalize
 from vllm.tasks import PoolingTask
 from vllm.v1.pool.metadata import PoolingMetadata
 
@@ -28,6 +31,25 @@ class SequencePoolerHead(nn.Module, ABC):
         pooling_metadata: PoolingMetadata,
     ) -> SequencePoolerHeadOutput:
         raise NotImplementedError
+
+
+def _normalize_by_dimension(
+    embeddings: list[torch.Tensor], normalize: PoolerNormalize
+) -> list[torch.Tensor]:
+    """Batch equal-width Matryoshka vectors without changing request order."""
+    groups: dict[int, list[int]] = defaultdict(list)
+    for i, row in enumerate(embeddings):
+        groups[row.shape[-1]].append(i)
+
+    for indices in groups.values():
+        if len(indices) == 1:
+            i = indices[0]
+            embeddings[i] = normalize(embeddings[i])
+            continue
+        batch = torch.stack([embeddings[i] for i in indices])
+        for i, row in zip(indices, normalize(batch).unbind(), strict=True):
+            embeddings[i] = row
+    return embeddings
 
 
 class EmbeddingPoolerHead(SequencePoolerHead):
@@ -91,7 +113,8 @@ class EmbeddingPoolerHead(SequencePoolerHead):
                     f"embeddings length ({len(embeddings)}) does not match "
                     f"dimensions_list length ({len(dimensions_list)})"
                 )
-            if len(set(dimensions_list)) == 1 and not isinstance(embeddings, list):
+            num_dims = len(set(dimensions_list))
+            if num_dims == 1 and not isinstance(embeddings, list):
                 # if all dimensions are the same
                 d = dimensions_list[0]
                 embeddings = embeddings[..., :d]
@@ -100,6 +123,13 @@ class EmbeddingPoolerHead(SequencePoolerHead):
                     vecs if d is None else vecs[..., :d]
                     for vecs, d in zip(embeddings, dimensions_list)
                 ]
+                if (
+                    num_dims < len(dimensions_list)
+                    and type(self.activation) is PoolerNormalize
+                    and all(p.use_activation for p in pooling_params)
+                    and not envs.VLLM_BATCH_INVARIANT
+                ):
+                    return _normalize_by_dimension(embeddings, self.activation)
 
         # for normalize
         if self.activation is not None:
