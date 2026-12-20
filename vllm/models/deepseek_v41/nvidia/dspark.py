@@ -79,7 +79,6 @@ from .ops.mhc import (
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
-from .specialized_decode.hopper import is_hopper
 
 if TYPE_CHECKING:
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -143,17 +142,17 @@ class DSparkDeepseekV4Model(nn.Module):
         run_gemm_rs = maybe_init_gemm_rs(
             current_vllm_config, self.use_sequence_parallel
         )
-        # SM80 and SM90 compute the draft layers' mHC coefficients on a side
-        # stream too, as the target's.
+        # SM80 computes the draft layers' mHC coefficients on a side stream
+        # too, as the target's.
         mhc_stream = (
             torch.cuda.Stream()
             if supports_ampere_mhc_overlap(current_vllm_config)
             else None
         )
         # The draft layers' boundaries take the TP all-reduce with the
-        # target's kernel: SM80's two-shot one, and SM90's fused one up to its
-        # rows. Their MoE (top-3) finalizes itself: the kernels' fused top-k
-        # finalize is built for the target's top-6.
+        # target's kernel: SM80's two-shot one. Their MoE (top-3) finalizes
+        # itself: the kernels' fused top-k finalize is built for the target's
+        # top-6.
         self.fuse_mhc_all_reduce = (
             mhc_stream is not None
             and not self.use_sequence_parallel
@@ -373,7 +372,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         logits_processor_cls = LogitsProcessor
-        if is_ampere() or is_hopper():
+        if is_ampere():
             from .specialized_decode.ampere.columns import (
                 AmpereLogitsProcessor,
                 column_gathers_ready,
@@ -394,8 +393,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             register_draft(self)
         # additional_config={"dspark_fused_markov": true}, implied by the
         # specialized decode, replaces the speculator's loop when it would
-        # sample a full draft-logits cache with plain Gumbel noise. SM80 and
-        # SM90 replace it unless the option is false.
+        # sample a full draft-logits cache with plain Gumbel noise. SM80
+        # replaces it unless the option is false.
         spec_config = vllm_config.speculative_config
         extra = vllm_config.additional_config
         if not isinstance(extra, dict):
@@ -403,7 +402,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         if (
             (
                 specialized_decode_requested
-                or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
+                or extra.get("dspark_fused_markov", is_ampere())
             )
             and spec_config.draft_sample_method == "probabilistic"
             and not spec_config.enable_adaptive_verification

@@ -7254,6 +7254,43 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         scheduler.shutdown()
 
 
+def test_same_step_preemption_refunds_encoder_compute_budget():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        scheduling_policy="priority",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        num_blocks=9,
+        block_size=16,
+    )
+    scheduler.max_num_encoder_input_tokens = 2
+    anchor, victim, urgent, later = create_requests(
+        4,
+        num_tokens=36,
+        req_ids=["anchor", "victim", "urgent", "later"],
+        mm_positions=[
+            [],
+            [PlaceholderRange(offset=32, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+        ],
+    )
+    victim.priority = 10
+    scheduler.add_request(anchor)
+    scheduler.add_request(victim)
+    scheduler.schedule()
+    scheduler.add_request(urgent)
+    scheduler.add_request(later)
+    scheduler.schedule()
+
+    # All three images are due. Making KV space for urgent cancels victim's
+    # encode, leaving enough compute for both urgent and later this step.
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    assert out.scheduled_encoder_inputs == {"urgent": [0], "later": [0]}
+
+
 @pytest.mark.parametrize("case", ["restore", "reuse-capacity", "shared-load"])
 def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
     num_blocks = {"restore": 8, "reuse-capacity": 9, "shared-load": 10}[case]
@@ -7571,7 +7608,8 @@ def test_abort_request_finished_recving():
     assert not scheduler.finished_recving_kv_req_ids
 
 
-def test_delayed_kv_connector_free_keeps_scheduler_active():
+@pytest.mark.parametrize("reported_by", ["worker", "scheduler"])
+def test_delayed_kv_connector_free_keeps_scheduler_active(reported_by, monkeypatch):
     scheduler = create_scheduler(use_kv_connector=True)
     queued_request, request = create_requests(
         num_requests=2, req_ids=["queued", "finished"]
@@ -7597,10 +7635,19 @@ def test_delayed_kv_connector_free_keeps_scheduler_active():
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
-    model_runner_output = ModelRunnerOutput(
-        req_ids=[],
-        kv_connector_output=KVConnectorOutput(finished_sending={request.request_id}),
-    )
+    finished_sending = {request.request_id}
+    if reported_by == "worker":
+        model_runner_output = ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(finished_sending=finished_sending),
+        )
+    else:
+        model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
+        monkeypatch.setattr(
+            scheduler.connector,
+            "update_connector_output",
+            lambda output: setattr(output, "finished_sending", finished_sending),
+        )
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
