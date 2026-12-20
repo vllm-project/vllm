@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -137,6 +138,15 @@ class StoreTriggerHandler(ABC):
 
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
+        return
+
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Called once the scheduler's KV cache manager exists.
+
+        Args:
+            cached_block_ids: the scheduler's lookup of cached blocks by hash.
+
+        """
         return
 
     @abstractmethod
