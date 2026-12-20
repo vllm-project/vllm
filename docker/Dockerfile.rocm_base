@@ -54,7 +54,7 @@ ARG PYTHON_VERSION
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
 ARG REFRESH
-RUN echo "$REFRESH" >/etc/vllm-rocm-refresh && mkdir -p /app
+RUN echo "$REFRESH" >/etc/vllm-rocm-refresh
 WORKDIR /app
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -115,11 +115,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     "rocm[${EXTRAS}]==${ROCM_SDK_VERSION}"
 
 # Remove gfx90a xnack kpacks (ASAN artifacts that cause hipErrorInvalidImage on MI250)
-RUN rm -f "${SITE_PACKAGES}/torch/.kpack/torch_gfx90a:xnack+.kpack" \
-         "${SITE_PACKAGES}/torch/.kpack/torch_gfx90a:xnack-.kpack"
-
 # TheRock runtime fixes
-RUN if [ -f "${SITE_PACKAGES}/rocm_sdk/__init__.py" ]; then \
+RUN rm -f "${SITE_PACKAGES}/torch/.kpack/torch_gfx90a:xnack+.kpack" \
+         "${SITE_PACKAGES}/torch/.kpack/torch_gfx90a:xnack-.kpack" \
+    && if [ -f "${SITE_PACKAGES}/rocm_sdk/__init__.py" ]; then \
         sed -i 's/rtld_global: bool = True/rtld_global: bool = False/g' "${SITE_PACKAGES}/rocm_sdk/__init__.py"; \
     fi \
     && if [ -f "${SITE_PACKAGES}/_rocm_sdk_core/lib/librocm_smi64.so.1" ] \
@@ -350,13 +349,6 @@ RUN --mount=type=bind,from=build_fa,src=/app/install,target=/i/fa \
     && python3 -c "from mori.cpp import UMBPClient" \
     && pip list 2>/dev/null | grep -iE '^(torch|triton) '
 
-# Fail if a pip call above ran without the cache mount and left its downloads in the image.
-RUN if [ -n "$(ls -A /root/.cache/pip 2>/dev/null)" ]; then \
-        du -sh /root/.cache/pip; \
-        echo "ERROR: /root/.cache/pip is not empty; add --mount=type=cache,target=/root/.cache/pip" >&2; \
-        exit 1; \
-    fi
-
 ARG BASE_IMAGE
 ARG PYTHON_VERSION
 ARG ROCM_SDK_VERSION
@@ -374,7 +366,13 @@ ARG MORI_REPO
 ARG ROCM_SYSTEMS_REPO
 ARG ROCM_RUNTIME_COMMIT
 ARG TRITON_VERSION
-RUN echo "BASE_IMAGE: ${BASE_IMAGE}" > /app/versions.txt \
+# Fail if a pip call above ran without the cache mount and left its downloads in the image.
+RUN if [ -n "$(ls -A /root/.cache/pip 2>/dev/null)" ]; then \
+        du -sh /root/.cache/pip; \
+        echo "ERROR: /root/.cache/pip is not empty; add --mount=type=cache,target=/root/.cache/pip" >&2; \
+        exit 1; \
+    fi \
+    && echo "BASE_IMAGE: ${BASE_IMAGE}" > /app/versions.txt \
     && echo "PYTHON_VERSION: ${PYTHON_VERSION}" >> /app/versions.txt \
     && echo "ROCM_SDK_VERSION: ${ROCM_SDK_VERSION}" >> /app/versions.txt \
     && echo "TORCH_VERSION: ${TORCH_VERSION}" >> /app/versions.txt \
