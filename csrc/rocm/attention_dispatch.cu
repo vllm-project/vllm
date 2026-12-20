@@ -26,7 +26,7 @@
 #include <string>
 
 #include "attention_kernels.cuh"
-#include "ops_stable.h"
+#include "ops.h"
 
 // One prototype per generated entry point.
 #include "attention_paged_attn_entries.inc"
