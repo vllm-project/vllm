@@ -871,6 +871,21 @@ def test_legacy_window_loader_cannot_race_terminal_source(groups):
     ]
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("is_async", [False, True])
+def test_incomplete_external_prefix_is_recomputed(is_async):
+    """An attention hit without its required window cannot skip prefill."""
+    config = _range_config([{"endpoint": 64, "async": is_async, "groups": [0]}], None)
+    scheduler = create_scheduler(
+        config, num_blocks=1000, kv_cache_config=_range_cache("swa")
+    )
+    request = create_request(num_tokens=160)
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[request.request_id] == 160
+    assert _range_loads(scheduler.connector) == [[0]]
+
+
 @pytest.mark.parametrize("policy", [None, "range_aware"])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.parametrize("kind", ["full", "swa", "bounded"])

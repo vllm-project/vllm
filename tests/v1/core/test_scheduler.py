@@ -9451,12 +9451,13 @@ def test_ec_connector_waits_for_embeddings_in_prefix_replay(
         ec_role="ec_consumer",
     )
     scheduler.prefix_replay_tokens = replay_tokens
-    scheduler.prefix_replay_group_ids = (0,)
+    # The synthetic replay window is separate from the cached attention group.
+    scheduler.prefix_replay_group_ids = (1,)
     if not local_hit:
         connector = scheduler.connector
         assert connector is not None
         connector.get_loaded_kv_cache_group_ids = Mock(  # type: ignore[method-assign]
-            return_value=(0,) if window_loaded else ()
+            return_value=(0, 1) if window_loaded else (0,)
         )
     (request,) = create_requests(
         num_requests=1,
