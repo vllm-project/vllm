@@ -130,6 +130,7 @@ class MockVllmConfig:
     model_config: MockModelConfig
     parallel_config: MockParallelConfig
     kv_transfer_config: object | None = None
+    ec_transfer_config: object | None = None
 
 
 def _build_renderer(model_config: MockModelConfig):
@@ -2938,6 +2939,303 @@ async def test_chat_kv_transfer_prompt_token_ids_opt_in_is_not_warned_about(
         await serving_chat.render_chat_request(request)
 
     assert "--enable-prompt-token-ids" not in caplog.text
+
+
+def _forwarded_features_payload(
+    *,
+    kwargs_data: bool = True,
+    metadata: bool = False,
+    refs: bool = False,
+    offset: int = 0,
+) -> dict:
+    """A minimal prompt_features payload for one image.
+
+    The default carries the item's tensor inline. With `kwargs_data=False`
+    and no `metadata`/`refs` the item is layout-only (a hash a receiver can
+    resolve only from its own cache).
+    """
+    from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
+        encode_mm_kwargs_item,
+    )
+    from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+        MultiModalFeatures,
+        PlaceholderRangeInfo,
+    )
+    from vllm.multimodal.inputs import (
+        MultiModalBatchedField,
+        MultiModalFieldElem,
+        MultiModalKwargsItem,
+    )
+
+    item = encode_mm_kwargs_item(
+        MultiModalKwargsItem(
+            {
+                "pixel_values": MultiModalFieldElem(
+                    data=[1.0], field=MultiModalBatchedField()
+                ),
+            }
+        )
+    )
+    features = MultiModalFeatures(
+        mm_hashes={"image": ["image_A"]},
+        mm_placeholders={"image": [PlaceholderRangeInfo(offset=offset, length=1)]},
+        kwargs_data={"image": [item if kwargs_data else None]},
+        mm_metadata={"image": [item]} if metadata else None,
+        kwargs_refs=(
+            {
+                "image": [
+                    {
+                        "uri": "s3://bucket/image-0",
+                        "format": "safetensors-v1",
+                        "nbytes": 64,
+                        "digest": "a" * 64,
+                    }
+                ]
+            }
+            if refs
+            else None
+        ),
+    )
+    return features.model_dump(exclude_none=True)
+
+
+async def _assert_messages_rendered(serving_chat, request, messages) -> None:
+    """The request is served from `messages`, as if nothing was forwarded."""
+    (
+        expected_conversation,
+        expected_engine_inputs,
+    ) = await serving_chat.render_chat_request(
+        ChatCompletionRequest(model=MODEL_NAME, messages=messages)
+    )
+    conversation, engine_inputs = await serving_chat.render_chat_request(request)
+    assert conversation == expected_conversation
+    assert len(engine_inputs) == len(expected_engine_inputs)
+    for actual, baseline in zip(engine_inputs, expected_engine_inputs, strict=True):
+        assert {k: v for k, v in actual.items() if k != "arrival_time"} == {
+            k: v for k, v in baseline.items() if k != "arrival_time"
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connector", ["OffloadingConnector", "LMCacheMPConnector"])
+async def test_chat_forwarded_features_not_trusted_on_offload_server(connector):
+    """kv_both CPU offloading must not trust forwarded multimodal tensors
+    without the flag: the whole payload is consumed and messages render."""
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector, kv_role="kv_both"
+    )
+    serving_chat = _build_serving_chat(mock_engine)
+    messages = [{"role": "user", "content": "hi"}]
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": _forwarded_features_payload(),
+            "do_remote_prefill": True,
+        },
+    )
+    await _assert_messages_rendered(serving_chat, request, messages)
+    assert request.kv_transfer_params == {"do_remote_prefill": True}
+
+
+@pytest.mark.asyncio
+async def test_chat_forwarded_features_dropped_on_decode_worker_without_flag():
+    """Connector-backed reuse covers text ids only: a decode
+    worker still drops ids+features when tensors are forwarded."""
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
+    serving_chat = _build_serving_chat(mock_engine)
+    messages = [{"role": "user", "content": "hi"}]
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": _forwarded_features_payload(),
+        },
+    )
+    await _assert_messages_rendered(serving_chat, request, messages)
+    assert request.kv_transfer_params == {}
+
+
+@pytest.mark.asyncio
+async def test_chat_forwarded_features_need_a_multimodal_processor():
+    """A server with no multimodal processor (a text-only model) rejects
+    forwarded tensors even with the flag set, like the generate path."""
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_prompt_token_ids=True
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": _forwarded_features_payload(),
+        },
+    )
+    with pytest.raises(VLLMValidationError, match="preprocessed multimodal") as exc:
+        await serving_chat.render_chat_request(request)
+    # Chat reports its own field, not the generate field `features`.
+    assert exc.value.parameter == "kv_transfer_params.prompt_features"
+    assert "parameter=features" not in exc.value.args[0]
+
+
+@pytest.mark.asyncio
+async def test_chat_layout_only_features_render_messages():
+    """Layout-only features (no tensor, reference or metadata, as from a
+    render with mm_payload="none") resolve only from this server's cache,
+    which may never have seen the image; the request renders messages."""
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_prompt_token_ids=True
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": _forwarded_features_payload(kwargs_data=False),
+        },
+    )
+    await _assert_messages_rendered(serving_chat, request, messages)
+    assert request.kv_transfer_params == {}
+
+
+@pytest.mark.asyncio
+async def test_chat_forwarded_kwargs_refs_rejected():
+    """The chat endpoint has no tensor-refs reader; refs get a clear 400."""
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_prompt_token_ids=True
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": _forwarded_features_payload(
+                kwargs_data=False, refs=True
+            ),
+        },
+    )
+    with pytest.raises(VLLMValidationError, match="kwargs_refs"):
+        await serving_chat.render_chat_request(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kv_transfer_config", "remote_prefill", "match"),
+    [
+        (None, False, "do_remote_prefill"),
+        (None, True, "multimodal KV consumer"),
+        (
+            KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+            True,
+            "multimodal KV consumer",
+        ),
+    ],
+)
+async def test_chat_metadata_only_features_need_a_kv_consumer(
+    kv_transfer_config, remote_prefill, match
+):
+    """Metadata-only items need the remote-prefill handoff on a multimodal
+    KV consumer; a flagged server that is not one rejects them instead of
+    caching pixel-less items."""
+    mock_engine = _build_mock_engine()
+    mock_engine.renderer.config.kv_transfer_config = kv_transfer_config
+    serving_chat = _build_serving_chat(mock_engine, enable_prompt_token_ids=True)
+    kv_params: dict[str, Any] = {
+        "prompt_token_ids": [10, 20, 30],
+        "prompt_features": _forwarded_features_payload(
+            kwargs_data=False, metadata=True
+        ),
+    }
+    if remote_prefill:
+        kv_params["do_remote_prefill"] = True
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params=kv_params,
+    )
+    with pytest.raises(VLLMValidationError, match=match):
+        await serving_chat.render_chat_request(request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt_logprobs", "offset", "match"),
+    [
+        (1, 0, "Prompt scoring"),
+        (None, 2, "media embedding token"),
+    ],
+)
+async def test_chat_metadata_only_features_need_kv_coverage(
+    prompt_logprobs, offset, match
+):
+    """On a multimodal KV consumer, metadata-only items still need every
+    media embedding token inside the transferred KV, and a request that
+    reads it: the same checks as the generate request validator."""
+    from vllm.config.multimodal import MultiModalConfig
+
+    mock_engine = _build_mock_engine()
+    mock_engine.model_config.multimodal_config = MultiModalConfig(
+        allow_missing_mm_embeddings=True
+    )
+    mock_engine.renderer.config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_consumer"
+    )
+    serving_chat = _build_serving_chat(mock_engine, enable_prompt_token_ids=True)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        prompt_logprobs=prompt_logprobs,
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": _forwarded_features_payload(
+                kwargs_data=False, metadata=True, offset=offset
+            ),
+            "do_remote_prefill": True,
+        },
+    )
+    with pytest.raises(VLLMValidationError, match=match):
+        await serving_chat.render_chat_request(request)
+
+
+@pytest.mark.asyncio
+async def test_chat_malformed_forwarded_features_rejected():
+    """A malformed prompt_features payload is a 400, not a 500."""
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_prompt_token_ids=True
+    )
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "hi"}],
+        kv_transfer_params={
+            "prompt_token_ids": [10, 20, 30],
+            "prompt_features": "not-a-dict",
+        },
+    )
+    with pytest.raises(VLLMValidationError, match="prompt_features"):
+        await serving_chat.render_chat_request(request)
+
+
+@pytest.mark.asyncio
+async def test_chat_forwarded_features_without_ids_render_messages():
+    """Features without ids cannot rebuild a prompt: messages render."""
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_prompt_token_ids=True
+    )
+    messages = [{"role": "user", "content": "hi"}]
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=messages,
+        kv_transfer_params={"prompt_features": _forwarded_features_payload()},
+    )
+    await _assert_messages_rendered(serving_chat, request, messages)
+    assert request.kv_transfer_params == {}
 
 
 @pytest.mark.asyncio

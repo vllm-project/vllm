@@ -59,7 +59,6 @@ from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.multimodal.azure_transport import AzureBlobMMReader
-from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -95,7 +94,8 @@ from .mm_features import (
     mm_hashes_from_engine_input,
     mm_kwargs_from_features,
     placeholder_ranges_from_engine_input,
-    rebuild_mm_placeholders,
+    prepare_forwarded_mm_items,
+    require_metadata_only_consumer,
 )
 from .protocol import (
     GenerateDerenderChoice,
@@ -293,20 +293,6 @@ class ServingTokens(GenerateBaseServing):
                 f"one {modality} item; got {counts}"
             )
         return items[0]
-
-    def _validate_mm_cache_handles(
-        self,
-        mm_kwargs: dict[str, list[MultiModalKwargsItem | None]],
-        mm_hashes: dict[str, list[str]],
-    ) -> None:
-        cache = self.online_renderer.renderer.mm_processor_cache
-        if cache is None:
-            return
-
-        for modality, items in mm_kwargs.items():
-            for mm_hash, item in zip(mm_hashes[modality], items, strict=True):
-                if item is not None:
-                    cache.validate_input_item(item, mm_hash)
 
     async def serve_tokens(
         self,
@@ -650,28 +636,22 @@ class ServingTokens(GenerateBaseServing):
         features = request.features
         reservations = mm_reservations if mm_reservations is not None else []
 
-        metadata_only = features.metadata_only_indices() if features else {}
-        if metadata_only:
+        # Config-only check: reject unusable metadata-only items before any
+        # content_parts rendering or tensor-refs download.
+        metadata_only: dict[str, set[int]] = {}
+        if features is not None and features.metadata_only_indices():
             config = self.engine_client.vllm_config
-            mm_config = self.model_config.multimodal_config
-            if request.ec_transfer_params:
-                ec = config.ec_transfer_config
-                is_consumer = ec is not None and ec.is_ec_consumer
-                error = (
-                    "Metadata-only features with EC parameters require an EC consumer."
+            metadata_only = require_metadata_only_consumer(
+                features,
+                ec_transfer_params=request.ec_transfer_params,
+                remote_prefill=(request.kv_transfer_params or {}).get(
+                    "do_remote_prefill"
                 )
-            else:
-                kv = config.kv_transfer_config
-                is_consumer = kv is not None and kv.is_kv_consumer
-                error = (
-                    "Metadata-only remote prefill requires a multimodal KV consumer."
-                )
-            if (
-                not is_consumer
-                or mm_config is None
-                or not mm_config.allow_missing_mm_embeddings
-            ):
-                raise VLLMValidationError(error)
+                is True,
+                ec_transfer_config=config.ec_transfer_config,
+                kv_transfer_config=config.kv_transfer_config,
+                mm_config=self.model_config.multimodal_config,
+            )
 
         if request.content_parts:
             # Items in features are already expanded; render every token
@@ -736,8 +716,6 @@ class ServingTokens(GenerateBaseServing):
                     f"features range, which ends at offset {start}"
                 ) from e
         if features:
-            mm_placeholders = rebuild_mm_placeholders(features.mm_placeholders)
-
             # Deserialize full tensor data and optional metadata-only data.
             # `null` entries fall back to `kwargs_data` or the cache.
             references = [
@@ -782,46 +760,15 @@ class ServingTokens(GenerateBaseServing):
                 except ValueError as exc:
                     raise VLLMValidationError(str(exc), parameter="features") from exc
 
-            self._validate_mm_cache_handles(mm_kwargs, features.mm_hashes)
-            renderer = self.online_renderer.renderer
-            processor = renderer.mm_processor
-            if processor is None and any(mm_kwargs.values()):
-                raise VLLMValidationError(
-                    "This server does not accept preprocessed multimodal features",
-                    parameter="features",
-                )
-            allow_shm_handles = isinstance(
-                renderer.mm_processor_cache, ShmObjectStoreSenderCache
+            mm_kwargs, mm_placeholders, mm_hashes = prepare_forwarded_mm_items(
+                request.token_ids,
+                features,
+                renderer=self.online_renderer.renderer,
+                metadata_only=metadata_only,
+                mm_kwargs=mm_kwargs,
             )
-            for modality, items in mm_kwargs.items():
-                metadata_only_indices = metadata_only.get(modality, ())
-                for i, (item, placeholder) in enumerate(
-                    zip(items, mm_placeholders[modality], strict=True)
-                ):
-                    if item is None:
-                        continue
-                    is_metadata_only = i in metadata_only_indices
-                    if not is_metadata_only:
-                        for elem in item.values():
-                            elem.skip_mm_cache = True
-                    if processor is not None and not (
-                        allow_shm_handles and "address" in item
-                    ):
-                        try:
-                            processor.validate_preprocessed_item(
-                                modality,
-                                item,
-                                placeholder_length=placeholder.length,
-                                metadata_only=is_metadata_only,
-                                allow_metadata_only=is_metadata_only,
-                            )
-                        except ValueError as exc:
-                            raise VLLMValidationError(
-                                str(exc), parameter="features"
-                            ) from exc
 
             token_ids = request.token_ids
-            mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
             if request.content_parts:
                 rendered = cast(MultiModalInput, engine_input)
                 token_ids = token_ids[:start] + rendered["prompt_token_ids"]
