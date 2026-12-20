@@ -647,7 +647,7 @@ def load_nemotron_shortcut_weights(
 
 
 def check_supported(vllm_config: VllmConfig) -> None:
-    """Refuse deployments the GDP mixers cannot serve, with every reason."""
+    """Refuse unsupported Nemotron Shortcut deployments, with every reason."""
     reasons = []
     if vllm_config.cache_config.use_replayssm:
         reasons.append(
@@ -660,6 +660,11 @@ def check_supported(vllm_config: VllmConfig) -> None:
         # `packed_sdsa_block_size` sizes the block for the whole model's row;
         # a stage's row holds only its own layers.
         reasons.append("Pipeline parallelism is not supported yet")
+    if (
+        vllm_config.cache_config.kv_cache_dtype_skip_layers
+        and vllm_config.model_config.hf_text_config.index_topk is not None
+    ):
+        reasons.append("SDSA does not support --kv-cache-dtype-skip-layers")
     if reasons:
         raise ValueError(
             "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
