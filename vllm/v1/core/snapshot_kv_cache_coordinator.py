@@ -138,7 +138,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         checkpoints = self._checkpoints.pop(rid, {})
         start = cache.committed_length(rid)
         if layout.pending_group_ids:
-            # Only positions actually produced by a checkpoint group can resume.
             positions: Sequence[int] = sorted(checkpoints)
         else:
             end = min(
@@ -157,7 +156,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     self._checked_windows[rid] = (cache.window_version, end)
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
-        # Only partial-block events need the original request's token metadata.
         cache_partial_block = (
             partial(pool.cache_partial_block, request) if layout.sub_block else None
         )
@@ -175,7 +173,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     indexed_through=cache.max_position,
                 )
                 if state is None:
-                    # Skip every boundary that needs the same missing block.
                     if next_position > p + layout.alignment:
                         i = bisect_left(positions, next_position, i)
                     continue
@@ -204,7 +201,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                 )
                 pool.release_cache_held(released)
         if checkpoints:
-            # Discard states from incomplete recovery points.
             pool.evict_blocks(
                 [
                     block.block_id
@@ -313,8 +309,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
     def _discard_unused_hashes(self, tables: Sequence[list[KVCacheBlock]]) -> None:
         cache = self.snapshot_cache
         pool = self.block_pool
-        # A held block always keeps its full key. Only partial or additional
-        # keys can need trimming.
         for gid in self.layout.cacheable_group_ids:
             bs = self.group_block_sizes[gid]
             for i, block in enumerate(tables[gid]):

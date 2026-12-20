@@ -78,8 +78,7 @@ class SingleTypeKVCacheManager(ABC):
         this empty set. Subclasses must stay frozen dataclasses so configs
         hash and compare by value."""
 
-    # How the cache stores this group's data. The actual range to restore
-    # comes from get_num_required_context_tokens(). Subclasses opt in explicitly.
+    # How snapshot mode stores this group's data; subclasses opt in.
     snapshot_storage: ClassVar[SnapshotStorage | None] = None
     on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
 
@@ -2922,7 +2921,6 @@ class MambaManager(SingleTypeKVCacheManager):
         hit_length: int,
         num_request_tokens: int,
     ) -> int:
-        # The state at the last computed token summarizes the prefix.
         return 1
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:

@@ -37,7 +37,6 @@ class SnapshotLRU:
     """Order unpinned snapshots. Only the cache edits the tree or releases blocks."""
 
     def __init__(self) -> None:
-        # Eviction candidates, least recently used first (by `last_use`).
         self.lru: OrderedDict[Snapshot, None] = OrderedDict()
         # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
         self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
@@ -224,7 +223,6 @@ class SnapshotCache:
                 end = layout.extend_hit(block_hashes, gid, position, end)
                 if gid == layout.kv_group_ids[0]:
                     extra = end - position
-            # A partial key published this step is not ready for copying.
             if (
                 not self._covered
                 or not end
@@ -234,7 +232,6 @@ class SnapshotCache:
             limit = end - 1
             blocks = [[] for _ in layout.block_sizes]
         if not layout.allow_partial_hash_hits and (self.hybrid or layout.tail_groups):
-            # Only inspect the suffix for a future fork or a longer window hit.
             end = layout.extend_hit(
                 block_hashes, layout.kv_group_ids[0], position, limit
             )
@@ -584,7 +581,6 @@ class SnapshotCache:
             if not self.hybrid:
                 self.eviction.add(parent, accessed=False)
                 break
-            # A KV-only node with no children and no pins resumes nothing.
             node, parent = parent, parent.parent
             moved += self._delete(node)
         return moved
@@ -671,7 +667,6 @@ class SnapshotCache:
                 None,
             )
             for node in nodes:
-                # An earlier loss can remove the branch, its state or just its tail.
                 if not node.alive:
                     continue
                 group = node.group_blocks(self.layout, gid)

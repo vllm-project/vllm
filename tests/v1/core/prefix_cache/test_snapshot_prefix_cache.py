@@ -144,14 +144,7 @@ def _kimi_groups() -> list[KVCacheGroup]:
     return [*(_mamba_group(f"kda{i}") for i in range(3)), _fa_group(name="mla")]
 
 
-# Layouts every cache scenario runs on, except `fa`: a single cacheable
-# full-attention group runs block mode, so `fa2` (two groups, as with an EAGLE
-# drafter) keeps the cache. Window groups: sliding window (window of 3 blocks),
-# chunked local, a short-conv-like window of one block that a request may not
-# hit in the step that fills it (Inkling), a sliding window beside a Mamba
-# state, and a sliding window that a hit replays instead of caching
-# (DeepSeek-V4.1's bounded replay) beside two full-attention groups (as with a
-# drafter).
+# Layouts every cache scenario runs on. `fa` alone runs block mode.
 LAYOUTS = {
     "fa": lambda: [_fa_group()],
     "fa2": lambda: [_fa_group(), _fa_group(name="attn2")],
@@ -334,12 +327,8 @@ def _hashed(scheduler: Scheduler) -> set[int]:
     return {b.block_id for b in pool.blocks if b.block_hash is not None}
 
 
-# Reuse across turns.
-
-
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_full_attention_past_a_coarse_state_is_kept(mode: str):
-    """Full-attention KV past the last coarse Mamba state stays cached."""
     scheduler = _scheduler(
         LAYOUTS["mamba32"](),
         num_blocks=400,
@@ -355,14 +344,10 @@ def test_full_attention_past_a_coarse_state_is_kept(mode: str):
 
 @pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
 def test_window_layout_keeps_the_decode_crossed_window(layout: str):
-    """Windows are saved at the last scheduler block, past the prompt end."""
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
     prompt = list(range(40))
     _run(scheduler, _request(prompt, max_tokens=60))
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
-
-
-# Eviction by snapshot.
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
@@ -406,7 +391,6 @@ def test_nodes_form_no_reference_cycle(layout: str):
 def test_request_ending_inside_the_tree_refreshes_its_prefix(
     layout: str, mode: str, num_blocks: int
 ):
-    """A request ending on an inner snapshot makes it most recently used."""
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=num_blocks, mode=mode)
     a = list(range(64))
     b = list(range(5000, 5064))
@@ -518,7 +502,6 @@ def test_fork_point_is_not_deprioritized():
 
 
 def test_preempted_prefill_resumes_from_its_state():
-    """A request preempted between prefill chunks resumes from its state."""
     prompt = list(range(100))
     scheduler = _load_scheduler(
         True, "snapshot", num_blocks=64, max_num_batched_tokens=48
@@ -531,9 +514,6 @@ def test_preempted_prefill_resumes_from_its_state():
     scheduler._preempt_request(request, 0.0)
     check_cache(_cache(scheduler))
     assert _hit(scheduler, prompt) == 48
-
-
-# Matches equal block mode's finder on the same pool.
 
 
 def _oracle(scheduler: Scheduler):
@@ -700,7 +680,6 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
 @pytest.mark.parametrize("dcp", [4, 8])
 @pytest.mark.parametrize("budget", ["block", "sub-block"])
 def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
-    """Kimi-K3.1's layout at DCP: every hit is at least block mode's."""
     hits = {}
     for mode in ("block", "snapshot"):
         scheduler = _scheduler(_kimi_groups(), num_blocks=4096, mode=mode, dcp=dcp)
@@ -736,7 +715,6 @@ def test_sparse_snapshot_events_describe_only_stored_ranges():
 
 
 def test_partial_snapshot_event_describes_the_checkpoint_prefix():
-    """The MLA block spans 64 tokens, but the checkpoint ends at 48."""
     scheduler = _scheduler(_kimi_groups(), num_blocks=128, dcp=4)
     events = []
     scheduler.kv_cache_manager.block_pool.enable_kv_cache_events = True
@@ -781,7 +759,6 @@ def test_cache_creation_counts_detached_checkpoint():
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_window_hit_from_blocks_two_requests_cached(mode: str):
-    """A window hit combines blocks two requests cached, as block mode does."""
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode=mode)
     prompt = list(range(1000, 1080))
     _run(scheduler, _request(prompt))
@@ -838,7 +815,6 @@ def test_waiting_request_probe_honors_prompt_scoring_limit():
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
-    """Drafter blocks cached below an existing snapshot are kept and hit."""
     scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=400, mode=mode)
     system = list(range(70))
     _run(scheduler, _request(system + list(range(1000, 1055))))
@@ -847,11 +823,7 @@ def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
     assert _hit(scheduler, system + list(range(3000, 3026))) == 64
 
 
-# Eviction reaches pinned snapshots last.
-
-
 def test_shared_window_blocks_are_reclaimed():
-    """Window blocks shared by consecutive snapshots are reclaimed."""
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=64)
     pool = scheduler.kv_cache_manager.block_pool
     cache = _cache(scheduler)
@@ -886,9 +858,6 @@ def test_shared_window_blocks_are_reclaimed():
     pool.cached_idle_queue.num_free_blocks += 1
     with pytest.raises(RuntimeError, match="out of sync"):
         pool.get_new_blocks(pool.get_num_free_blocks())
-
-
-# Pins and truncated hits.
 
 
 def _allocate(scheduler: Scheduler, request: Request, num_new_tokens: int, **kwargs):
@@ -958,9 +927,6 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     request.status = RequestStatus.FINISHED_ABORTED
     manager.free(request)
     check_cache(cache, quiescent=True)
-
-
-# Duplicates and repair.
 
 
 def test_partial_checkpoint_can_be_rebuilt_without_losing_its_child():
@@ -1109,13 +1075,9 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed(trim: bool):
     _run(scheduler)
 
 
-# Preemption inside the step that cached the blocks.
-
-
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 @pytest.mark.parametrize("layout", ["fa", "fa2"])
 def test_in_step_preemption_rolls_back_unwritten_blocks(layout: str, mode: str):
-    """Blocks of a chunk preempted before execution are never reused."""
     scheduler = _scheduler(
         LAYOUTS[layout](),
         num_blocks=11 if layout == "fa" else 21,
@@ -1138,12 +1100,8 @@ def test_in_step_preemption_rolls_back_unwritten_blocks(layout: str, mode: str):
     _run(scheduler)
 
 
-# Stale states, accounting, reset.
-
-
 @pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
 def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None):
-    """The free count equals the blocks a fresh pool would hand out."""
     groups = LAYOUTS[layout]()
     schedulers = {
         mode: _scheduler(
@@ -1193,7 +1151,6 @@ def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None
 
 @pytest.mark.parametrize("dcp", [2, 4])
 def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int):
-    """A state saved inside a block this step does not delay admission."""
     scheduled: dict[str, list[list[int]]] = {}
     for mode in ("block", "snapshot"):
         scheduler = _scheduler(
@@ -1248,9 +1205,6 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     assert _hit(scheduler, prompt) == 48
 
 
-# Supported and unsupported setups.
-
-
 def test_single_group_connector_falls_back_only_in_auto():
     name = "ExampleConnector"
     vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
@@ -1263,7 +1217,6 @@ def test_single_group_connector_falls_back_only_in_auto():
 
 
 def test_prefill_context_parallel_is_rejected_and_disabled_caching_is_not():
-    """PCP is rejected; without prefix caching the mode is ignored."""
     vllm_config = create_scheduler(enable_prefix_caching=True).vllm_config
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
     vllm_config._verify_prefix_caching_mode()
@@ -1278,11 +1231,6 @@ def test_prefill_context_parallel_is_rejected_and_disabled_caching_is_not():
         vllm_config._verify_prefix_caching_mode()
     vllm_config.cache_config.enable_prefix_caching = False
     vllm_config._verify_prefix_caching_mode()
-
-
-# Connector loads. A request with an asynchronous load waits with its local
-# hit allocated and caches the loaded blocks only when the load lands
-# (`delay_cache_blocks`).
 
 
 class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
@@ -1442,7 +1390,6 @@ def test_loaded_checkpoint_shares_attention_without_a_fork_snapshot():
 
 @pytest.mark.parametrize(("layout", "dcp"), [("kimi", 2), ("mamba32", 1)])
 def test_load_past_a_cut_sub_block_hit_is_indexed(layout: str, dcp: int):
-    """A connector load past a cut sub-block hit is indexed for the next turn."""
     prompt = list(range(50))
     tokens = prompt[:48] + list(range(500, 620))
     hits = {}
@@ -1458,9 +1405,6 @@ def test_load_past_a_cut_sub_block_hit_is_indexed(layout: str, dcp: int):
         _run(scheduler)
         hits[mode] = _hit(scheduler, tokens + [7] * 3 + list(range(900, 920)))
     assert hits == {"block": 160, "snapshot": 160}
-
-
-# Contracts between the cache and the pool.
 
 
 NUM_PRESSURE_BLOCKS = 32
@@ -1514,7 +1458,6 @@ def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Schedule
 def test_the_cache_is_never_reentered(
     layout: str, dcp: int, pmu: int | None, monkeypatch: pytest.MonkeyPatch
 ):
-    """No cache call runs inside another."""
     trace = _pressure_trace(layout, dcp, pmu)
     scheduler = next(trace)
     cache = _cache(scheduler)
@@ -1549,7 +1492,6 @@ def test_the_cache_is_never_reentered(
 def test_every_counted_idle_block_can_be_allocated(
     layout: str, dcp: int, pmu: int | None
 ):
-    """Every block in the free count can be allocated at once."""
     for step, scheduler in enumerate(_pressure_trace(layout, dcp, pmu)):
         pool = scheduler.kv_cache_manager.block_pool
         if (
@@ -1566,7 +1508,6 @@ def test_every_counted_idle_block_can_be_allocated(
 
 
 def test_rejected_commit_adds_no_key():
-    """A rejected commit maps no key."""
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64, prefix_match_unit=8)
     pool = scheduler.kv_cache_manager.block_pool
     cache = _cache(scheduler)
@@ -1683,7 +1624,6 @@ def test_window_gap_skips_only_unindexed_blocks():
 
 
 def test_long_request_skips_positions_beyond_the_index():
-    """Capping snapshot search must still allow a longer request to reuse the tip."""
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
     tokens = list(range(4097))
     _run(scheduler, _request(tokens[:65]))

@@ -4263,7 +4263,6 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            # A late notification cannot retire a different kind of transfer.
             req = self.requests.get(req_id)
             if req is None:
                 continue

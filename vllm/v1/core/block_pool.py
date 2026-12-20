@@ -40,7 +40,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
 
-# One batch per eviction, in release order.
 Released = list[list[KVCacheBlock]]
 
 
@@ -194,7 +193,6 @@ class BlockPool:
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
-        # Snapshot mode's cache; None in block mode.
         self.prefix_cache: SnapshotCache | None = None
         # Idle blocks the prefix cache holds, in the order they went idle:
         # counted as free, linked through the free-queue slots.
@@ -334,7 +332,6 @@ class BlockPool:
         if stored is None:
             return
         if self.prefix_cache is None:
-            # Preserve block mode's single event, including its original token span.
             self._emit_stored_blocks(
                 request,
                 block_size,
@@ -344,7 +341,6 @@ class BlockPool:
             )
             return
 
-        # Each contiguous run has its own parent hash and token span.
         first = 0
         for i, index in enumerate(stored):
             if i + 1 == len(stored) or stored[i + 1] != index + 1:
@@ -635,7 +631,6 @@ class BlockPool:
         if keep:
             self.cached_block_hashes_by_block[block.block_id] = set(keep)
         elif block.cache_ref_cnt:
-            # Explicit evictions report all lost blocks in one batch.
             if lost is not None:
                 lost[block.block_id] = (block, primary)
             else:
@@ -988,8 +983,6 @@ class BlockPool:
             block_ids: Set of block IDs to evict from cache.
 
         """
-        # Held blocks go to the prefix cache in one call, which finds
-        # their holders in one pass.
         lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] = {}
         for block_id in block_ids:
             assert block_id < len(self.blocks), (

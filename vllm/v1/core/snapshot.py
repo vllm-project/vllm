@@ -88,7 +88,6 @@ class Snapshot:
                 if block.is_null:
                     return None
                 if (i + 1) * bs > position:
-                    # A hybrid checkpoint can supply a missing partial key.
                     if not layout.hybrid and make_block_hash_with_group_id(
                         prefix_hash, gid
                     ) not in layout.pool.block_keys(block):
@@ -185,7 +184,6 @@ class Snapshot:
             bs = layout.block_sizes[gid]
             out = hit_blocks[gid]
             for ancestor in chain:
-                # The child supplies its own copy of a partial parent block.
                 blocks = ancestor.blocks[gid]
                 if (
                     ancestor is not self
@@ -255,7 +253,6 @@ class SnapshotLayout:
         self.pool = block_pool
         self.block_sizes = tuple(block_sizes)
         self.kv_group_ids = tuple(kv_group_ids)
-        # Window groups, in the order of `Snapshot.state`.
         self.state_groups = state_groups
         prefix_and_state = (*kv_group_ids, *state_groups)
         self.hybrid = bool(state_groups)
@@ -271,7 +268,6 @@ class SnapshotLayout:
         self.kv_tail_unit = lcm(
             self.alignment, *(self.block_sizes[gid] for gid in kv_group_ids)
         )
-        # Snapshots inside a block, as block mode's partial hits.
         self.sub_block = any(
             self.block_sizes[gid] > self.alignment for gid in prefix_and_state
         )
@@ -284,7 +280,6 @@ class SnapshotLayout:
             gid: group.manager_cls.sliding_window_reach(group.manager_config)
             for gid, group in state_groups.items()
         }
-        # Window-only layouts: snapshots composed at lookup (`_compose`).
         self.composable = self.hybrid and not self.pending_group_ids
 
     def can_resume_with_remote_state(
@@ -393,7 +388,6 @@ class SnapshotLayout:
             end = p
         if not self.allow_partial_hash_hits:
             return end
-        # Only the first missing full block can have a matching partial key.
         top = min(limit, round_down(end, bs) + bs - hbs)
         for i in range(top // hbs, end // hbs, -1):
             if self.pool.get_cached_block(block_hashes[i - 1], [gid]):

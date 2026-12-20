@@ -1573,8 +1573,6 @@ class VllmConfig:
                 KVConnectorFactory,
             )
 
-            # Hybrid layouts need a connector that handles every block table.
-            # Draft windows need a request-length-aware load plan.
             if (
                 self.speculative_config is None
                 and self.parallel_config.decode_context_parallel_size == 1

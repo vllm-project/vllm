@@ -608,7 +608,6 @@ class KVCacheManager:
             parent = hit.snapshot if isinstance(hit, SnapshotHit) else None
             return SnapshotHit(computed, parent, num_local), num_local, 0, True
         if any(hit > num_local for hit in per_group_hits):
-            # A state beyond the attention prefix cannot be reused here.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
         blocks = self.create_kv_cache_blocks(computed)
@@ -869,7 +868,6 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            # Pin the accepted prefix before allocating any new blocks.
             if self.snapshot_cache is not None and num_new_computed_tokens:
                 self.snapshot_cache.acquire(
                     request.request_id, hit, num_local_computed_tokens
