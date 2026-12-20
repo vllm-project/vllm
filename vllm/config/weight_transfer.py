@@ -26,9 +26,8 @@ class WeightTransferConfig:
     `WeightTransferEngineFactory` registry at engine creation time.
     """
     allow_partial_updates: bool = False
-    """Let a direct-reload weight update leave out parameters, e.g. the frozen
-    base weights of merged LoRA training. Only safe for parameters post-load
-    processing leaves unchanged (such as bf16 weights without a kernel layout);
-    any other left-out parameter is silently corrupted (e.g. Blackwell bf16 MoE
-    experts). Padded parameters must still be resent, and level-2 sleep, which
-    discards all weights, cannot be used between updates."""
+    """Let a direct-reload weight update leave out whole linear and MoE layers,
+    e.g. the frozen base weights of merged LoRA training; they keep their runtime
+    weights and skip post-load processing. A layer sent only in part, or a padded
+    parameter left out, raises. Level-2 sleep, which discards all weights, cannot
+    be used between updates."""
