@@ -18,6 +18,8 @@ BF16 operands, FP32 accumulation, one BF16 rounding, as cuBLAS; only the
 summation order differs.
 """
 
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -26,7 +28,33 @@ logger = init_logger(__name__)
 
 # Row counts up to which the warp split-K runs (eligible shapes: N % 16 == 0,
 # K <= 8192 in 128 tiles or K <= 16384 in 256 tiles); cuBLAS past it.
-WARP_ROWS = 32
+WARP_ROWS = max(32, min(128, int(os.getenv("ERGO_DRAFTER_WARP_ROWS", "32"))))
+
+
+class _WideDraftWarpRunner:
+    """SM90/SM100 warp-split-K drafter GEMM runner for 32 < M <= WARP_ROWS."""
+
+    def __init__(self, weight, tactic):
+        import cuda.bindings.driver as cuda_drv
+
+        from ..cutedsl.gemm.warp_splitk import _view, compile_warp_splitk
+
+        self._cuda = cuda_drv
+        self._view = _view
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        self._code = compile_warp_splitk(weight.device.index, n, k, tactic)
+        self._weight_view = _view(weight)
+
+    def run(self, x, out):
+        stream = self._cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
+        self._code(
+            self._weight_view,
+            self._view(x, dynamic_m=True),
+            self._view(out[0]),
+            self._view(out, dynamic_m=True),
+            stream,
+        )
+        return out
 
 
 def warp_eligible(n, k):
@@ -66,12 +94,16 @@ class DraftGemm:
 
         try:
             tactic = warp_tactic(m, self.n, self.k, self.sms)
-            self.engines[m] = PreparedWarpSplitK(self.weight, {m: tactic})
+            if m <= 32:
+                self.engines[m] = PreparedWarpSplitK(self.weight, {m: tactic})
+            else:
+                self.engines[m] = _WideDraftWarpRunner(self.weight, tactic)
         except Exception as exc:  # capability fallback: cuBLAS
             logger.warning_once(
                 "DSpark drafter GEMM %dx%d (M %d) on cuBLAS: %s", self.n, self.k, m, exc
             )
-            self.eligible = False
+            if m <= 32:
+                self.eligible = False
 
     def run(self, x, out):
         m = x.shape[0]

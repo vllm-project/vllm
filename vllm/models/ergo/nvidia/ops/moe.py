@@ -20,8 +20,8 @@ def _pack_routes_kernel(
     BLOCK_H: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
-    k = tl.program_id(1)
-    offs = tl.arange(0, BLOCK_H)
+    k = tl.program_id(1).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H).to(tl.int64)
     mask = offs < H
     if k < K:
         row = tl.load(idx_ptr + t * K + k).to(tl.int64)

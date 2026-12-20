@@ -35,6 +35,7 @@ upper 16 bits of the draft boundary's ticket word, and no stage word is stored;
 the consuming boundary advances the stage itself.
 """
 
+import os
 from collections.abc import Sequence
 from functools import cache
 from typing import Any
@@ -431,8 +432,18 @@ class Unpooler:
         if reason is not None:
             raise ValueError(reason)
         n, k = map(int, weight.shape)
-        if weight.is_cuda and torch.cuda.get_device_capability(weight.device)[0] != 10:
-            raise RuntimeError("the unpooler GEMM needs an SM100-family GPU")
+        allow_sm90 = (
+            os.environ.get("ERGO_SM90_TARGET_GEMM", "0") not in ("", "0")
+            or os.environ.get("ERGO_SM90_LAMPORT_BOUNDARY", "0") == "1"
+        )
+        cap = (
+            torch.cuda.get_device_capability(weight.device)[0] if weight.is_cuda else 10
+        )
+        allowed_caps = (9, 10) if allow_sm90 else (10,)
+        if weight.is_cuda and cap not in allowed_caps:
+            raise RuntimeError(
+                "the unpooler GEMM needs an SM100-family GPU (or SM90 opt-in)"
+            )
         self.n, self.k, self.weight = n, k, weight
         self.mailbox = mailbox
         options: dict[str, Any] = dict(

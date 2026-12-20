@@ -97,8 +97,8 @@ def _post_expert_finalize_loop_kernel(
     PER_EXPERT_WEIGHT: tl.constexpr,
     ROUND_ROUTES: tl.constexpr,
 ):
-    t = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_H)
+    t = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_H).to(tl.int64)
     mask = offs < H
     if HAS_WEIGHT and not PER_EXPERT_WEIGHT:
         w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32) + gain_center
@@ -110,27 +110,28 @@ def _post_expert_finalize_loop_kernel(
             slot = tl.load(expert_ids_ptr + t * stride_ids + k)
             if HAS_EXPERT_MAP:
                 slot = tl.load(expert_map_ptr + slot, mask=slot >= 0, other=-1)
-                local = slot >= 0
+            local = slot >= 0
         if PERMUTED:
             row = tl.load(idx_ptr + t * stride_idx + k)
             local = local & (row >= 0)
             x_k = x_ptr + row.to(tl.int64) * stride_xt
         else:
             x_k = x_row + k * stride_xk
-        x = tl.load(x_k + offs, mask=mask & local, other=0.0).to(tl.float32)
-        if PER_EXPERT_WEIGHT:
-            w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
-            w = tl.load(w_k, mask=mask & local, other=0.0).to(tl.float32) + gain_center
-        if HAS_WEIGHT and WEIGHT_FIRST:
-            x = x * w
-        var = tl.sum(x * x, axis=0) / H
-        y = x * tl.rsqrt(var + eps)
-        if HAS_WEIGHT and not WEIGHT_FIRST:
-            y = y * w
-        if ROUND_ROUTES:
-            y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        tw = tl.load(tw_ptr + t * stride_twt + k).to(tl.float32)
-        acc += y * tw
+        if local:
+            x = tl.load(x_k + offs, mask=mask, other=0.0).to(tl.float32)
+            if PER_EXPERT_WEIGHT:
+                w_k = w_ptr + slot.to(tl.int64) * stride_w + offs
+                w = tl.load(w_k, mask=mask, other=0.0).to(tl.float32) + gain_center
+            if HAS_WEIGHT and WEIGHT_FIRST:
+                x = x * w
+            var = tl.sum(x * x, axis=0) / H
+            y = x * tl.rsqrt(var + eps)
+            if HAS_WEIGHT and not WEIGHT_FIRST:
+                y = y * w
+            if ROUND_ROUTES:
+                y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
+            tw = tl.load(tw_ptr + t * stride_twt + k).to(tl.float32)
+            acc += y * tw
     tl.store(
         out_ptr + t * stride_out + offs, acc.to(out_ptr.dtype.element_ty), mask=mask
     )

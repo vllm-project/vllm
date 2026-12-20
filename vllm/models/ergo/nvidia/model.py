@@ -12,6 +12,7 @@ their output; the norms, residual mixes and MoE layers run on the shard. With
 `VLLM_ENABLE_GEMM_RS=1` attention's `wo` runs fused with the reduce-scatter.
 """
 
+import os
 from collections.abc import Iterable
 from functools import partial
 from typing import TYPE_CHECKING
@@ -50,6 +51,10 @@ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.allreduce_norm import ErgoAllReduceWorkspace, allreduce_residual_norm
 from .ops.norm import residual_norm
+from .ops.sm90.tp8_fastpath import (
+    clear_prequant_fp8,
+    tp8_fused_finalize_norm_enabled,
+)
 from .specialized_decode import specialized_decode_config
 
 if TYPE_CHECKING:
@@ -141,38 +146,150 @@ class ErgoDecoderLayer(nn.Module):
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head); all
         three are token shards under sequence parallelism."""
-        attention_output = self.attention(positions, attention_input, sequence_parallel)
-        args = (
-            residual,
-            self.post_attention_norm.weight,
-            self.post_attention_residual.branch_coefficient,
-            self.post_attention_residual.residual_coefficient,
-            self.ffn_norm.weight,
-            self.post_attention_norm.variance_epsilon,
+        attn_bound = (
+            None if sequence_parallel else getattr(self, "_sm90_attn_bound", None)
+        )
+        use_attn_lb = (
+            attn_bound is not None
+            and 1 <= attention_input.shape[0] <= self._sm90_lamport_cap
+            and residual.dtype == torch.float32
+            and attention_input.dtype == torch.bfloat16
         )
         ffn_input_mxfp8 = None
-        if sequence_parallel:
-            residual, ffn_input = residual_norm(attention_output, *args)
-        else:
-            residual, ffn_input, ffn_input_mxfp8 = self.reduce_attention_boundary(
-                attention_output, *args
+        if use_attn_lb:
+            assert attn_bound is not None
+            self.attention._sm90_wo_publish = True
+            self.attention._sm90_wo_was_published = False
+            attention_output = self.attention(positions, attention_input, False)
+            wo_pub = self.attention._sm90_wo_was_published
+            self.attention._sm90_wo_publish = False
+            self.attention._sm90_wo_was_published = False
+            ffn_input = attention_input.new_empty(attention_input.shape)
+            attn_bound.run(
+                None
+                if wo_pub
+                else (
+                    attention_output
+                    if attention_output.is_contiguous()
+                    else attention_output.contiguous()
+                ),
+                residual,
+                ffn_input,
             )
+        else:
+            attention_output = self.attention(
+                positions, attention_input, sequence_parallel
+            )
+            args = (
+                residual,
+                self.post_attention_norm.weight,
+                self.post_attention_residual.branch_coefficient,
+                self.post_attention_residual.residual_coefficient,
+                self.ffn_norm.weight,
+                self.post_attention_norm.variance_epsilon,
+            )
+            if sequence_parallel:
+                residual, ffn_input = residual_norm(attention_output, *args)
+            else:
+                residual, ffn_input, ffn_input_mxfp8 = self.reduce_attention_boundary(
+                    attention_output, *args
+                )
         shared = shared_scale = None
         if isinstance(self.feed_forward, ErgoMoE):
-            ffn_output, shared = self.feed_forward(ffn_input)
+            if self.feed_forward.tp_experts and tp8_fused_finalize_norm_enabled():
+                self.feed_forward._tp_boundary_ctx = (
+                    residual,
+                    self.post_ffn_norm.weight,
+                    self.post_ffn_residual.branch_coefficient,
+                    self.post_ffn_residual.residual_coefficient,
+                    next_norm.weight,
+                    self.post_ffn_norm.variance_epsilon,
+                )
+                self.feed_forward._tp_boundary_out = None
+                try:
+                    try:
+                        ffn_output, shared = self.feed_forward(ffn_input)
+                    finally:
+                        clear_prequant_fp8()
+                    fused_out = self.feed_forward._tp_boundary_out
+                finally:
+                    self.feed_forward._tp_boundary_ctx = None
+                    self.feed_forward._tp_boundary_out = None
+                if fused_out is not None:
+                    return fused_out
+            else:
+                moe_bound = (
+                    None
+                    if sequence_parallel
+                    else getattr(self, "_sm90_moe_bound", None)
+                )
+                use_moe_lb = (
+                    moe_bound is not None
+                    and self.feed_forward.partial_outputs
+                    and 1 <= ffn_input.shape[0] <= self._sm90_lamport_cap
+                    and residual.dtype == torch.float32
+                    and ffn_input.dtype == torch.bfloat16
+                    and int(next_norm.weight.data_ptr())
+                    == self._sm90_bound_next_norm_ptr
+                )
+                if use_moe_lb:
+                    self.feed_forward.shared_expert._sm90_sd_publish = True
+                    self.feed_forward.shared_expert._sm90_sd_was_published = False
+                try:
+                    ffn_output, shared = self.feed_forward(ffn_input)
+                finally:
+                    clear_prequant_fp8()
+                if use_moe_lb:
+                    assert moe_bound is not None
+                    sd_pub = self.feed_forward.shared_expert._sm90_sd_was_published
+                    self.feed_forward.shared_expert._sm90_sd_publish = False
+                    self.feed_forward.shared_expert._sm90_sd_was_published = False
+                    moe_fb = self._sm90_moe_fb
+                    moe_fb.mailboxes[0].publish(
+                        moe_fb.publisher,
+                        ffn_output
+                        if ffn_output.is_contiguous()
+                        else ffn_output.contiguous(),
+                    )
+                    if not sd_pub:
+                        moe_fb.mailboxes[1].publish(
+                            moe_fb.publisher,
+                            shared if shared.is_contiguous() else shared.contiguous(),
+                        )
+                    next_input = ffn_output.new_empty(ffn_output.shape)
+                    moe_bound.run(None, residual, next_input)
+                    return residual, next_input
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
             partial_outputs = self.feed_forward.partial_outputs
         elif isinstance(self.feed_forward, ErgoMegaMoE):
             ffn_output, shared = self.feed_forward(
                 ffn_input, sequence_parallel, ffn_input_mxfp8
             )
-            # Only its TRT-LLM steps leave partial rows, the shared expert's too.
-            partial_outputs = shared is not None
-            if partial_outputs:
-                shared_scale = self.feed_forward.experts.shared_post_expert_norm_scale
+            partial_outputs = self.feed_forward.use_hybrid_moe and not sequence_parallel
+            if shared is not None:
+                shared_scale = self.feed_forward.shared_norm_scale
         else:
             ffn_output = self.feed_forward(ffn_input, sequence_parallel)
             partial_outputs = not sequence_parallel
+        dense_bound = (
+            None if sequence_parallel else getattr(self, "_sm90_dense_bound", None)
+        )
+        if (
+            partial_outputs
+            and dense_bound is not None
+            and shared is None
+            and 1 <= ffn_output.shape[0] <= self._sm90_lamport_cap
+            and residual.dtype == torch.float32
+            and ffn_output.dtype == torch.bfloat16
+            and int(next_norm.weight.data_ptr()) == self._sm90_bound_next_norm_ptr
+        ):
+            next_input = ffn_output.new_empty(ffn_output.shape)
+            dense_bound.run(
+                ffn_output if ffn_output.is_contiguous() else ffn_output.contiguous(),
+                residual,
+                next_input,
+            )
+            return residual, next_input
         args = (
             residual,
             self.post_ffn_norm.weight,
@@ -243,6 +360,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        if os.environ.get("ERGO_SM90_TARGET_GEMM", "0") not in ("", "0"):
+            from .ops.sm90.target_gemm import install_sm90_target_gemm
+
+            install_sm90_target_gemm(self)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -287,6 +408,10 @@ class ErgoModel(nn.Module, EagleModelMixin):
         sequence_parallel: bool,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         residual = inputs_embeds.float()
+        if not sequence_parallel:
+            from .ops.sm90.lamport_boundary import ensure_sm90_lamport_boundaries
+
+            ensure_sm90_lamport_boundaries(self, residual.device)
         hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
         aux_hidden_states: list[torch.Tensor] = []
         for layer_id, layer in enumerate(self.layers):
@@ -362,7 +487,13 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         )
 
     def get_model_state_cls(self) -> "type[ModelState]":
-        if self.specialized_decode_config is None:
+        need_ergo_state = (
+            self.specialized_decode_config is not None
+            or os.getenv("ERGO_TP8_MCAST_FINALIZE") == "1"
+            or os.getenv("ERGO_TP8_SYM_FUSED_TAIL") == "1"
+            or os.getenv("ERGO_SM90_SWA_ATTN") == "1"
+        )
+        if not need_ergo_state:
             from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
             return DefaultModelState

@@ -9,6 +9,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceDelegate,
 )
 from vllm.model_executor.layers.fused_moe.utils import moe_kernel_quantize_input
+from vllm.models.ergo.nvidia.ops.sm90.tp8_fastpath import consume_prequant_fp8
 
 
 def _quantize_input(
@@ -20,6 +21,10 @@ def _quantize_input(
     # which use a single kernel call for quant + experts.
     if defer_input_quant:
         return a1, None
+
+    prequant = consume_prequant_fp8(a1, quant_config)
+    if prequant is not None:
+        return prequant
 
     input_sf = (
         quant_config.a1_gscale if quant_config.use_nvfp4_w4a4 else quant_config.a1_scale
