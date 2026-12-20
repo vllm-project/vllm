@@ -103,7 +103,13 @@ impl ErgoChatRenderer {
         };
 
         let default_system = ChatMessage::system(DEFAULT_SYSTEM_PROMPT);
-        let mut messages: Vec<&ChatMessage> = request.messages.iter().collect();
+        // A message that only declares tools writes no turn: its tools are in
+        // the tool block.
+        let mut messages: Vec<&ChatMessage> = request
+            .messages
+            .iter()
+            .filter(|message| !message.only_declares_tools())
+            .collect();
         if !messages.iter().any(|message| {
             matches!(
                 message,
