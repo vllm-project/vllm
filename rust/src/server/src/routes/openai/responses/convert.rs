@@ -32,6 +32,7 @@ use super::types::{
     ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
     ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
     ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
+    TextPart,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -775,24 +776,31 @@ impl AssistantTurn {
 }
 
 /// Extract the reasoning text from one reasoning input item, mirroring the
-/// Python converter: prefer full `content`, fall back to the first summary
-/// text with a warning.
+/// Python converter: prefer full `content`, fall back to the summary text
+/// with a warning. Every part of the chosen field is joined, so a field with
+/// multiple entries (e.g. one summary entry per thinking block) keeps all of
+/// its text instead of only the first entry.
 fn reasoning_content_string(reasoning: &ResponseInputReasoning) -> String {
     if let Some(content) = &reasoning.content
-        && let Some(first) = content.first()
+        && !content.is_empty()
     {
-        return first.text().to_string();
+        return join_text_parts(content);
     }
     if let Some(summary) = &reasoning.summary
-        && let Some(first) = summary.first()
+        && !summary.is_empty()
     {
         warn!(
             item_id = reasoning.id.as_deref().unwrap_or_default(),
             "Using summary text as reasoning content; use content instead"
         );
-        return first.text().to_string();
+        return join_text_parts(summary);
     }
     String::new()
+}
+
+/// Join the carried text of every part with a newline so no entry is dropped.
+fn join_text_parts(parts: &[TextPart]) -> String {
+    parts.iter().map(TextPart::text).collect::<Vec<_>>().join("\n")
 }
 
 /// Lower the content of an assistant message item into one text block per
@@ -1265,6 +1273,31 @@ mod tests {
                     "call_1",
                 ),
             ]
+        );
+    }
+
+    /// A reasoning input item with no content but multiple summary entries
+    /// keeps every summary entry, joined by a newline, instead of dropping
+    /// all but the first.
+    #[test]
+    fn reasoning_summary_keeps_every_entry() {
+        let messages = convert_messages(json!([
+            {"role": "user", "content": "hi"},
+            {
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "First code is ALPHA-111"},
+                    {"type": "summary_text", "text": "Second code is BRAVO-222"}
+                ]
+            }
+        ]))
+        .expect("convert reasoning input");
+
+        assert_eq!(
+            messages[1..],
+            [ChatMessage::assistant_blocks(vec![AssistantContentBlock::Reasoning {
+                text: "First code is ALPHA-111\nSecond code is BRAVO-222".to_string(),
+            }])]
         );
     }
 
