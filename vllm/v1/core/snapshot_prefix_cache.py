@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import Released
-from vllm.v1.core.kv_cache_manager import SnapshotHit
+from vllm.v1.core.kv_cache_blocks import SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,

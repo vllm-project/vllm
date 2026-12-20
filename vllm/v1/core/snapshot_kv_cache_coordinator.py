@@ -8,6 +8,7 @@ from functools import partial
 from typing import cast
 
 from vllm.utils.math_utils import round_down
+from vllm.v1.core.kv_cache_blocks import SnapshotHit
 from vllm.v1.core.kv_cache_coordinator import MultiGroupKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -109,15 +110,32 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         self._checked_windows: dict[str, tuple[int, int]] = {}
         self.block_pool.prefix_cache = self.snapshot_cache
 
+    def match(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> SnapshotHit:
+        return self.snapshot_cache.match(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+
+    def acquire(
+        self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
+    ) -> None:
+        self.snapshot_cache.acquire(request_id, hit, num_local_tokens)
+
+    def estimate_cached_tokens(self, request_id: str) -> int:
+        # A detached checkpoint need not be in the request's block table.
+        return self.snapshot_cache.committed_length(request_id, resumable_only=True)
+
     def find_longest_cache_hit(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        hit = self.snapshot_cache.match(
-            block_hashes, max_cache_hit_length, num_request_tokens
-        )
+        hit = self.match(block_hashes, max_cache_hit_length, num_request_tokens)
         return (
             cast(tuple[list[KVCacheBlock], ...], hit.blocks),
             hit.num_tokens,

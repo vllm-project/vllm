@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import itertools
-from array import array
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, overload
+from collections.abc import Callable, Collection, Iterable, Sequence
+from typing import TYPE_CHECKING
 
 from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_blocks import KVCacheBlocks, SnapshotHit
 from vllm.v1.core.kv_cache_coordinator import (
     MultiGroupKVCacheCoordinator,
     get_kv_cache_coordinator,
@@ -22,7 +20,6 @@ from vllm.v1.core.kv_cache_utils import (
     BlockHashWithGroupId,
     KVCacheBlock,
     KVCacheBlockCopy,
-    trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -39,142 +36,9 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
-    from vllm.v1.core.snapshot import Snapshot
     from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 logger = init_logger(__name__)
-
-
-@dataclass
-class KVCacheBlocks:
-    """The allocation result of KVCacheManager, work as the interface between
-    Scheduler and KVCacheManager, to hide KVCacheManager's internal data
-    structure from the Scheduler.
-    """
-
-    blocks: tuple[Sequence[KVCacheBlock], ...]
-    """
-    `blocks[i][j]` refers to the i-th kv_cache_group
-    and the j-th block of tokens.We don't use block of
-    tokens as the outer dimension because it assumes all
-    kv_cache_groups have the same number of blocks, which is true for now but
-    will be broken if we want to give different block_size to different
-    kv_cache_groups in the future.
-
-    Each single type KVCacheBlocks could be represented as:
-    - list[KVCacheBlock] for more than one KVCacheBlock
-    - an empty tuple for requests without KVCacheBlock
-      (a precomputed KVCacheBlocks is in KVCacheManager to avoid GC overhead)
-    """
-
-    def __add__(self, other: "KVCacheBlocks") -> "KVCacheBlocks":
-        """Adds two KVCacheBlocks instances."""
-        return KVCacheBlocks(
-            tuple(
-                list(itertools.chain(blk1, blk2))
-                for blk1, blk2 in zip(self.blocks, other.blocks)
-            )
-        )
-
-    @overload
-    def get_block_ids(
-        self,
-        allow_none: Literal[False] = False,
-        *,
-        group_ids: Sequence[int] | None = None,
-        packed: Literal[False] = False,
-    ) -> tuple[list[int], ...]: ...
-
-    @overload
-    def get_block_ids(
-        self,
-        allow_none: Literal[True] = True,
-        *,
-        group_ids: Sequence[int] | None = None,
-        packed: Literal[False] = False,
-    ) -> tuple[list[int], ...] | None: ...
-
-    @overload
-    def get_block_ids(
-        self,
-        allow_none: Literal[False] = False,
-        *,
-        group_ids: Sequence[int] | None = None,
-        packed: Literal[True],
-    ) -> "tuple[array[int], ...]": ...
-
-    def get_block_ids(
-        self,
-        allow_none: bool = False,
-        *,
-        group_ids: Sequence[int] | None = None,
-        packed: bool = False,
-    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
-        """Converts the KVCacheBlocks instance to block_ids.
-
-        Args:
-            allow_none: Return None when every selected group is empty.
-            group_ids: KV cache groups to include. Includes all groups by default.
-            packed: Return int32 arrays instead of lists.
-
-        Returns:
-            A tuple of lists (or arrays) where:
-                - the outer tuple corresponds to KV cache groups
-                - each inner list contains the block_ids of the blocks in that
-                  group
-
-        """
-        groups = (
-            self.blocks
-            if group_ids is None
-            else tuple(self.blocks[group_id] for group_id in group_ids)
-        )
-        if allow_none and all(len(group) == 0 for group in groups):
-            return None
-        block_ids = tuple([blk.block_id for blk in group] for group in groups)
-        return tuple(array("i", ids) for ids in block_ids) if packed else block_ids
-
-    def get_unhashed_block_ids(self) -> list[int]:
-        """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
-        assert len(self.blocks) == 1, "Only one group is supported"
-        return [block.block_id for block in self.blocks[0] if block.block_hash is None]
-
-    def get_unhashed_block_ids_all_groups(self) -> list[list[int]]:
-        """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
-        # Skip padding blocks.
-        return [
-            [
-                block.block_id
-                for block in trim_null_head(group)
-                if block.block_hash is None and not block.is_null
-            ]
-            for group in self.blocks
-        ]
-
-    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
-        """Return the number of non-null hashed blocks in each KV cache group."""
-        return tuple(
-            sum(
-                1
-                for block in group
-                if block.block_hash is not None and not block.is_null
-            )
-            for group in self.blocks
-        )
-
-    def new_empty(self) -> "KVCacheBlocks":
-        """Creates a new KVCacheBlocks instance with no blocks."""
-        return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
-
-
-@dataclass
-class SnapshotHit(KVCacheBlocks):
-    """A borrowed snapshot until allocation accepts it. A connector may shorten
-    `num_tokens` while the snapshot stays the source of the prefix."""
-
-    snapshot: "Snapshot | None"
-    num_tokens: int
-    extra: int = 0
 
 
 class KVCacheManager:
@@ -403,34 +267,19 @@ class KVCacheManager:
         """Whether a local prefix cache lookup may be run for this request."""
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
-    def get_num_cached_tokens(self, request: Request) -> int:
-        """How many of a request's tokens are already in the prefix cache.
-
-        Unlike `get_computed_blocks`, this only probes the cache: it takes no
-        references, allocates no blocks and emits no events, so it is safe to
-        call for a request that may not be scheduled.
-
-        Args:
-            request: The request to probe.
-
-        Returns:
-            The number of cached tokens, or 0 if lookup is disabled.
-
-        """
+    def match(
+        self, request: Request, max_cache_hit_length: int | None = None
+    ) -> SnapshotHit:
+        """Find a reusable prefix without acquiring blocks or reporting reuse."""
         if not self.prefix_cache_lookup_enabled(request):
-            return 0
-        if self.snapshot_cache is not None:
-            # Prompt scoring can cap reuse without shortening the drafter's input.
-            return self.snapshot_cache.match(
-                request.block_hashes,
-                request.get_max_cache_hit_length(),
-                request.num_tokens,
-            ).num_tokens
-        # Mirrors `get_computed_blocks`: the last token is always recomputed.
-        _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
-        )
-        return num_computed_tokens
+            return SnapshotHit(self.empty_kv_cache_blocks.blocks, None, 0)
+
+        limit = request.get_max_cache_hit_length(max_cache_hit_length)
+        return self.coordinator.match(request.block_hashes, limit, request.num_tokens)
+
+    def get_num_cached_tokens(self, request: Request) -> int:
+        """Probe the same prefix that allocation could reuse."""
+        return self.match(request).num_tokens
 
     def get_num_cached_tokens_per_group(self, request: Request) -> tuple[int, ...]:
         """Return the prefix-cached token count for each KV cache group without
@@ -440,13 +289,12 @@ class KVCacheManager:
         coordinator = self.coordinator
         if isinstance(coordinator, MultiGroupKVCacheCoordinator):
             _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
-                request.block_hashes, request.num_tokens - 1
+                request.block_hashes,
+                request.get_max_cache_hit_length(),
+                request.num_tokens,
             )
             return per_group_hits
-        _, num_computed_tokens, _ = coordinator.find_longest_cache_hit(
-            request.block_hashes, request.num_tokens - 1
-        )
-        return (num_computed_tokens,) * self.num_kv_cache_groups
+        return (self.get_num_cached_tokens(request),) * self.num_kv_cache_groups
 
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         """Extends `num_tokens`, a cached prefix length of the request, by the
@@ -500,54 +348,26 @@ class KVCacheManager:
                   the junction and defeat cross-request reuse.
 
         """
-        # We skip finding the prefix cache hit when prefix caching is
-        # disabled or the request is marked as skipping kv cache read
-        # (which happens when the request requires prompt logprobs
-        # or calls a pooling model with all pooling).
-        if not self.prefix_cache_lookup_enabled(request):
-            return self.empty_kv_cache_blocks, 0, 0
-
-        # NOTE: When all tokens hit the cache, we must recompute the last token
-        # to obtain logits. Thus, set max_cache_hit_length to prompt_length - 1.
-        # This can trigger recomputation of an entire block, rather than just
-        # the single last token, because allocate_slots() requires
-        # num_computed_tokens to be block-size aligned. Removing this limitation
-        # could slightly improve performance in the future.
-        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        cache = self.snapshot_cache
-        if cache is not None:
-            hit = cache.match(
-                request.block_hashes, max_cache_hit_length, request.num_tokens
-            )
-            num_new_computed_tokens, num_uncached = hit.num_tokens, hit.extra
-            blocks = hit if num_new_computed_tokens else self.empty_kv_cache_blocks
-        else:
-            computed_blocks, num_new_computed_tokens, num_uncached = (
-                self.coordinator.find_longest_cache_hit(
-                    request.block_hashes, max_cache_hit_length, request.num_tokens
-                )
-            )
-            blocks = self.create_kv_cache_blocks(computed_blocks)
+        hit = self.match(request, max_cache_hit_length)
+        # A block lookup can retain a longer group even on a local miss.
+        if not hit.num_tokens and (
+            self.snapshot_cache is not None or not any(hit.blocks)
+        ):
+            return self.empty_kv_cache_blocks, 0, hit.extra
 
         # Block mode reports on lookup. A snapshot probe can still be
         # shortened or replaced, so report it only when acquired.
         if (
-            cache is None
-            and num_new_computed_tokens > 0
+            self.snapshot_cache is None
+            and hit.num_tokens
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(request, blocks.blocks)
+            self.coordinator.emit_cached_block_events(request, hit.blocks)
+            hit.reported = True
 
-        # The junction to pin is where the lagging sparse-retention group stops
-        # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
-        # the longest single-group hit. Sub-block gaps are left to the mask,
-        # which floors to the alignment boundary (a no-op there).
-        shared_prefix_boundary = (
-            num_new_computed_tokens + num_uncached if num_uncached else 0
-        )
-
-        return blocks, num_new_computed_tokens, shared_prefix_boundary
+        boundary = hit.num_tokens + hit.extra if hit.extra else 0
+        return hit, hit.num_tokens, boundary
 
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -865,8 +685,8 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            if self.snapshot_cache is not None and num_new_computed_tokens:
-                self.snapshot_cache.acquire(
+            if num_new_computed_tokens:
+                self.coordinator.acquire(
                     request.request_id, hit, num_local_computed_tokens
                 )
             self.coordinator.allocate_new_computed_blocks(
@@ -879,8 +699,11 @@ class KVCacheManager:
             )
             if (
                 self.enable_kv_cache_events
-                and self.snapshot_cache is not None
                 and num_new_computed_tokens
+                and (
+                    self.snapshot_cache is not None
+                    or (hit is not None and not hit.reported)
+                )
                 and getattr(request, "kv_cache_report_mode", "incremental") == "full"
             ):
                 # Managers may skip local windows replaced by a longer load.
@@ -1133,30 +956,7 @@ class KVCacheManager:
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
-        # A detached checkpoint need not be in the request's block table.
-        if self.snapshot_cache is not None:
-            return self.snapshot_cache.committed_length(
-                request.request_id, resumable_only=True
-            )
-        cached_tokens: int | None = None
-        for group, manager in zip(
-            self.kv_cache_config.kv_cache_groups,
-            self.coordinator.single_type_managers,
-        ):
-            if not group.prefix_cacheable:
-                continue
-            if issubclass(group.manager_cls, CrossAttentionManager):
-                # Cross-attention groups are not prefix cached.
-                continue
-
-            group_cached_tokens = manager.estimate_cached_tokens(request.request_id)
-            cached_tokens = (
-                group_cached_tokens
-                if cached_tokens is None
-                else min(cached_tokens, group_cached_tokens)
-            )
-
-        return cached_tokens or 0
+        return self.coordinator.estimate_cached_tokens(request.request_id)
 
     def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
         """Cache the blocks for the request, if enabled.
@@ -1208,7 +1008,12 @@ class KVCacheManager:
                 assert num_blocks <= len(group_blocks)
             truncated.append(list(group_blocks[:num_blocks]))
         if isinstance(blocks, SnapshotHit):
-            return SnapshotHit(tuple(truncated), blocks.snapshot, num_computed_tokens)
+            return SnapshotHit(
+                tuple(truncated),
+                blocks.snapshot,
+                num_computed_tokens,
+                reported=blocks.reported,
+            )
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:

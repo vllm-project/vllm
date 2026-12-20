@@ -9,6 +9,7 @@ from vllm.config.cache import PrefixCachingMode
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_blocks import SnapshotHit
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -528,6 +529,37 @@ class KVCacheCoordinator(ABC):
         return tuple(
             manager.req_to_blocks.get(request_id) or []
             for manager in self.single_type_managers
+        )
+
+    def match(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int,
+    ) -> SnapshotHit:
+        """Borrow the longest reusable prefix. Allocation accepts it later."""
+        blocks, length, extra = self.find_longest_cache_hit(
+            block_hashes, max_cache_hit_length, num_request_tokens
+        )
+        return SnapshotHit(blocks, None, length, extra)
+
+    def acquire(
+        self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
+    ) -> None:
+        """Pin logical dependencies before touching blocks. Block hits have none."""
+        return
+
+    def estimate_cached_tokens(self, request_id: str) -> int:
+        return min(
+            (
+                manager.estimate_cached_tokens(request_id)
+                for group, manager in zip(
+                    self.kv_cache_config.kv_cache_groups, self.single_type_managers
+                )
+                if group.prefix_cacheable
+                and not issubclass(group.manager_cls, CrossAttentionManager)
+            ),
+            default=0,
         )
 
     @abstractmethod

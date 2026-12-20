@@ -686,14 +686,37 @@ def test_cache_creation_counts_detached_checkpoint():
     assert stats is not None and stats.num_cache_creation_tokens == 48
 
 
-def test_waiting_request_probe_honors_prompt_scoring_limit():
-    scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=128)
+@pytest.mark.parametrize("layout", ["fa", "fa2", "swa", "mamba"])
+def test_allocate_from_prefix_match(layout):
+    """The hit carries its own reusable length, with or without a tree node."""
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128, mode=None)
+    manager = scheduler.kv_cache_manager
+    prompt = list(range(65))
+    _run(scheduler, _request(prompt))
+    request = _request(prompt)
+    free = manager.get_num_free_blocks()
+    hit = manager.match(request)
+    assert hit.num_tokens == 64
+    assert manager.get_num_free_blocks() == free
+    assert manager.allocate_slots(request, 1, new_computed_blocks=hit) is not None
+    assert manager.get_block_ids(request.request_id)[0][:4] == hit.get_block_ids()[0]
+    manager.free(request)
+
+
+@pytest.mark.parametrize("layout", ["fa", "fa2", "dflash"])
+def test_waiting_request_probe_honors_prompt_scoring_limit(layout):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128, mode=None)
     manager = scheduler.kv_cache_manager
     prompt = list(range(97))
     _run(scheduler, _request(prompt))
     request = _request(prompt)
     assert manager.get_num_cached_tokens(request) == 96
-    request.prefix_cache_hit_limit = 32
+    request = _request(
+        prompt,
+        prompt_logprobs=1,
+        prompt_logprob_start=32,
+        skip_reading_prefix_cache=False,
+    )
     assert (
         manager.get_num_cached_tokens(request)
         == manager.get_computed_blocks(request)[1]
