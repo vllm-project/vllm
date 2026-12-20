@@ -190,9 +190,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             if result.progressed:
                 self._drain_declines.pop(req_id, None)
-            elif sink.transfers_completed:
+            elif sink.transfers_completed or not sink.work_pending:
                 declines = self._drain_declines.get(req_id, 0) + 1
-                if declines >= _MAX_DRAIN_DECLINES:
+                if declines >= _MAX_DRAIN_DECLINES or not sink.work_pending:
                     logger.warning(
                         "Request %s: abandoning its drain after %d passes "
                         "without a store",

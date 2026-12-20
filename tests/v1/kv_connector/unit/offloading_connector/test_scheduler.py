@@ -3313,9 +3313,9 @@ def test_scheduler_reports_allocation_failure(request_runner):
     runner.run(decoded_tokens=[EOS_TOKEN_ID])
 
     reduced = _reduce_kv_connector_stats(runner)
-    # One attempt, while the request runs. The finished request's declined
-    # offer is a deferral: its drain is offered again on later steps.
-    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+    # One attempt while the request runs, and one for its drain, abandoned
+    # with no pending work.
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
 
 
 def _consume_at_most(capacities: Iterable[int]):
@@ -3534,6 +3534,8 @@ def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+    _as_mock(scheduler.manager.on_step_end).side_effect = None
+    _as_mock(scheduler.manager.on_step_end).return_value = StepResult(pending=True)
 
     def step(index: int, finished: set[str] | None = None):
         output = SchedulerOutput.make_empty()
@@ -3799,10 +3801,7 @@ def test_declined_drain_offer_is_retried_without_a_failure():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("async_scheduling", [True, False])
-@pytest.mark.parametrize("invalidate", [False, True])
-def test_drain_stores_what_fits_beside_the_requests_own_chunks(
-    async_scheduling, invalidate
-):
+def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling):
     """A drain stores what the CPU tier has room for, even when the rest of
     the tier holds the request's own chunks, which the drain may not evict.
 
@@ -3831,15 +3830,12 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(
         request = create_request(
             request_id=2, num_tokens=16, block_size=4, max_tokens=1
         )
-        if invalidate:
-            action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
-            request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
         scheduler.add_request(other)
         scheduler.add_request(request)
 
         # The prefill step offers both requests' chunks live, and the next
         # step drains the finished request's two leftover chunks.
-        for _ in range(3):
+        for _ in range(2):
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
@@ -3867,8 +3863,59 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(
                 for h in req.block_hashes
             ]
 
-        assert stored(request) == ([False] * 4 if invalidate else [True] * 3 + [False])
+        assert stored(request) == [True, True, True, False]
         assert stored(other) == [False]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
+    """A drain that the request's own chunks leave no room for is abandoned
+    once no work is pending, so the request's invalidation applies."""
+    config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=32,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        },
+    )
+    config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(config, num_blocks=16)
+    try:
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        request = create_request(
+            request_id=1, num_tokens=16, block_size=4, max_tokens=1
+        )
+        action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+        request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
+        scheduler.add_request(request)
+
+        for _ in range(2):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    [request] if output.num_scheduled_tokens else [],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.store_jobs, 1)
+                    ),
+                ),
+            )
+
+        assert request.is_finished()
+        ctx = ReqContext(req_id="lookup")
+        assert all(
+            manager.lookup(make_offload_key(h, 0), ctx) is LookupResult.MISS
+            for h in request.block_hashes
+        )
     finally:
         scheduler.shutdown()
 
