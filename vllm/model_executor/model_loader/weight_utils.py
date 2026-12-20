@@ -1706,6 +1706,13 @@ def transformed_weight_loader(
 _DUMMY_E8M0_SCALE_BYTE = 120
 
 
+def _dummy_weight_seed(seed: int, name: str) -> int:
+    if not name:
+        return seed
+    digest = hashlib.blake2b(f"{seed}\0{name}".encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little")
+
+
 def _fill_random_fp8_codes(param: torch.Tensor, generator: torch.Generator) -> None:
     """Fill an 8-bit float tensor with random finite codes across its range.
 
@@ -1732,11 +1739,12 @@ def initialize_single_dummy_weight(
     """Fill `param` with deterministic dummy values suited to its dtype.
 
     8-bit integer and packed FP4 params get random bytes (every FP4 code is
-    finite), except uint8 params named like a scale, which hold E8M0 scales
-    and get a fixed exponent. 8-bit float params get random finite codes
-    across their range, as real checkpoints use it, unless `low`/`high` are
-    given. Other integer params (e.g. indices) are left untouched. Other float
-    params are sampled from `[low, high]`, which defaults to +-1e-3.
+    finite), except uint8 params whose leaf name contains "scale", which hold
+    E8M0 scales and get a fixed exponent. 8-bit float params get random finite
+    codes across their range, as real checkpoints use it, unless `low`/`high`
+    are given. Other integer params (e.g. indices) are left untouched. Other
+    float params are sampled from `[low, high]`, which defaults to +-1e-3.
+    Named params derive their generator seed from the full name.
     """
     if param.device.type == "meta":
         return  # deferred to finalize_layerwise_processing (e.g. online quant)
@@ -1745,13 +1753,15 @@ def initialize_single_dummy_weight(
         param.fill_(dummy_weight_value)
         return
 
+    leaf_name = name.rsplit(".", 1)[-1]
     is_e8m0 = param.dtype == torch.float8_e8m0fnu or (
-        param.dtype == torch.uint8 and "scale" in name
+        param.dtype == torch.uint8 and "scale" in leaf_name
     )
     if is_e8m0:
         param.view(torch.uint8).fill_(_DUMMY_E8M0_SCALE_BYTE)
         return
 
+    seed = _dummy_weight_seed(seed, name)
     if (
         param.dtype in (torch.uint8, torch.int8, torch.float4_e2m1fn_x2)
         and not current_platform.is_tpu()
