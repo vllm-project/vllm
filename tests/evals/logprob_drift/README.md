@@ -73,7 +73,7 @@ Exit codes: 0 when the gates pass, 1 when one fails, 2 on an error (server unrea
 
 | Metric | Meaning |
 | --- | --- |
-| Identical positions | Positions whose own-token logprob and top-k logprobs equal the reference's, a value above 0 (rounding) read as 0. |
+| Identical positions | Positions whose own-token logprob and top-k logprobs equal the reference's, a value above 0 (rounding) read as 0 and tokens with equal logprobs in any order. |
 | Mean NLL change | Relative change of the mean negative log-likelihood of the passages' own tokens. Exact: every position's own-token logprob is returned, also below the top-k. |
 | Top-1 agreement | Share of positions where a token tied for first in the reference is also tied for first in the candidate. Ties are seen only among the top-k. |
 | Top-k overlap | Mean share of the reference's top-k tokens that are in the candidate's top-k. |

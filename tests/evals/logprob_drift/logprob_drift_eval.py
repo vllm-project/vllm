@@ -223,10 +223,13 @@ def kl_estimate(ref_top: list[list], cand_top: list[list]) -> float:
 
 
 def _at_most_zero(position: dict) -> dict:
-    """The position with each logprob above 0 (rounding) read as 0."""
+    """The position with each logprob above 0 (rounding) read as 0, and
+    tokens with equal logprobs in token-id order, since a server's order of
+    ties is not fixed."""
+    top = [[tok, min(lp, 0.0)] for tok, lp in position["top"]]
     return {
         "own": min(position["own"], 0.0),
-        "top": [[tok, min(lp, 0.0)] for tok, lp in position["top"]],
+        "top": sorted(top, key=lambda t: (-t[1], t[0])),
     }
 
 

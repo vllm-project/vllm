@@ -9,6 +9,7 @@ pytest -s -v tests/evals/logprob_drift/test_logprob_drift.py \
     --config-list-file=configs/models-small.txt
 """
 
+import copy
 import json
 import math
 import random
@@ -168,6 +169,18 @@ def test_rounding_above_zero_compares_as_zero():
     assert drift["identical_positions"] == 2
     assert drift["nll_rel_change"] == 0.0
     assert drift["mean_nll_reference"] == 0.5
+
+
+def test_tie_order_does_not_break_identity():
+    reference = _scored()
+    candidate = copy.deepcopy(reference)
+    position = candidate[0]["positions"][0]
+    position["top"][0][1] = position["top"][1][1]
+    reference[0]["positions"][0] = copy.deepcopy(position)
+    position["top"][0], position["top"][1] = position["top"][1], position["top"][0]
+    drift = compare_passages(reference, candidate)
+    assert drift["identical_positions"] == drift["positions"]
+    assert drift["kl_estimate"] == 0.0
 
 
 def test_non_finite_logprob_raises():
