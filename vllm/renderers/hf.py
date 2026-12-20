@@ -1750,19 +1750,20 @@ class HfRenderer(BaseHfRenderer[HfTokenizer]):
                 tensors = new_tensors
 
         if tok_params is not None:
-            tok_params.validate_token_count(
+            expanded_length = (
                 len(token_ids)
                 - token_ids.count(placeholder_token_id)
                 + sum(tensor.shape[0] for tensor in tensors)
             )
+            tok_params.validate_token_count(expanded_length)
 
             pad_length = tok_params.pad_prompt_tokens
             if pad_length is not None and pad_length < 0:
                 pad_length = tok_params.max_input_tokens
-            if pad_length is not None and pad_length > len(token_ids):
+            if pad_length is not None and pad_length > expanded_length:
                 # Pad the expanded token sequence before building its embedding
                 # matrix so padding is included in the size check and allocation.
-                pad_count = pad_length - len(token_ids)
+                pad_count = pad_length - expanded_length
                 token_ids.extend([self.tokenizer.pad_token_id] * pad_count)
 
         if not tensors:

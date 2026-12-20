@@ -26,6 +26,7 @@ async def test_batched_render_stops_submitting_after_budget_rejection():
     serving = object.__new__(_TestPoolingServing)
     requests = list(range(_MAX_CONCURRENT_BATCHED_RENDERS * 3))
     started = []
+    initial_batch_started = asyncio.Event()
     rejected = asyncio.Event()
     completed = []
 
@@ -36,13 +37,17 @@ async def test_batched_render_stops_submitting_after_budget_rejection():
         async def render_async(self, request, budgets):
             started.append(request)
             if request == 0:
+                await initial_batch_started.wait()
                 rejected.set()
                 raise VLLMValidationError("request budget exceeded")
+            if len(started) == _MAX_CONCURRENT_BATCHED_RENDERS:
+                initial_batch_started.set()
             await rejected.wait()
+            await asyncio.sleep(0.01)
             completed.append(request)
 
     with pytest.raises(VLLMValidationError, match="budget exceeded"):
         await serving._preprocessing(IOProcessor(), SimpleNamespace())
 
-    assert completed
-    assert len(started) <= _MAX_CONCURRENT_BATCHED_RENDERS
+    assert len(completed) == _MAX_CONCURRENT_BATCHED_RENDERS - 1
+    assert len(started) == _MAX_CONCURRENT_BATCHED_RENDERS

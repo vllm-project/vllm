@@ -1067,7 +1067,7 @@ class TestRenderEmbedPrompt:
         tensor = torch.randn(64, 768, dtype=torch.float32)
         payload = self._create_test_embed_bytes(tensor)
         tensor_bytes = tensor.numel() * tensor.element_size()
-        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(3 * tensor_bytes - 1))
+        monkeypatch.setenv("VLLM_MAX_EMBED_DECODE_BYTES", str(2 * tensor_bytes - 1))
 
         with use_media_request_budgets(MediaRequestBudgets()):
             renderer.render_prompts(_preprocess_prompt(renderer.model_config, payload))

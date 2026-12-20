@@ -167,13 +167,10 @@ class PoolingBaseServing(ABC, BaseServing):
                 asyncio.create_task(render_requests())
                 for _ in range(min(_MAX_CONCURRENT_BATCHED_RENDERS, len(requests)))
             ]
-            try:
-                await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
         ctx.engine_inputs = cast(list[PoolingEngineInput], engine_inputs)
 
