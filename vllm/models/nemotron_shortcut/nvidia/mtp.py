@@ -61,7 +61,7 @@ from .model import (
     load_nemotron_shortcut_weights,
 )
 from .sdsa import SdsaAttention, SdsaBuffers, SdsaConfig, allocate_sdsa_buffers
-from .sdsa.prefill import mtp_indexer_cache_dtype
+from .sdsa.prefill import get_mtp_indexer_cache_dtype
 
 
 class NemotronShortcutMTPLayer(nn.Module):
@@ -268,7 +268,7 @@ class NemotronShortcutMTP(
         # head alone. "auto" follows the head's own KV cache dtype.
         target_config = vllm_config.model_config.hf_text_config
         config.index_topk = target_config.index_topk
-        config.sdsa_indexer_dtype = mtp_indexer_cache_dtype(target_config)
+        config.sdsa_indexer_dtype = get_mtp_indexer_cache_dtype(target_config)
         config.sdsa_decode_core = getattr(target_config, "sdsa_decode_core", "auto")
         config.sdsa_decode_fused = getattr(target_config, "sdsa_decode_fused", "auto")
         config.sdsa_prefill_core = getattr(target_config, "sdsa_prefill_core", "auto")

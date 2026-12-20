@@ -99,8 +99,8 @@ def packed_sdsa_block_size(
     )
     from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
         INDEXER_FORMATS,
-        indexer_cache_dtype,
-        mtp_indexer_cache_dtype,
+        get_indexer_cache_dtype,
+        get_mtp_indexer_cache_dtype,
     )
 
     num_sdsa, num_gdp = num_sdsa_and_gdp_layers(vllm_config)
@@ -121,13 +121,13 @@ def packed_sdsa_block_size(
     # The indexers' bytes per token, in the formats the layers resolve: each
     # follows its own core's KV cache dtype unless its config field is set.
     text_config = model_config.hf_text_config
-    main_format = indexer_cache_dtype(
+    main_format = get_indexer_cache_dtype(
         getattr(text_config, "sdsa_indexer_dtype", "auto"), dtypes[0]
     )
     indexer_bytes = (num_sdsa - num_mtp) * sum(INDEXER_FORMATS[main_format][1:])
     if num_mtp:
-        mtp_format = indexer_cache_dtype(
-            mtp_indexer_cache_dtype(text_config), dtypes[-1]
+        mtp_format = get_indexer_cache_dtype(
+            get_mtp_indexer_cache_dtype(text_config), dtypes[-1]
         )
         indexer_bytes += num_mtp * sum(INDEXER_FORMATS[mtp_format][1:])
     row = (

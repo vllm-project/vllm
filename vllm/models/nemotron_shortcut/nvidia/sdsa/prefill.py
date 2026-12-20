@@ -141,12 +141,12 @@ class SdsaConfig:
         return phase == "prefill" if rule == "auto" else rule
 
 
-def indexer_cache_dtype(
+def get_indexer_cache_dtype(
     dtype: Literal["auto", "nvfp4", "bf16"], kv_cache_dtype: str
 ) -> Literal["nvfp4", "bf16"]:
     if dtype != "auto":
         return dtype
-    # Remove once the indexer has FP8 keys (vllm-project/vllm#71065).
+    # Remove once the indexer has FP8 keys (vllm-project/vllm#74891).
     if kv_cache_dtype.startswith("fp8"):
         raise ValueError(
             "SDSA's indexer has no FP8 keys yet: set sdsa_indexer_dtype "
@@ -155,7 +155,7 @@ def indexer_cache_dtype(
     return "nvfp4" if kv_cache_dtype == "nvfp4" else "bf16"
 
 
-def mtp_indexer_cache_dtype(text_config: Any) -> Literal["auto", "nvfp4", "bf16"]:
+def get_mtp_indexer_cache_dtype(text_config: Any) -> Literal["auto", "nvfp4", "bf16"]:
     return getattr(
         text_config,
         "sdsa_mtp_indexer_dtype",
@@ -179,7 +179,7 @@ def get_sdsa_config(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
             f"got {text_config.index_topk}"
         )
-    indexer_dtype = indexer_cache_dtype(
+    indexer_dtype = get_indexer_cache_dtype(
         getattr(text_config, "sdsa_indexer_dtype", "auto"), kv_cache_dtype
     )
     if indexer_dtype == "bf16" and k_proj.params_dtype != torch.bfloat16:
