@@ -907,6 +907,18 @@ def test_pp_microbatch_cap(arrivals: list[list[int]], expected: list[int]):
     assert steps == expected
 
 
+def test_pp_microbatch_cap_respects_decode_cadence():
+    """Reserve decode tokens only on steps when the decode can run."""
+    scheduler = _create_async_pp_scheduler(num_spec=0, pp_size=2, num_blocks=32)
+    _pp_cap(scheduler, 16)
+    scheduler.add_request(create_requests(1, 8, req_ids=["decode"])[0])
+    scheduler.schedule()
+
+    scheduler.add_request(create_requests(1, 128, req_ids=["prefill"])[0])
+    assert scheduler.schedule().num_scheduled_tokens == {"prefill": 64}
+    assert scheduler.schedule().num_scheduled_tokens == {"decode": 1, "prefill": 32}
+
+
 def test_pp_microbatch_cap_cached_backlog(monkeypatch: pytest.MonkeyPatch):
     """Waiting requests count their tokens not already computed, or else not
     cached (never below 0), each looked up in the prefix cache again only if its
