@@ -45,10 +45,6 @@ class XPUMLASparseBackend(AttentionBackend):
         return align_blocks_to_rows(spec)
 
     @staticmethod
-    def get_metadata_cls() -> type["XPUMLASparseMetadata"]:
-        return XPUMLASparseMetadata
-
-    @staticmethod
     def get_builder_cls() -> type["XPUMLASparseMetadataBuilder"]:
         return XPUMLASparseMetadataBuilder
 
