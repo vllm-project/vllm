@@ -55,7 +55,7 @@ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
-from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
@@ -63,13 +63,41 @@ from .norm import ErgoNormScale
 from .ops.moe import (
     ROUTES,
     AkrExperts,
+    AkrFusedEp,
     AkrRelu2Mlp,
+    ReplicatedSharedExpert,
     ffn_packed_weights,
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
+from .ops.sequence_parallel import sp_reduce_scatter_fp32
 
 logger = init_logger(__name__)
+
+
+def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether sequence-parallel MoE steps use `amd_kernels` fused EP."""
+    akr = vllm_config.kernel_config.amd_kernels
+    if not (akr.enabled and akr.ergo_fused_ep_prefill):
+        return False
+    from .model import sequence_parallel_supported
+
+    if not sequence_parallel_supported(vllm_config):
+        logger.warning(
+            "Ergo ergo_fused_ep_prefill is ignored: it needs the token-sharded "
+            "stream (TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS "
+            "> 0, no QuickReduce quantization, DP / PP / context parallel 1)."
+        )
+        return False
+    if vllm_config.parallel_config.enable_eplb:
+        logger.warning("Ergo ergo_fused_ep_prefill is ignored: unsupported with EPLB.")
+        return False
+    return True
+
+
+def fused_ep_shared_mxfp8_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether replicated prefill shared-expert weights prefer MXFP8."""
+    return vllm_config.kernel_config.amd_kernels.ergo_fused_ep_shared_mxfp8
 
 
 def non_expert_linear_quant_config(
@@ -121,7 +149,7 @@ class ErgoMLP(nn.Module):
         """With `sequence_parallel`, `x` and the output hold the current rank's
         `sp_shard` rows."""
         if sequence_parallel:
-            return sp_reduce_scatter(self.forward(sp_all_gather(x)))
+            return sp_reduce_scatter_fp32(self.forward(sp_all_gather(x)))
         if self.akr is not None and self.akr.serves(x):
             # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
             # left unreduced when the `ergo_boundary_ffn` route reduces it.
@@ -273,6 +301,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         assert config.shared_intermediate_size is not None
         if not config.moe_expert_output_rms_norm:
             raise ValueError("Ergo requires moe_expert_output_rms_norm=true")
+        self.hidden_size = hidden_size
+        self.moe_intermediate_size = config.moe_intermediate_size
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
@@ -415,7 +445,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         # set at load
         self.akr_experts: AkrExperts | None = None
         self.akr_shared: AkrRelu2Mlp | None = None
+        self.akr_fused_ep: AkrFusedEp | None = None
+        self.replicated_shared: ReplicatedSharedExpert | None = None
         self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
+        self.use_fused_ep_prefill = fused_ep_prefill_enabled(vllm_config) and ROUTES.on(
+            "moe_fused_ep"
+        )
+        self.use_fused_ep_shared_mxfp8 = fused_ep_shared_mxfp8_enabled(vllm_config)
         self.overlap_shared = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -434,7 +470,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def validate_weight_reload(self) -> None:
         # The routes' weight copies are made once, and captured graphs hold them.
-        if self.akr_experts is not None or self.akr_shared is not None:
+        if (
+            self.akr_experts is not None
+            or self.akr_shared is not None
+            or self.akr_fused_ep is not None
+        ):
             raise RuntimeError(
                 "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
                 'disable them with {"amd_kernels": {"enabled": false}}'
@@ -469,7 +509,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.akr_shared = AkrRelu2Mlp.prepare(
                 "shared_ffn", self.shared_up_proj, self.shared_down_proj
             )
-        if not ROUTES.on("moe_experts"):
+        run_experts = ROUTES.on("moe_experts")
+        run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
+        if not (run_experts or run_fused_ep):
             return
         moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
         if not isinstance(experts, ErgoAiterMxfp4Experts):
@@ -485,10 +527,24 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             reason = "EPLB"
         else:
             reason = None
-        self.akr_experts = AkrExperts.prepare(self, experts, reason)
-        self.overlap_shared = self.akr_experts is not None and ROUTES.on(
-            "shared_overlap"
-        )
+        if run_experts:
+            self.akr_experts = AkrExperts.prepare(self, experts, reason)
+            self.overlap_shared = self.akr_experts is not None and ROUTES.on(
+                "shared_overlap"
+            )
+        if (
+            run_fused_ep
+            and reason is None
+            and isinstance(experts, ErgoAiterMxfp4Experts)
+        ):
+            self.akr_fused_ep = AkrFusedEp.prepare(self, experts)
+            if self.akr_fused_ep is not None:
+                self.replicated_shared = ReplicatedSharedExpert.prepare(
+                    self.shared_up_proj,
+                    self.shared_down_proj,
+                    self.shared_act_fn,
+                    prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
+                )
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -600,6 +656,26 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             shared = tensor_model_parallel_all_reduce(shared)
         return routed, shared
 
+    def _forward_fused_ep(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused-EP MoE on this rank's `sp_shard` rows: no TP collective for
+        the routed experts, and none for the shared expert when it is
+        replicated. Padding rows are routed like any row; their outputs are
+        dropped with the stream's padding."""
+        assert self.akr_fused_ep is not None
+        x = x.contiguous()
+        router_logits, _ = self.gate(x)
+        topk_weights, topk_ids = self.experts.router.select_experts(
+            hidden_states=x,
+            router_logits=router_logits,
+            topk_indices_dtype=torch.int32,
+        )
+        routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
+        if self.replicated_shared is not None:
+            shared = self.replicated_shared(x, self.shared_act_fn)
+        else:
+            shared = sp_reduce_scatter_fp32(self._shared_partial(sp_all_gather(x)))
+        return routed, shared
+
     def forward(
         self, x: torch.Tensor, sequence_parallel: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -607,15 +683,32 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         which the block boundary applies. With `sequence_parallel`, `x` and both
         outputs hold the current rank's `sp_shard` rows."""
         if sequence_parallel:
+            if self.akr_fused_ep is not None and self.akr_fused_ep.serves(x.shape[0]):
+                return self._forward_fused_ep(x)
             router_logits, _ = self.gate(x)
             router_logits = sp_all_gather(router_logits)
-            x = sp_all_gather(x)
-            if self.akr_experts is not None and self.akr_experts.serves(x):
-                routed, shared = self._forward_amd_kernels(x, router_logits)
+            x_full = sp_all_gather(x)
+            if self.replicated_shared is not None:
+                # every rank holds the whole shared expert: no shared collective
+                shared = self.replicated_shared(x, self.shared_act_fn)
+                if self.akr_experts is not None and self.akr_experts.serves(x_full):
+                    rows, scales, topk_weights, topk_ids = self._routing(
+                        x_full, router_logits
+                    )
+                    routed = self.akr_experts(
+                        rows, scales, topk_weights, topk_ids, self.eps
+                    )
+                else:
+                    routed = self.experts(
+                        hidden_states=x_full, router_logits=router_logits
+                    )
+                return sp_reduce_scatter_fp32(routed), shared
+            if self.akr_experts is not None and self.akr_experts.serves(x_full):
+                routed, shared = self._forward_amd_kernels(x_full, router_logits)
             else:
-                shared = self._shared_expert(x)
-                routed = self.experts(hidden_states=x, router_logits=router_logits)
-            return sp_reduce_scatter(routed), sp_reduce_scatter(shared)
+                shared = self._shared_expert(x_full)
+                routed = self.experts(hidden_states=x_full, router_logits=router_logits)
+            return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
