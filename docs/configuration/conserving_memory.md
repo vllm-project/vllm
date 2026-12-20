@@ -45,6 +45,14 @@ from vllm import LLM
 llm = LLM(model="Qwen/Qwen2.5-VL-3B-Instruct", max_model_len=2048, max_num_seqs=2)
 ```
 
+## Limit FlashInfer CUTLASS expert workspace
+
+For the FlashInfer BF16 expert path with clamped ReLU², set
+`cutlass_moe_chunk_size` in `--additional-config` to a positive integer
+to limit the number of token rows per call. Larger batches run in chunks that
+reuse the same workspace. Smaller chunks can free memory for the KV cache
+at the cost of more kernel launches. The default (`0`) keeps the full batch.
+
 ## Reduce CUDA Graphs
 
 By default, we optimize model inference using CUDA graphs which take up extra memory in the GPU.
