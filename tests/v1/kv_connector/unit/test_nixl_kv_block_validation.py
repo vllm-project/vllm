@@ -27,6 +27,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.kv_validation import (
     make_entries,
 )
 from vllm.forward_context import ForwardContext
+from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
 
 from .test_nixl_connector import FakeNixlConnectorWorker, FakeNixlWrapper
 from .utils import (
@@ -35,6 +36,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    make_kv_cache_group,
 )
 
 BLOCK_SIZE = 16
@@ -157,6 +159,46 @@ def test_producer_invalidates_new_blocks_and_publishes_filled_ones():
     assert set(shared[4:]) <= set(meta.kv_meta_invalidate)
     assert not set(shared[:4]) & set(meta.kv_meta_invalidate)
     assert shared[4] in meta.kv_meta_publish_ids
+
+
+def test_dcp_producer_publishes_blocks_spanning_every_dcp_rank():
+    """Under DCP a block hash covers the block of each of the DCP ranks, so
+    a block is published only once the tokens of all of them are computed."""
+    dcp_size = 2
+    vllm_config = create_vllm_config(
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=64,
+        kv_connector_extra_config={"kv_block_validation": "enforce"},
+        kv_role="kv_producer",
+    )
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    span = BLOCK_SIZE * dcp_size
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=16, dtype=torch.bfloat16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[],
+        kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
+        hash_block_size=span,
+    )
+    scheduler = create_scheduler(
+        vllm_config, kv_cache_config=kv_cache_config, scheduler_block_size=span
+    )
+    request = create_request(num_tokens=100, block_size=span, max_tokens=4)
+    scheduler.add_request(request)
+
+    # Chunk 1 computes tokens [0, 64): blocks 0-1.
+    output, meta = _producer_meta(scheduler)
+    assert meta.kv_meta_publish_hashes == request.block_hashes[:2]
+    scheduler.update_from_output(output, create_model_runner_output([request]))
+
+    # Chunk 2 computes [64, 100): block 2; partial block 3 has no hash.
+    _, meta = _producer_meta(scheduler)
+    blocks = scheduler.kv_cache_manager.get_block_ids(request.request_id)[0]
+    assert meta.kv_meta_invalidate == blocks[2:4]
+    assert meta.kv_meta_publish_ids == blocks[2:3]
+    assert meta.kv_meta_publish_hashes == request.block_hashes[2:3]
 
 
 @patch(
@@ -381,7 +423,13 @@ def _make_connector(mode: str):
     return connector, worker, producer
 
 
-def _recv(connector, weight_version: str = "default", while_reading=None):
+def _recv(
+    connector,
+    weight_version: str = "default",
+    while_reading=None,
+    remote_block_ids=(20, 21),
+    expected_hashes=_HASHES[:2],
+):
     meta = NixlConnectorMetadata()
     meta.kv_weight_version = get_weight_version_digest(weight_version)
     meta.add_new_req_to_recv(
@@ -389,7 +437,7 @@ def _recv(connector, weight_version: str = "default", while_reading=None):
         local_block_ids=([10, 11],),
         kv_transfer_params={
             "do_remote_prefill": True,
-            "remote_block_ids": ([20, 21],),
+            "remote_block_ids": (list(remote_block_ids),),
             "remote_engine_id": _REMOTE,
             "remote_request_id": "prefill-req",
             "remote_host": "localhost",
@@ -399,7 +447,7 @@ def _recv(connector, weight_version: str = "default", while_reading=None):
         awaiting_kvs=True,
     )
     req = meta.reqs_to_recv["req"]
-    req.kv_expected_hashes = _HASHES[:2]
+    req.kv_expected_hashes = list(expected_hashes)
     meta.kv_meta_invalidate = [10, 11]
     connector.bind_connector_metadata(meta)
     ctx = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
@@ -444,6 +492,29 @@ def test_pull_validates_before_reporting_the_recv(
     )
     # Metadata reads are not KV transfers.
     assert worker.xfer_stats.num_successful_transfers == 1
+
+
+@pytest.mark.parametrize("stale", [False, True])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    CopyingFakeNixlWrapper,
+)
+def test_pull_after_a_local_prefix_hit_validates_the_blocks_read(dist_init, stale):
+    """With the first block in the consumer's prefix cache, its two blocks are
+    read from the producer's last two and must hold the next two hashes."""
+    connector, worker, producer = _make_connector("enforce")
+    producer.write([19, 20, 21], make_entries(_HASHES[:3]))
+    if stale:
+        producer.invalidate([21])
+
+    result = _recv(
+        connector, remote_block_ids=(19, 20, 21), expected_hashes=_HASHES[1:3]
+    )
+
+    assert ("req" in result.failed_recving) is stale
+    assert worker.xfer_stats.data["num_kv_block_validation_failures"] == (
+        [1] if stale else []
+    )
 
 
 @pytest.mark.parametrize("republished", [False, True])

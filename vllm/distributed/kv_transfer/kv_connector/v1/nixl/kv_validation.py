@@ -68,9 +68,6 @@ def get_kv_block_validation_mode(
         "bidirectional_kv_xfer": bool(
             kv_transfer_config.get_from_extra_config("bidirectional_kv_xfer", False)
         ),
-        "decode context parallelism": (
-            parallel_config.decode_context_parallel_size > 1
-        ),
         "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
     }
     if reasons := [name for name, hit in unsupported.items() if hit]:

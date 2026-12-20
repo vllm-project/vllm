@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import zmq_ctx
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -224,7 +225,13 @@ class NixlBaseConnectorScheduler:
             != "off"
         )
         if self._kv_validation and vllm_config.kv_transfer_config.is_kv_producer:
-            self._kv_meta_tracker = KVBlockMetaTracker(self.block_size)
+            # Under DCP a block hash spans the block of every DCP rank.
+            self._kv_meta_tracker = KVBlockMetaTracker(
+                resolve_dcp_kv_block_size(
+                    kv_cache_config.kv_cache_groups[0],
+                    parallel_config.decode_context_parallel_size,
+                )
+            )
         self._kv_weight_version = DEFAULT_WEIGHT_VERSION_DIGEST
         self._kv_meta_reset_pending = False
 
@@ -689,9 +696,9 @@ class NixlBaseConnectorScheduler:
                     # The blocks are about to be overwritten by the pull.
                     meta.kv_meta_invalidate.extend(block_ids[0])
                 first_block = cached[0] if cached else 0
-                recv_meta = meta.reqs_to_recv[req_id]
-                recv_meta.kv_expected_hashes = list(req.block_hashes[first_block:])
-                recv_meta.kv_expected_hash_offset = first_block
+                meta.reqs_to_recv[req_id].kv_expected_hashes = list(
+                    req.block_hashes[first_block:]
+                )
 
         if self.use_host_buffer:
             self._build_save_meta(meta, scheduler_output)

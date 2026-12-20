@@ -569,13 +569,15 @@ The first PR implements the pull path for the common deployment:
   `reset_cache()` invalidates the producer's pool.
 
 Not covered yet, rejected at startup: push mode, more than one KV cache group
-(HMA), Mamba, `kv_buffer_device="cpu"`, bidirectional transfer, DCP (alone or
-with PCP) and PP. PCP alone is supported: it changes neither the block span nor
-the hash granularity, every PCP rank keeps a full copy of the KV and maintains
-its own pool, and the consumer reads each block's entry from the rank it reads
-the block from.
-Reads that need different P/D block sizes or block-size conversion are not
-validated (warned once). Partial last blocks are not validated.
+(HMA), Mamba, `kv_buffer_device="cpu"`, bidirectional transfer and PP.
+Context parallelism is supported. Every rank keeps its own pool, indexed by
+the scheduler's block ids, and the consumer reads each block's entry from the
+rank it reads the block from. PCP ranks each hold a full copy of a block; DCP
+ranks each hold a shard of it, and a block's hash covers the shards of all DCP
+ranks, so the producer publishes a block once all of them are computed.
+Reads that need different P/D block sizes or DCP sizes, or block-size
+conversion, are not validated (warned once): the two sides' block hashes then
+cover different token spans. Partial last blocks are not validated.
 
 ## Open questions
 

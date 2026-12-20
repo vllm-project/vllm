@@ -382,29 +382,22 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         if validate and (
             meta.kv_expected_hashes is None
             or len(stages) != 1
-            or dcp_active
+            or self.dcp_size != remote_info.remote_dcp_size
             or different_block_sizes
             or self._physical_blocks_per_logical_kv_block != 1
             or self._mixed_mem_types
         ):
             logger.warning_once(
                 "kv_block_validation does not cover reads from engine %s yet "
-                "(needs equal block sizes, one remote PP stage and no DCP); "
+                "(needs equal block and DCP sizes and one remote PP stage); "
                 "they are not validated.",
                 engine_id,
             )
             validate = False
-        # The remote's blocks of our first cache group before the prefix cache
-        # trim, which positions the trimmed ones in the request.
-        num_remote_blocks = (
-            len(meta.remote.block_ids[remote_group_ids[0]]) if validate else 0
-        )
 
         for i, (rank, (local_ids, remote_ids)) in enumerate(reads.items()):
             meta_read = (
-                self._kv_meta_read(
-                    req_id, local_ids[0], remote_ids[0], num_remote_blocks
-                )
+                self._kv_meta_read(req_id, local_ids[0], remote_ids[0])
                 if validate
                 and self._kv_validator is not None
                 and self._kv_validator.supports(engine_id, rank)
@@ -603,30 +596,23 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         request_id: str,
         local_block_ids: list[int],
         remote_block_ids: list[int],
-        num_remote_blocks: int,
     ) -> tuple[list[int], list[int], list[bytes]] | None:
-        """Pair the read blocks with the hashes they are expected to hold.
-
-        The remote list starts at the request's first block and was end-trimmed
-        to the local one, so remote position j is logical block
-        `num_remote_blocks - len(remote_block_ids) + j`.
-        """
+        """Pair the read blocks with the hashes they are expected to hold: a
+        local block holds the hash at its index in the blocks received."""
         meta = self._recving_metadata.get(request_id)
         if meta is None or meta.kv_expected_hashes is None:
             return None
         hashes = meta.kv_expected_hashes
-        first = num_remote_blocks - len(remote_block_ids) - meta.kv_expected_hash_offset
+        index = {block: i for i, block in enumerate(meta.local_block_ids[0])}
         local: list[int] = []
         remote: list[int] = []
         expected: list[bytes] = []
-        for j, (local_id, remote_id) in enumerate(
-            zip(local_block_ids, remote_block_ids)
-        ):
+        for local_id, remote_id in zip(local_block_ids, remote_block_ids):
             # The partial last block has no hash yet.
-            if 0 <= first + j < len(hashes):
+            if index[local_id] < len(hashes):
                 local.append(local_id)
                 remote.append(remote_id)
-                expected.append(hashes[first + j])
+                expected.append(hashes[index[local_id]])
         return (local, remote, expected) if local else None
 
     def _read_blocks_mixed(

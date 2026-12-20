@@ -335,10 +335,9 @@ class ReqMeta:
     # Worker-only, per-group range of the remote-sized sub-blocks of each local
     # group a pull covers. None derives it from the block counts.
     covered_sub_blocks: list[range] | None = None
-    # kv_block_validation (D side): this request's block hashes, starting at
-    # logical block kv_expected_hash_offset. None when not validated.
+    # kv_block_validation (D side): the block hashes of local_block_ids[0].
+    # None when not validated.
     kv_expected_hashes: list[bytes] | None = None
-    kv_expected_hash_offset: int = 0
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
