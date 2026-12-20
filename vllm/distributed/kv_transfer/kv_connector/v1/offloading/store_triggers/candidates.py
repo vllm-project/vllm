@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator, Sequence
+from collections.abc import Set as AbstractSet
 from typing import NamedTuple
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -20,8 +21,10 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
+    SupportsChunkSelection,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -166,33 +169,24 @@ def select_store_candidates(
     )
 
 
-def add_store_job(
+def _emit_store_job(
     config: SchedulerOffloadConfig,
     events_tracker: OffloadingEventsTracker,
     req_status: RequestOffloadState,
-    offered_keys: Sequence[OffloadKey],
-    offered_chunks: Sequence[KeyChunk],
-    store_output: PrepareStoreOutput,
+    store_chunks: Sequence[Sequence[tuple[int, OffloadKey]]],
+    keys: tuple[OffloadKey, ...],
+    dst_spec: LoadStoreSpec,
     sink: StoreJobSink,
 ) -> None:
-    """Build the GPU spec and fencing lists for accepted keys and add the job."""
+    """Build the GPU spec and fencing lists for one job and submit it."""
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
-    ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
-    keys_to_store = set(ordered_keys)
-
-    store_chunks: list[list[tuple[int, OffloadKey]]] = [
-        [] for _ in config.kv_group_configs
-    ]
-    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
-        if key in keys_to_store:
-            store_chunks[group_idx].append((chunk_idx, key))
-
     group_sizes: list[int] = []
     block_indices: list[int] = []
     src_block_ids: list[int] = []
     fenced_block_ids: list[int] = []
     deferred_fence_block_ids: list[int] = []
+
     for group_config, group_state, chunks in zip(
         config.kv_group_configs,
         req_status.group_states,
@@ -227,15 +221,141 @@ def add_store_job(
 
     sink.add_job(
         req.request_id,
-        ordered_keys,
+        keys,
         GPULoadStoreSpec(
             src_block_ids,
             group_sizes=group_sizes,
             block_indices=block_indices,
         ),
-        store_output.store_spec,
+        dst_spec,
         fenced_block_ids=fenced_block_ids or None,
         deferred_fence_block_ids=deferred_fence_block_ids or None,
+    )
+
+
+def _try_split_store_jobs(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    offered_keys: Sequence[OffloadKey],
+    offered_chunks: Sequence[KeyChunk],
+    store_output: PrepareStoreOutput,
+    store_spec: SupportsChunkSelection,
+    write_candidate_block_ids: AbstractSet[int],
+    sink: StoreJobSink,
+) -> bool:
+    """Split accepted chunks into conflicting (urgent) and untouched jobs.
+
+    Returns True if both buckets were non-empty and two jobs were emitted;
+    returns False if all accepted chunks fall in one bucket.
+    """
+    blocks_per_chunk = config.blocks_per_chunk
+    spec_idx_by_key: dict[OffloadKey, int] = {}
+    for idx, key in enumerate(store_output.keys_to_store):
+        spec_idx_by_key.setdefault(key, idx)
+
+    urgent_chunks: list[list[tuple[int, OffloadKey]]] = [
+        [] for _ in config.kv_group_configs
+    ]
+    bg_chunks: list[list[tuple[int, OffloadKey]]] = [
+        [] for _ in config.kv_group_configs
+    ]
+    urgent_indices_by_group: list[list[int]] = [[] for _ in config.kv_group_configs]
+    bg_indices_by_group: list[list[int]] = [[] for _ in config.kv_group_configs]
+    has_urgent = False
+    has_bg = False
+
+    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
+        spec_idx = spec_idx_by_key.pop(key, None)
+        if spec_idx is None:
+            continue
+        block_ids = req_status.group_states[group_idx].block_ids
+        start = chunk_idx * blocks_per_chunk
+        if any(
+            bid != 0 and bid in write_candidate_block_ids
+            for bid in block_ids[start : start + blocks_per_chunk]
+        ):
+            urgent_chunks[group_idx].append((chunk_idx, key))
+            urgent_indices_by_group[group_idx].append(spec_idx)
+            has_urgent = True
+        else:
+            bg_chunks[group_idx].append((chunk_idx, key))
+            bg_indices_by_group[group_idx].append(spec_idx)
+            has_bg = True
+
+    if not (has_urgent and has_bg):
+        return False
+
+    for bucket, indices_by_group in (
+        (urgent_chunks, urgent_indices_by_group),
+        (bg_chunks, bg_indices_by_group),
+    ):
+        indices = [i for group_idxs in indices_by_group for i in group_idxs]
+        keys = tuple(key for chunks in bucket for _, key in chunks)
+        _emit_store_job(
+            config,
+            events_tracker,
+            req_status,
+            bucket,
+            keys,
+            store_spec.select_chunks(indices),
+            sink,
+        )
+    return True
+
+
+def add_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    offered_keys: Sequence[OffloadKey],
+    offered_chunks: Sequence[KeyChunk],
+    store_output: PrepareStoreOutput,
+    sink: StoreJobSink,
+    *,
+    write_candidate_block_ids: AbstractSet[int] | None = None,
+) -> None:
+    """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
+
+    When `write_candidate_block_ids` is non-empty and `store_output.store_spec`
+    implements `SupportsChunkSelection`, accepted chunks whose source GPU
+    blocks intersect `write_candidate_block_ids` are emitted in a separate job
+    from untouched chunks so only conflicting chunks need an immediate flush.
+    """
+    if (
+        write_candidate_block_ids
+        and isinstance(store_output.store_spec, SupportsChunkSelection)
+        and _try_split_store_jobs(
+            config,
+            events_tracker,
+            req_status,
+            offered_keys,
+            offered_chunks,
+            store_output,
+            store_output.store_spec,
+            write_candidate_block_ids,
+            sink,
+        )
+    ):
+        return
+
+    ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
+    keys_to_store = set(ordered_keys)
+    store_chunks: list[list[tuple[int, OffloadKey]]] = [
+        [] for _ in config.kv_group_configs
+    ]
+    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
+        if key in keys_to_store:
+            store_chunks[group_idx].append((chunk_idx, key))
+
+    _emit_store_job(
+        config,
+        events_tracker,
+        req_status,
+        store_chunks,
+        ordered_keys,
+        store_output.store_spec,
+        sink,
     )
 
 

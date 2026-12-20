@@ -216,8 +216,17 @@ class LoadStoreSpec:
     """
 
 
+@runtime_checkable
+class SupportsChunkSelection(Protocol):
+    """Optional LoadStoreSpec capability to select a subset of chunks
+    by index into PrepareStoreOutput.keys_to_store."""
+
+    def select_chunks(self, indices: Sequence[int]) -> LoadStoreSpec: ...
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput:
+    # Accepted keys in offered order; store_spec entries correspond 1:1.
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]

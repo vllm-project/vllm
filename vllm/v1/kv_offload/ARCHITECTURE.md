@@ -112,10 +112,15 @@ search for `from vllm` under the package and fix the one you touch.
 4. `build_connector_meta` packs load/store jobs and calls
    `manager.on_schedule_end`.
 5. The model-runner hook `pre_forward` binds metadata for the connector worker,
-   which calls `start_load_kv`. Stores are queued by `prepare_store_kv` and
-   submitted by `start_kv_transfers` at the start of the next step. An async
-   load makes the request wait for `finished_recving`; a sync load runs in the
-   same step.
+   which calls `start_load_kv` when a step has sync loads (otherwise after
+   forward). `ON_COMPUTE` stores are queued by `prepare_store_kv` and drained
+   at the start of the next step in `handle_preemptions` (or in
+   `start_kv_transfers` if `handle_preemptions` did not run). `ON_PREEMPTION`
+   stores whose source blocks are not reused this step are submitted
+   asynchronously before forward — in `bind_connector_metadata`, or after sync
+   loads wait in `start_kv_transfers` — while chunks reused this step are
+   flushed in `handle_preemptions`. An async load makes the request wait for
+   `finished_recving`; a sync load runs in the same step.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
    drained from the connector.
