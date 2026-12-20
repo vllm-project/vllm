@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from tests.kernels.moe.utils import make_test_quant_config
+from tests.kernels.moe.utils import make_dummy_moe_config, make_test_quant_config
 from tests.kernels.quantization.nvfp4_utils import (
     FLOAT4_E2M1_MAX,
     FLOAT8_E4M3_MAX,
@@ -248,6 +248,61 @@ def test_flashinfer_fp4_moe_no_graph(
         torch.testing.assert_close(
             torch_output, flashinfer_output, atol=1e-1, rtol=1e-1
         )
+
+
+@pytest.mark.parametrize("quant_dtype", [None, "nvfp4"])
+@torch.inference_mode()
+def test_flashinfer_moe_router_weight_on_input(quant_dtype: str | None, workspace_init):
+    """With the router weights applied to the input (top-1, e.g. Llama 4),
+    the kernel must not apply them to the output again."""
+    set_random_seed(7)
+    m, n, k, e = 64, 1024, 1024, 16
+    dtype = torch.bfloat16
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        a = torch.randn((m, k), device="cuda", dtype=dtype) / 10
+        w1, w2, quant_config = make_test_quant_config(
+            e, n, k, in_dtype=dtype, quant_dtype=quant_dtype
+        )
+        moe_config = make_dummy_moe_config(
+            num_experts=e,
+            hidden_dim=k,
+            intermediate_size=n,
+            in_dtype=dtype,
+            max_num_tokens=m,
+        )
+        kernel = FusedMoEKernel(
+            maybe_make_prepare_finalize(
+                moe=moe_config,
+                quant_config=quant_config,
+                allow_new_interface=True,
+                use_monolithic=False,
+            ),
+            FlashInferExperts(moe_config=moe_config, quant_config=quant_config),
+        )
+        topk_ids = torch.randint(0, e, (m, 1), device="cuda")
+        topk_weights = torch.rand((m, 1), device="cuda") * 0.5 + 0.25
+
+        def run(hidden_states, weights, apply_router_weight_on_input):
+            return kernel.apply(
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                topk_weights=weights,
+                topk_ids=topk_ids,
+                activation=MoEActivation.SILU,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            ).clone()
+
+        weighted_a = a * topk_weights.to(dtype)
+        reference = run(weighted_a, torch.ones_like(topk_weights), False)
+        output = run(a.clone(), topk_weights, True)
+
+        assert (reference.abs().amax(dim=1) > 0).all()
+        torch.testing.assert_close(output, reference, atol=0, rtol=1e-2)
 
 
 if __name__ == "__main__":
