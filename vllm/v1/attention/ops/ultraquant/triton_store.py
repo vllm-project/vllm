@@ -87,12 +87,18 @@ def _get_sorted_to_bits_tensor(device: torch.device) -> torch.Tensor:
 
 @triton.jit
 def _ultraquant_store_kernel(
-    Key_ptr,  # [N*H, D] in raw dtype (bf16 or fp16)
-    Value_ptr,  # [N*H, D] in raw dtype
+    Key_ptr,  # [N, H, D] in raw dtype (bf16 or fp16)
+    Value_ptr,  # [N, H, D] in raw dtype
     KV_cache_ptr,  # raw uint8 view, flat
     Slot_mapping_ptr,  # [N] int64
     Midpoints_ptr,  # [14] fp32
     SortedToBits_ptr,  # [15] int32
+    stride_key_token: tl.constexpr,
+    stride_key_head: tl.constexpr,
+    stride_key_dim: tl.constexpr,
+    stride_value_token: tl.constexpr,
+    stride_value_head: tl.constexpr,
+    stride_value_dim: tl.constexpr,
     # Cache strides (in bytes)
     stride_cache_block: tl.constexpr,
     stride_cache_pos: tl.constexpr,
@@ -137,7 +143,9 @@ def _ultraquant_store_kernel(
     v_code_base = slot_base + V_CODES_OFFSET
     v_scale_base = slot_base + V_SCALES_OFFSET
 
-    base = pid * HEAD_DIM
+    token = token_idx.to(tl.int64)
+    k_base = token * stride_key_token + head_idx * stride_key_head
+    v_base = token * stride_value_token + head_idx * stride_value_head
     d_offs = tl.arange(0, BLOCK_D)
     d_mask = d_offs < HEAD_DIM
     shifts_4 = tl.arange(0, 2) * 4  # 0, 4 for nibble packing
@@ -145,7 +153,9 @@ def _ultraquant_store_kernel(
 
     # ── K side ─────────────────────────────────────────────────────────
     # 1. Load + Hadamard-rotate K via WHT butterfly.
-    k_raw = tl.load(Key_ptr + base + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    k_raw = tl.load(
+        Key_ptr + k_base + d_offs * stride_key_dim, mask=d_mask, other=0.0
+    ).to(tl.float32)
     k_rot = tl.where(d_mask, k_raw, 0.0)
 
     INV_SQRT2: tl.constexpr = 0.7071067811865476
@@ -201,7 +211,9 @@ def _ultraquant_store_kernel(
     tl.store(KV_cache_ptr + k_scale_addrs, k_byte)
 
     # ── V side (mirror K but skip rotation) ────────────────────────────
-    v_raw = tl.load(Value_ptr + base + d_offs, mask=d_mask, other=0.0).to(tl.float32)
+    v_raw = tl.load(
+        Value_ptr + v_base + d_offs * stride_value_dim, mask=d_mask, other=0.0
+    ).to(tl.float32)
     v_raw = tl.where(d_mask, v_raw, 0.0)
 
     v_g = tl.reshape(v_raw, [N_GROUPS_C, GROUP_SIZE_C])
@@ -266,6 +278,9 @@ def ultraquant_store(
     if slot_mapping.dtype != torch.int64:
         slot_mapping = slot_mapping.to(torch.int64)
 
+    if value.shape != key.shape:
+        raise ValueError("ultraquant_store: key and value must have the same shape")
+
     N, H, D = key.shape
     NH = N * H
     block_size = kv_cache.shape[1]
@@ -286,9 +301,6 @@ def ultraquant_store(
     midpoints = _get_midpoints_tensor(key.device)
     sorted_to_bits = _get_sorted_to_bits_tensor(key.device)
 
-    k_flat = key.reshape(NH, D).contiguous()
-    v_flat = value.reshape(NH, D).contiguous()
-
     gs = get_group_size()
     BLOCK_D = triton.next_power_of_2(D)
     N_GROUPS_C = n_groups(D, gs)
@@ -305,12 +317,18 @@ def ultraquant_store(
     _ensure_const_tables()
     grid = (NH,)
     _ultraquant_store_kernel[grid](
-        k_flat,
-        v_flat,
+        key,
+        value,
         _kv_cache_flat(kv_cache),
         slot_mapping,
         midpoints,
         sorted_to_bits,
+        stride_key_token=key.stride(0),
+        stride_key_head=key.stride(1),
+        stride_key_dim=key.stride(2),
+        stride_value_token=value.stride(0),
+        stride_value_head=value.stride(1),
+        stride_value_dim=value.stride(2),
         stride_cache_block=stride_block,
         stride_cache_pos=stride_pos,
         stride_cache_head=stride_head,
@@ -327,6 +345,7 @@ def ultraquant_store(
         FP4_C=c,
         UE8M0_BIAS_C=UE8M0_BIAS,
         CONST_TABLES=1,
-        num_warps=4,
+        # A single CUDA warp keeps the 256-element butterfly within one warp.
+        num_warps=1 if torch.version.cuda is not None and D == 256 else 4,
         num_stages=1,
     )
