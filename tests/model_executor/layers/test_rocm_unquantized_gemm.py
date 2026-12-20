@@ -460,7 +460,7 @@ def _decode_branch_mocks(monkeypatch, capturing: bool, in_graph_capture=False):
     tgemm = MagicMock()
     tgemm.mm.side_effect = lambda x_view, w, b: torch.nn.functional.linear(x_view, w, b)
     tuned_gemm = types.ModuleType("aiter.tuned_gemm")
-    tuned_gemm.tgemm = tgemm  # type: ignore[attr-defined]
+    tuned_gemm.tgemm = tgemm  # ty: ignore[missing-attribute]
     monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
     monkeypatch.setitem(sys.modules, "aiter.tuned_gemm", tuned_gemm)
     wvsplitk_mock = MagicMock(side_effect=lambda w, x_view, _, __: x_view @ w.t())
