@@ -12,7 +12,6 @@
 //! opaque tensor payloads before the request is handed to text generation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,7 +34,7 @@ use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, M
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
-use vllm_tokenizer::parse_checkpoint_json;
+use vllm_tokenizer::read_checkpoint_json;
 
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 use crate::renderer::{MediaPartSource, RenderedPrompt};
@@ -65,6 +64,9 @@ use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
+
+/// One request's pins on the [`MmProcessorCache`] items its media uses.
+pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
@@ -443,10 +445,8 @@ fn load_preprocessor_config(
     processor_section: &str,
 ) -> Result<Option<CheckpointProcessorConfig>> {
     if let Some(path) = processor_config_path {
-        let text = fs::read_to_string(path)
-            .map_err(|error| multimodal!("failed to read processor_config.json: {error}"))?;
-        let value: serde_json::Value = parse_checkpoint_json(&text)
-            .map_err(|error| multimodal!("failed to parse processor_config.json: {error}"))?;
+        let value: serde_json::Value =
+            read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?;
         if let Some(processor) = value.get(processor_section).filter(|value| !value.is_null()) {
             let source = format!("{processor_section} from processor_config.json");
             let config = serde_json::from_value(processor.clone())
@@ -457,10 +457,8 @@ fn load_preprocessor_config(
     let Some(path) = dedicated_path else {
         return Ok(None);
     };
-    let text = fs::read_to_string(path)
-        .map_err(|error| multimodal!("failed to read {dedicated_name}: {error}"))?;
-    let config = parse_checkpoint_json(&text)
-        .map_err(|error| multimodal!("failed to parse {dedicated_name}: {error}"))?;
+    let config =
+        read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?;
     Ok(Some(CheckpointProcessorConfig {
         source: dedicated_name.to_owned(),
         config,
@@ -574,10 +572,7 @@ impl MultimodalModelInfo {
     ) -> Result<Option<Self>> {
         let config = match files.config {
             Some(path) => {
-                let text = fs::read_to_string(path)
-                    .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
-                parse_checkpoint_json(&text)
-                    .map_err(|error| multimodal!("failed to parse config.json: {error}"))?
+                read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?
             }
             None => serde_json::Value::Object(Default::default()),
         };
@@ -986,7 +981,7 @@ pub(crate) async fn finalize_rendered_prompt(
     info: Option<&MultimodalModelInfo>,
     model_dtype: ModelDtype,
     max_model_len: Option<usize>,
-    mm_cache: Option<&MmProcessorCache>,
+    mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
     let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() {
@@ -1240,7 +1235,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1308,7 +1303,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1337,7 +1332,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
@@ -1427,7 +1422,7 @@ impl MultimodalModelInfo {
     async fn fetch_raw_media(
         &self,
         mut media_parts: Vec<MediaContentPart>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<TrackedRawMedia> {
         // Python's image loader composites transparent pixels over white
         // (`rgba_background_color`), except for a processor that handles the
@@ -1509,6 +1504,7 @@ impl TokenResolver for TokenizerResolver {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -1744,6 +1740,43 @@ mod tests {
             cache.cached_len(),
             0,
             "tokenize must not put into the shm cache"
+        );
+    }
+
+    /// Media preparation waits for a free media permit, so a burst of media
+    /// requests holds at most that many requests' media at once.
+    #[tokio::test]
+    async fn media_preparation_waits_for_a_media_permit() {
+        use super::cache::TEST_PNG_BASE64;
+
+        let processor = ChatRequestProcessor::new(
+            Arc::new(MmTestBackend {
+                info: qwen3_vl_info(),
+            }),
+            Some(ModelDtype::Float32),
+            Some(4096),
+        )
+        .with_media_concurrency(std::num::NonZeroUsize::MIN);
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![ChatContentPart::ImageUrl {
+                image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                detail: None,
+                uuid: None,
+            }])],
+            ..ChatRequest::for_test()
+        };
+
+        let held = processor.media_permits.acquire().await.unwrap();
+        let mut prepare = std::pin::pin!(processor.prepare_for_tokenization(request));
+        // No completion signal exists while waiting, so a bounded wait stands
+        // in: preparing this 64x64 image takes milliseconds once it may start.
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), &mut prepare);
+        assert!(wait.await.is_err(), "media prepared without a permit");
+        drop(held);
+        let text_request = prepare.await.expect("media preparation should succeed");
+        assert_eq!(
+            text_request.mm_features.map(|features| features.len()),
+            Some(1)
         );
     }
 
@@ -2127,7 +2160,7 @@ mod tests {
         /// placeholder length and patch count.
         async fn prepare(
             info: &MultimodalModelInfo,
-            cache: &MmProcessorCache,
+            cache: &Arc<MmProcessorCache>,
             max_model_len: Option<usize>,
         ) -> (usize, usize) {
             let mut tokens = vec![11; 100];
@@ -2138,7 +2171,7 @@ mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     max_model_len,
-                    Some(cache),
+                    Some(&cache.pins()),
                 )
                 .await
                 .unwrap();
@@ -2873,6 +2906,38 @@ mod tests {
             Some("<|media_pad|>")
         );
         assert_eq!(info.placeholder_token(Modality::Video), None);
+    }
+
+    #[test]
+    fn qwen2_5_vl_resolves_qwen_vl_support_by_model_type() {
+        let mut config = qwen3_vl_config();
+        config["model_type"] = "qwen2_5_vl".into();
+        // A fine-tune whose ID does not contain `qwen` and `vl`, so only the
+        // model type can select the Qwen-VL spec.
+        let context = MultimodalModelContext {
+            model_id: "nanonets/Nanonets-OCR-s".to_string(),
+            model_type: Some("qwen2_5_vl".to_string()),
+            config,
+            tokenizer: TokenizerResolver(Arc::new(qwen3_vl_tokenizer())),
+        };
+        let info = from_context(
+            context,
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("qwen2_5_vl multimodal support should resolve");
+
+        assert_eq!(
+            info.placeholder_token(Modality::Image),
+            Some("<|image_pad|>")
+        );
+        assert_eq!(
+            info.placeholder_token(Modality::Video),
+            Some("<|video_pad|>")
+        );
     }
 
     #[test]

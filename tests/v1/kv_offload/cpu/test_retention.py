@@ -374,6 +374,71 @@ def test_action_outcomes_reach_the_manager_stats(clock: _FakeClock) -> None:
     ]
 
 
+def _hint_keys(mgr: CPUOffloadingManager) -> dict[tuple[str, ...], int]:
+    stats = mgr.get_stats()
+    assert stats is not None
+    return dict(stats.data["data"].get(CPUOffloadingMetrics.HINT_KEYS, {}))
+
+
+def test_retain_counts_each_key_per_lease(
+    clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(retention_module, "MAX_LEASES", 2)
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    ctx = _ctx(
+        _act("cpu.retain", lease_id="L1"),
+        _act("cpu.retain", lease_id="L2"),
+        keys=[k1, k2, k3],
+    )
+    mgr.on_new_request(ctx)
+    for key in (k1, k2, k3):
+        out = mgr.prepare_store([key], ctx, trigger=_TRIGGER)
+        assert out is not None
+        mgr.complete_store(out.keys_to_store, ctx, trigger=_TRIGGER)
+    # k3 evicted one earlier key before the request finished, leaving two.
+    mgr.on_request_finished(ctx)
+    assert _hint_keys(mgr) == {
+        ("cpu.retain", "applied"): 4,
+        ("cpu.retain", "not_cached"): 2,
+    }
+
+    # Refreshing L1 counts only this request's key, not all keys in L1.
+    _reuse(mgr, [k3], _act("cpu.retain", lease_id="L1"))
+    assert _hint_keys(mgr) == {("cpu.retain", "applied"): 1}
+
+    # A third lease is over the cap, so its key hits lease_limit.
+    _reuse(mgr, [k3], _act("cpu.retain", lease_id="L3"))
+    assert _hint_keys(mgr) == {("cpu.retain", "lease_limit"): 1}
+
+
+def test_invalidate_counts_dropped_and_kept_keys(clock: _FakeClock) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1, k2], retain="L1")
+    _reuse(mgr, [k2], _act("cpu.retain", lease_id="L2"))
+    # Evict k1 while L1 still lists it, and pin k2 in an in-flight load.
+    _store(mgr, [k3], retain="L3")
+    _reuse(mgr, [k2], _act("cpu.retain", lease_id="L3"))
+    mgr.prepare_load([k2], _ctx())
+    _hint_keys(mgr)
+
+    # L1 finds evicted k1 (not_cached) and k2 still retained by L2 and L3.
+    _send(mgr, _act("cpu.invalidate", lease_id="L1"))
+    # L2 + L3 mark in-flight k2 once (applied, then not_cached) and drop k3.
+    _send(
+        mgr,
+        _act("cpu.invalidate", lease_id="L2"),
+        _act("cpu.invalidate", lease_id="L3"),
+    )
+    _store(mgr, [k1], ctx=_ctx(_act("cpu.invalidate", scope="request")))
+    assert _hint_keys(mgr) == {
+        ("cpu.invalidate", "applied"): 3,
+        ("cpu.invalidate", "not_cached"): 2,
+        ("cpu.invalidate", "retained"): 1,
+    }
+
+
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 def test_retained_evicted_last_and_still_evictable(
     clock: _FakeClock, policy: str
@@ -916,6 +981,59 @@ def test_request_invalidate_drops_only_the_keys_it_stored(
     assert _store(mgr, [_key(4), _key(5), _key(6)]) == [k1]
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_request_invalidate_preserves_another_requests_store(
+    policy: str, pending: bool
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=1, cache_policy=policy)
+    key = _key(1)
+    req = _ctx(_act("cpu.invalidate", scope="request"), keys=[key])
+    mgr.on_new_request(req)
+    assert mgr.prepare_store([key], req, trigger=_TRIGGER) is not None
+    mgr.complete_store([key], req, trigger=_TRIGGER)
+    assert _store(mgr, [_key(2)]) == [key]
+
+    other = _ctx(keys=[key])
+    _store(mgr, [key], ctx=other, complete=not pending)
+    mgr.on_request_finished(req)
+
+    if pending:
+        assert mgr.complete_store([key], other, trigger=_TRIGGER) == []
+    assert mgr.lookup(key, _ctx()) is LookupResult.HIT
+    assert _hint_keys(mgr) == {("cpu.invalidate", "not_cached"): 1}
+
+
+def test_request_invalidate_survives_reset_cache() -> None:
+    mgr = CPUOffloadingManager(num_chunks=3)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+
+    # One request stores before reset; another has no stores (and no counted keys).
+    stored_before = _ctx(_act("cpu.invalidate", scope="request"), keys=[k1, k2])
+    idle_before = _ctx(_act("cpu.invalidate", scope="request"), keys=[k3])
+    mgr.on_new_request(stored_before)
+    mgr.on_new_request(idle_before)
+    out = mgr.prepare_store([k1], stored_before, trigger=_TRIGGER)
+    assert out is not None
+    mgr.complete_store(out.keys_to_store, stored_before, trigger=_TRIGGER)
+
+    mgr.reset_cache()
+    # A second reset must keep the state the first one rebuilt.
+    mgr.reset_cache()
+
+    # k1 restored by another request must not be invalidated by stored_before.
+    _store(mgr, [k1])
+    for req, key in ((stored_before, k2), (idle_before, k3)):
+        out = mgr.prepare_store([key], req, trigger=_TRIGGER)
+        assert out is not None and out.keys_to_store == [key]
+        mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+        mgr.on_request_finished(req)
+
+    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
+    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
+    assert mgr.lookup(k3, _ctx()) is LookupResult.MISS
+
+
 def test_only_a_request_scoped_invalidate_records_stored_keys(
     clock: _FakeClock,
 ) -> None:
@@ -926,8 +1044,9 @@ def test_only_a_request_scoped_invalidate_records_stored_keys(
     for req, key in ((plain, k1), (scoped, k2)):
         mgr.on_new_request(req)
         assert mgr.prepare_store([key], req, trigger=_TRIGGER) is not None
-    assert mgr._request_accesses[plain.req_id].stored_keys is None
-    assert mgr._request_accesses[scoped.req_id].stored_keys == {k2}
+    assert mgr._request_accesses[plain.req_id].stored_chunks is None
+    stored = mgr._request_accesses[scoped.req_id].stored_chunks
+    assert stored is not None and stored.keys() == {k2}
 
 
 def test_retain_skips_the_keys_a_request_invalidates(clock: _FakeClock) -> None:
