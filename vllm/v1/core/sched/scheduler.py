@@ -3638,6 +3638,9 @@ class Scheduler(SchedulerInterface):
         for request in valid_requests:
             delay_free_blocks = False
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                # The async load never reached the step that confirms its KV.
+                # Its scheduled length cannot be used for final checkpointing.
+                request.num_computed_tokens = 0
                 # A deferred load never started, so it will not report done.
                 delay_free_blocks = (
                     self.deferred_loads.pop(request.request_id, None) is None
@@ -4430,6 +4433,9 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
         failed_async = self._handle_failed_recving(async_affected)
+        # Neither failing nor preempting may republish a failed forward on free.
+        for req_id in affected:
+            self.requests[req_id].num_computed_tokens = 0
 
         if not self.recompute_kv_load_failures:
             to_fail = affected | preempted_early | failed_async

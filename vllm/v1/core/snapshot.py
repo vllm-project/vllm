@@ -84,6 +84,7 @@ class Snapshot:
         position: int,
         block_tables: Sequence[list[KVCacheBlock]],
         state_blocks: list[KVCacheBlock] | None,
+        local_hit_length: int,
     ) -> "Snapshot | None":
         """Borrow the tables and keep only the KV beyond the parent."""
         start = parent.position if parent is not None else 0
@@ -106,7 +107,9 @@ class Snapshot:
                 elif (
                     block.block_hash is None
                     or block.block_hash_num_tokens != (i + 1) * bs
+                    # A local hit can share KV past the last common checkpoint.
                     or block.cache_ref_cnt
+                    and (i + 1) * bs > local_hit_length
                     and not (i == first and start % bs)
                 ):
                     return None

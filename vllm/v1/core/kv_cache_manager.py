@@ -1126,6 +1126,11 @@ class KVCacheManager:
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
+        # A detached checkpoint need not be in the request's block table.
+        if self.snapshot_cache is not None:
+            return self.snapshot_cache.committed_length(
+                request.request_id, resumable_only=True
+            )
         cached_tokens: int | None = None
         for group, manager in zip(
             self.kv_cache_config.kv_cache_groups,

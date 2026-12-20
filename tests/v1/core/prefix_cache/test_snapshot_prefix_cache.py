@@ -776,6 +776,27 @@ def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     assert event.token_ids == list(range(32, 48))
 
 
+def test_cache_creation_counts_detached_checkpoint():
+    scheduler = _scheduler(LAYOUTS["mamba32"](), num_blocks=64)
+    request = _request(list(range(49)), max_tokens=3)
+    stats = request.prefill_stats
+    _run(scheduler, request)
+    assert stats is not None and stats.num_cache_creation_tokens == 48
+
+
+def test_lookahead_leaves_no_key_for_final_kv_tail():
+    scheduler = _scheduler(
+        SPEC_LAYOUTS["mamba32+mtp"](),
+        num_blocks=128,
+        num_hash_lookahead_tokens=2,
+        num_speculative_tokens=2,
+    )
+    _run(
+        scheduler, _request(list(range(16)), max_tokens=1, num_hash_lookahead_tokens=2)
+    )
+    assert not _cache(scheduler).nodes
+
+
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_window_hit_from_blocks_two_requests_cached(mode: str):
     """A window hit combines blocks two requests cached, as block mode does."""
@@ -1291,6 +1312,68 @@ def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None
     _step(scheduler)
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     connector.config = pd_utils.MockKVConfig()
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_unfinished_load_does_not_publish_windows(abort: bool):
+    scheduler = _load_scheduler(False, "snapshot", "fail", groups=LAYOUTS["swa"]())
+    request = _request(list(range(97)))
+    _start_load(scheduler, request, 64)
+    ids = {request.request_id}
+    if abort:
+        scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
+    _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
+    assert request.is_finished() and not _hashed(scheduler)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_abort_keeps_completed_decode_window():
+    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=128)
+    prompt = list(range(40))
+    request = _request(prompt, max_tokens=120)
+    scheduler.add_request(request)
+    for _ in range(60):
+        _step(scheduler)
+    scheduler.finish_requests([request.request_id], RequestStatus.FINISHED_ABORTED)
+    assert _hit(scheduler, prompt + [7] * 60) == 96
+    check_cache(_cache(scheduler), quiescent=True)
+
+
+def test_failed_sync_load_does_not_republish_windows():
+    scheduler = _load_scheduler(False, "snapshot", groups=LAYOUTS["swa"]())
+    scheduler.connector.config = pd_utils.MockKVConfig(
+        matched_tokens=64, is_async=False
+    )
+    request = _request(list(range(129)), max_tokens=3)
+    scheduler.add_request(request)
+    _step(scheduler, failed_sync_recving={request.request_id})
+    assert request.status == RequestStatus.PREEMPTED and not _hashed(scheduler)
+    _run(scheduler)
+
+
+def test_loaded_checkpoint_shares_attention_without_a_fork_snapshot():
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    first = list(range(97))
+    second = first[:64] + list(range(200, 217))
+    _run(scheduler, _request(first))
+    request = _request(second)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    blocks, local, _, diverged = manager.get_computed_blocks_for_connector(request)
+    assert diverged and local == 64
+    _allocate(
+        scheduler,
+        request,
+        0,
+        new_computed_blocks=blocks,
+        num_new_computed_tokens=local,
+        num_external_computed_tokens=16,
+        delay_cache_blocks=True,
+    )
+    manager.cache_blocks(request, 80)
+    manager.free(request)
+    assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80
+    check_cache(_cache(scheduler), quiescent=True)
 
 
 @pytest.mark.parametrize(("layout", "dcp"), [("kimi", 2), ("mamba32", 1)])

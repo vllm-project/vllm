@@ -304,11 +304,15 @@ class SnapshotCache:
         elif old.state is not None or not old.children:
             self.eviction.add(old)
 
-    def committed_length(self, request_id: str) -> int:
+    def committed_length(self, request_id: str, *, resumable_only: bool = False) -> int:
+        """A lost checkpoint still marks progress, but cannot count as a hit."""
         rs = self.reqs.get(request_id)
-        if rs is None or rs.current_snapshot is None:
+        node = rs.current_snapshot if rs is not None else None
+        if node is None:
             return 0
-        return rs.current_snapshot.position
+        if resumable_only and (not node.alive or (self.hybrid and node.state is None)):
+            return 0
+        return node.position
 
     def commit(
         self,
@@ -342,7 +346,13 @@ class SnapshotCache:
             if cut is not None and cut.alive and start < cut.position < position:
                 parent = cut
             node = Snapshot.from_block_tables(
-                self.layout, parent, prefix_hash, position, block_tables, state_blocks
+                self.layout,
+                parent,
+                prefix_hash,
+                position,
+                block_tables,
+                state_blocks,
+                request_state.num_hit,
             )
             if node is None:
                 request_state.committing = False
