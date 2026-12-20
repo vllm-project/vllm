@@ -2556,6 +2556,7 @@ def test_unify_kv_cache_spec_page_size_chunked_local_prefix_lookup():
     unified = kv_cache_planning.unify_kv_cache_spec_page_size(
         layer_configs, allow_padded_block_scaling=True
     )
+    assert list(unified.keys()) == ["target.full", "target.local"]
     assert unified["target.full"].spec.block_size == 64
     assert unified["target.local"].spec.block_size == 64
 

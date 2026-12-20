@@ -472,7 +472,7 @@ def unify_kv_cache_spec_page_size(
             )
             assert new_spec.page_size_bytes == max_page_size
             new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
-    return new_layer_configs
+    return {name: new_layer_configs[name] for name in layer_configs}
 
 
 def _get_kv_cache_groups_uniform_page_size(
@@ -1154,28 +1154,35 @@ def get_kv_cache_groups(
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
     # be unified, try a supported allocation-only fallback before failing.
+    cache_config = vllm_config.cache_config
     layout = (
-        vllm_config.cache_config.get_resolved_kv_cache_layout()
-        if vllm_config.cache_config.kv_cache_layout is not None
+        cache_config.get_resolved_kv_cache_layout()
+        if cache_config.kv_cache_layout is not None
         else None
     )
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    parallel_config = getattr(vllm_config, "parallel_config", None)
     allow_padded_block_scaling = (
         layout is not None
         and layout.is_layer_compact
         and layout.is_block_compact
-        and vllm_config.kv_transfer_config is None
-        and vllm_config.cache_config.kv_offloading_size is None
-        and vllm_config.cache_config.prefix_match_unit is None
-        and vllm_config.cache_config.prefix_cache_retention_interval in (None, 0)
+        and kv_transfer_config is None
+        and getattr(cache_config, "kv_offloading_size", None) is None
+        and getattr(cache_config, "prefix_match_unit", None) is None
+        and getattr(cache_config, "prefix_cache_retention_interval", 0) in (None, 0)
     )
     try:
         filtered_spec = unify_kv_cache_spec_page_size(
             filtered_spec,
             allow_padded_block_scaling=allow_padded_block_scaling,
-            preserve_scheduler_block_size=(
-                vllm_config.cache_config.enable_prefix_caching
+            preserve_scheduler_block_size=bool(
+                getattr(cache_config, "enable_prefix_caching", True)
             ),
-            dcp_world_size=(vllm_config.parallel_config.decode_context_parallel_size),
+            dcp_world_size=(
+                parallel_config.decode_context_parallel_size
+                if parallel_config is not None
+                else 1
+            ),
         )
     except NotImplementedError:
         fallback_groups = _try_get_full_allocation_fallback_groups(layer_configs)
