@@ -19,9 +19,7 @@ else()
   FetchContent_Declare(
         flashmla
         GIT_REPOSITORY https://github.com/vllm-project/FlashMLA
-        GIT_TAG 1461fa939f161b563834cbbf81130a1a256a3f2f
-        # Remove the extra refspec when FlashMLA #31 lands on main.
-        GIT_CONFIG "remote.origin.fetch=+refs/pull/31/head:refs/remotes/origin/pr/31"
+        GIT_TAG e1f1cae85ed98009e6722b1ef4180d9df7a85807
         GIT_PROGRESS TRUE
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
@@ -77,6 +75,13 @@ if(FLASH_MLA_ARCHS)
         # sm100 sparse prefill
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd/head64/instantiations/phase1_h64_k512.cu
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/fwd_for_small_topk/head128/instantiations/phase1_k512.cu
+
+        # sm100 sparse MQA prefill
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/combine.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head128_bf16/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/phase1.cu
+        ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/prefill/sparse/mqa/head64_fp8/gather.cu
 
         # sm100 sparse decode
         ${flashmla_SOURCE_DIR}/csrc/cuda_kernels/sm100/decode/sparse/head64/instantiations/v41_h64.cu
