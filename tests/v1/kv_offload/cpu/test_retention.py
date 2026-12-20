@@ -8,10 +8,12 @@ import pytest
 
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LookupResult,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -713,6 +715,21 @@ def test_write_pending_in_flight_load_and_failed_store(
     assert _store(mgr, [_key(4)]) == [k1]
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_retain_covers_a_key_pending_when_offered(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    writer = _ctx(keys=[k1])
+    mgr.prepare_store([k1], writer, trigger=_TRIGGER)
+
+    _store(mgr, [k1], retain="L1")
+    mgr.complete_store([k1], writer, trigger=_TRIGGER)
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k2]
+
+
 def test_retain_covers_reused_keys_and_max_leases(
     clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -892,6 +909,25 @@ def test_retained_above_resident_fails_the_stats_assertion() -> None:
 
     with pytest.raises(AssertionError):
         mgr.get_stats()
+
+
+def test_quarantine_store_clears_retained_and_excludes_from_stats() -> None:
+    mgr = CPUOffloadingManager(num_chunks=4)
+    k1 = _key(1)
+    _store(mgr, [k1], retain="L1", complete=False)
+    assert _retained(mgr) == 1
+
+    transfer = CompletedTransfer(
+        [k1], _ctx(), trigger=_TRIGGER, success=False, fatal=True
+    )
+    result = mgr.on_step_end(StepEndContext([transfer]))
+    assert result.stats is not None
+    gauges = result.stats.reduce()
+    assert _retained(mgr) == 0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0.0
 
 
 def _removed(mgr: CPUOffloadingManager) -> list[list[OffloadKey]]:
