@@ -306,6 +306,65 @@ def test_dense_mxfp8_matches_stock(vllm_config, prefix, n, k, codes, m):
         assert cos(out, ref) > 0.99999
 
 
+@pytest.mark.parametrize("m", [79, 80, 260, 666])
+def test_wq_b_rope_matches_stock(vllm_config, m):
+    """`wq_b_rope` against the stock wq_b + `rope_insert` on the same MXFP8
+    rows: the same fp8 q and KV cache bytes; None, having launched nothing, at
+    the rows the entry declines (below 80 and 257-287)."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4
+    from amd_kernels.attention import rope_fp8_kv_insert
+
+    from vllm.models.deepseek_v41.amd import akr_attn
+
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    wq_b = _mxfp8_linear(vllm_config, 32768, 1280, "model.layers.0.attn.wq_b", 3)
+    x = torch.randn(m, 1280, device="cuda", generator=gen).bfloat16()
+    qr = _codes(x)
+    full = torch.full(((m + 31) // 32 * 32, 40), 127, dtype=torch.uint8, device="cuda")
+    full[:m] = qr.scale
+    cache = torch.zeros(m // 32 + 4, 32, 512, dtype=torch.float8_e4m3fn, device="cuda")
+    slots = torch.randperm(cache.shape[0] * 32, device="cuda", generator=gen)[:m]
+    layer = types.SimpleNamespace(
+        wq_b=wq_b,
+        n_local_heads=64,
+        head_dim=512,
+        rotary_emb=types.SimpleNamespace(
+            cos_sin_cache=torch.randn(4096, 64, device="cuda", generator=gen)
+        ),
+        swa_cache_layer=types.SimpleNamespace(prefix="swa", kv_cache=cache),
+        _flashinfer_fp8_kv_scale=torch.ones(1, device="cuda"),
+        _flashinfer_fp8_q_scale_inv=torch.ones(1, device="cuda"),
+    )
+    layer.akr = types.SimpleNamespace(
+        wq_b_rope=akr_attn._prepare_wq_b_rope(layer),
+        wq_b_rope_scale=(qr.data, shuffle_scale_a16w4(full, 1, False)),
+    )
+    assert not isinstance(layer.akr.wq_b_rope, str), layer.akr.wq_b_rope
+    kv = torch.randn(m, 512, device="cuda", generator=gen).bfloat16()
+    positions = torch.randint(0, 4096, (m,), device="cuda", generator=gen)
+    md = {"swa": types.SimpleNamespace(slot_mapping=slots)}
+    q_fp8 = akr_attn.wq_b_rope_insert(layer, qr, kv, positions, md)
+    assert (q_fp8 is not None) == (80 <= m <= 256 or m >= 288)
+    if q_fp8 is None:
+        return
+    q, _ = wq_b(qr)
+    ref_q = torch.empty_like(q_fp8)
+    ref_cache = torch.zeros_like(cache)
+    rope_fp8_kv_insert(
+        q.view(m, 64, 512),
+        kv,
+        ref_q,
+        ref_cache,
+        slots,
+        positions,
+        layer.rotary_emb.cos_sin_cache,
+        layer._flashinfer_fp8_kv_scale,
+        layer._flashinfer_fp8_q_scale_inv,
+    )
+    assert torch.equal(q_fp8.view(torch.uint8), ref_q.view(torch.uint8))
+    assert torch.equal(cache.view(torch.uint8), ref_cache.view(torch.uint8))
+
+
 def _attn(vllm_config, seed):
     """An attention layer's state with the wo_a / wo_b routes bound as at load."""
     from amd_kernels.gemm import prepare_mxfp8_grouped_gemm

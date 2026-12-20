@@ -1020,11 +1020,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         def default_chain():
             qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
             qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
-            )
             return (
-                self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata),
+                self._q_proj_rope_kv_insert(qr, qr_scale, kv, positions, attn_metadata),
                 qr,
                 qr_scale,
                 kv,
@@ -1112,10 +1109,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
         def swa_q_chain():
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
+            return self._q_proj_rope_kv_insert(
+                qr, qr_scale, kv, positions, attn_metadata
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         def indexer_q_chain():
             return indexer.forward_q(
@@ -1169,6 +1165,27 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             if not isinstance(kernel, Fp8BlockLinearKernel):
                 return False
         return True
+
+    def _q_proj_rope_kv_insert(
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: (
+            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
+        ),
+    ) -> torch.Tensor:
+        if self.akr is not None and isinstance(attn_metadata, dict):
+            # amd_kernels route `wq_b_rope`
+            # (attention.mxfp8_q_rope_fp8_kv_insert): wq_b with the q RoPE +
+            # fp8 cast in its epilogue, then the KV RoPE + fp8 SWA insert
+            q_fp8 = akr_attn.wq_b_rope_insert(self, qr, kv, positions, attn_metadata)
+            if q_fp8 is not None:
+                return q_fp8
+        return super()._q_proj_rope_kv_insert(
+            qr, qr_scale, kv, positions, attn_metadata
+        )
 
     def _fused_qnorm_rope_kv_insert(
         self,

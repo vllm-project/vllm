@@ -30,6 +30,7 @@ ROUTES = AmdKernelsRoutes(
         "kv_score",
         "dense_gemm",
         "wq_b",
+        "wq_b_rope",
         "indexer",
         "sparse_mla",
         "wo_a",
@@ -54,6 +55,8 @@ ROUTES = AmdKernelsRoutes(
         "mhc_ffn": ("mhc_seam", "shared_expert"),
         # wq_b reads the MXFP8 rows `norm_dual` writes
         "wq_b": ("norm_dual",),
+        # wq_b + q RoPE / fp8 + KV insert reads them with shuffled scales
+        "wq_b_rope": ("norm_dual",),
         # wo_b runs on wo_a's bf16 output
         "wo_b": ("wo_a",),
     },

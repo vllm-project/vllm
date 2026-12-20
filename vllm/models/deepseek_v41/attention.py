@@ -960,10 +960,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         aux_streams = self.aux_stream_list
 
         def project_query_and_cache_kv() -> torch.Tensor:
-            q = self._wq_b_proj(qr, qr_scale).view(
-                -1, self.n_local_heads, self.head_dim
+            return self._q_proj_rope_kv_insert(
+                qr, qr_scale, kv, positions, attn_metadata
             )
-            return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
         index_q: torch.Tensor | None = None
         index_q_scale: torch.Tensor | None = None
@@ -1137,6 +1136,21 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # MLA attention writes into the pre-allocated `out` buffer
         # ([num_tokens, padded_heads, head_dim]).
         self.forward_mqa(q, kv, positions, out)
+
+    def _q_proj_rope_kv_insert(
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: (
+            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
+        ),
+    ) -> torch.Tensor:
+        """The query projection (`wq_b`), then `_fused_qnorm_rope_kv_insert`:
+        the attention kernel's `q`, with this step's KV in its cache."""
+        q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_local_heads, self.head_dim)
+        return self._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
     def _fused_qnorm_rope_kv_insert(
         self,
