@@ -33,9 +33,14 @@ from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.ops import shardq
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
+    ShardQSplit,
     allocate_shardq_buffers,
+    build_combined_shardq_split,
+    build_decode_shardq_split,
     build_shardq_split,
     can_use_sequence_parallel_shardq,
+    decode_rank_offsets,
+    decode_token_ids,
     sequence_parallel_split,
     shard_q,
     unshard_out,
@@ -448,6 +453,352 @@ def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
     split = build_shardq_split(metadata, vllm_config)
     assert split is not None
     assert split.num_decode_tokens == 10
+
+
+def _decode_config(decode_min_tokens=16, min_tokens=1, index_topk=2048):
+    return SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=0,
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=None,
+            sparse_mla_shard_q_min_tokens=min_tokens,
+            sparse_mla_shard_q_min_avg_context=None,
+            sparse_mla_shard_q_decode_min_tokens=decode_min_tokens,
+        ),
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(index_topk=index_topk)
+        ),
+    )
+
+
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_build_decode_shardq_split_contiguous_chunks(monkeypatch, world):
+    """Pure-decode steps shard every token contiguously across ranks."""
+    monkeypatch.setattr(
+        shardq,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=world, rank_in_group=1),
+    )
+    query_lens = [4] * 11
+    num_tokens = sum(query_lens)
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=[q + 100 for q in query_lens], query_lens=query_lens),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_decode_shardq_split(
+        metadata, _decode_config(decode_min_tokens=num_tokens)
+    )
+    assert split is not None
+    assert split.decode_only
+    assert not split.sequence_parallel
+    assert split.num_decode_tokens == 0
+    assert split.decode_prefix == 0
+    np.testing.assert_array_equal(split.token_ids, np.arange(num_tokens))
+    bounds = np.arange(world + 1) * num_tokens // world
+    np.testing.assert_array_equal(split.num_tokens_per_rank, np.diff(bounds))
+    for rank in range(world):
+        start = int(split.num_tokens_per_rank[:rank].sum())
+        local = split.token_ids[start : start + split.num_tokens_per_rank[rank]]
+        np.testing.assert_array_equal(
+            local, np.arange(bounds[rank], bounds[rank + 1])
+        )
+
+
+def test_build_decode_shardq_split_rejects_ineligible_steps(monkeypatch):
+    """Mixed, too-small, or too-few-token steps keep the head-sharded decode."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=8, rank_in_group=0)
+    )
+    small = create_common_attn_metadata(
+        BatchSpec(seq_lens=[104] * 4, query_lens=[4] * 4),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    assert (
+        build_decode_shardq_split(small, _decode_config(decode_min_tokens=17)) is None
+    )
+    few = create_common_attn_metadata(
+        BatchSpec(seq_lens=[104], query_lens=[4]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    assert build_decode_shardq_split(few, _decode_config(decode_min_tokens=1)) is None
+    mixed = create_common_attn_metadata(
+        BatchSpec(seq_lens=[104, 104, 4096], query_lens=[4, 4, 3000]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    assert build_decode_shardq_split(mixed, _decode_config(decode_min_tokens=1)) is None
+
+
+def test_build_combined_shardq_split_extends_prefill_split(monkeypatch):
+    """A mixed step shards its decode prefix contiguously while prefill tokens
+    keep the prefill split's zigzag ownership (shifted past the decodes)."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=0)
+    )
+    cat = create_common_attn_metadata(
+        BatchSpec(
+            seq_lens=[304, 304, 6000, 14000],
+            query_lens=[4, 4, 3000, 7000],
+        ),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    config = _decode_config(decode_min_tokens=1, min_tokens=1)
+    prefill_split = build_shardq_split(cat, config)
+    assert prefill_split is not None
+    assert prefill_split.num_decode_tokens == 8
+    combined = build_combined_shardq_split(cat, config, prefill_split)
+    assert combined.num_decode_tokens == 0
+    assert combined.decode_prefix == 8
+    assert not combined.decode_only
+    assert not combined.sequence_parallel
+    assert combined.num_tokens_per_rank.sum() == 10008
+    bounds = np.arange(5) * 8 // 4
+    off = 0
+    for rank in range(4):
+        n = int(prefill_split.num_tokens_per_rank[rank])
+        pre = prefill_split.token_ids[off : off + n] + 8
+        off += n
+        dec = np.arange(bounds[rank], bounds[rank + 1])
+        start = int(combined.num_tokens_per_rank[:rank].sum())
+        local = combined.token_ids[
+            start : start + combined.num_tokens_per_rank[rank]
+        ]
+        np.testing.assert_array_equal(local, np.concatenate((dec, pre)))
+        assert np.all(np.diff(local) > 0)
+    # A step without decode tokens keeps the prefill split as is.
+    prefill_only = create_common_attn_metadata(
+        BatchSpec(seq_lens=[6000, 14000], query_lens=[3000, 7000]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_shardq_split(prefill_only, config)
+    assert split is not None
+    assert build_combined_shardq_split(prefill_only, config, split) == split
+    # The sequence-parallel split already covers every token.
+    sp = sequence_parallel_split(100, 4)
+    assert build_combined_shardq_split(prefill_only, config, sp) is sp
+
+
+def test_decode_shardq_buffers_are_persistent():
+    """FULL-CG replays reuse the same storage for exchange metadata."""
+    device = torch.device("cpu")
+    ids = decode_token_ids(10, device)
+    assert torch.equal(ids, torch.arange(10))
+    again = decode_token_ids(8, device)
+    assert again.data_ptr() == ids.data_ptr()
+    larger = decode_token_ids(2048, device)
+    assert larger.numel() == 2048
+    assert decode_token_ids(10, device).data_ptr() == larger.data_ptr()
+    offsets = decode_rank_offsets([2, 3, 3], device)
+    assert decode_rank_offsets([2, 3, 3], device) is offsets
+    assert offsets.tolist() == [0, 2, 5, 8]
+    assert decode_rank_offsets([4, 4], device).tolist() == [0, 4, 8]
+
+
+def test_build_shardq_metadata_gathers_local_rows(monkeypatch):
+    """Decode-only and mixed splits select their top-k rows and request ids
+    by gather tensors instead of a contiguous slice."""
+    from dataclasses import dataclass
+
+    from vllm.model_executor.layers.attention import sparse_mla_attention
+
+    @dataclass
+    class FakeMetadata:
+        num_decodes: int = 2
+        num_decode_tokens: int = 8
+        req_id_per_token: torch.Tensor = None
+        topk_start: int = 0
+        topk_gather: torch.Tensor | None = None
+        token_gather: torch.Tensor | None = None
+
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
+    )
+    device = torch.device("cpu")
+    meta = FakeMetadata(
+        req_id_per_token=torch.arange(16, dtype=torch.int32).repeat_interleave(4)
+    )
+    split = ShardQSplit(
+        0,
+        np.arange(16, dtype=np.int64),
+        np.array([4, 4, 4, 4], dtype=np.int64),
+        decode_only=True,
+    )
+    shardq_meta = sparse_mla_attention.build_shardq_metadata(split, meta, device)
+    out = shardq_meta.attn_metadata
+    assert out.num_decodes == 0 and out.num_decode_tokens == 0
+    assert out.topk_start == 0
+    assert out.topk_gather.tolist() == [4, 5, 6, 7]
+    assert out.token_gather.tolist() == [4, 5, 6, 7]
+    assert out.req_id_per_token.numel() == 64
+    assert shardq_meta.token_ids.data_ptr() == decode_token_ids(16, device).data_ptr()
+
+    monkeypatch.setattr(
+        sparse_mla_attention,
+        "async_tensor_h2d",
+        lambda values, device=None: torch.as_tensor(values, device=device),
+    )
+    D = 4
+    combined_ids = np.array([0, 4, 1, 5, 2, 6, 3, 7], dtype=np.int64)
+    mixed = ShardQSplit(
+        0,
+        combined_ids,
+        np.array([2, 2, 2, 2], dtype=np.int64),
+        decode_prefix=D,
+    )
+    mixed_meta = sparse_mla_attention.build_shardq_metadata(
+        mixed, meta, torch.device("cpu")
+    )
+    mixed_out = mixed_meta.attn_metadata
+    assert mixed_out.topk_start == 0
+    assert mixed_out.token_gather.tolist() == [1, 5]
+    assert mixed_out.topk_gather.tolist() == [1, 4]
+    assert mixed_out.req_id_per_token.numel() == 64
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "decode_min", "world", "expected"),
+    [
+        (8, 16, 8, False),
+        (16, 16, 8, True),
+        (16, 17, 8, False),
+        (16, 16, 32, False),
+        (48, 16, 8, True),
+    ],
+)
+def test_decode_shardq_selection(monkeypatch, num_tokens, decode_min, world, expected):
+    """Decode token sharding is selected only above its threshold and when
+    every TP rank owns at least one token."""
+    monkeypatch.setattr(
+        shardq,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=world, rank_in_group=0),
+    )
+    query_lens = [4] * (num_tokens // 4)
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=[q + 100 for q in query_lens], query_lens=query_lens),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_decode_shardq_split(
+        metadata, _decode_config(decode_min_tokens=decode_min)
+    )
+    assert (split is not None) == expected
+    if expected:
+        assert split.decode_only
+        assert split.num_tokens_per_rank.min() > 0
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90),
+    reason="FP8 sparse decode layout test targets SM90",
+)
+@pytest.mark.parametrize("local_heads", [8, 16])
+@pytest.mark.parametrize("tokens", [16, 48, 192])
+def test_flashmla_token_sharded_decode_matches_head_padded(local_heads, tokens):
+    """Token-sharded decode (all 64 heads over T/TP tokens per rank) matches
+    head-sharded padded decode (64-head kernel with local heads padded) on
+    the same FP8 cache and sparse indices."""
+    from vllm.v1.attention.ops import flashmla as fm
+
+    ok, reason = fm.is_flashmla_sparse_supported()
+    if not ok:
+        pytest.skip(reason)
+
+    device = torch.device("cuda")
+    padded_heads, topk = 64, 128
+    world = padded_heads // local_heads
+    n_blocks, block_size = 8, 64
+    gen = torch.Generator(device=device)
+    gen.manual_seed(1234)
+
+    cache = torch.zeros(
+        (n_blocks, block_size, 1, 656), dtype=torch.uint8, device=device
+    )
+    cache[..., :512] = torch.randint(
+        0,
+        120,
+        (n_blocks, block_size, 1, 512),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen,
+    )
+    cache[..., 512:528].view(torch.float32)[...] = 0.01
+    cache[..., 528:] = torch.randint(
+        0,
+        64,
+        (n_blocks, block_size, 1, 128),
+        dtype=torch.uint8,
+        device=device,
+        generator=gen,
+    )
+
+    q_gen = torch.Generator(device=device).manual_seed(7)
+    q_full = (
+        torch.randn((tokens, padded_heads, 576), device=device, generator=q_gen)
+        * 0.2
+    ).bfloat16()
+    total = n_blocks * block_size
+    indices = torch.stack(
+        [
+            torch.randperm(
+                total,
+                device=device,
+                generator=torch.Generator(device=device).manual_seed(10 + i),
+            )[:topk]
+            for i in range(tokens)
+        ]
+    ).to(torch.int32).view(1, tokens, topk).contiguous()
+    block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+
+    def run(q: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        sched = fm.get_mla_metadata()[0]
+        out, _ = fm.flash_mla_with_kvcache(
+            q=q.unsqueeze(0),
+            k_cache=cache,
+            block_table=block_table,
+            cache_seqlens=None,
+            head_dim_v=512,
+            tile_scheduler_metadata=sched,
+            softmax_scale=576**-0.5,
+            is_fp8_kvcache=True,
+            indices=idx,
+        )
+        return out
+
+    # Head-sharded padded: each rank holds `local_heads` of the 64 heads.
+    padded_outs = []
+    for rank in range(world):
+        q_rank = torch.zeros(
+            (tokens, padded_heads, 576), dtype=torch.bfloat16, device=device
+        )
+        q_rank[:, :local_heads] = q_full[
+            :, rank * local_heads : (rank + 1) * local_heads
+        ]
+        padded_outs.append(run(q_rank, indices)[:, :, :local_heads, :])
+    reference = torch.cat(padded_outs, dim=2)[0]
+
+    # Token-sharded: each rank attends its contiguous token chunk with all
+    # 64 heads. This is the layout ShardQ gives decode steps.
+    bounds = [rank * tokens // world for rank in range(world + 1)]
+    sharded_outs = [
+        run(
+            q_full[bounds[rank] : bounds[rank + 1]].contiguous(),
+            indices[:, bounds[rank] : bounds[rank + 1], :].contiguous(),
+        )[0]
+        for rank in range(world)
+    ]
+    got = torch.cat(sharded_outs, dim=0)
+    assert got.shape == reference.shape
+    error = torch.linalg.vector_norm(got.float() - reference.float())
+    assert error < 1e-3 * torch.linalg.vector_norm(reference.float())
 
 
 def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):

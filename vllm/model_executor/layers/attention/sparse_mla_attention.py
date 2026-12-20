@@ -60,7 +60,11 @@ from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     ShardQSplit,
+    build_combined_shardq_split,
+    build_decode_shardq_split,
     build_shardq_split,
+    decode_rank_offsets,
+    decode_token_ids,
 )
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
@@ -288,6 +292,11 @@ class SparseMLACommonMetadata(MLACommonMetadata[MLACommonDecodeMetadata]):
     cp_kv_cache_interleave_size: int = 1
     # Index of the first query token's top-k in the top-k buffer.
     topk_start: int = 0
+    # Rows of the top-k buffer this metadata's tokens read, when they are not
+    # a contiguous range starting at `topk_start` (token-sharded decodes).
+    topk_gather: torch.Tensor | None = None
+    # Batch token ids of this metadata's tokens when all tokens are sharded.
+    token_gather: torch.Tensor | None = None
     # The KV cache holds every DCP rank's KV shard (a DCP ShardQ step's
     # gathered context), so the top-k converts without the DCP filter.
     kv_gathered: bool = False
@@ -305,15 +314,23 @@ def build_shardq_metadata(
     """This step's ShardQ, with `metadata` narrowed to this rank's tokens.
     Under DCP, those tokens attend the step's `gathered_context`."""
     num_decode_tokens = split.num_decode_tokens
+    if split.decode_only:
+        # FULL-CG-captured steps replay these tensors, so they live in
+        # persistent storage instead of per-step host-to-device copies.
+        token_ids = decode_token_ids(split.token_ids.shape[0], device)
+        rank_offsets = decode_rank_offsets(split.num_tokens_per_rank.tolist(), device)
+    else:
+        token_ids = async_tensor_h2d(split.token_ids, device=device)
+        rank_offsets = async_tensor_h2d(
+            np.r_[0, np.cumsum(split.num_tokens_per_rank)], device=device
+        )
     shardq = ShardQMetadata(
         num_decode_tokens=num_decode_tokens,
         num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
         sequence_parallel=split.sequence_parallel,
-        token_ids=async_tensor_h2d(split.token_ids, device=device),
+        token_ids=token_ids,
         local_token_ids_cpu=split.local_token_ids,
-        rank_offsets=async_tensor_h2d(
-            np.r_[0, np.cumsum(split.num_tokens_per_rank)], device=device
-        ),
+        rank_offsets=rank_offsets,
         gathered_context=gathered_context,
     )
     if gathered_context is not None:
@@ -325,22 +342,57 @@ def build_shardq_metadata(
             block_size=gathered_context.block_size,
             kv_gathered=True,
         )
-    # The indexer wrote these tokens' top-k compactly after the decodes.
-    shardq.attn_metadata = replace(
-        metadata,
-        num_decodes=0,
-        num_decode_tokens=0,
-        req_id_per_token=metadata.req_id_per_token[
-            shardq.local_token_ids + num_decode_tokens
-        ],
-        topk_start=num_decode_tokens,
-    )
+    local = split.local_token_ids
+    if split.decode_only:
+        # A decode-only step's indexer ran on all tokens; its top-k and the
+        # per-token request ids are gathered inside the graph.
+        local_ids = shardq.local_token_ids
+        shardq.attn_metadata = replace(
+            metadata,
+            num_decodes=0,
+            num_decode_tokens=0,
+            topk_start=0,
+            topk_gather=local_ids,
+            token_gather=local_ids,
+        )
+    elif split.decode_prefix > 0:
+        # Mixed step: decode tokens keep their top-k at rows 0..D-1; the
+        # prefill tokens' top-k live compactly after them, in this rank's
+        # ascending local prefill order.
+        D = split.decode_prefix
+        decode_ids = local[local < D]
+        n_prefill = local.shape[0] - decode_ids.shape[0]
+        topk_rows = np.concatenate(
+            (decode_ids, D + np.arange(n_prefill, dtype=np.int64))
+        )
+        shardq.attn_metadata = replace(
+            metadata,
+            num_decodes=0,
+            num_decode_tokens=0,
+            topk_start=0,
+            topk_gather=async_tensor_h2d(topk_rows, device=device),
+            token_gather=async_tensor_h2d(local, device=device),
+        )
+    else:
+        # The indexer wrote these tokens' top-k compactly after the decodes.
+        shardq.attn_metadata = replace(
+            metadata,
+            num_decodes=0,
+            num_decode_tokens=0,
+            req_id_per_token=metadata.req_id_per_token[
+                shardq.local_token_ids + num_decode_tokens
+            ],
+            topk_start=num_decode_tokens,
+        )
     return shardq
 
 
 class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
     metadata_cls: type[T]
     require_uniform_decodes: ClassVar[bool] = False
+    # Whether this backend's forward_mqa consumes `topk_gather`/`token_gather`
+    # to run decode tokens token-sharded.
+    decode_shardq_supported: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -595,13 +647,30 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
                 )
                 decode_max_query_len = int(decode_query_lens_cpu.max().item())
 
-        shardq_split = (
-            build_shardq_split(
+        shardq_split = None
+        if self.use_shardq:
+            prefill_split = build_shardq_split(
                 common_attn_metadata, self.vllm_config, self.use_sp_shardq
             )
-            if self.use_shardq
-            else None
-        )
+            # Decode tokens are token-sharded only on backends that gather
+            # their per-token metadata, outside DCP and HiSparse.
+            decode_shardq = (
+                self.decode_shardq_supported
+                and self.dcp_world_size == 1
+                and self.vllm_config.attention_config.hisparse_config is None
+            )
+            if prefill_split is not None:
+                shardq_split = (
+                    build_combined_shardq_split(
+                        common_attn_metadata, self.vllm_config, prefill_split
+                    )
+                    if decode_shardq
+                    else prefill_split
+                )
+            elif decode_shardq:
+                shardq_split = build_decode_shardq_split(
+                    common_attn_metadata, self.vllm_config
+                )
         gathered_context = None
         if self.dcp_shardq is not None and shardq_split is not None:
             # Under DCP, a step whose prefill requests do not fit the gathered

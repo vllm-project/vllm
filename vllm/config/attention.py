@@ -166,10 +166,13 @@ class AttentionConfig:
     sparse with an FP8 DeepSeek KV cache, without PCP.
     Under DCP (on FlashInfer and SM100, with
     the DCP group equal to the TP group), each rank attends a gathered copy of
-    its tokens' context instead of the DCP-local cache. A mixed step's decode
-    tokens stay sharded by head in the default mode (on the DCP path under
-    DCP). On ROCm, models that opt in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3
-    DSA, Mistral Large 4) shard on `ROCM_AITER_MLA_SPARSE` with an
+    its tokens' context instead of the DCP-local cache. In the default mode a
+    mixed step's decode tokens stay sharded by head (on the DCP path under
+    DCP), except on FlashMLA sparse with an FP8 DeepSeek KV cache where decode
+    tokens are sharded by token as well (pure-decode steps from
+    `sparse_mla_shard_q_decode_min_tokens` tokens up). On ROCm, models that opt
+    in (HY4, DeepSeek-V3.2 and GLM-5, Kimi-K3 DSA, Mistral Large 4) shard on
+    `ROCM_AITER_MLA_SPARSE` with an
     `fp8_ds_mla` KV cache or `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1` (both
     gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
     DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
@@ -193,6 +196,11 @@ class AttentionConfig:
     """Minimum number of tokens after a step's decodes (requests of at most
     `max_decode_query_len` tokens) for `sparse_mla_shard_q` to apply. Below
     it the all-to-all exchanges can cost more than they save."""
+
+    sparse_mla_shard_q_decode_min_tokens: int = Field(default=16, ge=1)
+    """Minimum number of tokens in a pure-decode step for `sparse_mla_shard_q`
+    to shard it by token on FlashMLA sparse with an FP8 DeepSeek KV cache.
+    Below it the all-to-all exchanges can cost more than they save."""
 
     sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
     """Threshold the mean context length of a step's tokens after its decodes
