@@ -277,21 +277,10 @@ class LlavaOnevision2_5ProcessingInfo(LlavaOnevision2ProcessingInfo):
         # Let the registered sampler choose a frame count by duration.
         return {"num_frames": -1}
 
-    def get_num_frames_with_most_features(
-        self,
-        seq_len: int,
-        num_videos: int,
-        max_frames_per_video: int = _MAX_FRAMES_PER_VIDEO,
-    ) -> int:
-        _, tokens_per_frame = self.video_profile
-        frames = seq_len // (tokens_per_frame * max(num_videos, 1))
-        return max(1, min(frames, max_frames_per_video))
-
     def get_max_video_tokens(self, seq_len, mm_counts):
+        # Smaller frames can use the space left over by whole profile frames.
         _, tokens_per_frame = self.video_profile
-        return tokens_per_frame * self.get_num_frames_with_most_features(
-            seq_len, mm_counts.get("video", 0)
-        )
+        return min(seq_len, _MAX_FRAMES_PER_VIDEO * tokens_per_frame)
 
     def get_image_size_with_most_features(self):
         image = self.get_image_processor()
@@ -363,6 +352,46 @@ class LlavaOnevision2_5ProcessingInfo(LlavaOnevision2ProcessingInfo):
         size = max(chain((image_size,), candidates), key=frame_tokens)
         return size, frame_tokens(size)[0]
 
+    def get_dummy_video_profile(
+        self, overrides: VideoDummyOptions | None
+    ) -> tuple[ImageSize, int]:
+        if not overrides or not (side := overrides.width or overrides.height):
+            return self.video_profile
+
+        other = min(self.max_video_pixels // side, _MAX_ASPECT_RATIO * side)
+        width = overrides.width or other
+        height = overrides.height or other
+
+        def valid_ratio(w: int, h: int) -> bool:
+            return max(w, h) <= _MAX_ASPECT_RATIO * min(w, h)
+
+        if width * height <= self.max_video_pixels and valid_ratio(width, height):
+            processor, video_resize = self._get_processor_and_video_resize()
+            h, w = _get_video_frame_size(
+                height,
+                width,
+                processor.video_processor,
+                video_resize,
+                self.ctx.get_merged_mm_kwargs({}),
+            )
+            # Video alignment can push a narrow frame past the image resize limit.
+            if valid_ratio(w, h):
+                tokens = self.get_num_image_tokens(
+                    image_width=w,
+                    image_height=h,
+                    image_processor=processor.image_processor,
+                )
+                return ImageSize(width=width, height=height), tokens
+
+        profile, tokens = self.video_profile
+        logger.warning_once(
+            "Video dimensions %dx%d exceed the profiling limits. Using %dx%d instead.",
+            width,
+            height,
+            *profile,
+        )
+        return profile, tokens
+
 
 class LlavaOnevision2_5DummyInputsBuilder(
     BaseDummyInputsBuilder[LlavaOnevision2_5ProcessingInfo]
@@ -384,34 +413,19 @@ class LlavaOnevision2_5DummyInputsBuilder(
         if count := mm_counts.get("video", 0):
             data["video"] = self._get_dummy_video_items(
                 num_videos=count,
-                num_frames=self.info.get_num_frames_with_most_features(seq_len, count),
+                seq_len=seq_len,
                 overrides=mm_options.get("video"),
             )
         return data
 
     def _get_dummy_video_items(
-        self, *, num_videos: int, num_frames: int, overrides: VideoDummyOptions | None
+        self, *, num_videos: int, seq_len: int, overrides: VideoDummyOptions | None
     ):
-        profile, _ = self.info.video_profile
-        width, height = profile
-        if overrides:
-            width = overrides.width or width
-            height = overrides.height or height
-            short_side, long_side = sorted((width, height))
-            if (
-                width * height > self.info.max_video_pixels
-                or long_side > _MAX_ASPECT_RATIO * short_side
-            ):
-                logger.warning_once(
-                    "Video dimensions %dx%d exceed the profiling limits. "
-                    "Using %dx%d instead.",
-                    width,
-                    height,
-                    *profile,
-                )
-                width, height = profile
-            if overrides.num_frames is not None:
-                num_frames = min(num_frames, overrides.num_frames)
+        (width, height), tokens_per_frame = self.info.get_dummy_video_profile(overrides)
+        frames = seq_len // (tokens_per_frame * num_videos)
+        num_frames = max(1, min(frames, _MAX_FRAMES_PER_VIDEO))
+        if overrides and overrides.num_frames:
+            num_frames = min(num_frames, overrides.num_frames)
         videos = self._get_dummy_videos(
             width=width, height=height, num_frames=1, num_videos=num_videos
         )

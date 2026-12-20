@@ -395,25 +395,29 @@ def test_video_profiling_matches_encoded_token_budget(
     output = processor.get_dummy_mm_inputs(counts)
     count = output["prompt_token_ids"].count(ctx.model_config.hf_config.image_token_id)
     assert isinstance(processor.info, LlavaOnevision2_5ProcessingInfo)
-    assert count == processor.info.get_max_video_tokens(seq_len, counts)
+    assert processor.info.get_max_video_tokens(seq_len, counts) == seq_len
     assert count == expected_tokens
 
 
-def test_profiling_respects_media_dimensions():
+@pytest.mark.parametrize(("seq_len", "frames"), [(16384, 8), (2048, 14)])
+def test_profiling_respects_media_dimensions(seq_len, frames):
     model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
     ctx = build_model_context(
         model.default,
         limit_mm_per_prompt={
             "image": {"count": 1, "width": 336, "height": 336},
-            "video": {"count": 1, "width": 640, "height": 480, "num_frames": 8},
+            "video": {"count": 1, "width": 640, "height": 480, "num_frames": frames},
         },
-        model_config_kwargs={"max_model_len": 16384},
+        model_config_kwargs={"max_model_len": seq_len},
     )
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     output = processor.get_dummy_mm_inputs({"image": 1, "video": 1})
     placeholders = output["mm_placeholders"]
     assert placeholders["image"][0].get_num_embeds() == 7 * 7
-    assert placeholders["video"][0].get_num_embeds() == 8 * 10 * 13
+    tokens = placeholders["video"][0].get_num_embeds()
+    assert tokens == frames * 10 * 13
+    assert isinstance(processor.info, LlavaOnevision2_5ProcessingInfo)
+    assert tokens <= processor.info.get_max_video_tokens(seq_len, {"video": 1})
 
 
 def test_video_profiling_caps_oversized_dimensions():
