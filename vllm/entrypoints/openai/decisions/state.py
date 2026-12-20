@@ -12,6 +12,7 @@ from .strategies import (
     ReadContext,
     ReadStrategy,
     has_knowline_marker,
+    has_nimble_marker,
     select_read_strategy,
 )
 
@@ -30,7 +31,8 @@ def init_decisions_state(
         strategy_cls = select_read_strategy(model_config, supported_tasks)
     except ValueError as e:
         # An explicit opt-in warrants a startup warning.
-        log = logger.warning if has_knowline_marker(model_config) else logger.debug
+        explicit = has_knowline_marker(model_config) or has_nimble_marker(model_config)
+        log = logger.warning if explicit else logger.debug
         log("Decisions endpoints disabled: %s", e)
         return None
     try:
