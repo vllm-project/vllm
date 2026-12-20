@@ -414,6 +414,39 @@ pub fn to_sequence_output(
     })
 }
 
+pub(super) fn request_error_to_status(error: &RequestError) -> Status {
+    let code = if error.is_validation_error() {
+        tonic::Code::InvalidArgument
+    } else if error.retryable {
+        tonic::Code::Unavailable
+    } else {
+        tonic::Code::Internal
+    };
+
+    let message = if code == tonic::Code::Internal {
+        "engine failed during generation"
+    } else {
+        error.message.as_str()
+    };
+
+    if error.code == RequestError::CACHE_LOAD_FAILED && !error.reasons.is_empty() {
+        Status::with_error_details(
+            code,
+            message,
+            ErrorDetails::with_error_info(
+                "CACHE_LOAD_FAILED",
+                "vllm.ai",
+                [(
+                    "reasons".into(),
+                    serde_json::to_string(&error.reasons).unwrap(),
+                )],
+            ),
+        )
+    } else {
+        Status::new(code, message)
+    }
+}
+
 fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
     use pb::finish_info::{FinishReason as PbFinishReason, StopReason as PbStopReason};
 
@@ -421,41 +454,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         FinishReason::Stop(_) => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
-        FinishReason::Error(Some(error)) => {
-            let code = if error.is_validation_error() {
-                tonic::Code::InvalidArgument
-            } else if error.retryable {
-                tonic::Code::Unavailable
-            } else {
-                tonic::Code::Internal
-            };
-
-            let message = if code == tonic::Code::Internal {
-                "engine failed during generation"
-            } else {
-                error.message.as_str()
-            };
-
-            let status =
-                if error.code == RequestError::CACHE_LOAD_FAILED && !error.reasons.is_empty() {
-                    Status::with_error_details(
-                        code,
-                        message,
-                        ErrorDetails::with_error_info(
-                            "CACHE_LOAD_FAILED",
-                            "vllm.ai",
-                            [(
-                                "reasons".into(),
-                                serde_json::to_string(&error.reasons).unwrap(),
-                            )],
-                        ),
-                    )
-                } else {
-                    Status::new(code, message)
-                };
-
-            return Err(status);
-        }
+        FinishReason::Error(Some(error)) => return Err(request_error_to_status(error)),
         FinishReason::Error(None) => {
             return Err(Status::internal("engine failed during generation"));
         }

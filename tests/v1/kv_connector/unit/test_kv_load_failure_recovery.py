@@ -85,7 +85,7 @@ def test_failed_receive_completion_honors_failure_policy(policy):
     if policy == "fail":
         (terminal,) = outputs[request.client_index].outputs
         assert terminal.error is not None
-        assert terminal.error.reasons == ["KV_LOAD_FAILED"]
+        assert terminal.error.reasons == ("KV_LOAD_FAILED",)
         assert terminal.error.retryable
         assert request.status == RequestStatus.FINISHED_ERROR
         assert request.request_id not in scheduler.requests

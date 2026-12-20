@@ -113,7 +113,7 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
-    reasons: list[str] = field(default_factory=list)
+    reasons: tuple[str, ...] = ()
 
 
 class EngineCoreOutput(
@@ -303,7 +303,7 @@ outputs = EngineCoreOutputs(
                 "cache_load_failed",
                 "Cache dependencies unavailable.",
                 True,
-                ["EC_LOAD_FAILED", "KV_LOAD_FAILED"],
+                ("EC_LOAD_FAILED", "KV_LOAD_FAILED"),
             ),
             watermarking=True,
             aux_objects=[("job/@none/ab", 0, 16)],

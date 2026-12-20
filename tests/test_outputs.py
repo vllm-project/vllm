@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import msgspec
 import pytest
 import torch
 
@@ -113,6 +114,18 @@ def test_request_output_add_preserves_terminal_spec_decode_metrics():
     assert output.finish_reason == "length"
     assert accumulated.finished
     assert output.spec_decode_metrics is spec_decode_metrics
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RequestError("engine_paused", "paused", retryable=True),
+        RequestError.from_cache_errors({"EC_LOAD_FAILED", "KV_LOAD_FAILED"}),
+    ],
+)
+def test_request_error_remains_hashable_after_msgpack_roundtrip(error: RequestError):
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(error), type=RequestError)
+    assert decoded in {error}
 
 
 @pytest.mark.parametrize(

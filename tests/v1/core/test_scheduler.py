@@ -5752,7 +5752,7 @@ def test_grammar_compile_error_takes_precedence_over_cache_failure():
         code="cache_load_failed",
         message="Cache dependency failed: EC_LOAD_FAILED",
         retryable=True,
-        reasons=["EC_LOAD_FAILED"],
+        reasons=("EC_LOAD_FAILED",),
     )
 
 
@@ -6354,7 +6354,7 @@ def test_ec_connector_cache_miss_fails_metadata_only_item(use_kv_connector):
     assert error.request_id == request.request_id
     assert error.finish_reason == FinishReason.ERROR
     assert error.error is not None
-    assert error.error.reasons == ["ENCODER_INPUT_UNAVAILABLE"]
+    assert error.error.reasons == ("ENCODER_INPUT_UNAVAILABLE",)
     assert error.error.retryable
     assert request.request_id not in scheduler.requests
 
@@ -8398,9 +8398,9 @@ def test_cache_load_failures_report_all_reasons(kv_failure, ec_failure, cause_mi
     assert output.error is not None
     assert output.error.retryable == (not cause_mismatch)
     assert output.error.reasons == (
-        (["EC_LOAD_FAILED"] if ec_failure else [])
-        + (["ENCODER_CACHE_SIZE_MISMATCH"] if cause_mismatch else [])
-        + (["KV_LOAD_FAILED"] if kv_failure else [])
+        (("EC_LOAD_FAILED",) if ec_failure else ())
+        + (("ENCODER_CACHE_SIZE_MISMATCH",) if cause_mismatch else ())
+        + (("KV_LOAD_FAILED",) if kv_failure else ())
     )
     assert request.request_id not in scheduler.requests
 
@@ -8487,7 +8487,7 @@ def test_encoder_cache_rejects_mismatched_embed_count(caplog_vllm):
     assert output.request_id == mismatched.request_id
     assert output.finish_reason == FinishReason.ERROR
     assert output.error is not None
-    assert output.error.reasons == ["ENCODER_CACHE_SIZE_MISMATCH"]
+    assert output.error.reasons == ("ENCODER_CACHE_SIZE_MISMATCH",)
     assert not output.error.retryable
 
     healthy = create_requests(num_requests=1, req_ids=["healthy"], num_tokens=6)[0]

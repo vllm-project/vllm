@@ -390,6 +390,9 @@ async fn generate_stream_responses(
 }
 
 pub(super) fn text_error_to_status(error: vllm_text::Error) -> Status {
+    if let vllm_text::Error::Llm(vllm_llm::Error::RemoteCache { error, .. }) = &error {
+        return convert::request_error_to_status(error);
+    }
     kind_to_status(error.kind(), error.to_report_string())
 }
 

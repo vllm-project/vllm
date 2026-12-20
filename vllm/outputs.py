@@ -3,7 +3,7 @@
 
 from collections.abc import MutableSequence
 from collections.abc import Sequence as GenericSequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Generic
 
@@ -45,11 +45,11 @@ class RequestError:
     code: str
     message: str
     retryable: bool = False
-    reasons: list[str] = field(default_factory=list)
+    reasons: tuple[str, ...] = ()
 
     @classmethod
     def from_cache_errors(cls, reasons: set[str]) -> "RequestError":
-        ordered = sorted(reasons)
+        ordered = tuple(sorted(reasons))
         return cls(
             code=CACHE_LOAD_FAILED,
             message="Cache dependency failed: " + ", ".join(ordered),

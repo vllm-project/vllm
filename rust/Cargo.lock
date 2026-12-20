@@ -5620,6 +5620,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-health",
+ "tonic-types",
  "tracing",
  "uuid",
  "vllm-engine-core-client",

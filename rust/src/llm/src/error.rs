@@ -73,6 +73,12 @@ pub enum Error {
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },
+    /// A remote cache failure retains the worker's details for gRPC callers.
+    #[error("remote error: {message}")]
+    RemoteCache {
+        message: String,
+        error: Box<RequestError>,
+    },
     /// A remote implementation failed the request.
     #[error("remote error: {message}")]
     Remote { message: String },

@@ -49,8 +49,8 @@ use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue,
 };
 use vllm_engine_core_client::protocol::output::{
-    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, StopReason,
-    UtilityCallOutput,
+    EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs, RequestBatchOutputs, RequestError,
+    StopReason, UtilityCallOutput,
 };
 use vllm_engine_core_client::protocol::request::{BlockHash, EngineCoreRequest};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
@@ -1055,11 +1055,35 @@ async fn engine_error_finish_returns_internal_for_unary_and_streaming() {
     }
 }
 
+fn fail_request(
+    error: RequestError,
+) -> impl for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> {
+    move |dealer, push| {
+        boxed_test_future(async move {
+            let request = decode_add_request(&recv_engine_message(dealer).await);
+            let mut output = request_output(
+                &request.request_id,
+                vec![],
+                Some(EngineCoreFinishReason::Error),
+            );
+            output.error = Some(Box::new(error));
+            send_outputs(
+                push,
+                RequestBatchOutputs {
+                    outputs: vec![output],
+                    ..Default::default()
+                }
+                .into(),
+            )
+            .await;
+        })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn cache_error_details_reach_unary_and_streaming_clients() {
     use prost::Message as _;
-    use vllm_engine_core_client::protocol::output::RequestError;
 
     // Each case lists the cache failure reasons, whether the engine marks the
     // error as retryable, and the expected gRPC status.
@@ -1077,7 +1101,7 @@ async fn cache_error_details_reach_unary_and_streaming_clients() {
     ];
 
     for (reasons, retryable, expected_status) in cases {
-        for streaming in [false, true] {
+        for (streaming, remote) in [(false, false), (true, false), (false, true), (true, true)] {
             let error = RequestError {
                 code: RequestError::CACHE_LOAD_FAILED.into(),
                 message: "Engine request failed.".into(),
@@ -1089,26 +1113,7 @@ async fn cache_error_details_reach_unary_and_streaming_clients() {
                 default_ready_response(),
                 Arc::new(FakeTextBackend::default()),
                 None,
-                move |dealer, push| {
-                    boxed_test_future(async move {
-                        let request = decode_add_request(&recv_engine_message(dealer).await);
-                        let mut output = request_output(
-                            &request.request_id,
-                            vec![],
-                            Some(EngineCoreFinishReason::Error),
-                        );
-                        output.error = Some(Box::new(error));
-                        send_outputs(
-                            push,
-                            RequestBatchOutputs {
-                                outputs: vec![output],
-                                ..Default::default()
-                            }
-                            .into(),
-                        )
-                        .await;
-                    })
-                },
+                fail_request(error),
             )
             .await;
             let (channel, server_task) = start_grpc_test_server(
@@ -1118,6 +1123,28 @@ async fn cache_error_details_reach_unary_and_streaming_clients() {
                 tokio_util::sync::CancellationToken::new(),
             )
             .await;
+            let (channel, _relay) = if remote {
+                let llm = vllm_remote_llm::GrpcLlm::new(
+                    channel,
+                    std::num::NonZeroU32::new(1024).unwrap(),
+                );
+                let health = EngineHealth::subscribe(&llm);
+                let chat = ChatLlm::from_shared_backend(llm, Arc::new(FakeTextBackend::default()));
+                let state = Arc::new(AppState::new(vec!["test-model".into()], chat));
+                let (channel, task) = start_grpc_test_server(
+                    InferenceServer::new(InferenceServiceImpl::new(state)),
+                    None,
+                    health,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await;
+                (
+                    channel,
+                    Some(tokio_util::task::AbortOnDropHandle::new(task)),
+                )
+            } else {
+                (channel, None)
+            };
             let mut client = InferenceClient::new(channel);
             let request = pb::GenerateRequest {
                 prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
@@ -1132,6 +1159,10 @@ async fn cache_error_details_reach_unary_and_streaming_clients() {
                 client.generate(request).await.expect_err("error must fail the RPC")
             };
             assert_eq!(status.code(), expected_status);
+            assert!(
+                !status.details().is_empty(),
+                "missing cache details, remote={remote}"
+            );
             let details = tonic_types::pb::Status::decode(status.details()).unwrap();
             assert_eq!(details.code, status.code() as i32);
             assert_eq!(details.message, status.message());

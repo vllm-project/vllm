@@ -362,7 +362,12 @@ impl RequestMetricsTracker {
     pub(crate) fn record_finished(&self, received_at: f64, finish_reason: &FinishReason) {
         // Cache loads can fail before the first token. Only skip pre-execution rejections.
         if let FinishReason::Error(Some(error)) = finish_reason
-            && (error.code == RequestError::ENGINE_PAUSED || error.is_validation_error())
+            && matches!(
+                error.code.as_str(),
+                RequestError::ENGINE_PAUSED
+                    | RequestError::ENGINE_SHUTTING_DOWN
+                    | RequestError::VALIDATION_ERROR
+            )
         {
             return;
         }
@@ -604,6 +609,7 @@ mod tests {
         let cache_failure = RequestError::CACHE_LOAD_FAILED;
         for (code, retryable, reason, expected) in [
             (RequestError::ENGINE_PAUSED, true, None, 0),
+            ("engine_shutting_down", true, None, 0),
             (RequestError::VALIDATION_ERROR, false, None, 0),
             (cache_failure, true, Some("KV_LOAD_FAILED"), 1),
             (cache_failure, false, Some("ENCODER_CACHE_SIZE_MISMATCH"), 1),

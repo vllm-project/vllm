@@ -13,6 +13,7 @@ import torch
 
 from vllm.lora.request import LoRARequest
 from vllm.outputs import (
+    CACHE_LOAD_FAILED,
     STREAM_FINISHED,
     CompletionOutput,
     PoolingOutput,
@@ -805,14 +806,24 @@ class OutputProcessor:
                 continue
 
             error = engine_core_output.error
-            if error is not None and req_state.queue is not None:
+            # A cache failure finishes a generation sample. Keep it on the
+            # normal output path for prefill accounting and parallel sampling.
+            if (
+                error is not None
+                and req_state.queue is not None
+                and (error.code != CACHE_LOAD_FAILED or req_state.detokenizer is None)
+            ):
                 req_state.queue.put(error.to_exception())
                 self._finish_request(req_state)
                 if req_state.streaming_input:
                     # Input chunks sent since may re-create the session.
                     reqs_to_abort.append(req_id)
                 # Only skip stats and tracing for pre-execution rejections.
-                if error.code not in ("engine_paused", "validation_error"):
+                if error.code not in (
+                    "engine_paused",
+                    "engine_shutting_down",
+                    "validation_error",
+                ):
                     self._update_stats_from_output(
                         req_state,
                         engine_core_output,

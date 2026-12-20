@@ -4,6 +4,7 @@
 import gc
 import math
 import time
+from copy import copy
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -1852,8 +1853,17 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert req_state.prompt_token_ids[-2:] == [7, 8]
 
 
-@pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
-def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
+@pytest.mark.parametrize(
+    "finish_reason,error",
+    [
+        (FinishReason.ABORT, None),
+        (FinishReason.ERROR, None),
+        (FinishReason.ERROR, RequestError.from_cache_errors({"KV_LOAD_FAILED"})),
+    ],
+)
+def test_streaming_input_abort_error_is_terminal(
+    finish_reason: FinishReason, error: RequestError | None
+):
     """ABORT/ERROR is terminal, not a chunk boundary: finished stays True,
     the state is freed, and an abort is routed back to the engine core."""
     processor = OutputProcessor(None, collect_stats=False)
@@ -1865,6 +1875,7 @@ def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
                 request_id="stream-req",
                 new_token_ids=[],
                 finish_reason=finish_reason,
+                error=error,
             )
         ]
     )
@@ -1927,6 +1938,12 @@ def test_abort_requests(runner: str, abort_by: str, dummy_test_vectors):
             RetryableRequestError,
         ),
         (
+            RequestError(
+                code="engine_shutting_down", message="shutting down", retryable=True
+            ),
+            RetryableRequestError,
+        ),
+        (
             RequestError(code="validation_error", message="incompatible backend"),
             VLLMValidationError,
         ),
@@ -1972,10 +1989,63 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
         queue.get_nowait()
 
 
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_cache_failure_preserves_parallel_samples(failure_first: bool):
+    processor = OutputProcessor(None, collect_stats=True)
+    request = EngineCoreRequest(
+        request_id="parent",
+        external_req_id="external",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            n=2,
+            detokenize=False,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+            extra_args={
+                "kv_transfer_params": {
+                    "do_remote_prefill": True,
+                    "remote_prefill_cached_tokens": 2,
+                }
+            },
+        ),
+        pooling_params=None,
+        mm_features=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    parent = ParentRequest(request)
+    queue = RequestOutputCollector(RequestOutputKind.FINAL_ONLY, request.request_id)
+    children = []
+    for i in range(2):
+        child = copy(request)
+        child.request_id, child.sampling_params = parent.get_child_info(i)
+        processor.add_request(child, None, parent, i, queue)
+        children.append(child.request_id)
+
+    failure = EngineCoreOutput(
+        children[1],
+        [],
+        finish_reason=FinishReason.ERROR,
+        error=RequestError.from_cache_errors({"KV_LOAD_FAILED"}),
+    )
+    success = EngineCoreOutput(children[0], [4], finish_reason=FinishReason.STOP)
+    stats = IterationStats()
+    outputs = [failure, success] if failure_first else [success, failure]
+    for output in outputs:
+        processor.process_outputs([output], 1.0, stats)
+
+    result = queue.get_nowait()
+    assert isinstance(result, RequestOutput) and result.finished
+    assert [sample.finish_reason for sample in result.outputs] == ["stop", "error"]
+    assert [r.num_cached_tokens for r in stats.finished_requests] == [2, 2]
+    assert processor.get_num_unfinished_requests() == 0
+
+
 @pytest.mark.parametrize(
     "error,exception_type",
     [
-        (RequestError.from_cache_errors({"KV_LOAD_FAILED"}), RetryableRequestError),
+        (RequestError.from_cache_errors({"KV_LOAD_FAILED"}), None),
         (
             RequestError(code="execution_error", message="execution failed"),
             GenerationError,
@@ -1985,7 +2055,7 @@ def test_request_rejected_by_engine(runner: str, error, exception_type):
 )
 @pytest.mark.skip_global_cleanup
 def test_execution_failure_finishes_running_lora_request(
-    error: RequestError, exception_type: type[GenerationError]
+    error: RequestError, exception_type: type[GenerationError] | None
 ):
     processor = OutputProcessor(tokenizer=None, collect_stats=True)
     request = EngineCoreRequest(
@@ -2026,8 +2096,14 @@ def test_execution_failure_finishes_running_lora_request(
     iteration_stats = IterationStats()
     processor.process_outputs([failure], 4.0, iteration_stats)
 
-    with pytest.raises(exception_type, match=error.message):
-        queue.get_nowait()
+    if exception_type is None:
+        result = queue.get_nowait()
+        assert isinstance(result, RequestOutput) and result.finished
+        assert result.outputs[0].finish_reason == "error"
+        assert result.outputs[0].token_ids == [3]
+    else:
+        with pytest.raises(exception_type, match=error.message):
+            queue.get_nowait()
     assert not processor.has_request(request.request_id)
     assert len(iteration_stats.finished_requests) == 1
     finished = iteration_stats.finished_requests[0]

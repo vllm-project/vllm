@@ -184,6 +184,7 @@ impl Error {
                 | LlmError::EngineRequestFailed { .. }
                 | LlmError::InvalidPoolingOutput { .. }
                 | LlmError::AuxOutputRows(_)
+                | LlmError::RemoteCache { .. }
                 | LlmError::Remote { .. } => ErrorKind::Internal,
             },
             Self::EngineCore(error) => engine_core_error_kind(error),

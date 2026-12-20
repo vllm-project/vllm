@@ -51,7 +51,7 @@ pub enum EngineCoreFinishReason {
     Length = 1,
     /// The request was aborted by the client.
     Abort = 2,
-    /// A retryable request-level internal error occurred.
+    /// The request failed. When present, `RequestError.retryable` indicates whether to retry.
     Error = 3,
     /// A repetitive token pattern was detected.
     Repetition = 4,
@@ -198,6 +198,7 @@ impl RequestError {
     pub const VALIDATION_ERROR: &str = "validation_error";
 
     pub const ENGINE_PAUSED: &str = "engine_paused";
+    pub const ENGINE_SHUTTING_DOWN: &str = "engine_shutting_down";
     pub const CACHE_LOAD_FAILED: &str = "cache_load_failed";
 
     /// Whether the request itself is invalid, so frontends report a client
