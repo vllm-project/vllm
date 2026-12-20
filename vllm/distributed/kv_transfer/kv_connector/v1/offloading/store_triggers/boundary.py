@@ -76,14 +76,11 @@ def resolve_cached_decode_states(
     boundary = round_down(num_offloadable, config.scheduler_block_size)
     if boundary <= request.num_prompt_tokens:
         return []
-    group_ids = []
-    for group, state in zip(config.kv_group_configs, req_status.group_states):
-        if not group.requires_cow_source:
-            continue
-        required_chunks = boundary // group.tokens_per_chunk
-        if req_status.storable_chunks(group, state, boundary) < required_chunks:
-            return []
-        group_ids.append(group.group_idx)
+    group_ids = [
+        group.group_idx
+        for group in config.kv_group_configs
+        if group.requires_cow_source
+    ]
     block_hash = request.block_hashes[boundary // config.tokens_per_hash - 1]
     blocks = block_pool.get_cached_block(block_hash, group_ids)
     if not blocks or any(block_pool.is_block_unmaterialized(b) for b in blocks):

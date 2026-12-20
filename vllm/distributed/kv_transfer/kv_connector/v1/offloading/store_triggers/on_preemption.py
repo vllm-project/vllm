@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreTriggerHandler,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
     resolve_cached_decode_states,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
@@ -155,14 +156,13 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             if not states:
                 return
             num_offloadable = states[0][2]
-            sources = {group_idx: block_id for group_idx, block_id, _ in states}
-            for group_config, group_state in zip(
-                self._config.kv_group_configs, req_status.group_states
-            ):
-                block_id = sources.get(group_config.group_idx)
-                if block_id is not None:
-                    block_idx = num_offloadable // group_config.tokens_per_block - 1
-                    group_state.block_ids[block_idx] = block_id
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                {req_id: states},
+                {req_id: req_status},
+                sink,
+            )
 
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
@@ -172,6 +172,8 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         for group_idx, (group_config, group_state) in enumerate(
             zip(self._config.kv_group_configs, req_status.group_states)
         ):
+            if group_config.requires_cow_source:
+                continue
             num_chunks = req_status.storable_chunks(
                 group_config, group_state, num_offloadable
             )

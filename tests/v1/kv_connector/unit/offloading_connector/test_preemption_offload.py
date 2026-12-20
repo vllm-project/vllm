@@ -514,8 +514,9 @@ def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, lim
     held = pool.get_new_blocks(pool.get_num_free_blocks())
     blocks = (*((0, i) for i in range(6)), (1, 5)) if limit is None else ()
     runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=blocks)
-    assert manager.seen_store_triggers == (
-        [StoreTrigger.ON_PREEMPTION] if blocks else []
+    # The recurrent state and the attention KV are offered separately.
+    assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION] * (
+        2 if blocks else 0
     )
 
     pool.free_blocks(held)
