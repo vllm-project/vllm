@@ -782,8 +782,9 @@ ENV LD_LIBRARY_PATH="${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}"
 # redistributing NVIDIA's proprietary cuda-checkpoint binary. The helper uses
 # checkpoint APIs (CUcheckpointGpuPair) that first appear in the CUDA 13
 # headers, so CUDA 12.x images skip the snapshot runtime.
-COPY tools/install_snapshot_runtime.sh /usr/local/bin/install_snapshot_runtime.sh
-RUN if [ "${TARGETPLATFORM}" = "linux/amd64" ] \
+RUN --mount=type=bind,source=tools/install_snapshot_runtime.sh,target=/tmp/install_snapshot_runtime.sh \
+    cp /tmp/install_snapshot_runtime.sh /usr/local/bin/install_snapshot_runtime.sh \
+    && if [ "${TARGETPLATFORM}" = "linux/amd64" ] \
         && [ "${CUDA_VERSION%%.*}" -ge 13 ]; then \
         MAX_JOBS="${max_jobs}" /usr/local/bin/install_snapshot_runtime.sh; \
     else \
@@ -853,9 +854,8 @@ RUN useradd --uid 2000 --gid 0 --create-home --home-dir /home/vllm \
     # This matches the convention used by Red Hat UBI base images.
     && chgrp 0 /etc/passwd /etc/group \
     && chmod g=u /etc/passwd /etc/group
-COPY docker/entrypoints/vllm-nonroot-entrypoint.sh \
+COPY --chmod=0755 docker/entrypoints/vllm-nonroot-entrypoint.sh \
     /usr/local/bin/vllm-nonroot-entrypoint.sh
-RUN chmod 0755 /usr/local/bin/vllm-nonroot-entrypoint.sh
 
 # Enable CUDA forward compatibility by setting '-e VLLM_ENABLE_CUDA_COMPATIBILITY=1'
 # Only needed for datacenter/professional GPUs with older drivers.
@@ -931,14 +931,13 @@ RUN --mount=type=cache,target=/opt/uv/cache \
             --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
             --index-strategy unsafe-first-match; \
     fi && \
-    rm -r /tmp/requirements-cuda.txt /tmp/common.txt /tmp/vllm-requirements /tmp/pins
-
-# FlashInfer's PyPI wheel leaves out the sources of its experimental kernels.
-# vLLM JIT-compiles one of them, the Cake NVFP4 MLA decode (`nvfp4` KV cache on
-# MLA), which needs CUDA 13.4+. Copy its sources from the same release's sdist
-# into the installed package, where FlashInfer looks for them. pip does not
-# track these files, so rerun this after changing FlashInfer in a derived image.
-RUN if [ "$(printf '%s\n' 13.4 "${CUDA_VERSION}" | sort -V | head -n1)" = "13.4" ]; then \
+    rm -r /tmp/requirements-cuda.txt /tmp/common.txt /tmp/vllm-requirements /tmp/pins && \
+    # FlashInfer's PyPI wheel leaves out the sources of its experimental kernels.
+    # vLLM JIT-compiles one of them, the Cake NVFP4 MLA decode (`nvfp4` KV cache on
+    # MLA), which needs CUDA 13.4+. Copy its sources from the same release's sdist
+    # into the installed package, where FlashInfer looks for them. pip does not
+    # track these files, so rerun this after changing FlashInfer in a derived image.
+    if [ "$(printf '%s\n' 13.4 "${CUDA_VERSION}" | sort -V | head -n1)" = "13.4" ]; then \
         src=flashinfer/experimental/cake_mla_nvfp4_paged_decode/csrc \
         && ver=$(python3 -c 'from importlib.metadata import version; print(version("flashinfer-python"))') \
         && site=$(python3 -c 'from importlib.metadata import distribution; print(distribution("flashinfer-python").locate_file(""))') \
@@ -1203,15 +1202,14 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
     /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/vllm-dist/*.whl
 
 # Expose the Rust frontend bundled in the wheel on the container's PATH.
-RUN ln -s "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/vllm/vllm-rs" /usr/local/bin/vllm-rs \
-    && vllm-rs --version
-
-RUN --mount=type=cache,target=/opt/uv/cache uv pip list --system
+RUN --mount=type=cache,target=/opt/uv/cache \
+    ln -s "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/vllm/vllm-rs" /usr/local/bin/vllm-rs \
+    && vllm-rs --version \
+    && uv pip list --system
 
 # Copy examples and benchmarks at the end to minimize cache invalidation
 COPY examples examples
 COPY benchmarks benchmarks
-COPY ./vllm/collect_env.py .
 
 #################### STAGE: vllm-openai-base ####################
 # base openai image with additional requirements, for any subsequent openai-style images
@@ -1224,19 +1222,9 @@ ARG EFA_INSTALLER_SHA256
 # Do not add +PTX here; see the main TORCH_CUDA_ARCH_LIST comment above.
 ARG torch_cuda_arch_list='7.5 8.0 8.6 8.9 9.0 10.0 11.0 12.0'
 ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
-RUN --mount=type=cache,target=/opt/uv/cache \
-    --mount=type=bind,source=requirements/kv_connectors.txt,target=/tmp/vllm-requirements/kv_connectors.txt,ro \
-    --mount=type=bind,source=requirements/kv_connectors_cu12.txt,target=/tmp/vllm-requirements/kv_connectors_cu12.txt,ro \
-    --mount=type=bind,source=requirements/test/kv_connectors_cuda.overrides,target=/tmp/vllm-requirements/kv_connectors.overrides,ro \
-    --mount=type=bind,source=tools/install_kv_connectors.sh,target=/tmp/install_kv_connectors.sh,ro \
-    if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then \
-        /tmp/install_kv_connectors.sh /tmp/vllm-requirements; \
-    fi
 
 # Install the AWS EFA userspace with the KV connectors: NIXL's LIBFABRIC plugin
 # and Mooncake's EFA transport load libfabric at runtime.
-RUN --mount=type=bind,source=tools/install_efa.sh,target=/tmp/install_efa.sh,ro \
-    if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then /tmp/install_efa.sh "${EFA_INSTALLER_VERSION}" "${EFA_INSTALLER_SHA256}"; fi
 # Mooncake registers GPU memory for RDMA via nvidia-peermem by default. Hosts
 # without that module loaded (e.g. GB200) must pass WITH_NVIDIA_PEERMEM=0 at run
 # time; see docs/features/mooncake_connector_usage.md. Deliberately not an ENV
@@ -1246,14 +1234,6 @@ RUN --mount=type=bind,source=tools/install_efa.sh,target=/tmp/install_efa.sh,ro 
 # last install that resolves dependencies: it restores the torch nightly and the
 # Triton it requires after the vLLM and KV connector installs above. Only the
 # nixl-cu12 cleanup below may follow it.
-RUN --mount=type=cache,target=/opt/uv/cache \
-    --mount=type=bind,from=requirement-pins,source=/pins/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
-    if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
-        echo "Installing Rubin prerelease requirements..." \
-        && uv pip install --system \
-            --prerelease=allow --index-strategy unsafe-first-match \
-            -r /tmp/vllm-requirements/rubin-prerelease.txt; \
-    fi
 
 # The nixl meta-package depends on both nixl-cu12 and nixl-cu13 and imports the
 # one matching torch's CUDA major, so on CUDA 13 nixl-cu12 is unused. Drop it,
@@ -1263,7 +1243,25 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # Both wheels install the same example scripts and asio.pc, which the uninstall
 # removes, so reinstall nixl-cu13 to restore them.
 RUN --mount=type=cache,target=/opt/uv/cache \
+    --mount=type=bind,source=requirements/kv_connectors.txt,target=/tmp/vllm-requirements/kv_connectors.txt,ro \
+    --mount=type=bind,source=requirements/kv_connectors_cu12.txt,target=/tmp/vllm-requirements/kv_connectors_cu12.txt,ro \
+    --mount=type=bind,source=requirements/test/kv_connectors_cuda.overrides,target=/tmp/vllm-requirements/kv_connectors.overrides,ro \
+    --mount=type=bind,source=tools/install_kv_connectors.sh,target=/tmp/install_kv_connectors.sh,ro \
+    --mount=type=bind,source=tools/install_efa.sh,target=/tmp/install_efa.sh,ro \
+    --mount=type=bind,from=requirement-pins,source=/pins/rubin-prerelease.txt,target=/tmp/vllm-requirements/rubin-prerelease.txt,ro \
+    --mount=type=bind,source=vllm/collect_env.py,target=/tmp/collect_env.py,ro \
     set -eu; \
+    cp /tmp/collect_env.py .; \
+    if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then \
+        /tmp/install_kv_connectors.sh /tmp/vllm-requirements; \
+        /tmp/install_efa.sh "${EFA_INSTALLER_VERSION}" "${EFA_INSTALLER_SHA256}"; \
+    fi; \
+    if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
+        echo "Installing Rubin prerelease requirements..."; \
+        uv pip install --system \
+            --prerelease=allow --index-strategy unsafe-first-match \
+            -r /tmp/vllm-requirements/rubin-prerelease.txt; \
+    fi; \
     NIXL_CU12_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('nixl-cu12'))" 2>/dev/null || true); \
     NIXL_CU13_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('nixl-cu13'))" 2>/dev/null || true); \
     if [ "${CUDA_VERSION%%.*}" = "13" ] && [ -n "${NIXL_CU12_VERSION}" ] && [ -n "${NIXL_CU13_VERSION}" ]; then \
@@ -1271,7 +1269,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         uv pip install --system --no-deps --reinstall "nixl-cu13==${NIXL_CU13_VERSION}"; \
     fi
 
-# Declared below the KV/EFA/Rubin RUNs so rebuilding the same commit with a
+# Declared below the KV/EFA/Rubin installs so rebuilding the same commit with a
 # new build URL or tag does not invalidate them.
 ARG VLLM_BUILD_COMMIT
 ARG VLLM_BUILD_PIPELINE
