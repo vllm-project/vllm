@@ -1086,9 +1086,19 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
     worker.worker.make_compute_wait.assert_called_once_with({51})
 
 
-def test_prior_flushes_are_submitted_and_fenced_before_current_flushed_stores():
-    """Prior-step flushes (loads and deferred stores) are fenced before
-    current-step flushed stores, while background stores still go last."""
+@pytest.mark.parametrize(
+    ("jobs_to_flush", "expected"),
+    [
+        ({59, 60, 62}, [("wait", {59}), ("submit", 62), ("wait", {60, 62})]),
+        ({60, 62}, [("submit", 62), ("wait", {60, 62})]),
+        ({58, 60, 62}, [("submit", 62), ("wait", {58, 60, 62})]),
+    ],
+    ids=["async-load", "stores-only", "sync-load"],
+)
+def test_only_flushed_async_loads_are_fenced_before_current_stores(
+    jobs_to_flush: set[int], expected: list[tuple[str, object]]
+):
+    """Submit flushed stores in order and leave background stores until last."""
     worker, _ = _make_worker(_kv_cache_config(1))
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
@@ -1099,18 +1109,13 @@ def test_prior_flushes_are_submitted_and_fenced_before_current_flushed_stores():
         ("wait", set(job_ids))
     )
 
-    worker.start_kv_transfers(_load_metadata(59))
+    worker.start_kv_transfers(_load_metadata(58, sync=True))
+    worker.start_kv_transfers(_load_metadata(59, sync=False))
     worker.prepare_store_kv(_store_metadata(60))
     worker.prepare_store_kv(_store_metadata(61))
-    worker.handle_preemptions(_store_metadata(62, jobs_to_flush={59, 60, 62}))
+    worker.handle_preemptions(_store_metadata(62, jobs_to_flush=jobs_to_flush))
 
-    assert events == [
-        ("submit", 60),
-        ("wait", {59, 60}),
-        ("submit", 62),
-        ("wait", {62}),
-        ("submit", 61),
-    ]
+    assert events == [("submit", 60), *expected, ("submit", 61)]
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
