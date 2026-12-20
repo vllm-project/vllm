@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
-import itertools
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
@@ -22,9 +21,9 @@ from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
     build_per_request_timing_metrics,
     build_spec_decoding_metrics,
-    chat_top_logprobs_limit,
     clamp_prompt_logprobs,
     format_token_id_placeholder,
+    iter_chat_top_logprobs,
 )
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     assemble_chat_message_fields,
@@ -1215,9 +1214,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprob=max(p[1].logprob, -9999.0),
                 bytes=list(token.encode("utf-8", errors="replace")),
             )
-            for p in itertools.islice(
-                logprobs.items(), chat_top_logprobs_limit(top_logprobs, return_all)
-            )
+            for p in iter_chat_top_logprobs(logprobs, top_logprobs, return_all)
         ]
 
     def _create_chat_logprobs(

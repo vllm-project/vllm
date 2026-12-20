@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterator, Mapping
 from http import HTTPStatus
 from typing import TypeVar
 
@@ -345,13 +345,34 @@ def chat_top_logprobs_limit(
     top_logprobs: int | None, return_all: bool = False
 ) -> int | None:
     """How many of a position's logprob candidates `/v1/chat/completions`
-    returns, in the engine's order (sampled token first): the first
-    `top_logprobs`, none when it is unset, and all of them (`None`) for
-    `top_logprobs=-1` or `logprob_token_ids` (`return_all`). Shared with
-    chat derender so the two cannot drift."""
+    returns: up to `top_logprobs` with `rank <= top_logprobs`, none when it
+    is unset, and all of them (`None`) for `top_logprobs=-1` or
+    `logprob_token_ids` (`return_all`). Shared with chat derender so the two
+    cannot drift."""
     if return_all or top_logprobs == -1:
         return None
     return top_logprobs or 0
+
+
+def iter_chat_top_logprobs(
+    logprobs: Mapping[int, Logprob],
+    top_logprobs: int | None,
+    return_all: bool = False,
+) -> Iterator[tuple[int, Logprob]]:
+    """Yield logprob entries for chat/Responses, keeping `rank <= k`."""
+    limit = chat_top_logprobs_limit(top_logprobs, return_all)
+    if limit is None:
+        yield from logprobs.items()
+        return
+    if limit <= 0:
+        return
+    count = 0
+    for token_id, lp in logprobs.items():
+        if lp.rank is None or lp.rank <= limit:
+            yield token_id, lp
+            count += 1
+            if count >= limit:
+                break
 
 
 def completion_top_logprobs_limit(

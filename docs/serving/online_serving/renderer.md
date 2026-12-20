@@ -114,9 +114,9 @@ choice carries a `GenerateLogProbs`; `output_mode: "text"` returns decoded
   candidate the engine returned and is not cut to `logprobs`: k entries when
   the sampled token is in the top k, k + 1 when non-greedy sampling picked a
   token outside it (for example ranks `[5, 1, 2]` at `logprobs=2`). The OpenAI
-  endpoints cut this differently (`/v1/chat/completions` keeps the first k,
-  `/v1/completions` the first k + 1), so [derender](derenderer.md) applies the
-  cut of the endpoint it renders for.
+  endpoints cut this differently (`/v1/chat/completions` keeps candidates with
+  `rank <= k` up to k, `/v1/completions` the first k + 1), so
+  [derender](derenderer.md) applies the cut of the endpoint it renders for.
 - `rank` is the token's rank in the vocabulary distribution (1 = most likely)
   on every entry, the sampled one included; a top-k candidate's rank is its
   top-k position. The list is not sorted by it, so sort by `rank` if you need
