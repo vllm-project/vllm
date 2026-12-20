@@ -810,14 +810,14 @@ class Molmo3ForConditionalGeneration(
         )
 
         # `--mm-encoder-only` leaves the language model unloaded, but
-        # `embed_multimodal` embeds the image layout tokens.
+        # `embed_multimodal` embeds the vision layout tokens.
         self.marker_embed_tokens = None
         if vllm_config.model_config.get_multimodal_config().mm_encoder_only:
             self.marker_embed_tokens = VocabParallelEmbedding(
                 config.text_config.vocab_size,
                 config.text_config.hidden_size,
                 quant_config=vllm_config.quant_config,
-                prefix=maybe_prefix(prefix, "marker_embed_tokens"),
+                prefix=maybe_prefix(prefix, "language_model.model.embed_tokens"),
             )
             mapper = self.hf_to_vllm_mapper
             assert mapper is not None
