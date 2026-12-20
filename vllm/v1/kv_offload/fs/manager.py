@@ -9,14 +9,18 @@ from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
+    Locality,
     LookupResult,
     Medium,
+    OffloadingEvent,
     OffloadingManager,
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
     RequestOffloadingContext,
     ScheduleEndContext,
+    StepEndContext,
+    StepResult,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -43,14 +47,20 @@ class FSOffloadingManager(OffloadingManager):
         self,
         file_mapper: FileMapper,
         index_size: int = DEFAULT_INDEX_SIZE,
+        enable_events: bool = False,
+        locality: Locality | None = None,
     ):
         assert index_size > 0
         self.medium = Medium.STORAGE
+        self._enable_events = enable_events
+        self.locality = locality
         self._index_size = index_size
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
         self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs")
+        self._fs_lookup = FsAsyncLookupManager(
+            file_mapper, tier_type="fs", all_ranks=True
+        )
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None
@@ -63,7 +73,13 @@ class FSOffloadingManager(OffloadingManager):
         return RequestOffloadingContext()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         if key in self._index:
             self._index.move_to_end(key)
             return LookupResult.HIT
@@ -101,6 +117,7 @@ class FSOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         keys_to_store = [
             k for k in keys if k not in self._index and k not in self._storing
@@ -113,7 +130,6 @@ class FSOffloadingManager(OffloadingManager):
             evicted_keys=[],
         )
 
-    @override
     def complete_store(
         self,
         keys: Collection[OffloadKey],
@@ -130,8 +146,42 @@ class FSOffloadingManager(OffloadingManager):
             self._fs_lookup.mark_present(keys)
 
     @override
-    def on_schedule_end(self, context: ScheduleEndContext) -> None:
+    def on_step_end(self, context: StepEndContext) -> StepResult:
+        events: list[OffloadingEvent] = []
+        for transfer in context.transfers:
+            if transfer.trigger is not None:
+                self.complete_store(
+                    transfer.keys,
+                    transfer.req_context,
+                    trigger=transfer.trigger,
+                    success=transfer.success,
+                )
+                if self._enable_events and transfer.success:
+                    events.append(
+                        OffloadingEvent(
+                            keys=list(transfer.keys),
+                            medium=self.medium,
+                            removed=False,
+                            locality=self.locality,
+                            req_id=transfer.req_context.req_id,
+                            positions=[
+                                transfer.req_context.get_offload_key_position(key)
+                                for key in transfer.keys
+                            ],
+                        )
+                    )
+            elif not transfer.success:
+                # Forget keys whose files could not be read, so later requests
+                # miss and store them again instead of repeating the load.
+                for key in transfer.keys:
+                    self._index.pop(key, None)
+                self._fs_lookup.mark_miss(transfer.keys)
+        return StepResult(events=events)
+
+    @override
+    def on_schedule_end(self, context: ScheduleEndContext) -> bool:
         self._fs_lookup.flush()
+        return False
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -142,6 +192,7 @@ class FSOffloadingManager(OffloadingManager):
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
         self._storing.clear()
+        self._fs_lookup.reset()
 
     @override
     def shutdown(self) -> None:

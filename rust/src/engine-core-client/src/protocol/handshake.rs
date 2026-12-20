@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::dtype::ModelDtype;
 use crate::protocol::request::BlockHash;
+use crate::protocol::task::{EngineTask, PoolingTask};
 
 /// Decoded engine startup-handshake payload sent on the handshake socket.
 ///
@@ -35,6 +36,10 @@ pub struct KvEventsConfig {
     pub hwm: u32,
     pub max_queue_size: u32,
     pub topic: String,
+    /// The private events address this frontend asked the engine to bind, as
+    /// bound.
+    #[serde(default, rename = "_frontend_endpoint")]
+    pub frontend_endpoint: Option<String>,
 }
 
 /// What the frontend needs to compute prompt block hashes itself, reported
@@ -156,6 +161,12 @@ pub struct EngineCoreReadyResponse {
     /// (`kv_role` is `kv_consumer` or `kv_both`).
     #[serde(default)]
     pub is_kv_consumer: bool,
+    /// Whether the engine writes each request's auxiliary outputs to an object
+    /// store and lists them in [`EngineCoreOutput::aux_objects`].
+    ///
+    /// [`EngineCoreOutput::aux_objects`]: crate::protocol::output::EngineCoreOutput::aux_objects
+    #[serde(default)]
+    pub writes_aux_objects: bool,
     /// Encoder cache tokens a request's distinct multimodal items may need in
     /// total. Set without chunked prefill, when they are all encoded in one
     /// step, so a request needing more could never be scheduled.
@@ -165,6 +176,22 @@ pub struct EngineCoreReadyResponse {
     /// `None` from engines that predate the field.
     #[serde(default)]
     pub device_type: Option<String>,
+    /// The configured KV connectors (`KVTransferConfig.connector_names()`), a
+    /// `MultiConnector`'s children in its place.
+    #[serde(default)]
+    pub kv_connectors: Vec<String>,
+    /// Whether `--kv-cache-metrics` enables the sampled KV-cache residency
+    /// metrics.
+    #[serde(default)]
+    pub kv_cache_metrics: bool,
+    /// Tasks the model runner supports.
+    #[serde(default)]
+    pub supported_tasks: Vec<EngineTask>,
+    /// Pooling task the frontend serves by default (Python's
+    /// `ModelConfig.get_pooling_task`), which selects the `/v1/embeddings`
+    /// handler; `None` for generation models and engines that predate it.
+    #[serde(default)]
+    pub pooling_task: Option<PoolingTask>,
 }
 
 impl EngineCoreReadyResponse {
@@ -196,6 +223,8 @@ pub struct HandshakeAddresses {
     pub coordinator_input: Option<String>,
     pub coordinator_output: Option<String>,
     pub frontend_stats_publish_address: Option<String>,
+    /// Private address for the engine's KV event publisher to bind.
+    pub kv_events: Option<String>,
 }
 
 /// Startup handshake payload sent from the frontend to initialize an engine

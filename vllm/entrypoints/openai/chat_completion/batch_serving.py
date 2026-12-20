@@ -31,7 +31,6 @@ from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.outputs import RequestOutput
-from vllm.parser.abstract_parser import Parser
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.chat_utils.item_tracker import (
     MediaRequestBudgets,
@@ -94,7 +93,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             error_check_ret = renderer.validate_chat_template(
                 request_chat_template=request.chat_template,
                 chat_template_kwargs=request.chat_template_kwargs,
-                trust_request_chat_template=renderer.trust_request_chat_template,
             )
             if error_check_ret is not None:
                 return error_check_ret
@@ -117,9 +115,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 conversation, engine_prompts = await renderer.preprocess_chat(
                     single_request,
                     messages,
-                    default_template=renderer.chat_template,
-                    default_template_content_format=renderer.chat_template_content_format,
-                    default_template_kwargs=renderer.default_chat_template_kwargs,
                     tool_dicts=tool_dicts,
                     parser=parser,
                 )
@@ -191,7 +186,9 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
-            chat_template_kwargs = self._effective_chat_template_kwargs(single_request)
+            chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
+                single_request
+            )
             parser = (
                 self._make_parser(single_request, tokenizer, chat_template_kwargs)
                 if self.parser_cls is not None
@@ -224,7 +221,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
             all_conversations,
             tokenizer,
             request_metadata,
-            self.parser_cls,
             mm_token_counts=[_get_mm_token_counts(p) for p in engine_prompts],
         )
 
@@ -237,7 +233,6 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         all_conversations: list[list[ConversationMessage]],
         tokenizer: TokenizerLike,
         request_metadata: RequestResponseMetadata,
-        parser_cls: type[Parser] | None = None,
         mm_token_counts: list[dict[str, int]] | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         """Handle batched (non-streaming) chat completions.
@@ -300,17 +295,14 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else:
                     logprobs = None
 
-                if parser_cls is not None:
+                if self.parser_cls is not None:
                     single_request = request.to_chat_completion_request(
                         request.messages[prompt_idx]
                     )
-                    parser = parser_cls(
-                        tokenizer,
-                        None,
-                        chat_template_kwargs=self._effective_chat_template_kwargs(
-                            single_request
-                        ),
+                    kwargs = self.online_renderer.effective_chat_template_kwargs(
+                        single_request
                     )
+                    parser = self._make_parser(single_request, tokenizer, kwargs)
                     parser.set_prompt_token_ids(final_res.prompt_token_ids)
                     reasoning, content, _ = parser.parse(
                         output.text,
