@@ -136,4 +136,4 @@ env:                                # Environment variables (optional)
   VLLM_LOGGING_LEVEL: "DEBUG"
 ```
 
-The test starts the server with `model_name` and sends that name in every request, so it must be the name the server serves: leave `--served-model-name` out of `server_args`.
+The test starts the server with `model_name` and sends that name in every request, so it must be the name the server serves: leave `--served-model-name` out of `server_args`. Leave `--seed` out too: the test's server helper (`RemoteOpenAIServer` in `tests/utils.py`) sets the seed itself and refuses a `--seed` argument.
