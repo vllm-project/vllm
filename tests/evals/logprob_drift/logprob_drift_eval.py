@@ -355,8 +355,8 @@ def check_noise_sample(
     g * NOISY_BAR_FALSE_ALARM_ONE_IN: 20 for one gate, 60 for all three.
 
     A reference whose passes all agree sets no bar from the noise, so this
-    check does not apply to it, also when the server's passes differ only
-    sometimes and happened to agree.
+    check does not apply to it. That holds also when the server's passes
+    differ only sometimes and happened to agree.
 
     Raises:
         ValueError: if a noise value is not finite, or the reference has
