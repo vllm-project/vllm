@@ -963,6 +963,9 @@ def test_survivors_can_resume_after_scale_down(monkeypatch, generation_paused):
         pytest.param(
             "queue", ["ADD"], False, PauseState.PAUSED_NEW, False, id="paused"
         ),
+        pytest.param(
+            "queue", ["CLEANUP"], False, PauseState.UNPAUSED, False, id="kv-cleanup"
+        ),
     ],
 )
 def test_dp_idle_vote_counts_a_waiting_add(
@@ -971,8 +974,8 @@ def test_dp_idle_vote_counts_a_waiting_add(
     """The wave-complete vote checks for new requests last, just before the
     all-reduce: an ADD that arrived during the step or its dummy batch keeps
     the wave running instead of ending it and restarting it through the
-    coordinator. Other inputs, a pending pause and a paused scheduler leave
-    the vote as it was."""
+    coordinator. Other inputs, KV cleanup markers (which start no wave), a
+    pending pause and a paused scheduler leave the vote as it was."""
     core, _ = _cadenced_dp_engine_core(monkeypatch, [])
     votes: list[bool] = []
 
@@ -984,7 +987,11 @@ def test_dp_idle_vote_counts_a_waiting_add(
     core.pending_pause = pending_pause
     core.scheduler.pause_state = pause_state
     for kind in kinds:
-        item = (EngineCoreRequestType[kind], None)
+        if kind in ("ADD", "CLEANUP"):  # CLEANUP: an ADD of a KV cleanup marker
+            request = MagicMock(abort_immediately=kind == "CLEANUP")
+            item = (EngineCoreRequestType.ADD, (request, 0))
+        else:
+            item = (EngineCoreRequestType[kind], None)
         if where == "queue":
             core.input_queue.put(item)
         else:

@@ -3138,14 +3138,21 @@ class DPEngineCoreProc(EngineCoreProc):
     def _add_is_waiting(self) -> bool:
         """A new request waits in the deferred inputs or the input queue, and
         this rank would schedule it: no pause is pending and the scheduler is
-        unpaused. Aborts, utility calls and wave starts do not count."""
+        unpaused. Aborts, utility calls, wave starts and KV cleanup markers
+        (which need no model execution) do not count."""
         if self.pending_pause or self.scheduler.pause_state != PauseState.UNPAUSED:
             return False
-        add = EngineCoreRequestType.ADD
-        if any(kind == add for kind, _ in self._deferred_inputs):
+
+        def new_work(inputs) -> bool:
+            return any(
+                kind == EngineCoreRequestType.ADD and not request[0].abort_immediately
+                for kind, request in inputs
+            )
+
+        if new_work(self._deferred_inputs):
             return True
         with self.input_queue.mutex:
-            return any(kind == add for kind, _ in self.input_queue.queue)
+            return new_work(self.input_queue.queue)
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
