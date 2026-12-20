@@ -45,13 +45,18 @@ class _Kernel:
         name = _ENTRY.encode()
         if hip.hipModuleGetFunction(ctypes.byref(self.fn), self.module, name):
             raise RuntimeError(f"hipModuleGetFunction({_ENTRY}) failed")
-        self.act = torch.zeros(TOPK * INTER * 2, dtype=torch.int16, device=device)
-        self.slot = torch.zeros(_SLOTS, dtype=torch.int32, device=device)
 
 
 @functools.cache
 def _kernel(index: int) -> _Kernel:
     return _Kernel(torch.device("cuda", index))
+
+
+@functools.cache
+def _workspace(index: int, stream: int) -> tuple[torch.Tensor, torch.Tensor]:
+    device = torch.device("cuda", index)
+    act = torch.zeros(TOPK * INTER * 2, dtype=torch.int16, device=device)
+    return act, torch.zeros(_SLOTS, dtype=torch.int32, device=device)
 
 
 @functools.cache
@@ -107,13 +112,14 @@ def try_apply(
         return False
     k = _kernel(x.device.index)
     ids = topk_ids.to(torch.int32).contiguous()
-    tensors = (x, w1, w1_scale, ids, k.act, w2, w2_scale, topk_weights, output, k.slot)
+    stream = torch.cuda.current_stream(x.device).cuda_stream
+    act, slot = _workspace(x.device.index, stream)
+    tensors = (x, w1, w1_scale, ids, act, w2, w2_scale, topk_weights, output, slot)
     args = (ctypes.c_void_p * len(tensors))(*(t.data_ptr() for t in tensors))
     base = ctypes.addressof(args)
     params = (ctypes.c_void_p * len(tensors))(
         *(base + i * ctypes.sizeof(ctypes.c_void_p) for i in range(len(tensors)))
     )
-    stream = torch.cuda.current_stream(x.device).cuda_stream
     rc = _hip().hipModuleLaunchKernel(
         k.fn, 256, 1, 1, 512, 1, 1, 0, stream, params, None
     )

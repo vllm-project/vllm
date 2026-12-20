@@ -132,6 +132,34 @@ def test_graph_two_layers(monkeypatch, used, workspace_init):
     assert used == [False, False] + [True] * 4
 
 
+def test_two_streams(monkeypatch, used, workspace_init):
+    fn = _moe(*_weights(0))
+    ins = [_inputs(41), _inputs(42)]
+    st = [torch.cuda.Stream(), torch.cuda.Stream()]
+    n = 20
+    with set_current_vllm_config(VllmConfig()):
+        refs = [_run(monkeypatch, False, fn, *i) for i in ins]
+        monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
+        graphs = [torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()]
+        slots = [torch.empty((n,) + r.shape, dtype=r.dtype, device=DEV) for r in refs]
+        for k in (0, 1):
+            st[k].wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(st[k]):
+                fn(*ins[k])
+                with torch.cuda.graph(graphs[k], stream=st[k]):
+                    for i in range(n):
+                        slots[k][i].copy_(fn(*ins[k]))
+        torch.accelerator.synchronize()
+        for _ in range(5):
+            for k in (0, 1):
+                with torch.cuda.stream(st[k]):
+                    graphs[k].replay()
+            torch.accelerator.synchronize()
+            for k in (0, 1):
+                assert _bits(slots[k], refs[k].expand_as(slots[k])) == 0, k
+    assert used[:2] == [False, False] and all(used[2:])
+
+
 def test_falls_back(monkeypatch, used, workspace_init):
     w1, s1, w2, s2 = _weights(0)
     fn = _moe(w1, s1, w2, s2)
