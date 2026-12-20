@@ -22,17 +22,18 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.attention.ops.int4_per_token_head import single_rht
 from vllm.v1.kv_cache_interface import KVQuantMode, is_quantized_kv_cache
 
 DEVICE_TYPE = current_platform.device_type
 
-# Skip entire module if no CUDA/ROCm GPU available
+# GPU, or CPU with Triton (including TRITON_INTERPRET=1).
 pytestmark = [
     pytest.mark.skipif(
-        current_platform.is_cpu(),
-        reason="Per-token-head KV cache tests require GPU.",
+        not HAS_TRITON,
+        reason="Per-token-head KV cache tests require Triton.",
     ),
 ]
 
@@ -800,3 +801,130 @@ def test_triton_unified_attention_per_token_head_scale(
     )
 
     torch.testing.assert_close(output_q, output_ref, atol=5e-2, rtol=5e-2)
+
+
+def _pack_int4_cache(data_u8: torch.Tensor) -> torch.Tensor:
+    lo = data_u8[..., 0::2]
+    hi = data_u8[..., 1::2]
+    return (lo & 0xF) | ((hi & 0xF) << 4)
+
+
+def _pack_int4_scale(scale: torch.Tensor, zp: int = 8) -> torch.Tensor:
+    bits = scale.contiguous().view(torch.int32)
+    return ((bits & -16) | (zp & 0xF)).view(torch.float32)
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize("head_size", [64, 256])
+@torch.inference_mode()
+def test_triton_attn_sliding_window_null_block_v_scale(
+    qcfg: QuantConfig, query_len: int, head_size: int
+):
+    """Out-of-window null-block V scales must not reach the attention output.
+
+    Sliding-window blocks before the window are replaced by the null block.
+    V rows for those keys are zeroed, but a non-finite V scale still yields
+    `0 * NaN`. See https://github.com/vllm-project/vllm/issues/71781.
+    """
+    from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+
+    block_size = 16
+    sliding_window = 32
+    # Earliest query sits at position 79, so the window starts at key 48.
+    # A 32-key tile then spans null block keys 32-47 and live keys 48-63.
+    kv_len = 79 + query_len
+    num_q_heads, num_kv_heads = 2, 1
+    num_blocks = 8
+    is_int4 = qcfg.kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD
+
+    query = torch.randn(query_len, num_q_heads, head_size, dtype=torch.bfloat16)
+    if is_int4:
+        key_cache = _pack_int4_cache(
+            torch.randint(
+                0,
+                16,
+                (num_blocks, block_size, num_kv_heads, head_size),
+                dtype=torch.uint8,
+            )
+        )
+        value_cache = _pack_int4_cache(
+            torch.randint(
+                0,
+                16,
+                (num_blocks, block_size, num_kv_heads, head_size),
+                dtype=torch.uint8,
+            )
+        )
+        k_scale = _pack_int4_scale(
+            torch.full((num_blocks, block_size, num_kv_heads), 0.05)
+        )
+        v_scale = _pack_int4_scale(
+            torch.full((num_blocks, block_size, num_kv_heads), 0.05)
+        )
+    else:
+        key_f = torch.randn(num_blocks, block_size, num_kv_heads, head_size)
+        value_f = torch.randn_like(key_f)
+        k_scale = (key_f.abs().amax(-1) / qcfg.quant_max).clamp(min=1e-6)
+        v_scale = (value_f.abs().amax(-1) / qcfg.quant_max).clamp(min=1e-6)
+        key_cache = (
+            (key_f / k_scale[..., None])
+            .round()
+            .clamp(qcfg.quant_min, qcfg.quant_max)
+            .to(qcfg.cache_dtype)
+        )
+        value_cache = (
+            (value_f / v_scale[..., None])
+            .round()
+            .clamp(qcfg.quant_min, qcfg.quant_max)
+            .to(qcfg.cache_dtype)
+        )
+
+    max_blocks = (kv_len + block_size - 1) // block_size
+    block_table = torch.arange(1, max_blocks + 1, dtype=torch.int32).view(1, max_blocks)
+    # Earliest query in the chunk; fully skipped blocks become the null block.
+    first_allowed = kv_len - query_len - sliding_window + 1
+    for logical in range(max_blocks):
+        if (logical + 1) * block_size <= first_allowed:
+            block_table[0, logical] = 0
+
+    def _run(v_scale_cache: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(query)
+        dummy = torch.empty(0, dtype=torch.float32)
+        unified_attention(
+            q=query,
+            k=key_cache,
+            v=value_cache,
+            out=out,
+            cu_seqlens_q=torch.tensor([0, query_len], dtype=torch.int32),
+            seqused_k=torch.tensor([kv_len], dtype=torch.int32),
+            max_seqlen_q=query_len,
+            max_seqlen_k=kv_len,
+            softmax_scale=head_size**-0.5,
+            causal=True,
+            window_size=(sliding_window - 1, 0),
+            block_table=block_table,
+            softcap=0,
+            q_descale=None,
+            k_descale=None,
+            v_descale=None,
+            seq_threshold_3D=0,
+            num_par_softmax_segments=16,
+            softmax_segm_output=dummy,
+            softmax_segm_max=dummy,
+            softmax_segm_expsum=dummy,
+            kv_quant_mode=qcfg.kv_quant_mode,
+            k_scale_cache=k_scale,
+            v_scale_cache=v_scale_cache,
+        )
+        return out
+
+    clean = _run(v_scale)
+    poisoned = v_scale.clone()
+    poisoned[0] = float("nan")
+    out = _run(poisoned)
+    assert torch.isfinite(clean).all()
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, clean, atol=0, rtol=0)
