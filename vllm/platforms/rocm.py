@@ -1151,11 +1151,8 @@ class RocmPlatform(Platform):
         if model_config is not None and model_config.quantization is None:
             compilation_config.enable_custom_op_by_default("rms_norm_gated")
 
-        if (
-            vllm_config.attention_config.sparse_mla_attention_pcp_min_avg_context
-            is None
-        ):
-            vllm_config.attention_config.sparse_mla_attention_pcp_min_avg_context = 4096
+        if vllm_config.attention_config.sparse_mla_shard_q_min_avg_context is None:
+            vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
 
     @classmethod
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:

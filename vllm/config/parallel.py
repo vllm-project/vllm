@@ -874,29 +874,22 @@ class ParallelConfig:
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
         dcp = self.max_dcp_size
-        if pcp == 1 and tp % dcp:
-            raise ValueError(f"tp_size={tp} must be divisible by dcp_size={dcp}.")
-        if pcp > 1 and dcp not in (1, pcp, tp * pcp):
+        if pcp == 1:
+            # DCP reuses the TP ranks when PCP is disabled.
+            if tp % dcp != 0:
+                raise ValueError(f"tp_size={tp} must be divisible by dcp_size={dcp}.")
+        elif dcp not in (1, pcp, tp * pcp):
             raise ValueError(
-                f"With TP={tp} and PCP={pcp}, DCP={dcp} must be 1, "
-                f"PCP ({pcp}) or TP x PCP ({tp * pcp})."
+                "When PCP is enabled, DCP must be disabled, span the PCP "
+                "axis, or span the full TP x PCP axis. "
+                f"Got TP={tp}, PCP={pcp}, DCP={dcp}; valid DCP sizes are "
+                f"{sorted({1, pcp, tp * pcp})}."
             )
 
-        # Q can be replicated across the ranks sharing the attention cache.
-        q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
-        replicate = self.dcp_q_replicate
-        if envs.is_set("VLLM_DCP_Q_REPLICATE"):
-            replicate = envs.VLLM_DCP_Q_REPLICATE
-        if replicate is not None:
-            logger.warning_once(
-                "--dcp-q-replicate and VLLM_DCP_Q_REPLICATE are deprecated and "
-                "will be removed in v0.38.0. Use -tp.q_proj %d instead.",
-                q_tp if replicate else tp,
-            )
-            if replicate and q_tp < tp:
-                self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
+        replicated_q_tp = tp // self.decode_context_parallel_size if pcp == 1 else tp
+        self._apply_deprecated_dcp_q_replicate(replicated_q_tp)
         for group, size in self.tensor_parallel_group_sizes.items():
-            allowed = {tp, q_tp} if group is ParallelGroup.Q_PROJ else {tp}
+            allowed = {tp, replicated_q_tp} if group is ParallelGroup.Q_PROJ else {tp}
             if size not in allowed:
                 raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
 
@@ -923,6 +916,22 @@ class ParallelConfig:
                     "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
                     "FlashInfer >= 0.7.6."
                 )
+
+    def _apply_deprecated_dcp_q_replicate(self, replicated_q_tp: int) -> None:
+        replicate = self.dcp_q_replicate
+        if envs.is_set("VLLM_DCP_Q_REPLICATE"):
+            replicate = envs.VLLM_DCP_Q_REPLICATE
+        if replicate is None:
+            return
+        tp = self.tensor_parallel_size
+        q_tp = replicated_q_tp if replicate else tp
+        logger.warning_once(
+            "--dcp-q-replicate and VLLM_DCP_Q_REPLICATE are deprecated and "
+            "will be removed in v0.38.0. Use -tp.q_proj %d instead.",
+            q_tp,
+        )
+        if q_tp < tp:
+            self.tensor_parallel_group_sizes.setdefault(ParallelGroup.Q_PROJ, q_tp)
 
     def for_group(self, group: ParallelGroup | None) -> Self:
         """This config with the sizes of the layers in parallelism group

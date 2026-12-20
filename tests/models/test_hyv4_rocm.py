@@ -359,8 +359,8 @@ _E2E_CASES["hy4-flash-fp8-ds-mla"] = replace(
     },
 )
 # TP2 only: the long prompt's second chunk has at least IHC_SP_MIN_TOKENS and
-# sparse_mla_attention_pcp_min_tokens tokens and runs past index_topk, so it
-# engages iHC SP and attention PCP.
+# sparse_mla_shard_q_min_tokens tokens and runs past index_topk, so it engages
+# iHC SP and ShardQ.
 _ALL_CASES = {
     **_E2E_CASES,
     "hy4-long": replace(
@@ -374,8 +374,7 @@ _ALL_CASES = {
             **_E2E_CASES["hy4"].engine_kwargs,
             "max_model_len": 4096,
             "max_num_batched_tokens": 2048,
-            "prefill_context_parallel_group_sizes": {"attention": 2},
-            "attention_config": {"sparse_mla_attention_pcp_min_avg_context": 1},
+            "attention_config": {"sparse_mla_shard_q_min_avg_context": 1},
         },
     ),
 }

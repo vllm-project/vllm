@@ -58,7 +58,7 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.dcp import MLADCPManager
-from vllm.v1.attention.ops.gathered_context.context import use_direct_gather
+from vllm.v1.attention.ops.dcp_shardq.context import use_direct_gather
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.ops.shardq import make_prefill_planners
 from vllm.v1.hisparse.runtime import (
@@ -545,7 +545,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         if batch is not None:
             local = batch.common_attn_metadata
             num_decodes, num_decode_tokens = batch.num_decodes, batch.num_decode_tokens
-        elif cam.pcp_partitioned and self.plan_context is not None:
+        elif self.plan_context is not None and cam.pcp_partitioned:
             num_decodes, num_prefills, num_decode_tokens, _ = self._split(cam)
             if num_prefills:
                 local = cam

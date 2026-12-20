@@ -38,8 +38,8 @@ from vllm.v1.attention.ops.metadata import _token_request
 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _apply_candidate_mask_strided,
     _max_decode_logits_rows,
-    exchange_topk,
-    reserve_topk_exchange,
+    exchange_shardq_topk,
+    reserve_shardq_exchange,
 )
 from vllm.v1.attention.ops.rocm_mxfp4_indexer_q import (
     can_project_weights,
@@ -781,8 +781,7 @@ def _layer(
     )
     kv = _kv_view(kv_cache, head_dim)
     num_heads = q_values.shape[1]
-    # Under attention PCP the rows query the query_rows tokens, which begin
-    # with the decode rows.
+    # ShardQ indexes the prefill chunks in query_rows order, decodes first.
     if (indices := metadata.query_rows) is not None:
         q_values, q_scale, weights = (t[indices] for t in (q_values, q_scale, weights))
     return _Layer(
@@ -1069,7 +1068,7 @@ def rocm_mxfp4_sparse_attn_indexer(
             max_model_len,
             candidate_block_size if candidate_write else 0,
         )
-        reserve_topk_exchange(
+        reserve_shardq_exchange(
             k_cache_prefix, q_values, q_scale, weights, topk_indices_buffer
         )
         return topk_indices_buffer
@@ -1091,7 +1090,7 @@ def rocm_mxfp4_sparse_attn_indexer(
     if metadata.prefill is not None:
         for chunk, plan in zip(metadata.prefill.chunks, metadata.prefill_plans):
             _dense_prefill(layer, chunk, plan, candidate_write)
-        exchange_topk(k_cache_prefix, metadata, topk_indices_buffer, topk_tokens)
+        exchange_shardq_topk(k_cache_prefix, metadata, topk_indices_buffer, topk_tokens)
     if metadata.decode is not None and not skip_decode:
         _dense_decode(_decode_rank_rows(layer), max_model_len, candidate_write)
         _exchange_decode_rows(layer)
@@ -1125,7 +1124,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
             gather_block_size=candidate_block_size,
             num_candidate_cols=num_candidate_cols,
         )
-        reserve_topk_exchange(
+        reserve_shardq_exchange(
             k_cache_prefix, q_values, q_scale, weights, topk_indices_buffer
         )
         return topk_indices_buffer
@@ -1150,7 +1149,7 @@ def rocm_mxfp4_sparse_mqa_indexer(
                 _dense_prefill(layer, chunk, plan, candidate_write=False)
         for launch in metadata.gather_launches:
             _gather_prefill(layer, launch, num_candidate_cols)
-        exchange_topk(k_cache_prefix, metadata, topk_indices_buffer, topk_tokens)
+        exchange_shardq_topk(k_cache_prefix, metadata, topk_indices_buffer, topk_tokens)
     if metadata.decode is not None and not skip_decode:
         decode = _decode_rank_rows(layer)
         # A FULL graph cannot follow the per-step gate; the gather is the side

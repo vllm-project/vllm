@@ -1280,15 +1280,15 @@ class EngineArgs:
         group_sizes_kwargs = dict(
             action=_SizeOrGroupSizes, type=_SizeOrGroupSizes.parse
         )
-        for name, *aliases in (
+        for name, alias in (
             ("tensor_parallel", "-tp"),
-            ("decode_context_parallel", "-dcp", "-kvp"),
-            ("prefill_context_parallel", "-pcp", "-qp"),
+            ("decode_context_parallel", "-dcp"),
+            ("prefill_context_parallel", "-pcp"),
         ):
             parser.set_defaults(**{f"{name}_group_sizes": {}})
             parallel_group.add_argument(
                 f"--{name.replace('_', '-')}-size",
-                *aliases,
+                alias,
                 **(parallel_kwargs[f"{name}_size"] | group_sizes_kwargs),
             )
         parallel_group.add_argument(

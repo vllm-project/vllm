@@ -341,7 +341,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
-    from vllm.v1.attention.ops.gathered_context.context import GatheredContext
+    from vllm.v1.attention.ops.dcp_shardq.context import GatheredContext
 
 logger = init_logger(__name__)
 
@@ -517,6 +517,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         writes_shared_kv_cache: bool = False,
         shardq_eligible: bool = False,
         pcp_groups: frozenset[ParallelGroup] = ATTENTION_ONLY,
+        q_proj: nn.Module | None = None,
         **extra_impl_args,
     ):
         super().__init__()
@@ -528,7 +529,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.q_lora_rank = q_lora_rank
         self.kv_lora_rank = kv_lora_rank
         self.kv_b_proj = kv_b_proj
-        self.dcp_q_replicate = dcp_q_replicate
         self.W_UK_T_dcp_qrep: torch.Tensor | None = None
         self.W_UV_dcp: torch.Tensor | None = None
         self.head_size = kv_lora_rank + qk_rope_head_dim
@@ -669,7 +669,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             **extra_impl_args,
         )
         self.impl = impl  # type: ignore[assignment]
-        from vllm.v1.attention.ops.gathered_context.context import (
+        self.dcp_q_replicate = dcp_q_replicate or (
+            impl.dcp_world_size > 1
+            and isinstance(q_proj, ColumnParallelLinear)
+            and q_proj.tp_size < kv_b_proj.tp_size
+        )
+        from vllm.v1.attention.ops.dcp_shardq.context import (
             can_gather,
             gathers_context,
         )
@@ -688,7 +693,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             logger.info_once(
                 "Sharding sparse MLA prefill steps of >= %d tokens across %d TP "
                 "ranks for %s.",
-                vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens,
+                vllm_config.attention_config.sparse_mla_shard_q_min_tokens,
                 sizes[ParallelGroup.ATTENTION],
                 ", ".join(sorted(self.token_sharded_groups)),
             )
@@ -798,7 +803,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
 
                 _COMPRESSED_SLOT_MAPPING_KERNEL.register_warmup()
                 _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
-                _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
+                _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup(
+                    vllm_config, getattr(indexer_cache, "parallel_group", None)
+                )
 
                 if backend_name != "DEEPSEEK_V32_INDEXER":
                     from vllm.v1.attention.backends.mla.sparse_swa import (
@@ -969,7 +976,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         del kv_nope, k
         self.impl.reserve_workspace()
         if self.gathers_context:
-            from vllm.v1.attention.ops.gathered_context.context import (
+            from vllm.v1.attention.ops.dcp_shardq.context import (
                 reserve_gathered_context,
             )
 

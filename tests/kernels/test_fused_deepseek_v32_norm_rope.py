@@ -830,8 +830,9 @@ def test_fused_norm_rope_nvfp4_ds_mla(num_tokens: int, cfg: ModelConfig):
     assert (topk == 7).all(), "topk buffer should be untouched (no indexer)"
 
 
-def test_fused_norm_rope_supports_large_token_count():
-    """Keep the token count off CUDA grid-y at its 65,536-block boundary."""
+@pytest.mark.parametrize("write_cache", [False, True])
+def test_fused_norm_rope_supports_large_token_count(write_cache):
+    """Cover warmup without cache slots and cache writes at the grid-y limit."""
     num_tokens = 65536
     dev = "cuda"
     dtype = torch.bfloat16
@@ -861,8 +862,8 @@ def test_fused_norm_rope_supports_large_token_count():
         EPS,
         None,
         topk,
-        slot_mapping=slot_mapping,
-        mla_kv_cache=mla_cache,
+        slot_mapping=slot_mapping if write_cache else None,
+        mla_kv_cache=mla_cache if write_cache else None,
         has_indexer=False,
     )
 

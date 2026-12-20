@@ -207,9 +207,7 @@ def _block_maxima(scores):
 def _forward_context(monkeypatch, metadata):
     context = types.SimpleNamespace(
         attn_metadata={"indexer": metadata},
-        no_compile_layers={
-            "indexer": types.SimpleNamespace(gather_attention_pcp_topk=True)
-        },
+        no_compile_layers={"indexer": types.SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     for module in (ops, rocm_aiter_mla_sparse):
@@ -255,17 +253,10 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
 
 
 def _prefill_metadata(
-    case,
-    rows,
-    ratio,
-    chunk_bounds,
-    query_start_loc,
-    gather_rows,
-    gather,
-    attention_pcp=None,
+    case, rows, ratio, chunk_bounds, query_start_loc, gather_rows, gather, split=None
 ):
-    """`attention_pcp`: this rank's attention PCP batch when `rows` and the
-    bounds are its tokens, numbered compactly."""
+    """`split`: this rank's ShardQ batch when `rows` and the bounds are its
+    tokens, numbered compactly."""
     chunks = []
     for req_lo, req_hi, t0, t1 in chunk_bounds:
         ends = torch.tensor(
@@ -307,7 +298,7 @@ def _prefill_metadata(
         num_prefills=len(case.seq_lens),
         num_prefill_tokens=len(rows),
         prefill=types.SimpleNamespace(chunks=chunks),
-        attention_pcp=attention_pcp,
+        attention_pcp=split,
         prefill_plans=plans,
         gather_launches=plan_gather_launches(chunks, plans, gather_rows),
     )
@@ -824,7 +815,7 @@ def test_decode_row_shard_matches_replicated(monkeypatch, world, query_lens):
 
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("gather", [True, False], ids=["gather", "dense"])
-def test_prefill_attention_pcp_matches_replicated(monkeypatch, world, gather):
+def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     """Each TP rank scores its ShardQ tokens: the ratio-2 layer, the candidate
     source, and a consumer whose candidate rows of other ranks hold junk must
     select what the replicated run selects for them, and the exchange puts

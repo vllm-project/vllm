@@ -345,7 +345,7 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
         decode: Decode | None = None
         prefill: Prefill | None = None
 
-        is_rank_local: bool = False
+        is_shardq_local: bool = False
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
     fp8_use_mixed_batch: bool = False
@@ -401,7 +401,7 @@ def _localize_prefill_chunks(
     chunks: list["FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk"],
     local_ids: np.ndarray,
 ) -> tuple[np.ndarray, list[tuple[int, int, int]]]:
-    """Per-token prefill request ids of an attention PCP rank's tokens, and the
+    """Per-token prefill request ids of a ShardQ rank's tokens, and the
     `(chunk index, start, stop)` of each full-batch chunk holding some of them."""
     bounds = query_start_loc_cpu[num_decodes:].numpy()
     bounds = bounds - bounds[0]
@@ -718,7 +718,7 @@ class FlashMLASparseMetadataBuilder(
         common_attn_metadata: CommonAttentionMetadata,
         metadata: FlashMLASparseMetadata,
     ) -> "FlashMLASparseMetadata.FP8SeparatePrefillDecode":
-        """Narrow the separate prefill metadata to an attention PCP rank's tokens,
+        """Narrow the separate prefill metadata to a ShardQ rank's tokens,
         keeping the full batch's chunks."""
         assert self.dcp_world_size == 1
         full = metadata.fp8_extra_metadata
@@ -749,7 +749,7 @@ class FlashMLASparseMetadataBuilder(
                 workspace_starts=prefill.workspace_starts,
                 chunks=chunks,
             ),
-            is_rank_local=True,
+            is_shardq_local=True,
         )
 
     def build(
@@ -898,7 +898,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 f"dtypes, got {kv_cache_dtype}"
             )
 
-        from vllm.v1.attention.ops.gathered_context.context import use_direct_gather
+        from vllm.v1.attention.ops.dcp_shardq.context import use_direct_gather
 
         self.pcp_dcp_kv_gather = (
             self.pcp_world_size > 1
@@ -1338,7 +1338,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             padded_out = padded_out[
                 : num_mqa_tokens * padded_heads * self.kv_lora_rank
             ].view(num_mqa_tokens, padded_heads, self.kv_lora_rank)
-            if fp8_metadata.is_rank_local:
+            if fp8_metadata.is_shardq_local:
                 attn_out = padded_out[:, : q.shape[1]]
             else:
                 attn_out = compact_out[:num_mqa_tokens]

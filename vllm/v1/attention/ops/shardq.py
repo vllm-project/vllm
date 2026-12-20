@@ -43,7 +43,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 if TYPE_CHECKING:
     from vllm.config import CompilationConfig, VllmConfig
     from vllm.v1.attention.backend import AttentionMetadataBuilder
-    from vllm.v1.attention.ops.gathered_context.context import GatheredContextPlanner
+    from vllm.v1.attention.ops.dcp_shardq.context import GatheredContextPlanner
 
 ATTENTION_ONLY = frozenset({ParallelGroup.ATTENTION})
 
@@ -202,7 +202,7 @@ def build_attention_pcp_batch(
     their requests take more than `max_context_pages` 64-token pages (the DCP
     gathered context's workspace).
     """
-    from vllm.v1.attention.ops.gathered_context import PAGE_TOKENS
+    from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS
 
     cam = common_attn_metadata
     decode_threshold = max_decode_query_len(vllm_config)
@@ -220,7 +220,7 @@ def build_attention_pcp_batch(
             num_decode_tokens,
         ):
             return None
-    min_tokens = vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens
+    min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
     if num_prefills == 0 or num_prefill_tokens < min_tokens:
         return None
     num_reqs = cam.num_reqs
@@ -240,9 +240,7 @@ def build_attention_pcp_batch(
     prefill_lens = np.diff(prefill_starts)
     if prefill_lens.sum() != num_prefill_tokens:
         return None
-    min_avg_context = (
-        vllm_config.attention_config.sparse_mla_attention_pcp_min_avg_context
-    )
+    min_avg_context = vllm_config.attention_config.sparse_mla_shard_q_min_avg_context
     if min_avg_context is not None:
         context = int((prefill_lens.astype(np.int64) * prefill_seq_lens).sum())
         if context <= min_avg_context * num_prefill_tokens:
@@ -325,7 +323,7 @@ def token_sharded_groups(layer: object) -> frozenset[ParallelGroup]:
     # Drafts reuse each token slot's top-k across their steps.
     if getattr(layer, "is_draft_layer", False):
         return frozenset()
-    if getattr(layer, "gather_attention_pcp_topk", False):
+    if getattr(layer, "gather_shardq_topk", False):
         return ATTENTION_ONLY
     return getattr(layer, "token_sharded_groups", frozenset())
 
@@ -337,7 +335,7 @@ def make_prefill_planners(
     "GatheredContextPlanner | None",
 ]:
     """Plan this builder's prefill rows and the KV they attend."""
-    from vllm.v1.attention.ops.gathered_context import context
+    from vllm.v1.attention.ops.dcp_shardq import context
 
     vllm_config = builder.vllm_config
     layers = vllm_config.compilation_config.static_forward_context
@@ -366,7 +364,7 @@ def make_prefill_planners(
     # back into token order.
     exchange_tokens = any(
         getattr(layer, "parallel_group", None) is ParallelGroup.ATTENTION
-        or getattr(layer, "gather_attention_pcp_topk", False)
+        or getattr(layer, "gather_shardq_topk", False)
         for layer in own
     )
 

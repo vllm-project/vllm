@@ -98,7 +98,6 @@ def test_mla_forward_preserves_output_shape_with_fp8_input(
         q_b_proj=lambda q: (torch.zeros(4, 8, dtype=q.dtype), None),
         rotary_emb=None,
         indexer=None,
-        dcp_q_replicate=False,
         _fused_qk_prep=fused_decode,
         _qkv_gate_fused=False,
         _fold_qb_uk=False,

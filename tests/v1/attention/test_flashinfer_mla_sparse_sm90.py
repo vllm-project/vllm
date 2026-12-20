@@ -836,7 +836,7 @@ def test_attention_pcp_plans_prefill_separately(monkeypatch, num_decode):
     builder.state = state = FakeState(TOPK)
     builder.prefill_state = None
     builder._adaptive_verification = False
-    builder.pcp_state = pcp_state = FakeState(TOPK)
+    builder.shardq_state = shardq_state = FakeState(TOPK)
     meta_cls = sm90_mod.FlashInferMLASparseSM90Metadata
 
     def build_batch(self, common_prefix_len, cam, *args):
@@ -866,10 +866,10 @@ def test_attention_pcp_plans_prefill_separately(monkeypatch, num_decode):
         seq_lens_cpu_upper_bound=torch.tensor([8, 20]),
     )
     meta = builder._build_batch(0, prefill, prefill_topk_start=num_decode)
-    assert meta.state is pcp_state
-    ((n, lens),) = pcp_state.plan_calls
+    assert meta.state is shardq_state
+    ((n, lens),) = shardq_state.plan_calls
     assert n == 3 and lens.tolist() == [8, 19, 20]
-    assert pcp_state.row_ids is None
+    assert shardq_state.row_ids is None
 
 
 @pytest.mark.skipif(
@@ -878,7 +878,7 @@ def test_attention_pcp_plans_prefill_separately(monkeypatch, num_decode):
 @pytest.mark.parametrize(
     "kv_dtype,kv_scale", [(torch.bfloat16, 1.0), (torch.float8_e4m3fn, 0.5)]
 )
-def test_rows_clamp_with_original_noncontiguous_query_rows(kv_dtype, kv_scale):
+def test_shardq_clamps_with_original_noncontiguous_query_rows(kv_dtype, kv_scale):
     """A strided subset across requests must match an exact FA3 plan."""
     torch.manual_seed(124)
     ctx, valid, cam, req_id, slots = _clamp_batch(

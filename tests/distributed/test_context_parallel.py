@@ -586,11 +586,16 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
-@pytest.mark.parametrize("helix", [False, True], ids=["diffkv", "helix"])
+@pytest.mark.parametrize("case", ["diffkv", "helix", "unused_q_proj"])
 @multi_gpu_test(num_gpus=2)
-def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, helix):
-    """DCP matches TP with unequal QK/V dimensions or replicated QKV."""
-    from transformers import AutoModelForCausalLM, MiMoV2FlashConfig, Qwen3Config
+def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
+    """DCP matches TP whether the model uses a separate Q projection group or not."""
+    from transformers import (
+        AutoModelForCausalLM,
+        Gemma2Config,
+        MiMoV2FlashConfig,
+        Qwen3Config,
+    )
 
     common = dict(
         vocab_size=256,
@@ -600,9 +605,13 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, helix):
         num_attention_heads=4,
         max_position_embeddings=128,
     )
-    if helix:
+    backend = "FLASH_ATTN"
+    if case == "helix":
         config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
-        backend = "FLASH_ATTN"
+    elif case == "unused_q_proj":
+        config = Gemma2Config(
+            **common, num_key_value_heads=1, head_dim=64, layer_types=["full_attention"]
+        )
     else:
         config = MiMoV2FlashConfig(
             **common,
@@ -628,7 +637,7 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, helix):
     )
     results = []
     for dcp_size in (1, 2):
-        tp_groups = {"q_proj": 1} if helix and dcp_size == 2 else {}
+        tp_groups = {"q_proj": 1} if case != "diffkv" and dcp_size == 2 else {}
         with vllm_runner(
             str(tmp_path),
             skip_tokenizer_init=True,

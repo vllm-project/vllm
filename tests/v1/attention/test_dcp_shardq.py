@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import ParallelGroup
+from vllm.config import AttentionConfig, ParallelGroup
 from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_prims_ts_sparse_mla
 from vllm.utils.import_utils import has_cutedsl
@@ -97,15 +97,13 @@ class Replicated:
         self.index = cache(INDEX_ENTRY)
 
 
-def _shard(rep: Replicated, world: int, rank: int, seed: int, interleave: int = 1):
+def _shard(rep: Replicated, world: int, rank: int, seed: int):
     """`rank`'s DCP-local (MLA cache, its block table, indexer cache, its
     block table) of `rep`: MLA blocks of MLA_BLOCK tokens and indexer pages,
     padded apart (as other layers' pages in a packed cache) and permuted."""
     lens = rep.lens
     gen = torch.Generator().manual_seed(seed)
-    positions = [torch.arange(c + n) for c, n in lens]
-    owned = [p[p // interleave % world == rank] for p in positions]
-    local_lens = [len(p) for p in owned]
+    local_lens = [max(c + n - rank + world - 1, 0) // world for c, n in lens]
 
     def paged(block_tokens, token_bytes, pad):
         blocks = [-(-n // block_tokens) for n in local_lens]
@@ -132,8 +130,9 @@ def _shard(rep: Replicated, world: int, rank: int, seed: int, interleave: int = 
     rep_mla = rep.mla.view(-1, mla_bytes)
     rep_index = _index_tokens(rep.index).view(-1, INDEX_ENTRY)
     for q, n_local in enumerate(local_lens):
+        # Local token i is the request's token world * i + rank.
         start = int(_page_start(lens)[q]) * PAGE
-        tokens = start + owned[q].cuda()
+        tokens = start + torch.arange(n_local, device="cuda") * world + rank
         blocks = mla_table[q, : -(-n_local // MLA_BLOCK)]
         local = mla[blocks].view(-1, mla_bytes)
         local[:n_local] = rep_mla[tokens]
@@ -180,7 +179,7 @@ def _common_metadata(lens, block_table=None, dcp=None):
 @pytest.fixture
 def workspace(monkeypatch):
     """Reserve 128 pages each for the MLA and indexer caches."""
-    from vllm.v1.attention.ops.gathered_context import context
+    from vllm.v1.attention.ops.dcp_shardq import context
 
     monkeypatch.setattr(context, "workspace_pages", lambda _: 128)
 
@@ -190,11 +189,11 @@ def workspace(monkeypatch):
     return size
 
 
-def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=(), interleave=1):
+def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=()):
     """`rank`'s plan to gather the cache (MLA, or indexer with INDEX_ENTRY
     bytes a token) of the rows of `cam` after `num_decodes`; under attention
     PCP `batch` holds the step's metadata and the rows' requests."""
-    from vllm.v1.attention.ops.gathered_context import context
+    from vllm.v1.attention.ops.dcp_shardq import context
 
     return context._plan(
         cam,
@@ -205,7 +204,6 @@ def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=(), interleave=1):
         index=token_bytes == INDEX_ENTRY,
         world=world,
         rank=rank,
-        interleave=interleave,
         device=torch.device("cuda"),
     )
 
@@ -213,13 +211,13 @@ def _plan(cam, token_bytes, world, rank, num_decodes=0, batch=(), interleave=1):
 def _push(plan, cache, dst_addrs):
     """What `GatheredContext.gather` pushes, into the workspaces at
     `dst_addrs`."""
-    from vllm.v1.attention.ops.gathered_context.gather import (
+    from vllm.v1.attention.ops.dcp_shardq.gather import (
         DCP_CONTEXT_PUSH_KERNEL,
     )
 
     DCP_CONTEXT_PUSH_KERNEL(
         cache=cache,
-        sections=plan.sections,
+        scale_bytes=plan.scale_bytes,
         block_table=plan.pushes[0].block_table,
         seq_lens=plan.pushes[0].seq_lens,
         page_starts=plan.pushes[0].page_starts,
@@ -227,7 +225,6 @@ def _push(plan, cache, dst_addrs):
         dst_addrs=dst_addrs,
         dst_offset=plan.offset,
         rank=plan.rank,
-        interleave=plan.interleave,
     )
 
 
@@ -245,13 +242,11 @@ def _local_workspace(mla_plan):
     return raw, mla, index
 
 
-def _push_all(rep: Replicated, world: int, num_dst: int = 2, interleave: int = 1):
+def _push_all(rep: Replicated, world: int, num_dst: int = 2):
     """Push every simulated rank's KV shards into `num_dst` local workspaces;
     returns them and each rank's (MLA, indexer) plans."""
-    shards = [
-        _shard(rep, world, r, seed=r, interleave=interleave) for r in range(world)
-    ]
-    plan = partial(_plan, world=world, interleave=interleave)
+    shards = [_shard(rep, world, r, seed=r) for r in range(world)]
+    plan = partial(_plan, world=world)
     plans = [
         (
             plan(_common_metadata(rep.lens, mla_table), rep.mla_bytes, rank=r),
@@ -296,10 +291,8 @@ def _check_workspace(ws_mla, ws_index, rep: Replicated, fill, num_decodes=0):
 
 @pytest.mark.parametrize("cache_dtype", list(MLA_TOKEN_BYTES))
 @pytest.mark.parametrize("scenario", list(SCENARIOS))
-@pytest.mark.parametrize("interleave", [1, 4, 64])
-def test_push_rebuilds_the_replicated_cache(
-    workspace, cache_dtype, scenario, interleave
-):
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_push_rebuilds_the_replicated_cache(workspace, cache_dtype, scenario, world):
     """The pushes rebuild the replicated caches in token order and write
     nothing else; the indexer's prefill key gather then reads the workspace
     exactly as the replicated cache."""
@@ -308,7 +301,7 @@ def test_push_rebuilds_the_replicated_cache(
     lens = SCENARIOS[scenario]
     workspace(MLA_TOKEN_BYTES[cache_dtype])
     rep = Replicated(lens, MLA_TOKEN_BYTES[cache_dtype])
-    workspaces, plans = _push_all(rep, 8, interleave=interleave)
+    workspaces, plans = _push_all(rep, world)
     for _, ws_mla, ws_index in workspaces:
         # Every token's entries; page tails stay untouched.
         _check_workspace(ws_mla, ws_index, rep, fill=True)
@@ -384,9 +377,7 @@ def test_plan_maps_rank_local_rows_to_their_requests(workspace, monkeypatch):
         compilation_config=None,
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
         speculative_config=None,
-        attention_config=SimpleNamespace(
-            hisparse_config=None, sparse_mla_attention_pcp_min_tokens=1
-        ),
+        attention_config=AttentionConfig(sparse_mla_shard_q_min_tokens=1),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=64)),
     )
     step = _common_metadata([(500, 1), (100, 8), (1000, 8), (0, 2)])
@@ -617,7 +608,7 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
     The profile run allocates the workspace and runs one full-size DCP-path
     step. DCP ShardQ steps (short pieces and leading decodes included) then
     match the DCP path, top-k included, without compiling any kernel after
-    warmup. Small steps, steps beyond the workspace, interleave-64 DCP and
+    warmup. Small steps, steps beyond the workspace, non-unit interleaves and
     disaggregated decode instances keep the DCP path.
     """
     from tests.v1.attention.utils import create_vllm_config
@@ -638,8 +629,8 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
         DeepseekV32IndexerMetadataBuilder,
     )
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
-    from vllm.v1.attention.ops.gathered_context import context as dcp
-    from vllm.v1.attention.ops.gathered_context.gather import DCP_CONTEXT_PUSH_KERNEL
+    from vllm.v1.attention.ops.dcp_shardq import context as dcp
+    from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
     from vllm.v1.worker.workspace import init_workspace_manager
 
     torch.accelerator.set_device_index(rank)
@@ -710,14 +701,9 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 )
             assert builder.plan_context is not None
             assert index_builder.plan_context is not None
-            # Push MLA entries, indexer values and scales separately.
-            index_values = INDEX_ENTRY - 4
             push_keys = [
-                ((), dict(world=world, sections=sections, interleave=1))
-                for sections in (
-                    ((0, mla_bytes),),
-                    ((0, index_values), (PAGE * index_values, 4)),
-                )
+                ((), dict(world=world, token_bytes=mla_bytes, scale_bytes=0)),
+                ((), dict(world=world, token_bytes=INDEX_ENTRY, scale_bytes=4)),
             ]
             assert registry._registrations[DCP_CONTEXT_PUSH_KERNEL] == push_keys
             registry.warmup()
@@ -762,7 +748,11 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
             monitoring = [False]
 
             def record(*, backend, event, fn_name, detail=None):
-                if monitoring[0]:
+                # Exchange kernels are outside JIT warmup.
+                if monitoring[0] and fn_name not in (
+                    "_shard_q_kernel",
+                    "_unshard_out_kernel",
+                ):
                     compiled.append(f"{backend} {event}: {fn_name}")
 
             jit_monitor._handle_jit_event = record
@@ -849,12 +839,6 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 out = forward(metadata).clone()
                 torch.accelerator.synchronize()
                 monitoring[0] = False
-                # Exchange kernels are outside JIT warmup.
-                compiled[:] = [
-                    c
-                    for c in compiled
-                    if "_push_tokens" not in c and "_push_heads" not in c
-                ]
                 assert not compiled, (name, compiled)
                 # The keys of the DCP path's cross-rank top-k merge, up to the
                 # order of near-tied (bf16) scores at the top-k boundary.
@@ -919,15 +903,16 @@ def _layer_worker(rank, world, init_file, cache_dtype, kernel, comm_backend):
                 assert builder.build(0, step).prefill_batch is None
 
             # Attention PCP with DCP requires interleave 1.
-            config.parallel_config.cp_kv_cache_interleave_size = 64
-            next_attn = _dsa_layer(config, topk_buffer, layer_index=1)
-            assert next_attn.mla_attn.mla_attn.parallel_group is None
+            for layer_index, interleave in enumerate((4, 64), start=1):
+                config.parallel_config.cp_kv_cache_interleave_size = interleave
+                next_attn = _dsa_layer(config, topk_buffer, layer_index)
+                assert next_attn.mla_attn.mla_attn.parallel_group is None
             # A disaggregated decode instance reserves no workspace.
             config.parallel_config.cp_kv_cache_interleave_size = 1
             config.kv_transfer_config = KVTransferConfig(
                 kv_connector="NixlConnector", kv_role="kv_consumer"
             )
-            decode_attn = _dsa_layer(config, topk_buffer, layer_index=2)
+            decode_attn = _dsa_layer(config, topk_buffer, layer_index=3)
             assert decode_attn.mla_attn.mla_attn.parallel_group is None
         finally:
             cleanup_dist_env_and_memory()

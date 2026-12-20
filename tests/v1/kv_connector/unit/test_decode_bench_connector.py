@@ -648,16 +648,18 @@ def test_decode_bench_connector_skips_null_padding():
 def test_decode_bench_connector_uses_per_group_dcp_block_sizes(indexer_only):
     """DCP scales only blocks belonging to the sharded group."""
     block_size = 16
-    dcp = 2
+    dcp_world_size = 2
     vllm_config = create_vllm_config(
         block_size=block_size,
         kv_connector="DecodeBenchConnector",
     )
     parallel = vllm_config.parallel_config
     if indexer_only:
-        parallel.decode_context_parallel_group_sizes[ParallelGroup.INDEXER] = dcp
+        parallel.decode_context_parallel_group_sizes[ParallelGroup.INDEXER] = (
+            dcp_world_size
+        )
     else:
-        parallel.decode_context_parallel_size = dcp
+        parallel.decode_context_parallel_size = dcp_world_size
     full_attention = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
@@ -684,7 +686,7 @@ def test_decode_bench_connector_uses_per_group_dcp_block_sizes(indexer_only):
             ],
         ),
     )
-    num_external_tokens = block_size * dcp + 1
+    num_external_tokens = block_size * dcp_world_size + 1
     request = create_request(
         request_id=1,
         num_tokens=num_external_tokens + 1,

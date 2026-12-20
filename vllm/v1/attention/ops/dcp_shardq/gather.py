@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Push a DCP rank's KV shard into every rank's gathered context workspace.
 
-Under DCP, ranks store consecutive groups of `interleave` tokens in turn. This
+Under DCP (interleave 1) rank `r` of `W` stores global token `t` iff
+`t % W == r`, at local position `t // W` of its MLA and indexer caches. This
 kernel copies the rank's tokens byte for byte to their global positions in
 every rank's workspace, which holds each request's tokens in order in dense
 64-token pages of the same formats. CTA (x, y) moves eight local tokens of
@@ -26,7 +27,7 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     CuTeDSLLaunchSpec,
     VllmCuTeDSLJitKernel,
 )
-from vllm.v1.attention.ops.gathered_context import PAGE_TOKENS
+from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS
 
 
 @dsl_user_op
@@ -108,10 +109,8 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
     @dataclass(frozen=True)
     class CompileKey:
         world: int
-        # A page's sections: (byte offset, bytes per token). An MLA page holds
-        # its tokens' entries, an indexer page their values, then their scales.
-        sections: tuple[tuple[int, int], ...]
-        interleave: int
+        token_bytes: int
+        scale_bytes: int
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -119,11 +118,16 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         tokens_per_cta = DcpContextPushKernel.tokens_per_cta
         ctas_per_page = PAGE_TOKENS // tokens_per_cta
         world = compile_key.world
-        interleave = compile_key.interleave
-        sections = compile_key.sections
-        for _, token_bytes in sections:
-            assert token_bytes == 4 or token_bytes % 16 == 0
-        page_bytes = PAGE_TOKENS * sum(token_bytes for _, token_bytes in sections)
+        page_bytes = PAGE_TOKENS * compile_key.token_bytes
+        scale_bytes = compile_key.scale_bytes
+        values = compile_key.token_bytes - scale_bytes
+        assert values % 16 == 0
+        # An indexer page holds its tokens' values, then their scales.
+        sections = (
+            ((0, values), (PAGE_TOKENS * values, scale_bytes))
+            if scale_bytes
+            else ((0, values),)
+        )
 
         @cute.jit
         def copy_tokens(
@@ -133,20 +137,20 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             rank: Int32,
             local0: Int32,
             num_tokens: Int32,
+            page_bytes: int,
             section: int,
             token_bytes: int,
         ):
             # Vector v: local token local0 + v // vecs, chunk v % vecs of 16 B
-            # (4 B for the scales).
+            # (4 B for the scales). Local token i is global token world * i + rank.
             width = 4 if token_bytes == 4 else 16
             vecs = token_bytes // width
             v = Int32(cute.arch.thread_idx()[0])
             while v < num_tokens * vecs:
                 i = local0 + v // vecs
                 col = Int64((v % vecs) * width)
-                group = i // interleave * world + rank
-                token = group * interleave + i % interleave
-                src_addr = src + section + Int64(i % PAGE_TOKENS) * token_bytes + col
+                token = i * world + rank
+                src_addr = src + section + Int64(i) * token_bytes + col
                 dst_offset = (
                     (dst_page + Int64(token // PAGE_TOKENS)) * page_bytes
                     + section
@@ -177,17 +181,16 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         ):
             bidx, req, _ = cute.arch.block_idx()
             page = bidx // ctas_per_page
-            local0 = bidx * tokens_per_cta
-            rounds = seq_lens[req] // (world * interleave)
-            tail = seq_lens[req] - (rounds * world + rank) * interleave
-            local_seq_len = rounds * interleave + cutlass.min(
-                cutlass.max(tail, 0), interleave
-            )
+            local0 = (bidx % ctas_per_page) * tokens_per_cta
+            seq_len = seq_lens[req]
+            local_seq_len = cutlass.max(seq_len - rank + world - 1, 0) // world
+            first_local = page * PAGE_TOKENS + local0
             num_tokens = cutlass.max(
-                cutlass.min(local_seq_len - local0, tokens_per_cta), 0
+                cutlass.min(local_seq_len - first_local, tokens_per_cta), 0
             )
             if num_tokens > 0:
-                dst_page = Int64(page_starts[req])
+                # Local page j holds global tokens [W * 64 * j, W * 64 * (j + 1)).
+                dst_page = Int64(page_starts[req]) + Int64(world * page)
                 dst = [Int64(dst_addrs[d]) + dst_offset for d in range(world)]
                 # Blocks may span several pages.
                 src = (
@@ -205,6 +208,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
                         rank,
                         local0,
                         num_tokens,
+                        page_bytes,
                         section,
                         token_bytes,
                     )
@@ -241,23 +245,30 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
 
         return host_entrypoint
 
-    def get_warmup_keys(self, **key: Any) -> list[CompileKey]:  # type: ignore[override]
+    def get_warmup_keys(self, **key: int) -> list[CompileKey]:  # type: ignore[override]
         return [self.CompileKey(**key)]
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
-        return (
-            Int64(0),
-            Int64(0),
-            Int32(1),
-            cute.runtime.make_fake_tensor(
+        def table():
+            return cute.runtime.make_fake_tensor(
                 Int32,
                 (cute.sym_int(), cute.sym_int()),
                 stride=(cute.sym_int(), 1),
                 assumed_align=4,
-            ),
-            make_fake_tensor(Int32, (cute.sym_int(),)),
-            make_fake_tensor(Int32, (cute.sym_int(),)),
-            make_fake_tensor(Int64, (compile_key.world,)),
+            )
+
+        def vector():
+            return make_fake_tensor(Int32, (cute.sym_int(),))
+
+        dst_addrs = make_fake_tensor(Int64, (compile_key.world,))
+        return (
+            Int64(0),
+            Int64(0),
+            Int32(1),
+            table(),
+            vector(),
+            vector(),
+            dst_addrs,
             Int64(0),
             Int32(0),
             Int32(1),
@@ -268,7 +279,7 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         self,
         *,
         cache: torch.Tensor,
-        sections: tuple[tuple[int, int], ...],
+        scale_bytes: int,
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
         page_starts: torch.Tensor,
@@ -276,15 +287,13 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         dst_addrs: torch.Tensor,
         dst_offset: int,
         rank: int,
-        interleave: int,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
-        """Push this rank's shard of each request's `seq_lens` tokens of a
-        DCP-local `cache` ([blocks, block_size, page bytes / 64] bytes, blocks
-        of whole 64-token pages) to the workspace pages from
-        `page_starts` on, at `dst_offset` in every workspace of
-        `dst_addrs`."""
-        assert cache.element_size() == 1 and cache.shape[1] % PAGE_TOKENS == 0
-        compile_key = self.CompileKey(dst_addrs.shape[0], sections, interleave)
+        """Push this rank's KV of each request's `seq_lens` tokens to the
+        workspace pages from `page_starts` on. The cache is a byte view of
+        [blocks, block_size, token_bytes]."""
+        assert cache.shape[1] % PAGE_TOKENS == 0
+        assert cache.element_size() == 1 and cache.stride(1) == cache.shape[2]
+        compile_key = self.CompileKey(dst_addrs.shape[0], cache.shape[-1], scale_bytes)
         return compile_key, (
             cache.data_ptr(),
             cache.stride(0),

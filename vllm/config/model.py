@@ -1707,6 +1707,13 @@ class ModelConfig:
         if cls is not None:
             cls.verify_and_update_model_config(self)
 
+    @property
+    def qkv_parallel_group(self) -> ParallelGroup | None:
+        """Fused QKV can use the query group if the model follows its head split."""
+        if self._model_info.supports_qkv_replication and not self.use_mla:
+            return ParallelGroup.Q_PROJ
+        return None
+
     def verify_with_parallel_config(
         self,
         parallel_config: ParallelConfig,
@@ -1744,13 +1751,11 @@ class ModelConfig:
 
         prefill_context_parallel_size = parallel_config.prefill_context_parallel_size
         decode_context_parallel_size = parallel_config.decode_context_parallel_size
-        q_tp = parallel_config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
-        if not self.use_mla and q_tp != tensor_parallel_size:
-            if not self._model_info.supports_qkv_replication:
-                raise ValueError(f"{self.architecture} does not support -tp.q_proj.")
-        elif (
-            not self.use_mla
-            and decode_context_parallel_size > prefill_context_parallel_size
+        qkv_tp = parallel_config.for_group(self.qkv_parallel_group).tensor_parallel_size
+        if (
+            decode_context_parallel_size > prefill_context_parallel_size
+            and not self.use_mla
+            and qkv_tp == tensor_parallel_size
         ):
             if decode_context_parallel_size % prefill_context_parallel_size != 0:
                 raise ValueError(
@@ -1983,8 +1988,8 @@ class ModelConfig:
         # the tensor parallel size. We will replicate the KV heads in the
         # case where the number of KV heads is smaller than the tensor
         # parallel size so each GPU has at least one KV head.
-        q_proj_parallel_config = parallel_config.for_group(ParallelGroup.Q_PROJ)
-        return max(1, total_num_kv_heads // q_proj_parallel_config.tensor_parallel_size)
+        parallel_config = parallel_config.for_group(self.qkv_parallel_group)
+        return max(1, total_num_kv_heads // parallel_config.tensor_parallel_size)
 
     def get_num_attention_heads(
         self,
@@ -1998,9 +2003,7 @@ class ModelConfig:
         """
         arch_config = arch_config or self.model_arch_config
         num_heads = arch_config.total_num_attention_heads
-        # MLA layers hold a wider TP group's heads in their query projection only.
-        if not self.use_mla:
-            parallel_config = parallel_config.for_group(ParallelGroup.Q_PROJ)
+        parallel_config = parallel_config.for_group(self.qkv_parallel_group)
         return num_heads // parallel_config.tensor_parallel_size
 
     def get_num_experts(self) -> int:

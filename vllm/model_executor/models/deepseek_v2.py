@@ -77,10 +77,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mla import (
-    MLAModules,
-    MultiHeadLatentAttentionWrapper,
-)
+from vllm.model_executor.layers.mla import MLAModules, MultiHeadLatentAttentionWrapper
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     per_token_group_quant_fp8,
@@ -647,8 +644,6 @@ class DeepseekV2Attention(nn.Module):
 
 
 class DeepseekV32IndexerCache(torch.nn.Module, AttentionLayerBase):
-    parallel_group = ParallelGroup.INDEXER
-
     def __init__(
         self, head_dim: int, dtype: torch.dtype, prefix: str, cache_config: CacheConfig
     ):
@@ -739,6 +734,7 @@ class Indexer(nn.Module):
             prefix=f"{prefix}.k_cache",
             cache_config=cache_config,
         )
+        self.k_cache.parallel_group = ParallelGroup.INDEXER
         self.max_model_len = vllm_config.model_config.max_model_len
         self.prefix = prefix
         from vllm.v1.attention.backends.mla.indexer import get_max_prefill_buffer_size
@@ -1139,9 +1135,8 @@ class DeepseekV2MLAAttention(nn.Module):
             if self.q_lora_rank is None
             else None,
             q_a_layernorm=self.q_a_layernorm if self.q_lora_rank is not None else None,
-            q_b_proj=query_proj if self.q_lora_rank is not None else None,
-            q_proj=query_proj if self.q_lora_rank is None else None,
-            dcp_q_replicate=query_proj.tp_size < tp_size,
+            q_b_proj=self.q_b_proj if self.q_lora_rank is not None else None,
+            q_proj=self.q_proj if self.q_lora_rank is None else None,
             indexer=self.indexer,
             indexer_rotary_emb=self.indexer_rope_emb,
             is_sparse=self.is_v32,

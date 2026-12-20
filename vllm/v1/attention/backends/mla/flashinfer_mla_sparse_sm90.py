@@ -579,22 +579,21 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             if hisparse
             else None
         )
-        # Each PCP rank processes its own prefill tokens with all heads.
-        self.pcp_state: _SM90State | None = None
+        self.shardq_state: _SM90State | None = None
         if impl.use_shardq:
             world = get_pcp_group(ParallelGroup.ATTENTION).world_size
             scheduler = vllm_config.scheduler_config
             # Each rank owns at most two rounded chunks per request.
-            rank_tokens = min(
+            rank_rows = min(
                 scheduler.max_num_batched_tokens,
                 -(-scheduler.max_num_batched_tokens // world)
                 + 2 * scheduler.max_num_seqs,
             )
-            self.pcp_state = _SM90State(
+            self.shardq_state = _SM90State(
                 device,
                 impl.num_heads * world,
                 kv_plan_dtype,
-                rank_tokens,
+                rank_rows,
                 topk_indices_buffer.shape[1],
                 impl.kv_lora_rank,
                 impl.qk_rope_head_dim,
@@ -684,10 +683,10 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             num_rows = metadata.num_decode_tokens
             kv_lens = kv_lens[:num_rows]
         if prefill_topk_start is not None:
-            assert self.pcp_state is not None
-            metadata.state = metadata.prefill_state = self.pcp_state
+            assert self.shardq_state is not None
+            metadata.state = metadata.prefill_state = self.shardq_state
             self._plan(
-                self.pcp_state, kv_lens, None, exact, common_attn_metadata, metadata
+                self.shardq_state, kv_lens, None, exact, common_attn_metadata, metadata
             )
             return metadata
         if separate_prefill_start is not None:

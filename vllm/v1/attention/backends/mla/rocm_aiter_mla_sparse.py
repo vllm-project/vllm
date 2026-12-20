@@ -991,7 +991,7 @@ class ROCMAiterMLASparseMetadataBuilder(
             [max_num_batched_tokens + 1], dtype=torch.int32, device=device
         )
         if self.plan_rank_local:
-            self._pcp_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
+            self._shardq_kv_indptr = torch.zeros_like(self.paged_kv_indptr)
 
         # ----- Persistent MLA metadata buffers -----
         # The aiter sparse decode kernel supports a "persistent" path that
@@ -1320,7 +1320,7 @@ class ROCMAiterMLASparseMetadataBuilder(
         decode prefix, whose indices are remapped by the decode call."""
         cam = common_attn_metadata
         num_rows = int(cam.query_start_loc_cpu[cam.num_reqs])
-        indptr = self._pcp_kv_indptr[: num_rows + 1]
+        indptr = self._shardq_kv_indptr[: num_rows + 1]
         sparse_seqlen = generate_sparse_seqlen_triton(
             cam.seq_lens[: cam.num_reqs],
             cam.query_start_loc[: cam.num_reqs + 1],

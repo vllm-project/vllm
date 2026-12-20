@@ -2252,9 +2252,9 @@ def initialize_model_parallel(
     from vllm.config.engram import is_ple_engram_model
 
     config = get_current_vllm_config()
+    data_parallel_size = config.parallel_config.data_parallel_size
+    enable_elastic_ep = config.parallel_config.enable_elastic_ep
     parallel_config = config.parallel_config
-    data_parallel_size = parallel_config.data_parallel_size
-    enable_elastic_ep = parallel_config.enable_elastic_ep
     coord_store: Store | None = None
     if enable_elastic_ep:
         coord_store = get_cached_tcp_store_client(
@@ -2289,6 +2289,8 @@ def initialize_model_parallel(
     # all the ranks in the same DP group should generate simultaneously,
     # i.e. the `generate` call in the same DP group should be called together,
     # otherwise it will cause deadlock.
+    # to get group_ranks for each dimension, transpose that dimension to the
+    # last dimension, then reshape to 2D, then unbind the last dimension
     all_ranks = torch.arange(world_size).reshape(
         -1,
         data_parallel_size,
@@ -2298,42 +2300,19 @@ def initialize_model_parallel(
     )  # noqa
 
     def init_group(
-        name: str,
-        ranks: torch.Tensor,
-        size: int,
-        *,
-        broadcast: bool = False,
-        stateless: bool = False,
-        use_all2all: bool = False,
-        use_device_communicator: bool = True,
+        name: str, ranks: torch.Tensor, size: int, *, broadcast: bool = False
     ) -> GroupCoordinator:
-        group_ranks = ranks.reshape(-1, size).tolist()
-        if stateless:
-            assert coord_store is not None
-            with _elastic_join_warmup_ctx():
-                return _init_stateless_group(
-                    group_ranks,
-                    name,
-                    parallel_config.data_parallel_master_ip,
-                    backend,
-                    coord_store=coord_store,
-                    use_all2all=use_all2all,
-                )
         return init_model_parallel_group(
-            group_ranks,
+            ranks.reshape(-1, size).tolist(),
             get_world_group().local_rank,
             backend,
             use_message_queue_broadcaster=broadcast,
             group_name=name,
-            use_all2all=use_all2all,
-            use_device_communicator=use_device_communicator,
         )
 
     tp = tensor_model_parallel_size
     tp_ranks = local_all_ranks if enable_elastic_ep else all_ranks
     pcp_ranks = tp_ranks.transpose(-1, -2)
-    pp_ranks = tp_ranks.transpose(-1, -3)
-    ep_ranks = all_ranks.transpose(1, 2)  # ExternalDP x PP x DP x PCP x TP
 
     global _TP
     assert _TP is None, "tensor model parallel group is already initialized"
@@ -2351,18 +2330,31 @@ def initialize_model_parallel(
 
     global _ETP
     assert _ETP is None, "Engram tensor-parallel group is already initialized"
-    engram_config = config.engram_config
-    etp = (
-        engram_config.get_parallel_size(parallel_config)
-        if engram_config is not None
-        else tp
+    engram_tensor_parallel_size = (
+        config.engram_config.get_parallel_size(parallel_config)
+        if config.engram_config is not None
+        else tensor_model_parallel_size
     )
-    _ETP = _TP if etp == tp else init_group("etp", all_ranks.movedim(1, 3), etp)
+    if engram_tensor_parallel_size == tensor_model_parallel_size:
+        _ETP = _TP
+    else:
+        group_ranks = (
+            all_ranks.permute(0, 2, 3, 1, 4)
+            .reshape(-1, engram_tensor_parallel_size)
+            .unbind(0)
+        )
+        _ETP = init_model_parallel_group(
+            [ranks.tolist() for ranks in group_ranks],
+            get_world_group().local_rank,
+            backend,
+            group_name="etp",
+        )
 
     # Build the node-local DP group used to shard or share an Engram table.
     global _ENGRAM_DP
     assert _ENGRAM_DP is None, "engram data parallel group is already initialized"
     engram_dp_size = 1
+    engram_config = config.engram_config
     if (
         engram_config is not None
         and config.model_config is not None
@@ -2395,7 +2387,15 @@ def initialize_model_parallel(
                 * prefill_context_model_parallel_size,
             )
     if 1 < engram_dp_size < data_parallel_size:
-        _ENGRAM_DP = init_group("edp", all_ranks.movedim(1, -1), engram_dp_size)
+        group_ranks = (
+            all_ranks.permute(0, 2, 3, 4, 1).reshape(-1, engram_dp_size).unbind(0)
+        )
+        _ENGRAM_DP = init_model_parallel_group(
+            [x.tolist() for x in group_ranks],
+            get_world_group().local_rank,
+            backend,
+            group_name="edp",
+        )
         logger.info_once(
             "Engram node-local DP group size: %d (TP=%d)",
             engram_dp_size,
@@ -2425,52 +2425,129 @@ def initialize_model_parallel(
     # Build the pipeline model-parallel groups.
     global _PP
     assert _PP is None, "pipeline model parallel group is already initialized"
-    _PP = init_group("pp", pp_ranks, pipeline_model_parallel_size)
+    group_ranks = (
+        all_ranks.transpose(2, 4).reshape(-1, pipeline_model_parallel_size).unbind(0)
+    )
+    group_ranks = [x.tolist() for x in group_ranks]
+    if enable_elastic_ep:
+        group_ranks = (
+            local_all_ranks.transpose(0, 2)
+            .reshape(-1, pipeline_model_parallel_size)
+            .unbind(0)
+        )
+        group_ranks = [x.tolist() for x in group_ranks]
+    _PP = init_model_parallel_group(
+        group_ranks, get_world_group().local_rank, backend, group_name="pp"
+    )
 
     # Build one PP group per rank for `single_pp_stage()`.
     global _PP_SINGLE_STAGE, _PP_BROADCAST
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
     assert _PP_BROADCAST is None, "PP broadcast group is already initialized"
     if pipeline_model_parallel_size > 1:
-        _PP_SINGLE_STAGE = init_group("pp_single_stage", pp_ranks, 1)
-        _PP_BROADCAST = init_group(
-            "pp_broadcast",
-            pp_ranks,
-            pipeline_model_parallel_size,
+        _PP_SINGLE_STAGE = init_model_parallel_group(
+            [[rank] for ranks in group_ranks for rank in ranks],
+            get_world_group().local_rank,
+            backend,
+            group_name="pp_single_stage",
+        )
+        _PP_BROADCAST = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="pp_broadcast",
             use_device_communicator=False,
         )
 
     global _DP
     assert _DP is None, "data parallel group is already initialized"
-    _DP = init_group(
-        "dp", all_ranks.transpose(1, 4), data_parallel_size, stateless=enable_elastic_ep
-    )
+    group_ranks = all_ranks.transpose(1, 4).reshape(-1, data_parallel_size).unbind(0)
+    group_ranks = [x.tolist() for x in group_ranks]
+    if enable_elastic_ep:
+        with _elastic_join_warmup_ctx():
+            _DP = _init_stateless_group(
+                group_ranks,
+                "dp",
+                parallel_config.data_parallel_master_ip,
+                backend,
+                coord_store=coord_store,
+            )
+    else:
+        _DP = init_model_parallel_group(
+            group_ranks, get_world_group().local_rank, backend, group_name="dp"
+        )
     if 1 < engram_dp_size == data_parallel_size:
+        # Same ranks as the DP group: reuse its communicators.
         _ENGRAM_DP = _DP
 
     global _EP
     assert _EP is None, "expert parallel group is already initialized"
+    # Don't create EP group for dense models.
     if config.model_config is None or config.model_config.is_moe:
-        ep_size = data_parallel_size * prefill_context_model_parallel_size * tp
-        _EP = init_group(
-            "ep",
-            ep_ranks,
-            ep_size,
-            stateless=enable_elastic_ep,
-            use_all2all=parallel_config.use_all2all,
+        group_ranks = (
+            all_ranks.transpose(1, 2)
+            .reshape(
+                -1,
+                data_parallel_size
+                * prefill_context_model_parallel_size
+                * tensor_model_parallel_size,
+            )
+            .unbind(0)
         )
-        # Isolate EPLB collectives from the MoE forward pass on the same ranks.
+        group_ranks = [x.tolist() for x in group_ranks]
+        use_all2all = parallel_config.use_all2all
+        if enable_elastic_ep:
+            with _elastic_join_warmup_ctx():
+                _EP = _init_stateless_group(
+                    group_ranks,
+                    "ep",
+                    parallel_config.data_parallel_master_ip,
+                    backend,
+                    coord_store=coord_store,
+                    use_all2all=use_all2all,
+                )
+        else:
+            _EP = init_model_parallel_group(
+                group_ranks,
+                get_world_group().local_rank,
+                backend,
+                group_name="ep",
+                use_all2all=use_all2all,
+            )
+
+        # Create EPLB group with the same ranks as EP if EPLB is enabled.
+        # This is a separate process group to isolate EPLB communications
+        # from MoE forward pass collectives and prevent deadlocks when
+        # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        eplb = parallel_config.eplb_config
-        if parallel_config.enable_eplb and eplb.rebalance:
-            _EPLB = init_group(
-                "eplb",
-                ep_ranks,
-                ep_size,
-                stateless=enable_elastic_ep,
-                use_device_communicator=eplb.communicator == "pynccl",
-            )
+        # A static placement (rebalance=False) never moves expert weights.
+        if (
+            config.parallel_config.enable_eplb
+            and config.parallel_config.eplb_config.rebalance
+        ):
+            if enable_elastic_ep:
+                with _elastic_join_warmup_ctx():
+                    _EPLB = _init_stateless_group(
+                        group_ranks,
+                        "eplb",
+                        parallel_config.data_parallel_master_ip,
+                        backend,
+                        coord_store=coord_store,
+                    )
+            else:
+                # Only the pynccl EPLB communicator uses the device communicator;
+                # building it unused allocates NCCL buffers on every rank.
+                eplb_comm = config.parallel_config.eplb_config.communicator
+                _EPLB = init_model_parallel_group(
+                    group_ranks,
+                    get_world_group().local_rank,
+                    backend,
+                    group_name="eplb",
+                    use_device_communicator=eplb_comm == "pynccl",
+                )
+    # If no EP group needed, _EP remains None
+    # If no EPLB group needed, _EPLB remains None
 
     logger.info_once(
         "rank %s in world size %s is assigned as "

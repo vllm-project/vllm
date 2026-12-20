@@ -64,7 +64,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.attention.ops.gathered_context.context import GatheredContext
+    from vllm.v1.attention.ops.dcp_shardq.context import GatheredContext
 
 logger = init_logger(__name__)
 
@@ -563,24 +563,19 @@ class BuildPrefillChunkMetadataKernel(
             input_variant=input_variant,
         )
 
-    def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
+    def get_warmup_keys(
+        self, vllm_config: VllmConfig, parallel_group: ParallelGroup | None = None
+    ) -> list[CompileKey]:
         max_tokens = max(1, min(vllm_config.scheduler_config.max_num_batched_tokens, 8))
         hf_text_config = vllm_config.model_config.hf_text_config
-        parallel_config = vllm_config.parallel_config.for_group(ParallelGroup.INDEXER)
+        parallel_config = vllm_config.parallel_config.for_group(parallel_group)
         dcp_world = parallel_config.decode_context_parallel_size
         dcp_interleave = parallel_config.cp_kv_cache_interleave_size
-        dcp_rank = (
-            get_dcp_group(ParallelGroup.INDEXER).rank_in_group if dcp_world > 1 else 0
-        )
+        dcp_rank = get_dcp_group(parallel_group).rank_in_group if dcp_world > 1 else 0
         dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world)]
         # Prefill queries split by token: model-wide or attention PCP.
-        query_split = (
-            vllm_config.parallel_config.for_group(
-                ParallelGroup.ATTENTION
-            ).prefill_context_parallel_size
-            > 1
-        )
-        if dcp_world > 1 and query_split:
+        attention = vllm_config.parallel_config.for_group(ParallelGroup.ATTENTION)
+        if dcp_world > 1 and attention.prefill_context_parallel_size > 1:
             # Under DCP, a rank-local batch plans its prefill chunks over a
             # gathered, non-DCP context, at rank 0 / world 1. Warm it so one
             # rank cannot enter a collective while another rank is still
@@ -690,7 +685,7 @@ class DeepseekV32IndexerPrefillMetadata:
     chunks: list[DeepseekV32IndexerPrefillChunkMetadata]
     max_prefill_seq_len: int = -1
     # Under DCP, the context the chunks score over (see
-    # vllm.v1.attention.ops.gathered_context).
+    # vllm.v1.attention.ops.dcp_shardq).
     gathered_context: "GatheredContext | None" = None
 
 
@@ -1016,8 +1011,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
         parallel_config = self.vllm_config.parallel_config
+        layers = self.vllm_config.compilation_config.static_forward_context
+        cache = layers.get(self.layer_names[0]) if self.layer_names else None
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
-            self.kv_cache_spec.dcp_sharded, ParallelGroup.INDEXER
+            self.kv_cache_spec.dcp_sharded, getattr(cache, "parallel_group", None)
         )
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
