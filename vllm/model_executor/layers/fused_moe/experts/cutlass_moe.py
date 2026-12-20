@@ -505,6 +505,142 @@ def _prepare_topk_ids_for_cutlass_fp4_moe(
     return remap_topk_to_local(topk_ids, expert_map, out_dtype=torch.int32)
 
 
+def _tensor_byte_span(t: torch.Tensor) -> tuple[int, int]:
+    start = t.data_ptr()
+    if t.numel() == 0:
+        return start, start
+    if t.is_contiguous():
+        return start, start + t.numel() * t.element_size()
+    max_offset = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+    return start, start + (max_offset + 1) * t.element_size()
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    a_start, a_end = _tensor_byte_span(a)
+    b_start, b_end = _tensor_byte_span(b)
+    return a_start < b_end and b_start < a_end
+
+
+def _select_cutlass_fp4_c3(
+    output: torch.Tensor,
+    workspace13: torch.Tensor,
+    workspace2: torch.Tensor | None,
+    m: int,
+    topk: int,
+    k: int,
+) -> torch.Tensor:
+    c3_shape = (m * topk, k)
+    c3 = _resize_cache(workspace13, c3_shape)
+    if (
+        _tensors_overlap(output, c3)
+        and workspace2 is not None
+        and workspace2.is_contiguous()
+        and workspace2.data_ptr() % 16 == 0
+        and workspace2.numel() >= m * topk * k
+        and workspace2.dtype == workspace13.dtype
+        and workspace2.device == workspace13.device
+    ):
+        c3_alt = _resize_cache(workspace2, c3_shape)
+        if not _tensors_overlap(output, c3_alt):
+            return c3_alt
+    return c3
+
+
+def _finalize_cutlass_fp4_moe_output(
+    output: torch.Tensor,
+    c3: torch.Tensor,
+    topk_weights: torch.Tensor,
+    c_map: torch.Tensor,
+    expert_offsets: torch.Tensor,
+    m: int,
+    num_topk: int,
+    k: int,
+    out_dtype: torch.dtype,
+    apply_router_weight_on_input: bool,
+) -> None:
+    assert output.dtype == out_dtype
+    if m == 0:
+        return
+    if num_topk == 0:
+        output.zero_()
+        return
+
+    can_use_vec128 = (
+        c3.shape == (m * num_topk, k)
+        and c3.dtype == out_dtype
+        and c3.is_contiguous()
+        and c3.data_ptr() % 16 == 0
+        and (k * c3.element_size()) % 16 == 0
+        and c_map.device == c3.device
+        and c_map.is_contiguous()
+        and c_map.dtype == torch.int32
+        and c_map.numel() == m * num_topk
+    )
+    use_direct_shuffle = (
+        can_use_vec128 and apply_router_weight_on_input and num_topk == 1
+    )
+    use_moe_unpermute = (
+        can_use_vec128
+        and not apply_router_weight_on_input
+        and moe_permute_unpermute_supported()
+        and topk_weights.device == c3.device
+        and topk_weights.shape == (m, num_topk)
+        and expert_offsets.device == c3.device
+        and expert_offsets.ndim == 1
+        and expert_offsets.numel() > 0
+        and expert_offsets.dtype in (torch.int32, torch.int64)
+    )
+
+    if use_direct_shuffle or use_moe_unpermute:
+        direct = (
+            output.shape == (m, k)
+            and output.device == c3.device
+            and output.is_contiguous()
+            and output.data_ptr() % 16 == 0
+            and not _tensors_overlap(output, c3)
+        )
+        target = (
+            output if direct else torch.empty((m, k), dtype=out_dtype, device=c3.device)
+        )
+        if use_direct_shuffle:
+            ops.shuffle_rows(c3, c_map, output_tensor=target)
+        else:
+            weights = (
+                topk_weights
+                if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
+                else topk_weights.to(
+                    dtype=torch.float32, memory_format=torch.contiguous_format
+                )
+            )
+            # get_cutlass_moe_mm_data writes non-negative sentinels (m * num_topk)
+            # into c_map for invalid/EP-masked routes; moe_unpermute skips any row
+            # >= expert_offsets[-1] (total valid tokens).
+            moe_unpermute(
+                out=target,
+                permuted_hidden_states=c3,
+                topk_weights=weights,
+                inv_permuted_idx=c_map,
+                expert_first_token_offset=expert_offsets[-1:].to(torch.int64),
+            )
+        if not direct:
+            output.copy_(target, non_blocking=True)
+        return
+
+    c3 = ops.shuffle_rows(c3, c_map)
+    if not apply_router_weight_on_input:
+        output.copy_(
+            (
+                c3.view(m, num_topk, k)
+                * topk_weights.view(m, num_topk, 1).to(out_dtype)
+            ).sum(dim=1),
+            non_blocking=True,
+        )
+    else:
+        output.copy_(c3.view(m, num_topk, k).sum(dim=1), non_blocking=True)
+
+
 def run_cutlass_moe_fp4(
     output: torch.Tensor,
     a: torch.Tensor,
@@ -639,7 +775,6 @@ def run_cutlass_moe_fp4(
     )
     c1 = _resize_cache(workspace13, (m * topk, w1_n))
     c2 = _resize_cache(workspace2, (m * topk, n))
-    c3 = _resize_cache(workspace13, (m * topk, k))
     ops.cutlass_fp4_moe_mm(
         c1,
         rep_a_fp4,
@@ -672,6 +807,7 @@ def run_cutlass_moe_fp4(
             c2, a2_gscale, expert_offsets, blockscale_offsets, num_topk
         )
 
+    c3 = _select_cutlass_fp4_c3(output, workspace13, workspace2, m, topk, k)
     ops.cutlass_fp4_moe_mm(
         c3,
         int_fp4,
@@ -685,19 +821,18 @@ def run_cutlass_moe_fp4(
     )
     del int_fp4, int_blockscale
 
-    c3 = ops.shuffle_rows(c3, c_map)
-
-    assert output.dtype == out_dtype
-    if not apply_router_weight_on_input:
-        output.copy_(
-            (
-                c3.view(m, num_topk, k)
-                * topk_weights.view(m, num_topk, 1).to(out_dtype)
-            ).sum(dim=1),
-            non_blocking=True,
-        )
-    else:
-        output.copy_(c3.view(m, num_topk, k).sum(dim=1), non_blocking=True)
+    _finalize_cutlass_fp4_moe_output(
+        output=output,
+        c3=c3,
+        topk_weights=topk_weights,
+        c_map=c_map,
+        expert_offsets=expert_offsets,
+        m=m,
+        num_topk=num_topk,
+        k=k,
+        out_dtype=out_dtype,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+    )
     return
 
 
@@ -933,7 +1068,6 @@ def run_cutlass_moe_mxfp4(
     )
     c1 = _resize_cache(workspace13, (m * topk, w1_n))
     c2 = _resize_cache(workspace2, (m * topk, n))
-    c3 = _resize_cache(workspace13, (m * topk, k))
 
     ops.cutlass_mxfp4_moe_mm(
         c1,
@@ -973,6 +1107,7 @@ def run_cutlass_moe_mxfp4(
             sorted_expert_ids,
         )
 
+    c3 = _select_cutlass_fp4_c3(output, workspace13, workspace2, m, topk, k)
     ops.cutlass_mxfp4_moe_mm(
         c3,
         int_fp4,
@@ -985,19 +1120,18 @@ def run_cutlass_moe_mxfp4(
     )
     del int_fp4, int_blockscale
 
-    c3 = ops.shuffle_rows(c3, c_map)
-
-    assert output.dtype == out_dtype
-    if not apply_router_weight_on_input:
-        output.copy_(
-            (
-                c3.view(m, num_topk, k)
-                * topk_weights.view(m, num_topk, 1).to(out_dtype)
-            ).sum(dim=1),
-            non_blocking=True,
-        )
-    else:
-        output.copy_(c3.view(m, num_topk, k).sum(dim=1), non_blocking=True)
+    _finalize_cutlass_fp4_moe_output(
+        output=output,
+        c3=c3,
+        topk_weights=topk_weights,
+        c_map=c_map,
+        expert_offsets=expert_offsets,
+        m=m,
+        num_topk=num_topk,
+        k=k,
+        out_dtype=out_dtype,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+    )
     return
 
 

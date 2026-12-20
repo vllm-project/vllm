@@ -8,6 +8,7 @@ from math import prod
 import pytest
 import torch
 
+import vllm.model_executor.layers.fused_moe.experts.cutlass_moe as cutlass_moe_mod
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config, make_test_quant_config
 from vllm import _custom_ops as ops
@@ -487,6 +488,247 @@ def test_cutlass_fp4_moe_padded_routes_do_not_change_valid_output(quantization: 
         actual = run_moe(padded_input, padded_ids, padded_weights, workspace_value)
         torch.testing.assert_close(actual[0], expected[0], atol=1e-2, rtol=1e-2)
         torch.testing.assert_close(actual[1:], torch.zeros_like(actual[1:]))
+
+
+def test_cutlass_fp4_c3_selection_avoids_output_overlap():
+    m, topk, k = 4, 2, 16
+    dtype = torch.bfloat16
+    workspace13 = torch.empty((m * topk, k), dtype=dtype)
+    workspace2 = torch.empty((m * topk, k), dtype=dtype)
+    separate_output = torch.empty((m, k), dtype=dtype)
+
+    c3 = cutlass_moe_mod._select_cutlass_fp4_c3(
+        separate_output, workspace13, workspace2, m, topk, k
+    )
+    assert not cutlass_moe_mod._tensors_overlap(separate_output, c3)
+    assert c3.data_ptr() == workspace13.data_ptr()
+
+    aliased_output = workspace13.flatten()[: m * k].view(m, k)
+    c3_from_ws2 = cutlass_moe_mod._select_cutlass_fp4_c3(
+        aliased_output, workspace13, workspace2, m, topk, k
+    )
+    assert not cutlass_moe_mod._tensors_overlap(aliased_output, c3_from_ws2)
+    assert c3_from_ws2.data_ptr() == workspace2.data_ptr()
+
+    small_ws2 = torch.empty((m * topk, k // 2), dtype=dtype)
+    c3_fallback = cutlass_moe_mod._select_cutlass_fp4_c3(
+        aliased_output, workspace13, small_ws2, m, topk, k
+    )
+    assert c3_fallback.data_ptr() == workspace13.data_ptr()
+
+    c3_none_ws2 = cutlass_moe_mod._select_cutlass_fp4_c3(
+        aliased_output, workspace13, None, m, topk, k
+    )
+    assert c3_none_ws2.data_ptr() == workspace13.data_ptr()
+
+
+def _cutlass_fp4_runner_and_args(
+    quantization: str,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    quant_config: FusedMoEQuantConfig,
+) -> tuple[Callable[..., None], tuple[torch.Tensor, ...]]:
+    if quantization == "nvfp4":
+        assert quant_config.a1_gscale is not None
+        assert quant_config.w1_scale is not None
+        assert quant_config.g1_alphas is not None
+        assert quant_config.a2_gscale is not None
+        assert quant_config.w2_scale is not None
+        assert quant_config.g2_alphas is not None
+        return (
+            run_cutlass_moe_fp4,
+            (
+                quant_config.a1_gscale,
+                w1,
+                quant_config.w1_scale,
+                quant_config.g1_alphas,
+                quant_config.a2_gscale,
+                w2,
+                quant_config.w2_scale,
+                quant_config.g2_alphas,
+            ),
+        )
+    assert quant_config.w1_scale is not None
+    assert quant_config.w2_scale is not None
+    return (
+        run_cutlass_moe_mxfp4,
+        (w1, quant_config.w1_scale, w2, quant_config.w2_scale),
+    )
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
+@pytest.mark.parametrize("small_workspace2", [False, True])
+@pytest.mark.parametrize("activation", [MoEActivation.SILU, MoEActivation.SWIGLUSTEP])
+@torch.inference_mode()
+def test_cutlass_fp4_moe_aliased_output_matches_separate_output(
+    quantization: str,
+    apply_router_weight_on_input: bool,
+    small_workspace2: bool,
+    activation: MoEActivation,
+):
+    """Aliased output sharing workspace13 storage must match separate output."""
+    if activation != MoEActivation.SILU and (
+        apply_router_weight_on_input or small_workspace2
+    ):
+        pytest.skip("Non-SILU check targets workspace2 c2->c3 reuse path")
+    experts_cls = CutlassExpertsFp4 if quantization == "nvfp4" else CutlassExpertsMxfp4
+    if not experts_cls._supports_current_device():
+        pytest.skip(f"CUTLASS {quantization} MoE is not supported on this GPU")
+
+    set_random_seed(7)
+    m = 16
+    topk = 1 if apply_router_weight_on_input else 4
+    num_experts = 8
+    n, k = (128, 256) if small_workspace2 else (256, 128)
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+
+    w1, w2, quant_config = _make_cutlass_fp4_moe_weights(
+        quantization, num_experts, n, k, dtype, device
+    )
+    hidden_states = torch.randn((m, k), device=device, dtype=dtype)
+    score = torch.randn((m, num_experts), device=device, dtype=dtype)
+    topk_weights, topk_ids, _ = fused_topk(
+        hidden_states, score, topk, renormalize=False
+    )
+    # Include both partially invalid and fully invalid tokens to exercise EP masking.
+    # For non-input-weighted routes, also verify NaN weights on invalid slots are
+    # skipped rather than producing 0 * NaN = NaN.
+    topk_ids = topk_ids.to(torch.int32).clone()
+    topk_weights = topk_weights.clone()
+    topk_ids[0, :] = -1
+    topk_ids[1, 0] = num_experts
+    if not apply_router_weight_on_input:
+        topk_weights[0, :] = float("nan")
+        topk_weights[1, 0] = float("nan")
+
+    runner, quant_args = _cutlass_fp4_runner_and_args(
+        quantization, w1, w2, quant_config
+    )
+
+    def run_once(alias_output: bool) -> torch.Tensor:
+        workspace13 = torch.full(
+            (m * topk, max(2 * n, k)), float("nan"), device=device, dtype=dtype
+        )
+        workspace2 = torch.full((m * topk, n), float("nan"), device=device, dtype=dtype)
+        if alias_output:
+            output = workspace13.flatten()[: m * k].view(m, k)
+        else:
+            output = torch.full((m, k), float("nan"), device=device, dtype=dtype)
+        runner(  # type: ignore[call-arg, misc]
+            output,
+            hidden_states.clone(),
+            *quant_args,
+            topk_weights,
+            topk_ids,
+            activation,
+            workspace13,
+            workspace2,
+            m,
+            n,
+            k,
+            num_experts,
+            device,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
+        return output.clone()
+
+    separate = run_once(alias_output=False)
+    aliased = run_once(alias_output=True)
+
+    assert torch.isfinite(separate).all()
+    assert separate[2:].abs().max() > 0
+    torch.testing.assert_close(separate[0], torch.zeros_like(separate[0]))
+    torch.testing.assert_close(aliased, separate, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+@torch.inference_mode()
+def test_cutlass_fp4_moe_cuda_graph_dynamic_valid_tokens(quantization: str):
+    """CUDA Graph replay must track changing valid-route counts down to zero."""
+    experts_cls = CutlassExpertsFp4 if quantization == "nvfp4" else CutlassExpertsMxfp4
+    if not experts_cls._supports_current_device():
+        pytest.skip(f"CUTLASS {quantization} MoE is not supported on this GPU")
+
+    set_random_seed(7)
+    m, topk, num_experts, n, k = 16, 4, 8, 128, 256
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+
+    w1, w2, quant_config = _make_cutlass_fp4_moe_weights(
+        quantization, num_experts, n, k, dtype, device
+    )
+    hidden_states = torch.randn((m, k), device=device, dtype=dtype) / 10
+    score = torch.randn((m, num_experts), device=device, dtype=dtype)
+    topk_weights, base_topk_ids, _ = fused_topk(
+        hidden_states, score, topk, renormalize=False
+    )
+    base_topk_ids = base_topk_ids.to(torch.int32).contiguous()
+    runner, quant_args = _cutlass_fp4_runner_and_args(
+        quantization, w1, w2, quant_config
+    )
+
+    workspace13 = torch.empty((m * topk, max(2 * n, k)), device=device, dtype=dtype)
+    workspace2 = torch.empty((m * topk, n), device=device, dtype=dtype)
+    graph_out = torch.empty((m, k), device=device, dtype=dtype)
+    graph_topk_ids = base_topk_ids.clone()
+
+    def run_graph_step() -> None:
+        runner(  # type: ignore[call-arg, misc]
+            graph_out,
+            hidden_states,
+            *quant_args,
+            topk_weights,
+            graph_topk_ids,
+            MoEActivation.SILU,
+            workspace13,
+            workspace2,
+            m,
+            n,
+            k,
+            num_experts,
+            device,
+        )
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        run_graph_step()
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run_graph_step()
+    torch.accelerator.synchronize()
+
+    partial_ids = base_topk_ids.clone()
+    partial_ids[m // 2 :, :] = -1
+    all_invalid_ids = torch.full_like(base_topk_ids, -1)
+
+    for ids in (base_topk_ids, partial_ids, all_invalid_ids):
+        graph_topk_ids.copy_(ids)
+        graph.replay()
+        torch.accelerator.synchronize()
+
+        eager_out = torch.full((m, k), float("nan"), device=device, dtype=dtype)
+        runner(  # type: ignore[call-arg, misc]
+            eager_out,
+            hidden_states,
+            *quant_args,
+            topk_weights,
+            ids,
+            MoEActivation.SILU,
+            torch.full_like(workspace13, float("nan")),
+            torch.full_like(workspace2, float("nan")),
+            m,
+            n,
+            k,
+            num_experts,
+            device,
+        )
+        torch.testing.assert_close(graph_out, eager_out, atol=0, rtol=0)
+
+    torch.testing.assert_close(graph_out, torch.zeros_like(graph_out))
 
 
 @torch.inference_mode()

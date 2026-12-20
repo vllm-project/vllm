@@ -949,16 +949,21 @@ def get_cutlass_moe_mm_problem_sizes_from_expert_offsets(
     )
 
 
-def shuffle_rows(input_tensor: torch.Tensor, dst2src_map: torch.Tensor):
+def shuffle_rows(
+    input_tensor: torch.Tensor,
+    dst2src_map: torch.Tensor,
+    output_tensor: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Shuffle and expand the input tensor according to the dst2src_map and store the result in output_tensor.
     This is used in MoE to permute the input tensor before performing grouped matrix multiplications.
     """
     num_tokens_permuted = dst2src_map.shape[0]
-    output_tensor = torch.empty(
-        (num_tokens_permuted, input_tensor.shape[1]),
-        device=input_tensor.device,
-        dtype=input_tensor.dtype,
-    )
+    if output_tensor is None:
+        output_tensor = torch.empty(
+            (num_tokens_permuted, input_tensor.shape[1]),
+            device=input_tensor.device,
+            dtype=input_tensor.dtype,
+        )
     torch.ops._moe_C.shuffle_rows(input_tensor, dst2src_map, output_tensor)
     return output_tensor
 
