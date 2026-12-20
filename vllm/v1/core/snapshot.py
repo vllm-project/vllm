@@ -4,7 +4,6 @@
 
 from collections.abc import (
     Callable,
-    Iterator,
     Mapping,
     Sequence,
 )
@@ -304,25 +303,6 @@ class SnapshotLayout:
     def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
 
-    def candidates(
-        self,
-        hashes: Sequence[BlockHash],
-        limit: int,
-        index: Mapping[BlockHash, Snapshot],
-    ) -> Iterator[Snapshot]:
-        """Try recent boundaries first. Bound a long miss by the first missing KV."""
-        step = self.alignment
-        positions = range(round_down(limit, step), 0, -step)
-        if len(positions) > 128:
-            for p in positions[:64]:
-                if (node := index.get(self.key(hashes, p))) is not None:
-                    yield node
-            end = self.prefix_bound(hashes, positions[64])
-            positions = range(round_down(end, step), 0, -step)
-        for p in positions:
-            if (node := index.get(self.key(hashes, p))) is not None:
-                yield node
-
     def prefix_bound(self, hashes: Sequence[BlockHash], limit: int) -> int:
         """A missing full-attention block rules out all snapshots past it.
 
@@ -375,7 +355,7 @@ class SnapshotLayout:
             if table is not None and end > len(table):
                 return None, 0
             bs = self.block_sizes[gid]
-            window = []
+            window = out if len(self.state_groups) == 1 else []
             indices = (
                 range(start, end) if table is None else range(end - 1, start - 1, -1)
             )
@@ -401,9 +381,8 @@ class SnapshotLayout:
                 window.append(block)
             if table is not None:
                 window.reverse()
-            if len(self.state_groups) == 1:
-                return window, 0
-            out.extend(window)
+            if window is not out:
+                out.extend(window)
         return out, 0
 
     def extend_hit(

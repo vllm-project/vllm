@@ -2,10 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Publish recovery points as requests compute, load and release KV."""
 
-from collections.abc import (
-    Iterable,
-    Sequence,
-)
+from bisect import bisect_left
+from collections.abc import Sequence
 from functools import partial
 from typing import cast
 
@@ -141,7 +139,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         start = cache.committed_length(rid)
         if layout.pending_group_ids:
             # Only positions actually produced by a checkpoint group can resume.
-            positions: Iterable[int] = sorted(checkpoints)
+            positions: Sequence[int] = sorted(checkpoints)
         else:
             end = min(
                 self.single_type_managers[gid].num_cached_block.get(rid, 0)
@@ -159,26 +157,17 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     self._checked_windows[rid] = (cache.window_version, end)
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
-        # A later pass can use newly loaded blocks or a sibling's window.
-        blocked_until = start + layout.alignment
         # Only partial-block events need the original request's token metadata.
         cache_partial_block = (
             partial(pool.cache_partial_block, request) if layout.sub_block else None
         )
-        for p in positions:
-            if p < blocked_until:
-                continue
+        i = bisect_left(positions, start + layout.alignment) if checkpoints else 0
+        while i < len(positions):
+            p = positions[i]
+            i += 1
             state = None
-            if checkpoints and len(layout.pending_group_ids) == len(
-                layout.state_groups
-            ):
-                # Checkpoint-only groups have already supplied the exact state.
-                groups = checkpoints[p]
-                if len(groups) != len(layout.pending_group_ids):
-                    continue
-                state = [groups[gid] for gid in layout.pending_group_ids]
-            elif layout.hybrid:
-                state, blocked_until = layout.window_at(
+            if layout.hybrid:
+                state, next_position = layout.window_at(
                     request.block_hashes,
                     p,
                     tables,
@@ -186,6 +175,9 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     indexed_through=cache.max_position,
                 )
                 if state is None:
+                    # Skip every boundary that needs the same missing block.
+                    if next_position > p + layout.alignment:
+                        i = bisect_left(positions, next_position, i)
                     continue
             released = cache.commit(
                 rid,

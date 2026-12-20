@@ -129,19 +129,7 @@ class SnapshotCache:
         extra = 0
         composed = None
         while True:
-            node = None
-            for candidate in layout.candidates(
-                block_hashes,
-                min(limit, self.max_position),
-                self.nodes,
-            ):
-                if self.hybrid and candidate.state is None:
-                    continue
-                if not layout.tail_groups or layout.load_draft(
-                    block_hashes, candidate.position, num_request_tokens, blocks
-                ):
-                    node = candidate
-                    break
+            node = self._match_index(block_hashes, limit, num_request_tokens, blocks)
             position = node.position if node is not None else 0
             if not layout.allow_partial_hash_hits:
                 break
@@ -161,19 +149,47 @@ class SnapshotCache:
             blocks = [[] for _ in layout.block_sizes]
         if not layout.allow_partial_hash_hits and (self.hybrid or layout.tail_groups):
             # Only inspect the suffix for a future fork or a longer window hit.
-            end = self.layout.extend_hit(
-                block_hashes, self.layout.kv_group_ids[0], position, limit
+            end = layout.extend_hit(
+                block_hashes, layout.kv_group_ids[0], position, limit
             )
-            if self.layout.composable and end >= position + self.alignment:
+            if layout.composable and end >= position + self.alignment:
                 composed = self._compose(
                     block_hashes, node, end, num_request_tokens, blocks
                 )
                 if composed is not None:
                     node, position = composed, composed.position
-            extra = round_down(end, self.layout.scheduler_block_size) - position
+            extra = round_down(end, layout.scheduler_block_size) - position
         if node is not None:
-            node.restore(self.layout, blocks)
+            node.restore(layout, blocks)
         return SnapshotHit(tuple(blocks), node, position, extra, composed is not None)
+
+    def _match_index(
+        self,
+        hashes: Sequence[BlockHash],
+        limit: int,
+        num_request_tokens: int,
+        blocks: list[list[KVCacheBlock]],
+    ) -> Snapshot | None:
+        """Search from the right. Only a long miss needs a KV upper bound."""
+        layout = self.layout
+        step = self.alignment
+        position = round_down(min(limit, self.max_position), step)
+        probe_at = position - 64 * step if position > 128 * step else 0
+        while position > 0:
+            node = self.nodes.get(layout.key(hashes, position))
+            if (
+                node is not None
+                and (not self.hybrid or node.state is not None)
+                and (
+                    not layout.tail_groups
+                    or layout.load_draft(hashes, position, num_request_tokens, blocks)
+                )
+            ):
+                return node
+            position -= step
+            if position and position == probe_at:
+                position = round_down(layout.prefix_bound(hashes, position), step)
+        return None
 
     def _compose(
         self,
@@ -187,7 +203,7 @@ class SnapshotCache:
         g = self.alignment
         lo = node.position if node is not None else 0
         q = round_down(limit, g)
-        delta: list[list[KVCacheBlock]] = [[] for _ in self.layout.block_sizes]
+        delta: list[list[KVCacheBlock]] = []
         while q > lo:
             window, earlier = self.layout.window_at(block_hashes, q)
             if window is None:
@@ -195,6 +211,8 @@ class SnapshotCache:
                 continue
             # Only a complete window needs KV. A shorter candidate can
             # reuse the prefix already collected for a longer one.
+            if not delta:
+                delta = [[] for _ in self.layout.block_sizes]
             end = q
             for gid in self.layout.kv_group_ids:
                 bs = self.layout.block_sizes[gid]
