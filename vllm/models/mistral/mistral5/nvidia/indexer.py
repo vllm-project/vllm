@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DSA lightning indexer and self-addressed FP8 key cache for Mistral Large 5."""
+"""DSA lightning indexer and self-addressed FP8 key cache for Mistral 5."""
 
 import math
 from typing import Any
@@ -27,7 +27,7 @@ from vllm.models.kimi_k3.common.dsa_cache import (
     KimiK3IndexerBackend,
     SelfAddressedMLASpec,
 )
-from vllm.models.mistral.common.layer_pattern import get_ml5_layer_specs
+from vllm.models.mistral.common.layer_pattern import get_mistral5_layer_specs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
@@ -63,7 +63,7 @@ def _max_prefill_buffer_size(
 
     Upstream's `get_max_prefill_buffer_size` assumes DeepSeek-V3.2's 132-byte fp8
     index entry; this sizes the same flashmla_sparse latent budget
-    (factor * max_model_len latents) in entries of ML5's cache row
+    (factor * max_model_len latents) in entries of Mistral 5's cache row
     (`cache_head_dim` elements of `cache_dtype`).
     """
     max_model_len = vllm_config.model_config.max_model_len
@@ -166,7 +166,7 @@ def _fused_indexer_q_quant_scale_kernel(
             tl.store(topk_row + t_offs, neg_one, mask=t_offs < TOPK_TOKENS)
 
 
-def _ml5_indexer_q_quant_scale(
+def _mistral5_indexer_q_quant_scale(
     q: torch.Tensor,
     weights: torch.Tensor,
     n_heads_padded: int,
@@ -238,7 +238,7 @@ def _ml5_indexer_q_quant_scale(
     return q_fp8, weights_out
 
 
-def _ml5_indexer_q_quant_scale_fake(
+def _mistral5_indexer_q_quant_scale_fake(
     q: torch.Tensor,
     weights: torch.Tensor,
     n_heads_padded: int,
@@ -361,7 +361,7 @@ def _fused_indexer_k_norm_cache_kernel(
     )
 
 
-def _ml5_indexer_k_norm_cache_write(
+def _mistral5_indexer_k_norm_cache_write(
     index_k: torch.Tensor,
     layer_norm_weight: torch.Tensor,
     layer_norm_bias: torch.Tensor,
@@ -420,7 +420,7 @@ def _ml5_indexer_k_norm_cache_write(
     )
 
 
-def _ml5_indexer_k_norm_cache_write_fake(
+def _mistral5_indexer_k_norm_cache_write_fake(
     index_k: torch.Tensor,
     layer_norm_weight: torch.Tensor,
     layer_norm_bias: torch.Tensor,
@@ -442,17 +442,17 @@ def _ml5_indexer_k_norm_cache_write_fake(
 
 
 direct_register_custom_op(
-    op_name="mistral_large5_indexer_q_quant_scale",
-    op_func=_ml5_indexer_q_quant_scale,
+    op_name="mistral5_indexer_q_quant_scale",
+    op_func=_mistral5_indexer_q_quant_scale,
     mutates_args=["topk_indices_buffer"],
-    fake_impl=_ml5_indexer_q_quant_scale_fake,
+    fake_impl=_mistral5_indexer_q_quant_scale_fake,
 )
 
 direct_register_custom_op(
-    op_name="mistral_large5_indexer_k_norm_cache_write",
-    op_func=_ml5_indexer_k_norm_cache_write,
+    op_name="mistral5_indexer_k_norm_cache_write",
+    op_func=_mistral5_indexer_k_norm_cache_write,
     mutates_args=["indexer_k_cache"],
-    fake_impl=_ml5_indexer_k_norm_cache_write_fake,
+    fake_impl=_mistral5_indexer_k_norm_cache_write_fake,
 )
 
 
@@ -473,7 +473,7 @@ def _draft_row_bytes_per_token(
         return 0
     draft = spec_config.draft_model_config.hf_config.get_text_config()
     if (
-        getattr(draft, "model_type", None) != "mistral_large5_mtp"
+        getattr(draft, "model_type", None) != "mistral5_mtp"
         or getattr(draft, "index_topk", None) is None
     ):
         return 0
@@ -499,7 +499,7 @@ def packed_hybrid_block_size(
     config = vllm_config.model_config.hf_text_config
     if getattr(config, "index_topk", None) is None:
         return None
-    specs = get_ml5_layer_specs(config)
+    specs = get_mistral5_layer_specs(config)
     num_states = sum(spec.is_linear_attention for spec in specs)
     num_attn = sum(not spec.is_linear_attention for spec in specs)
     num_indexers = sum(spec.has_indexer for spec in specs)
@@ -520,7 +520,7 @@ def packed_hybrid_block_size(
 
 
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
-    """Self-addressed FP8/BF16 key cache of the ML5 DSA indexer."""
+    """Self-addressed FP8/BF16 key cache of the Mistral 5 DSA indexer."""
 
     def __init__(
         self,
@@ -567,8 +567,8 @@ class MistralIndexerCache(nn.Module, AttentionLayerBase):
         return DeepseekV32IndexerBackend
 
 
-class MistralLarge5Indexer(nn.Module):
-    """DSA lightning indexer for ML5 (NoPE, no SSMax, 8 heads padded to 32)."""
+class Mistral5Indexer(nn.Module):
+    """DSA lightning indexer for Mistral 5 (NoPE, no SSMax, 8 heads padded to 32)."""
 
     quant_block_size = 128
 
@@ -662,7 +662,7 @@ class MistralLarge5Indexer(nn.Module):
         k, weights = kw.split([self.head_dim, self.n_heads], dim=-1)
 
         if self.use_fused_fp8:
-            q_fp8, weights = torch.ops.vllm.mistral_large5_indexer_q_quant_scale(
+            q_fp8, weights = torch.ops.vllm.mistral5_indexer_q_quant_scale(
                 q,
                 weights,
                 self.n_heads_padded,
@@ -671,7 +671,7 @@ class MistralLarge5Indexer(nn.Module):
                 self.topk_indices_buffer,
             )
             assert self.k_norm.weight is not None and self.k_norm.bias is not None
-            torch.ops.vllm.mistral_large5_indexer_k_norm_cache_write(
+            torch.ops.vllm.mistral5_indexer_k_norm_cache_write(
                 k,
                 self.k_norm.weight,
                 self.k_norm.bias,
