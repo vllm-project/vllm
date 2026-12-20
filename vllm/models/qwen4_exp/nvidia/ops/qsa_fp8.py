@@ -632,6 +632,7 @@ def warmup_qsa_fp8_decode(
     num_query_heads: int,
     block_topk: int,
     compress_ratio: int,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[tuple[str, int, int, int], ...]:
     """Compile all reachable slot-pass, decode, and merge specializations."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
@@ -666,10 +667,10 @@ def warmup_qsa_fp8_decode(
     )
     token_to_req_ptr = TritonWarmupTensor(torch.int32)
     output_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        out_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     output_gate_ptr = TritonWarmupTensor(
-        torch.bfloat16, shape=(num_rows, num_query_heads, head_dim)
+        out_dtype, shape=(num_rows, num_query_heads, head_dim)
     )
     row_stride = num_query_heads * head_dim
     head_stride = head_dim

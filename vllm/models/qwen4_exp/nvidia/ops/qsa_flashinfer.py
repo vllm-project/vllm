@@ -8,6 +8,9 @@ selected blocks, so each K/V block is read once per group rather than per row.
 
 import torch
 
+from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    TritonWarmupTensor,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
@@ -17,6 +20,21 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
 GROUP_SIZE = 8
 
 
+def _flashinfer_qsa_dtype_supported(
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    out_dtype: torch.dtype,
+) -> bool:
+    """PrimTS Q/K/V/out dtype combinations accepted by the prefill wrapper."""
+    cache_dtype = torch.float8_e4m3fn if kv_dtype == torch.uint8 else kv_dtype
+    if q_dtype == torch.float8_e4m3fn:
+        return cache_dtype == q_dtype and out_dtype in (torch.float16, torch.bfloat16)
+    return q_dtype == cache_dtype == out_dtype and q_dtype in (
+        torch.float16,
+        torch.bfloat16,
+    )
+
+
 def is_flashinfer_qsa_supported(
     kv_dtype: torch.dtype,
     block_size: int,
@@ -24,13 +42,15 @@ def is_flashinfer_qsa_supported(
     head_dim: int,
     num_heads: int,
     num_kv_heads: int,
+    *,
+    q_dtype: torch.dtype,
+    out_dtype: torch.dtype,
 ) -> bool:
-    """Whether FlashInfer 0.7.4 can plan this geometry on this device."""
+    """Whether FlashInfer can plan this geometry and dtype combination."""
     return (
         current_platform.is_device_capability_family(100)
-        # An FP8 cache is allocated as uint8 holding e4m3 bytes; Q matches it.
-        and kv_dtype in (torch.bfloat16, torch.uint8)
         and has_flashinfer()
+        and _flashinfer_qsa_dtype_supported(q_dtype, kv_dtype, out_dtype)
         and block_size in (4, 8, 16, 32, 64, 128)
         and head_dim in (64, 128, 192, 256)
         and block_topk <= 512
@@ -51,6 +71,9 @@ def get_workspace_size(
     block_topk: int,
     kv_dtype: torch.dtype,
     device: torch.device,
+    *,
+    q_dtype: torch.dtype,
+    out_dtype: torch.dtype,
 ) -> int:
     """Workspace bytes for the largest prefill. Only shapes matter, so
     placeholder tensors stand in."""
@@ -60,8 +83,7 @@ def get_workspace_size(
 
     if kv_dtype == torch.uint8:
         kv_dtype = torch.float8_e4m3fn
-    # Q has the cache's dtype.
-    q = torch.empty((1, 1, 1), dtype=kv_dtype, device=device).expand(
+    q = torch.empty((1, 1, 1), dtype=q_dtype, device=device).expand(
         max_num_tokens, num_heads, head_dim
     )
     k_cache = torch.empty(
@@ -87,7 +109,7 @@ def get_workspace_size(
         group_size=GROUP_SIZE,
         kv_block_size=block_size,
         split_kv=False,
-        out_dtype=torch.bfloat16,
+        out_dtype=out_dtype,
     )
 
 
@@ -154,6 +176,42 @@ def _sigmoid_gate_mul_kernel(
     )
 
 
+def _run_sigmoid_gate_mul(out: torch.Tensor, gate: torch.Tensor) -> None:
+    _sigmoid_gate_mul_kernel[(cdiv(out.numel(), 2048),)](
+        out,
+        gate,
+        out.numel(),
+        BLOCK=2048,
+        launch_pdl=current_platform.is_arch_support_pdl(),
+        num_warps=4,
+    )
+
+
+def warmup_sigmoid_gate_mul(
+    *,
+    num_heads: int,
+    head_dim: int,
+    out_dtype: torch.dtype,
+) -> None:
+    """Compile the FP32 sigmoid gate epilogue for the attention geometry."""
+    row_numel = num_heads * head_dim
+    # Across row counts the runtime total can hit either scalar
+    # specialization class (generic or divisible by 16).
+    numels = (row_numel,) if row_numel % 16 == 0 else (2, 16)
+    launch_pdl = current_platform.is_arch_support_pdl()
+    for numel in numels:
+        ptr = TritonWarmupTensor(out_dtype, shape=(numel,))
+        _sigmoid_gate_mul_kernel.warmup(
+            ptr,
+            ptr,
+            numel,
+            BLOCK=2048,
+            launch_pdl=launch_pdl,
+            num_warps=4,
+            grid=(cdiv(numel, 2048),),
+        )
+
+
 def qsa_sparse_paged_prefill(
     query: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -185,6 +243,11 @@ def qsa_sparse_paged_prefill(
 
     _, num_kv_heads, page_size, row = kv_cache.shape
     head_dim = row // 2
+    if not _flashinfer_qsa_dtype_supported(query.dtype, kv_cache.dtype, out.dtype):
+        raise ValueError(
+            "FlashInfer QSA prefill does not support "
+            f"q={query.dtype}, kv={kv_cache.dtype}, out={out.dtype}"
+        )
     # FlashInfer loads whole blocks and its causal mask does not clear NaN/Inf
     # in V; unwritten tail slots may hold another cache group's bytes.
     _zero_partial_tail_kernel[(seq_lens.numel(),)](
@@ -241,13 +304,4 @@ def qsa_sparse_paged_prefill(
         v_scale=v_scale,
         out=out,
     )
-    numel = out.numel()
-    BLOCK = 2048
-    _sigmoid_gate_mul_kernel[(triton.cdiv(numel, BLOCK),)](
-        out,
-        output_gate,
-        numel,
-        BLOCK=BLOCK,
-        launch_pdl=current_platform.is_arch_support_pdl(),
-        num_warps=4,
-    )
+    _run_sigmoid_gate_mul(out, output_gate)

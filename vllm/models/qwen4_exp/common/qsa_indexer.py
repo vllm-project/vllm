@@ -55,6 +55,8 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
 )
 
+QSA_DTYPES: tuple[torch.dtype, ...] = (torch.bfloat16, torch.float16)
+
 
 def canonical_qsa_rope_positions(positions: torch.Tensor) -> torch.Tensor:
     """Return exact per-token positions as `[tokens, 1, 3]` int64 rows."""
@@ -810,10 +812,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 class QSAIndexerBackend(AttentionBackend):
     """Key-only dummy backend for out-of-band QSA indexer cache operations."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = list(QSA_DTYPES)
     # fp8 entries allow the optional e4m3 compressed indexer cache.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
+        "float16",
         "bfloat16",
         "fp8",
         "fp8_e4m3",
@@ -914,20 +917,26 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
 
 
 class QSARawKeyCache(_QSAIndexerCache):
-    """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
+    """Raw key in the activation dtype, optionally followed by exact int64 MRoPE
+    positions."""
 
-    _BF16_PER_INT64 = 4
     _NUM_ROPE_AXES = 3
 
     def __init__(self, *, cache_rope_positions: bool = False, **kwargs) -> None:
         key_head_size = int(kwargs.pop("head_size"))
+        element_size = kwargs["dtype"].itemsize
+        if 8 % element_size:
+            raise ValueError(
+                "QSA raw key cache dtype must have a byte width dividing int64"
+            )
+        elements_per_int64 = 8 // element_size
         self.key_head_size = key_head_size
         self.cache_rope_positions = bool(cache_rope_positions)
-        self.rope_position_offset = round_up(key_head_size, self._BF16_PER_INT64)
+        self.rope_position_offset = round_up(key_head_size, elements_per_int64)
         storage_head_size = key_head_size
         if self.cache_rope_positions:
             storage_head_size = self.rope_position_offset + (
-                self._NUM_ROPE_AXES * self._BF16_PER_INT64
+                self._NUM_ROPE_AXES * elements_per_int64
             )
         super().__init__(head_size=storage_head_size, **kwargs)
 
