@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
@@ -21,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     resolve_block_hashes,
 )
+from vllm.v1.core.prefix_cache_eviction import supersede_tip
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
@@ -38,31 +39,6 @@ from vllm.v1.request import Request, RequestStatus
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
-
-# Sentinel value in `MambaManager._tips` marking a cached tip that has already
-# been extended once (retained as a one-turn rollback fallback).
-_FALLBACK_TIP: Final = BlockHash(b"")
-
-
-def supersede_tip(
-    tips: dict[BlockHash, BlockHash | None], hit: BlockHash | None, tip: BlockHash
-) -> BlockHash | None:
-    """Advance the tip chains (`MambaManager._tips`) for a request that resumed
-    from `hit` and saved `tip`. Returns the state two turns behind `tip`, for
-    the caller to evict first, or None."""
-    if hit is None or hit not in tips:
-        tips[tip] = None
-    elif (prev := tips[hit]) == _FALLBACK_TIP:
-        # Shared fork point: stop tracking so it stays in normal LRU.
-        tips.pop(hit)
-        tips[tip] = None
-    else:
-        tips[hit] = _FALLBACK_TIP
-        tips[tip] = hit
-        if prev is not None and tips.pop(prev, None) is not None:
-            return prev
-    return None
-
 
 SnapshotStorage = Literal["prefix", "window", "checkpoint", "tail"]
 

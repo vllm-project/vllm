@@ -36,6 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -393,7 +394,7 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     # The oldest snapshot cannot free anything until its reader is done.
     readers = list(roots[0].iter_blocks())
     pool.touch(readers)
-    assert cache.eviction.victims(3) == roots[1:3]
+    assert cache._victims(3) == roots[1:3]
     pool.release_cache_held(cache.evict(3))
     assert list(cache.nodes.values()) == [roots[0], roots[3]]
     pool.free_blocks(readers)
@@ -402,6 +403,7 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
 
 def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    _cache(scheduler).eviction = SupersededLRU()
     _turn(scheduler, [1000] * 37)
     first = _turn(scheduler, list(range(37)))
     _turn(scheduler, list(range(53)))
@@ -421,20 +423,23 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
 
 
 @pytest.mark.parametrize("layout", ["mamba", "fa2", "swa"])
-def test_superseded_turn_goes_first(layout: str):
-    """Block mode's `_deprioritize_superseded_state`: a superseded state goes
-    first; without a Mamba group, eviction is plain LRU."""
+@pytest.mark.parametrize("supersede", [False, True])
+def test_turn_eviction_order(layout: str, supersede: bool):
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
     cache = _cache(scheduler)
+    assert type(cache.eviction) is SnapshotLRU
+    if supersede:
+        cache.eviction = SupersededLRU()
     labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
     for name, base in (("a", 0), ("c", 1000)):
         for turn, end in enumerate((37, 53, 69)):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
-    if layout == "mamba":
+    if layout == "mamba" and supersede:
         expected = ["a1", "c1", "b", "a2", "a3", "c2", "c3"]
+    elif layout == "mamba":
+        expected = ["b", "a1", "a2", "a3", "c1", "c2", "c3"]
     else:
-        assert not cache.eviction.deprioritized and not cache.eviction.tips
         expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
     assert _eviction_order(scheduler, labels) == expected
 

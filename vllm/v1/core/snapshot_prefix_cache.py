@@ -12,7 +12,6 @@ its subtree.
 """
 
 import itertools
-from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from vllm.utils.math_utils import round_down
@@ -26,119 +25,8 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.single_type_kv_cache_manager import supersede_tip
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU
 from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
-
-
-class SnapshotLRU:
-    """Order unpinned snapshots. Only the cache edits the tree or releases blocks."""
-
-    def __init__(self) -> None:
-        self.lru: OrderedDict[Snapshot, None] = OrderedDict()
-        # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
-        self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
-        self.clock = 0
-        self.tips: dict[BlockHash, BlockHash | None] = {}
-
-    def clear(self) -> None:
-        self.lru.clear()
-        self.deprioritized.clear()
-        self.tips.clear()
-        self.clock = 0
-
-    def discard(self, node: Snapshot) -> None:
-        self.lru.pop(node, None)
-        self.deprioritized.pop(node, None)
-
-    def add(self, node: Snapshot) -> None:
-        self.clock += 1
-        node.last_use = self.clock
-        self.lru[node] = None
-
-    def refresh_chain(self, tip: Snapshot) -> None:
-        for node in tip.chain():
-            self.clock += 1
-            node.last_use = self.clock
-
-    def restore_order(self, node: Snapshot) -> None:
-        """Make `node` a candidate at its place by `last_use`."""
-        if node.pins or node in self.lru:
-            return
-        older = []
-        for n in self.lru:
-            if n.last_use > node.last_use:
-                break
-            older.append(n)
-        self.lru[node] = None
-        self.lru.move_to_end(node, last=False)
-        for n in reversed(older):
-            self.lru.move_to_end(n, last=False)
-
-    def finish_turn(
-        self,
-        tip: Snapshot | None,
-        hit: BlockHash | None,
-        junction: BlockHash | None,
-        nodes: Mapping[BlockHash, Snapshot],
-        max_entries: int,
-    ) -> None:
-        """Keep the previous turn for rollback and age superseded checkpoints."""
-        tips = self.tips
-        if junction is not None:
-            tips.pop(junction, None)
-        if tip is None or tip.key in (hit, junction):
-            return
-        if (
-            (prev := supersede_tip(tips, hit, tip.key)) is not None
-            and (node := nodes.get(prev)) is not None
-            and not node.pins
-            and (node.state is not None or not node.children)
-        ):
-            self.discard(node)
-            self.deprioritized[node] = None
-
-        if len(tips) > max_entries:
-            self.tips = {
-                k: v
-                for k, v in tips.items()
-                if (entry := nodes.get(k)) is not None and entry.state is not None
-            }
-
-    def candidates(self) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
-        """A branch can lose its state, but its children still need its KV."""
-        for node in itertools.chain(self.deprioritized, self.lru):
-            blocks = node.state if node.children else node.iter_blocks()
-            assert blocks is not None
-            yield node, blocks
-
-    def victims(self, num_blocks: int) -> list[Snapshot]:
-        """Batch independent victims in order. Reconsider earlier candidates
-        as soon as dropping a shared block or a child can make one eligible.
-        """
-        batch = []
-        shared = None
-        for node, blocks in self.candidates():
-            independent = node.parent is None and not node.children
-            freed = 0
-            for block in blocks:
-                if block.ref_cnt:
-                    continue
-                if block.cache_ref_cnt == 1:
-                    freed += 1
-                    if not independent or freed >= num_blocks:
-                        break
-                else:
-                    independent = False
-                    if shared is None:
-                        shared = node
-            if freed:
-                batch.append(node)
-                num_blocks -= freed
-                if num_blocks <= 0 or not independent:
-                    break
-        if not batch and shared is not None:
-            batch.append(shared)
-        return batch
 
 
 class _ReqState:
@@ -155,7 +43,9 @@ class SnapshotCache:
     """Track reusable prefixes independently of request block tables. Pins
     affect eviction order only, not block reference counts."""
 
-    def __init__(self, layout: SnapshotLayout) -> None:
+    def __init__(
+        self, layout: SnapshotLayout, *, eviction: type[SnapshotLRU] = SnapshotLRU
+    ) -> None:
         self.layout = layout
         self.pool = layout.pool
         self.sub_block = layout.sub_block
@@ -168,7 +58,7 @@ class SnapshotCache:
         self.first_window_start = 0
         self.window_version = 0
         self._recent_windows: tuple[int, ...] = ()
-        self.eviction = SnapshotLRU()
+        self.eviction = eviction()
         self.reqs: dict[str, _ReqState] = {}
         # A partial prefix published this step is not ready for copy-on-write.
         self._covered: set[BlockHash] = set()
@@ -442,12 +332,48 @@ class SnapshotCache:
             )
         return self._take_released()
 
+    def _eviction_candidates(self) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
+        """A branch can lose its state, but its children still need its KV."""
+        for node in self.eviction:
+            blocks = node.state if node.children else node.iter_blocks()
+            assert blocks is not None
+            yield node, blocks
+
+    def _victims(self, num_blocks: int) -> list[Snapshot]:
+        """Batch independent victims in order. Reconsider earlier candidates
+        as soon as dropping a shared block or a child can make one eligible.
+        """
+        batch = []
+        shared = None
+        for node, blocks in self._eviction_candidates():
+            independent = node.parent is None and not node.children
+            freed = 0
+            for block in blocks:
+                if block.ref_cnt:
+                    continue
+                if block.cache_ref_cnt == 1:
+                    freed += 1
+                    if not independent or freed >= num_blocks:
+                        break
+                else:
+                    independent = False
+                    if shared is None:
+                        shared = node
+            if freed:
+                batch.append(node)
+                num_blocks -= freed
+                if num_blocks <= 0 or not independent:
+                    break
+        if not batch and shared is not None:
+            batch.append(shared)
+        return batch
+
     def iter_eviction_candidates(self, limit: int) -> Iterator[KVCacheBlock]:
         """Prefer current victims for lazy offload. Eviction can expose new
         candidates as children disappear or the last shared reference drops.
         """
         # Bound work even when earlier candidates are all active or shared.
-        candidates = itertools.islice(self.eviction.candidates(), limit)
+        candidates = itertools.islice(self._eviction_candidates(), limit)
         blocks = itertools.chain.from_iterable(group for _, group in candidates)
         seen = set()
         for block in itertools.islice(blocks, limit):
@@ -462,7 +388,7 @@ class SnapshotCache:
     def evict(self, num_blocks: int) -> Released:
         """Release enough idle blocks to cover the pool's shortfall."""
         while num_blocks > 0:
-            victims = self.eviction.victims(num_blocks)
+            victims = self._victims(num_blocks)
             if not victims:
                 self._last_resort(num_blocks)
                 break

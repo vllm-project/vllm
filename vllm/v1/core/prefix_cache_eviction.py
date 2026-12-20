@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Eviction order for prefix caching. The cache owns eligibility and release."""
+
+from __future__ import annotations
+
+import itertools
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from typing import TYPE_CHECKING, Final
+
+from vllm.v1.core.kv_cache_utils import BlockHash
+
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot import Snapshot
+
+
+# Sentinel value in `MambaManager._tips` marking a cached tip that has already
+# been extended once (retained as a one-turn rollback fallback).
+_FALLBACK_TIP: Final = BlockHash(b"")
+
+
+def supersede_tip(
+    tips: dict[BlockHash, BlockHash | None], hit: BlockHash | None, tip: BlockHash
+) -> BlockHash | None:
+    """Advance the tip chains (`MambaManager._tips`) for a request that resumed
+    from `hit` and saved `tip`. Returns the state two turns behind `tip`, for
+    the caller to evict first, or None."""
+    if hit is None or hit not in tips:
+        tips[tip] = None
+    elif (prev := tips[hit]) == _FALLBACK_TIP:
+        # Shared fork point: stop tracking so it stays in normal LRU.
+        tips.pop(hit)
+        tips[tip] = None
+    else:
+        tips[hit] = _FALLBACK_TIP
+        tips[tip] = hit
+        if prev is not None and tips.pop(prev, None) is not None:
+            return prev
+    return None
+
+
+class SnapshotLRU:
+    """Order unpinned snapshots. Only the cache edits the tree or releases blocks."""
+
+    def __init__(self) -> None:
+        self.lru: OrderedDict[Snapshot, None] = OrderedDict()
+        self.clock = 0
+
+    def clear(self) -> None:
+        self.lru.clear()
+        self.clock = 0
+
+    def discard(self, node: Snapshot) -> None:
+        self.lru.pop(node, None)
+
+    def add(self, node: Snapshot) -> None:
+        self.clock += 1
+        node.last_use = self.clock
+        self.lru[node] = None
+
+    def refresh_chain(self, tip: Snapshot) -> None:
+        for node in tip.chain():
+            self.clock += 1
+            node.last_use = self.clock
+
+    def restore_order(self, node: Snapshot) -> None:
+        """Make `node` a candidate at its place by `last_use`."""
+        if node.pins or node in self.lru:
+            return
+        older = []
+        for n in self.lru:
+            if n.last_use > node.last_use:
+                break
+            older.append(n)
+        self.lru[node] = None
+        self.lru.move_to_end(node, last=False)
+        for n in reversed(older):
+            self.lru.move_to_end(n, last=False)
+
+    def __iter__(self) -> Iterator[Snapshot]:
+        return iter(self.lru)
+
+    def finish_turn(
+        self,
+        tip: Snapshot | None,
+        hit: BlockHash | None,
+        junction: BlockHash | None,
+        nodes: Mapping[BlockHash, Snapshot],
+        max_entries: int,
+    ) -> None:
+        """Ordinary LRU needs no conversation history."""
+
+
+class SupersededLRU(SnapshotLRU):
+    """Consider superseded checkpoints in FIFO order before ordinary LRU."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
+        self.tips: dict[BlockHash, BlockHash | None] = {}
+
+    def __iter__(self) -> Iterator[Snapshot]:
+        return itertools.chain(self.deprioritized, self.lru)
+
+    def clear(self) -> None:
+        super().clear()
+        self.deprioritized.clear()
+        self.tips.clear()
+
+    def discard(self, node: Snapshot) -> None:
+        super().discard(node)
+        self.deprioritized.pop(node, None)
+
+    def finish_turn(
+        self,
+        tip: Snapshot | None,
+        hit: BlockHash | None,
+        junction: BlockHash | None,
+        nodes: Mapping[BlockHash, Snapshot],
+        max_entries: int,
+    ) -> None:
+        """Keep the previous turn for rollback and age superseded checkpoints."""
+        tips = self.tips
+        if junction is not None:
+            tips.pop(junction, None)
+        if tip is None or tip.key in (hit, junction):
+            return
+        if (
+            (prev := supersede_tip(tips, hit, tip.key)) is not None
+            and (node := nodes.get(prev)) is not None
+            and not node.pins
+            and (node.state is not None or not node.children)
+        ):
+            self.discard(node)
+            self.deprioritized[node] = None
+
+        if len(tips) > max_entries:
+            self.tips = {
+                k: v
+                for k, v in tips.items()
+                if (entry := nodes.get(k)) is not None and entry.state is not None
+            }

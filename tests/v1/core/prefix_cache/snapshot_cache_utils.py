@@ -10,12 +10,14 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, SnapshotLRU
+from vllm.v1.core.prefix_cache_eviction import SnapshotLRU, SupersededLRU
+from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check ownership, including reusable free blocks that still have a hash."""
     assert isinstance(cache.eviction, SnapshotLRU)
+    candidates = Counter(cache.eviction)
     holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():
@@ -76,9 +78,7 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
                         node.key, gid
                     )
             assert offset == len(node.state)
-        assert (node in cache.eviction.lru) + (
-            node in cache.eviction.deprioritized
-        ) == (
+        assert candidates[node] == (
             not node.pins
             and (not node.children or (cache.hybrid and node.state is not None))
         )
@@ -99,12 +99,9 @@ def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
         if not queued:
             idle.add(block.block_id)
     assert idle == set(idle_ids) and len(idle) == len(idle_ids)
-    assert cache.layout.pending_group_ids or not (
-        cache.eviction.deprioritized or cache.eviction.tips
-    )
-    assert all(
-        node.alive for node in (*cache.eviction.lru, *cache.eviction.deprioritized)
-    )
+    if isinstance(cache.eviction, SupersededLRU) and not cache.layout.pending_group_ids:
+        assert not cache.eviction.deprioritized and not cache.eviction.tips
+    assert all(node.alive and count == 1 for node, count in candidates.items())
     uses = [node.last_use for node in cache.eviction.lru]
     assert uses == sorted(uses), "LRU out of recency order"
     pins = Counter(
