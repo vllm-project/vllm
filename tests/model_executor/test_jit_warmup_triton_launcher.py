@@ -21,6 +21,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonJitKey,
     TritonWarmupTensor,
     VllmTritonJitKernel,
+    triton_compile_only,
     triton_kernel_dispatcher_with_warmup,
     triton_ptr_range,
     triton_warmup_inputs,
@@ -223,6 +224,31 @@ def test_registered_warmup_overlaps_kernels_and_runtime_stays_serial(
     store(out, 3)
     assert out.item() == 3
     assert compiled_on[2:] == [caller]
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() or current_platform.is_rocm()),
+    reason="Requires a GPU that Triton compiles for",
+)
+def test_compile_only_compiles_the_launched_variant_without_running_it(
+    monkeypatch,
+) -> None:
+    compiled: list[str] = []
+    monkeypatch.setattr(
+        triton.knobs.runtime,
+        "jit_post_compile_hook",
+        lambda **kwargs: compiled.append(kwargs["fn"].name),
+    )
+    out = torch.zeros(1, dtype=torch.int32, device=current_platform.device_type)
+    with triton_compile_only():
+        _warmup_store_kernel[(1,)](out, VALUE=41)
+    assert len(compiled) == 1
+    assert out.item() == 0
+
+    # The same launch outside the context runs, on the variant compiled above.
+    _warmup_store_kernel[(1,)](out, VALUE=41)
+    assert out.item() == 41
+    assert len(compiled) == 1
 
 
 def test_triton_launcher_supports_cpu_function_wrappers() -> None:
