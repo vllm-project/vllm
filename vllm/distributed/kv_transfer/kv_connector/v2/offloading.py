@@ -113,7 +113,6 @@ class _LoadPlan:
     end_tokens: int
     keys: list[OffloadKey]
     ctx: ReqContext
-    hit_sources: dict[CacheHitSource, int]
 
 
 def offloading_capabilities(  # unref: ignore[unused-function]
@@ -306,15 +305,17 @@ class OffloadingStoreConnector(KVStoreConnector):
         with self._manager.lock:
             ctx = _make_req_context(request)
             full_limit = max_aligned
+            group_hits: list[list[tuple[OffloadKey, int]]] = []
             for g in self._groups:
                 start_chunk = local_hit_tokens // g.tokens_per_chunk
                 end_chunk = full_limit // g.tokens_per_chunk
-                hit_end_chunk = start_chunk
+                hits: list[tuple[OffloadKey, int]] = []
                 for chunk_idx in range(start_chunk, end_chunk):
                     key = _chunk_key(g, block_hashes, chunk_idx)
                     if self._manager.lookup(key, ctx) is not LookupResult.HIT:
                         break
-                    hit_end_chunk = chunk_idx + 1
+                    hits.append((key, (chunk_idx + 1) * g.tokens_per_chunk))
+                hit_end_chunk = start_chunk + len(hits)
                 full_limit = min(
                     full_limit,
                     (hit_end_chunk * g.tokens_per_chunk // self._hit_alignment)
@@ -322,42 +323,40 @@ class OffloadingStoreConnector(KVStoreConnector):
                 )
                 if full_limit <= local_hit_tokens:
                     return None
+                group_hits.append(hits)
 
-            if self._chunks_being_loaded:
-                for g in self._groups:
-                    start_chunk = local_hit_tokens // g.tokens_per_chunk
-                    end_chunk = full_limit // g.tokens_per_chunk
-                    for chunk_idx in range(start_chunk, end_chunk):
-                        if (
-                            _chunk_key(g, block_hashes, chunk_idx)
-                            in self._chunks_being_loaded
-                        ):
-                            return LookupOutcome(num_matched_tokens=None)
+            trimmed = [
+                [(k, pos) for k, pos in hits if pos <= full_limit]
+                for hits in group_hits
+            ]
+            if self._chunks_being_loaded and any(
+                key in self._chunks_being_loaded for hits in trimmed for key, _ in hits
+            ):
+                return LookupOutcome(num_matched_tokens=None)
 
             chosen_end = 0
             chosen_keys: list[OffloadKey] = []
-            chosen_positions: dict[OffloadKey, int] = {}
+            chosen_ctx: ReqContext | None = None
             candidate = full_limit
             while candidate > local_hit_tokens:
                 keys: list[OffloadKey] = []
                 positions: dict[OffloadKey, int] = {}
-                for g in self._groups:
-                    start_chunk = local_hit_tokens // g.tokens_per_chunk
-                    end_chunk = candidate // g.tokens_per_chunk
-                    for chunk_idx in range(start_chunk, end_chunk):
-                        key = _chunk_key(g, block_hashes, chunk_idx)
+                for hits in trimmed:
+                    for key, pos in hits:
+                        if pos > candidate:
+                            break
                         keys.append(key)
-                        positions[key] = (chunk_idx + 1) * g.tokens_per_chunk
+                        positions[key] = pos
                 if keys:
                     commit_ctx = _make_req_context(request, positions)
                     if self._manager.commit_hits(keys, commit_ctx) is not None:
                         chosen_end = candidate
                         chosen_keys = keys
-                        chosen_positions = positions
+                        chosen_ctx = commit_ctx
                         break
                 candidate -= self._hit_alignment
 
-            if chosen_end <= local_hit_tokens or not chosen_keys:
+            if chosen_end <= local_hit_tokens or not chosen_keys or chosen_ctx is None:
                 return None
 
             matched = chosen_end - local_hit_tokens
@@ -365,8 +364,7 @@ class OffloadingStoreConnector(KVStoreConnector):
             self._pending_loads[request.request_id] = _LoadPlan(
                 end_tokens=chosen_end,
                 keys=chosen_keys,
-                ctx=_make_req_context(request, chosen_positions),
-                hit_sources=hit_sources,
+                ctx=chosen_ctx,
             )
             return LookupOutcome(
                 num_matched_tokens=matched,

@@ -203,14 +203,14 @@ class EngineChannel:
         rank_of: dict[zmq.Socket, int] = {}
         monitor_rank: dict[zmq.Socket, int] = {}
         monitors: list[zmq.Socket] = []
-        for rank, socket in enumerate(sockets):
-            poller.register(socket, zmq.POLLIN)
-            rank_of[socket] = rank
-            monitor = socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
-            poller.register(monitor, zmq.POLLIN)
-            monitor_rank[monitor] = rank
-            monitors.append(monitor)
         try:
+            for rank, socket in enumerate(sockets):
+                poller.register(socket, zmq.POLLIN)
+                rank_of[socket] = rank
+                monitor = socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
+                poller.register(monitor, zmq.POLLIN)
+                monitor_rank[monitor] = rank
+                monitors.append(monitor)
             while True:
                 ready = [socket for socket, _ in poller.poll()]
                 # Drain reports before disconnect monitors so a terminal

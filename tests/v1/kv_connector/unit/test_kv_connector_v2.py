@@ -53,11 +53,13 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import KVCacheStage
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.request import RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
 
 _TIMEOUT_S = 10
 
@@ -677,27 +679,24 @@ def test_in_flight_store_keeps_engine_active_without_empty_steps(tmp_path):
 
 
 def test_default_fail_policy_and_cow_freed_step(tmp_path):
-    """Under default `fail` policy, a failed V2 load emits an error output and
-    frees the request cleanly without asserting in finished_loads processing.
-    Step-retained CoW blocks freed via `on_step_retained_blocks_begin()` are
-    stamped with the consuming step N rather than N-1."""
-    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
-    scheduler = create_scheduler(
-        model=str(tmp_path),
-        enable_prefix_caching=True,
-        async_scheduling=False,
+    """Under default `fail` policy from KVTransferConfig, a failed V2 load
+    emits an error output and frees the request cleanly without asserting in
+    finished_loads processing. Step-retained CoW blocks freed via
+    `on_step_retained_blocks_begin()` are stamped with step N rather than N-1."""
+    base, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 20})
+    scheduler = Scheduler(
+        vllm_config=base.vllm_config,
+        kv_cache_config=base.kv_cache_config,
+        block_size=16,
+        collect_stats=True,
+        structured_output_manager=StructuredOutputManager(base.vllm_config),
     )
-    scheduler.recompute_kv_load_failures = False
+    assert scheduler.connector is None
+    assert scheduler.kv_v2 is not None
+    assert not scheduler.recompute_kv_load_failures
     channel, (worker,) = _open_channel(1)
-    store = _Store()
-    kv_v2 = KVConnectorV2(
-        scheduler.vllm_config,
-        scheduler.kv_cache_config,
-        scheduler.kv_cache_manager,
-        {"test": store},
-    )
+    kv_v2 = scheduler.kv_v2
     kv_v2.bind(channel)
-    scheduler.kv_v2 = kv_v2
     pool = scheduler.kv_cache_manager.coordinator.single_type_managers[0].block_pool
 
     try:
@@ -707,15 +706,28 @@ def test_default_fail_policy_and_cow_freed_step(tmp_path):
         pool.free_blocks([cow_block])
         assert cow_block.freed_step == 1
 
-        # Simulate a WAITING_FOR_REMOTE_KVS request whose V2 load fails.
-        [req] = create_requests(num_requests=1, num_tokens=32, block_size=16)
-        scheduler.add_request(req)
-        req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
-        scheduler._kv_transfer_req_ids.add(req.request_id)
+        # Seed CPU store, drop GPU cache, then fail a real V2 CPU load.
+        [seed, req] = create_requests(
+            num_requests=2,
+            num_tokens=32,
+            same_prompt=True,
+            block_size=16,
+            req_ids=["seed_fail", "req_fail"],
+        )
+        scheduler.add_request(seed)
+        scheduler.schedule()
+        [save_job] = _recv(worker).jobs
+        worker.send(JobResults([JobResult(save_job.job_id, True)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        scheduler.apply_kv_transfer_reports()
+        scheduler.finish_requests([seed.request_id], RequestStatus.FINISHED_STOPPED)
+        assert scheduler.reset_prefix_cache(reset_connector=False)
 
-        [load_block] = pool.get_new_blocks(1)
-        kv_v2.jobs.dispatch([_load([load_block.block_id], request_id=req.request_id)])
+        scheduler.add_request(req)
+        scheduler.schedule()
+        assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         [job] = _recv(worker).jobs
+        assert job.is_load
 
         worker.send(JobResults([JobResult(job.job_id, False)]))
         _wait_for(lambda: not channel._incoming.empty())
@@ -729,6 +741,7 @@ def test_default_fail_policy_and_cow_freed_step(tmp_path):
             for o in client_out.outputs
         )
     finally:
+        scheduler.shutdown()
         worker.close()
         channel.close()
 
@@ -1119,22 +1132,22 @@ def test_v2_offloading_prompt_only_preemption_and_oversized_drain(tmp_path):
 
 
 def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
-    """With GPU prefix caching enabled, two concurrent requests sharing an
-    offloaded prefix trigger only one CPU->GPU load and share the loaded GPU
-    prefix blocks once the first request completes."""
-    scheduler, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 24})
-    store = OffloadingStoreConnector(
-        "OffloadingConnector", scheduler.vllm_config, scheduler.kv_cache_config
+    """With V2 enabled via KVTransferConfig, Scheduler constructs KVConnectorV2
+    through the V2 factory (leaving `connector=None`), and two concurrent
+    requests sharing an offloaded prefix trigger only one CPU->GPU load and
+    reuse the loaded GPU prefix blocks once the first request completes."""
+    base, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 24})
+    scheduler = Scheduler(
+        vllm_config=base.vllm_config,
+        kv_cache_config=base.kv_cache_config,
+        block_size=16,
+        collect_stats=True,
+        structured_output_manager=StructuredOutputManager(base.vllm_config),
     )
+    assert scheduler.connector is None
+    assert scheduler.kv_v2 is not None
     channel, (worker,) = _open_channel(1)
-    kv_v2 = KVConnectorV2(
-        scheduler.vllm_config,
-        scheduler.kv_cache_config,
-        scheduler.kv_cache_manager,
-        {"OffloadingConnector": store},
-    )
-    kv_v2.bind(channel)
-    scheduler.kv_v2 = kv_v2
+    scheduler.kv_v2.bind(channel)
 
     try:
         [seed, req_a, req_b] = create_requests(
@@ -1177,12 +1190,12 @@ def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
         scheduler.apply_kv_transfer_reports()
         out2 = scheduler.schedule()
         assert out2.num_scheduled_tokens == {"req_a": 1, "req_b": 1}
-        assert not kv_v2.can_wait_for_reports()
+        assert not scheduler.kv_v2.can_wait_for_reports()
         blocks_a = scheduler.kv_cache_manager.get_block_ids("req_a")[0]
         blocks_b = scheduler.kv_cache_manager.get_block_ids("req_b")[0]
         assert len(blocks_a) == 5 and len(blocks_b) == 5
         assert blocks_a[:4] == blocks_b[:4]
     finally:
-        store.shutdown()
+        scheduler.shutdown()
         worker.close()
         channel.close()
