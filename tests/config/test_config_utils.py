@@ -8,13 +8,13 @@ from enum import Enum
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
     FaultToleranceConfig,
     KernelConfig,
     LoRAConfig,
-    ModelConfig,
     ParallelConfig,
     SchedulerConfig,
     VllmConfig,
@@ -432,16 +432,12 @@ def test_cache_config_hash_ignores_prefix_cache_retention_interval():
     assert hash_config(CacheConfig(prefix_cache_retention_interval=64)) == base_hash
 
 
-def test_model_config_hash_ignores_renderer_and_quantization_validation(tmp_path):
+def test_model_config_hash_ignores_renderer_and_quantization_validation():
     """Host-only frontend and deprecation-warning flags must not bust compile
     or tuning caches."""
-    from transformers import LlamaConfig
-
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    model_path = str(tmp_path)
 
     def key(**kwargs) -> str:
-        return hash_config(VllmConfig(model_config=ModelConfig(model_path, **kwargs)))
+        return hash_config(create_test_vllm_config(model_config_kwargs=kwargs))
 
     base_hash = key(dtype="float16")
     assert key(dtype="float16", renderer_num_workers=4) == base_hash
