@@ -895,7 +895,6 @@ pub struct SharedRuntimeArgs {
     /// API, so only off is accepted.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_ENABLE_COHERE_API",
         value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
     )]

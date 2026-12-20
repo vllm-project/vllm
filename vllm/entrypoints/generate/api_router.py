@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
-import vllm.envs as envs
+from vllm.entrypoints.common.cli_args import resolve_enable_cohere_api
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -64,14 +64,14 @@ async def init_generate_state(
     from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
 
     # The Cohere serving handler depends on the optional `cohere` SDK for
-    # its wire-format protocol models, and is additionally gated on the
-    # `VLLM_ENABLE_COHERE_API` env flag (see
+    # its wire-format protocol models, and is additionally gated on
+    # `--enable-cohere-api` (see
     # `vllm.entrypoints.cohere.api_router.attach_router`). Skip the import
     # entirely when the endpoint isn't going to be exposed, both because
     # the SDK may not be installed and because the serving object holds
     # nontrivial state (chat handler, warmup) that would otherwise be
     # unused.
-    if envs.VLLM_ENABLE_COHERE_API:
+    if resolve_enable_cohere_api(getattr(args, "enable_cohere_api", False)):
         try:
             from vllm.entrypoints.cohere.serving import CohereServingChatV2
         except ImportError:

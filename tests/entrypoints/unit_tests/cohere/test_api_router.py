@@ -7,8 +7,8 @@ Covers:
 * The optional-import guard: `attach_router` is a no-op when the
   `cohere` SDK isn't installed.
 * The opt-in gate: `attach_router` is a no-op unless
-    `--enable-cohere-api` (or the deprecated `VLLM_ENABLE_COHERE_API=1`
-    environment variable) is set.
+  `--enable-cohere-api` (or the deprecated `VLLM_ENABLE_COHERE_API=1`
+  environment variable) is set.
 * The router wiring: response shapes (JSON + SSE), error translation,
   and the `cohere_serving_chat_v2 is None` fallback (501 Not
   Implemented).
@@ -203,12 +203,12 @@ def _minimal_request_body() -> dict:
 class TestOptionalCohereImport:
     """`attach_router` probes for the SDK once at module load (because
     the route handler uses types imported from `cohere`) and stashes
-     the result in `_SDK_AVAILABLE`. Tests simulate the "SDK missing"
+    the result in `_SDK_AVAILABLE`. Tests simulate the "SDK missing"
     state by flipping that flag for the duration of the test.
 
-        `attach_router` checks the opt-in gate before the SDK probe, so
-        the SDK-missing branch is only reachable when the operator opts in
-        via `--enable-cohere-api`. The flag-off-and-SDK-missing case
+    `attach_router` checks the opt-in gate before the SDK probe, so
+    the SDK-missing branch is only reachable when the operator opts in
+    via `--enable-cohere-api`. The flag-off-and-SDK-missing case
     below exists to pin down that ordering — the flag-off short-circuits
     """
 

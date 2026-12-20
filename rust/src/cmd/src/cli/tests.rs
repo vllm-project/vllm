@@ -3518,8 +3518,8 @@ fn unsupported_env_settings_fail_startup() {
 }
 
 /// Python switches that the Rust frontend implements only when off, such as
-/// `--enable-cohere-api` and its deprecated `VLLM_ENABLE_COHERE_API`, accept the off value and fail startup on, on
-/// both paths.
+/// `--enable-cohere-api` and its deprecated `VLLM_ENABLE_COHERE_API`, accept
+/// the off value and fail startup on both paths.
 #[test]
 fn env_switches_accept_only_the_implemented_position() {
     let serve = |flag: &str, value: &str| {
@@ -3545,10 +3545,10 @@ fn env_switches_accept_only_the_implemented_position() {
             serve(flag, value).unwrap_err();
         }
         // The error names the variable Python reads the switch from, and the
-        // flag too once the argument is not hidden
+        // flag too when the argument is not hidden.
         let error = json(key, true).unwrap_err();
         let env = format!("VLLM_{}", key.to_uppercase());
-        assert!(error.starts_with(&env), "{key}: {error}");
+        assert!(error.contains(&env), "{key}: {error}");
     }
 
     expect![[r#"

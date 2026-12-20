@@ -281,11 +281,10 @@ def attach_router(app: FastAPI) -> None:
 
     No-op when either:
 
-    * `--enable-cohere-api` isn't set.
-     The Cohere v2 endpoints are opt-in because they carry Cohere-specific
-      request/response semantics (grounding citations, tool_plan,
-      PLAN/THINKING_CONTENT blocks) that are only meaningful when
-      serving a Cohere Command-family model.
+    * `--enable-cohere-api` isn't set. The Cohere v2 endpoints are opt-in
+      because they carry Cohere-specific request/response semantics
+      (grounding citations, tool_plan, PLAN/THINKING_CONTENT blocks) that
+      are only meaningful when serving a Cohere Command-family model.
     * the optional `cohere` SDK isn't installed (the v2 protocol
       models live there)
 
