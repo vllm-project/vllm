@@ -154,11 +154,16 @@ def test_store_events_need_the_global_and_tier_flags(
 
 @pytest.mark.parametrize(
     "fs_backend, access",
-    [("gds", KVCacheAccess.IN_PROCESS), ("hipfile", KVCacheAccess.REGISTERS)],
+    [
+        ("gds", KVCacheAccess.IN_PROCESS),
+        ("hipfile", KVCacheAccess.REGISTERS),
+        ("nixl", KVCacheAccess.REGISTERS),
+    ],
 )
 def test_backend_declares_its_kv_cache_access(tmp_path, fs_backend, access):
-    """The hipFile backend cannot transfer the extensible KV cache, so it
-    declares, through the connector, the access that turns it off on ROCm."""
+    """The hipFile and NIXL backends register the KV cache, so they declare,
+    through the connector, the access that keeps each segment one physical
+    allocation (and turns the extensible KV cache off on ROCm)."""
     config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",

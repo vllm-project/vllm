@@ -328,17 +328,19 @@ def _dispatcher_alive() -> bool:
 def test_init_registers_each_kv_allocation_and_probes_an_interior_block(
     nixl, mapper, tmp_path
 ):
-    """KV tensors are registered once per underlying allocation, so views of
-    one allocation share a registration and transfers can use interior
-    pointers. The probe stores and loads an interior block, like real
-    transfers, and leaves no file behind; shutdown releases everything."""
-    shared = torch.zeros(4, 2 * _PAGE_SIZE, dtype=torch.int8, device="cuda")
-    other = torch.zeros(4, _PAGE_SIZE, dtype=torch.int8, device="cuda")
+    """KV tensors are registered once per underlying allocation, up to its last
+    block, so views of one allocation share a registration, transfers can use
+    interior pointers, and the uncommitted addresses that an extensible KV
+    cache's storage also spans stay unregistered. The probe stores and loads
+    an interior block, like real transfers, and leaves no file behind;
+    shutdown releases everything."""
+    shared = torch.zeros(6, 2 * _PAGE_SIZE, dtype=torch.int8, device="cuda")
+    other = torch.zeros(6, _PAGE_SIZE, dtype=torch.int8, device="cuda")
     kv_caches = CanonicalKVCaches(
         tensors=[
-            CanonicalKVCacheTensor(shared[:, :_PAGE_SIZE], _PAGE_SIZE),
-            CanonicalKVCacheTensor(shared[:, _PAGE_SIZE:], _PAGE_SIZE),
-            CanonicalKVCacheTensor(other, _PAGE_SIZE),
+            CanonicalKVCacheTensor(shared[:4, :_PAGE_SIZE], _PAGE_SIZE),
+            CanonicalKVCacheTensor(shared[:4, _PAGE_SIZE:], _PAGE_SIZE),
+            CanonicalKVCacheTensor(other[:4], _PAGE_SIZE),
         ],
         group_data_refs=[],
     )
@@ -352,8 +354,8 @@ def test_init_registers_each_kv_allocation_and_probes_an_interior_block(
         (
             "VRAM",
             [
-                (shared.data_ptr(), shared.nbytes, dev, ""),
-                (other.data_ptr(), other.nbytes, dev, ""),
+                (shared.data_ptr(), 4 * 2 * _PAGE_SIZE, dev, ""),
+                (other.data_ptr(), 4 * _PAGE_SIZE, dev, ""),
             ],
         )
     ]
@@ -532,7 +534,9 @@ def test_load_of_missing_or_short_file_fails(
 ):
     """A missing file (e.g. deleted after lookup) or a short one (e.g.
     truncated) fails the job, which the connector reports as a failed load,
-    and the files it did open are closed."""
+    and the files it did open are closed. Stores skip existing files, so the
+    short file is removed for the block to be stored again, and the complete
+    file is kept."""
     complete = tmp_path / "complete.bin"
     complete.write_bytes(bytes(2 * _PAGE_SIZE))
     other = tmp_path / "other.bin"
@@ -545,7 +549,7 @@ def test_load_of_missing_or_short_file_fails(
 
     with pytest.raises(RuntimeError):
         completion.result(timeout=_TIMEOUT_S)
-    assert other.exists() != missing
+    assert complete.exists() and not other.exists()
     assert _open_fds() == fds and nixl.regs[1:] == [] and nixl.live == []
 
 

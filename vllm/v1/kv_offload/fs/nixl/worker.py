@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Mapping
 from concurrent.futures import Future
 from typing import Any
 
@@ -22,6 +23,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
     IOCompletion,
+    KVCacheAccess,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -30,6 +32,7 @@ from vllm.v1.kv_offload.fs.worker import (
     FSOffloadingWorker,
     new_temp_path,
     publish_temp_file,
+    remove_if_short,
     remove_temp_file,
 )
 
@@ -106,6 +109,12 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     # The KV cache stays registered with NIXL, so it cannot be remapped.
     supports_sleep_mode = False
 
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        # NIXL registers the KV cache with cuFile, which needs each segment
+        # backed by one physical allocation.
+        return KVCacheAccess.REGISTERS
+
     def __init__(
         self,
         file_mapper: FileMapper,
@@ -157,13 +166,18 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 raise RuntimeError(
                     f"Cannot create NIXL backend {backend!r} (plugins: {plugins}): {e}"
                 ) from e
-            # Register whole allocations once: transfers use interior pointers.
-            storages = {
-                s.data_ptr(): s.nbytes()
-                for s in (t.tensor.untyped_storage() for t in kv_caches.tensors)
-            }
+            # Register each allocation once, from its first to its last block:
+            # transfers use interior pointers, and under the extensible KV cache
+            # a storage also spans uncommitted addresses.
+            regions: dict[int, tuple[int, int]] = {}
+            for t in kv_caches.tensors:
+                base = t.tensor.untyped_storage().data_ptr()
+                start = t.tensor.data_ptr()
+                end = t.tensor[-1].data_ptr() + t.tensor[-1].nbytes
+                lo, hi = regions.get(base, (start, end))
+                regions[base] = (min(lo, start), max(hi, end))
             self._vram_reg = self._agent.register_memory(
-                [(ptr, size, device.index, "") for ptr, size in storages.items()],
+                [(lo, hi - lo, device.index, "") for lo, hi in regions.values()],
                 "VRAM",
             )
             self._thread = threading.Thread(
@@ -372,6 +386,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 except OSError as e:
                     error = e
             remove_temp_file(tmp_path)
+        if error is not None and not x.is_store:
+            for path, ops in x.file_ops:
+                remove_if_short(path, ops)
         if error is None:
             x.future.set_result(None)
         else:

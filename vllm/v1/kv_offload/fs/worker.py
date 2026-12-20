@@ -71,6 +71,25 @@ def publish_temp_file(tmp_path: str, path: str) -> None:
         remove_temp_file(tmp_path)
 
 
+def remove_if_short(file_path: str, ops: list[FileOp]) -> None:
+    """After a failed load, remove the file if it ends before the last byte
+    ops need.
+
+    Stores skip existing files, so a short one would fail every load.
+    The size is checked at the path, not on the fd that was read: another
+    process may have replaced the file since it was opened.
+    """
+    required_size = max(op.file_offset + op.size_bytes for op in ops)
+    try:
+        if os.path.getsize(file_path) < required_size:
+            os.remove(file_path)
+            logger.warning("Removed short block file %s", file_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Failed to check or remove block file %s: %s", file_path, e)
+
+
 DEFAULT_MAX_THREADS = 400
 
 
@@ -308,25 +327,8 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         try:
             self.read_block(file_path, ops)
         except Exception:
-            self._remove_if_short(file_path, ops)
+            remove_if_short(file_path, ops)
             raise
-
-    def _remove_if_short(self, file_path: str, ops: list[FileOp]) -> None:
-        """Remove the file if it ends before the last byte ops need.
-
-        Stores skip existing files, so a short one would fail every load.
-        The size is checked at the path, not on the fd that was read: another
-        process may have replaced the file since it was opened.
-        """
-        required_size = max(op.file_offset + op.size_bytes for op in ops)
-        try:
-            if os.path.getsize(file_path) < required_size:
-                os.remove(file_path)
-                logger.warning("Removed short block file %s", file_path)
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            logger.warning("Failed to check or remove block file %s: %s", file_path, e)
 
     def submit_io(
         self,
