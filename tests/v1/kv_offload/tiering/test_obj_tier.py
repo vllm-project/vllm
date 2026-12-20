@@ -7,19 +7,24 @@ without storage credentials or a live object store. They verify the manager's
 state machine: job submission, transfer completion polling, and lookup.
 """
 
+import ctypes
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.tiering.conftest import (
+    make_gqa_offloading_spec,
+    run_eviction_and_cross_tp_restart_promotion,
+)
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -104,6 +109,7 @@ def _make_offloading_config(
             is_parallelism_agnostic=is_parallelism_agnostic,
         ),
         replicated_layout=replicated_layout,
+        kv_cache_layout="LBNHC",
     )
 
 
@@ -179,14 +185,22 @@ class MockNixlAgent:
     check_xfer_state: Callable
     query_memory: Callable
 
-    def __init__(self, agent_name, config):
+    def __init__(
+        self,
+        agent_name,
+        config,
+        *,
+        shared_objects: dict[str, bytes] | None = None,
+    ):
         self._capture_telemetry = config.capture_telemetry
         self.backends: dict[str, dict[str, str]] = {}
+        self._shared_objects = shared_objects
         self._stored_obj_keys: set[str] = set()
-        # handle_id -> (op, [obj_keys])
-        self._pending: dict[int, tuple[str, list[str]]] = {}
+        # handle_id -> (op, dram_blocks, local_indices, [obj_keys])
+        self._pending: dict[
+            int, tuple[str, list[tuple[int, int, int]], list[int], list[str]]
+        ] = {}
         self._handle_counter = 0
-        self._last_obj_keys: list[str] = []
         self.created_backends: list[tuple[str, dict[str, str]]] = []
         # Bind default implementations as instance attributes.
         self.register_memory = self._register_memory
@@ -199,18 +213,21 @@ class MockNixlAgent:
         self.backends[backend_type] = params
 
     def _register_memory(self, descs, mem_type=None, backends=None):
-        mock = MagicMock()
-        mock.trim.return_value = MagicMock()
         # Capture obj_keys from OBJ 4-tuples: (addr, len, dev_id, obj_key)
-        if mem_type == "OBJ" and descs:
-            self._last_obj_keys = [d[3] for d in descs if d[3]]
-        return mock
+        trimmed = (
+            SimpleNamespace(_obj_keys=[d[3] for d in descs])
+            if mem_type == "OBJ"
+            else SimpleNamespace()
+        )
+        return SimpleNamespace(trim=lambda: trimmed)
 
     def deregister_memory(self, desc):
         pass
 
     def prep_xfer_dlist(self, agent_name, descs, mem_type=None, backends=None):
-        return MagicMock()
+        if mem_type == "DRAM":
+            return SimpleNamespace(_dram_blocks=list(descs))
+        return SimpleNamespace(_obj_keys=list(descs._obj_keys))
 
     def _make_prepped_xfer(
         self,
@@ -223,9 +240,13 @@ class MockNixlAgent:
         backends=None,
         skip_desc_merge=False,
     ):
-        handle = MagicMock()
-        handle._id = self._handle_counter
-        self._pending[self._handle_counter] = (op, list(self._last_obj_keys))
+        handle = SimpleNamespace(_id=self._handle_counter)
+        local_idxs = [int(i) for i in local_indices]
+        remote_idxs = [int(i) for i in remote_indices]
+        assert len(local_idxs) == len(remote_idxs)
+        obj_keys = [remote_handle._obj_keys[i] for i in remote_idxs]
+        dram_blocks = local_handle._dram_blocks
+        self._pending[self._handle_counter] = (op, dram_blocks, local_idxs, obj_keys)
         self._handle_counter += 1
         return handle
 
@@ -235,9 +256,22 @@ class MockNixlAgent:
     def _check_xfer_state(self, handle):
         entry = self._pending.pop(handle._id, None)
         if entry:
-            op, obj_keys = entry
+            op, dram_blocks, local_indices, obj_keys = entry
             if op == "WRITE":
-                self._stored_obj_keys.update(obj_keys)
+                if self._shared_objects is not None:
+                    for block_idx, obj_key in zip(local_indices, obj_keys):
+                        addr, length, _ = dram_blocks[block_idx]
+                        self._shared_objects[obj_key] = ctypes.string_at(addr, length)
+                else:
+                    self._stored_obj_keys.update(obj_keys)
+            elif op == "READ" and self._shared_objects is not None:
+                for block_idx, obj_key in zip(local_indices, obj_keys):
+                    payload = self._shared_objects.get(obj_key)
+                    if payload is None:
+                        return "ERR"
+                    addr, length, _ = dram_blocks[block_idx]
+                    assert len(payload) == length
+                    ctypes.memmove(addr, payload, length)
         return "DONE"
 
     def release_xfer_handle(self, handle):
@@ -254,7 +288,12 @@ class MockNixlAgent:
     def _query_memory(self, queries, backend, mem_type):
         assert backend in self.backends
         assert mem_type == "OBJ"
-        return [object() if q[3] in self._stored_obj_keys else None for q in queries]
+        store = (
+            self._shared_objects
+            if self._shared_objects is not None
+            else self._stored_obj_keys
+        )
+        return [object() if q[3] in store else None for q in queries]
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +321,7 @@ def _make_tier(
     store_config: dict | None = None,
     lock=None,
     client: str = "nixl-obj",
+    shared_objects: dict[str, bytes] | None = None,
     **tier_kwargs,
 ) -> tuple[ObjectStoreSecondaryTierManager, MockNixlAgent]:
     """Create a tier backed by a fresh MockNixlAgent."""
@@ -299,7 +339,9 @@ def _make_tier(
         ),
         patch(
             "vllm.v1.kv_offload.tiering.obj.manager.nixl_agent",
-            side_effect=MockNixlAgent,
+            side_effect=lambda name, cfg: MockNixlAgent(
+                name, cfg, shared_objects=shared_objects
+            ),
         ),
     ):
         tier = ObjectStoreSecondaryTierManager(
@@ -632,38 +674,60 @@ class TestMockObjTierFailures:
         )
         assert lookup_and_wait(tier, [key(1)]) == [LookupResult.MISS]
 
-    def test_submit_store_register_memory_failure_reported_in_get_finished(
-        self, make_tier
+    @pytest.mark.parametrize("submit_method", ["submit_store", "submit_load"])
+    @pytest.mark.parametrize("raises", [False, True], ids=["sentinel", "exception"])
+    @pytest.mark.parametrize(
+        ("failed_step", "sentinel", "acquired"),
+        [
+            ("register_memory", None, 0),
+            ("prep_xfer_dlist", None, 1),
+            ("make_prepped_xfer", None, 2),
+            ("transfer", "ERR", 3),
+        ],
+    )
+    def test_submission_failure_releases_acquired_handles(
+        self, make_tier, submit_method, raises, failed_step, sentinel, acquired
     ):
-        tier, agent = make_tier(num_blocks=4)
-        agent.register_memory = lambda *a, **k: None
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = list(tier.get_finished_jobs())
-        assert len(results) == 1
-        assert results[0].job_id == 1
-        assert not results[0].success
+        tier, agent = make_tier()
+        files_desc, obj_handle, xfer_handle = MagicMock(), object(), object()
+        setup = {
+            "register_memory": MagicMock(return_value=files_desc),
+            "prep_xfer_dlist": MagicMock(return_value=obj_handle),
+            "make_prepped_xfer": MagicMock(return_value=xfer_handle),
+            "transfer": MagicMock(return_value="PROC"),
+        }
+        if raises:
+            setup[failed_step].side_effect = RuntimeError("submission failed")
+        else:
+            setup[failed_step].return_value = sentinel
 
-    def test_submit_load_register_memory_failure_reported_in_get_finished(
-        self, make_tier
-    ):
-        tier, agent = make_tier(num_blocks=4)
-        agent.register_memory = lambda *a, **k: None
-        tier.submit_load(make_job(2, [key(1)], [0]))
-        results = list(tier.get_finished_jobs())
-        assert len(results) == 1
-        assert results[0].job_id == 2
-        assert not results[0].success
+        cleanup = MagicMock()
+        if failed_step == "transfer" and raises:
+            cleanup.release_xfer_handle.side_effect = RuntimeError("release failed")
+            cleanup.release_dlist_handle.side_effect = RuntimeError("release failed")
+            cleanup.deregister_memory.side_effect = RuntimeError("deregister failed")
+        with patch.multiple(
+            agent,
+            **setup,
+            release_xfer_handle=cleanup.release_xfer_handle,
+            release_dlist_handle=cleanup.release_dlist_handle,
+            deregister_memory=cleanup.deregister_memory,
+        ):
+            getattr(tier, submit_method)(make_job(1, [key(1)], [0]))
+            assert tier._transfers == {}
+            assert list(tier.get_finished_jobs()) == [
+                JobResult(job_id=1, success=False)
+            ]
+            assert tier._store_jobs == {}
+            assert tier._load_job_keys == {}
+            assert list(tier.get_finished_jobs()) == []
 
-    def test_submit_store_make_prepped_xfer_failure_reported_in_get_finished(
-        self, make_tier
-    ):
-        tier, agent = make_tier(num_blocks=4)
-        agent.make_prepped_xfer = lambda *a, **k: None
-        tier.submit_store(make_job(3, [key(1)], [0]))
-        results = list(tier.get_finished_jobs())
-        assert len(results) == 1
-        assert results[0].job_id == 3
-        assert not results[0].success
+        expected_cleanup = [
+            call.deregister_memory(files_desc),
+            call.release_dlist_handle(obj_handle),
+            call.release_xfer_handle(xfer_handle),
+        ]
+        assert cleanup.mock_calls == expected_cleanup[:acquired][::-1]
 
     def test_failure_and_success_both_returned_by_get_finished(self, make_tier):
         # One job fails at submission, another succeeds in flight.
@@ -755,10 +819,10 @@ class TestMockObjTierFailures:
         assert not tier._transfers
         assert list(tier.get_finished_jobs()) == []
 
-    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
-        self, monkeypatch, manager_lock, make_tier
-    ):
+    @pytest.fixture
+    def tiering_manager(self, make_tier):
         num_blocks = 4
+        manager_lock = threading.Lock()
         tensor = torch.zeros((num_blocks, _BLOCK_ELEMENTS), dtype=_DTYPE)
         primary_kv_view = memoryview(tensor.numpy())
         mmap_region = MagicMock()
@@ -774,7 +838,41 @@ class TestMockObjTierFailures:
             primary_tier=primary_tier,
             secondary_tiers=[obj_tier],
         )
+        return manager, obj_tier, agent
 
+    def test_submission_exception_releases_primary_pin(self, tiering_manager):
+        manager, obj_tier, agent = tiering_manager
+        keys = [key(1)]
+        schedule_context = ScheduleEndContext(
+            new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+        )
+        manager.on_new_request(_CTX)
+        assert manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_schedule_end(schedule_context)
+
+        with patch.object(
+            agent, "transfer", side_effect=RuntimeError("transfer failed")
+        ):
+            manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+        block = manager.primary_tier._policy.get(keys[0])
+        assert block is not None
+        assert block.ref_cnt == 1
+        assert len(manager._transfer_jobs) == 1
+
+        manager.on_schedule_end(schedule_context)
+
+        assert block.ref_cnt == 0
+        assert manager._transfer_jobs == {}
+        assert obj_tier._transfers == {}
+        assert obj_tier._store_jobs == {}
+        assert not manager.has_pending_work()
+
+    def test_xfer_cleanup_retry_finalizes_parent_job_and_primary_pin(
+        self, monkeypatch, tiering_manager
+    ):
+        manager, obj_tier, agent = tiering_manager
+        primary_tier = manager.primary_tier
         keys = [key(1)]
         primary_result = primary_tier.prepare_store(
             keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
@@ -848,9 +946,9 @@ class TestObjTierKVEvents:
     def test_successful_store_emits_stored_event(self):
         """A completed store transfer emits one stored event with the job's keys."""
         keys = [key(1), key(2)]
-        ctx = ReqContext(req_id="obj-writer")
-        ctx.set_offload_key_position(keys[0], 16)
-        ctx.set_offload_key_position(keys[1], 32)
+        ctx = ReqContext(
+            req_id="obj-writer", _offload_key_positions={keys[0]: 16, keys[1]: 32}
+        )
         self.tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
         assert all(r.success for r in drain(self.tier))
 
@@ -1375,3 +1473,231 @@ def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
     finally:
         for tier in tiers:
             tier.shutdown()
+
+
+def _gqa_obj_spec(
+    tp_size: int,
+    *,
+    canonical: bool,
+    layout: str = "LBNHC",
+    total_kv_heads: int = 4,
+) -> TieringOffloadingSpec:
+    return make_gqa_offloading_spec(
+        tp_size,
+        canonical=canonical,
+        layout=layout,
+        total_kv_heads=total_kv_heads,
+        block_size=16,
+        head_size=64,
+    )
+
+
+@pytest.mark.parametrize("writer_tp,reader_tp", [(1, 2), (2, 1)])
+def test_obj_tier_cross_tp_canonical_round_trip(make_tier, writer_tp, reader_tp):
+    """Canonical head-sharded blocks written to an object store at one TP size
+    are hit and restored byte-for-byte by a reader at another TP size."""
+    writer_spec = _gqa_obj_spec(writer_tp, canonical=True)
+    reader_spec = _gqa_obj_spec(reader_tp, canonical=True)
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
+
+    shared_objects: dict[str, bytes] = {}
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 251) + 1).to(torch.uint8)
+    keys = [key(50), key(51)]
+
+    writer_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    writer_tensor[:2] = expected
+    writer, _ = make_tier(
+        offloading_spec=writer_spec,
+        primary_kv_view=memoryview(writer_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    writer.submit_store(make_job(1, keys, [0, 1]))
+    results = drain(writer)
+    assert len(results) == 1 and results[0].success
+    for k, row in zip(keys, expected, strict=True):
+        assert (
+            shared_objects[writer._file_mapper.get_file_name(k)]
+            == row.numpy().tobytes()
+        )
+
+    reader_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    reader, _ = make_tier(
+        offloading_spec=reader_spec,
+        primary_kv_view=memoryview(reader_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    assert [reader._file_mapper.get_file_name(k) for k in keys] == [
+        writer._file_mapper.get_file_name(k) for k in keys
+    ]
+    assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+    reader.submit_load(make_job(2, keys, [3, 2]))
+    results = drain(reader)
+    assert len(results) == 1 and results[0].success
+    assert torch.equal(reader_tensor[[3, 2]], expected)
+
+
+def test_obj_tier_direct_head_sharded_misses_across_tp_sizes(make_tier):
+    """Direct head-sharded object-store blocks hit at the same TP size and miss
+    at another TP size, and never collide with canonical namespaces."""
+    direct_tp1_spec = _gqa_obj_spec(1, canonical=False)
+    direct_tp2_spec = _gqa_obj_spec(2, canonical=False)
+    canon_tp1_spec = _gqa_obj_spec(1, canonical=True)
+    chunk_bytes = direct_tp1_spec.kv_bytes_per_chunk
+    assert direct_tp2_spec.kv_bytes_per_chunk == chunk_bytes
+
+    shared_objects: dict[str, bytes] = {}
+    keys = [key(60), key(61)]
+    direct_payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    direct_payload = ((direct_payload % 233) + 7).to(torch.uint8)
+
+    writer_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    writer_tensor[:2] = direct_payload
+    direct_writer, _ = make_tier(
+        offloading_spec=direct_tp1_spec,
+        primary_kv_view=memoryview(writer_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    direct_writer.submit_store(make_job(1, keys, [0, 1]))
+    results = drain(direct_writer)
+    assert len(results) == 1 and results[0].success
+    for k, row in zip(keys, direct_payload, strict=True):
+        assert (
+            shared_objects[direct_writer._file_mapper.get_file_name(k)]
+            == row.numpy().tobytes()
+        )
+
+    # Control: fresh direct TP=1 reader hits and restores bytes.
+    control_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    direct_control, _ = make_tier(
+        offloading_spec=direct_tp1_spec,
+        primary_kv_view=memoryview(control_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    assert lookup_and_wait(direct_control, keys) == [LookupResult.HIT] * 2
+    direct_control.submit_load(make_job(2, keys, [2, 3]))
+    results = drain(direct_control)
+    assert len(results) == 1 and results[0].success
+    assert torch.equal(control_tensor[[2, 3]], direct_payload)
+
+    # Cross-TP direct reader and canonical reader both miss.
+    direct_tp2, _ = make_tier(
+        offloading_spec=direct_tp2_spec,
+        primary_kv_view=memoryview(
+            torch.zeros((4, chunk_bytes), dtype=torch.uint8).numpy()
+        ),
+        shared_objects=shared_objects,
+    )
+    canon_reader, _ = make_tier(
+        offloading_spec=canon_tp1_spec,
+        primary_kv_view=memoryview(
+            torch.zeros((4, chunk_bytes), dtype=torch.uint8).numpy()
+        ),
+        shared_objects=shared_objects,
+    )
+    assert direct_tp2._file_mapper.base_path != direct_writer._file_mapper.base_path
+    assert direct_tp2._file_mapper.get_run_config()["tp_size"] == 2
+    assert lookup_and_wait(direct_tp2, keys) == [LookupResult.MISS] * 2
+    assert canon_reader._file_mapper.base_path != direct_writer._file_mapper.base_path
+    assert lookup_and_wait(canon_reader, keys) == [LookupResult.MISS] * 2
+
+
+def test_obj_tier_canonical_isolates_incompatible_kv_layouts(make_tier):
+    """Canonical object-store blocks hit across TP for the same layout family
+    and miss when the KV cache layout family differs (NHD vs HND)."""
+    canon_tp1_nhd = _gqa_obj_spec(1, canonical=True, layout="LBNHC")
+    canon_tp2_nhd = _gqa_obj_spec(2, canonical=True, layout="LBNHC")
+    canon_tp2_hnd = _gqa_obj_spec(2, canonical=True, layout="LBHNC")
+    chunk_bytes = canon_tp1_nhd.kv_bytes_per_chunk
+
+    shared_objects: dict[str, bytes] = {}
+    keys = [key(62), key(63)]
+    canon_payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    canon_payload = ((canon_payload % 239) + 11).to(torch.uint8)
+
+    canon_writer_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    canon_writer_tensor[:2] = canon_payload
+    canon_writer, _ = make_tier(
+        offloading_spec=canon_tp1_nhd,
+        primary_kv_view=memoryview(canon_writer_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    canon_writer.submit_store(make_job(1, keys, [0, 1]))
+    results = drain(canon_writer)
+    assert len(results) == 1 and results[0].success
+    for k, row in zip(keys, canon_payload, strict=True):
+        assert (
+            shared_objects[canon_writer._file_mapper.get_file_name(k)]
+            == row.numpy().tobytes()
+        )
+
+    canon_nhd_tensor = torch.zeros((4, chunk_bytes), dtype=torch.uint8)
+    canon_nhd_reader, _ = make_tier(
+        offloading_spec=canon_tp2_nhd,
+        primary_kv_view=memoryview(canon_nhd_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    canon_hnd_reader, _ = make_tier(
+        offloading_spec=canon_tp2_hnd,
+        primary_kv_view=memoryview(
+            torch.zeros((4, chunk_bytes), dtype=torch.uint8).numpy()
+        ),
+        shared_objects=shared_objects,
+    )
+    assert lookup_and_wait(canon_nhd_reader, keys) == [LookupResult.HIT] * 2
+    canon_nhd_reader.submit_load(make_job(2, keys, [1, 0]))
+    results = drain(canon_nhd_reader)
+    assert len(results) == 1 and results[0].success
+    assert torch.equal(canon_nhd_tensor[[1, 0]], canon_payload)
+
+    assert (
+        canon_hnd_reader._file_mapper.base_path
+        != canon_nhd_reader._file_mapper.base_path
+    )
+    assert (
+        canon_hnd_reader._file_mapper.fields["canonical_format"]
+        != canon_nhd_reader._file_mapper.fields["canonical_format"]
+    )
+    assert lookup_and_wait(canon_hnd_reader, keys) == [LookupResult.MISS] * 2
+
+
+def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
+    """Canonical blocks cascaded to object storage survive CPU eviction and a
+    restart at another TP size, promoting exact bytes back into primary CPU."""
+    tp1_spec = _gqa_obj_spec(1, canonical=True)
+    tp2_spec = _gqa_obj_spec(2, canonical=True)
+    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    shared_objects: dict[str, bytes] = {}
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 229) + 9).to(torch.uint8)
+
+    target_keys = [key(70), key(71)]
+    tiers: list[ObjectStoreSecondaryTierManager] = []
+
+    def make_obj_tier(spec, view, lock):
+        tier, _ = _make_tier(
+            offloading_spec=spec,
+            primary_kv_view=view,
+            lock=lock,
+            shared_objects=shared_objects,
+        )
+        tiers.append(tier)
+        return tier
+
+    run_eviction_and_cross_tp_restart_promotion(
+        make_tier_fn=make_obj_tier,
+        alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
+        tp1_spec=tp1_spec,
+        tp2_spec=tp2_spec,
+        manager_lock=manager_lock,
+        target_keys=target_keys,
+        evict_keys=[key(72), key(73)],
+        expected=expected,
+    )
+    assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path
+    for k, row in zip(target_keys, expected, strict=True):
+        assert (
+            shared_objects[tiers[0]._file_mapper.get_file_name(k)]
+            == row.numpy().tobytes()
+        )

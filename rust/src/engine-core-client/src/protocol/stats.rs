@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 // The parts of `SchedulerStats` that only metrics read are defined next to
 // the metric families they feed.
 pub use vllm_metrics::{
-    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, HiSparseStats,
-    KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage, MooncakeRecord, MooncakeStats,
-    MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats,
-    PerfStats, PrefixCacheStats, SimpleCpuOffloadData, SimpleCpuOffloadStats, SpecDecodingStats,
-    UmbpOperationCounts, UmbpStats,
+    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, Hf3fsStats,
+    HiSparseStats, KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage, MooncakeRecord,
+    MooncakeStats, MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample,
+    OffloadingStats, PerfStats, PrefixCacheStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,
+    SpecDecodingStats, UmbpOperationCounts, UmbpStats,
 };
 
 use super::OpaqueValue;
@@ -113,7 +113,7 @@ pub struct SchedulerStats {
     /// the GPU by the output worker, or untimed from EngineCore.
     #[serde(default)]
     pub iteration_records: Vec<SchedulerIterationDetails>,
-    /// CUDA graph runtime stats when graph metrics are enabled.
+    /// CUDA graph mode and padding of the step's forward, when it ran one.
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
     pub perf_stats: Option<PerfStats>,
