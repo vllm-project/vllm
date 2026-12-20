@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+from transformers import AutoTokenizer
 
 from tests.models.utils import GenerateModelInfo
 
@@ -38,9 +39,11 @@ def test_ppl(
     model_info: GenerateModelInfo,
     mm_device_do_normalize: bool,
 ):
+    processor = AutoTokenizer.from_pretrained(model_info.name)
     vqa_ppl_test(
         hf_runner,
         vllm_runner,
         model_info,
+        processor=processor,
         vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
     )
