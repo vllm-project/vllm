@@ -126,7 +126,7 @@ With prefix caching enabled, the engine uses snapshot matching and eviction by d
 Choose the mode with `--prefix-caching-mode`.
 
 - `auto` (default) selects snapshots for [supported setups](#supported-setups). Other setups keep block mode. Layouts made up entirely of full-attention groups use block lookup. Every aligned boundary is already a recovery point.
-- `block` opts out of snapshot matching and eviction while keeping prefix caching enabled.
+- `block` uses block-level matching and eviction in the local cache. Both modes check that remote loads cover every required group.
 - `snapshot` checks support at startup and reports an error for unsupported configurations. A single cacheable full-attention group still uses block lookup.
 
 The mode does not enable prefix caching for a model that disables it. Use `--no-enable-prefix-caching` to turn off both implementations.
@@ -142,7 +142,7 @@ On hybrid models, the cache saves a snapshot when all groups can resume at the s
 
 Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning. With `--kv-cache-metrics`, a block counts as evicted when snapshot mode uncaches it.
 
-KV cache events report a block hash removed only when its last cached copy goes, so a consumer that indexes events by hash (as KV-aware routers do) keeps a prefix while a duplicate copy freed early has another cached copy. The `BlockRemoved` events of those earlier copies are sent with the last one, so `BlockStored` and `BlockRemoved` still pair up for a consumer that counts copies.
+Snapshot mode delays `BlockRemoved` events until the last cached copy of a key is gone, then sends all pending removals for that key. Routers can track presence by group and hash within each source and storage medium. In `kv_cache_report_mode="full"`, reusing a block also emits `BlockStored`. Treat repeated reports as updates to the same key and clear the source’s entries on `AllBlocksCleared`. Event counts do not measure physical copies.
 
 ### Hits compared with block mode
 
@@ -156,7 +156,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 
 | Setup | Snapshot mode |
 | --- | --- |
-| Full attention, including MLA, with one or several KV cache groups | `auto` uses block lookup for all-full-attention layouts. Explicit `snapshot` can index multiple groups. A single cacheable full-attention group always uses block lookup. |
+| Full attention, including MLA, with one or several KV cache groups | `auto` uses block lookup for all-full-attention layouts. Explicit `snapshot` can index multiple groups. A single cacheable full-attention group uses block lookup after configuration checks pass. |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Speculative decoding | yes |
 | Tensor, pipeline and data parallelism | yes |
