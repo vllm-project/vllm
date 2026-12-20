@@ -830,6 +830,12 @@ class DFlashQwen3Model(nn.Module):
             if isinstance(attn, DFlashQwen3Attention):
                 attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
         cls, base = type(self), DFlashQwen3Model
+        kv_dtypes = {attn.attn.kv_cache_dtype for attn in layers_attn}
+        # Triton does not support fp8e4nv (float8_e4m3fn) below SM89; fall back
+        # to the CUDA reshape_and_cache_flash path there.
+        triton_fp8_ok = not (
+            kv_dtypes & {"fp8", "fp8_e4m3"}
+        ) or current_platform.has_device_capability(89)
         fuse_context = (
             cls._project_context_kv is base._project_context_kv
             and cls._normalize_context_k is base._normalize_context_k
@@ -839,7 +845,8 @@ class DFlashQwen3Model(nn.Module):
                 for attn in layers_attn
             )
             and all(a.rotary_emb.rotary_dim == self._head_dim for a in layers_attn)
-            and len({attn.attn.kv_cache_dtype for attn in layers_attn}) == 1
+            and len(kv_dtypes) == 1
+            and triton_fp8_ok
         )
         self._fused_context_kv_writer = ContextKVWriter() if fuse_context else None
 
