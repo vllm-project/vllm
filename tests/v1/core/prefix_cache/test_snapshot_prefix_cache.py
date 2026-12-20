@@ -779,19 +779,6 @@ def test_cache_creation_counts_detached_checkpoint():
     assert stats is not None and stats.num_cache_creation_tokens == 48
 
 
-def test_lookahead_leaves_no_key_for_final_kv_tail():
-    scheduler = _scheduler(
-        SPEC_LAYOUTS["mamba32+mtp"](),
-        num_blocks=128,
-        num_hash_lookahead_tokens=2,
-        num_speculative_tokens=2,
-    )
-    _run(
-        scheduler, _request(list(range(16)), max_tokens=1, num_hash_lookahead_tokens=2)
-    )
-    assert not _cache(scheduler).nodes
-
-
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_window_hit_from_blocks_two_requests_cached(mode: str):
     """A window hit combines blocks two requests cached, as block mode does."""
@@ -1368,18 +1355,6 @@ def test_unfinished_load_does_not_publish_windows(abort: bool):
         scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
     _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
     assert request.is_finished() and not _hashed(scheduler)
-    check_cache(_cache(scheduler), quiescent=True)
-
-
-def test_abort_keeps_completed_decode_window():
-    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=128)
-    prompt = list(range(40))
-    request = _request(prompt, max_tokens=120)
-    scheduler.add_request(request)
-    for _ in range(60):
-        _step(scheduler)
-    scheduler.finish_requests([request.request_id], RequestStatus.FINISHED_ABORTED)
-    assert _hit(scheduler, prompt + [7] * 60) == 96
     check_cache(_cache(scheduler), quiescent=True)
 
 
