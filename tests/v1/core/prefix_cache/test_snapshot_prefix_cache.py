@@ -6,7 +6,7 @@ import gc
 import random
 from collections import Counter
 from collections.abc import Iterator
-from math import gcd, lcm
+from functools import partial
 from types import FunctionType, ModuleType
 
 import pytest
@@ -15,8 +15,8 @@ from tests.v1.core.prefix_cache.snapshot_cache_utils import check_cache
 from tests.v1.core.utils import (
     chunked_local_layer,
     create_scheduler,
+    full_layer,
     new_kv_cache_group,
-    new_kv_cache_layer,
     new_kv_cache_spec,
     new_mamba_layer,
     sliding_window_layer,
@@ -26,9 +26,10 @@ from vllm.config import KVTransferConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
+from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
-from vllm.v1.core.kv_cache_manager import SnapshotHit
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
@@ -36,6 +37,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
+    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -49,7 +51,6 @@ from vllm.v1.core.snapshot import Snapshot
 from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import (
-    KVCacheConfig,
     KVCacheGroup,
     prefix_lookup_groups,
 )
@@ -65,9 +66,7 @@ def _none_hash():
 
 
 def _fa_group(block_size: int = BS, name: str = "attn") -> KVCacheGroup:
-    return new_kv_cache_group(
-        [name], new_kv_cache_layer(block_size=block_size, num_kv_heads=1, head_size=1)
-    )
+    return new_kv_cache_group([name], full_layer(_spec(block_size)))
 
 
 def _mamba_group(
@@ -96,21 +95,12 @@ def _manager_group(manager_cls, *, name=None, **params) -> KVCacheGroup:
 def _swa_group(
     window: int = 40, block_size: int = BS, name: str = "swa", **kwargs
 ) -> KVCacheGroup:
-    return new_kv_cache_group(
-        [name],
-        sliding_window_layer(
-            _spec(block_size),
-            window,
-            **kwargs,
-        ),
-    )
+    layer = sliding_window_layer(_spec(block_size), window, **kwargs)
+    return new_kv_cache_group([name], layer)
 
 
 def _chunked_group(chunk: int = 64) -> KVCacheGroup:
-    return new_kv_cache_group(
-        ["chunked"],
-        chunked_local_layer(_spec(), chunk),
-    )
+    return new_kv_cache_group(["chunked"], chunked_local_layer(_spec(), chunk))
 
 
 def _dflash_group() -> KVCacheGroup:
@@ -189,46 +179,40 @@ def _scheduler(
     **kwargs,
 ) -> Scheduler:
     """A scheduler over `groups`, built as the engine core builds one."""
-    base = create_scheduler(
+
+    class LayoutScheduler(Scheduler):
+        def __init__(self, vllm_config, kv_cache_config, **options):
+            cache = vllm_config.cache_config
+            if mode is not None:
+                cache.prefix_caching_mode = mode
+            cache.prefix_match_unit = prefix_match_unit
+            cache.enable_mamba_shared_prefix_checkpoint = mamba_shared_prefix_checkpoint
+            vllm_config.parallel_config.decode_context_parallel_size = dcp
+            vllm_config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
+            if kv_transfer_config is not None:
+                vllm_config.kv_transfer_config = kv_transfer_config
+            kv_cache_config.kv_cache_groups = groups
+            block, hash_size = resolve_kv_cache_block_sizes(
+                kv_cache_config, vllm_config
+            )
+            kv_cache_config.hash_block_size = hash_size
+            kv_cache_config.cache_hit_alignment_tokens = (
+                resolve_cache_hit_alignment_tokens(
+                    kv_cache_config, vllm_config, block, hash_size
+                )
+            )
+            options.update(block_size=block, hash_block_size=hash_size)
+            super().__init__(vllm_config, kv_cache_config, **options)
+
+    return create_scheduler(
+        scheduler_cls=LayoutScheduler,
         enable_prefix_caching=True,
+        prefix_cache_retention_interval=0,
         block_size=BS,
         num_blocks=num_blocks,
         max_num_batched_tokens=max_num_batched_tokens,
         max_model_len=2048,
         **kwargs,
-    )
-    vllm_config = base.vllm_config
-    if mode is not None:
-        vllm_config.cache_config.prefix_caching_mode = mode  # type: ignore[assignment]
-    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
-    vllm_config.cache_config.enable_mamba_shared_prefix_checkpoint = (
-        mamba_shared_prefix_checkpoint
-    )
-    vllm_config.parallel_config.decode_context_parallel_size = dcp
-    vllm_config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
-    if kv_transfer_config is not None:
-        vllm_config.kv_transfer_config = kv_transfer_config
-    block_sizes = [g.block_size * (dcp if g.dcp_sharded else 1) for g in groups]
-    scheduler_block_size = lcm(*block_sizes)
-    hash_block_size = prefix_match_unit or gcd(*block_sizes)
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=groups,
-        # The engine default: keep only the semantic save points.
-        prefix_cache_retention_interval=0,
-    )
-    kv_cache_config.hash_block_size = hash_block_size
-    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
-        kv_cache_config, vllm_config, scheduler_block_size, hash_block_size
-    )
-    return Scheduler(
-        vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
-        structured_output_manager=base.structured_output_manager,
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        collect_stats=True,
     )
 
 
@@ -401,8 +385,8 @@ def test_nodes_form_no_reference_cycle(layout: str):
     leak: after multi-turn sessions under eviction, no node reaches itself."""
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
     prompts = _sessions(random.Random(0), 20)
-    for i in range(0, len(prompts), 2):
-        _run(scheduler, *(_request(p, max_tokens=5) for p in prompts[i : i + 2]))
+    for batch in chunk_list(prompts, 2):
+        _run(scheduler, *(_request(p, max_tokens=5) for p in batch))
     nodes = _cache(scheduler).nodes.values()
     assert nodes
     assert not any(_reaches_itself(node) for node in nodes)
@@ -447,8 +431,8 @@ def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
     """Run a request to completion; return its deepest snapshot."""
     request = _request(tokens)
     _run(scheduler, request)
-    pos = (len(tokens) - 1) // BS * BS
-    return _cache(scheduler).nodes[request.block_hashes[pos // BS - 1]]
+    full_blocks = (len(tokens) - 1) // BS
+    return _cache(scheduler).nodes[request.block_hashes[full_blocks - 1]]
 
 
 def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
@@ -489,8 +473,7 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
 def test_decode_eviction_order():
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
     cache = _cache(scheduler)
-    prompt = list(range(40))
-    _run(scheduler, _request(prompt, max_tokens=30))
+    _run(scheduler, _request(list(range(40)), max_tokens=30))
     labels = {n: str(n.position) for n in cache.nodes.values() if n.state is not None}
     assert sorted(labels.values()) == ["32", "64"]
     assert _eviction_order(scheduler, labels) == ["32", "64"]
@@ -638,29 +621,20 @@ def test_match_equals_block_mode_finder(
         num_speculative_tokens=2 if spec else None,
         num_hash_lookahead_tokens=int(spec),
     )
-    hbs = _hash_block_size(scheduler)
-    lookahead = scheduler.num_hash_lookahead_tokens
+    make_request = partial(
+        _request,
+        hash_block_size=_hash_block_size(scheduler),
+        num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens,
+    )
     coordinator = scheduler.kv_cache_manager.coordinator
     assert isinstance(coordinator, SnapshotKVCacheCoordinator)
     oracle = _oracle(scheduler)
     prompts = _trace_prompts(rng, 40)
-    for i in range(0, len(prompts), 3):
-        _run(
-            scheduler,
-            *(
-                _request(
-                    p,
-                    max_tokens=9 if spec else 3,
-                    hash_block_size=hbs,
-                    num_hash_lookahead_tokens=lookahead,
-                )
-                for p in prompts[i : i + 3]
-            ),
-        )
+    max_tokens = 9 if spec else 3
+    for batch in chunk_list(prompts, 3):
+        _run(scheduler, *(make_request(p, max_tokens=max_tokens) for p in batch))
         for probe in rng.sample(prompts, 8):
-            request = _request(
-                probe + [1], hash_block_size=hbs, num_hash_lookahead_tokens=lookahead
-            )
+            request = make_request(probe + [1])
             max_len = request.get_max_cache_hit_length()
             hashes = request.block_hashes
             _, expected, expected_junction = oracle.find_longest_cache_hit(
@@ -713,10 +687,8 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
     """Run `prompts`, two at a time; the local hit of each at admission."""
     hbs = _hash_block_size(scheduler)
     stats = []
-    for i in range(0, len(prompts), 2):
-        requests = [
-            _request(p, max_tokens=4, hash_block_size=hbs) for p in prompts[i : i + 2]
-        ]
+    for batch in chunk_list(prompts, 2):
+        requests = [_request(p, max_tokens=4, hash_block_size=hbs) for p in batch]
         stats += [r.prefill_stats for r in requests]
         _run(scheduler, *requests)
     return [s.num_local_cached_tokens for s in stats if s is not None]
@@ -725,6 +697,7 @@ def _hits(scheduler: Scheduler, prompts: list[list[int]]) -> list[int]:
 @pytest.mark.parametrize("dcp", [4, 8])
 @pytest.mark.parametrize("budget", ["block", "sub-block"])
 def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
+    prompts = _sessions(random.Random(0), 60, 300, 200, 1500)
     hits = {}
     for mode in ("block", "snapshot"):
         scheduler = _scheduler(_kimi_groups(), num_blocks=4096, mode=mode, dcp=dcp)
@@ -732,7 +705,6 @@ def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
         scheduler.max_num_scheduled_tokens = (
             scheduler_block if budget == "block" else scheduler_block * 4 // 5
         )
-        prompts = _sessions(random.Random(0), 60, 300, 200, 1500)
         hits[mode] = _hits(scheduler, prompts)
     assert all(s >= b for s, b in zip(hits["snapshot"], hits["block"]))
     assert sum(h % (BS * dcp) != 0 for h in hits["block"]) > len(hits["block"]) // 2
@@ -781,9 +753,7 @@ def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     retry.kv_cache_report_mode = "full"
     hit, length, _ = manager.get_computed_blocks(retry)
     assert length == 48 and not manager.block_pool.take_events()
-    _allocate(
-        scheduler, retry, 1, new_computed_blocks=hit, num_new_computed_tokens=length
-    )
+    _allocate(scheduler, retry, 1, hit, local=length)
     replayed = manager.block_pool.take_events()
     manager.free(retry)
     assert {e.group_idx for e in replayed if isinstance(e, BlockStored)} == set(
@@ -861,9 +831,10 @@ def test_waiting_request_probe_honors_prompt_scoring_limit():
 def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
     scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=400, mode=mode)
     system = list(range(70))
+    second = system + list(range(2000, 2026))
     _run(scheduler, _request(system + list(range(1000, 1055))))
-    assert _hit(scheduler, system + list(range(2000, 2026))) == 48
-    _run(scheduler, _request(system + list(range(2000, 2026))))
+    assert _hit(scheduler, second) == 48
+    _run(scheduler, _request(second))
     assert _hit(scheduler, system + list(range(3000, 3026))) == 64
 
 
@@ -903,15 +874,26 @@ def test_shared_window_blocks_are_reclaimed():
         pool.get_new_blocks(pool.get_num_free_blocks())
 
 
-def _allocate(scheduler: Scheduler, request: Request, num_new_tokens: int, **kwargs):
-    manager = scheduler.kv_cache_manager
-    blocks = manager.allocate_slots(request, num_new_tokens, **kwargs)
-    assert blocks is not None
-    request.num_computed_tokens += (
-        num_new_tokens
-        + kwargs.get("num_new_computed_tokens", 0)
-        + kwargs.get("num_external_computed_tokens", 0)
+def _allocate(
+    scheduler: Scheduler,
+    request: Request,
+    num_new_tokens: int,
+    hit: KVCacheBlocks | None = None,
+    *,
+    local: int = 0,
+    external: int = 0,
+    delay: bool = False,
+):
+    blocks = scheduler.kv_cache_manager.allocate_slots(
+        request,
+        num_new_tokens,
+        new_computed_blocks=hit,
+        num_new_computed_tokens=local,
+        num_external_computed_tokens=external,
+        delay_cache_blocks=delay,
     )
+    assert blocks is not None
+    request.num_computed_tokens += num_new_tokens + local + external
     check_cache(_cache(scheduler))
 
 
@@ -938,28 +920,16 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     assert blocks.snapshot is hit_node and blocks.num_tokens == 48
     held = _pop_uncached(scheduler)
     pool.free_blocks(held[:2])
-    _allocate(
-        scheduler,
-        request,
-        16,
-        num_new_computed_tokens=48,
-        new_computed_blocks=blocks,
-        num_external_computed_tokens=16,
-    )
+    _allocate(scheduler, request, 16, blocks, local=48, external=16)
     assert not hit_node.alive
-    state = cache.reqs[request.request_id]
+    current = cache.reqs[request.request_id].current_snapshot
     if hybrid:
-        assert state.current_snapshot is None
+        assert current is None
     else:
         # The request re-created 64 from its loaded block and added 80.
         assert cut_node is not None and cut_node.alive
-        assert (
-            state.current_snapshot is not None and state.current_snapshot.position == 80
-        )
-        assert (
-            state.current_snapshot.parent is not None
-            and state.current_snapshot.parent.parent is cut_node
-        )
+        assert current is not None and current.position == 80
+        assert current.parent is not None and current.parent.parent is cut_node
     pool.free_blocks(held[2:])
     _allocate(scheduler, request, request.num_tokens - request.num_computed_tokens)
     if hybrid:
@@ -1001,12 +971,12 @@ def test_duplicate_copies_and_repair():
         long_prefill_token_threshold=32,
     )
     events = []
-    scheduler.kv_cache_manager.block_pool.enable_kv_cache_events = True
-    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
     pool = scheduler.kv_cache_manager.block_pool
+    pool.enable_kv_cache_events = True
+    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
     cache = _cache(scheduler)
     prompt = list(range(97))
-    r1, r2 = _request(prompt, max_tokens=6), _request(prompt, max_tokens=1)
+    r1, r2 = _request(prompt, max_tokens=6), _request(prompt)
     scheduler.add_request(r1)
     scheduler.add_request(r2)
     _step(scheduler)
@@ -1152,10 +1122,10 @@ def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None
         )
         for mode in ("block", "snapshot")
     }
-    prompts = _trace_prompts(random.Random(2), 12)
+    prompts = _trace_prompts(random.Random(2), 6)
     for scheduler in schedulers.values():
         hbs = _hash_block_size(scheduler)
-        for prompt in prompts[:6]:
+        for prompt in prompts:
             scheduler.add_request(_request(prompt, max_tokens=5, hash_block_size=hbs))
     while any(s.requests for s in schedulers.values()):
         counts = {}
@@ -1374,15 +1344,10 @@ def test_full_report_uses_only_the_adopted_prefix(load: bool):
         hit, length, _ = manager.get_computed_blocks(request)
         assert length == 32
     assert not manager.take_events()
-    _allocate(
-        scheduler,
-        request,
-        0 if load else 1,
-        new_computed_blocks=hit,
-        num_new_computed_tokens=length,
-        num_external_computed_tokens=16 if load else 0,
-        delay_cache_blocks=load,
-    )
+    if load:
+        _allocate(scheduler, request, 0, hit, local=length, external=16, delay=True)
+    else:
+        _allocate(scheduler, request, 1, hit, local=length)
     stored = [
         (e.group_idx, len(e.token_ids))
         for e in manager.take_events()
@@ -1405,15 +1370,7 @@ def test_loaded_checkpoint_shares_attention_without_a_fork_snapshot():
     manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
     blocks, local, _, diverged = manager.get_computed_blocks_for_connector(request)
     assert diverged and local == 64
-    _allocate(
-        scheduler,
-        request,
-        0,
-        new_computed_blocks=blocks,
-        num_new_computed_tokens=local,
-        num_external_computed_tokens=16,
-        delay_cache_blocks=True,
-    )
+    _allocate(scheduler, request, 0, blocks, local=local, external=16, delay=True)
     # Replay-only groups allocate scratch space, but never supply cached KV.
     assert [
         e.group_idx for e in manager.take_events() if isinstance(e, BlockStored)
@@ -1468,6 +1425,7 @@ def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Schedule
     )
     rng = random.Random(dcp)
     hbs = _hash_block_size(scheduler)
+    manager = scheduler.kv_cache_manager
     pending = _trace_prompts(rng, 40)
     while pending or scheduler.requests:
         while pending and rng.random() < 0.5:
@@ -1479,14 +1437,9 @@ def _pressure_trace(layout: str, dcp: int, pmu: int | None) -> Iterator[Schedule
         if scheduler.running and rng.random() < 0.08:
             abort = rng.choice(scheduler.running)
         _step(scheduler, abort=abort)
-        held = [
-            b.block_id
-            for b in scheduler.kv_cache_manager.block_pool.blocks
-            if b.cache_ref_cnt
-        ]
+        held = [b.block_id for b in manager.block_pool.blocks if b.cache_ref_cnt]
         if held and rng.random() < 0.1:
-            block_id = rng.choice(held)
-            scheduler.kv_cache_manager.evict_blocks({block_id})
+            manager.evict_blocks({rng.choice(held)})
         yield scheduler
 
 
@@ -1548,7 +1501,7 @@ def test_rejected_commit_adds_no_key():
     pool = scheduler.kv_cache_manager.block_pool
     cache = _cache(scheduler)
     _run(scheduler, _request(list(range(40)), hash_block_size=8))
-    (held,) = [b for b in cache.nodes[next(iter(cache.nodes))].blocks[0]][:1]
+    held = next(iter(cache.nodes.values())).blocks[0][0]
     assert held.cache_ref_cnt and held.block_hash_num_tokens == BS
     request = _request(list(range(1000, 1030)), hash_block_size=8)
     (tail, state) = pool.get_new_blocks(2)
