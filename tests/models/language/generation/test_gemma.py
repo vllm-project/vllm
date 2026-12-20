@@ -163,8 +163,9 @@ def test_gemma4_k_eq_v_attention_overrides_quant_packed_modules(
         config, 16, 2, 1, 8, 64, prefix="model.layers.1.self_attn"
     )
     assert full.qkv_proj.quant_packed_modules == {
-        "qkv_proj": ["q_proj", "k_proj"],
+        "qkv_proj": ["q_proj", "k_proj", "k_proj"],
     }
+    assert full.qkv_proj.lora_packed_modules == ["q_proj", "k_proj", "k_proj"]
 
 
 @pytest.mark.cpu_test

@@ -892,9 +892,57 @@ def test_k_eq_v_qkv_proj_without_v_proj_target_matches_quant_scheme():
         bias=False,
         quant_config=None,
         prefix=prefix.format(5),
-        quant_packed_modules={"qkv_proj": ["q_proj", "k_proj"]},
+        quant_packed_modules={"qkv_proj": ["q_proj", "k_proj", "k_proj"]},
     )
     assert config.get_scheme_dict(k_eq_v, k_eq_v.prefix) is not None
+
+    config.ignore = [
+        prefix.format(5).replace("qkv_proj", "q_proj"),
+        prefix.format(5).replace("qkv_proj", "k_proj"),
+    ]
+    assert config.get_scheme_dict(k_eq_v, k_eq_v.prefix) is None
+
+
+@pytest.mark.parametrize("location", ["input", "output"])
+@override_parallel_groups(SingleRankGroup())
+def test_k_eq_v_qkv_proj_transform_covers_v_partition(location):
+    config = CompressedTensorsConfig(
+        target_scheme_map={},
+        ignore=[],
+        quant_format="pack-quantized",
+        transform_config={
+            "config_groups": {
+                "hadamard": {
+                    "type": "hadamard",
+                    "apply": [
+                        {
+                            "targets": [
+                                r"re:^model\.language_model\.layers\.5\.self_attn\.q_proj\Z",
+                                r"re:^model\.language_model\.layers\.5\.self_attn\.k_proj\Z",
+                            ],
+                            "location": location,
+                        }
+                    ],
+                }
+            }
+        },
+    )
+    config.packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+    }
+    layer = QKVParallelLinear(
+        8,
+        2,
+        4,
+        2,
+        bias=False,
+        quant_config=config,
+        prefix="model.language_model.layers.5.self_attn.qkv_proj",
+        quant_packed_modules={"qkv_proj": ["q_proj", "k_proj", "k_proj"]},
+    )
+    method = layer.quant_method
+    transforms = method.input_tfms if location == "input" else method.output_tfms
+    assert set(transforms) == {0, 1, 2}
 
 
 def test_apply_vllm_mapper_rewrites_regex_literals_and_keeps_fusion():
