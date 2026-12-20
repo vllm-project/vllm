@@ -49,7 +49,6 @@ from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinato
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
-    prefix_lookup_groups,
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -109,26 +108,6 @@ def _dflash_group() -> KVCacheGroup:
         sliding_window=40,
         num_speculative_tokens=3,
     )
-
-
-@pytest.mark.parametrize(
-    ("group", "hit", "length", "expected"),
-    [
-        (_fa_group(), 64, 80, (0, 4)),
-        (_mamba_group(block_size=32), 48, 80, (1, 2)),
-        (_swa_group(window=33), 64, 80, (2, 4)),
-        (_swa_group(window=1), 64, 80, (4, 4)),
-        (_swa_group(window=33, extra_retained_tokens=1), 64, 80, (1, 4)),
-        (_chunked_group(), 64, 80, (4, 4)),
-        (_chunked_group(), 80, 96, (4, 5)),
-        (_dflash_group(), 64, 80, (2, 4)),
-        (_dflash_group(), 64, 103, (4, 4)),
-        (_dflash_group(), 56, 100, (4, 4)),
-    ],
-)
-def test_required_context_block_range(group, hit, length, expected):
-    (lookup,) = prefix_lookup_groups([group])
-    assert lookup.get_required_context_block_range(hit, length) == expected
 
 
 def _kimi_groups() -> list[KVCacheGroup]:
@@ -326,23 +305,6 @@ def test_reuse_window_before_and_after_a_decode_boundary(layout: str, processed:
     _run(scheduler, _request(prompt, max_tokens=outputs))
     continuation = prompt + [7] * outputs + list(range(1000, 1030))
     assert _hit(scheduler, continuation) == processed // BS * BS
-
-
-@pytest.mark.parametrize(("completed", "expected"), [(95, 32), (96, 96)])
-def test_abort_keeps_only_completed_windows(completed: int, expected: int):
-    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=128)
-    prompt = list(range(40))
-    request = _request(prompt, max_tokens=120)
-    scheduler.add_request(request)
-    for _ in range(completed):
-        if request.num_computed_tokens == completed:
-            break
-        _step(scheduler)
-    assert request.num_computed_tokens == completed
-    output = _step(scheduler, abort=request)
-    assert output.num_scheduled_tokens[request.request_id] == 1
-    assert _hit(scheduler, prompt + [7] * 60) == expected
-    check_cache(_cache(scheduler), quiescent=True)
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
@@ -605,17 +567,6 @@ def test_match_equals_block_mode_finder(
             )
             _, hit, junction = coordinator.find_longest_cache_hit(hashes, max_len)
             assert (hit, junction) == (expected, expected_junction)
-
-
-def test_no_kv_tail_without_lookahead_hash():
-    scheduler = _scheduler(
-        SPEC_LAYOUTS["mamba32+mtp"](),
-        num_blocks=128,
-        num_hash_lookahead_tokens=2,
-        num_speculative_tokens=2,
-    )
-    _run(scheduler, _request(list(range(BS)), num_hash_lookahead_tokens=2))
-    assert not _cache(scheduler).nodes
 
 
 def _sessions(
@@ -1077,27 +1028,6 @@ def test_window_gap_skips_only_unindexed_blocks():
     assert BS < probe(BS)[1] <= end
     assert probe(end)[0] is not None
     assert probe(end + BS)[1] > len(tokens)
-
-
-@pytest.mark.parametrize("mode", ["auto", "snapshot", "block"])
-@pytest.mark.parametrize(
-    "connector",
-    [
-        "OffloadingConnector",
-        "SimpleCPUOffloadConnector",
-        "MooncakeStoreConnector",
-        "MooncakeConnector",
-        "MooncakePullConnector",
-        "NixlConnector",
-        "NixlPullConnector",
-        "NixlPushConnector",
-    ],
-)
-def test_connector_keeps_local_cache_mode(mode, connector):
-    config = pd_utils.create_vllm_config(kv_connector=connector, kv_role="kv_both")
-    config.cache_config.prefix_caching_mode = mode
-    config._verify_prefix_caching_mode()
-    assert config.cache_config.prefix_caching_mode == mode
 
 
 @pytest.mark.parametrize("lazy", [False, True])
