@@ -24,6 +24,7 @@ used for classification and routing.
 
 | Architecture                            | Inputs                                | ReadStrategy                   | Task             | Head              | Example HF Models                        |
 |-----------------------------------------|---------------------------------------|--------------------------------|------------------|-------------------|------------------------------------------|
+| `Clef2ForJointSchema`                   | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-2`                      |
 | `ClefOmniForJointSchema`                | T + I + V                             | `JointSchemaStrategy`          | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-omni`                   |
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
@@ -212,7 +213,7 @@ The response adds a `joint` object, `null` when each question was read on its ow
 | `cache_salt` | optional [prefix-cache salt](../usage/security.md#cache-salting) applied to every question |
 | `joint` | optional boolean, default `false`; see [Joint reads](#joint-reads). DiffusionGemma only, other models return 400 |
 | `read_kwargs` | optional options of the model's read strategy, also on `/v1/decisions`. [NemotronForDecision](#attention-layout) only, other models return 400 |
-| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
+| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-2](#clef-2), images/video; [Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
 
 By default, `/v1/systemone` rejects `chat_template_kwargs.chat_template` with
 HTTP 400. Start the server with `--trust-request-chat-template` to allow
@@ -328,6 +329,21 @@ examples above. `choice`, `noul` and `score` questions are supported.
   400, and video soundtracks are ignored.
 - Each request performs one pooling read. `usage.input_tokens` counts the
   prompt once, `output_tokens` is 0, and `label_mass` is 1.
+
+### Clef-2
+
+[Clef-2](https://huggingface.co/Cloudflare/clef-2) puts the same joint schema
+head on a Qwen4-35B-A3B backbone. vLLM detects the head and serves the
+checkpoint as a pooling model; requests are read as for
+[Clef-Flash](#clef-flash), including `images` and `videos`.
+
+```bash
+vllm serve Cloudflare/clef-2 --trust-remote-code --max-model-len 16384 \
+    --engram-config '{"disk_offload": true}'
+```
+
+`disk_offload` keeps the n-gram table in the checkpoint files instead of
+memory; see [Engram](../features/engram.md#disk-offload-qwen4exp).
 
 ### Clef-Omni
 

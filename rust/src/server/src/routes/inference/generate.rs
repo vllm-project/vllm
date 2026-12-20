@@ -716,11 +716,8 @@ mod tests {
         DecodedPositionLogprobs {
             entries: entries
                 .iter()
-                .map(|&(token_id, logprob, rank)| DecodedTokenLogprob {
-                    token_id,
-                    token: String::new(),
-                    logprob,
-                    rank,
+                .map(|&(token_id, logprob, rank)| {
+                    DecodedTokenLogprob::from_text(token_id, "", logprob, rank)
                 })
                 .collect(),
         }
@@ -797,11 +794,8 @@ mod tests {
     /// `bytes`.
     #[test]
     fn text_logprobs_keep_candidates_and_drop_bytes_for_placeholders() {
-        let entry = |token_id: u32, token: &str, logprob: f32| DecodedTokenLogprob {
-            token_id,
-            token: token.to_string(),
-            logprob,
-            rank: 1,
+        let entry = |token_id: u32, token: &str, logprob: f32| {
+            DecodedTokenLogprob::from_text(token_id, token, logprob, 1)
         };
         let logprobs = DecodedLogprobs {
             positions: vec![DecodedPositionLogprobs {
