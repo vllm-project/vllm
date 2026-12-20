@@ -57,6 +57,12 @@ class StoreJobSink(Protocol):
         was pending, so the tier may have room the previous pass did not."""
         ...
 
+    @property
+    def may_free_room(self) -> bool:
+        """Whether a transfer or manager work is pending, so the tier may gain
+        room for a declined drain."""
+        ...
+
     def record_allocation_failure(self) -> None:
         """Count a store attempt whose keys are not offered again."""
         ...
