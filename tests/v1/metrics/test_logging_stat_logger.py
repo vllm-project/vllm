@@ -243,3 +243,100 @@ def test_cudagraph_summary_shared_routine_has_no_request_limit():
         "CUDA graphs: 1 steps, 0.0% eager (configured FULL, FULL graphs for decode "
         "and prefill up to 512 tokens):"
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "effective_max", "unpadded", "expected_header", "expected_over"),
+    [
+        (
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            256,
+            280,
+            "PIECEWISE prefill graphs up to 256 tokens",
+            (
+                "1 of 1 eager steps had more tokens than "
+                "max_prefill_cudagraph_capture_tokens=256."
+            ),
+        ),
+        (
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            1,
+            128,
+            "PIECEWISE prefill graphs up to 1 tokens",
+            (
+                "1 of 1 eager steps had more tokens than "
+                "max_prefill_cudagraph_capture_tokens=1."
+            ),
+        ),
+        (
+            CUDAGraphMode.FULL_AND_PIECEWISE,
+            0,
+            24,
+            (
+                "configured FULL_AND_PIECEWISE, FULL decode graphs up to 128 requests "
+                "within 512 tokens):"
+            ),
+            None,
+        ),
+        (
+            CUDAGraphMode.FULL,
+            256,
+            280,
+            "FULL graphs for decode and prefill up to 256 tokens",
+            (
+                "1 of 1 eager steps had more tokens than "
+                "max_prefill_cudagraph_capture_tokens=256."
+            ),
+        ),
+    ],
+)
+def test_cudagraph_summary_syncs_worker_effective_prefill_limit(
+    mode: CUDAGraphMode,
+    effective_max: int,
+    unpadded: int,
+    expected_header: str,
+    expected_over: str | None,
+) -> None:
+    """CUDAGraphLogging must reflect worker-trimmed prefill limits instead of
+    the stale frontend CompilationConfig cap."""
+    cudagraph_logging = CUDAGraphLogging(
+        CompilationConfig(
+            cudagraph_mode=mode,
+            max_prefill_cudagraph_capture_tokens=512,
+            max_decode_cudagraph_capture_requests=128,
+            max_decode_cudagraph_capture_tokens=512,
+        )
+    )
+    cudagraph_logging.observe(
+        CUDAGraphStat(
+            unpadded,
+            unpadded,
+            0,
+            "NONE",
+            False,
+            max_prefill_tokens=effective_max,
+        )
+    )
+    summary = cudagraph_logging.summary()
+    assert cudagraph_logging.max_prefill_tokens == effective_max
+    assert expected_header in summary
+    if expected_over is not None:
+        assert expected_over in summary
+    else:
+        assert "prefill graphs up to" not in summary
+        assert "had more tokens than" not in summary
+
+
+def test_cudagraph_summary_none_limit_preserves_config_limit() -> None:
+    """Legacy CUDAGraphStat values without max_prefill_tokens keep the config cap."""
+    cudagraph_logging = CUDAGraphLogging(
+        CompilationConfig(
+            cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+            max_prefill_cudagraph_capture_tokens=512,
+            max_decode_cudagraph_capture_requests=128,
+            max_decode_cudagraph_capture_tokens=512,
+        )
+    )
+    cudagraph_logging.observe(CUDAGraphStat(700, 700, 0, "NONE", False))
+    assert cudagraph_logging.max_prefill_tokens == 512
+    assert "max_prefill_cudagraph_capture_tokens=512." in cudagraph_logging.summary()

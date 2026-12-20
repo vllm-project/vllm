@@ -36,6 +36,7 @@ class CUDAGraphStat:
     runtime_mode: str
     # No prefill rows, apart from one-token prefills that run as decodes.
     is_decode: bool
+    max_prefill_tokens: int | None = None
 
     @property
     def batch(self) -> str:
@@ -75,10 +76,15 @@ class CUDAGraphLogging:
     ]
 
     def __init__(self, compilation_config: CompilationConfig) -> None:
-        mode = compilation_config.cudagraph_mode
+        self._compilation_config = compilation_config
+        self.update_limits(compilation_config.max_prefill_cudagraph_capture_tokens)
+        self.reset()
+
+    def update_limits(self, max_prefill_tokens: int | None) -> None:
+        config = self._compilation_config
+        mode = config.cudagraph_mode
         mixed_mode, decode_mode = mode.mixed_mode(), mode.decode_mode()
-        max_prefill_tokens = compilation_config.max_prefill_cudagraph_capture_tokens
-        max_decode_requests = compilation_config.max_decode_cudagraph_capture_requests
+        max_decode_requests = config.max_decode_cudagraph_capture_requests
         self.max_prefill_tokens = 0
         limits = [mode.name]
         # Shared routines use token-keyed graphs for both batch kinds.
@@ -88,18 +94,22 @@ class CUDAGraphLogging:
             kind = "prefill graphs" if separate else "graphs for decode and prefill"
             limits.append(f"{mixed_mode.name} {kind} up to {max_prefill_tokens} tokens")
         if separate and decode_mode == CUDAGraphMode.FULL and max_decode_requests:
-            budget = compilation_config.max_decode_cudagraph_capture_tokens
+            budget = config.max_decode_cudagraph_capture_tokens
             limits.append(
                 f"FULL decode graphs up to {max_decode_requests} requests"
                 + (f" within {budget} tokens" if budget else "")
             )
         self.limits = ", ".join(limits)
-        self.reset()
 
     def reset(self) -> None:
         self.stats: list[CUDAGraphStat] = []
 
     def observe(self, cudagraph_stat: CUDAGraphStat) -> None:
+        if (
+            cudagraph_stat.max_prefill_tokens is not None
+            and cudagraph_stat.max_prefill_tokens != self.max_prefill_tokens
+        ):
+            self.update_limits(cudagraph_stat.max_prefill_tokens)
         self.stats.append(cudagraph_stat)
 
     def summary(self) -> str:
