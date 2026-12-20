@@ -135,3 +135,5 @@ server_args: "--max-model-len 4096" # Arguments for `vllm serve`
 env:                                # Environment variables (optional)
   VLLM_LOGGING_LEVEL: "DEBUG"
 ```
+
+The test starts the server with `model_name` and sends that name in every request, so it must be the name the server serves: leave `--served-model-name` out of `server_args`.
