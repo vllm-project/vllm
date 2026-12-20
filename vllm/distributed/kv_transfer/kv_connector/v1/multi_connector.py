@@ -95,6 +95,11 @@ class MultiKVConnectorMetadata(KVConnectorMetadata):
 @dataclass
 class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     metadata: tuple[KVConnectorWorkerMetadata | None, ...]
+    # Which child connector(s) reported each finished send. Scheduler-side
+    # children must only see their own completions: connectors rewrite
+    # finished_sending in place, so passing a sibling's ids through one child
+    # would drop or park them.
+    finished_sending_owners: dict[str, tuple[int, ...]] | None = None
 
     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
         assert isinstance(other, MultiKVConnectorWorkerMetadata)
@@ -109,7 +114,20 @@ class MultiKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
             else:
                 metadata_list.append(metadata1.aggregate(metadata2))
 
-        return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+        owners = None
+        if self.finished_sending_owners or other.finished_sending_owners:
+            owners_by_req: dict[str, set[int]] = {}
+            for source in (self.finished_sending_owners, other.finished_sending_owners):
+                for req_id, indices in (source or {}).items():
+                    owners_by_req.setdefault(req_id, set()).update(indices)
+            owners = {
+                req_id: tuple(sorted(indices))
+                for req_id, indices in owners_by_req.items()
+            }
+        return MultiKVConnectorWorkerMetadata(
+            metadata=tuple(metadata_list),
+            finished_sending_owners=owners,
+        )
 
 
 @dataclass
@@ -268,6 +286,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # finished per request. Propagated from scheduler to worker side via
         # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+        # Worker side: child indices that reported each finished send before
+        # the save barrier drained (and the owners reported this step).
+        self._pending_finished_sending_owners: dict[str, set[int]] = {}
+        self._finished_sending_owners: dict[str, tuple[int, ...]] = {}
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -521,6 +543,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorTransferResults:
         results = KVConnectorTransferResults()
         completed_loads: list[str] = []
+        finished_sending_owners: dict[str, tuple[int, ...]] = {}
         if self._range_load:
             for req_id in finished_req_ids:
                 progress = self._async_load_progress.get(req_id)
@@ -564,9 +587,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             # once we've drained the "extra" count (for cases where
             # more than one connector is async-saving the same request).
             for req_id in child_results.finished_sending:
+                owners = self._pending_finished_sending_owners.setdefault(req_id, set())
+                owners.add(i)
                 extra_pending = self._extra_async_saves.get(req_id)
                 if extra_pending is None:
                     results.finished_sending.add(req_id)
+                    finished_sending_owners[req_id] = tuple(sorted(owners))
+                    del self._pending_finished_sending_owners[req_id]
                 else:
                     assert extra_pending > 0
                     if extra_pending == 1:
@@ -576,6 +603,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Keep completed entries through this poll to suppress duplicate notices.
         for req_id in completed_loads:
             del self._async_load_progress[req_id]
+        self._finished_sending_owners = finished_sending_owners
         return results
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -617,9 +645,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 metadata_list = [None] * i
             if metadata_list is not None:
                 metadata_list.append(kv_connector_worker_meta)
+        owners = self._finished_sending_owners or None
         if metadata_list is None:
-            return None
-        return MultiKVConnectorWorkerMetadata(metadata=tuple(metadata_list))
+            if owners is None:
+                return None
+            metadata_list = [None] * len(self._connectors)
+        return MultiKVConnectorWorkerMetadata(
+            metadata=tuple(metadata_list),
+            finished_sending_owners=owners,
+        )
 
     # TODO: Add a generic implementation of 'get_kv_connector_kv_cache_events'
     # method for the MultiConnector. It should be able to get events from
@@ -983,17 +1017,40 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             multi_connector_worker_meta = connector_output.kv_connector_worker_meta
 
-        try:
-            for i, c in enumerate(self._connectors):
-                if multi_connector_worker_meta is not None:
-                    # set the connector-specific worker metadata
-                    connector_output.kv_connector_worker_meta = (
-                        multi_connector_worker_meta.metadata[i]
-                    )
-                c.update_connector_output(connector_output)
-        finally:
-            # restore kv_connector_worker_meta
-            connector_output.kv_connector_worker_meta = multi_connector_worker_meta
+        if multi_connector_worker_meta is None or (
+            multi_connector_worker_meta.finished_sending_owners is None
+        ):
+            try:
+                for i, c in enumerate(self._connectors):
+                    if multi_connector_worker_meta is not None:
+                        # set the connector-specific worker metadata
+                        connector_output.kv_connector_worker_meta = (
+                            multi_connector_worker_meta.metadata[i]
+                        )
+                    c.update_connector_output(connector_output)
+            finally:
+                # restore kv_connector_worker_meta
+                connector_output.kv_connector_worker_meta = multi_connector_worker_meta
+            return
+
+        owners = multi_connector_worker_meta.finished_sending_owners
+        incoming = set(connector_output.finished_sending or ())
+        combined_sending: set[str] = set()
+        for i, c in enumerate(self._connectors):
+            child_output = copy.copy(connector_output)
+            child_output.kv_connector_worker_meta = (
+                multi_connector_worker_meta.metadata[i]
+            )
+            child_output.finished_sending = {
+                req_id
+                for req_id in incoming
+                if (req_owners := owners.get(req_id)) is None or i in req_owners
+            } or None
+            c.update_connector_output(child_output)
+            if child_output.finished_sending:
+                combined_sending.update(child_output.finished_sending)
+        connector_output.finished_sending = combined_sending or None
+        connector_output.kv_connector_worker_meta = multi_connector_worker_meta
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Collect every sub-connector's handshake metadata, so that the
