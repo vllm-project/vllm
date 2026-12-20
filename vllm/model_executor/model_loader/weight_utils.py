@@ -1320,8 +1320,9 @@ def fastsafetensors_weights_iterator(
         hf_weights_files: The safetensors files to load.
         use_tqdm_on_load: Whether to show a progress bar.
         transfer: `"buffered"` never opens the GDS driver. `"auto"` is
-            `"buffered"` when the initialized world has more than one rank,
-            and GPUDirect Storage where the host supports it otherwise.
+            `"buffered"` when the initialized world has more than one rank or
+            this process sees more than one GPU, and GPUDirect Storage where
+            the host supports it otherwise.
 
     """
     from fastsafetensors.copier import GdsFileCopier
@@ -1333,14 +1334,14 @@ def fastsafetensors_weights_iterator(
     device = torch.device(f"cuda:{current_platform.current_device()}")
     hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
 
-    # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
-    # initializes the GDS DMA subsystem for all visible GPUs, creating
-    # unwanted CUDA contexts on every device.
-    nogds = transfer == "buffered" or world_size > 1
+    # cuFileDriverOpen() initializes the GDS DMA subsystem for all visible
+    # GPUs, creating a CUDA context on every device: auto loads buffered
+    # unless this is the only rank and it sees one GPU.
+    visible_gpus = current_platform.device_count()
+    nogds = transfer == "buffered" or world_size > 1 or visible_gpus > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
-    visible_gpus = current_platform.device_count()
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
         pl = ParallelLoader(
@@ -1366,14 +1367,6 @@ def fastsafetensors_weights_iterator(
             visible_gpus,
             copier.__name__,
         )
-        if gds_driver and visible_gpus > 1:
-            logger.warning_once(
-                "fastsafetensors opened the GDS driver in a single-rank process "
-                "that sees %d GPUs, which can create a context on each of them. "
-                "Limit the visible GPUs to the load GPU or set "
-                "fastsafetensors_transfer to 'buffered' to avoid this.",
-                visible_gpus,
-            )
         return pl
 
     # GDS can fail either at construction or lazily inside the producer

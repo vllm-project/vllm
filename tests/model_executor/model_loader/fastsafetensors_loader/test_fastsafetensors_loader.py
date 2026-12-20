@@ -44,6 +44,7 @@ def test_model_loader_download_files(
         for record in caplog_vllm.records
         if record.getMessage().startswith("fastsafetensors used ")
     ]
-    selected = "buffered" if transfer == "buffered" else "gds"
+    one_gpu = current_platform.device_count() == 1
+    selected = "gds" if transfer is None and one_gpu else "buffered"
     assert lines, "the load logged no fastsafetensors transfer line"
     assert f"(requested {transfer or 'auto'}, selected {selected}; " in lines[0]

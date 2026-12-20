@@ -79,6 +79,71 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
     assert events == ["create", "close", "destroy"]
 
 
+@pytest.mark.parametrize(
+    "transfer,world_size,visible_gpus,selected",
+    [
+        pytest.param("auto", 1, 1, "gds", id="one-rank-one-gpu"),
+        pytest.param("auto", 1, 2, "buffered", id="one-rank-two-gpus"),
+        pytest.param("auto", 2, 1, "buffered", id="two-ranks"),
+        pytest.param("buffered", 1, 1, "buffered", id="buffered"),
+    ],
+)
+def test_auto_requests_gds_only_for_one_rank_seeing_one_gpu(
+    monkeypatch,
+    caplog_vllm,
+    disable_log_dedup,
+    transfer,
+    world_size,
+    visible_gpus,
+    selected,
+):
+    """Opening the GDS driver creates a CUDA context on every visible GPU, so
+    auto requests GDS only from a single rank that sees one GPU, and buffered
+    never does. The log line names the requested and selected modes."""
+    nogds_requests = []
+
+    class FakeParallelLoader:
+        loader = SimpleNamespace(copier_class=object)
+
+        def __init__(self, pg, nogds, **kwargs):
+            nogds_requests.append(nogds)
+
+        def iterate_weights(self):
+            yield "weight", torch.tensor(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "fastsafetensors.parallel_loader.ParallelLoader", FakeParallelLoader
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    # No load group: only the transfer selection is under test.
+    monkeypatch.setattr(weight_utils, "in_single_pp_stage", lambda: True)
+    monkeypatch.setattr(current_platform, "current_device", lambda: 0)
+    monkeypatch.setattr(current_platform, "device_count", lambda: visible_gpus)
+
+    list(
+        fastsafetensors_weights_iterator(
+            ["model.safetensors"], False, transfer=transfer
+        )
+    )
+
+    assert nogds_requests == [selected == "buffered"]
+    expected = (
+        f"fastsafetensors used buffered transfer (requested {transfer}, "
+        f"selected {selected}; world size {world_size}, "
+        f"visible GPUs {visible_gpus}; copier object)"
+    )
+    lines = [
+        record.getMessage()
+        for record in caplog_vllm.records
+        if record.getMessage().startswith("fastsafetensors used ")
+    ]
+    assert lines == [expected]
+
+
 requires_gpu = pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
     reason="fastsafetensors requires NVIDIA/AMD GPUs",
@@ -144,12 +209,13 @@ def test_fastsafetensors_logs_the_selected_transfer(
         if record.getMessage().startswith("fastsafetensors used ")
     ]
     assert lines
-    selected = "buffered" if transfer == "buffered" else "gds"
+    visible_gpus = current_platform.device_count()
+    selected = "gds" if transfer == "auto" and visible_gpus == 1 else "buffered"
     assert (
         f"(requested {transfer}, selected {selected}; world size 1, "
-        f"visible GPUs {current_platform.device_count()}; copier " in lines[0]
+        f"visible GPUs {visible_gpus}; copier " in lines[0]
     )
-    if transfer == "buffered":
+    if selected == "buffered":
         assert len(lines) == 1
         assert lines[0].startswith("fastsafetensors used buffered transfer ")
 
