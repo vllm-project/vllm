@@ -142,7 +142,7 @@ define_extension_target(
   fs_io_C
   DESTINATION vllm
   LANGUAGE CXX
-  SOURCES csrc/fs_io.cpp
+  SOURCES csrc/fs_io.cpp csrc/ple_aio.cpp
   USE_SABI 3.11
   WITH_SOABI)
 

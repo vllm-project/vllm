@@ -4,6 +4,7 @@
 
 import mmap
 import os
+import weakref
 from collections.abc import Iterable
 
 import torch
@@ -40,6 +41,7 @@ from .host_staged_embedding import (
     Qwen4ExpPLEHostMemoryEmbedding,
     Qwen4ExpPLEHostStagedEmbedding,
 )
+from .ple_prefetch import DiskPrefetch, Prediction
 
 logger = init_logger(__name__)
 
@@ -83,8 +85,19 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
             name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
             for name, (_, host) in self._planes.items()
         }
-        self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
+        config = get_current_vllm_config()
+        self._dummy = config.load_config.load_format == "dummy"
+        mode = config.engram_config.disk_prefetch if config.engram_config else "off"
+        self.prefetch = (
+            DiskPrefetch(self, mode == "packed")
+            if not self._dummy and mode != "off"
+            else None
+        )
         self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
+        self._direct = bool(
+            config.engram_config and config.engram_config.disk_direct_io
+        )
+        self._direct_sources: dict[str, torch.Tensor] = {}
         self._shard_size = 0
         self._bound = False
         self._fds: dict[str, int] = {}
@@ -142,12 +155,38 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                     )
                 if path not in self._fds:
                     self._fds[path] = os.open(path, os.O_RDONLY)
+                    weakref.finalize(self, os.close, self._fds[path])
                 fds[index], bases[index] = self._fds[path], offset
             self._sources[name] = (fds, bases)
+        if self._direct:
+            self._enable_direct()
         self._shards.clear()
         self._bound = True
 
+    def _enable_direct(self) -> None:
+        opened: dict[int, int] = {}
+        try:
+            for fd in self._fds.values():
+                opened[fd] = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECT)
+            for name, (fds, _) in self._sources.items():
+                self._direct_sources[name] = torch.tensor(
+                    [opened[k] for k in fds.tolist()], dtype=torch.long, device="cpu"
+                )
+        except (OSError, AttributeError) as exc:
+            for handle in opened.values():
+                os.close(handle)
+            self._direct_sources.clear()
+            self._direct = False
+            logger.warning("PLE direct open unavailable, using buffered reads: %s", exc)
+            return
+        for handle in opened.values():
+            weakref.finalize(self, os.close, handle)
+
+    prefetch: DiskPrefetch | None = None
+
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
+        if self.prefetch is not None and self.prefetch.consume(self, ids):
+            return
         num_tokens = ids.shape[0]
         if not self._fds:
             for _, host in self._planes.values():
@@ -173,6 +212,24 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
     ) -> None:
         """Read one plane's rows for sorted distinct ids into `rows`."""
         fds, bases = self._sources[name]
+        # An abandoned read may still own the process-wide direct reader.
+        draining = self.prefetch is not None and self.prefetch.draining is not None
+        if getattr(self, "_direct", False) and not draining:
+            try:
+                from vllm.fs_io_C import read_ple_rows
+
+                read_ple_rows(
+                    self._direct_sources[name].numpy(),
+                    bases.numpy(),
+                    shard.long().contiguous().numpy(),
+                    local.long().contiguous().numpy(),
+                    rows.numpy(),
+                )
+                return
+            except (ImportError, OSError) as exc:
+                self._direct = False
+                logger.warning("PLE direct read failed, retrying buffered: %s", exc)
+                # An incomplete read can touch any slot. Refill the entire batch.
         page, row_bytes = mmap.PAGESIZE, rows.shape[1]
         start = bases[shard] + local * row_bytes
         first, last = start // page, (start + row_bytes - 1) // page
@@ -773,6 +830,7 @@ def stage_host_rows(
     input_ids: torch.Tensor,
     query_start_loc: torch.Tensor,
     ngram_context: torch.Tensor,
+    prediction: Prediction | None = None,
 ) -> None:
     """Stage host-side PLE rows for one step behind one stream sync.
 
@@ -783,8 +841,23 @@ def stage_host_rows(
     for module, embedding in modules:
         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
         embedding.copy_ids_to_host(ids)
+        if (
+            prediction is not None
+            and isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+            and embedding.prefetch is not None
+        ):
+            next_ids, offsets, ctx = prediction
+            hashed = module.compute_ngram_ids(next_ids, offsets, ctx)
+            embedding._copy(embedding.prefetch.host[: len(hashed)], hashed)
     if input_ids.device.type != "cpu":
         with gpu_sync_allowed():
             torch.accelerator.current_stream().synchronize()
     for _, embedding in modules:
         embedding.stage_rows(num_tokens)
+    if prediction is not None:
+        for _, embedding in modules:
+            if (
+                isinstance(embedding, Qwen4ExpPLEDiskOffloadEmbedding)
+                and embedding.prefetch is not None
+            ):
+                embedding.prefetch.submit(embedding, len(prediction.ids))

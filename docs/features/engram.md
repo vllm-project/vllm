@@ -130,7 +130,41 @@ vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true}'
 It applies only to Qwen4Exp on CUDA or XPU and takes precedence over
 `cpu_offload`.
 
-Rows are read with `preadv` and copied to fixed device buffers before the
+For chunked prefill on CUDA, you can opt into reading one chunk ahead:
+
+```bash
+vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload": true, "disk_prefetch": "async"}'
+```
+
+The default is `"off"`. In `"async"` mode a CPU worker deduplicates rows
+and reads them while the GPU processes the current chunk. Use `"packed"`
+to also assemble rows in the predicted request order. The worker keeps up
+to one predicted batch per table, including a second copy of the rows in
+packed mode. Both modes use extra host memory and can read unused rows
+when a request ends early or the scheduler changes its batch.
+
+The worker only predicts known prompt tokens. Each step checks the actual
+row IDs before reusing data and reads any missing rows normally. There is
+no lookahead on decode-only steps or steps with draft tokens. When an
+unfinished prediction no longer matches a prefix or suffix of the live
+batch, the live gather uses buffered reads while the abandoned read drains.
+A matching prediction can still wait for storage.
+
+On Linux with CUDA, set `disk_direct_io` to `true` to request direct
+reads. For example:
+
+```bash
+vllm serve <qwen4exp-checkpoint> --engram-config '{"disk_offload":true,"disk_direct_io":true,"disk_prefetch":"packed"}'
+```
+
+This optional reader uses 4 KiB alignment and grows to 16 threads per worker
+with 16 requests in flight per thread. It bypasses the page cache, which
+can be slower for warm data. It switches the table to buffered reads
+if the filesystem or the extension does not support direct I/O or a read
+fails. A truncated row remains an error. Disable direct I/O to keep the
+page cache. Prefer profiling both modes for the target storage and workload.
+
+By default, rows are read with `preadv` and copied to fixed device buffers before the
 forward, so CUDA graphs replay unchanged. They stay in the checkpoint format
 (BF16, FP8 or NVFP4) and are decoded on the GPU, so an unquantized table must
 match `--dtype`. Rows that were read recently are served from the OS page

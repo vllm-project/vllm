@@ -366,7 +366,15 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   Py_RETURN_NONE;
 }
 
+#ifdef __linux__
+PyObject* read_ple_rows(PyObject*, PyObject*);
+#endif
+
 static PyMethodDef fs_io_C_methods[] = {
+#ifdef __linux__
+    {"read_ple_rows", read_ple_rows, METH_VARARGS,
+     "Read sorted checkpoint rows into a writable byte matrix via Linux AIO."},
+#endif
     {"batch_lookup", batch_lookup, METH_VARARGS,
      "batch_lookup(paths: list[str]) -> list[bool]\n"
      "\n"
