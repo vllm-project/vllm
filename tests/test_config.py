@@ -4080,6 +4080,14 @@ def test_parallel_drafting_is_deprecated(caplog_vllm):
         )
 
 
+def test_cache_config_compile_factors_include_enable_prefix_caching():
+    """Equal mamba_block_size configs must still split on prefix-caching graph paths."""
+    enabled = CacheConfig(enable_prefix_caching=True, mamba_block_size=4096)
+    disabled = CacheConfig(enable_prefix_caching=False, mamba_block_size=4096)
+    assert enabled.compile_factors() != disabled.compile_factors()
+    assert hash_config(enabled) != hash_config(disabled)
+
+
 def test_speculative_config_compile_factors():
     """get_compile_factors() rejects ignored_factors entries that aren't fields, so
     a stale entry fails here instead of when compiling a speculative model."""
