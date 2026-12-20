@@ -148,10 +148,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """vLLM connector lifecycle shared by every UMBP runtime mode."""
 
     @classmethod
-    def supports_local_snapshots(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        return not cls.requests_sliding_window_replay(kv_transfer_config)
-
-    @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS

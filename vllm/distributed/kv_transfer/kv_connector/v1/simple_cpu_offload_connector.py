@@ -78,13 +78,6 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         return True
 
     @classmethod
-    def supports_local_snapshots(cls, kv_transfer_config: "KVTransferConfig") -> bool:
-        return (
-            kv_transfer_config.get_from_extra_config("kv_offload_backend", "cpu")
-            == "cpu"
-        )
-
-    @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         # The CPU pool is a per-process mirror of this engine's own KV cache:
         # whole blocks are copied byte for byte, GPU -> host on store and

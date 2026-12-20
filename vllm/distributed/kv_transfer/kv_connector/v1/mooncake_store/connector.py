@@ -127,10 +127,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """KV connector using MooncakeDistributedStore as shared KV pool."""
 
     @classmethod
-    def supports_local_snapshots(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        return True
-
-    @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
         # Registers the device KV cache with an RDMA engine.
         return KVCacheAccess.REGISTERS

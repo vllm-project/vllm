@@ -338,20 +338,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.has_unordered_loads for c in self._connectors)
 
     @classmethod
-    def supports_local_snapshots(cls, kv_transfer_config: "KVTransferConfig") -> bool:
-        # The default policy loads from one child and saves to every child.
-        extra = kv_transfer_config.kv_connector_extra_config
-        children = extra.get("connectors")
-        if not children or extra.get("load_policy") is not None:
-            return False
-        return all(
-            KVConnectorFactory.supports_local_snapshots(
-                cls._build_child_config(kv_transfer_config, child)
-            )
-            for child in children
-        )
-
-    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         children = [
             cls._build_child_config(kv_transfer_config, c)

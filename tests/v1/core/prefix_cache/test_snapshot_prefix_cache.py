@@ -1252,14 +1252,9 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 # Supported and unsupported setups.
 
 
-@pytest.mark.parametrize("name", ["ExampleConnector", "SimpleCPUOffloadConnector"])
-def test_unsupported_connector_falls_back_only_in_auto(name: str):
-    config = (
-        {"kv_offload_backend": "disk"} if name == "SimpleCPUOffloadConnector" else {}
-    )
-    vllm_config = pd_utils.create_vllm_config(
-        kv_connector=name, kv_role="kv_both", kv_connector_extra_config=config
-    )
+def test_single_group_connector_falls_back_only_in_auto():
+    name = "ExampleConnector"
+    vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
     vllm_config.cache_config.prefix_caching_mode = "auto"
     vllm_config._verify_prefix_caching_mode()
     assert vllm_config.cache_config.prefix_caching_mode == "block"
