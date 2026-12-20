@@ -8,10 +8,12 @@ import pytest
 
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LookupResult,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -907,6 +909,25 @@ def test_retained_above_resident_fails_the_stats_assertion() -> None:
 
     with pytest.raises(AssertionError):
         mgr.get_stats()
+
+
+def test_quarantine_store_clears_retained_and_excludes_from_stats() -> None:
+    mgr = CPUOffloadingManager(num_chunks=4)
+    k1 = _key(1)
+    _store(mgr, [k1], retain="L1", complete=False)
+    assert _retained(mgr) == 1
+
+    transfer = CompletedTransfer(
+        [k1], _ctx(), trigger=_TRIGGER, success=False, fatal=True
+    )
+    result = mgr.on_step_end(StepEndContext([transfer]))
+    assert result.stats is not None
+    gauges = result.stats.reduce()
+    assert _retained(mgr) == 0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0.0
 
 
 def _removed(mgr: CPUOffloadingManager) -> list[list[OffloadKey]]:
