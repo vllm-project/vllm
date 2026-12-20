@@ -113,8 +113,10 @@ address range but pins only each layer's null block for warmup and CUDA graph
 capture. Without this flag, the engine pins the full pool at initialization.
 
 Preparing a checkpoint releases the CUDA registrations and discards host KV
-pages. After the external orchestrator restores the process,
-`/checkpoint/restore` pins the full pool at the same addresses. Serving
+pages. On `/checkpoint/restore`, HiSparse pins the full pool at the same
+addresses. For a shared pool, each TP rank first pre-faults the entire
+mapping, starting at its local shard and wrapping around. The thread count
+depends on the available CPUs, local worker count, and pool size. Serving
 resumes with an empty cache.
 
 `hisparse_config.auto_total_host_mem_gib` builds a `MultiConnector`, which

@@ -146,7 +146,8 @@ def test_hisparse_process_checkpoint(
         kv_transfer_config=KVTransferConfig(
             kv_connector="HiSparseConnector",
             kv_role="kv_both",
-            kv_connector_extra_config={"host_pool_gib": 0.0625},
+            # Leave enough work for parallel pre-faulting on the shared pool.
+            kv_connector_extra_config={"host_pool_gib": 2 if tp == 2 else 0.0625},
         ),
         block_size=64,
         max_model_len=2048,

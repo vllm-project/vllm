@@ -3,6 +3,7 @@
 
 import dataclasses
 import mmap
+import os
 from collections import deque
 from contextlib import nullcontext
 from functools import partial
@@ -589,7 +590,7 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("startup", [False, True])
 def test_hisparse_checkpoint_discards_pages_and_preserves_views(
-    dist_init, tmp_path, shared, startup
+    dist_init, tmp_path, monkeypatch, shared, startup
 ):
     """Existing layer views must address fresh, usable pages after each restore."""
     from transformers import OPTConfig
@@ -618,6 +619,19 @@ def test_hisparse_checkpoint_discards_pages_and_preserves_views(
     backing = pool.allocate(size)
     try:
         view = backing.view(64, page)
+        if shared:
+            assert pool.shared_region is not None
+            fd = pool.shared_region.fd
+            assert fd is not None
+            register = host_memory.register_host_range
+
+            def register_prefaulted(ptr, nbytes):
+                # CUDA must not be the first to fault in the shared pool.
+                assert os.fstat(fd).st_blocks * 512 >= size
+                return register(ptr, nbytes)
+
+            monkeypatch.setattr(host_memory, "register_host_range", register_prefaulted)
+
         if startup:
             assert [(t.data_ptr(), t.nbytes) for t in pool.pinned] == [
                 (view[0].data_ptr(), page),
@@ -632,8 +646,12 @@ def test_hisparse_checkpoint_discards_pages_and_preserves_views(
             view.fill_(value)
             pool.checkpoint_prepare()
             assert not pool.pinned
-            assert not view.any()
+            if shared:
+                assert os.fstat(fd).st_blocks == 0
+            else:
+                assert not view.any()
             pool.checkpoint_restore()
+            assert not view.any()
             view.copy_(torch.full_like(view, value, device="cuda"), non_blocking=True)
             torch.accelerator.synchronize()
             assert (view == value).all()

@@ -10,6 +10,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -25,8 +26,13 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.host_memory import host_registration_ranges
 from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
-from vllm.utils.torch_utils import async_tensor_h2d, new_unpooled_stream
+from vllm.utils.torch_utils import (
+    async_tensor_h2d,
+    new_unpooled_stream,
+    startup_omp_num_threads,
+)
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.hisparse.backend import get_hisparse_backend
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
@@ -406,10 +412,46 @@ class HiSparseHostPool:
 
     def checkpoint_restore(self) -> None:
         """Restore the exact registration boundaries required by batched DMA."""
+        if self.shared_region is not None and not self.pinned:
+            self._prefault_shared_pool(self.shared_region)
         for tensor in self._full_ranges[len(self.pinned) :]:
             pin_tensor(tensor)
             self.pinned.append(tensor)
         self.warming_up = False
+
+    def _prefault_shared_pool(self, region: SharedOffloadRegion) -> None:
+        """Map the entire pool in each process, starting at its local TP shard."""
+        parallel = self.vllm_config.parallel_config
+        local_size = parallel.local_world_size
+        local_rank = get_tp_group().rank_in_group % local_size
+        ranges = region.prefault_ranges((local_rank, local_size))
+
+        # Share CPUs as in MultiprocExecutor. Limit small pools to one thread
+        # per GiB of work, matching CPU offload's pre-fault granularity.
+        workers = local_size * max(1, parallel.data_parallel_size_local)
+        threads = min(
+            startup_omp_num_threads(workers), cdiv(region.total_size_bytes, GiB_bytes)
+        )
+        if threads == 1:
+            for offset, length in ranges:
+                if length:
+                    region.prefault(offset, length)
+            return
+
+        # Spread the first batch across this rank's share, then wrap around.
+        step = round_up(
+            cdiv(region.total_size_bytes, local_size * threads), region.page_size
+        )
+        with ThreadPoolExecutor(max_workers=threads) as executor:
+            futures = [
+                executor.submit(
+                    region.prefault, start, min(step, offset + length - start)
+                )
+                for offset, length in ranges
+                for start in range(offset, offset + length, step)
+            ]
+            for future in futures:
+                future.result()
 
 
 _host_pools: dict[str, HiSparseHostPool] = {}
