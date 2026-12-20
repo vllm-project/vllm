@@ -4,7 +4,7 @@ import asyncio
 import os
 import socket
 import time
-from collections.abc import AsyncGenerator, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from copy import copy
 from functools import partial
 from typing import Any
@@ -350,6 +350,9 @@ class AsyncLLM(EngineClient):
 
     def get_num_unfinished_requests(self) -> int:
         return self.output_processor.get_num_unfinished_requests()
+
+    def set_dp_shutdown_callback(self, callback: Callable[[], None]) -> None:
+        self.engine_core.dp_shutdown_callback = callback
 
     def get_num_queued_tokens(self) -> int:
         return self.output_processor.get_num_queued_tokens()

@@ -145,6 +145,14 @@ The coordinator process also runs in this scenario, co-located with the DP rank 
 
 In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
 
+## Shutdown and Node Failure
+
+These apply to MoE models with the multiprocessing DP backend, when the DP coordinator is running, and when elastic EP and fault tolerance are disabled.
+
+**Drain shutdown.** With a positive `--shutdown-timeout`, a termination signal to any node drains the whole DP group, as if every node had been signalled. Every rank stops admitting requests, finishes its in-flight requests within the timeout, and the API servers on every node shut down. Ranks step in lockstep, so a rank cannot leave while its peers continue; draining one node alone would leave the other nodes admitting requests that cannot complete.
+
+**Node failure.** Ranks and the coordinator exchange heartbeats. If a rank or the coordinator sends none for `--data-parallel-peer-timeout-seconds` (default 30), the surviving engines exit with an error instead of blocking in their next collective with the lost peer, and their API servers report unhealthy, so the deployment can be restarted. Set it to 0 to disable the check.
+
 ## Cross-DP Prefill Hold
 
 In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding how long each hold lasts.

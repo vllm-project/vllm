@@ -105,6 +105,9 @@ class EngineCoreClient(ABC):
     * AsyncMPClient: ZMQ + background proc EngineCore w/ asyncio (for AsyncLLM)
     """
 
+    # Called when a DP engine starts a drain shutdown of the DP group.
+    dp_shutdown_callback: Callable[[], None] | None = None
+
     def get_kv_event_sources(self) -> dict[int, KVEventsConfig]:
         """KV-event publisher config of each ready engine, keyed by DP rank."""
         return {}
@@ -1287,6 +1290,11 @@ class AsyncMPClient(MPClient):
                     frames = await output_socket.recv_multipart(copy=False)
                     resources.validate_alive(frames)
                     outputs: EngineCoreOutputs = decoder.decode(frames)
+                    if outputs.dp_shutdown:
+                        _self = _self_ref()
+                        if _self is not None and _self.dp_shutdown_callback:
+                            _self.dp_shutdown_callback()
+                        continue
                     if outputs.utility_output:
                         if (
                             outputs.utility_output.call_id == EEP_NOTIFICATION_CALL_ID

@@ -20,6 +20,47 @@ from vllm.v1.utils import get_engine_client_zmq_addr, shutdown
 logger = init_logger(__name__)
 
 
+def coordinates_dp_lifecycle(parallel_config: ParallelConfig) -> bool:
+    """Whether the coordinator propagates drain shutdowns across DP ranks and
+    tracks their liveness. Elastic EP and fault tolerance manage rank
+    membership themselves."""
+    return (
+        parallel_config.data_parallel_backend == "mp"
+        and not parallel_config.enable_elastic_ep
+        and not parallel_config.enable_fault_tolerance
+    )
+
+
+class PeerLiveness:
+    """Heartbeat bookkeeping for the DP coordinator.
+
+    Sends the coordinator's heartbeat to the engines and reports an engine
+    that has gone silent for longer than `timeout_s`. An engine is only
+    tracked once it has been heard from, so slow startups are not reported.
+    """
+
+    def __init__(self, timeout_s: float):
+        self.timeout_s = timeout_s
+        self.interval_s = min(5.0, timeout_s / 3)
+        self.last_seen: dict[int, float] = {}
+        self.next_heartbeat = 0.0
+        self.detecting = True
+
+    def tick(self, now: float, publish_back: zmq.Socket) -> int | None:
+        """Send a heartbeat if due; return the index of a lost engine."""
+        if now >= self.next_heartbeat:
+            publish_back.send_multipart(
+                (EngineCoreRequestType.DP_HEARTBEAT.value, msgspec.msgpack.encode(None))
+            )
+            self.next_heartbeat = now + self.interval_s
+        if not self.detecting:
+            return None
+        for eng_index, seen in self.last_seen.items():
+            if now - seen > self.timeout_s:
+                return eng_index
+        return None
+
+
 class DPCoordinator:
     """Coordinator process used for data-parallel deployments (DP>1).
 
@@ -78,6 +119,11 @@ class DPCoordinator:
 
         context = get_mp_context()
         parent_zmq_addr_pipe, child_zmq_addr_pipe = context.Pipe(duplex=False)
+        peer_timeout_s = (
+            parallel_config.data_parallel_peer_timeout_seconds
+            if enable_wave_coordination and coordinates_dp_lifecycle(parallel_config)
+            else 0
+        )
         self.proc: multiprocessing.Process = context.Process(
             target=DPCoordinatorProc.run_coordinator,
             name="VLLM_DP_Coordinator",
@@ -89,6 +135,7 @@ class DPCoordinator:
                 "zmq_addr_pipe": child_zmq_addr_pipe,
                 "enable_wave_coordination": enable_wave_coordination,
                 "logging_config": logging_config,
+                "peer_timeout_s": peer_timeout_s,
             },
             daemon=True,
         )
@@ -156,6 +203,7 @@ class DPCoordinatorProc:
         engine_count: int,
         min_stats_update_interval_ms: int = 100,
         enable_wave_coordination: bool = True,
+        peer_timeout_s: float = 0,
     ):
         set_process_title("DPCoordinator")
         self.ctx = zmq.Context()
@@ -164,6 +212,7 @@ class DPCoordinatorProc:
 
         self.stats_update_interval_ms = min_stats_update_interval_ms
         self.enable_wave_coordination = enable_wave_coordination
+        self.peer_liveness = PeerLiveness(peer_timeout_s) if peer_timeout_s else None
 
     @staticmethod
     def run_coordinator(
@@ -175,6 +224,7 @@ class DPCoordinatorProc:
         min_stats_update_interval_ms: int = 100,
         enable_wave_coordination: bool = True,
         logging_config: LoggingConfig | None = None,
+        peer_timeout_s: float = 0,
     ):
         if logging_config is not None:
             configure_logging(logging_config)
@@ -183,6 +233,7 @@ class DPCoordinatorProc:
             engine_count=engine_count,
             min_stats_update_interval_ms=min_stats_update_interval_ms,
             enable_wave_coordination=enable_wave_coordination,
+            peer_timeout_s=peer_timeout_s,
         )
         try:
             coordinator.process_input_socket(
@@ -209,6 +260,8 @@ class DPCoordinatorProc:
         # For tracking request wave progression.
         current_wave = 0
         engines_running = False
+        dp_shutdown_sent = False
+        peer_liveness = self.peer_liveness
 
         # For tracking request counts for internal load-balancing.
         stats_changed = False
@@ -279,8 +332,32 @@ class DPCoordinatorProc:
                 else:
                     min_timeout = 0
 
-                events = poller.poll(timeout=max(min_timeout, wait_for - elapsed))
+                timeout = max(min_timeout, wait_for - elapsed)
+                if peer_liveness is not None:
+                    until_heartbeat = peer_liveness.next_heartbeat - time.monotonic()
+                    timeout = min(timeout, max(0, int(until_heartbeat * 1000)))
+                events = poller.poll(timeout=timeout)
+                if (
+                    peer_liveness is not None
+                    and (lost := peer_liveness.tick(time.monotonic(), publish_back))
+                    is not None
+                ):
+                    logger.error(
+                        "DP engine %d sent no heartbeat for %ss; failing the DP group.",
+                        lost,
+                        peer_liveness.timeout_s,
+                    )
+                    peer_liveness.detecting = False
+                    publish_back.send_multipart(
+                        (
+                            EngineCoreRequestType.DP_PEER_LOST.value,
+                            msgspec.msgpack.encode(lost),
+                        )
+                    )
                 if not events:
+                    if int(time.time() * 1000) - last_publish_time < wait_for:
+                        # Woken only to send a heartbeat.
+                        continue
                     # Poller timeout - publish current stats to front-ends.
                     if last_step_counts is not None:
                         engine_req_counts_list = last_step_counts
@@ -369,6 +446,25 @@ class DPCoordinatorProc:
                     assert outputs.utility_output is None
 
                     eng_index = outputs.engine_index
+                    if peer_liveness is not None:
+                        peer_liveness.last_seen[eng_index] = time.monotonic()
+                    if outputs.dp_shutdown and not dp_shutdown_sent:
+                        # A drain shutdown on any rank drains the whole group.
+                        logger.info(
+                            "DP engine %d started a drain shutdown; draining all "
+                            "DP engines.",
+                            eng_index,
+                        )
+                        dp_shutdown_sent = True
+                        if peer_liveness is not None:
+                            # Ranks now exit on their own schedule.
+                            peer_liveness.detecting = False
+                        publish_back.send_multipart(
+                            (
+                                EngineCoreRequestType.DP_SHUTDOWN.value,
+                                msgspec.msgpack.encode(eng_index),
+                            )
+                        )
                     scheduler_stats = outputs.scheduler_stats
                     if scheduler_stats:
                         # Elastic EP stats may arrive while the engine list changes.

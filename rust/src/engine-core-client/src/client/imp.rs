@@ -27,7 +27,9 @@ use crate::client::stream::{EngineCoreOutputStream, EngineCoreStreamOutput};
 use crate::client::{AbortCause, AbortRequest};
 use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_output};
 use crate::metrics::{EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder};
-use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
+use crate::protocol::output::{
+    DpControlMessage, DpControlOutput, EngineCoreOutput, EngineCoreOutputs,
+};
 use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::{EngineCoreUtilityRequest, UtilityOutput};
@@ -687,6 +689,16 @@ pub(crate) async fn run_output_dispatcher_loop(
                             "dropping output for unexpected utility call"
                         );
                     }
+                }
+                EngineCoreOutputs::DpControl(DpControlOutput {
+                    engine_index,
+                    control: DpControlMessage::Shutdown,
+                    ..
+                }) => {
+                    // TODO: stop admitting requests and shut down gracefully, as
+                    // on SIGTERM. Until then the engines reject new requests and
+                    // exit once drained, which ends this frontend.
+                    info!(engine_index, "DP engines started a drain shutdown");
                 }
                 other => {
                     Err::<(), _>(unexpected_dispatcher_output!(
