@@ -1713,13 +1713,9 @@ def test_isaac_encoder_cudagraph(dist_init, tmp_path):
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
 
-    from vllm.config import (
-        CompilationConfig,
-        ModelConfig,
-        VllmConfig,
-        set_current_vllm_config,
-    )
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
     from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
     from vllm.model_executor.models.isaac import IsaacForConditionalGeneration
     from vllm.triton_utils import HAS_TRITON
     from vllm.utils.flashinfer import has_flashinfer
@@ -1784,8 +1780,9 @@ def test_isaac_encoder_cudagraph(dist_init, tmp_path):
                 encoder_cudagraph_max_vision_items_per_batch=3,
             ),
         )
-        with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
-            m = IsaacForConditionalGeneration(vllm_config=vllm_cfg).to(device).eval()
+        with set_default_torch_dtype(dtype):
+            m = initialize_model(vllm_cfg).to(device).eval()
+        assert isinstance(m, IsaacForConditionalGeneration)
 
         torch.manual_seed(0)
         for name, param in m.named_parameters():
@@ -1820,17 +1817,18 @@ def test_isaac_encoder_cudagraph(dist_init, tmp_path):
             sdpa_m.embed_multimodal(pixel_values=pv0[:0], image_grid_thw=grid_pair[:0])
             == ()
         )
-        ref0 = sdpa_m.embed_multimodal(
-            pixel_values=pv0, image_grid_thw=grid0.unsqueeze(0)
-        )[0]
-        ref1 = sdpa_m.embed_multimodal(
-            pixel_values=pv1, image_grid_thw=grid1.unsqueeze(0)
-        )[0]
+        # Use the legacy per-image path so eager and graph cannot share a
+        # pixel-shuffle indexing error with the reference.
+        with gpu_sync_allowed():
+            grids = grid_pair[:, 1:].to(device=device, dtype=torch.int32)
+            ref0 = sdpa_m.vision_embedding((pv0, grids[:1]))
+            ref1 = sdpa_m.vision_embedding((pv1, grids[1:]))
         assert ref0.shape == (12, 256)
         assert ref1.shape == (20, 256)
         for actual, ref in zip(
             sdpa_m.embed_multimodal(pixel_values=pv_pair, image_grid_thw=grid_pair),
             (ref0, ref1),
+            strict=True,
         ):
             torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
 
@@ -1890,7 +1888,7 @@ def test_isaac_encoder_cudagraph(dist_init, tmp_path):
             assert after["graph_hits"] - before["graph_hits"] == 2
             assert after["graph_misses"] - before["graph_misses"] == 0
             for out in (eager_pair, cg_pair):
-                for actual, ref in zip(out, (ref0, ref1)):
+                for actual, ref in zip(out, (ref0, ref1), strict=True):
                     assert actual.device == device and torch.isfinite(actual).all()
                     torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
             cg_pair_snapshots = [t.clone() for t in cg_pair]

@@ -1350,6 +1350,7 @@ class IsaacForConditionalGeneration(
             "max_num_patches",
             getattr(self.config, "vision_max_num_patches", None),
         )
+        assert isinstance(min_patches, (int, str))
         min_patches_int = int(min_patches)
         if isinstance(max_patches, (int, str)):
             min_patches_int = min(min_patches_int, int(max_patches))
