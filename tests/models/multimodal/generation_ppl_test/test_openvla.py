@@ -13,12 +13,17 @@ MODEL_INFO = GenerateModelInfo(
     revision="47a0ec7fc4ec123775a391911046cf33cf9ed83f",
     trust_remote_code=True,
     architecture="OpenVLAForActionPrediction",
-    hf_ppl=334727104.0,
+    hf_ppl=1062983744.0,
     image_token_id=32000,
     image_placeholder="",
     max_model_len=2048,
 )
-CHAT_TEMPLATE = get_chat_template_fallback_path("openvla", MODEL_INFO.name).read_text()
+CHAT_TEMPLATE = (
+    get_chat_template_fallback_path("openvla", MODEL_INFO.name).read_text()
+    + "{%- for message in messages if message['role'] == 'assistant' -%}"
+    + "{{- message['content'] -}}"
+    + "{%- endfor -%}"
+)
 
 
 @pytest.mark.parametrize("mm_device_do_normalize", [True, False])

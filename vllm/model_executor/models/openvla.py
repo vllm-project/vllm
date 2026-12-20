@@ -426,6 +426,7 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
         quant_config = vllm_config.quant_config
         self.config = config
         self.multimodal_config = vllm_config.model_config.get_multimodal_config()
+        self.device_normalize = bool(self.multimodal_config.mm_device_do_normalize)
         self.image_token_id = config.image_token_index
         self.n_action_bins = config.n_action_bins
         self.num_patches = _get_num_image_tokens(config.image_sizes[0])
@@ -436,7 +437,7 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
                 timm_model_ids=config.timm_model_ids,
                 timm_override_act_layers=config.timm_override_act_layers,
                 use_fused_vision_backbone=config.use_fused_vision_backbone,
-                device_normalize=bool(self.multimodal_config.mm_device_do_normalize),
+                device_normalize=self.device_normalize,
             )
             self.projector = PrismaticProjector(
                 vision_dim=self.vision_backbone.embed_dim,
@@ -473,7 +474,7 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
                 f"got {type(pixel_values)}."
             )
 
-        device_normalize = bool(self.multimodal_config.mm_device_do_normalize)
+        device_normalize = self.device_normalize
         if device_normalize and pixel_values.dtype != torch.uint8:
             raise ValueError(
                 "OpenVLA pixel_values must have dtype torch.uint8 when "
