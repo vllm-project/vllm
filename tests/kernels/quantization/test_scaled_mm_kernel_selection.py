@@ -18,6 +18,7 @@ from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
+    _POSSIBLE_WFP8A16_KERNELS,
     AiterInt8LinearKernel,
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
@@ -28,6 +29,7 @@ from vllm.model_executor.kernels.linear import (
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    MarlinFp8LinearKernel,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
@@ -37,6 +39,7 @@ from vllm.model_executor.kernels.linear import (
     XPUW8A16Fp8LinearKernel,
     _get_linear_backend,
     _resolve_backend_kernels,
+    choose_scaled_mm_linear_kernel,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
     register_linear_kernel,
@@ -124,6 +127,39 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@pytest.mark.parametrize(
+    ("dtype", "weight_quant_key", "expected"),
+    [
+        (torch.float16, kFp8StaticChannelSym, MarlinFp8LinearKernel),
+        (torch.float16, kFp8StaticTensorSym, MarlinFp8LinearKernel),
+        (torch.float16, kFp8Static128BlockSym, HummingFp8LinearKernel),
+        (torch.bfloat16, kFp8StaticChannelSym, HummingFp8LinearKernel),
+        (torch.bfloat16, kFp8StaticTensorSym, HummingFp8LinearKernel),
+    ],
+)
+@patch.object(MarlinFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch.object(HummingFp8LinearKernel, "is_supported", return_value=(True, None))
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_w8a16_fp8_skips_humming_when_fp16_output_can_overflow(
+    platform_mock, _humming, _marlin, dtype, weight_quant_key, expected
+):
+    """Humming narrows to FP16 before it applies per-channel scales."""
+    platform_mock._enum = PlatformEnum.CUDA
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=weight_quant_key,
+        activation_quant_key=kFp8DynamicTokenSym,
+        weight_shape=(128, 128),
+        input_dtype=dtype,
+        out_dtype=dtype,
+    )
+
+    kernel = choose_scaled_mm_linear_kernel(
+        config, _POSSIBLE_WFP8A16_KERNELS, quantization="w8a16_fp8"
+    )
+
+    assert kernel is expected
 
 
 def test_is_supported_is_abstract():

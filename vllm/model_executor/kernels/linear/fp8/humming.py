@@ -43,6 +43,14 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
 
     @classmethod
     def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        # Humming narrows the unscaled dot product to FP16, which can overflow,
+        # and applies channel scales after that (vllm-project/humming#205).
+        # Layers may expand per-tensor scales to channels after this check.
+        scale_shape = config.weight_quant_key.scale.group_shape
+        has_channel_scale = scale_shape.is_per_channel() or scale_shape.is_per_tensor()
+        if config.out_dtype == torch.float16 and has_channel_scale:
+            return False, "per-channel FP8 scales can overflow with FP16 outputs"
+
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
