@@ -355,14 +355,29 @@ class KVCacheCoordinator(ABC):
         return num_computed_tokens
 
     def cache_blocks(
-        self, request: Request, num_computed_tokens: int
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        prompt_boundaries: tuple[int, int] | None = None,
+    ) -> None:
+        # A delayed load completes outside allocate_slots.
+        if prompt_boundaries is None:
+            prompt_boundaries = replay_boundaries(
+                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+            )
+        self._publish_blocks(
+            request,
+            self.get_num_cacheable_tokens(num_computed_tokens),
+            prompt_boundaries,
+        )
+
+    def _publish_blocks(
+        self,
+        request: Request,
+        num_cacheable_tokens: int,
+        prompt_boundaries: tuple[int, int],
     ) -> tuple[int, int] | None:
         """Publish group hashes and return a gap from any required window."""
-        boundaries = replay_boundaries(
-            request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
-        )
-        num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         gap = None
         for manager in self.single_type_managers:
             if not manager.enable_caching:
@@ -371,7 +386,7 @@ class KVCacheCoordinator(ABC):
                 request,
                 num_cacheable_tokens,
                 retention_interval=self.retention_interval,
-                replay_boundaries=boundaries,
+                replay_boundaries=prompt_boundaries,
             )
             # A single missing group rules out a complete local window.
             if skipped is not None:

@@ -729,9 +729,9 @@ class SingleTypeKVCacheManager(ABC):
         # Token boundaries whose reachable tail must be retained under sparse
         # retention: every position a replaying sibling can resume at (see
         # ``replay_boundaries``) and any detected shared-prefix junction.
-        reachable_boundaries = [*replay_boundaries]
+        reachable_boundaries = replay_boundaries
         if request.shared_prefix_boundary:
-            reachable_boundaries.append(request.shared_prefix_boundary)
+            reachable_boundaries = (*replay_boundaries, request.shared_prefix_boundary)
 
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,

@@ -777,12 +777,10 @@ class KVCacheManager:
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-        boundaries = (
-            *replay_boundaries(
-                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
-            ),
-            request.shared_prefix_boundary,
+        prompt_boundaries = replay_boundaries(
+            request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
         )
+        boundaries = (*prompt_boundaries, request.shared_prefix_boundary)
 
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
@@ -925,7 +923,7 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.coordinator.cache_blocks(request, num_tokens_to_cache, prompt_boundaries)
 
         return self.create_kv_cache_blocks(new_blocks)
 

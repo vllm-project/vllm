@@ -140,7 +140,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
     def _commit_snapshots(
         self,
         request: Request,
-        tables: Sequence[list[KVCacheBlock]],
+        tables: Sequence[list[KVCacheBlock]] | None = None,
         *,
         final_length: int | None = None,
         window_gap: tuple[int, int] | None = None,
@@ -179,6 +179,10 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                         start = round_down(window_gap[1], layout.alignment)
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
+        if tables is None:
+            if not positions:
+                return
+            tables = self.get_blocks(rid)
         cache_partial_block = (
             partial(pool.cache_partial_block, request) if layout.sub_block else None
         )
@@ -234,7 +238,12 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                 ]
             )
 
-    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
+    def _publish_blocks(
+        self,
+        request: Request,
+        num_cacheable_tokens: int,
+        prompt_boundaries: tuple[int, int],
+    ) -> None:
         rid = request.request_id
         if self.layout.composable and not self.enable_partial_hash_hits:
             # No group can publish another full block before the next
@@ -243,16 +252,16 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             if checked is not None:
                 version, end = checked
                 cache = self.snapshot_cache
-                if end == self.get_num_cacheable_tokens(
-                    num_computed_tokens
-                ) and not cache.windows_changed(version, rid, end):
+                if end == num_cacheable_tokens and not cache.windows_changed(
+                    version, rid, end
+                ):
                     if version != cache.window_version:
                         self._checked_windows[rid] = (cache.window_version, end)
                     return
-        gap = super().cache_blocks(request, num_computed_tokens)
+        gap = super()._publish_blocks(request, num_cacheable_tokens, prompt_boundaries)
         if self.layout.pending_group_ids and rid not in self._checkpoints:
             return
-        self._commit_snapshots(request, self.get_blocks(rid), window_gap=gap)
+        self._commit_snapshots(request, window_gap=gap)
 
     def _cache_windows_on_free(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
@@ -268,6 +277,9 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             blocks = tables[gid]
             if end > len(blocks):
                 continue
+            missing = [b.block_hash is None for b in blocks[start:end]]
+            if not any(missing):
+                continue
             self.block_pool.cache_full_blocks(
                 request=request,
                 blocks=blocks,
@@ -275,7 +287,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                 num_full_blocks=end,
                 block_size=bs,
                 kv_cache_group_id=gid,
-                block_mask=[b.block_hash is None for b in blocks[start:end]],
+                block_mask=missing,
                 materialized=True,
             )
 
