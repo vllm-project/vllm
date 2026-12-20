@@ -159,7 +159,7 @@ def checkpoint_method(layer: torch.nn.Module, spec: Any, default: Any) -> Any:
         quantize = mxfp4_utils.mxfp4_quantize
     elif weight == qu.kNvfp4Static and is_moe:
         config = modelopt.ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
-        config.moe_activation_override = spec.activation
+        config.moe_spec = QuantSpec(activation=spec.activation)
         method = modelopt.ModelOptNvFp4FusedMoE(config, moe)
     else:
         return None
