@@ -115,6 +115,8 @@ def deferred_tiering_manager(tmp_path, manager_lock):
         cpu_page_size=page,
         populate=False,
         mmap_path=str(tmp_path / "primary.mmap"),
+        # Caller-owned path: success does not unlink it.
+        unlink_owner=False,
     )
     primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=region)
     managers = []
@@ -1178,6 +1180,53 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(first, _CTX) is not None
         assert self.manager.commit_hits(second, other) is None
         assert self.manager.commit_hits(second[:2], other) is not None
+
+    def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
+        """A refused re-commit drops the promotions the plan queued, so their
+        room is free for another request."""
+        first, more = to_keys(range(3)), to_keys(range(3, 9))
+        for key in [*first, *more]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits([*first, *more], _CTX) is None
+        assert self.manager.commit_hits(more[:5], other) is not None
+
+    def test_shrinking_recommit_drops_the_promotions_of_dropped_keys(
+        self, manager_setup
+    ):
+        """A re-commit that drops keys drops their queued promotions too."""
+        first, more = to_keys(range(3)), to_keys(range(3, 8))
+        for key in [*first, *more]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits(more[:2], _CTX) is not None
+        assert self.manager.commit_hits(more[2:], other) is not None
+
+    def test_refused_recommit_keeps_a_promotion_another_plan_waits_on(
+        self, manager_setup
+    ):
+        """A promotion another request's plan reuses stays queued when the
+        request that queued it drops it."""
+        first, more = to_keys(range(3)), to_keys(range(3, 9))
+        for key in [*first, *more]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits(first[:1], other) is not None
+        assert self.manager.commit_hits([*first, *more], _CTX) is None
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup(first[0], other) is not LookupResult.MISS
 
     def test_store_of_a_queued_promotion_holds_its_room(self, manager_setup):
         """A store that writes keys queued for promotion holds their slots,
@@ -3752,9 +3801,14 @@ def test_spec_rejects_invalid_access_mode():
         )
 
 
-def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
-    """The scheduler maps the workers' segments without pre-faulting or pinning
-    them, and releasing its mapping leaves the workers' files in place."""
+@pytest.mark.parametrize(
+    "secondary_tiers", [[], [{"type": "example"}]], ids=["primary", "secondary"]
+)
+def test_tiering_spec_segments_region_and_skips_scheduler_prefault(
+    monkeypatch, request, secondary_tiers
+):
+    """A secondary tier can still read the worker's bytes after unlink."""
+    monkeypatch.setattr(TieringOffloadingSpec, "_shared_region_barrier", MagicMock())
     page = region_module.mmap.PAGESIZE
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", page)
     populated: list[int] = []
@@ -3774,26 +3828,30 @@ def test_tiering_spec_segments_region_and_skips_scheduler_prefault(monkeypatch):
         engine_id=f"test-tiering-{uuid.uuid4()}",
         cpu_bytes_to_use=8 * 2 * page,
         worker_kv_bytes_per_block=page,
-        world_size=2,
+        extra_config={"secondary_tiers": secondary_tiers},
     )
     worker = cast(
         region_module.SharedOffloadRegion,
         TieringOffloadingSpec(config).create_worker(MagicMock()),
     )
-    spec = TieringOffloadingSpec(config)
-    try:
-        worker_populated = len(populated)
-        manager = spec.get_manager(None)
-        scheduler = spec._scheduler_mmap
-        assert scheduler is not None
-        assert worker_populated > 0 and len(populated) == worker_populated
-        assert len(scheduler._segments) > 1
-        assert scheduler._segments == worker._segments
-        assert not scheduler.is_pinned
-        manager.shutdown()
-        assert all(os.path.exists(path) for path, _, _ in worker._segments)
-    finally:
-        worker.cleanup()
+    request.addfinalizer(worker.abort_startup_cleanup)
+    paths = [path for path, _, _ in worker._segments]
+    assert len(paths) > 1
+    assert all(os.path.exists(path) == bool(secondary_tiers) for path in paths)
+    worker.base_tensor[-1] = 37
+    worker_populated = len(populated)
+
+    manager = TieringOffloadingSpec(config).get_manager(None)
+    request.addfinalizer(manager.shutdown)
+    assert isinstance(manager, TieringOffloadingManager)
+    assert worker_populated > 0 and len(populated) == worker_populated
+    assert not any(os.path.exists(path) for path in paths)
+    scheduler = manager.primary_tier._mmap_region
+    if secondary_tiers:
+        assert scheduler is not None and not scheduler.is_pinned
+        assert scheduler.base_tensor[-1].item() == 37
+    else:
+        assert scheduler is None
 
 
 def test_cascade_store_feeds_backpressure_only_written_bytes(
