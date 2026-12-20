@@ -1267,6 +1267,10 @@ class SupportsReplaySSM(Protocol):
 
     supports_replayssm: ClassVar[Literal[True]] = True
 
+    manages_replayssm: ClassVar[bool] = False
+    """Whether the model's layers manage their own ReplaySSM bookkeeping and
+    kernels, in place of vLLM's generic ReplaySSM trackers and state copies."""
+
 
 @overload
 def supports_replayssm(model: type[object]) -> TypeIs[type[SupportsReplaySSM]]: ...

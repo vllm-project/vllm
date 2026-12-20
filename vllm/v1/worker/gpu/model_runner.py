@@ -1403,7 +1403,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
             # with the updated prompt_token_ids and mm_features.
-            self._remove_request(req_id)
+            resident = self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
@@ -1433,6 +1433,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.encoder_cache.add_request(req_id, new_req_data.mm_features)
 
             self.model_state.add_request(req_index, new_req_data)
+            if not resident:
+                self.model_state.on_request_arrived(req_index, new_req_data)
             mrope_position_delta = self.model_state.get_mrope_position_delta(req_index)
             if mrope_position_delta is not None:
                 self.kv_connector.record_mrope_position_delta(
@@ -1488,7 +1490,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
             copy_kv_cache_blocks_inplace(
-                self.kv_caches,
+                [*self.kv_caches, *self.model_state.block_copy_tensors()],
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
