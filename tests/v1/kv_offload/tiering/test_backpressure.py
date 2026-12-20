@@ -414,6 +414,35 @@ class TestBackpressure:
         assert bp.store_latency_ema > _BP_HIGH_WATER_S
         assert bp.is_under_pressure() is True
 
+    @pytest.mark.parametrize("success", [True, False])
+    def test_serve_claim_is_not_a_store_sample(self, setup, success):
+        """A tier's serve claim pins chunks for a peer. How long the peer holds
+        them, or a failed claim, says nothing about the tier's store path."""
+        bp = _ema_detector(self.tier)
+        for i in range(_BP_WARMUP):
+            self._store_blocks(to_keys([200 + i]))
+            self._backdate_held_jobs(0.001)
+            self.tier.release_jobs()
+            self._simulate_on_schedule_end()
+        ema = bp.store_latency_ema
+
+        parent = self.manager._tier_parents[self.tier]
+        for i in range(_BP_FAILURE_THRESHOLD):
+            peer = ReqContext(req_id=f"peer-{i}")
+            parent.on_new_request(peer)
+            claim = parent.claim_hits(to_keys([200 + i]), peer, promote=False)
+            parent.on_request_finished(peer)
+            assert claim.job is not None
+            self._backdate_held_jobs(5.0)
+            self.tier._released_jobs.append(
+                JobResult(job_id=claim.job.job_id, success=success)
+            )
+            self._simulate_on_schedule_end()
+
+        assert not self.manager._jobs
+        assert bp.store_latency_ema == ema
+        assert bp.is_under_pressure() is False
+
     @pytest.mark.parametrize("finish_after_s, pressured", [(0.001, False), (0.1, True)])
     def test_latency_ends_when_the_tier_finished_not_when_polled(
         self, setup, finish_after_s, pressured
