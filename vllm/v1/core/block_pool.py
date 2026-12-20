@@ -212,6 +212,13 @@ class BlockPool:
     def cached_copies(self, key: BlockHashWithGroupId) -> Sequence[KVCacheBlock]:
         return self.cached_block_hash_to_block.get_blocks(key)
 
+    def get_cached_block_for_group(
+        self, block_hash: BlockHash, group_id: int
+    ) -> KVCacheBlock | None:
+        """Look up one group without building a multi-group block table."""
+        key = make_block_hash_with_group_id(block_hash, group_id)
+        return self.cached_block_hash_to_block.get_one_block(key)
+
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
     ) -> list[KVCacheBlock] | None:

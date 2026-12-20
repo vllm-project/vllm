@@ -87,15 +87,9 @@ class Snapshot:
             overlap = (first + 1) * bs if start % bs else 0
             ends = range((first + 1) * bs, position + 1, bs)
             for end, block in zip(ends, delta, strict=False):
-                if (
-                    block.is_null
-                    or block.block_hash is None
-                    or block.block_hash_num_tokens != end
-                    or (
-                        block.cache_ref_cnt
-                        and end > local_hit_length
-                        and end != overlap
-                    )
+                # Null and uncached blocks have no hash boundary.
+                if block.block_hash_num_tokens != end or (
+                    block.cache_ref_cnt and end > local_hit_length and end != overlap
                 ):
                     return None
             if position % bs:
@@ -312,7 +306,9 @@ class SnapshotLayout:
         lo, hi = 0, limit // size + 1
         probe = 1
         while lo + 1 < hi:
-            if self.pool.get_cached_block(self.key(hashes, probe * size), [gid]):
+            if self.pool.get_cached_block_for_group(
+                self.key(hashes, probe * size), gid
+            ):
                 lo = probe
             else:
                 hi = probe
@@ -401,14 +397,16 @@ class SnapshotLayout:
         hbs = self.hash_block_size
         end = position
         for p in range(round_down(position, bs) + bs, limit + 1, bs):
-            if not self.pool.get_cached_block(block_hashes[p // hbs - 1], [gid]):
+            if not self.pool.get_cached_block_for_group(
+                block_hashes[p // hbs - 1], gid
+            ):
                 break
             end = p
         if not self.allow_partial_hash_hits:
             return end
         top = min(limit, round_down(end, bs) + bs - hbs)
         for i in range(top // hbs, end // hbs, -1):
-            if self.pool.get_cached_block(block_hashes[i - 1], [gid]):
+            if self.pool.get_cached_block_for_group(block_hashes[i - 1], gid):
                 return i * hbs
         return end
 
@@ -429,10 +427,10 @@ class SnapshotLayout:
             window = [self.pool.null_block] * start
             for i in range(start, end):
                 key = self.key(block_hashes, min((i + 1) * bs, position))
-                cached = self.pool.get_cached_block(key, [gid])
+                cached = self.pool.get_cached_block_for_group(key, gid)
                 if not cached:
                     return False
-                window.append(cached[0])
+                window.append(cached)
             draft[gid] = window
         for gid, window in draft.items():
             blocks[gid] = window
