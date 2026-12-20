@@ -11,7 +11,6 @@ from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.models.deepseek_v41.attention import DeepseekV4Indexer, DeepseekV4IndexerCache
-from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
@@ -28,15 +27,6 @@ def has_sm120_candidate_topk() -> bool:
     except ImportError:
         return False
     return "candidate_blocks" in inspect.signature(dsa_indexer_det_topk).parameters
-
-
-@triton.jit
-def _restore_short_prefix(context_lens, indices, TOP_K: tl.constexpr):
-    row = tl.program_id(0)
-    length = tl.load(context_lens + row)
-    if length <= TOP_K:
-        cols = tl.arange(0, TOP_K)
-        tl.store(indices + row * TOP_K + cols, tl.where(cols < length, cols, -1))
 
 
 def try_sm120_candidate_topk(
@@ -86,7 +76,8 @@ def try_sm120_candidate_topk(
 
     from flashinfer.dsa_indexer import dsa_indexer_det_topk
 
-    context_lens = context_lens.contiguous()
+    # The publisher includes every block of a short row, so FlashInfer's
+    # ascending candidate mapping produces the ordered prefix and -1 padding.
     dsa_indexer_det_topk(
         q,
         kv_cache,
@@ -103,8 +94,6 @@ def try_sm120_candidate_topk(
         candidate_block_size=candidate_block_size,
         enable_pdl=False,
     )
-    # vLLM represents rows that fit in top-k as an ordered prefix.
-    _restore_short_prefix[(rows,)](context_lens, indices, top_k)
     return True
 
 
