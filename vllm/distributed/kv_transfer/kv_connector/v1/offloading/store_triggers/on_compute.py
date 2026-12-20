@@ -336,12 +336,15 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         start_chunk_idxs: Sequence[int],
         candidates: StoreCandidates,
     ) -> frozenset[tuple[int, int]]:
-        """The dense-group chunks past the stored progress that hold a 0.
+        """The chunks past the stored progress that hold a 0 in non-freeing groups.
 
-        A dense group's storable chunks are fully allocated, so a 0 there can
+        Such a group's storable chunks are fully allocated, so a 0 there can
         only come from the drain zeroing a chunk whose source block was
-        reused. Reading the block table rather than the offered keys keeps
-        this independent of how the candidates are filtered.
+        reused.
+        Groups that free running blocks hold a 0 for every freed block, so
+        they are skipped.
+        Reading the block table rather than the offered keys keeps this
+        independent of how the candidates are filtered.
 
         Args:
             req_status: the request of the pass.
@@ -359,10 +362,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 candidates.group_ranges,
             )
         ):
-            if (
-                group_config.sliding_window_size_in_chunks is not None
-                or group_config.requires_cow_source
-            ):
+            if group_config.frees_running_blocks or group_config.requires_cow_source:
                 continue
             block_ids = group_state.block_ids
             for chunk_idx in range(start_chunk_idxs[config_group_idx], num_chunks):
