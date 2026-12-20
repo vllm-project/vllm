@@ -138,7 +138,6 @@ def _sparse_builder(pcp_world_size: int, max_num_seqs: int) -> _SparseBuilder:
         kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),
         get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
-        kv_cache_dtype="auto",
     )
     kv_cache_spec = MLAAttentionSpec(
         block_size=BLOCK_SIZE,

@@ -10,12 +10,12 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import ParallelGroup, get_current_vllm_config_or_none
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_tp_group,
+    get_tp_group_override,
     split_tensor_along_last_dim,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
@@ -1104,6 +1104,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         v_head_size: int | None = None,
+        parallel_group: ParallelGroup | None = None,
     ):
         self.hidden_size = hidden_size
         self.head_size = head_size
@@ -1115,10 +1116,7 @@ class QKVParallelLinear(StackedColumnParallelLinear):
         # Divide the weight matrix along the last dimension.
         tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
         tp_rank = None
-        config = get_current_vllm_config_or_none()
-        model = config.model_config if config and tp_size > 1 else None
-        if model and (group := model.qkv_parallel_group) is not None:
-            tp = get_tp_group(group)
+        if tp_size > 1 and (tp := get_tp_group_override(parallel_group)):
             tp_rank, tp_size = tp.rank_in_group, tp.world_size
         self.num_heads = divide(self.total_num_heads, tp_size)
         if tp_size >= self.total_num_kv_heads:

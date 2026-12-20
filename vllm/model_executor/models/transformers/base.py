@@ -181,7 +181,6 @@ class Base(
     SupportsEagle3,
     EagleModelMixin,
 ):
-    supports_qkv_replication = True
     hf_to_vllm_mapper: WeightsMapper
     supports_aux_hidden_states_over_pp = True
     _tower_model_names: tuple[str, ...] = ()
@@ -926,6 +925,18 @@ class Base(
                     ),
                     logits_soft_cap=logits_soft_cap,
                 )
+
+                for proj in attn_module.children():
+                    if (
+                        isinstance(proj, QKVParallelLinear)
+                        and not proj.disable_tp
+                        and proj.tp_size != self.tp_group.world_size
+                    ):
+                        kwargs.update(
+                            num_heads=proj.num_heads,
+                            num_kv_heads=proj.num_kv_heads,
+                            num_output_heads=num_heads,
+                        )
 
                 # Handle interleaved sliding window attention
                 if layer_type == "sliding_attention":

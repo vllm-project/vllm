@@ -1655,10 +1655,18 @@ _QUERIED_GROUPS: set[GroupCoordinator] = set()
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The TP group of the layers in `parallel_group`, by default the model's."""
     assert _TP is not None, "tensor model parallel group is not initialized"
-    group = _TP_BY_GROUP.get(parallel_group)
-    if group is None:
+    if parallel_group is None:
         return _TP
-    _QUERIED_GROUPS.add(group)
+    return get_tp_group_override(parallel_group) or _TP
+
+
+def get_tp_group_override(
+    parallel_group: "ParallelGroup | None",
+) -> GroupCoordinator | None:
+    """Return a layer's TP group only if it differs from the model's."""
+    group = _TP_BY_GROUP.get(parallel_group)
+    if group is not None:
+        _QUERIED_GROUPS.add(group)
     return group
 
 

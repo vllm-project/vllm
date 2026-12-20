@@ -586,7 +586,7 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
-@pytest.mark.parametrize("case", ["diffkv", "helix", "unused_q_proj"])
+@pytest.mark.parametrize("case", ["diffkv", "helix", "helix_mha", "unused_q_proj"])
 @multi_gpu_test(num_gpus=2)
 def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
     """DCP matches TP whether the model uses a separate Q projection group or not."""
@@ -602,11 +602,11 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=1,
-        num_attention_heads=4,
+        num_attention_heads=2 if case == "helix_mha" else 4,
         max_position_embeddings=128,
     )
     backend = "FLASH_ATTN"
-    if case == "helix":
+    if case in ("helix", "helix_mha"):
         config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
     elif case == "unused_q_proj":
         config = Gemma2Config(

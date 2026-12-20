@@ -31,7 +31,7 @@ from torch import nn
 from transformers import PreTrainedConfig, Qwen3Config
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, ParallelGroup, VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention.encoder_only_attention import (
@@ -160,6 +160,7 @@ class Qwen3Attention(nn.Module):
             bias=qkv_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
+            parallel_group=ParallelGroup.Q_PROJ,
         )
         self.num_heads = self.qkv_proj.num_heads
         self.num_kv_heads = self.qkv_proj.num_kv_heads
@@ -189,6 +190,7 @@ class Qwen3Attention(nn.Module):
             self.head_dim,
             self.scaling,
             num_kv_heads=self.num_kv_heads,
+            num_output_heads=self.total_num_heads // self.o_proj.tp_size,
             cache_config=cache_config,
             quant_config=quant_config,
             per_layer_sliding_window=per_layer_sliding_window,
@@ -424,7 +426,6 @@ class Qwen3ForCausalLM(
     SupportsEagle3,
     SupportsQuant,
 ):
-    supports_qkv_replication = True
     hf_to_vllm_mapper = Qwen3Model.hf_to_vllm_mapper
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
