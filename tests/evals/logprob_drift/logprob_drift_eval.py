@@ -354,6 +354,10 @@ def check_noise_sample(
     g / num_runs. So `num_runs` must be at least
     g * NOISY_BAR_FALSE_ALARM_ONE_IN: 20 for one gate, 60 for all three.
 
+    A reference whose passes all agree sets no bar from the noise, so this
+    check does not apply to it, also when the server's passes differ only
+    sometimes and happened to agree.
+
     Raises:
         ValueError: if a noise value is not finite, or the reference has
             fewer passes than the gates whose bar comes from the noise need.
