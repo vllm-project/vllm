@@ -957,8 +957,12 @@ def test_rust_frontend_receives_resolved_env_settings(
 
     [cmd] = popen_calls
     args_json = json.loads(cmd[cmd.index("--args-json") + 1])
+    # `log_stats_interval` is resolved in Python rather than forwarded from
+    # the env map, but it still lands in --args-json.
     forwarded = {
-        key: args_json[key] for key in _RUST_FRONTEND_ENV_ARGS if key in args_json
+        key: args_json[key]
+        for key in (*_RUST_FRONTEND_ENV_ARGS, "log_stats_interval")
+        if key in args_json
     }
     assert forwarded == expected
 
@@ -1021,6 +1025,37 @@ def test_rust_frontend_args_resolve_keep_alive_on_engine_death(
     assert any(
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH" in m for m in caplog_vllm.messages
     ) == (env is not None)
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "env", "expected"),
+    [
+        ([], None, None),  # neither set: key absent
+        (["--log-stats-interval", "5"], "30", 5.0),  # flag wins over env
+        ([], "30", 30.0),  # deprecated env alone still works
+    ],
+)
+def test_rust_frontend_args_resolve_log_stats_interval(
+    monkeypatch, disable_log_dedup, caplog_vllm, cli_args, env, expected
+):
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    if env is None:
+        monkeypatch.delenv("VLLM_LOG_STATS_INTERVAL", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", env)
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["--model", "org/model", *cli_args]
+    )
+    result = rust_frontend_args(args, None)
+
+    assert result.get("log_stats_interval") == expected
+    # The env is only consulted when the flag is unset.
+    assert any("VLLM_LOG_STATS_INTERVAL" in m for m in caplog_vllm.messages) == (
+        env is not None and not cli_args
+    )
 
 
 def test_rust_frontend_parent_releases_listening_sockets(monkeypatch):

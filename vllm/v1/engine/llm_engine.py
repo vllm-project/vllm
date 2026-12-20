@@ -19,7 +19,7 @@ from vllm.config.profiler import (
 from vllm.distributed import stateless_destroy_torch_distributed_process_group
 from vllm.distributed.parallel_state import get_dp_group
 from vllm.distributed.weight_transfer.state import WeightUpdateState
-from vllm.engine.arg_utils import EngineArgs
+from vllm.engine.arg_utils import EngineArgs, resolve_log_stats_interval
 from vllm.exceptions import ProfilerAlreadyActiveError, VLLMValidationError
 from vllm.inputs import EngineInput, PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
@@ -218,7 +218,9 @@ class LLMEngine:
             usage_context=usage_context,
             stat_loggers=stat_loggers,
             multiprocess_mode=enable_multiprocessing,
-            log_stats_interval=engine_args.log_stats_interval,
+            log_stats_interval=resolve_log_stats_interval(
+                engine_args.log_stats_interval
+            ),
         )
 
     def get_num_unfinished_requests(self) -> int:
