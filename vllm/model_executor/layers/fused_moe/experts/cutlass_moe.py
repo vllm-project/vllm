@@ -568,7 +568,8 @@ def _finalize_cutlass_fp4_moe_output(
         return
 
     can_use_vec128 = (
-        c3.shape == (m * num_topk, k)
+        c3.is_cuda
+        and c3.shape == (m * num_topk, k)
         and c3.dtype == out_dtype
         and c3.is_contiguous()
         and c3.data_ptr() % 16 == 0
@@ -576,7 +577,7 @@ def _finalize_cutlass_fp4_moe_output(
         and c_map.device == c3.device
         and c_map.is_contiguous()
         and c_map.dtype == torch.int32
-        and c_map.numel() == m * num_topk
+        and c_map.shape == (m * num_topk,)
     )
     use_direct_shuffle = (
         can_use_vec128 and apply_router_weight_on_input and num_topk == 1
@@ -611,7 +612,9 @@ def _finalize_cutlass_fp4_moe_output(
                 topk_weights
                 if topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()
                 else topk_weights.to(
-                    dtype=torch.float32, memory_format=torch.contiguous_format
+                    dtype=torch.float32,
+                    memory_format=torch.contiguous_format,
+                    copy=True,
                 )
             )
             # get_cutlass_moe_mm_data writes non-negative sentinels (m * num_topk)

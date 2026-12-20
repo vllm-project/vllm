@@ -659,7 +659,7 @@ def test_cutlass_fp4_moe_cuda_graph_dynamic_valid_tokens(quantization: str):
     w1, w2, quant_config = _make_cutlass_fp4_moe_weights(
         quantization, num_experts, n, k, dtype, device
     )
-    hidden_states = torch.randn((m, k), device=device, dtype=dtype) / 10
+    hidden_states = torch.randn((m, k), device=device, dtype=dtype)
     score = torch.randn((m, num_experts), device=device, dtype=dtype)
     topk_weights, base_topk_ids, _ = fused_topk(
         hidden_states, score, topk, renormalize=False
@@ -727,8 +727,76 @@ def test_cutlass_fp4_moe_cuda_graph_dynamic_valid_tokens(quantization: str):
             device,
         )
         torch.testing.assert_close(graph_out, eager_out, atol=0, rtol=0)
+        if ids is base_topk_ids:
+            assert torch.isfinite(graph_out).all()
+            assert graph_out.abs().max() > 0
 
     torch.testing.assert_close(graph_out, torch.zeros_like(graph_out))
+
+
+@pytest.mark.parametrize("quantization", ["nvfp4", "mxfp4"])
+@pytest.mark.parametrize("weights_dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_cutlass_fp4_moe_strided_topk_weights_matches_contiguous(
+    quantization: str,
+    weights_dtype: torch.dtype,
+):
+    """Strided topk_weights must pack contiguously before moe_unpermute."""
+    experts_cls = CutlassExpertsFp4 if quantization == "nvfp4" else CutlassExpertsMxfp4
+    if not experts_cls._supports_current_device():
+        pytest.skip(f"CUTLASS {quantization} MoE is not supported on this GPU")
+
+    set_random_seed(7)
+    m, topk, num_experts, n, k = 17, 4, 8, 128, 256
+    dtype = torch.bfloat16
+    device = torch.device("cuda")
+
+    w1, w2, quant_config = _make_cutlass_fp4_moe_weights(
+        quantization, num_experts, n, k, dtype, device
+    )
+    hidden_states = torch.randn((m, k), device=device, dtype=dtype)
+    score = torch.randn((m, num_experts), device=device, dtype=dtype)
+    topk_weights, topk_ids, _ = fused_topk(
+        hidden_states, score, topk, renormalize=False
+    )
+    topk_ids = topk_ids.to(torch.int32).contiguous()
+    contig_weights = topk_weights.to(weights_dtype).contiguous()
+    strided_weights = torch.stack(
+        (contig_weights, torch.zeros_like(contig_weights)), dim=-1
+    )[..., 0]
+    assert not strided_weights.is_contiguous()
+
+    runner, quant_args = _cutlass_fp4_runner_and_args(
+        quantization, w1, w2, quant_config
+    )
+
+    def run_once(weights: torch.Tensor) -> torch.Tensor:
+        workspace13 = torch.empty((m * topk, max(2 * n, k)), device=device, dtype=dtype)
+        workspace2 = torch.empty((m * topk, n), device=device, dtype=dtype)
+        output = torch.empty((m, k), device=device, dtype=dtype)
+        runner(  # type: ignore[call-arg, misc]
+            output,
+            hidden_states.clone(),
+            *quant_args,
+            weights,
+            topk_ids,
+            MoEActivation.SILU,
+            workspace13,
+            workspace2,
+            m,
+            n,
+            k,
+            num_experts,
+            device,
+        )
+        return output
+
+    contig_out = run_once(contig_weights)
+    strided_out = run_once(strided_weights)
+
+    assert torch.isfinite(contig_out).all()
+    assert contig_out.abs().max() > 0
+    torch.testing.assert_close(strided_out, contig_out, atol=0, rtol=0)
 
 
 @torch.inference_mode()

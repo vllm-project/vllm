@@ -958,12 +958,17 @@ def shuffle_rows(
     This is used in MoE to permute the input tensor before performing grouped matrix multiplications.
     """
     num_tokens_permuted = dst2src_map.shape[0]
+    expected_shape = (num_tokens_permuted, input_tensor.shape[1])
     if output_tensor is None:
         output_tensor = torch.empty(
-            (num_tokens_permuted, input_tensor.shape[1]),
+            expected_shape,
             device=input_tensor.device,
             dtype=input_tensor.dtype,
         )
+    else:
+        assert output_tensor.shape == expected_shape
+        assert output_tensor.device == input_tensor.device
+        assert output_tensor.is_contiguous()
     torch.ops._moe_C.shuffle_rows(input_tensor, dst2src_map, output_tensor)
     return output_tensor
 
