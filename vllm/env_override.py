@@ -94,6 +94,79 @@ def _maybe_set_cuda_compatibility_path():
     os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(new_paths)
 
 
+def _get_cgroup_cpu_quota():
+    """Return the cgroup CPU limit (cores) when one is configured."""
+    try:
+        with open("/sys/fs/cgroup/cpu.max", encoding="utf-8") as f:
+            quota, period = f.read().split()[:2]
+        if quota != "max":
+            return max(1, int(int(quota) / int(period)) or 1)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_quota_us", encoding="utf-8"
+        ) as quota_f, open(
+            "/sys/fs/cgroup/cpu/cpu.cfs_period_us", encoding="utf-8"
+        ) as period_f:
+            quota = int(quota_f.read().strip())
+            period = int(period_f.read().strip())
+        if quota > 0 and period > 0:
+            return max(1, int(quota / period) or 1)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _get_cgroup_memory_limit_bytes():
+    """Return the cgroup memory limit in bytes when one is configured."""
+    for path in (
+        "/sys/fs/cgroup/memory.max",
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+    ):
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read().strip()
+            if raw and raw != "max":
+                value = int(raw)
+                # cgroup v1 reports a huge sentinel value when unlimited.
+                if 0 < value < (1 << 60):
+                    return value
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _default_flashinfer_jit_max_jobs() -> int:
+    """Pick a memory-safe ninja job count for FlashInfer JIT compilation.
+
+    FlashInfer builds kernels with ninja/nvcc during first startup. Each
+    nvcc/cicc process can allocate well over 1 GiB, so using every CPU in a
+    container with a large host cpuset can exhaust the cgroup memory limit
+    and kill EngineCore before the server becomes ready. Respect an explicit
+    MAX_JOBS setting; otherwise cap parallelism based on the effective CPU
+    quota and available memory budget (roughly 8 GiB per compiler job).
+    """
+    try:
+        cpu_count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpu_count = os.cpu_count() or 1
+    quota = _get_cgroup_cpu_quota()
+    if quota is not None:
+        cpu_count = min(cpu_count, quota)
+    jobs = max(1, cpu_count // 2)
+
+    memory_bytes = _get_cgroup_memory_limit_bytes()
+    if memory_bytes is None:
+        try:
+            memory_bytes = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        except (AttributeError, OSError, ValueError):
+            memory_bytes = None
+    if memory_bytes:
+        jobs = min(jobs, max(1, memory_bytes // (8 * 1024**3)))
+    return max(1, min(jobs, 8))
+
+
 _maybe_set_cuda_compatibility_path()
 
 # ROCm: a parent that used the GPU exports ROCPROFILER_REGISTER_LIBRARY, which
@@ -117,6 +190,12 @@ os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "1"
 # see https://github.com/vllm-project/vllm/issues/10480 and
 # https://github.com/vllm-project/vllm/issues/10619.
 os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
+
+# FlashInfer JIT compilation uses ninja and reads MAX_JOBS. On hybrid models
+# such as Qwen3.8/Qwen4, a first launch on RTX PRO 6000 (SM120) can spawn
+# dozens of nvcc/cicc jobs and get the engine killed by the cgroup memory
+# limit. Provide a conservative default unless the user sets MAX_JOBS.
+os.environ.setdefault("MAX_JOBS", str(_default_flashinfer_jit_max_jobs()))
 
 # Enable Triton autotuning result caching to disk by default.
 # Without this, Triton re-runs autotuning on every process restart,

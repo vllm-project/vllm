@@ -761,6 +761,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
+        # Match the EngineCore-side clamp for Mamba hybrid models: each decode
+        # sequence needs one Mamba cache block. During profiling the cache is
+        # intentionally minimal, so only clamp on the real cache allocation.
+        if (
+            not is_profiling
+            and kv_cache_config.has_mamba_layers
+            and 0 < kv_cache_config.num_blocks < self.max_num_reqs
+        ):
+            requested_max_num_reqs = self.max_num_reqs
+            self.max_num_reqs = kv_cache_config.num_blocks
+            self.scheduler_config.max_num_seqs = kv_cache_config.num_blocks
+            logger.warning(
+                "max_num_seqs (%d) exceeds available Mamba cache blocks (%d); "
+                "lowering max_num_seqs to %d for this run.",
+                requested_max_num_reqs,
+                kv_cache_config.num_blocks,
+                kv_cache_config.num_blocks,
+            )
         self.extensible_kv_cache: ExtensibleKVCache | None = None
         if extensible:
             self.extensible_kv_cache = ExtensibleKVCache(
