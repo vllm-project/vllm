@@ -14,12 +14,15 @@ SM100 gate so SM120 does not acquire the MX-scale path by accident.
 """
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla import indexer
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
+    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
 )
 
@@ -132,5 +135,18 @@ def test_sm120_adaptive_verification_selects_flattening(
     )
 
     assert indexer._use_flattening(adaptive)
-    # SM120 supports native multi-token decode for fixed MTP (next_n >= 2).
+    assert (
+        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+            cast(Any, adaptive), cast(Any, None)
+        )
+        == AttentionCGSupport.ALWAYS
+    )
+    # SM120 supports native multi-token decode for fixed MTP (next_n >= 1),
+    # matching SM120 next_n in (1, 2) and SM90 UNIFORM_BATCH CUDA-graph support.
     assert not indexer._use_flattening(fixed)
+    assert (
+        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+            cast(Any, fixed), cast(Any, None)
+        )
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
