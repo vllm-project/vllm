@@ -20,6 +20,7 @@ from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
     KVTransferConfig,
+    VllmConfig,
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -75,6 +76,11 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    REGION_SEGMENTS,
+    SharedOffloadRegion,
+)
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.utils import allocate_kv_cache
@@ -865,6 +871,50 @@ def request_runner():
         return runner
 
     yield runner_factory  # pass factory to the test
+
+
+def create_worker_offload_region(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+) -> SharedOffloadRegion:
+    """Map the shared file a join-only tiering scheduler opens.
+
+    The scheduler refuses to create that file. A test that builds no worker
+    maps it first. `unlink_owner` stays false: the scheduler joins the file
+    and unlinks it.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    spec = TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
+    assert spec._scheduler_maps_region
+    # Rank 0 is this process's only worker. No barrier: nothing else joins.
+    return SharedOffloadRegion(
+        engine_id=spec.config.engine_id,
+        num_chunks=spec.num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+        cpu_page_size=spec.cpu_page_size_per_worker,
+        unlink_owner=False,
+        num_segments=REGION_SEGMENTS,
+        populate=False,
+    )
+
+
+def release_worker_region_on_shutdown(scheduler, region: SharedOffloadRegion) -> None:
+    """Release `region` when `scheduler.shutdown` runs."""
+    close_scheduler = scheduler.shutdown
+
+    def shutdown() -> None:
+        try:
+            close_scheduler()
+        finally:
+            region.cleanup()
+
+    scheduler.shutdown = shutdown  # type: ignore[method-assign]
 
 
 def generate_store_output(keys: Iterable[OffloadKey]):
