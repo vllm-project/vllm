@@ -21,8 +21,8 @@ from vllm.utils import numa_utils
 from vllm.v1.metrics.reader import Counter
 from vllm.v1.simple_kv_offload.metrics import MetricName
 
-if not current_platform.is_cuda_alike():
-    pytest.skip("Requires CUDA or ROCm", allow_module_level=True)
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+    pytest.skip("Requires CUDA, ROCm or XPU", allow_module_level=True)
 
 # Small models for default CI / local runs (accuracy only).
 SMALL_MODELS = [

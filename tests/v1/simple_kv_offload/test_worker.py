@@ -19,8 +19,8 @@ import torch
 from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.platforms import current_platform
 
-if not current_platform.is_cuda_alike():
-    pytest.skip("Requires CUDA or ROCm", allow_module_level=True)
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
+    pytest.skip("Requires CUDA, ROCm or XPU", allow_module_level=True)
 
 from tests.v1.attention.utils import dense_kv_cache_tensor
 from tests.v1.core.utils import (
@@ -70,6 +70,25 @@ from vllm.v1.simple_kv_offload.metadata import (
 from vllm.v1.simple_kv_offload.worker import SimpleCPUOffloadWorker
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.utils import allocate_kv_cache
+
+DEVICE = current_platform.device_type
+
+
+@pytest.fixture(autouse=True)
+def _xpu_torch_cuda_aliases():
+    """The XPU model runner aliases torch.cuda stream APIs to torch.xpu."""
+    if not current_platform.is_xpu():
+        yield
+        return
+    from vllm.v1.worker.xpu_model_runner import _torch_cuda_wrapper
+
+    saved = dict(vars(torch.cuda))
+    with _torch_cuda_wrapper():
+        yield
+    for name in set(vars(torch.cuda)) - set(saved):
+        delattr(torch.cuda, name)
+    vars(torch.cuda).update(saved)
+
 
 NUM_BLOCKS = 64
 BLOCK_BYTES = 4096
@@ -121,17 +140,17 @@ def _allocate(
         ],
         kv_cache_groups=[make_kv_cache_group_from_specs(dict.fromkeys(names, spec))],
     )
-    return config, allocate_kv_cache(config, torch.device("cuda"), layout)
+    return config, allocate_kv_cache(config, torch.device(DEVICE), layout)
 
 
 def _make_backend() -> tuple[DmaCopyBackend, torch.Tensor, torch.Tensor]:
-    gpu = {"k": torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cuda")}
+    gpu = {"k": torch.zeros((NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device=DEVICE)}
     cpu = {
         "k": torch.zeros(
             (NUM_BLOCKS, BLOCK_BYTES), dtype=torch.int8, device="cpu", pin_memory=True
         )
     }
-    low_pri, _ = torch.cuda.Stream.priority_range()
+    low_pri = min(torch.cuda.Stream.priority_range()[0], 0)
     backend = DmaCopyBackend()
     backend.init(
         gpu,
@@ -294,6 +313,9 @@ def _drive_store(
     return corrupt
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="needs torch.cuda._sleep"
+)
 def test_store_orders_after_compute_write():
     """The store must wait for the compute event; without it, it races.
 
@@ -377,9 +399,12 @@ def test_transfer_hooks_pass_wait_event_for_store_only():
     assert load_calls[0]["wait_event"] is None
 
 
+@pytest.mark.skipif(
+    current_platform.is_xpu(), reason="srcAccessOrder is a CUDA/HIP batch-memcpy attr"
+)
 def test_build_params_src_access_order():
     """build_params defaults to ANY and honors an explicit STREAM override."""
-    gpu = {"k": torch.zeros((4, 64), dtype=torch.int8, device="cuda")}
+    gpu = {"k": torch.zeros((4, 64), dtype=torch.int8, device=DEVICE)}
     cpu = {"k": torch.zeros((4, 64), dtype=torch.int8, device="cpu")}
     stream = torch.cuda.Stream()
 
@@ -557,7 +582,7 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
 
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
     for config, stage in zip(worker_configs, stages):
-        kv_caches = allocate_kv_cache(config, torch.device("cuda"), layout)
+        kv_caches = allocate_kv_cache(config, torch.device(DEVICE), layout)
         worker = _make_worker(config, 4 * 2 * page)
         try:
             worker.register_kv_caches(kv_caches)
@@ -637,7 +662,7 @@ def test_register_mixed_page_sizes_in_one_cache_group(monkeypatch):
     assert kv_cache_config.num_blocks == num_blocks
     assert len(set(pages)) > 1, "the mixed page sizes are what this test covers"
 
-    kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
+    kv_caches = allocate_kv_cache(kv_cache_config, torch.device(DEVICE), layout)
     worker = _make_worker(
         kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=sum(pages) * num_blocks,
@@ -692,7 +717,7 @@ def test_register_mixed_page_sizes_odd_block_counts(monkeypatch, rank_blocks):
     kv_cache_config = get_kv_cache_config_from_groups(vllm_config, [group], rank_blocks)
     assert kv_cache_config.num_blocks == rank_blocks
 
-    kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
+    kv_caches = allocate_kv_cache(kv_cache_config, torch.device(DEVICE), layout)
     worker = _make_worker(
         kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=sum(pages) * rank_blocks,
@@ -774,7 +799,7 @@ def test_disk_backend_alignment_only_required_for_direct_io(
         raising=False,  # harmless on branches without teardown-side unpins
     )
     num_blocks = 4
-    gpu = {"k": torch.zeros((num_blocks, block_bytes), dtype=torch.int8, device="cuda")}
+    gpu = {"k": torch.zeros((num_blocks, block_bytes), dtype=torch.int8, device=DEVICE)}
     backend = DiskBackend()
     disk_path = tmp_path / "kv-offload.bin"
 
@@ -808,7 +833,7 @@ def test_cpu_caches_round_trip_on_pinned_host_buffer(hugepages, hugepage_with_fr
     num_layers, num_blocks = 2, 4
     config, caches = _allocate([f"layer.{i}" for i in range(num_layers)], num_blocks)
     (raw,) = caches.memory.base_tensors
-    raw.copy_(torch.arange(raw.numel(), device="cuda") % 127)
+    raw.copy_(torch.arange(raw.numel(), device=DEVICE) % 127)
     page = hugepage_with_free(1) if hugepages else None
     worker = SimpleCPUOffloadWorker(
         None, as_single_stage(config), raw.nbytes, cpu_hugepage_size=page
