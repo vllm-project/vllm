@@ -137,6 +137,45 @@ def fp8_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (key(a) - key(b)).abs()
 
 
+def assert_rope_close(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    head_size: int,
+    is_neox: bool,
+    product_eps: float = torch.finfo(torch.float32).eps,
+) -> None:
+    """Check that `out` is within one ulp of the exact rotation of `x`, plus the
+    rounding of the products. `product_eps` is the eps of the dtype the products are
+    rounded to."""
+    x = x.double().reshape(positions.numel(), -1, head_size)
+    cos, sin = cos_sin_cache.double()[positions].unsqueeze(1).chunk(2, dim=-1)
+    if is_neox:
+        x1, x2 = x.chunk(2, dim=-1)
+    else:
+        x1, x2 = x[..., ::2], x[..., 1::2]
+
+    def merge(o1: torch.Tensor, o2: torch.Tensor) -> torch.Tensor:
+        if is_neox:
+            return torch.cat((o1, o2), dim=-1).flatten()
+        return torch.stack((o1, o2), dim=-1).flatten()
+
+    exact = merge(x1 * cos - x2 * sin, x2 * cos + x1 * sin)
+    products = merge(
+        (x1 * cos).abs() + (x2 * sin).abs(), (x2 * cos).abs() + (x1 * sin).abs()
+    )
+    finfo = torch.finfo(out.dtype)
+    ulp = finfo.eps * torch.exp2(exact.abs().clamp_min(finfo.tiny).log2().floor())
+    bound = ulp + 2 * product_eps * products
+    err = (out.double().flatten() - exact).abs()
+    i = (err / bound).argmax()
+    assert (err <= bound).all(), (
+        f"The output is {out.flatten()[i].item()}, but the exact rotation is "
+        f"{exact[i].item()}, with an allowed error of {bound[i].item():.3g}."
+    )
+
+
 # Marlin MoE test utils
 
 
@@ -170,6 +209,11 @@ def torch_experts(
     block_shape: list[int] | None = None,
     apply_router_weights_on_input: bool = False,
     activation: MoEActivation = MoEActivation.SILU,
+    activation_situ_beta: float | None = None,
+    activation_situ_linear_beta: float | None = None,
+    swiglu_limit: float | None = None,
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
 ) -> torch.Tensor:
     assert (
         global_num_experts == -1
@@ -202,6 +246,7 @@ def torch_experts(
     )
 
     if quant_input_only:
+        assert a_scale is not None
         a = (a.float() * a_scale.view(-1, 1)).to(w1.dtype)
 
     num_experts = w1.shape[0]
@@ -213,6 +258,21 @@ def torch_experts(
     f32 = torch.float32
 
     act = op_registry[activation.custom_op_name]
+    if activation == MoEActivation.SITU and activation_situ_beta is not None:
+        act_kwargs = {
+            "beta": activation_situ_beta,
+            "linear_beta": activation_situ_linear_beta,
+        }
+    elif (
+        activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE and swiglu_limit is not None
+    ):
+        act_kwargs = {
+            "swiglu_limit": swiglu_limit,
+            "alpha": swiglu_alpha,
+            "beta": swiglu_beta,
+        }
+    else:
+        act_kwargs = {}
 
     for i in range(num_experts):
         mask = topk_ids == i
@@ -221,7 +281,7 @@ def torch_experts(
                 tmp1 = a[mask] @ w1[i].transpose(0, 1)
                 if b_bias1 is not None:
                     tmp1 = tmp1 + b_bias1[i].view(1, -1).to(tmp1.dtype)
-                tmp2 = act()(tmp1)
+                tmp2 = act(**act_kwargs)(tmp1)
                 out[mask] = tmp2 @ w2[i].transpose(0, 1)
                 if b_bias2 is not None:
                     out[mask] = out[mask] + b_bias2[i].view(1, -1).to(tmp1.dtype)
@@ -231,6 +291,7 @@ def torch_experts(
                 tmp2, tmp2_scale = moe_kernel_quantize_input(
                     tmp2, None, quant_dtype, per_act_token_quant
                 )
+                assert tmp2_scale is not None
                 tmp2 = (tmp2.float() * tmp2_scale.view(-1, 1)).to(w2.dtype)
                 out[mask] = tmp2 @ w2[i].transpose(0, 1)
             elif block_shape is not None:
@@ -269,7 +330,7 @@ def torch_experts(
                 if b_bias1 is not None:
                     tmp1 = tmp1 + b_bias1[i].view(1, -1).to(out.dtype)
 
-                tmp2 = act()(tmp1).to(out.dtype)
+                tmp2 = act(**act_kwargs)(tmp1).to(out.dtype)
 
                 tmp2, b_scale = moe_kernel_quantize_input(
                     tmp2, a2_scale, quant_dtype, per_act_token_quant, block_shape

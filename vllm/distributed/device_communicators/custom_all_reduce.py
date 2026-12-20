@@ -14,7 +14,10 @@ from vllm.distributed.device_communicators.all_reduce_utils import (
     CUSTOM_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
 )
-from vllm.distributed.parallel_state import in_the_same_node_as
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
@@ -70,9 +73,9 @@ def _group_can_attempt_mnnvl(
 
     MNNVL is available only on Blackwell-class GPUs. Local multicast support
     is necessary but does not establish that the process group spans an MNNVL
-    domain; the symmetric-memory rendezvous below performs that group-level
-    check. The CPU all-reduce keeps every rank on the same control-flow path
-    when a heterogeneous or partially configured group is encountered.
+    domain; the caller performs that group-level topology check before this
+    local capability probe. The CPU all-reduce keeps every rank on the same
+    control-flow path for heterogeneous or partially configured groups.
     """
     device_index = device.index
     local_support = (
@@ -106,10 +109,7 @@ def _supports_mnnvl_multimem_reduce_scatter(
     return (
         world_size in _MNNVL_MULTIMEM_REDUCE_SCATTER_WORLD_SIZES
         and device.index is not None
-        and (
-            current_platform.is_device_capability((10, 0), device.index)
-            or current_platform.is_device_capability((10, 3), device.index)
-        )
+        and current_platform.is_device_capability_family(100, device.index)
         and _has_local_multicast_support(device)
     )
 
@@ -119,6 +119,7 @@ from vllm.distributed.utils import is_weak_contiguous  # noqa: E402
 
 class CustomAllreduce:
     _SUPPORTED_WORLD_SIZES = [2, 4, 6, 8, 16]
+    batch_invariant = False
     _DEFAULT_ALL_GATHER_MAX_SIZE = 2 * 1024 * 1024
     _DEFAULT_MNNVL_ALL_GATHER_MAX_SIZES = {
         2: 8 * 1024 * 1024,
@@ -146,18 +147,26 @@ class CustomAllreduce:
             _DEFAULT_MNNVL_MULTIMEM_REDUCE_SCATTER_MAX_SIZE
         ),
         symm_mem_enabled=False,
+        *,
+        register_graph_buffers: bool = True,
+        symm_mem_group: ProcessGroup | None = None,
     ) -> None:
         """Args:
             group: the process group to work on. If None, it will use the
                 default process group.
             device: the device to bind the CustomAllreduce to. If None,
                 it will be bound to f"cuda:{local_rank}".
+            register_graph_buffers: whether graph capture IPC-registers its buffers.
+            symm_mem_group: the group for PyTorch symmetric-memory rendezvous,
+                if not `group` (the NCCL group under the NCCL backend).
         It is the caller's responsibility to make sure each communicator
-        is bind to a unique device, and all communicators in this group
-        are in the same node.
+        is bound to a unique device. CUDA IPC collectives require all ranks
+        to be on the same node; cross-node groups only support MNNVL
+        all-gather and reduce-scatter.
 
         """
         self._IS_CAPTURING = False
+        self._capture_registered = register_graph_buffers
         self._ptr = 0
         self.disabled = True
         self.mnnvl_buffer = None
@@ -179,6 +188,7 @@ class CustomAllreduce:
         self.mnnvl_multimem_rs_local_ptr = 0
         self.mnnvl_multimem_rs_multicast_ptr = 0
         self.mnnvl_only = False
+        self.batch_invariant = envs.VLLM_BATCH_INVARIANT
 
         if not custom_ar:
             # disable because of missing custom allreduce library
@@ -190,12 +200,15 @@ class CustomAllreduce:
             return
 
         self.group = group
+        # Group for PyTorch symmetric-memory rendezvous (MNNVL buffers).
+        self.symm_mem_group = symm_mem_group or group
 
         assert dist.get_backend(group) != dist.Backend.NCCL, (
             "CustomAllreduce should be attached to a non-NCCL group."
         )
 
-        same_node = all(in_the_same_node_as(group, source_rank=0))
+        topology = get_symmetric_memory_topology(group)
+        same_node = topology is SymmetricMemoryTopology.INTRA_NODE
         self.mnnvl_only = not same_node
 
         rank = dist.get_rank(group=self.group)
@@ -212,6 +225,13 @@ class CustomAllreduce:
                 "warning, specify disable_custom_all_reduce=True explicitly.",
                 world_size,
                 str(CustomAllreduce._SUPPORTED_WORLD_SIZES),
+            )
+            return
+
+        if topology is SymmetricMemoryTopology.UNSUPPORTED:
+            logger.warning(
+                "Custom collectives are disabled because this multi-node "
+                "group does not share an NVLink fabric."
             )
             return
 
@@ -359,7 +379,7 @@ class CustomAllreduce:
             buffer = torch_symm_mem.empty(
                 buffer_size, dtype=torch.uint8, device=self.device
             )
-            handle = torch_symm_mem.rendezvous(buffer, self.group.group_name)
+            handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
             if handle.multicast_ptr == 0:
                 return
             peer_buffers = [
@@ -433,7 +453,7 @@ class CustomAllreduce:
 
         handle = None
         try:
-            handle = torch_symm_mem.rendezvous(buffer, self.group.group_name)
+            handle = torch_symm_mem.rendezvous(buffer, self.symm_mem_group.group_name)
             if handle is not None:
                 buffer[:signal_size].zero_()
                 torch.accelerator.synchronize()
@@ -472,6 +492,9 @@ class CustomAllreduce:
                 self.register_graph_buffers()
 
     def register_graph_buffers(self):
+        if self.mnnvl_only:
+            # MNNVL collectives use pre-registered symmetric memory, not CUDA IPC.
+            return
         handle, offset = ops.get_graph_buffer_ipc_meta(self._ptr)
         logger.debug("Registering %d cuda graph addresses", len(offset))
         # We cannot directly use `dist.all_gather_object` here
@@ -491,7 +514,7 @@ class CustomAllreduce:
         ops.register_graph_buffers(self._ptr, handles, offsets)
 
     def should_custom_ar(self, inp: torch.Tensor):
-        if self.disabled or self.world_size > 8:
+        if self.disabled or self.mnnvl_only or self.world_size > 8:
             return False
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
@@ -504,7 +527,7 @@ class CustomAllreduce:
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
-            return inp_size < self.max_size
+            return self.batch_invariant or inp_size < self.max_size
         return False
 
     def all_reduce(
@@ -518,13 +541,27 @@ class CustomAllreduce:
         """
         if out is None:
             out = torch.empty_like(inp)
+        chunk_numel = self.max_size // inp.element_size()
+        if inp.numel() <= chunk_numel:
+            self._all_reduce_chunk(inp, out, registered)
+            return out
+        # Storage-order views: the gate only admits one contiguous block.
+        flat_inp = inp.as_strided((inp.numel(),), (1,), inp.storage_offset())
+        flat_out = out.as_strided((out.numel(),), (1,), out.storage_offset())
+        for start in range(0, flat_inp.numel(), chunk_numel):
+            end = start + chunk_numel
+            self._all_reduce_chunk(flat_inp[start:end], flat_out[start:end], registered)
+        return out
+
+    def _all_reduce_chunk(
+        self, inp: torch.Tensor, out: torch.Tensor, registered: bool
+    ) -> None:
         if registered:
             ops.all_reduce(self._ptr, inp, out, 0, 0)
         else:
             ops.all_reduce(
                 self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
             )
-        return out
 
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor | None:
         """The main allreduce API that provides support for cuda graph."""
@@ -533,7 +570,7 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
-                return self.all_reduce(input, registered=True)
+                return self.all_reduce(input, registered=self._capture_registered)
             else:
                 # If warm up, mimic the allocation pattern since custom
                 # allreduce is out-of-place.
@@ -602,6 +639,9 @@ class CustomAllreduce:
         self, inp: torch.Tensor
     ) -> _ReduceScatterBackend | None:
         if self.disabled or not current_platform.is_cuda():
+            return None
+        # The size gates below would switch backends per batch.
+        if self.batch_invariant:
             return None
         if self.world_size == 16 and not self.mnnvl_only:
             return None
@@ -724,7 +764,7 @@ class CustomAllreduce:
         pointers: list[int] = []
         for i, h in enumerate(handles):
             if i == rank:
-                pointers.append(pointer)  # type: ignore
+                pointers.append(pointer)
             else:
                 pointers.append(ops.open_mem_handle(h))
         return pointers

@@ -4,6 +4,9 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.kv_offload.base import OffloadingSpec, make_offload_key
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
@@ -47,6 +50,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         parallel=OffloadingParallelConfig(
             rank=kwargs.get("rank", 0),
             world_size=kwargs.get("world_size", 1),
+            local_world_size=kwargs.get("world_size", 1),
             tp_size=kwargs.get("tp_size", 1),
             pp_size=kwargs.get("pp_size", 1),
             pcp_size=kwargs.get("pcp_size", 1),
@@ -62,8 +66,6 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
     )
     spec = MagicMock(spec=OffloadingSpec)
     spec.config = config
-    spec.compact_group_layout = kwargs.get("storage_format") is not None
-    spec.storage_format = kwargs.get("storage_format")
     return FileMapper.from_offloading_spec(
         root_dir=kwargs.get("root_dir", "/tmp/cache"),
         offloading_spec=spec,
@@ -94,7 +96,7 @@ def test_get_file_name_full_structure():
     path = fm.get_file_name(key)
 
     expected_path = (
-        "/tmp/cache/test-model_de3bba26cf36_r3/000/10_g2/0001020304050607.bin"
+        "/tmp/cache/test-model_7009c7b2fce1_r3/000/10_g2/0001020304050607.bin"
     )
     assert path == expected_path
 
@@ -121,6 +123,7 @@ def test_get_run_config_fields():
         "pcp_size": 2,
         "dcp_size": 2,
         "dtype": "bfloat16",
+        "kv_cache_layout": "LBNHC",
         "kv_cache_groups": [
             {
                 "tokens_per_block": 64,
@@ -222,8 +225,35 @@ def test_canonical_layout_changes_storage_namespace():
     direct = make_mapper_from_offloading_spec()
     canonical = make_mapper_from_offloading_spec(canonical_layout=True)
     assert "canonical_format" not in direct.fields
-    assert canonical.fields["canonical_format"] == "v1-nhd"
-    assert direct.base_path != canonical.base_path
+    assert canonical.fields["canonical_format"] == "v2-nhd"
+    hnd = make_mapper_from_offloading_spec(
+        canonical_layout=True, kv_cache_layout="LBHNC"
+    )
+    assert hnd.fields["canonical_format"] == "v2-hnd"
+    assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
+
+
+def test_direct_layout_separates_persistent_namespaces():
+    mappers = {
+        layout: make_mapper_from_offloading_spec(kv_cache_layout=layout.name)
+        for layout in KVCacheLayout
+    }
+    assert len({fm.base_path for fm in mappers.values()}) == len(KVCacheLayout)
+    for layout, fm in mappers.items():
+        assert fm.fields["kv_cache_layout"] == layout.name
+
+
+def test_direct_layout_requires_resolved_layout():
+    with pytest.raises(ValueError, match="KV cache layout has not been resolved"):
+        make_mapper_from_offloading_spec(kv_cache_layout=None)
+
+
+def test_canonical_namespace_does_not_repeat_the_layout():
+    fm = make_mapper_from_offloading_spec(
+        canonical_layout=True, kv_cache_layout="LBNHC"
+    )
+    assert fm.fields["canonical_format"] == "v2-nhd"
+    assert "kv_cache_layout" not in fm.fields
 
 
 # ---------------------------------------------------------------------------
@@ -328,22 +358,3 @@ def test_replicated_layout_run_config_tp_invariant():
     tp2 = make_mapper_from_offloading_spec(tp_size=2, world_size=2, rank=0, **shared)
     tp4 = make_mapper_from_offloading_spec(tp_size=4, world_size=4, rank=2, **shared)
     assert tp2.get_run_config() == tp4.get_run_config()
-
-
-def test_compact_groups_isolate_persisted_row_geometry():
-    common = dict(
-        groups=((16, "layer0"), (16, "layer1")),
-        canonical_layout=True,
-        is_parallelism_agnostic=True,
-        parallel_agnostic=True,
-    )
-    key = make_offload_key(bytes(range(8)), 1)
-    # Even portable payloads cannot share files when whole-row transfers have
-    # different padding, or when groups used disjoint ranges in the old layout.
-    paths = {
-        make_mapper_from_offloading_spec(**common, storage_format=layout).get_file_name(
-            key
-        )
-        for layout in (None, "grouped-v1-4096", "grouped-v1-8192")
-    }
-    assert len(paths) == 3
