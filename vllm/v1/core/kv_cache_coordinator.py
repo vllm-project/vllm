@@ -143,33 +143,15 @@ class KVCacheCoordinator(ABC):
             retention, scheduler_block_size, kv_cache_config
         )
         groups = kv_cache_config.kv_cache_groups
-        full, limited = [], []
-        for group in prefix_lookup_groups(groups):
-            if group.manager_cls.requires_full_context:
-                full.append(group)
-            else:
-                limited.append(group)
-        # Put full attention first to bound the search for other groups.
-        self.attention_groups = full + limited
+        lookups = prefix_lookup_groups(groups)
         if enable_snapshot_cache and not any(
-            g.manager_cls.supports_sparse_retention for g in self.attention_groups
+            g.manager_cls.supports_sparse_retention for g in lookups
         ):
             retention = None
         self.retention_interval = retention
 
-        # Block lookup applies DCP scaling in the managers. Snapshots need
-        # the effective block size when they record their dependencies.
-        if index_snapshots and dcp_world_size > 1:
-            full = [
-                g._replace(
-                    block_size=resolve_dcp_kv_block_size(
-                        groups[g.group_ids[0]], dcp_world_size
-                    )
-                )
-                for g in full
-            ]
-        self.full_context_groups = full
-        self.limited_context_groups = limited
+        full = [g for g in lookups if g.manager_cls.requires_full_context]
+        limited = [g for g in lookups if not g.manager_cls.requires_full_context]
         self.snapshot_cache: SnapshotCache | None = None
         if index_snapshots:
             windows = [g for g in limited if not g.manager_cls.can_refill_context]
@@ -180,8 +162,23 @@ class KVCacheCoordinator(ABC):
                 for g in windows
             )
             # One full-context group already indexes every block.
-            if not dense and (windows or sum(len(g.group_ids) for g in full) > 1):
-                self.snapshot_cache = SnapshotCache(hash_block_size, limited + full)
+            index_snapshots = not dense and (
+                bool(windows) or sum(len(g.group_ids) for g in full) > 1
+            )
+
+        if index_snapshots:
+            # Block lookup applies DCP scaling in the managers.
+            if dcp_world_size > 1:
+                for i, group in enumerate(full):
+                    size = resolve_dcp_kv_block_size(
+                        groups[group.group_ids[0]], dcp_world_size
+                    )
+                    full[i] = group._replace(block_size=size)
+            self.snapshot_cache = SnapshotCache(hash_block_size, limited + full)
+
+        # Put full attention first to bound the search for other groups.
+        self.attention_groups = full + limited
+        self.full_attention_group_id = full[0].group_ids[0] if full else None
         # Per request, how far we have checked completed tokens for snapshots.
         self._snapshot_cursor: dict[str, int] = {}
         if enable_snapshot_cache:
@@ -488,15 +485,17 @@ class KVCacheCoordinator(ABC):
         """
         boundaries = self.get_replay_boundaries(request)
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        for manager in self.single_type_managers:
-            if not manager.enable_caching:
-                continue
-            manager.cache_blocks(
-                request,
-                num_cacheable_tokens,
-                retention_interval=self.retention_interval,
-                replay_boundaries=boundaries,
-            )
+        previous = self._snapshot_cursor.get(request.request_id)
+        # A resumed request may need to publish its own partial prompt hashes.
+        if previous != num_cacheable_tokens or request.status != RequestStatus.RUNNING:
+            for manager in self.single_type_managers:
+                if manager.enable_caching:
+                    manager.cache_blocks(
+                        request,
+                        num_cacheable_tokens,
+                        retention_interval=self.retention_interval,
+                        replay_boundaries=boundaries,
+                    )
 
         cache = self.snapshot_cache
         if cache is None:
@@ -512,7 +511,7 @@ class KVCacheCoordinator(ABC):
             start = scheduled_from
             end = min(end, request.num_prompt_tokens)
         else:
-            start = self._snapshot_cursor.get(request.request_id, 0)
+            start = previous or 0
             self._snapshot_cursor[request.request_id] = end
             if interval is not None:
                 # Refresh the shared prefix or the resend boundary while in use.
@@ -561,7 +560,9 @@ class KVCacheCoordinator(ABC):
 
     def _cache_window(self, request: Request, pos: int) -> None:
         # The last window may include blocks skipped by sparse retention.
-        for group in self.limited_context_groups:
+        for group in self.attention_groups:
+            if group.manager_cls.requires_full_context:
+                continue
             first, end = group.get_required_context_block_range(pos, pos)
             for gid in group.group_ids:
                 manager = self.single_type_managers[gid]
@@ -665,27 +666,16 @@ class KVCacheCoordinator(ABC):
         computed_blocks: tuple[list[KVCacheBlock], ...],
         num_computed_tokens: int,
     ) -> None:
-        if self.block_pool.use_legacy_cache:
-            for group_idx, group_blocks in enumerate(computed_blocks):
-                if group_blocks:
-                    manager = self.single_type_managers[group_idx]
-                    manager.block_pool.emit_cached_block_events(
-                        request,
-                        len(group_blocks),
-                        manager.block_size,
-                        group_idx,
-                    )
-            return
-
-        # Hits contain a contiguous suffix per group. Use the same bounds as
-        # lookup to skip null padding without scanning the reused blocks.
+        block_based = self.block_pool.use_block_based_apc
         first_block = [0] * len(computed_blocks)
-        for group in self.limited_context_groups:
-            first, _ = group.get_required_context_block_range(
-                num_computed_tokens, request.num_tokens
-            )
-            for gid in group.group_ids:
-                first_block[gid] = first
+        if not block_based:
+            # Skip null padding using the same window bounds as lookup.
+            for group in self.attention_groups:
+                first, _ = group.get_required_context_block_range(
+                    num_computed_tokens, request.num_tokens
+                )
+                for gid in group.group_ids:
+                    first_block[gid] = first
 
         for group_idx, blocks in enumerate(computed_blocks):
             first = first_block[group_idx]
@@ -693,7 +683,10 @@ class KVCacheCoordinator(ABC):
                 continue
             manager = self.single_type_managers[group_idx]
             pool = manager.block_pool
-            num_full, tail = divmod(num_computed_tokens, manager.block_size)
+            if block_based:
+                num_full, tail = len(blocks), 0
+            else:
+                num_full, tail = divmod(num_computed_tokens, manager.block_size)
             pool.emit_cached_block_events(
                 request,
                 num_full - first,
@@ -716,7 +709,7 @@ class KVCacheCoordinator(ABC):
         )
         if not all([pool.reset_prefix_cache() for pool in pools]):
             return False
-        if self.block_pool.use_legacy_cache:
+        if self.block_pool.use_block_based_apc:
             for manager in self.single_type_managers:
                 manager.reset_prefix_cache()
         return True
@@ -787,11 +780,11 @@ class KVCacheCoordinator(ABC):
 
         Pass the result to `block_pool.free_blocks` in the returned order.
         """
-        if not self.block_pool.use_legacy_cache:
+        if not self.block_pool.use_block_based_apc:
             self._cache_prefix_on_free(request)
         tables = []
         for manager in self.single_type_managers:
-            if self.block_pool.use_legacy_cache:
+            if self.block_pool.use_block_based_apc:
                 manager.cache_blocks_on_free(request)
             tables.append(manager.pop_blocks_for_free(request.request_id))
         return self._order_blocks_for_free(tables)
@@ -885,17 +878,16 @@ class KVCacheCoordinator(ABC):
         node = cache.nodes[key] if key is not None else None
         indexed = node.num_tokens if node else 0
         shared = indexed
-        full = self.full_context_groups
-        group = full[0] if full else None
+        first = self.attention_groups[0]
         if (
             indexed < end
-            and group is not None
-            and self.limited_context_groups
-            and not group.manager_cls.retains_longer_hit
+            and self.full_attention_group_id is not None
+            and not first.manager_cls.retains_longer_hit
+            and (cache.has_fixed_window or cache.optional_context_groups)
         ):
             # A longer shared prefix tells prefill where to save state.
             shared = find_shared_prefix(
-                group, self.block_pool, block_hashes, indexed, end, alignment
+                first, self.block_pool, block_hashes, indexed, end, alignment
             )
             boundary = min(shared, limit)
             if boundary > indexed and self.retention_interval is not None:
@@ -1235,24 +1227,23 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         node = cache.nodes[key] if key is not None else None
         start = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)
         hit_lengths = [0] * len(managers)
-        for group in self.full_context_groups:
+        for group in self.attention_groups:
             pool = managers[group.group_ids[0]].block_pool
-            hit = extend_full_context_hit(
-                group, pool, block_hashes, start, end, alignment, blocks
-            )
-            for gid in group.group_ids:
-                hit_lengths[gid] = hit
-        for group in self.limited_context_groups:
-            hit = lookup_limited_context(
-                group,
-                managers[group.group_ids[0]].block_pool,
-                block_hashes,
-                0 if group.manager_cls.can_refill_context else start,
-                end,
-                alignment,
-                num_request_tokens,
-                blocks,
-            )
+            if group.manager_cls.requires_full_context:
+                hit = extend_full_context_hit(
+                    group, pool, block_hashes, start, end, alignment, blocks
+                )
+            else:
+                hit = lookup_limited_context(
+                    group,
+                    pool,
+                    block_hashes,
+                    0 if group.manager_cls.can_refill_context else start,
+                    end,
+                    alignment,
+                    num_request_tokens,
+                    blocks,
+                )
             for gid in group.group_ids:
                 hit_lengths[gid] = hit
         return tuple(blocks), tuple(hit_lengths)

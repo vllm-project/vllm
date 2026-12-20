@@ -129,7 +129,7 @@ class BlockPool:
 
     """
 
-    use_legacy_cache: bool = True
+    use_block_based_apc: bool = True
 
     def __init__(
         self,

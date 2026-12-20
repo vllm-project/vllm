@@ -322,12 +322,10 @@ class SnapshotCache:
             for gid, blocks in enumerate(node.blocks):
                 if gid in self.block_sizes:
                     invalid = invalid or any(b.block_hash is None for b in blocks)
-                    continue
-                # The next request may refill the missing context.
-                for offset in reversed(range(len(blocks))):
-                    if blocks[offset].block_hash is None:
-                        block = blocks.pop(offset)
-                        _owner(block).release_from_snapshot((block,))
+                elif lost := [b for b in blocks if b.block_hash is None]:
+                    # The next request may refill the missing context.
+                    _owner(lost[0]).release_from_snapshot(lost)
+                    node.blocks[gid] = [b for b in blocks if b.block_hash is not None]
             if invalid:
                 self.lru.pop(key, None)
                 self._evict_first.pop(key, None)

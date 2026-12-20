@@ -33,7 +33,7 @@ class SnapshotBlockPool(BlockPool):
     This becomes BlockPool once block-based automatic prefix caching is retired.
     """
 
-    use_legacy_cache = False
+    use_block_based_apc = False
 
     def __init__(
         self, *args, snapshot_cache: SnapshotCache | None = None, **kwargs

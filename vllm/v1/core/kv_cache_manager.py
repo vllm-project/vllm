@@ -471,7 +471,7 @@ class KVCacheManager:
         # The scheduler's local hit limit doesn't bound a connector load.
         # Keep the extra blocks until allocation without extending the local hit.
         if self.retained_hit_group_ids and self.uses_snapshots:
-            for group in self.coordinator.full_context_groups:
+            for group in self.coordinator.attention_groups:
                 if not group.manager_cls.retains_longer_hit:
                     continue
                 manager = self.coordinator.single_type_managers[group.group_ids[0]]
@@ -514,11 +514,10 @@ class KVCacheManager:
 
         """
         coordinator = self.coordinator
-        full_context_groups = coordinator.full_context_groups
         if not (
-            full_context_groups
+            self.kv_cache_config.has_mamba_layers
             and isinstance(coordinator, HybridKVCacheCoordinator)
-            and self.kv_cache_config.has_mamba_layers
+            and coordinator.full_attention_group_id is not None
         ):
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
@@ -529,8 +528,8 @@ class KVCacheManager:
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        num_local = per_group_hits[full_context_groups[0].group_ids[0]]
-        if self.block_pool.use_legacy_cache:
+        num_local = per_group_hits[coordinator.full_attention_group_id]
+        if self.block_pool.use_block_based_apc:
             if any(hit > num_local for hit in per_group_hits):
                 # A lagging group hit deeper than full attention means its
                 # full-attention blocks were evicted; use the reconciled boundary
@@ -543,11 +542,10 @@ class KVCacheManager:
         diverged = False
         for group in coordinator.attention_groups:
             hit = per_group_hits[group.group_ids[0]]
-            if hit == num_local:
-                continue
-            if hit > num_local or not issubclass(group.manager_cls, MambaManager):
+            if hit < num_local and issubclass(group.manager_cls, MambaManager):
+                diverged = True
+            elif hit != num_local:
                 return *self.get_computed_blocks(request, max_cache_hit_length), False
-            diverged = True
         if diverged:
             return self.create_kv_cache_blocks(computed), num_local, 0, True
         return *self.get_computed_blocks(request, max_cache_hit_length), False
