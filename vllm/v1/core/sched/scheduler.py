@@ -105,6 +105,8 @@ logger = init_logger(__name__)
 
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
+    _mamba_dynamic_spec: MambaDynamicSpecController | None = None
+    _defer_mamba_reclaim: bool = False
 
     def __init__(
         self,
