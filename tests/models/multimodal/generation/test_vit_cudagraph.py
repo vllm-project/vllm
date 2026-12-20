@@ -1764,7 +1764,34 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
         for prev, snap in zip(cg_list, saved_first):
             torch.testing.assert_close(prev, snap, rtol=0.0, atol=0.0)
 
-        # Budget-overflow eager fallback (2 images x 5 tiles = 10 tiles > 9).
+        # Stacked 5D tensor batch with do_pad=True trailing zero tiles:
+        # [128, 128] (5 real tiles) + [64, 64] (3 real tiles + 2 zero-padded tiles)
+        # = 10 padded tiles (> budget 9), but only 8 real tiles -> hits graph (128).
+        img_5 = make_tiles(5, 81)
+        img_3_padded = torch.cat(
+            [
+                make_tiles(3, 83),
+                torch.zeros((2, 3, 64, 64), device=device, dtype=dtype),
+            ],
+            dim=0,
+        )
+        padded_batch = {
+            "pixel_values": torch.stack([img_5, img_3_padded], dim=0),
+            "image_sizes": torch.tensor([[128, 128], [64, 64]]),
+        }
+        padded_specs = model.get_encoder_cudagraph_item_specs(padded_batch)
+        assert [s.input_size for s in padded_specs] == [5, 3]
+        assert [s.get_path_output_tokens("default") for s in padded_specs] == [80, 48]
+        eager_padded = model.embed_multimodal(**padded_batch)
+        before = mgr.get_cumulative_stats()
+        cg_padded = mgr.execute(padded_batch)
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] - before["graph_hits"] == 2
+        assert after["graph_misses"] - before["graph_misses"] == 0
+        for actual, ref in zip(cg_padded, eager_padded):
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+        # Budget-overflow eager fallback (2 images x 5 real tiles = 10 tiles > 9).
         overflow_batch = {
             "pixel_values": torch.stack([make_tiles(5, 61), make_tiles(5, 73)], dim=0),
             "image_sizes": torch.tensor([[128, 128], [128, 128]]),
@@ -1777,6 +1804,15 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
         assert after["graph_misses"] - before["graph_misses"] == 2
         for actual, ref in zip(fallback_out, eager_overflow):
             torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+    # Dynamic FP8 encoder attention must disable CUDA graph capture.
+    attn_layer = model.vision_tower.vision_model.encoder.layers[0].self_attn.attn
+    attn_layer._fp8_dynamic_scale = True
+    try:
+        assert model.get_encoder_cudagraph_config().modalities == []
+    finally:
+        attn_layer._fp8_dynamic_scale = False
+    assert model.get_encoder_cudagraph_config().modalities == ["image"]
 
     with gpu_sync_allowed():
         model.multi_modal_projector.linear_1.to("cpu")

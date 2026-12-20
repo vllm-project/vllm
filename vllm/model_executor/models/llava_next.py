@@ -666,21 +666,59 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
         )
 
     @staticmethod
-    def _get_num_tiles_per_image(
+    def _get_pixel_items(
         pixel_values: torch.Tensor | list[torch.Tensor],
-    ) -> list[int]:
+    ) -> list[torch.Tensor]:
         if isinstance(pixel_values, torch.Tensor):
-            return [int(pixel_values.shape[1])] * int(pixel_values.shape[0])
-        return [int(v.shape[0]) for v in pixel_values]
+            return list(pixel_values.unbind(0))
+        return list(pixel_values)
 
-    @staticmethod
+    def _get_image_tile_counts(
+        self,
+        pixel_items: list[torch.Tensor],
+        image_sizes: torch.Tensor | list[torch.Tensor] | None,
+    ) -> list[int]:
+        if image_sizes is None:
+            return [int(item.shape[0]) for item in pixel_items]
+
+        counts: list[int] = []
+        for item, image_size in zip(pixel_items, image_sizes):
+            provided = int(item.shape[0])
+            if provided <= 1:
+                counts.append(provided)
+                continue
+            orig_height, orig_width = [int(v) for v in image_size.tolist()]
+            grid_h, grid_w = get_anyres_image_grid_shape(
+                (orig_height, orig_width),
+                self.config.image_grid_pinpoints,
+                self.config.vision_config.image_size,
+            )
+            count = 1 + grid_h * grid_w
+            if count > provided:
+                raise ValueError(
+                    f"Image needs {count} vision tiles, but only "
+                    f"{provided} were provided."
+                )
+            counts.append(count)
+        return counts
+
     def _stack_pixel_values(
-        pixel_values: torch.Tensor | list[torch.Tensor],
+        self,
+        mm_kwargs: dict[str, Any],
     ) -> torch.Tensor:
-        if isinstance(pixel_values, torch.Tensor):
-            b, num_patches, c, h, w = pixel_values.shape
-            return pixel_values.reshape(b * num_patches, c, h, w)
-        return torch.cat(pixel_values, dim=0)
+        pixel_items = self._get_pixel_items(mm_kwargs["pixel_values"])
+        tile_counts = self._get_image_tile_counts(
+            pixel_items, mm_kwargs.get("image_sizes")
+        )
+        trimmed = [item[:count] for item, count in zip(pixel_items, tile_counts)]
+        if trimmed:
+            return torch.cat(trimmed, dim=0)
+        image_size = self.config.vision_config.image_size
+        return torch.empty(
+            (0, 3, image_size, image_size),
+            device=self.image_newline.device,
+            dtype=self.input_norm.input_dtype or self.image_newline.dtype,
+        )
 
     def _resolve_image_sizes(
         self,
@@ -738,7 +776,13 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
             for module in (self.vision_tower, self.multi_modal_projector)
             for p in module.parameters()
         )
-        if not weights_on_accelerator:
+        # Dynamic FP8 scales mutate state in _record_amax_and_update_scales and
+        # cannot run inside CUDA graphs.
+        has_dynamic_fp8 = any(
+            bool(getattr(module, "_fp8_dynamic_scale", False))
+            for module in self.vision_tower.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
             return EncoderCudaGraphConfig(
                 modalities=[],
                 buffer_keys=[],
@@ -771,10 +815,10 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
         self,
         mm_kwargs: dict[str, Any],
     ) -> list[EncoderItemSpec]:
-        tiles_per_image = self._get_num_tiles_per_image(mm_kwargs["pixel_values"])
-        image_sizes = self._resolve_image_sizes(
-            mm_kwargs.get("image_sizes"), len(tiles_per_image)
-        )
+        pixel_items = self._get_pixel_items(mm_kwargs["pixel_values"])
+        raw_image_sizes = mm_kwargs.get("image_sizes")
+        tiles_per_image = self._get_image_tile_counts(pixel_items, raw_image_sizes)
+        image_sizes = self._resolve_image_sizes(raw_image_sizes, len(tiles_per_image))
         tokens_per_tile = self._tokens_per_tile
         return [
             EncoderItemSpec(
@@ -792,25 +836,21 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
         mm_kwargs: dict[str, Any],
         indices: list[int],
     ) -> dict[str, Any]:
-        pixel_values = mm_kwargs["pixel_values"]
-        if isinstance(pixel_values, torch.Tensor):
-            selected_pv: torch.Tensor | list[torch.Tensor] = (
-                pixel_values[indices] if indices else pixel_values[:0]
-            )
-        else:
-            selected_pv = [pixel_values[i] for i in indices]
+        pixel_items = self._get_pixel_items(mm_kwargs["pixel_values"])
+        raw_image_sizes = mm_kwargs.get("image_sizes")
+        tile_counts = self._get_image_tile_counts(pixel_items, raw_image_sizes)
+        selected_pv = [pixel_items[i][: tile_counts[i]] for i in indices]
 
         selected: dict[str, Any] = {"pixel_values": selected_pv}
         if "image_sizes" in mm_kwargs:
-            image_sizes = mm_kwargs["image_sizes"]
-            if image_sizes is None:
+            if raw_image_sizes is None:
                 selected["image_sizes"] = None
-            elif isinstance(image_sizes, torch.Tensor):
+            elif isinstance(raw_image_sizes, torch.Tensor):
                 selected["image_sizes"] = (
-                    image_sizes[indices] if indices else image_sizes[:0]
+                    raw_image_sizes[indices] if indices else raw_image_sizes[:0]
                 )
             else:
-                selected["image_sizes"] = [image_sizes[i] for i in indices]
+                selected["image_sizes"] = [raw_image_sizes[i] for i in indices]
         return selected
 
     def prepare_encoder_cudagraph_capture_inputs(
@@ -845,7 +885,7 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
         path: str = "default",
     ) -> EncoderCudaGraphReplayBuffers:
         return EncoderCudaGraphReplayBuffers(
-            values={"pixel_values": self._stack_pixel_values(mm_kwargs["pixel_values"])}
+            values={"pixel_values": self._stack_pixel_values(mm_kwargs)}
         )
 
     def encoder_cudagraph_forward(
@@ -860,9 +900,7 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
-        return self._encode_stacked_tiles(
-            self._stack_pixel_values(mm_kwargs["pixel_values"])
-        )
+        return self._encode_stacked_tiles(self._stack_pixel_values(mm_kwargs))
 
     def postprocess_encoder_output(
         self,
@@ -875,10 +913,10 @@ model_executor.models.llava_next.LlavaNextProcessingInfo.get_num_image_tokens].
     ) -> None:
         assert batch_mm_kwargs is not None
         output = outputs["default"]
-        tiles_per_image = self._get_num_tiles_per_image(batch_mm_kwargs["pixel_values"])
-        image_sizes = self._resolve_image_sizes(
-            batch_mm_kwargs.get("image_sizes"), len(tiles_per_image)
-        )
+        pixel_items = self._get_pixel_items(batch_mm_kwargs["pixel_values"])
+        raw_image_sizes = batch_mm_kwargs.get("image_sizes")
+        tiles_per_image = self._get_image_tile_counts(pixel_items, raw_image_sizes)
+        image_sizes = self._resolve_image_sizes(raw_image_sizes, len(tiles_per_image))
 
         tile_offset = 0
         for rank, (orig_idx, num_tiles) in enumerate(zip(indices, tiles_per_image)):
