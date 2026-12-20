@@ -252,10 +252,15 @@ class SimpleCPUOffloadScheduler:
             self._target_free = self._estimate_lazy_target_blocks(
                 kv_cache_config,
                 vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.model_config.max_model_len,
                 self.cp_world_size,
             )
         else:
             self._target_free = 0
+        # GPU blocks with a CPU copy that the last lazy walk covered.
+        self._walked_cpu_held: set[int] = set()
+        # Lazy stores issued by a CPU hit's lookup, sent with the next walk's.
+        self._pending_lazy_stores: list[TransferMeta] = []
         self._store_event_to_blocks: dict[int, TransferMeta] = {}
         self._abandoned_store_event_to_blocks: dict[int, TransferMeta] = {}
         # Eager mode only
@@ -305,9 +310,12 @@ class SimpleCPUOffloadScheduler:
     def _estimate_lazy_target_blocks(
         kv_cache_config: "KVCacheConfig",
         max_num_batched_tokens: int,
+        max_model_len: int,
         cp_world_size: int = 1,
     ) -> int:
-        """GPU blocks to keep available (free/offloaded) per step in lazy mode."""
+        """GPU blocks to keep available (free/offloaded) per step in lazy mode:
+        what one step allocates for its tokens and for loading one max-length
+        request from CPU, doubled as stores stay in flight for a step."""
         WATERMARK_RATIO = 1.0  # Reserve larger space to avoid running out of GPU blocks
         target = 0
         for g in kv_cache_config.kv_cache_groups:
@@ -318,11 +326,12 @@ class SimpleCPUOffloadScheduler:
                 if isinstance(g.manager_config.params, SlidingWindowManager.Params):
                     target += cdiv(max_num_batched_tokens, block_size)
             elif is_mamba_group(g):
-                target += 2
+                target += 2 + 1
             elif isinstance(p := g.manager_config.params, SlidingWindowManager.Params):
-                target += cdiv(p.sliding_window, block_size) + 1
+                target += 2 * (cdiv(p.sliding_window, block_size) + 1)
             else:
                 target += cdiv(max_num_batched_tokens, block_size)
+                target += cdiv(max_model_len, block_size)
         return int(target * (1 + WATERMARK_RATIO))
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
@@ -345,9 +354,9 @@ class SimpleCPUOffloadScheduler:
         if request.skip_reading_external_kv:
             return 0, False
 
-        if num_computed_tokens and not self._lazy_mode:
-            # Refreshed at admission: a request waiting for blocks repeats
-            # this lookup every step.
+        if num_computed_tokens:
+            # Requeued at admission: a request waiting for blocks repeats this
+            # lookup every step.
             self._pending_local_hits[request.request_id] = num_computed_tokens
 
         if num_computed_tokens % self.block_size != 0:
@@ -401,6 +410,19 @@ class SimpleCPUOffloadScheduler:
                 blk for grp in cpu_hit_blocks for blk in grp if not blk.is_null
             ]
             self.cpu_block_pool.touch(pin_blocks)
+            gpu_pool = self._gpu_block_pool
+            if (
+                self._lazy_mode
+                and gpu_pool is not None
+                and gpu_pool.get_num_free_blocks() >= len(pin_blocks)
+            ):
+                # The load takes all its blocks at once: start storing what it
+                # and the next steps may evict now, not at the end of the step.
+                gpu_ids, cpu_ids = self._offload_eviction_end(
+                    len(pin_blocks) + self._target_free
+                )
+                if gpu_ids:
+                    self._pending_lazy_stores.append(TransferMeta(gpu_ids, cpu_ids))
             self._pending_cpu_hits[request.request_id] = (
                 cpu_hit_blocks,
                 hit_length,
@@ -433,8 +455,12 @@ class SimpleCPUOffloadScheduler:
 
         if num_local_tokens := self._pending_local_hits.pop(req_id, None):
             # Eager CPU is inclusive: a GPU prefix hit also uses the CPU copy,
-            # but eager stores skip it, so move it to the MRU end here.
-            self._requeue_cpu_prefix(request, num_local_tokens)
+            # but eager stores skip it, so move it to the MRU end here. The lazy
+            # walk stores the prefix again before the GPU evicts it, so while
+            # the GPU holds it, its CPU copy is evicted first.
+            self._requeue_cpu_prefix(
+                request, num_local_tokens, evict_first=self._lazy_mode
+            )
 
         # Pop the CPU hit cached by get_num_new_matched_tokens(). The
         # found blocks were pinned there to survive LRU eviction in the window
@@ -616,45 +642,54 @@ class SimpleCPUOffloadScheduler:
         list[str],
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
-        """Offload cached GPU blocks near eviction.
+        """Offload cached GPU blocks near eviction."""
+        if self._gpu_block_pool is None or self._target_free <= 0:
+            return [], [], [], None
+        gpu_ids, cpu_ids = self._offload_eviction_end(self._target_free)
+        for transfer in self._pending_lazy_stores:
+            gpu_ids += transfer.gpu_block_ids
+            cpu_ids += transfer.cpu_block_ids
+        self._pending_lazy_stores.clear()
+        return gpu_ids, cpu_ids, [], None
 
-        Walks the GPU free queue from its head, counting blocks that are
-        free-or-offloaded (safe for the allocator to evict). Stops when
-        target_free blocks are covered or CPU capacity is reached.
+    def _offload_eviction_end(self, num_blocks: int) -> tuple[list[int], list[int]]:
+        """Walk the first `num_blocks` blocks of the GPU free queue, storing
+        cached blocks that have no CPU copy, until CPU capacity is reached.
         """
         gpu_pool = self._gpu_block_pool
-        if gpu_pool is None or self._target_free <= 0:
-            return [], [], [], None
-
-        free_queue = gpu_pool.free_block_queue
+        assert gpu_pool is not None
         cpu_pool = self.cpu_block_pool
+        cpu_map = cpu_pool.cached_block_hash_to_block
         num_cpu_free = cpu_pool.get_num_free_blocks()
 
         gpu_ids: list[int] = []
-
+        cpu_held: set[int] = set()
+        new_cpu_held: list[KVCacheBlock] = []
+        free_queue = gpu_pool.free_block_queue
         for covered, node in enumerate(free_queue.iter_blocks_after(None)):
-            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
-                break
-
-            bhash = node.block_hash
-
             if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
+                covered >= num_blocks
+                or len(gpu_ids) + len(new_cpu_held) >= num_cpu_free
             ):
+                break
+            if node.block_hash is None or node.is_null:
+                continue
+            if (cpu_block := cpu_map.get_one_block(node.block_hash)) is None:
                 gpu_ids.append(node.block_id)
+            else:
+                cpu_held.add(node.block_id)
+                if node.block_id not in self._walked_cpu_held:
+                    new_cpu_held.append(cpu_block)
+        self._walked_cpu_held = cpu_held
 
-        # Batch-allocate CPU blocks.
-        if gpu_ids:
-            cpu_blocks = cpu_pool.get_new_blocks(len(gpu_ids))
-            cpu_ids = [blk.block_id for blk in cpu_blocks]
-            # Touch GPU blocks to prevent eviction during async copy.
-            gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
-        else:
-            cpu_ids = []
-
-        return gpu_ids, cpu_ids, [], None
+        # The CPU copies become the only ones once the GPU evicts these blocks:
+        # keep them out of this allocation, then make them most recent.
+        cpu_pool.touch(new_cpu_held)
+        cpu_ids = [blk.block_id for blk in cpu_pool.get_new_blocks(len(gpu_ids))]
+        cpu_pool.free_blocks(new_cpu_held)
+        # Touch GPU blocks to prevent eviction during async copy.
+        gpu_pool.touch([gpu_pool.blocks[bid] for bid in gpu_ids])
+        return gpu_ids, cpu_ids
 
     def _prepare_eager_store_specs(
         self, scheduler_output: SchedulerOutput
@@ -1227,6 +1262,7 @@ class SimpleCPUOffloadScheduler:
         """Return True if a store transfer is queued or in flight."""
         return bool(
             self._pending_finished_stores
+            or self._pending_lazy_stores
             or self._store_event_to_blocks
             or self._abandoned_store_event_to_blocks
         )
@@ -1421,10 +1457,15 @@ class SimpleCPUOffloadScheduler:
 
         if state.transfer_meta is not None:
             # Free CPU touch refs, tail first
-            self.cpu_block_pool.free_blocks(
+            cpu_blocks = [
                 self.cpu_block_pool.blocks[bid]
                 for bid in reversed(state.transfer_meta.cpu_block_ids)
-            )
+            ]
+            self.cpu_block_pool.free_blocks(cpu_blocks)
+            if self._lazy_mode and state.load_event is not None and not state.finished:
+                # The GPU now holds these blocks and the walk stores them again
+                # before evicting them, so their CPU copies are evicted first.
+                self.cpu_block_pool.deprioritize_blocks(cpu_blocks)
             # Free GPU touch refs
             assert self._gpu_block_pool is not None
             self._gpu_block_pool.free_blocks(
@@ -1437,9 +1478,13 @@ class SimpleCPUOffloadScheduler:
         return len(state.transfer_meta.gpu_block_ids)
 
     def _requeue_cpu_prefix(
-        self, request: "Request", max_length: int | None = None
+        self,
+        request: "Request",
+        max_length: int | None = None,
+        evict_first: bool = False,
     ) -> None:
-        """Requeue the CPU prefix a lookup of `request` would hit as most recent.
+        """Requeue the CPU prefix a lookup of `request` would hit as most recent,
+        or with `evict_first` as the first to evict.
 
         Stores land in prefix order and an admission-time requeue ages while
         the request runs, but a lookup stops at the first missing block. Requeue
@@ -1452,6 +1497,9 @@ class SimpleCPUOffloadScheduler:
             request.block_hashes, max_length
         )
         blocks = [blk for grp in hit for blk in grp if not blk.is_null]
+        if evict_first:
+            self.cpu_block_pool.deprioritize_blocks(reversed(blocks))
+            return
         self.cpu_block_pool.touch(blocks)
         self.cpu_block_pool.free_blocks(reversed(blocks))
 
@@ -1494,9 +1542,14 @@ class SimpleCPUOffloadScheduler:
         self._pending_local_hits.clear()
 
         self._abandoned_store_event_to_blocks.update(self._store_event_to_blocks)
-        for transfer in self._pending_finished_stores.values():
+        for transfer in (
+            *self._pending_finished_stores.values(),
+            *self._pending_lazy_stores,
+        ):
             self._release_transfer_refs(transfer)
         self._pending_finished_stores.clear()
+        self._pending_lazy_stores.clear()
+        self._walked_cpu_held.clear()
 
         self._store_event_to_blocks.clear()
         self._in_flight_store_gpu_blocks.clear()

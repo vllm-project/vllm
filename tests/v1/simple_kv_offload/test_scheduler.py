@@ -1399,7 +1399,7 @@ def test_lazy_walk_covers_bounded_replay_swa_groups() -> None:
 # ---------------------------------------------------------------------------
 def test_lazy_store_returns_blocks_to_eviction_end() -> None:
     """Lazy: the allocator evicts offloaded blocks before newer cached ones."""
-    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    fix = make_scheduler(num_cpu_blocks=1024, num_gpu_blocks=1024, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
     target = sched._target_free
@@ -1424,7 +1424,7 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
 def test_lazy_store_preserves_leading_uncached_blocks() -> None:
     """Lazy: offloaded cached blocks sit behind uncached empty blocks and before
     newer cached blocks."""
-    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    fix = make_scheduler(num_cpu_blocks=1024, num_gpu_blocks=1024, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
     target = sched._target_free
@@ -1456,7 +1456,7 @@ def test_lazy_store_preserves_leading_uncached_blocks() -> None:
 # ---------------------------------------------------------------------------
 def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     """Lazy: blocks past target_free from the queue head are not offloaded yet."""
-    fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
+    fix = make_scheduler(num_cpu_blocks=1024, num_gpu_blocks=1024, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
     target = sched._target_free
@@ -1472,6 +1472,68 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
         meta = sched.build_connector_meta(make_scheduler_output({}))
         assert not meta.store_gpu_blocks
     gpu_pool.free_blocks(fillers)
+
+
+# ---------------------------------------------------------------------------
+# Test 2g: Lazy CPU loads stay recoverable
+# ---------------------------------------------------------------------------
+def test_lazy_lookup_offloads_what_the_load_allocation_evicts() -> None:
+    """Lazy: a CPU hit allocates all of its blocks at once, past the walk
+    window, so the lookup first offloads the cached blocks it may evict."""
+    fix = make_scheduler(num_cpu_blocks=1024, num_gpu_blocks=1024, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    num_blocks = sched._target_free + 2
+    req = make_request(num_blocks=num_blocks)
+    cpu_pool = sched.cpu_block_pool
+    cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, req, num_blocks))
+    # Only cached blocks without a CPU copy are free on the GPU.
+    blocks = _allocate_gpu_blocks(gpu_pool, make_request(num_blocks), num_blocks)
+    _flush_old_blocks_to_lru_head(gpu_pool, gpu_pool.get_num_free_blocks())
+    gpu_pool.free_blocks(blocks)
+
+    hit, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    assert hit == num_blocks * BLOCK_SIZE
+    assert all(b.ref_cnt == 1 for b in blocks), "not stored before allocation"
+
+
+def test_lazy_walk_keeps_cpu_copy_of_block_near_eviction() -> None:
+    """Lazy: storing a block must not evict the CPU copy of a block the GPU
+    is about to evict, or neither tier keeps it."""
+    fix = make_scheduler(num_cpu_blocks=3, num_gpu_blocks=16, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+    held, new = make_request(num_blocks=1), make_request(num_blocks=1)
+    # The CPU is full and `held`'s copy is its LRU block.
+    for req in (held, make_request(num_blocks=1)):
+        cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, req, 1))
+    blocks = [_allocate_gpu_blocks(gpu_pool, r, 1)[0] for r in (held, new)]
+    _flush_old_blocks_to_lru_head(gpu_pool, gpu_pool.get_num_free_blocks())
+    gpu_pool.free_blocks(blocks)
+
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert meta.store_gpu_blocks == [blocks[1].block_id]
+    assert cpu_pool.cached_block_hash_to_block.get_one_block(blocks[0].block_hash)
+
+
+def test_lazy_load_evicts_cpu_copy_first() -> None:
+    """Lazy: once loaded, the GPU holds the blocks, so their CPU copies are
+    evicted first, suffix first to keep the CPU prefix whole."""
+    fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+    # Fill all 4 usable CPU blocks; req's copy is the most recent one.
+    req = make_request(num_blocks=2)
+    for r in (make_request(num_blocks=2), req):
+        cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, r, 2))
+
+    hit, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
+    gpu_blocks = KVCacheBlocks(blocks=(gpu_pool.get_new_blocks(2),))
+    sched.update_state_after_alloc(req, gpu_blocks, hit)
+    meta = sched.build_connector_meta(make_scheduler_output({}))
+    simulate_load_completion(sched, {req.request_id})
+    # One at a time: get_new_blocks returns its blocks sorted by id.
+    evicted = [cpu_pool.get_new_blocks(1)[0].block_id for _ in range(2)]
+    assert evicted == meta.load_cpu_blocks[::-1]
 
 
 # ---------------------------------------------------------------------------
@@ -1701,6 +1763,39 @@ def test_gpu_prefix_hit_refreshes_cpu_lru() -> None:
     assert cpu_cached(req_a) == [True, True]
     assert cpu_cached(req_b) == [False, False]
     assert cpu_cached(req_c) == [True, True]
+
+
+def test_lazy_gpu_prefix_hit_evicts_cpu_copy_first() -> None:
+    """Lazy mode: while the GPU holds a prefix hit, its CPU copy is evicted
+    first, even when it is the most recent one."""
+    fix = make_scheduler(num_cpu_blocks=5, num_gpu_blocks=16, lazy=True)
+    sched = fix.scheduler
+    cpu_pool = sched.cpu_block_pool
+
+    # Fill all 4 usable CPU blocks: req_a is LRU, req_b is MRU.
+    req_a = make_request(num_blocks=2)
+    req_b = make_request(num_blocks=2)
+    for req in (req_a, req_b):
+        cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, req, 2))
+
+    # req_b's prefix is reused and hits entirely on GPU.
+    req_b2 = _same_prompt(req_b, "req-b2")
+    assert sched.get_num_new_matched_tokens(req_b2, 2 * BLOCK_SIZE) == (0, False)
+    sched.update_state_after_alloc(
+        req_b2, KVCacheBlocks(blocks=([],)), num_external_tokens=0
+    )
+
+    cpu_pool.get_new_blocks(2)
+    cache_map = cpu_pool.cached_block_hash_to_block
+
+    def cpu_cached(req: Request) -> list[bool]:
+        return [
+            cache_map.get_one_block(make_block_hash_with_group_id(h, 0)) is not None
+            for h in req.block_hashes[:2]
+        ]
+
+    assert cpu_cached(req_a) == [True, True]
+    assert cpu_cached(req_b) == [False, False]
 
 
 # ---------------------------------------------------------------------------
@@ -2945,12 +3040,13 @@ def test_cp_lazy_target_blocks_scaling(cp_world_size: int) -> None:
     because each virtual block covers more tokens."""
     kv_cache_config = _make_kv_cache_config(num_blocks=16)
     max_batched = 64
+    max_len = 1024
 
     target_base = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
-        kv_cache_config, max_batched, cp_world_size=1
+        kv_cache_config, max_batched, max_len, cp_world_size=1
     )
     target_cp = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
-        kv_cache_config, max_batched, cp_world_size=cp_world_size
+        kv_cache_config, max_batched, max_len, cp_world_size=cp_world_size
     )
 
     if cp_world_size == 1:
@@ -4036,11 +4132,12 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
         kv_cache_groups=with_ring.kv_cache_groups[:1],
     )
     max_batched = 64
+    max_len = 1024
     target_with = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
-        with_ring, max_batched
+        with_ring, max_batched, max_len
     )
     target_without = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks(
-        without_ring, max_batched
+        without_ring, max_batched, max_len
     )
     assert target_with == target_without
 
