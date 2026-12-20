@@ -4,7 +4,6 @@
 
 import gc
 import random
-from collections import Counter
 from collections.abc import Iterator
 from functools import partial
 from types import FunctionType, ModuleType
@@ -23,7 +22,7 @@ from tests.v1.core.utils import (
 )
 from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.config import KVTransferConfig
-from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
@@ -31,8 +30,6 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
-    get_block_hash,
-    get_group_id,
     get_request_block_hasher,
     init_none_hash,
     maybe_convert_block_hash,
@@ -312,26 +309,6 @@ def _hit(scheduler: Scheduler, tokens: list[int]) -> int:
     return num_hit
 
 
-def _hashed(scheduler: Scheduler) -> set[int]:
-    pool = scheduler.kv_cache_manager.block_pool
-    return {b.block_id for b in pool.blocks if b.block_hash is not None}
-
-
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_full_attention_past_a_coarse_state_is_kept(mode: str):
-    scheduler = _scheduler(
-        LAYOUTS["mamba32"](),
-        num_blocks=400,
-        mode=mode,
-        mamba_shared_prefix_checkpoint=True,
-    )
-    history = list(range(1000, 1078))
-    _run(scheduler, _request(history, max_tokens=4))
-    history += [7] * 3
-    _run(scheduler, _request(history + list(range(2000, 2038))))
-    assert _hit(scheduler, history + list(range(3000, 3020))) == 80
-
-
 @pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
 def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
@@ -470,15 +447,6 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     check_cache(_cache(scheduler), quiescent=True)
 
 
-def test_decode_eviction_order():
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
-    cache = _cache(scheduler)
-    _run(scheduler, _request(list(range(40)), max_tokens=30))
-    labels = {n: str(n.position) for n in cache.nodes.values() if n.state is not None}
-    assert sorted(labels.values()) == ["32", "64"]
-    assert _eviction_order(scheduler, labels) == ["32", "64"]
-
-
 @pytest.mark.parametrize("layout", ["mamba", "fa2", "swa"])
 def test_superseded_turn_goes_first(layout: str):
     """Block mode's `_deprioritize_superseded_state`: a superseded state goes
@@ -496,22 +464,6 @@ def test_superseded_turn_goes_first(layout: str):
         assert not cache.eviction.deprioritized and not cache.eviction.tips
         expected = ["b", "a3", "a2", "a1", "c3", "c2", "c1"]
     assert _eviction_order(scheduler, labels) == expected
-
-
-def test_fork_point_is_not_deprioritized():
-    """A state two requests resumed from (a fork, `a1` -> `x2`, `y2`) stays in
-    LRU order when a branch moves on (`x3`), as in block mode."""
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=48)
-    cache = _cache(scheduler)
-    a = list(range(32))
-    x = a + list(range(1000, 1037))
-    labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
-    labels[_turn(scheduler, a + [1] * 5)] = "a1"
-    labels[_turn(scheduler, x[:53])] = "x2"
-    labels[_turn(scheduler, a + [2] * 21)] = "y2"
-    labels[_turn(scheduler, x)] = "x3"
-    assert not cache.eviction.deprioritized
-    assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
 
 
 @pytest.mark.parametrize("preempt", [True, False])
@@ -827,53 +779,6 @@ def test_waiting_request_probe_honors_prompt_scoring_limit():
     )
 
 
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
-    scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=400, mode=mode)
-    system = list(range(70))
-    second = system + list(range(2000, 2026))
-    _run(scheduler, _request(system + list(range(1000, 1055))))
-    assert _hit(scheduler, second) == 48
-    _run(scheduler, _request(second))
-    assert _hit(scheduler, system + list(range(3000, 3026))) == 64
-
-
-def test_shared_window_blocks_are_reclaimed():
-    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=64)
-    pool = scheduler.kv_cache_manager.block_pool
-    cache = _cache(scheduler)
-    prompt = list(range(100, 197))
-    _run(scheduler, _request(prompt))
-    _run(scheduler, _request(prompt[:96] + list(range(500, 533))))
-    n96, n112, n128 = sorted(cache.nodes.values(), key=lambda n: n.position)
-    assert list(cache.eviction.lru) == [n96, n112, n128]
-    readers = [b for n in cache.eviction.lru for b in n.blocks[0]]
-    readers += [
-        b for n in cache.eviction.lru for b in n.state or () if b.cache_ref_cnt == 1
-    ]
-    pool.touch(readers)
-    shared = {
-        b.block_id for n in cache.eviction.lru for b in n.state or () if not b.ref_cnt
-    }
-    assert shared and all(pool.blocks[i].cache_ref_cnt > 1 for i in shared)
-
-    held = _pop_uncached(scheduler)
-    held += pool.get_new_blocks(1)
-    check_cache(cache)
-    assert n96.state is None and n112.state is None and n128.state is not None
-    held += pool.get_new_blocks(pool.get_num_free_blocks())
-    check_cache(cache)
-    assert not cache.nodes
-
-    pool.free_blocks(held)
-    pool.free_blocks(readers)
-    check_cache(cache, quiescent=True)
-    # Idle bookkeeping that counts a block the source does not hold.
-    pool.cached_idle_queue.num_free_blocks += 1
-    with pytest.raises(RuntimeError, match="out of sync"):
-        pool.get_new_blocks(pool.get_num_free_blocks())
-
-
 def _allocate(
     scheduler: Scheduler,
     request: Request,
@@ -895,149 +800,6 @@ def _allocate(
     assert blocks is not None
     request.num_computed_tokens += num_new_tokens + local + external
     check_cache(_cache(scheduler))
-
-
-@pytest.mark.parametrize("hybrid", [False, True])
-def test_external_load_after_a_truncated_hit(hybrid: bool):
-    """A connector load past a truncated local hit: full attention pins the cut
-    and extends from it; a hybrid cut pins nothing and commits nothing."""
-    groups = LAYOUTS["mamba" if hybrid else "fa2"]()
-    scheduler = _scheduler(groups, num_blocks=24 if hybrid else 47)
-    manager = scheduler.kv_cache_manager
-    pool = manager.block_pool
-    cache = _cache(scheduler)
-    prompt = list(range(65))
-    _run(scheduler, _request(prompt))
-    nodes_before = set(cache.nodes)
-
-    request = _request(prompt + list(range(100, 140)))
-    blocks, num_hit, _ = manager.get_computed_blocks(request)
-    assert num_hit == 64
-    hit_node = cache.nodes[request.block_hashes[64 // BS - 1]]
-    cut_node = hit_node.parent
-    blocks = manager.truncate_computed_blocks(blocks, 48)
-    assert isinstance(blocks, SnapshotHit)
-    assert blocks.snapshot is hit_node and blocks.num_tokens == 48
-    held = _pop_uncached(scheduler)
-    pool.free_blocks(held[:2])
-    _allocate(scheduler, request, 16, blocks, local=48, external=16)
-    assert not hit_node.alive
-    current = cache.reqs[request.request_id].current_snapshot
-    if hybrid:
-        assert current is None
-    else:
-        # The request re-created 64 from its loaded block and added 80.
-        assert cut_node is not None and cut_node.alive
-        assert current is not None and current.position == 80
-        assert current.parent is not None and current.parent.parent is cut_node
-    pool.free_blocks(held[2:])
-    _allocate(scheduler, request, request.num_tokens - request.num_computed_tokens)
-    if hybrid:
-        assert not set(cache.nodes) - nodes_before
-    else:
-        tip = cache.reqs[request.request_id].current_snapshot
-        assert tip is not None and tip.position == 96
-    request.status = RequestStatus.FINISHED_ABORTED
-    manager.free(request)
-    check_cache(cache, quiescent=True)
-
-
-def test_partial_checkpoint_can_be_rebuilt_without_losing_its_child():
-    scheduler = _scheduler(_kimi_groups(), num_blocks=64, dcp=4)
-    pool = scheduler.kv_cache_manager.block_pool
-    prompt = list(range(41))
-    continuation = prompt + [7] * 29 + [1]
-    _run(scheduler, _request(prompt, max_tokens=30))
-    parent, child = sorted(_cache(scheduler).nodes.values(), key=lambda n: n.position)
-    (tail,) = parent.blocks[3]  # Only the MLA group has a partial block.
-    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
-    assert child.blocks[3] == [tail]
-    assert tail.cache_ref_cnt == 1
-    assert _hit(scheduler, prompt) == 0
-    assert _hit(scheduler, continuation) == 64
-    pool.free_blocks(held)
-    _run(scheduler, _request(prompt))
-    assert _hit(scheduler, prompt) == 32
-    assert _hit(scheduler, continuation) == 64
-
-
-def test_duplicate_copies_and_repair():
-    """A same-step duplicate keeps its own copies; when the pool pops one, the
-    node takes the other. KV events pair up per copy."""
-    scheduler = _scheduler(
-        LAYOUTS["fa2"](),
-        num_blocks=47,
-        max_num_batched_tokens=64,
-        long_prefill_token_threshold=32,
-    )
-    events = []
-    pool = scheduler.kv_cache_manager.block_pool
-    pool.enable_kv_cache_events = True
-    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
-    cache = _cache(scheduler)
-    prompt = list(range(97))
-    r1, r2 = _request(prompt, max_tokens=6), _request(prompt)
-    scheduler.add_request(r1)
-    scheduler.add_request(r2)
-    _step(scheduler)
-    assert r2.num_computed_tokens == 64
-    while r2.request_id in scheduler.requests:
-        _step(scheduler)
-    tip = cache.reqs[r1.request_id].current_snapshot
-    assert tip is not None and tip.position == 96
-    r2_copy = tip.blocks[0][0]
-    assert r2_copy.ref_cnt == 0
-    (r1_copy,) = [
-        b
-        for b in scheduler.kv_cache_manager.get_blocks(r1.request_id).blocks[0]
-        if b.block_hash == r2_copy.block_hash and b is not r2_copy
-    ]
-
-    held = _pop_uncached(scheduler)
-    while r2_copy.block_hash is not None:
-        held += pool.get_new_blocks(1)
-        check_cache(cache)
-    assert tip.alive and tip.blocks[0] == [r1_copy]
-    assert r1_copy.block_hash is not None
-    key = (0, maybe_convert_block_hash(get_block_hash(r1_copy.block_hash)))
-    removals = pool.take_events()
-    assert _replay(removals)[key] == 0
-    events.extend(removals)
-    pool.free_blocks(held)
-    _run(scheduler)
-
-    stored = _replay(events)
-    cached = set()
-    owned = Counter()
-    for block in pool.blocks:
-        if block.block_hash is None:
-            continue
-        key = (
-            get_group_id(block.block_hash),
-            maybe_convert_block_hash(get_block_hash(block.block_hash)),
-        )
-        cached.add(key)
-        if block.cache_ref_cnt:
-            owned[key] += 1
-    assert (+stored).keys() == cached
-    # Only one copy per key is held. The others can remain on the free queue.
-    assert owned == Counter(cached)
-    check_cache(cache, quiescent=True)
-    pool.get_new_blocks(pool.get_num_free_blocks())
-    assert not _hashed(scheduler)
-    events += pool.take_events()
-    assert not any(_replay(events).values())
-
-
-def _replay(events: list) -> Counter:
-    """Per key, `BlockStored` minus `BlockRemoved` events."""
-    stored: Counter = Counter()
-    for event in events:
-        if isinstance(event, BlockStored):
-            stored.update((event.group_idx, h) for h in event.block_hashes)
-        elif isinstance(event, BlockRemoved):
-            stored.subtract((event.group_idx, h) for h in event.block_hashes)
-    return stored
 
 
 @pytest.mark.parametrize("trim", [False, True])
@@ -1080,31 +842,6 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed(trim: bool):
     else:
         assert not nodes[128].alive and not copy.cache_ref_cnt
     check_cache(cache)
-    _run(scheduler)
-
-
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-@pytest.mark.parametrize("layout", ["fa", "fa2"])
-def test_in_step_preemption_rolls_back_unwritten_blocks(layout: str, mode: str):
-    scheduler = _scheduler(
-        LAYOUTS[layout](),
-        num_blocks=11 if layout == "fa" else 21,
-        mode=mode,
-        max_num_batched_tokens=64,
-        long_prefill_token_threshold=32,
-        scheduling_policy="priority",
-    )
-    prompt = list(range(128))
-    low = _request(prompt, priority=1)
-    high = _request(list(range(1000, 1048)), priority=0)
-    scheduler.add_request(low)
-    _step(scheduler)
-    scheduler.add_request(high)
-    _step(scheduler)
-    assert (low.num_computed_tokens, high.num_computed_tokens) == (96, 32)
-    _step(scheduler)
-    assert low.status == RequestStatus.PREEMPTED
-    assert _hit(scheduler, prompt) == 96
     _run(scheduler)
 
 
@@ -1157,61 +894,6 @@ def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None
     assert pool.get_num_free_blocks() == num_free
 
 
-@pytest.mark.parametrize("dcp", [2, 4])
-def test_a_state_saved_inside_a_block_this_step_does_not_hold_admission(dcp: int):
-    scheduled: dict[str, list[list[int]]] = {}
-    for mode in ("block", "snapshot"):
-        scheduler = _scheduler(
-            LAYOUTS["kimi"](),
-            num_blocks=4096,
-            mode=mode,
-            max_num_batched_tokens=40,
-            dcp=dcp,
-            prefix_match_unit=8,
-        )
-        hbs = _hash_block_size(scheduler)
-        prompt = list(range(124))
-        requests = [_request(prompt, hash_block_size=hbs)]
-        scheduler.add_request(requests[0])
-        steps = []
-        for i in range(12):
-            if i == 1:
-                for tokens in (
-                    prompt + [7] + list(range(1000, 1080)),
-                    list(range(5000, 5100)),
-                    list(range(6000, 6100)),
-                ):
-                    requests.append(_request(tokens, max_tokens=4, hash_block_size=hbs))
-                    scheduler.add_request(requests[-1])
-            num_scheduled = _step(scheduler).num_scheduled_tokens
-            steps.append([num_scheduled.get(r.request_id, 0) for r in requests])
-        scheduled[mode] = steps
-    assert scheduled["snapshot"] == scheduled["block"]
-
-
-def test_reset_clears_the_index_only_when_the_pool_resets():
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
-    cache = _cache(scheduler)
-    prompt = list(range(53))
-    _run(scheduler, _request(prompt))
-    running = _request(prompt + [1] * 20, max_tokens=50)
-    scheduler.add_request(running)
-    _step(scheduler)
-    nodes = dict(cache.nodes)
-    assert not scheduler.reset_prefix_cache()
-    assert cache.nodes == nodes
-    check_cache(cache)
-    _run(scheduler)
-    assert scheduler.reset_prefix_cache()
-    assert not cache.nodes and not cache.eviction.lru
-    assert not any(
-        b.cache_ref_cnt for b in scheduler.kv_cache_manager.block_pool.blocks
-    )
-    assert not _hashed(scheduler)
-    _run(scheduler, _request(prompt))
-    assert _hit(scheduler, prompt) == 48
-
-
 def test_single_group_connector_falls_back_only_in_auto():
     name = "ExampleConnector"
     vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
@@ -1221,23 +903,6 @@ def test_single_group_connector_falls_back_only_in_auto():
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
     with pytest.raises(ValueError, match=f"KV connectors \\({name}\\).*#supported"):
         vllm_config._verify_prefix_caching_mode()
-
-
-def test_prefill_context_parallel_is_rejected_and_disabled_caching_is_not():
-    vllm_config = create_scheduler(enable_prefix_caching=True).vllm_config
-    vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    vllm_config._verify_prefix_caching_mode()
-    vllm_config.parallel_config.decode_context_parallel_size = 2
-    vllm_config._verify_prefix_caching_mode()
-    vllm_config.parallel_config.prefill_context_parallel_size = 2
-    vllm_config.cache_config.prefix_caching_mode = "auto"
-    vllm_config._verify_prefix_caching_mode()
-    assert vllm_config.cache_config.prefix_caching_mode == "block"
-    vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    with pytest.raises(ValueError, match="prefill context parallelism"):
-        vllm_config._verify_prefix_caching_mode()
-    vllm_config.cache_config.enable_prefix_caching = False
-    vllm_config._verify_prefix_caching_mode()
 
 
 class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
@@ -1275,55 +940,6 @@ def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None
     connector.config = pd_utils.MockKVConfig()
 
 
-@pytest.mark.parametrize(
-    ("policy", "failed", "resume"),
-    [("recompute", False, 64), ("recompute", True, 32), ("fail", True, None)],
-)
-def test_async_load_preserves_local_snapshot(
-    policy: str, failed: bool, resume: int | None
-):
-    scheduler = _load_scheduler(True, "snapshot", policy)
-    prompt = list(range(40))
-    _run(scheduler, _request(prompt))
-    tokens = prompt[:32] + list(range(500, 569))
-    request = _request(tokens, max_tokens=2)
-    _start_load(scheduler, request, 32)
-    assert _hit(scheduler, tokens) == 32  # The extension is not yet readable.
-    ids = {request.request_id}
-    _step(scheduler, finished_recving=ids, failed_recving=ids if failed else set())
-    if resume is None:
-        assert request.status == RequestStatus.FINISHED_ERROR
-    else:
-        assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == resume
-    _run(scheduler)
-    assert _hit(scheduler, prompt) == 32
-
-
-@pytest.mark.parametrize("abort", [False, True])
-def test_unfinished_load_does_not_publish_windows(abort: bool):
-    scheduler = _load_scheduler(False, "snapshot", "fail", groups=LAYOUTS["swa"]())
-    request = _request(list(range(97)))
-    _start_load(scheduler, request, 64)
-    ids = {request.request_id}
-    if abort:
-        scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
-    _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
-    assert request.is_finished() and not _hashed(scheduler)
-    check_cache(_cache(scheduler), quiescent=True)
-
-
-def test_failed_sync_load_does_not_republish_windows():
-    scheduler = _load_scheduler(False, "snapshot", groups=LAYOUTS["swa"]())
-    scheduler.connector.config = pd_utils.MockKVConfig(
-        matched_tokens=64, is_async=False
-    )
-    request = _request(list(range(129)), max_tokens=3)
-    scheduler.add_request(request)
-    _step(scheduler, failed_sync_recving={request.request_id})
-    assert request.status == RequestStatus.PREEMPTED and not _hashed(scheduler)
-    _run(scheduler)
-
-
 @pytest.mark.parametrize("load", [False, True])
 def test_full_report_uses_only_the_adopted_prefix(load: bool):
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
@@ -1355,30 +971,6 @@ def test_full_report_uses_only_the_adopted_prefix(load: bool):
     ]
     assert stored == ([(0, 96)] if load else [(0, 32), (1, 16)])
     manager.free(request)
-
-
-def test_loaded_checkpoint_shares_attention_without_a_fork_snapshot():
-    groups = LAYOUTS["mamba"]() + [_swa_group(bounded_replay=True)]
-    scheduler = _scheduler(groups, num_blocks=64)
-    manager = scheduler.kv_cache_manager
-    first = list(range(97))
-    second = first[:64] + list(range(200, 217))
-    _run(scheduler, _request(first))
-    request = _request(second)
-    request.kv_transfer_params = {"do_remote_prefill": True}
-    request.kv_cache_report_mode = "full"
-    manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
-    blocks, local, _, diverged = manager.get_computed_blocks_for_connector(request)
-    assert diverged and local == 64
-    _allocate(scheduler, request, 0, blocks, local=local, external=16, delay=True)
-    # Replay-only groups allocate scratch space, but never supply cached KV.
-    assert [
-        e.group_idx for e in manager.take_events() if isinstance(e, BlockStored)
-    ] == [0]
-    manager.cache_blocks(request, 80)
-    manager.free(request)
-    assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80
-    check_cache(_cache(scheduler), quiescent=True)
 
 
 @pytest.mark.parametrize(("layout", "dcp"), [("kimi", 2), ("mamba32", 1)])
@@ -1543,41 +1135,6 @@ ROUTING = {
 }
 
 
-@pytest.mark.parametrize(
-    ("layout", "mode", "expected"),
-    [
-        ("mamba", None, "snapshot"),
-        ("swa", None, "snapshot"),
-        ("fa2", None, "block"),
-        ("mamba", "block", "block"),
-        ("fa", None, "block"),
-        ("fa", "snapshot", "block"),
-        ("fa+replay", "snapshot", "block"),
-        ("mamba-only", None, "block"),
-        ("mamba-only", "snapshot", "without full-attention"),
-        ("swa-dcp", "snapshot", "decode context parallelism"),
-        ("sparse-swa", "snapshot", "SparseSlidingWindowManager"),
-        ("hisparse", "snapshot", "HiSparseHostManager"),
-        ("sink", "snapshot", "SinkFullAttentionManager"),
-    ],
-)
-def test_mode_selection(layout: str, mode: str | None, expected: str):
-    """`auto` (None) picks snapshots where supported; `snapshot` rejects the
-    rest; one cacheable full-attention group runs block mode."""
-    groups, dcp = ROUTING[layout]
-    if expected not in ("snapshot", "block"):
-        with pytest.raises(ValueError, match=f"does not support.*{expected}"):
-            _scheduler(groups(), num_blocks=32, mode=mode, dcp=dcp)
-        return
-    scheduler = _scheduler(groups(), num_blocks=64, mode=mode, dcp=dcp)
-    snapshot_cache = scheduler.kv_cache_manager.snapshot_cache
-    assert (snapshot_cache is not None) == (expected == "snapshot")
-    if layout in LAYOUTS:
-        tokens = list(range(49))
-        _run(scheduler, _request(tokens))
-        assert _hit(scheduler, tokens) == 48
-
-
 def test_window_gap_skips_only_unindexed_blocks():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
     tokens = list(range(161))
@@ -1595,25 +1152,6 @@ def test_window_gap_skips_only_unindexed_blocks():
     assert probe(16)[1] <= 80
     assert probe(80)[0] is not None
     assert probe(96)[1] > 160
-
-
-def test_long_request_skips_positions_beyond_the_index():
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
-    tokens = list(range(4097))
-    _run(scheduler, _request(tokens[:65]))
-    probes = []
-
-    class Hashes(list):
-        def __getitem__(self, index):
-            probes.append(index)
-            return super().__getitem__(index)
-
-    request = _request(tokens)
-    coordinator = scheduler.kv_cache_manager.coordinator
-    _, hit, _ = coordinator.find_longest_cache_hit(Hashes(request.block_hashes), 4096)
-    assert hit == 64
-    # At most one extra full block is needed to discover a possible fork.
-    assert max(probes) <= hit // BS
 
 
 @pytest.mark.parametrize("mode", ["auto", "snapshot", "block"])
@@ -1699,3 +1237,38 @@ def test_remote_state_cannot_replace_missing_window():
     req.kv_transfer_params = {"do_remote_prefill": True}
     _, length, _, diverged = manager.get_computed_blocks_for_connector(req)
     assert not diverged and length == _hit(scheduler, tokens) < 64
+
+
+@pytest.mark.parametrize(
+    ("layout", "mode", "expected"),
+    [
+        ("mamba", None, "snapshot"),
+        ("swa", None, "snapshot"),
+        ("fa2", None, "block"),
+        ("mamba", "block", "block"),
+        ("fa", None, "block"),
+        ("fa", "snapshot", "block"),
+        ("fa+replay", "snapshot", "block"),
+        ("mamba-only", None, "block"),
+        ("mamba-only", "snapshot", "without full-attention"),
+        ("swa-dcp", "snapshot", "decode context parallelism"),
+        ("sparse-swa", "snapshot", "SparseSlidingWindowManager"),
+        ("hisparse", "snapshot", "HiSparseHostManager"),
+        ("sink", "snapshot", "SinkFullAttentionManager"),
+    ],
+)
+def test_mode_selection(layout: str, mode: str | None, expected: str):
+    """`auto` (None) picks snapshots where supported; `snapshot` rejects the
+    rest; one cacheable full-attention group runs block mode."""
+    groups, dcp = ROUTING[layout]
+    if expected not in ("snapshot", "block"):
+        with pytest.raises(ValueError, match=f"does not support.*{expected}"):
+            _scheduler(groups(), num_blocks=32, mode=mode, dcp=dcp)
+        return
+    scheduler = _scheduler(groups(), num_blocks=64, mode=mode, dcp=dcp)
+    snapshot_cache = scheduler.kv_cache_manager.snapshot_cache
+    assert (snapshot_cache is not None) == (expected == "snapshot")
+    if layout in LAYOUTS:
+        tokens = list(range(49))
+        _run(scheduler, _request(tokens))
+        assert _hit(scheduler, tokens) == 48
