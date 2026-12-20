@@ -284,7 +284,6 @@ class APIServerProcessManager:
 _RUST_FRONTEND_ENV_ARGS = {
     "api_key": "VLLM_API_KEY",
     "max_tokenize_tokens": "VLLM_MAX_TOKENIZE_TOKENS",
-    "log_stats_interval": "VLLM_LOG_STATS_INTERVAL",
     "disable_request_id_randomization": "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION",
     "http_max_request_body_size": "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
     "server_dev_mode": "VLLM_SERVER_DEV_MODE",
@@ -345,6 +344,7 @@ def rust_frontend_args(
 ) -> dict[str, Any]:
     """The `--args-json` object for `vllm-rs frontend`: the non-default
     arguments and the settings Python resolves for it."""
+    from vllm.engine.arg_utils import resolve_log_stats_interval
     from vllm.entrypoints.common.cli_args import (
         resolve_keep_alive_on_engine_death,
         resolve_skip_model_name_validation,
@@ -398,6 +398,12 @@ def rust_frontend_args(
         args_dict["skip_model_name_validation"] = True
     if resolve_keep_alive_on_engine_death(args.keep_alive_on_engine_death):
         args_dict["keep_alive_on_engine_death"] = True
+    if args.log_stats_interval is not None or envs.is_set("VLLM_LOG_STATS_INTERVAL"):
+        log_stats_interval = resolve_log_stats_interval(args.log_stats_interval)
+        # JSON has no infinity; Rust reads a too long interval as never.
+        args_dict["log_stats_interval"] = (
+            sys.float_info.max if log_stats_interval == math.inf else log_stats_interval
+        )
     for key, name in _RUST_FRONTEND_ENV_ARGS.items():
         if key in args_dict or not envs.is_set(name):
             continue

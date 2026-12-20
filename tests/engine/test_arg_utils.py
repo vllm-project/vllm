@@ -144,7 +144,7 @@ def test_log_stats_interval_cli():
     assert args.log_stats_interval == 5.0
 
 
-def test_log_stats_interval_env_fallback(monkeypatch, caplog_vllm):
+def test_log_stats_interval_env_fallback(monkeypatch, caplog_vllm, disable_log_dedup):
     monkeypatch.setenv("VLLM_LOG_STATS_INTERVAL", "30")
 
     args = EngineArgs(model="dummy")
