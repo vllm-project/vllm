@@ -3364,20 +3364,27 @@ class Scheduler(SchedulerInterface):
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
-            self._pending_encoder_input_ids[new_request.req_id] = {
+            pending = {
                 i
                 for i, feature in enumerate(new_request.mm_features)
                 if feature.data is not None
                 and "address" not in feature.data
                 and feature.shm_encoder_input_source is None
             }
+            if pending:
+                self._pending_encoder_input_ids[new_request.req_id] = pending
+            else:
+                self._pending_encoder_input_ids.pop(new_request.req_id, None)
+
+        if not self._pending_encoder_input_ids:
+            return {}
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
-            request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
             if not pending:
                 continue
+            request = self.requests[req_id]
             encoding = scheduled_encoder_inputs.get(req_id, ())
 
             # schedule() advances progress before execution. Exclude in-flight
@@ -3394,6 +3401,8 @@ class Scheduler(SchedulerInterface):
                 ):
                     updates.setdefault(req_id, {})[input_id] = None
                     pending.remove(input_id)
+            if not pending:
+                del self._pending_encoder_input_ids[req_id]
         return updates
 
     def _free_encoder_inputs(self, request: Request) -> None:
