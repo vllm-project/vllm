@@ -2481,12 +2481,7 @@ class MambaManager(SingleTypeKVCacheManager):
             resume_idx = self._decode_resume_block_idx(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
-            blocks = self.req_to_blocks.get(request_id, [])
-            if (
-                resume_idx is not None
-                and resume_idx < len(blocks)
-                and not blocks[resume_idx].is_null
-            ):
+            if resume_idx is not None:
                 # Hold one common-boundary state; `_remove_blocks_in_range`
                 # retires the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
@@ -3001,7 +2996,7 @@ class MambaManager(SingleTypeKVCacheManager):
         ):
             return None
         blocks = self.req_to_blocks.get(request_id, ())
-        if idx < len(blocks) and blocks[idx].is_null:
+        if idx >= len(blocks) or blocks[idx].is_null:
             return None
         if self.prefix_caching and idx in self._mid_block_states.get(request_id, ()):
             return None
@@ -3017,34 +3012,28 @@ class MambaManager(SingleTypeKVCacheManager):
             and request.status == RequestStatus.RUNNING
             and 0 < processed < request.num_prompt_tokens
         )
-        if self.keep_decode_resume_state or preempted:
-            blocks = self.req_to_blocks.get(request.request_id, [])
-            idx = self._decode_resume_block_idx(
-                request.request_id,
-                processed,
-                request.num_prompt_tokens,
-                preempted=preempted,
-            )
-            num_hashed_tokens = (
-                len(request.block_hashes) * self.block_pool.hash_block_size
-            )
-            if (
-                idx is not None
-                and idx < len(blocks)
-                and not blocks[idx].is_null
-                and blocks[idx].block_hash is None
-                and num_hashed_tokens >= (idx + 1) * self.block_size
-            ):
-                self.block_pool.cache_full_blocks(
-                    request=request,
-                    blocks=blocks,
-                    num_cached_blocks=idx,
-                    num_full_blocks=idx + 1,
-                    block_size=self.block_size,
-                    kv_cache_group_id=self.kv_cache_group_id,
-                    materialized=True,
-                )
-                self._record_tip(request.request_id, blocks[idx])
+        if not self.keep_decode_resume_state and not preempted:
+            return
+        rid = request.request_id
+        idx = self._decode_resume_block_idx(
+            rid, processed, request.num_prompt_tokens, preempted=preempted
+        )
+        if idx is None:
+            return
+        blocks = self.req_to_blocks[rid]
+        hashed = len(request.block_hashes) * self.block_pool.hash_block_size
+        if blocks[idx].block_hash is not None or hashed < (idx + 1) * self.block_size:
+            return
+        self.block_pool.cache_full_blocks(
+            request=request,
+            blocks=blocks,
+            num_cached_blocks=idx,
+            num_full_blocks=idx + 1,
+            block_size=self.block_size,
+            kv_cache_group_id=self.kv_cache_group_id,
+            materialized=True,
+        )
+        self._record_tip(rid, blocks[idx])
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state and deprioritize

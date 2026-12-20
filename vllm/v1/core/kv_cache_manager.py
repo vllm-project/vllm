@@ -577,10 +577,6 @@ class KVCacheManager:
         ):
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        if not self.prefix_cache_lookup_enabled(request):
-            return self.empty_kv_cache_blocks, 0, 0, False
-
-        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         # Only a longer attention prefix can save a transfer. A local
         # restart always requires a complete snapshot.
         local = None
@@ -588,6 +584,10 @@ class KVCacheManager:
             local = self.get_computed_blocks(request, max_cache_hit_length)
             if not local[2] or not request.kv_transfer_params:
                 return *local, False
+        elif not self.prefix_cache_lookup_enabled(request):
+            return self.empty_kv_cache_blocks, 0, 0, False
+
+        max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
@@ -717,12 +717,13 @@ class KVCacheManager:
             A list of new allocated blocks.
 
         """
+        hit = (
+            new_computed_blocks
+            if isinstance(new_computed_blocks, SnapshotHit)
+            else None
+        )
         if num_new_computed_tokens is None:
-            num_new_computed_tokens = (
-                new_computed_blocks.num_tokens
-                if isinstance(new_computed_blocks, SnapshotHit)
-                else 0
-            )
+            num_new_computed_tokens = hit.num_tokens if hit is not None else 0
 
         # A step may need no slots of its own while still adopting computed
         # tokens: an async KV load, or a chunk that ends inside the replayed
@@ -868,23 +869,11 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            # Append the new computed blocks to the request blocks until now to
-            # avoid the case where the new blocks cannot be allocated.
-            cache = self.snapshot_cache
-            if cache is not None and num_new_computed_tokens:
-                hit = new_computed_blocks
-                if not isinstance(hit, SnapshotHit):
-                    hit = SnapshotHit(
-                        new_computed_block_list, None, num_local_computed_tokens
-                    )
-                elif hit.num_tokens != num_local_computed_tokens:
-                    hit = SnapshotHit(
-                        hit.blocks,
-                        hit.snapshot,
-                        num_local_computed_tokens,
-                        composed=hit.composed,
-                    )
-                cache.acquire(request.request_id, hit)
+            # Pin the accepted prefix before allocating any new blocks.
+            if self.snapshot_cache is not None and num_new_computed_tokens:
+                self.snapshot_cache.acquire(
+                    request.request_id, hit, num_local_computed_tokens
+                )
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,

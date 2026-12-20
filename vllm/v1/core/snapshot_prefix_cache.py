@@ -93,22 +93,16 @@ class SnapshotCache:
         """Only partial KV can keep earlier keys when a block grows."""
         assert block.block_hash is not None and block.block_hash_num_tokens
         gid = get_group_id(block.block_hash)
-        if rekey and (not self.sub_block or gid not in self.layout.kv_group_ids):
+        if gid not in self.layout.kv_group_ids:
+            return {} if rekey else {block.block_hash: block.block_hash_num_tokens}
+        if rekey and not self.sub_block:
             return {}
         keep = {}
-        if gid in self.layout.kv_group_ids:
-            for key in self.pool.block_keys(block):
-                node = self.nodes.get(get_block_hash(key))
-                if (
-                    node is not None
-                    and node.blocks[gid]
-                    and node.blocks[gid][-1] is block
-                ):
-                    keep[key] = node.position
-        if (
-            gid not in self.layout.kv_group_ids
-            or not block.block_hash_num_tokens % self.layout.block_sizes[gid]
-        ):
+        for key in self.pool.block_keys(block):
+            node = self.nodes.get(get_block_hash(key))
+            if node is not None and node.blocks[gid] and node.blocks[gid][-1] is block:
+                keep[key] = node.position
+        if not block.block_hash_num_tokens % self.layout.block_sizes[gid]:
             keep[block.block_hash] = block.block_hash_num_tokens
         return keep
 
@@ -232,18 +226,22 @@ class SnapshotCache:
 
     # Request lifecycle.
 
-    def acquire(self, request_id: str, hit: SnapshotHit) -> None:
+    def acquire(
+        self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
+    ) -> None:
         """Only the hit accepted by the scheduler gets a pin."""
         if request_id in self.reqs:
             return
-        rs = self.reqs[request_id] = _ReqState(hit.num_tokens)
+        rs = self.reqs[request_id] = _ReqState(num_local_tokens)
+        if hit is None:
+            return
         node = hit.snapshot
         if node is None or not node.alive:
             return
-        if node.position > hit.num_tokens:
+        if node.position > num_local_tokens:
             if not hit.composed:
                 rs.cut = node
-            while node is not None and node.position > hit.num_tokens:
+            while node is not None and node.position > num_local_tokens:
                 node = node.parent
         elif hit.composed:
             # The probe borrowed the window. Do not resurrect a lost hold.
@@ -331,30 +329,31 @@ class SnapshotCache:
             if node is None:
                 request_state.committing = False
                 return []
-            if (
-                self.sub_block
-                and self.hybrid
-                and node.publish_partial_blocks(self.layout, cache_partial_block)
-            ):
-                self._covered.add(prefix_hash)
-            node.add_draft_blocks(self.layout, block_tables)
+            if self.sub_block and self.hybrid:
+                self._publish_partial(node, cache_partial_block)
             self._insert_snapshot(node)
             if kv_only:
                 self.eviction.add(node)
-        elif not kv_only:
-            if state_blocks is not None and node.state is None:
-                if self.sub_block and self.layout.pending_group_ids:
-                    if not node.restore_tails(self.layout, block_tables):
-                        return []
-                    if node.publish_partial_blocks(self.layout, cache_partial_block):
-                        self._covered.add(prefix_hash)
-                node.attach_state(state_blocks)
-                if self.layout.composable:
-                    self.window_version += 1
-            node.add_draft_blocks(self.layout, block_tables)
+        elif kv_only:
+            return []
+        elif state_blocks is not None and node.state is None:
+            if self.sub_block and self.layout.pending_group_ids:
+                if not node.restore_tails(self.layout, block_tables):
+                    return []
+                self._publish_partial(node, cache_partial_block)
+            node.attach_state(state_blocks)
+            if self.layout.composable:
+                self.window_version += 1
+        node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
             self._move_pin(request_state, node)
         return self._take_released()
+
+    def _publish_partial(
+        self, node: Snapshot, cache_partial_block: CachePartialBlock | None
+    ) -> None:
+        if node.publish_partial_blocks(self.layout, cache_partial_block):
+            self._covered.add(node.key)
 
     def new_step_starts(self) -> None:
         self._covered.clear()
@@ -401,15 +400,13 @@ class SnapshotCache:
                 self._last_resort(num_blocks)
                 break
             for victim in victims:
-                num_blocks -= self._drop(victim)
+                if victim.children:
+                    num_blocks -= self._drop_state(victim)
+                else:
+                    num_blocks -= self._remove(victim)
                 if num_blocks <= 0:
                     break
         return self._take_released()
-
-    def _drop(self, node: Snapshot) -> int:
-        """Drop candidate `node`: its state if it has children; return how
-        many idle blocks lost their last hold."""
-        return self._drop_state(node) if node.children else self._remove(node)
 
     def _last_resort(self, num_blocks: int) -> None:
         """Release the `num_blocks` held blocks that went idle first, as if a
@@ -422,7 +419,7 @@ class SnapshotCache:
             lost[block.block_id] = (block, block.block_hash)
         self._invalidate(lost)
 
-    def _take_released(self) -> list[list[KVCacheBlock]]:
+    def _take_released(self) -> Released:
         released, self._released = self._released, []
         if self._trims:
             shared = [b for b in self._trims.values() if b.cache_ref_cnt]
@@ -493,19 +490,12 @@ class SnapshotCache:
         return self._reclaim(node.all_blocks())
 
     def _replace_block(
-        self,
-        nodes: Sequence[Snapshot],
-        gid: int,
-        block: KVCacheBlock,
-        copy: KVCacheBlock,
+        self, group: list[KVCacheBlock], block: KVCacheBlock, copy: KVCacheBlock
     ) -> None:
-        """Move exactly the references that used the replaced key."""
-        for node in nodes:
-            blocks = node.group_blocks(self.layout, gid)
-            assert blocks is not None
-            blocks[blocks.index(block)] = copy
-        copy.cache_ref_cnt += len(nodes)
-        block.cache_ref_cnt -= len(nodes)
+        """Transfer one direct hold without releasing any other keys."""
+        group[group.index(block)] = copy
+        copy.cache_ref_cnt += 1
+        block.cache_ref_cnt -= 1
         if not block.cache_ref_cnt:
             self._released.append([block])
 
@@ -513,20 +503,18 @@ class SnapshotCache:
         """A partial copy moves every key of one physical block together."""
         assert block.block_hash is not None
         gid = get_group_id(block.block_hash)
-        nodes = []
         for key in self.pool.block_keys(block):
             node = self.nodes.get(get_block_hash(key))
             if node is not None:
-                blocks = node.group_blocks(self.layout, gid)
-                if blocks and block in blocks:
-                    nodes.append(node)
-        assert len(nodes) == block.cache_ref_cnt
-        self._replace_block(nodes, gid, block, copy)
+                group = node.group_blocks(self.layout, gid)
+                if group and block in group:
+                    self._replace_block(group, block, copy)
+        assert block.cache_ref_cnt == 0
         return self._take_released()
 
     def on_uncached(
         self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
-    ) -> list[list[KVCacheBlock]]:
+    ) -> Released:
         """Repair or invalidate snapshots after external block losses."""
         self._invalidate(lost, ordered=True)
         return self._take_released()
@@ -540,6 +528,7 @@ class SnapshotCache:
         `ordered` handles the losses in the order of `lost`, as if each came
         alone."""
         affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
+        remaining = sum(block.cache_ref_cnt for block, _ in lost.values())
         for node in self.nodes.values():
             for block in node.all_blocks():
                 if block.block_id not in lost:
@@ -549,6 +538,9 @@ class SnapshotCache:
                 if node.uses_prefix_key(self.layout, gid, block):
                     key = make_block_hash_with_group_id(node.key, gid)
                 affected.setdefault((block.block_id, key), []).append(node)
+                remaining -= 1
+            if not remaining:
+                break
 
         items = list(affected.items())
         if ordered:
@@ -557,16 +549,7 @@ class SnapshotCache:
         for (block_id, key), nodes in items:
             gid = get_group_id(key)
             block, _ = lost[block_id]
-            # A previous loss may have removed the branch, or dropped its
-            # checkpoint and released just the partial tail.
-            nodes = [
-                node
-                for node in nodes
-                if node.alive
-                and (group := node.group_blocks(self.layout, gid)) is not None
-                and (node.state is not None or not self.sub_block or block in group)
-            ]
-            if not nodes:
+            if not block.cache_ref_cnt:
                 continue
             # Only an active copy is guaranteed to survive the eviction batch.
             copies = self.pool.cached_copies(key)
@@ -581,14 +564,19 @@ class SnapshotCache:
                 ),
                 None,
             )
-            if copy is not None:
-                self._replace_block(nodes, gid, block, copy)
-                continue
             for node in nodes:
+                # An earlier loss can remove the branch, its state or just its tail.
                 if not node.alive:
                     continue
-                if gid in self.layout.tail_groups:
-                    node.blocks[gid].remove(block)
+                group = node.group_blocks(self.layout, gid)
+                if group is None or (
+                    self.sub_block and node.state is None and block not in group
+                ):
+                    continue
+                if copy is not None:
+                    self._replace_block(group, block, copy)
+                elif gid in self.layout.tail_groups:
+                    group.remove(block)
                     self._reclaim((block,))
                 elif gid in self.layout.state_groups:
                     self._drop_state(node)

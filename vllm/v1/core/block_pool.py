@@ -4,7 +4,7 @@ import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from operator import attrgetter
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -34,39 +34,14 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.request import Request
 
+if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
+
 logger = init_logger(__name__)
 _GET_BLOCK_ID = attrgetter("block_id")
 
 # One batch per eviction, in release order.
 Released = list[list[KVCacheBlock]]
-
-
-class PrefixCache(Protocol):
-    """The pool reports capacity needs and changes to cached block keys."""
-
-    sub_block: bool
-
-    def evict(self, num_blocks: int) -> Released: ...
-
-    def on_uncached(
-        self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
-    ) -> Released:
-        """Invalidate the batch using the previous primary key of each block."""
-        ...
-
-    def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> Released:
-        """`copy` takes over `block`'s keys and holds."""
-        ...
-
-    def kept_keys(
-        self, block: KVCacheBlock, *, rekey: bool = False
-    ) -> Mapping[BlockHashWithGroupId, int]:
-        """Keys still needed after release or after extending the block."""
-        ...
-
-    def clear(self) -> None:
-        """Drop every hold (the pool has reset)."""
-        ...
 
 
 class BlockHashToBlockMap:
@@ -221,7 +196,7 @@ class BlockPool:
 
         # A cache holding cached blocks beyond their requests (snapshot mode);
         # None in block mode.
-        self.prefix_cache: PrefixCache | None = None
+        self.prefix_cache: SnapshotCache | None = None
         # Idle blocks the prefix cache holds, in the order they went idle:
         # out of the free queue, counted as free. Linked through the same
         # `prev_free_block`/`next_free_block` slots, so a block is in at most
@@ -690,58 +665,36 @@ class BlockPool:
         rekey: bool = False,
         lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None = None,
     ) -> list[BlockHashWithGroupId]:
-        # A block only has secondary hashes alongside a primary one.
-        if block.block_hash is None:
-            return []
-        if block.cache_ref_cnt:
-            return self._uncache_held_block(block, rekey, lost)
-
-        block_hashes = [block.block_hash]
-        block_hashes.extend(self.cached_block_hashes_by_block.pop(block.block_id, ()))
-
-        removed_hashes: list[BlockHashWithGroupId] = []
-        for block_hash in block_hashes:
-            if (
-                self.cached_block_hash_to_block.pop(block_hash, block.block_id)
-                is not None
-            ):
-                removed_hashes.append(block_hash)
-        block.reset_hash()
-        return removed_hashes
-
-    def _uncache_held_block(
-        self,
-        block: KVCacheBlock,
-        rekey: bool,
-        lost: dict[int, tuple[KVCacheBlock, BlockHashWithGroupId]] | None,
-    ) -> list[BlockHashWithGroupId]:
-        """`_remove_cached_block_hashes` for a block the prefix cache
-        holds, which then repairs or drops its holders. Re-keyed to a longer
-        prefix (`rekey`), the block may keep the keys its holders resume from
-        (`kept_keys`); then no holder loses one and the source is not
-        called, so a key the source itself adds (`cache_partial_block`) never
-        calls back into it. Given `lost`, the block joins it for one call
-        over the batch instead."""
-        cache = self.prefix_cache
-        assert cache is not None and block.block_hash is not None
         primary = block.block_hash
-        keep = set(cache.kept_keys(block, rekey=True)) if rekey else set()
+        if primary is None:
+            return []
+
+        # When a partial block grows, its snapshots can still resume from
+        # earlier keys. Keep those as secondary keys under the new primary.
+        cache = self.prefix_cache
+        keep = None
+        if rekey and block.cache_ref_cnt:
+            assert cache is not None
+            keep = cache.kept_keys(block, rekey=True)
         keys = [primary, *self.cached_block_hashes_by_block.pop(block.block_id, ())]
         removed = [
             key
             for key in keys
-            if key not in keep
+            if (not keep or key not in keep)
             and self.cached_block_hash_to_block.pop(key, block.block_id) is not None
         ]
         block.reset_hash()
-        if kept := keep.intersection(keys):
-            self.cached_block_hashes_by_block[block.block_id] = kept
-        elif lost is not None:
-            lost[block.block_id] = (block, primary)
-        else:
-            self.release_cache_held(
-                cache.on_uncached({block.block_id: (block, primary)})
-            )
+        if keep:
+            self.cached_block_hashes_by_block[block.block_id] = set(keep)
+        elif block.cache_ref_cnt:
+            # Explicit evictions report all lost blocks in one batch.
+            if lost is not None:
+                lost[block.block_id] = (block, primary)
+            else:
+                assert cache is not None
+                self.release_cache_held(
+                    cache.on_uncached({block.block_id: (block, primary)})
+                )
         return removed
 
     def retain_block_hashes(
@@ -848,9 +801,9 @@ class BlockPool:
             A list of new block.
 
         """
-        if num_blocks > self.get_num_free_blocks():
-            raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
         if num_blocks > self.free_block_queue.num_free_blocks:
+            if num_blocks > self.get_num_free_blocks():
+                raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
             self._reclaim_cache_held(num_blocks)
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
@@ -1149,7 +1102,8 @@ class BlockPool:
         if self.prefix_cache is not None:
             self.prefix_cache.clear()
             self._deferred_removals.clear()
-            self.release_cache_held([self.cached_idle_queue.get_all_free_blocks()])
+            idle = self.cached_idle_queue
+            self.free_block_queue.prepend_n(idle.popleft_n(idle.num_free_blocks))
 
         if self.metrics_collector:
             self.metrics_collector.reset()
