@@ -1551,7 +1551,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_USE_SKINNY_GEMM": lambda: (
         os.getenv("VLLM_ROCM_USE_SKINNY_GEMM", "True").lower() in ("true", "1")
     ),
-    # Use the one-kernel gfx942 int4 W4A16 MoE for single-token decode
+    # Use the one-kernel gfx942 int4 W4A16 MoE for decode at 1 to 8 tokens
     "VLLM_ROCM_INT4_MOE_M1": lambda: (
         os.getenv("VLLM_ROCM_INT4_MOE_M1", "True").lower() in ("true", "1")
     ),

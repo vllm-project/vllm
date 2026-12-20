@@ -942,7 +942,7 @@ class TritonWNA16Experts(TritonExperts):
 
         if (
             current_platform.is_rocm()
-            and num_tokens == 1
+            and num_tokens <= rocm_int4_moe_m1.MAX_TOKENS
             and expert_map is None
             and not apply_router_weight_on_input
             and activation == MoEActivation.SILU

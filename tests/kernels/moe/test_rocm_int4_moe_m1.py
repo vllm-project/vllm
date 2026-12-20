@@ -92,9 +92,10 @@ def _bits(a, b):
     return int((a.view(torch.int16) != b.view(torch.int16)).sum())
 
 
+@pytest.mark.parametrize("m", [1, 2, 5, 8])
 @pytest.mark.parametrize("scales", ["normal", "nan_inf", "large_exponent"])
 @pytest.mark.parametrize("ids_dtype", [torch.int32, torch.int64])
-def test_bitwise(scales, ids_dtype, monkeypatch, used, workspace_init):
+def test_bitwise(m, scales, ids_dtype, monkeypatch, used, workspace_init):
     w1, s1, w2, s2 = _weights(0)
     if scales != "normal":
         bits = (
@@ -107,7 +108,7 @@ def test_bitwise(scales, ids_dtype, monkeypatch, used, workspace_init):
     fn = _moe(w1, s1, w2, s2)
     with set_current_vllm_config(VllmConfig()):
         for seed in range(4):
-            x, tw, ids = _inputs(100 + seed)
+            x, tw, ids = _inputs(100 + seed, m)
             ids = ids.to(ids_dtype)
             ref = _run(monkeypatch, False, fn, x, tw, ids)
             out = _run(monkeypatch, True, fn, x, tw, ids)
@@ -115,9 +116,10 @@ def test_bitwise(scales, ids_dtype, monkeypatch, used, workspace_init):
             assert _bits(out, ref) == 0
 
 
-def test_graph_two_layers(monkeypatch, used, workspace_init):
+@pytest.mark.parametrize("m", [1, 8])
+def test_graph_two_layers(m, monkeypatch, used, workspace_init):
     layers = [_moe(*_weights(s)) for s in (0, 1)]
-    x, tw, ids = _inputs(7)
+    x, tw, ids = _inputs(7, m)
     with set_current_vllm_config(VllmConfig()):
         refs = [_run(monkeypatch, False, fn, x, tw, ids) for fn in layers]
         monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
@@ -132,9 +134,10 @@ def test_graph_two_layers(monkeypatch, used, workspace_init):
     assert used == [False, False] + [True] * 4
 
 
-def test_two_streams(monkeypatch, used, workspace_init):
+@pytest.mark.parametrize("m", [1, 8])
+def test_two_streams(m, monkeypatch, used, workspace_init):
     fn = _moe(*_weights(0))
-    ins = [_inputs(41), _inputs(42)]
+    ins = [_inputs(41, m=m), _inputs(42, m=m)]
     st = [torch.cuda.Stream(), torch.cuda.Stream()]
     n = 20
     with set_current_vllm_config(VllmConfig()):
@@ -164,7 +167,7 @@ def test_falls_back(monkeypatch, used, workspace_init):
     w1, s1, w2, s2 = _weights(0)
     fn = _moe(w1, s1, w2, s2)
     with set_current_vllm_config(VllmConfig()):
-        _run(monkeypatch, True, fn, *_inputs(3, m=2))
+        _run(monkeypatch, True, fn, *_inputs(3, m=9))
         assert used == []
         _run(monkeypatch, False, fn, *_inputs(3))
         assert used == [False]
@@ -174,7 +177,8 @@ def test_falls_back(monkeypatch, used, workspace_init):
 def test_reload_in_place(graph, monkeypatch, used, workspace_init):
     w1, s1, w2, s2 = _weights(0)
     fn = _moe(w1, s1, w2, s2)
-    x, tw, ids = (t[5:6].contiguous() for t in _inputs(100, m=8))
+    x, tw, ids = _inputs(100, m=8)
+    ids[0] = torch.tensor([0, 7, 14, 21, 28, 35, 1, 2], dtype=torch.int32)
     with set_current_vllm_config(VllmConfig()):
         monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
         out = fn(x, tw, ids)

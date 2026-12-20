@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""gfx942 int4 W4A16 MoE for one token at the Kimi K2.x TP8 expert shapes."""
+"""gfx942 int4 W4A16 MoE for 1 to 8 tokens at the Kimi K2.x TP8 expert shapes."""
 
 import ctypes
 import functools
@@ -11,6 +11,7 @@ import torch
 import vllm.envs as envs
 
 E, H, INTER, TOPK, GROUP = 384, 7168, 256, 8, 32
+MAX_TOKENS = 8
 CODE_OBJECT = os.path.join(
     os.path.dirname(__file__), "rocm_kernels", "int4_w4a16_moe_m1_gfx942.co"
 )
@@ -69,9 +70,12 @@ def _on_gfx942() -> bool:
 def _fits(x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, output) -> bool:
     bf16, u8 = torch.bfloat16, torch.uint8
     return (
-        x.shape == (1, H)
+        x.dim() == 2
+        and 1 <= x.shape[0] <= MAX_TOKENS
+        and x.shape[1] == H
         and x.dtype == bf16
-        and output.shape == (1, H)
+        and x.is_contiguous()
+        and output.shape == x.shape
         and output.dtype == bf16
         and output.is_contiguous()
         and w1.shape == (E, 2 * INTER, H // 2)
@@ -86,9 +90,9 @@ def _fits(x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, output) -> bool
         and w2_scale.shape == (E, H, INTER // GROUP)
         and w2_scale.dtype == bf16
         and w2_scale.is_contiguous()
-        and topk_ids.shape == (1, TOPK)
+        and topk_ids.shape == (x.shape[0], TOPK)
         and topk_ids.dtype in (torch.int32, torch.int64)
-        and topk_weights.shape == (1, TOPK)
+        and topk_weights.shape == (x.shape[0], TOPK)
         and topk_weights.dtype == torch.float32
         and topk_weights.is_contiguous()
     )
@@ -120,9 +124,13 @@ def try_apply(
     params = (ctypes.c_void_p * len(tensors))(
         *(base + i * ctypes.sizeof(ctypes.c_void_p) for i in range(len(tensors)))
     )
-    rc = _hip().hipModuleLaunchKernel(
-        k.fn, 256, 1, 1, 512, 1, 1, 0, stream, params, None
-    )
-    if rc != 0:
-        raise RuntimeError(f"hipModuleLaunchKernel({_ENTRY}) failed: {rc}")
+    for t in range(x.shape[0]):
+        if t:
+            for i, step in ((0, H * 2), (3, TOPK * 4), (7, TOPK * 4), (8, H * 2)):
+                args[i] += step
+        rc = _hip().hipModuleLaunchKernel(
+            k.fn, 256, 1, 1, 512, 1, 1, 0, stream, params, None
+        )
+        if rc != 0:
+            raise RuntimeError(f"hipModuleLaunchKernel({_ENTRY}) failed: {rc}")
     return True
