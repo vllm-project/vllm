@@ -3,6 +3,8 @@
 """Unit tests for vLLM-native Mistral 5 config, pattern, and weight mapping."""
 
 import copy
+import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -930,7 +932,79 @@ def test_mistral5_humming_clamped_relu2_activation():
     assert "__float2bfloat16_rn((16.0f) * tanhf(a / (16.0f)))" in act["activation_impl"]
 
 
-def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    ("enable_eplb", "redundant", "replicas"),
+    [(False, 2, 0), (True, 0, 0), (True, 2, 2)],
+)
+def test_mistral5_eplb_router_and_replicas(
+    default_vllm_config, dist_init, tmp_path, enable_eplb, redundant, replicas
+):
+    from vllm.config import ModelConfig
+    from vllm.distributed.eplb.eplb_state import EplbState
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.models.mistral.mistral5.nvidia.model import Mistral5ForCausalLM
+
+    params = _mistral5_flash_params(with_vision=False)
+    params.update(
+        dim=128,
+        vocab_size=128,
+        hybrid_layer_pattern="ME",
+        n_layers=2,
+        dtype="bfloat16",
+        max_position_embeddings=1024,
+        max_seq_len=1024,
+    )
+    params["gdp"].update(n_qk_heads=1, n_v_heads=1)
+    params["moe"].update(
+        num_experts=4,
+        num_experts_per_tok=2,
+        expert_hidden_dim=128,
+        expert_latent_dim=128,
+    )
+    params.pop("dsa")
+    # Supply the packed weights config directly without probing platform support.
+    params.pop("converted")
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path), config_format="mistral", skip_tokenizer_init=True
+    )
+    default_vllm_config.quant_config = Mistral5QuantConfig(mxfp8_linears=False)
+    parallel_config = default_vllm_config.parallel_config
+    parallel_config.enable_eplb = enable_eplb
+    # The draft disables EPLB while the target's replica count is still set.
+    parallel_config.eplb_config.num_redundant_experts = redundant
+
+    with skip_checkpoint_backend_selection():
+        model = Mistral5ForCausalLM(vllm_config=default_vllm_config)
+
+    (layer,) = model.moe_layers
+    assert (layer.eplb_state is not None) is enable_eplb
+    assert model.num_logical_experts == 4
+    assert model.num_physical_experts == 4 + replicas
+    assert model.num_redundant_experts == replicas
+    if replicas:
+        weights = layer.routed_experts.w13_weight
+        packed = torch.ones_like(weights[0])
+        model.load_weights([("layers.1.experts.0.w1.weight", packed)])
+        assert torch.equal(weights[4], packed)
+
+        parallel_config.eplb_config.rebalance = False
+        state = EplbState(parallel_config, torch.device("cpu"))
+        state.add_model(model, default_vllm_config.model_config)
+        assert layer.eplb_state.logical_replica_count.tolist() == [2, 2, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("enable_eplb", "fail_init"), [(False, False), (True, False), (True, True)]
+)
+def test_mistral5_mtp_config_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    enable_eplb: bool,
+    fail_init: bool,
+):
     from vllm.models.mistral.mistral5.nvidia import mtp as mtp_mod
     from vllm.models.mistral.mistral5.nvidia.indexer import (
         _max_prefill_buffer_size,
@@ -955,15 +1029,14 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
         hf_config=draft_hf,
         hf_text_config=draft_hf,
     )
-    vllm_config = SimpleNamespace(
-        model_config=target_model_config,
-        quant_config=None,
-        attention_config=SimpleNamespace(sparse_mla_prefill_workspace_factor=2),
-        speculative_config=SimpleNamespace(
-            draft_model_config=draft_model_config,
-            draft_load_config=None,
-        ),
-        load_config=SimpleNamespace(load_format="auto"),
+    target_quant_config = Mistral5QuantConfig(mxfp8_linears=False)
+    vllm_config = default_vllm_config
+    vllm_config.model_config = target_model_config
+    vllm_config.quant_config = target_quant_config
+    vllm_config.parallel_config.enable_eplb = enable_eplb
+    vllm_config.attention_config.sparse_mla_prefill_workspace_factor = 2
+    vllm_config.speculative_config = SimpleNamespace(
+        draft_model_config=draft_model_config
     )
 
     observed: dict[str, int] = {}
@@ -971,11 +1044,15 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
     class _DummyMTPModel(torch.nn.Module):
         def __init__(self, *, vllm_config: Any, **_kwargs: Any) -> None:
             super().__init__()
+            assert vllm_config.parallel_config.enable_eplb is False
+            assert vllm_config.quant_config is None
             observed["max_model_len"] = vllm_config.model_config.max_model_len
             observed["workspace_rows"] = _prefill_workspace_rows(vllm_config)
             observed["indexer_buf"] = _max_prefill_buffer_size(
                 vllm_config, 132, torch.uint8
             )
+            if fail_init:
+                raise RuntimeError("draft init failed")
 
     monkeypatch.setattr(mtp_mod, "Mistral5MTPModel", _DummyMTPModel)
     monkeypatch.setattr(mtp_mod, "get_draft_quant_config", lambda _cfg: None)
@@ -986,11 +1063,18 @@ def test_mistral5_mtp_propagates_target_max_model_len(monkeypatch: pytest.Monkey
         mtp_mod, "LogitsProcessor", lambda *_a, **_kw: torch.nn.Identity()
     )
 
-    mtp_mod.Mistral5MTP(vllm_config=vllm_config)  # type: ignore[arg-type]
+    with (
+        pytest.raises(RuntimeError, match="draft init failed")
+        if fail_init
+        else nullcontext()
+    ):
+        mtp_mod.Mistral5MTP(vllm_config=vllm_config)
 
     assert observed["max_model_len"] == 1_048_576
     assert observed["workspace_rows"] == 1_048_576 * 2
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
+    assert vllm_config.parallel_config.enable_eplb is enable_eplb
+    assert vllm_config.quant_config is target_quant_config
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
 

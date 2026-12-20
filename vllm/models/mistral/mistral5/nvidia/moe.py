@@ -191,6 +191,7 @@ class MistralLatentMoE(nn.Module):
     ) -> None:
         super().__init__()
         quant_config = vllm_config.quant_config
+        parallel_config = vllm_config.parallel_config
         hidden_size = config.hidden_size
         latent_size = config.moe_latent_size
         num_experts = config.n_routed_experts
@@ -263,6 +264,12 @@ class MistralLatentMoE(nn.Module):
             routed_scaling_factor=routed_scale,
             e_score_correction_bias=score_bias,
             custom_routing_function=routing_function,
+            enable_eplb=parallel_config.enable_eplb,
+            num_redundant_experts=(
+                parallel_config.eplb_config.num_redundant_experts
+                if parallel_config.enable_eplb
+                else 0
+            ),
             activation=MoEActivation.CLAMPED_RELU2_NO_MUL.value,
             activation_clamped_relu2_limit=clamp_scale,
             ckpt_names=("w1", "w2", None),

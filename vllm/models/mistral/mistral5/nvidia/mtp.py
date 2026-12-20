@@ -317,6 +317,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         target_model_config = vllm_config.model_config
         target_quant_config = vllm_config.quant_config
+        target_enable_eplb = vllm_config.parallel_config.enable_eplb
         layer_offset = target_model_config.get_total_num_hidden_layers()
 
         draft_model_config = copy.copy(speculative_config.draft_model_config)
@@ -337,6 +338,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         vllm_config.model_config = draft_model_config
         vllm_config.quant_config = draft_quant_config
+        # Only the target registers its MoE layers with EPLB.
+        vllm_config.parallel_config.enable_eplb = False
         try:
             self.model = Mistral5MTPModel(
                 vllm_config=vllm_config,
@@ -347,6 +350,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         finally:
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
+            vllm_config.parallel_config.enable_eplb = target_enable_eplb
 
         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
         self.lm_head = ParallelLMHead(

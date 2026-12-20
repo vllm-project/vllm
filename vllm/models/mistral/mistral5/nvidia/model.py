@@ -810,19 +810,13 @@ class Mistral5ForCausalLM(
         self.num_shared_experts = int(getattr(self.config, "n_shared_experts", 0))
         if example_moe is not None:
             moe_cfg = example_moe.experts.moe_config
-            num_experts = int(getattr(self.config, "n_routed_experts", 0))
-            redundant = int(
-                getattr(
-                    example_moe.experts.expert_map_manager,
-                    "num_redundant_experts",
-                    0,
-                )
-            )
-            self.num_routed_experts = num_experts
-            self.num_logical_experts = num_experts
+            self.num_routed_experts = moe_cfg.num_logical_experts
+            self.num_logical_experts = moe_cfg.num_logical_experts
             self.num_physical_experts = moe_cfg.num_experts
             self.num_local_physical_experts = moe_cfg.num_local_experts
-            self.num_redundant_experts = redundant
+            self.num_redundant_experts = (
+                moe_cfg.num_experts - moe_cfg.num_logical_experts
+            )
         else:
             self.num_routed_experts = 0
             self.num_logical_experts = 0
@@ -863,7 +857,6 @@ class Mistral5ForCausalLM(
         for layer in self.moe_layers:
             layer.moe_config.num_local_experts = num_local_physical_experts
             layer.moe_config.num_experts = num_physical_experts
-            layer.expert_map_manager.num_redundant_experts = self.num_redundant_experts
             layer.update_expert_map()
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
