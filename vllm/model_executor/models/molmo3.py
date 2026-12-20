@@ -27,6 +27,7 @@ from vllm.model_executor.layers.linear import (
     ReplicatedLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import BaseMultiModalProcessorCache
@@ -817,6 +818,22 @@ class Molmo3ForConditionalGeneration(
             self.language_model.make_empty_intermediate_tensors
         )
 
+        # `--mm-encoder-only` leaves the language model unloaded, but
+        # `embed_multimodal` embeds the image layout tokens.
+        self.marker_embed_tokens = None
+        if vllm_config.model_config.get_multimodal_config().mm_encoder_only:
+            self.marker_embed_tokens = VocabParallelEmbedding(
+                config.text_config.vocab_size,
+                config.text_config.hidden_size,
+                quant_config=vllm_config.quant_config,
+                prefix=maybe_prefix(prefix, "marker_embed_tokens"),
+            )
+            mapper = self.hf_to_vllm_mapper
+            assert mapper is not None
+            self.hf_to_vllm_mapper = mapper | WeightsMapper(
+                orig_to_new_prefix={"model.transformer.wte.": "marker_embed_tokens."}
+            )
+
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings | None:
         embeds: list[torch.Tensor] = []
         for key in kwargs:
@@ -870,9 +887,12 @@ class Molmo3ForConditionalGeneration(
         feature_ids = (self.config.image_patch_id, self.config.image_low_res_id)
         feature_pos = [i for i, t in enumerate(token_ids) if t in feature_ids]
         device = features.device
-        embeds = self.language_model.embed_input_ids(
-            async_tensor_h2d(token_ids, device, torch.long)
+        embed_tokens = (
+            self.marker_embed_tokens
+            if self.marker_embed_tokens is not None
+            else self.language_model.embed_input_ids
         )
+        embeds = embed_tokens(async_tensor_h2d(token_ids, device, torch.long))
         return embeds.index_copy(
             0,
             async_tensor_h2d(feature_pos, device, torch.long),
