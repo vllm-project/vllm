@@ -245,3 +245,85 @@ def test_rotary_embedding_fp32_cache_with_bf16_query(cache_dtype, default_vllm_c
     if cache_dtype == torch.float32:
         _assert_gptj_fp64_rotation(out_query, query, saved_table, positions)
         _assert_gptj_fp64_rotation(out_key, key, saved_table, positions)
+
+
+def _noncollapsible_batch_view(x: torch.Tensor) -> torch.Tensor:
+    # Same logical values, but stride(0) != seq_len * stride(1).
+    return x.transpose(0, 1).contiguous().transpose(0, 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
+@pytest.mark.parametrize("is_neox_style", IS_NEOX_STYLE)
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("strided", ["q", "k", "qk"])
+@pytest.mark.parametrize("flat", [False, True])
+@torch.inference_mode()
+def test_rotary_embedding_noncollapsible_batch_stride(
+    default_vllm_config,
+    is_neox_style: bool,
+    dtype: torch.dtype,
+    strided: str,
+    flat: bool,
+) -> None:
+    """Rotate a non-collapsible batch-stride view using both strides.
+
+    A [seq_len, batch_size, ...] storage transposed to [batch_size, seq_len, ...]
+    has stride(0) != seq_len * stride(1), so the token row must be computed as
+    batch_idx * stride(0) + seq_idx * stride(1).
+    """
+    device = CUDA_DEVICES[0]
+    batch_size, seq_len = 2, 3
+    num_heads, num_kv_heads = 2, 1
+    head_size, rotary_dim = 64, 32
+    rope = get_rope(
+        head_size,
+        8,
+        is_neox_style,
+        {
+            "rope_type": "default",
+            "rope_theta": 10000,
+            "partial_rotary_factor": rotary_dim / head_size,
+        },
+    )
+    rope = rope.to(dtype=dtype, device=device)
+
+    positions = torch.tensor([[0, 1, 2], [3, 4, 5]], device=device, dtype=torch.int64)
+    if flat:
+        q_shape = (batch_size, seq_len, num_heads * head_size)
+        k_shape = (batch_size, seq_len, num_kv_heads * head_size)
+    else:
+        q_shape = (batch_size, seq_len, num_heads, head_size)
+        k_shape = (batch_size, seq_len, num_kv_heads, head_size)
+    q_contig = torch.randn(q_shape, device=device, dtype=dtype)
+    k_contig = torch.randn(k_shape, device=device, dtype=dtype)
+
+    ref_q, ref_k = rope.forward_static(
+        positions,
+        q_contig.clone(),
+        k_contig.clone(),
+        head_size,
+        rotary_dim,
+        rope.cos_sin_cache,
+        is_neox_style,
+    )
+
+    q = (
+        _noncollapsible_batch_view(q_contig)
+        if strided in ("q", "qk")
+        else q_contig.clone()
+    )
+    k = (
+        _noncollapsible_batch_view(k_contig)
+        if strided in ("k", "qk")
+        else k_contig.clone()
+    )
+    if strided in ("q", "qk"):
+        assert q.stride(0) != seq_len * q.stride(1)
+    if strided in ("k", "qk"):
+        assert k.stride(0) != seq_len * k.stride(1)
+
+    ops.rotary_embedding(positions, q, k, head_size, rope.cos_sin_cache, is_neox_style)
+
+    tol = ir.ops.rotary_embedding.get_tolerance(q.dtype)
+    torch.testing.assert_close(q, ref_q, **tol)
+    torch.testing.assert_close(k, ref_k, **tol)
