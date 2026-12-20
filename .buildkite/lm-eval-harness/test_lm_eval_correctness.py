@@ -148,10 +148,13 @@ def launch_lm_eval(eval_config, tp_size):
         "allow_deprecated_quantization=True,"
     )
 
-    if current_platform.is_rocm() and "Nemotron-3" in eval_config["model_name"]:
-        model_args += "attention_backend=TRITON_ATTN,"
-
-    attention_backend = eval_config.get("attention_backend", None)
+    attention_backend = eval_config.get("attention_backend")
+    if (
+        attention_backend is None
+        and current_platform.is_rocm()
+        and "Nemotron-3" in eval_config["model_name"]
+    ):
+        attention_backend = "TRITON_ATTN"
     if attention_backend is not None:
         model_args += f"attention_backend={attention_backend},"
 
@@ -171,42 +174,48 @@ def launch_lm_eval(eval_config, tp_size):
     hf_overrides = eval_config.get("hf_overrides", None)
 
     env_vars = eval_config.get("env_vars", None)
-    with scoped_env_vars(env_vars):
-        if current_platform.is_rocm():
-            model = get_model(backend).create_from_arg_string(
-                model_args,
-                {
-                    "batch_size": batch_size,
-                    "max_batch_size": None,
-                    "device": None,
-                    "hf_overrides": hf_overrides,
-                },
+    model = None
+    try:
+        with scoped_env_vars(env_vars):
+            if current_platform.is_rocm():
+                model = get_model(backend).create_from_arg_string(
+                    model_args,
+                    {
+                        "batch_size": batch_size,
+                        "max_batch_size": None,
+                        "device": None,
+                        "hf_overrides": hf_overrides,
+                    },
+                )
+                model_kwargs = {"metadata": simple_parse_args_string(model_args)}
+            else:
+                model = backend
+                if hf_overrides is not None:
+                    model_args = simple_parse_args_string(model_args)
+                    model_args["hf_overrides"] = hf_overrides
+                model_kwargs = {"model_args": model_args}
+            results = lm_eval.simple_evaluate(
+                model=model,
+                tasks=[task["name"] for task in eval_config["tasks"]],
+                num_fewshot=eval_config["num_fewshot"],
+                limit=eval_config["limit"],
+                # TODO(yeq): using chat template w/ fewshot_as_multiturn is
+                # supposed help text models. however, this is regressing
+                # measured strict-match for existing text models in CI, so
+                # only apply it for mm, or explicitly set
+                apply_chat_template=eval_config.get(
+                    "apply_chat_template", backend == "vllm-vlm"
+                ),
+                fewshot_as_multiturn=eval_config.get("fewshot_as_multiturn", False),
+                # Forward decoding and early-stop controls
+                # (e.g., max_gen_toks, until=...)
+                gen_kwargs=eval_config.get("gen_kwargs"),
+                batch_size=batch_size,
+                **model_kwargs,
             )
-            model_kwargs = {"metadata": simple_parse_args_string(model_args)}
-        else:
-            model = backend
-            if hf_overrides is not None:
-                model_args = simple_parse_args_string(model_args)
-                model_args["hf_overrides"] = hf_overrides
-            model_kwargs = {"model_args": model_args}
-        results = lm_eval.simple_evaluate(
-            model=model,
-            tasks=[task["name"] for task in eval_config["tasks"]],
-            num_fewshot=eval_config["num_fewshot"],
-            limit=eval_config["limit"],
-            # TODO(yeq): using chat template w/ fewshot_as_multiturn is supposed help
-            # text models. however, this is regressing measured strict-match for
-            # existing text models in CI, so only apply it for mm, or explicitly set
-            apply_chat_template=eval_config.get(
-                "apply_chat_template", backend == "vllm-vlm"
-            ),
-            fewshot_as_multiturn=eval_config.get("fewshot_as_multiturn", False),
-            # Forward decoding and early-stop controls (e.g., max_gen_toks, until=...)
-            gen_kwargs=eval_config.get("gen_kwargs"),
-            batch_size=batch_size,
-            **model_kwargs,
-        )
-    _shutdown_lm(model)
+    finally:
+        if model is not None:
+            _shutdown_lm(model)
     return results
 
 
