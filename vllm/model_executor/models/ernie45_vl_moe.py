@@ -60,6 +60,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import set_default_rope_theta
+from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from .ernie45_moe import Ernie4_5_MoeMLP
 from .interfaces import SupportsPP
@@ -184,6 +185,25 @@ class Ernie4_5_VLMoeAttention(nn.Module):
         # Output projection
         output, _ = self.o_proj(attn_output)
         return output
+
+
+def _split_tokens_by_modality(
+    visual_token_mask: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Text and vision token indices, or None without vision tokens."""
+    if visual_token_mask is None:
+        return None
+    mask = visual_token_mask.view(-1)
+    # Needed on the host to size the per-modality batches; read once per step.
+    with gpu_sync_allowed():
+        num_vision_tokens = int(mask.sum())
+    if num_vision_tokens == 0:
+        return None
+    vision_indices = torch.nonzero_static(mask, size=num_vision_tokens).view(-1)
+    text_indices = torch.nonzero_static(
+        ~mask, size=mask.numel() - num_vision_tokens
+    ).view(-1)
+    return text_indices, vision_indices
 
 
 class Ernie4_5_VLMoeMoE(nn.Module):
@@ -321,14 +341,14 @@ class Ernie4_5_VLMoeMoE(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        visual_token_mask: torch.Tensor,
+        token_indices: tuple[torch.Tensor, torch.Tensor] | None,
         **kwargs: object,
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        if visual_token_mask is not None and visual_token_mask.all():
+        if token_indices is not None and token_indices[0].numel() == 0:
             # only vision modal input
             router_logits, _ = self.vision_experts_gate(
                 hidden_states.to(dtype=torch.float32)
@@ -336,36 +356,28 @@ class Ernie4_5_VLMoeMoE(nn.Module):
             final_hidden_states = self.vision_experts(
                 hidden_states=hidden_states, router_logits=router_logits
             )
-        elif visual_token_mask is not None and visual_token_mask.any():
+        elif token_indices is not None:
             # text and vision modals input
-            visual_token_mask = visual_token_mask.repeat(1, self.hidden_size).bool()
-            text_token_mask = ~visual_token_mask
-            final_experts_hidden_states = torch.zeros_like(hidden_states)
+            text_indices, vision_indices = token_indices
+            final_hidden_states = torch.empty_like(hidden_states)
 
-            text_hidden_states = hidden_states[text_token_mask].reshape(
-                -1, self.hidden_size
-            )
-            vision_hidden_states = hidden_states[visual_token_mask].reshape(
-                -1, self.hidden_size
-            )
-
+            text_hidden_states = hidden_states.index_select(0, text_indices)
             text_router_logits, _ = self.text_experts_gate(
                 text_hidden_states.to(dtype=torch.float32)
             )
             text_output = self.text_experts(
                 hidden_states=text_hidden_states, router_logits=text_router_logits
             )
-            final_experts_hidden_states[text_token_mask] = text_output.flatten()
+            final_hidden_states.index_copy_(0, text_indices, text_output)
 
+            vision_hidden_states = hidden_states.index_select(0, vision_indices)
             vision_router_logits, _ = self.vision_experts_gate(
                 vision_hidden_states.to(dtype=torch.float32)
             )
             vision_output = self.vision_experts(
                 hidden_states=vision_hidden_states, router_logits=vision_router_logits
             )
-            final_experts_hidden_states[visual_token_mask] = vision_output.flatten()
-
-            final_hidden_states = final_experts_hidden_states
+            final_hidden_states.index_copy_(0, vision_indices, vision_output)
         else:
             # only text modal input
             text_router_logits, _ = self.text_experts_gate(
@@ -455,7 +467,7 @@ class Ernie4_5_VLMoeDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
-        visual_token_mask: torch.Tensor | None,
+        token_indices: tuple[torch.Tensor, torch.Tensor] | None,
         **kwargs: object,
     ) -> torch.Tensor:
         # Self Attention
@@ -474,7 +486,7 @@ class Ernie4_5_VLMoeDecoderLayer(nn.Module):
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
 
         if isinstance(self.mlp, Ernie4_5_VLMoeMoE):
-            hidden_states = self.mlp(hidden_states, visual_token_mask, **kwargs)
+            hidden_states = self.mlp(hidden_states, token_indices, **kwargs)
         else:
             hidden_states = self.mlp(hidden_states)
 
@@ -504,7 +516,9 @@ class Ernie4_5_VLMoeModel(nn.Module):
 
         self.im_patch_id = config.im_patch_id
 
-        if get_pp_group().is_first_rank:
+        if get_pp_group().is_first_rank or (
+            config.tie_word_embeddings and get_pp_group().is_last_rank
+        ):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -531,7 +545,9 @@ class Ernie4_5_VLMoeModel(nn.Module):
             self.norm = PPMissingLayer()
 
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            buffers={"visual_token_mask": torch.empty((0, 1), dtype=torch.uint8)},
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -556,15 +572,29 @@ class Ernie4_5_VLMoeModel(nn.Module):
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
+            visual_token_mask = intermediate_tensors["visual_token_mask"].bool()
 
+        token_indices = _split_tokens_by_modality(visual_token_mask)
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             hidden_states, residual = layer(
-                positions, hidden_states, residual, visual_token_mask, **kwargs
+                positions, hidden_states, residual, token_indices, **kwargs
             )
 
         if not get_pp_group().is_last_rank:
+            if visual_token_mask is None:
+                visual_token_mask = torch.zeros(
+                    (hidden_states.shape[0], 1),
+                    dtype=torch.uint8,
+                    device=hidden_states.device,
+                )
+            else:
+                visual_token_mask = visual_token_mask.to(torch.uint8)
             return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
+                {
+                    "hidden_states": hidden_states,
+                    "residual": residual,
+                    "visual_token_mask": visual_token_mask,
+                }
             )
 
         hidden_states, _ = self.norm(hidden_states, residual)
@@ -605,11 +635,10 @@ class Ernie4_5_VLMoeForCausalLM(nn.Module, SupportsPP):
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
+            if self.config.tie_word_embeddings:
+                self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
         else:
             self.lm_head = PPMissingLayer()
-
-        if self.config.tie_word_embeddings:
-            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
