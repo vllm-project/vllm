@@ -121,57 +121,30 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 ## Snapshot mode
 
-With prefix caching enabled, the engine uses snapshot matching and eviction by default on supported layouts. A snapshot records what the model needs to resume at one position, including the attention KV and any required recurrent state or window. It is unrelated to [initialized snapshots](initialized_snapshots.md).
+With prefix caching enabled, the engine matches and evicts whole snapshots on supported layouts. A snapshot holds everything a request needs to resume at one position: the attention KV plus any recurrent state or window. It is unrelated to [initialized snapshots](initialized_snapshots.md).
 
-Choose the mode with `--prefix-caching-mode`.
+Choose the mode with `--prefix-caching-mode`:
 
-- `auto` (default) selects snapshots for [supported setups](#supported-setups). Other setups keep block mode. Layouts made up entirely of full-attention groups use block lookup. Every aligned boundary is already a recovery point.
-- `block` uses block-level matching and eviction in the local cache. Both modes check that remote loads cover every required group.
-- `snapshot` checks support at startup and reports an error for unsupported configurations. A single cacheable full-attention group still uses block lookup.
+- `auto` (default) uses snapshots for [supported setups](#supported-setups) and block mode otherwise. All-full-attention layouts keep block lookup.
+- `block` uses block-level matching and eviction.
+- `snapshot` fails at startup on an unsupported setup.
 
-The mode does not enable prefix caching for a model that disables it. Use `--no-enable-prefix-caching` to turn off both implementations.
+The mode does not enable prefix caching; `--no-enable-prefix-caching` turns off both.
 
-On hybrid models, the cache saves a snapshot when all groups can resume at the same position. A preempted prefill can also save the state at its last completed chunk boundary. Tokens still in flight do not count.
-
-- **Match**: the deepest snapshot on the request's own path, the same hit block mode finds in the same cache. For sliding-window layouts without Mamba layers, a window whose blocks different snapshots hold also counts, as in block mode.
-- **Eviction**: least recently used snapshot first. Full attention evicts only snapshots without children, so a cached prefix never has a hole. For hybrid models, evicting a snapshot that has children drops only its state; evicting one without children frees its KV, then each ancestor left with neither a state nor children. With Mamba layers, superseded states go first, as in block mode (see [Superseded Mamba state eviction](#superseded-mamba-state-eviction)).
-- **Recency**: snapshots are refreshed as block mode refreshes the blocks behind them.
-    - Full attention: when a request finishes, its deepest snapshot and every ancestor of it become the most recently used, the deepest newest, as block mode refreshes every block a finished request held. A shared prefix (e.g. a system prompt) is therefore refreshed by every request that passes through it.
-    - Hybrid models: a state becomes the most recently used when a request that resumed from it or saved it lets go of it (it commits a deeper snapshot, or finishes), as block mode refreshes only the state blocks a request held. A state that later requests only pass through is not refreshed, so an earlier turn's state ages while the conversation goes on.
-- **Unresumable KV**: when a request releases a block with no cache references, the pool can reuse it immediately. Its hash remains available until the block is overwritten or explicitly evicted. The hash alone cannot produce a hybrid hit. These are the KV past a finished request's last saved state (hybrid models), duplicate copies of a cached prefix, and blocks that left a running request's sliding window.
-
-Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning. With `--kv-cache-metrics`, a block counts as evicted when snapshot mode uncaches it.
-
-Snapshot mode delays `BlockRemoved` events until the last cached copy of a key is gone, then sends all pending removals for that key. Routers can track presence by group and hash within each source and storage medium. In `kv_cache_report_mode="full"`, reusing a block also emits `BlockStored`. Treat repeated reports as updates to the same key and clear the source’s entries on `AllBlocksCleared`. Event counts do not measure physical copies.
-
-### Hits compared with block mode
-
-- Without memory pressure, a request usually hits the same number of tokens in both modes. On hybrid and sliding-window models, snapshot mode saves and frees states at slightly different points, so some requests hit deeper or shallower than in block mode (for example, the next turn of a sliding-window conversation can hit the end of the previous turn, past where block mode hits).
-- Under memory pressure, the two modes evict different blocks, so a hit can be shorter or longer than in block mode, by up to the whole prompt.
-- A hit of the same length can use a different copy of a block, computed in a different step (for example decode instead of prefill), so greedy outputs can differ in rare tokens, as they can in block mode after an eviction.
-
-Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemptions` and `vllm:kv_cache_usage_perc` against an explicit `--prefix-caching-mode block` run on the same workload.
+Without memory pressure, hits usually match block mode. On hybrid and sliding-window models, states are saved and freed at slightly different points, and under pressure the two modes evict different blocks, so a hit can be shorter or longer. Idle snapshot blocks count as free, so admission and `vllm:kv_cache_usage_perc` keep their meaning. `BlockRemoved` is sent when the last cached copy of a key is gone.
 
 ### Supported setups
 
 | Setup | Snapshot mode |
 | --- | --- |
-| Full attention, including MLA, with one or several KV cache groups | `auto` uses block lookup for all-full-attention layouts. Explicit `snapshot` can index multiple groups. A single cacheable full-attention group uses block lookup after configuration checks pass. |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
-| Speculative decoding | yes |
+| Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes |
+| Speculative decoding, including DFlash and DSpark drafters | yes |
 | Tensor, pipeline and data parallelism | yes |
-| KV connectors | Requires multi-group support (`SupportsHMA`) from the connector and every child of a composite connector. See the restrictions below. |
-| Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes (a snapshot holds each such group's window at its position) |
-| DFlash and DSpark drafters (a sliding window read only before the end of the request) | yes (a hit checks the drafter blocks the request reads, as block mode does) |
-| Models without a full-attention group (e.g. Mamba-only) | no |
-| Other KV cache group types (e.g. sparse sliding window, HiSparse, `StaticSinkAttention`, R-SWA) | no |
-| Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | yes |
-| Decode context parallelism | yes, except with sliding-window or chunked local attention, including DFlash and DSpark drafters |
-| Prefill context parallelism | no |
-
-With a KV connector, snapshot mode requires speculative decoding and context parallelism to be disabled. Both cache modes use the same block transfer API. A load must cover every required prefix group at the chosen boundary. A prefill worker can supply a missing recurrent state when the local attention prefix extends past the last complete snapshot. Other groups, including sliding windows, must cover that prefix. If the transfer falls through, local execution uses the last complete snapshot. An asynchronous load becomes reusable only after the worker reports success.
-
-With lazy CPU offload, the connector considers free slots first and then idle blocks held by snapshots. It pins the source blocks for the duration of the copy. For unsupported connector configurations, `auto` runs block mode.
+| `--prefix-match-unit` and sub-block Mamba checkpoints | yes |
+| Decode context parallelism | yes, except with sliding-window or chunked local attention |
+| KV connectors | only multi-group (`SupportsHMA`) connectors, without speculative decoding or context parallelism |
+| Prefill context parallelism, models without full attention, other group types (e.g. HiSparse, R-SWA) | no |
 
 ## Example workloads
 
