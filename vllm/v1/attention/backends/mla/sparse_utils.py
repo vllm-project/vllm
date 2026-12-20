@@ -232,31 +232,46 @@ class ConvertReqIndexToGlobalIndexKernel(
         out_val = tl.where(is_invalid_tok, -1, out_val)
 
         if COMPACT_TO_FRONT:
-            # Scatter valid slots to a contiguous prefix. A per-tile exclusive prefix
-            # sum gives each valid lane a distinct local offset; one atomic add of the
-            # tile's valid count reserves a contiguous base across racing tiles. The
-            # out buffer is pre-filled with -1, so unwritten tail slots stay -1.
-            # With no racing tiles the base is 0 and the allocator becomes a store.
+            # Scatter valid slots to a contiguous prefix. When a single tile
+            # owns the full row and valid entries already occupy [0, C) (full,
+            # empty, or prefix-contiguous), emit a single vectorized in-place
+            # store (out_val is already -1 on invalid lanes) and avoid the
+            # tl.cumsum scatter and shared-memory layout transpose.
             is_valid = (~is_invalid_tok).to(tl.int32)
-            local_offset = tl.cumsum(is_valid) - is_valid
             tile_valid_count = tl.sum(is_valid)
             if SINGLE_TILE:
-                base = 0
                 tl.store(valid_count_ptr + token_id, tile_valid_count)
-            else:
-                base = tl.atomic_add(valid_count_ptr + token_id, tile_valid_count)
-            dest = base + local_offset
-            out_ptr_dest = out_ptr + token_id * out_stride0 + dest * out_stride1
-            tl.store(out_ptr_dest, out_val, mask=is_valid == 1)
-            if SINGLE_TILE:
-                # This program owns both the compacted prefix and its padding.
-                # The stores are disjoint, so no separate initialization is needed.
-                tl.store(
-                    out_ptr + token_id * out_stride0 + indice_id * out_stride1,
-                    -1,
-                    mask=(indice_id >= tile_valid_count)
-                    & (indice_id < NUM_TOPK_TOKENS),
+                already_compact = (tile_valid_count == NUM_TOPK_TOKENS) | (
+                    tile_valid_count == 0
                 )
+                if not already_compact:
+                    max_valid_idx = tl.max(tl.where(is_valid == 1, indice_id, -1))
+                    already_compact = max_valid_idx < tile_valid_count
+                if already_compact:
+                    out_ptr_ij = (
+                        out_ptr + token_id * out_stride0 + indice_id * out_stride1
+                    )
+                    tl.store(out_ptr_ij, out_val, mask=indice_id < NUM_TOPK_TOKENS)
+                else:
+                    local_offset = tl.cumsum(is_valid) - is_valid
+                    out_ptr_dest = (
+                        out_ptr + token_id * out_stride0 + local_offset * out_stride1
+                    )
+                    tl.store(out_ptr_dest, out_val, mask=is_valid == 1)
+                    # This program owns both the compacted prefix and its padding.
+                    # The stores are disjoint, so no separate initialization is needed.
+                    tl.store(
+                        out_ptr + token_id * out_stride0 + indice_id * out_stride1,
+                        -1,
+                        mask=(indice_id >= tile_valid_count)
+                        & (indice_id < NUM_TOPK_TOKENS),
+                    )
+            else:
+                local_offset = tl.cumsum(is_valid) - is_valid
+                base = tl.atomic_add(valid_count_ptr + token_id, tile_valid_count)
+                dest = base + local_offset
+                out_ptr_dest = out_ptr + token_id * out_stride0 + dest * out_stride1
+                tl.store(out_ptr_dest, out_val, mask=is_valid == 1)
         else:
             # Store results in place (input column == output column).
             out_ptr_ij = out_ptr + token_id * out_stride0 + indice_id * out_stride1

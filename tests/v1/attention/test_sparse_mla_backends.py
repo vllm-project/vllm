@@ -2865,6 +2865,225 @@ def test_triton_convert_returns_valid_counts(num_topk_tokens: int, reuse_buffers
         assert torch.all(result[row, num_valid:] == -1)
 
 
+@pytest.mark.parametrize("num_topk_tokens", [128, 2048, 2176, 4224, 8192])
+@pytest.mark.parametrize("reuse_buffers", [False, True])
+def test_triton_convert_compact_fastpath_mixed_rows_and_cudagraph(
+    num_topk_tokens: int, reuse_buffers: bool
+):
+    """Verify compact fastpath on mixed rows, prefill workspace, DCP, and CUDAGraph."""
+    from vllm.v1.attention.backends.mla.sparse_utils import (
+        _remap_tiling,
+        triton_filter_and_convert_dcp_index,
+    )
+
+    single_tile, _, _, _ = _remap_tiling(num_topk_tokens, 128, True)
+
+    device = torch.device(DEVICE_TYPE)
+    num_tokens = 6
+    block_size = 64
+    max_blocks_per_req = 16
+    max_valid_tok = block_size * max_blocks_per_req
+
+    req_id = torch.tensor([0, 0, 1, 1, 0, 1], dtype=torch.int32, device=device)
+    block_table = torch.arange(
+        2 * max_blocks_per_req, dtype=torch.int32, device=device
+    ).view(2, max_blocks_per_req)
+
+    token_indices = torch.full(
+        (num_tokens, num_topk_tokens), -1, dtype=torch.int32, device=device
+    )
+    # Row 0: full valid (C == K)
+    token_indices[0] = (
+        torch.arange(num_topk_tokens, dtype=torch.int32, device=device) % max_valid_tok
+    )
+    # Row 1: short prefix-contiguous (0 < C < K)
+    short_c = num_topk_tokens // 3
+    token_indices[1, :short_c] = (
+        torch.arange(short_c, dtype=torch.int32, device=device) % max_valid_tok
+    )
+    # Row 2: all-empty (C == 0)
+    # Row 3: interior -1 hole
+    token_indices[3] = (
+        torch.arange(num_topk_tokens, dtype=torch.int32, device=device) % max_valid_tok
+    )
+    token_indices[3, 17] = -1
+    token_indices[3, min(63, num_topk_tokens - 1)] = -1
+    # Row 4: OOB block_id hole (triggers ~valid_block interior invalid slot)
+    token_indices[4] = (
+        torch.arange(num_topk_tokens, dtype=torch.int32, device=device) % max_valid_tok
+    )
+    token_indices[4, 23] = max_valid_tok + 5
+    # Row 5: prefill workspace row (short prefix-contiguous)
+    prefill_c = min(97, num_topk_tokens)
+    token_indices[5, :prefill_c] = (
+        torch.arange(prefill_c, dtype=torch.int32, device=device) % max_valid_tok
+    )
+
+    prefill_req_ids = torch.tensor(
+        [-1, -1, -1, -1, -1, 0], dtype=torch.int32, device=device
+    )
+    workspace_starts = torch.tensor([500], dtype=torch.int32, device=device)
+
+    def _compute_expected(
+        indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ref_uncompacted = triton_convert_req_index_to_global_index(
+            req_id,
+            block_table,
+            indices,
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=num_topk_tokens,
+            HAS_PREFILL_WORKSPACE=True,
+            prefill_workspace_request_ids=prefill_req_ids,
+            prefill_workspace_starts=workspace_starts,
+            return_valid_counts=False,
+        )
+        assert isinstance(ref_uncompacted, torch.Tensor)
+        exp_counts = (ref_uncompacted >= 0).sum(dim=1).to(torch.int32)
+        exp_compact = torch.full_like(ref_uncompacted, -1)
+        for r in range(num_tokens):
+            vals = ref_uncompacted[r][ref_uncompacted[r] >= 0]
+            exp_compact[r, : vals.numel()] = vals
+        return exp_counts, exp_compact
+
+    orig_indices = token_indices.clone()
+    orig_counts, orig_compact = _compute_expected(orig_indices)
+
+    def _run_once(out_buf, vc_buf):
+        kwargs = dict(out=out_buf, valid_counts_out=vc_buf) if reuse_buffers else {}
+        return triton_convert_req_index_to_global_index(
+            req_id,
+            block_table,
+            token_indices,
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=num_topk_tokens,
+            HAS_PREFILL_WORKSPACE=True,
+            prefill_workspace_request_ids=prefill_req_ids,
+            prefill_workspace_starts=workspace_starts,
+            return_valid_counts=True,
+            **kwargs,
+        )
+
+    def _assert_matches(
+        actual_out: torch.Tensor,
+        actual_vc: torch.Tensor,
+        exp_counts: torch.Tensor,
+        exp_compact: torch.Tensor,
+        compact_rows: tuple[int, ...],
+    ) -> None:
+        assert torch.equal(actual_vc, exp_counts)
+        for r in range(num_tokens):
+            c = int(exp_counts[r].item())
+            if single_tile and r in compact_rows:
+                # Already-compact SINGLE_TILE rows preserve exact order and -1 tail.
+                assert torch.equal(actual_out[r], exp_compact[r])
+            else:
+                assert torch.equal(
+                    actual_out[r, :c].sort().values,
+                    exp_compact[r, :c].sort().values,
+                )
+                assert torch.all(actual_out[r, c:] == -1)
+
+    orig_compact_rows = (0, 1, 2, 5)
+    out_buf = torch.full_like(token_indices, 123456)
+    vc_buf = torch.full((num_tokens,), 777, dtype=torch.int32, device=device)
+    eager_out, eager_vc = _run_once(out_buf, vc_buf)
+    _assert_matches(eager_out, eager_vc, orig_counts, orig_compact, orig_compact_rows)
+
+    if current_platform.is_cuda():
+        # Build swapped input that flips compact rows <-> interior-hole rows in-place.
+        swapped_indices = torch.full_like(token_indices, -1)
+        # Row 0 (was full compact) -> interior -1 holes + shorter valid tail
+        swapped_indices[0, : short_c + 10] = (
+            torch.arange(short_c + 10, dtype=torch.int32, device=device) % max_valid_tok
+        )
+        swapped_indices[0, 5] = -1
+        swapped_indices[0, short_c] = -1
+        # Row 1 (was compact prefix) -> interior -1 hole with trailing valid slot
+        swapped_indices[1, :short_c] = (
+            torch.arange(short_c, dtype=torch.int32, device=device) % max_valid_tok
+        )
+        swapped_indices[1, 3] = -1
+        swapped_indices[1, num_topk_tokens - 1] = 7
+        # Row 2 (was empty) -> OOB block_id hole with valid slots after it
+        swapped_indices[2, :16] = torch.arange(16, dtype=torch.int32, device=device)
+        swapped_indices[2, 4] = max_valid_tok + 9
+        # Row 3 (was interior -1 hole) -> compact prefix
+        swapped_c = num_topk_tokens // 4
+        swapped_indices[3, :swapped_c] = (
+            torch.arange(swapped_c, dtype=torch.int32, device=device) % max_valid_tok
+        )
+        # Row 4 (was OOB hole) -> empty (C == 0)
+        # Row 5 (was prefill compact) -> prefill interior -1 hole
+        swapped_indices[5, :prefill_c] = (
+            torch.arange(prefill_c, dtype=torch.int32, device=device) % max_valid_tok
+        )
+        swapped_indices[5, 11] = -1
+        swapped_counts, swapped_compact = _compute_expected(swapped_indices)
+        swapped_compact_rows = (3, 4)
+
+        graph_out_buf = torch.full_like(token_indices, 123456)
+        graph_vc_buf = torch.full((num_tokens,), 777, dtype=torch.int32, device=device)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            _run_once(graph_out_buf, graph_vc_buf)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            g_out, g_vc = _run_once(graph_out_buf, graph_vc_buf)
+
+        # Replay 1 (original), Replay 2 (compact <-> hole flip), Replay 3 (restore),
+        # polluting g_out (including tail slots) and g_vc before every replay.
+        for inp, exp_c, exp_out, c_rows in (
+            (orig_indices, orig_counts, orig_compact, orig_compact_rows),
+            (swapped_indices, swapped_counts, swapped_compact, swapped_compact_rows),
+            (orig_indices, orig_counts, orig_compact, orig_compact_rows),
+        ):
+            token_indices.copy_(inp)
+            g_out.fill_(123456)
+            g_vc.fill_(777)
+            graph.replay()
+            torch.accelerator.synchronize()
+            _assert_matches(g_out, g_vc, exp_c, exp_out, c_rows)
+
+    # DCP dcp_size=2 interior remote-rank holes fallback check across both ranks.
+    dcp_row0_total = 0
+    for dcp_rank in (0, 1):
+        dcp_out, dcp_vc = triton_filter_and_convert_dcp_index(
+            req_id[:4],
+            block_table,
+            orig_indices[:4],
+            dcp_size=2,
+            dcp_rank=dcp_rank,
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=num_topk_tokens,
+            return_valid_counts=True,
+            compact_valid_to_front=True,
+        )
+        dcp_ref = triton_filter_and_convert_dcp_index(
+            req_id[:4],
+            block_table,
+            orig_indices[:4],
+            dcp_size=2,
+            dcp_rank=dcp_rank,
+            BLOCK_SIZE=block_size,
+            NUM_TOPK_TOKENS=num_topk_tokens,
+            return_valid_counts=False,
+            compact_valid_to_front=False,
+        )
+        assert isinstance(dcp_ref, torch.Tensor)
+        assert torch.equal(dcp_vc, (dcp_ref >= 0).sum(dim=1).to(torch.int32))
+        dcp_row0_total += int(dcp_vc[0].item())
+        for r in range(4):
+            c = int(dcp_vc[r].item())
+            assert torch.equal(
+                dcp_out[r, :c].sort().values, dcp_ref[r][dcp_ref[r] >= 0].sort().values
+            )
+            assert torch.all(dcp_out[r, c:] == -1)
+    assert dcp_row0_total == num_topk_tokens
+
+
 def test_hisparse_generic_stream_orders_ipc_event():
     """Generic copy streams must record IPC events and restore the compute stream."""
     from vllm.v1.hisparse.backend import CUDAHiSparseBackend
