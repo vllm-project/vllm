@@ -527,6 +527,78 @@ def test_kernels_hidden_size(
         )
 
 
+@pytest.mark.parametrize(
+    "op", ["shrink_atomic", "shrink_kernel", "expand_add", "expand_overwrite"]
+)
+@pytest.mark.parametrize("nslices", [2, 3])
+@pytest.mark.parametrize("device", DEVICES)
+def test_kernels_skip_masked_slices(op, nslices, device, monkeypatch):
+    """A (slot, slice) pair with mask 0 must not be read: its weights are NaN,
+    and the output must equal the unmasked kernel with those weights zeroed."""
+    set_random_seed(0)
+    op_type, mode = op.split("_")
+    num_loras = 4
+    data = generate_data_for_nslices(
+        8, 2048, num_loras, 16, 4, nslices, torch.bfloat16, op_type, device
+    )
+    _, token_nums = data.meta()
+    lora_meta = LoRAKernelMeta.make(
+        max_loras=num_loras, max_num_tokens=token_nums, device=device
+    )
+    lora_meta.prepare_tensors(data.token_lora_mapping)
+    meta = lora_meta.meta_args(token_nums=token_nums, specialize_active_lora=False)
+    mask = torch.ones(num_loras, nslices, dtype=torch.int32, device=device)
+    mask[0, 0] = mask[1, -1] = 0
+    mask[2] = 0
+    zeroed = [w.clone() for w in data.lora_weights]
+    poisoned = [w.clone() for w in data.lora_weights]
+    for slot, s in (mask == 0).nonzero().tolist():
+        zeroed[s][slot] = 0
+        poisoned[s][slot] = float("nan")
+    ref, out = data.our_out_tensor.clone(), data.our_out_tensor.clone()
+    if mode == "overwrite":
+        ref.zero_()
+        out.zero_()
+
+    def run(weights, y, **kw):
+        _LORA_A_PTR_DICT.clear()
+        _LORA_B_PTR_DICT.clear()
+        if op_type == "shrink":
+            triton_ops.lora_shrink(
+                data.inputs_tensor, weights, y, *meta, 0.5, split_k_reduction=mode, **kw
+            )
+        else:
+            triton_ops.lora_expand(
+                data.inputs_tensor,
+                weights,
+                y,
+                *meta,
+                offset_start=0,
+                add_inputs=mode == "add",
+                **kw,
+            )
+
+    with _dict_lock:
+        run(zeroed, ref)
+        # Also NaN-fill uninitialized memory, so the split-K partials of masked
+        # pairs cannot pass as zeros left over from the reference run.
+        monkeypatch.setattr(
+            torch.utils.deterministic, "fill_uninitialized_memory", True
+        )
+        was_on = torch.are_deterministic_algorithms_enabled()
+        warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        try:
+            run(poisoned, out, slice_mask=mask)
+        finally:
+            torch.use_deterministic_algorithms(was_on, warn_only=warn_only)
+    assert not out.isnan().any()
+    if mode == "atomic":
+        assert_close(out, ref)
+    else:
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 def test_add_lora_fused_moe_early_exit(device):
     """Ensures add_lora_fused_moe does not invoke the LoRA kernel or

@@ -29,6 +29,7 @@ from vllm.lora.model_manager import (
     LoRAMapping,
     LoRAModelManager,
     LRUCacheLoRAModelManager,
+    _set_lora_slice_mask,
     from_layer,
 )
 from vllm.lora.peft_helper import PEFTHelper
@@ -711,6 +712,50 @@ def test_dummy_3d_moe_lora_is_sized_by_global_experts(ep_size):
 
     assert dummy.loras["experts"].lora_a.shape[0] == rank * global_experts
     assert dummy.loras["experts.base_layer"].lora_a.shape[0] == rank * global_experts
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_activate_adapter_sets_slice_mask(
+    default_vllm_config, dist_init, dummy_model_gate_up, device
+):
+    """The LoRA kernels skip (slot, slice) pairs whose mask is 0. Nothing is
+    skipped before the manager sets a slot; activating an adapter then marks
+    exactly the slices it has weights for, and none of a module it does not
+    target."""
+    manager = LoRAModelManager(
+        dummy_model_gate_up,
+        2,
+        2,
+        2,
+        LoRAConfig(
+            max_lora_rank=8, max_cpu_loras=2, max_loras=2, lora_dtype=DEFAULT_DTYPE
+        ),
+        torch.device(device),
+        default_vllm_config,
+    )
+    gate_up = manager.modules["gate_up_proj"]
+    assert gate_up.lora_slice_mask.tolist() == [[1, 1], [1, 1]]
+    dummy = manager.create_dummy_lora(1, 8, EMBEDDING_MODULES)
+    loras = {k: v for k, v in dummy.loras.items() if k in ("gate_up_proj", "dense2")}
+    loras["gate_up_proj"].lora_a[1] = loras["gate_up_proj"].lora_b[1] = None
+    assert manager.add_adapter(LoRAModel(1, 8, loras))
+    assert manager.activate_adapter(1)
+    slot = manager.lora_index_to_id.index(1)
+    assert gate_up.lora_slice_mask[slot].tolist() == [1, 0]
+    assert manager.modules["dense2"].lora_slice_mask[slot].tolist() == [1]
+    assert manager.modules["dense1"].lora_slice_mask[slot].tolist() == [0]
+    # The next adapter in the same slot targets every slice again.
+    assert manager.deactivate_adapter(1)
+    assert manager.add_adapter(manager.create_dummy_lora(2, 8, EMBEDDING_MODULES))
+    assert manager.activate_adapter(2)
+    assert manager.lora_index_to_id.index(2) == slot
+    assert gate_up.lora_slice_mask[slot].tolist() == [1, 1]
+    assert manager.modules["dense1"].lora_slice_mask[slot].tolist() == [1]
+    # Groups that don't line up with the slices run every slice.
+    _set_lora_slice_mask(gate_up, slot, None)
+    one_group = LoRALayerWeights("gate_up_proj", 8, 1.0, [torch.ones(1)], [None])
+    _set_lora_slice_mask(gate_up, slot, one_group)
+    assert gate_up.lora_slice_mask[slot].tolist() == [1, 1]
 
 
 @pytest.mark.parametrize("device", DEVICES)

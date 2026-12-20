@@ -33,6 +33,7 @@ def _lora_expand_kernel(
     lora_token_start_loc,
     lora_ids,
     slice_start_loc,
+    slice_mask,
     input_d0_stride,
     input_d1_stride,
     input_d2_stride,  # 1
@@ -51,6 +52,7 @@ def _lora_expand_kernel(
     SLICE_NUM: tl.constexpr,
     SAME_STRIDE: tl.constexpr,
     USE_GDC: tl.constexpr,
+    HAS_SLICE_MASK: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     cta_n_num = tl.cdiv(N, BLOCK_N)
@@ -64,6 +66,8 @@ def _lora_expand_kernel(
     lora_idx = tl.program_id(axis=2)
 
     lora_id = tl.load(lora_ids + lora_idx)
+    if HAS_SLICE_MASK:
+        targeted = tl.load(slice_mask + tl.maximum(lora_id, 0) * SLICE_NUM + slice_id)
     if lora_id == -1:
         # Early exit for the no-lora case.
         return
@@ -74,6 +78,10 @@ def _lora_expand_kernel(
     if cta_m_offset >= lora_m_size:
         # Early exit CTA.
         return
+    # Skip slots whose adapter has no weights for this slice.
+    if HAS_SLICE_MASK:  # noqa: SIM102 (constexpr branch)
+        if targeted == 0:
+            return
 
     # When the output dimensions of each slice are the same,cur_n=N, otherwise
     # cur_n=tl.load(output_hs_ptr + slice_id), this situation exists in GQA's
@@ -146,6 +154,7 @@ def _lora_expand(
     num_active_loras: torch.Tensor,  # CPU tensor [1], number of active LoRAs
     offset_start: int = 0,
     add_inputs: bool = False,
+    slice_mask: torch.Tensor | None = None,
 ) -> None:
     """Args:
     inputs (torch.Tensor): input tensor
@@ -170,6 +179,8 @@ def _lora_expand(
         Defaults to 0.
     add_inputs (bool, optional): Whether to add the input tensor to the
         output tensor. Defaults to False.
+    slice_mask (torch.Tensor | None): [max_loras, num_slices] int32; slots
+        with 0 skip that slice and leave the output unchanged.
 
     """
     assert no_lora_flag_cpu.numel() == 1
@@ -207,6 +218,9 @@ def _lora_expand(
     MAX_LORAS = lora_ids.size(0)
     CAST_TYPE = False
     NUM_SLICES = len(lora_b_weights)
+    if slice_mask is not None:
+        assert slice_mask.dtype == torch.int32 and slice_mask.is_contiguous()
+        assert slice_mask.shape == (lora_b_weights[0].size(0), NUM_SLICES)
 
     # Triton kernel configs.
     kernel_config = get_lora_op_configs(
@@ -260,6 +274,7 @@ def _lora_expand(
         lora_token_start_loc,
         lora_ids,
         slice_start_tensor,
+        slice_mask,
         inputs.stride(0),
         inputs.stride(1),
         inputs.stride(2),
@@ -278,6 +293,7 @@ def _lora_expand(
         NUM_SLICES,
         same_stride,
         use_gdc,
+        slice_mask is not None,
         num_warps=NUM_WARPS,
         num_ctas=NUM_CTAS,
         num_stages=NUM_STAGES,

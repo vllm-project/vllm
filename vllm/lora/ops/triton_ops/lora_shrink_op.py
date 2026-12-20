@@ -32,6 +32,7 @@ def _lora_shrink_reduce_kernel(
     lora_token_start_loc,
     lora_ids,
     scaling,
+    slice_mask,
     partial_d0_stride,
     partial_d1_stride,
     partial_d2_stride,
@@ -43,6 +44,8 @@ def _lora_shrink_reduce_kernel(
     BLOCK_N: tl.constexpr,
     SPLIT_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
+    SLICE_NUM: tl.constexpr,
+    HAS_SLICE_MASK: tl.constexpr,
 ):
     cta_n_num = tl.cdiv(N, BLOCK_N)
     cta_m_num = tl.cdiv(M, BLOCK_M)
@@ -57,6 +60,8 @@ def _lora_shrink_reduce_kernel(
     slice_id = tl.program_id(axis=1)
     lora_idx = tl.program_id(axis=2)
     lora_id = tl.load(lora_ids + lora_idx)
+    if HAS_SLICE_MASK:
+        targeted = tl.load(slice_mask + tl.maximum(lora_id, 0) * SLICE_NUM + slice_id)
     if lora_id == -1:
         return
 
@@ -64,6 +69,9 @@ def _lora_shrink_reduce_kernel(
     cta_m_offset = pid_m * BLOCK_M
     if cta_m_offset >= lora_m_size:
         return
+    if HAS_SLICE_MASK:  # noqa: SIM102 (constexpr branch)
+        if targeted == 0:
+            return
 
     cta_m_len = min(BLOCK_M, lora_m_size - cta_m_offset)
     lora_m_indices_start = tl.load(lora_token_start_loc + lora_idx)
@@ -109,6 +117,7 @@ def _lora_shrink_kernel(
     lora_token_start_loc,
     lora_ids,
     scaling,
+    slice_mask,
     input_d0_stride,
     input_d1_stride,
     lora_d0_stride,
@@ -125,6 +134,7 @@ def _lora_shrink_kernel(
     GROUP_SIZE_M: tl.constexpr,
     SLICE_NUM: tl.constexpr,
     USE_GDC: tl.constexpr,
+    HAS_SLICE_MASK: tl.constexpr,
     launch_pdl: tl.constexpr,
     STORE_PARTIALS: tl.constexpr = False,
     output_split_stride=0,
@@ -155,6 +165,8 @@ def _lora_shrink_kernel(
     lora_idx = tl.program_id(axis=2)
 
     lora_id = tl.load(lora_ids + lora_idx)
+    if HAS_SLICE_MASK:
+        targeted = tl.load(slice_mask + tl.maximum(lora_id, 0) * SLICE_NUM + slice_id)
     if lora_id == -1:
         # Early exit for the no-lora case.
         return
@@ -165,6 +177,10 @@ def _lora_shrink_kernel(
     if cta_m_offset >= lora_m_size:
         # Early exit CTA.
         return
+    # Skip slots whose adapter has no weights for this slice.
+    if HAS_SLICE_MASK:  # noqa: SIM102 (constexpr branch)
+        if targeted == 0:
+            return
 
     # num rows this CTA should process.
     cta_m_len = min(BLOCK_M, lora_m_size - cta_m_offset)
@@ -228,6 +244,7 @@ def _lora_shrink(
     num_active_loras: torch.Tensor,  # CPU tensor [1], number of active LoRAs
     scaling: float,
     split_k_reduction: str = "atomic",
+    slice_mask: torch.Tensor | None = None,
 ) -> None:
     """Args:
     inputs (torch.Tensor): Input tensor
@@ -253,6 +270,8 @@ def _lora_shrink(
         torch.compile treats it as dynamic rather than a constant.
     scaling (float): Scaling factor.
     split_k_reduction (str): `atomic` or a separate `kernel` reduction.
+    slice_mask (torch.Tensor | None): [max_loras, num_slices] int32; slots
+        with 0 skip that slice.
 
     """
     assert no_lora_flag_cpu.numel() == 1
@@ -300,6 +319,9 @@ def _lora_shrink(
     )
     N, K = lora_a_weights[0].shape[-2:]  # K=hidden_size,N=rank
     NUM_SLICES = len(lora_a_weights)
+    if slice_mask is not None:
+        assert slice_mask.dtype == torch.int32 and slice_mask.is_contiguous()
+        assert slice_mask.shape == (lora_a_weights[0].size(0), NUM_SLICES)
     MAX_LORAS = lora_ids.size(0)
 
     # Triton kernel configs
@@ -362,6 +384,7 @@ def _lora_shrink(
         lora_token_start_loc,
         lora_ids,
         scaling,
+        slice_mask,
         inputs.stride(0),
         inputs.stride(1),
         lora_strides_d0,
@@ -378,6 +401,7 @@ def _lora_shrink(
         GROUP_SIZE_M,
         NUM_SLICES,
         use_gdc,
+        slice_mask is not None,
         num_warps=NUM_WARPS,
         num_ctas=NUM_CTAS,
         num_stages=NUM_STAGES,
@@ -395,12 +419,15 @@ def _lora_shrink(
             lora_token_start_loc,
             lora_ids,
             scaling,
+            slice_mask,
             *partials.stride(),
             *output_tensor.stride(),
             BLOCK_M,
             BLOCK_N,
             SPLIT_K,
             GROUP_SIZE_M,
+            NUM_SLICES,
+            slice_mask is not None,
             num_warps=NUM_WARPS,
             num_stages=NUM_STAGES,
         )
