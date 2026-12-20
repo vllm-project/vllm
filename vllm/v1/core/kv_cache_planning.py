@@ -314,9 +314,18 @@ def unify_kv_cache_spec_page_size(
         issubclass(lc.manager_cls, ChunkedLocalAttentionManager)
         for lc in layer_configs.values()
     )
-    # Scaling a group whose manager lacks fine-grained hash lookup would
-    # disable Mamba sub-block prefix-cache hits.
-    has_mamba_prefix_caching = any(
+    has_non_pc_mamba = any(
+        issubclass(lc.manager_cls, MambaManager)
+        and not (
+            isinstance(lc.manager_config.params, MambaManager.Params)
+            and lc.manager_config.params.enable_prefix_caching
+        )
+        for lc in layer_configs.values()
+    )
+    # Scaling a group whose manager lacks fine-grained hash lookup, or raising
+    # the prefix-cacheable GCD hash_block_size, would disable or coarsen Mamba
+    # sub-block prefix-cache hits.
+    has_mamba_prefix_caching = not has_non_pc_mamba and any(
         isinstance(lc.manager_config.params, MambaManager.Params)
         and lc.manager_config.params.enable_prefix_caching
         for lc in layer_configs.values()
@@ -374,38 +383,88 @@ def unify_kv_cache_spec_page_size(
         new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
 
     if deferred_nondivisible:
-        lcm_cap: int | None = None
-        if can_scale_padded_blocks and preserve_scheduler_block_size:
-            eff_sizes = [
-                lc.spec.block_size
-                * (
-                    dcp_world_size
-                    if isinstance(lc.spec, AttentionSpec) and lc.spec.dcp_sharded
-                    else 1
-                )
-                for lc in (
-                    *new_layer_configs.values(),
-                    *(lc for _, lc in deferred_nondivisible),
-                )
-            ]
-            lcm_cap = math.lcm(*eff_sizes)
-        for layer_name, layer_config in deferred_nondivisible:
-            layer_spec = layer_config.spec
-            assert isinstance(layer_spec, AttentionSpec)
-            ratio = (
-                _largest_padded_block_scale(
-                    layer_config,
-                    max_page_size,
-                    lcm_cap=lcm_cap,
-                    dcp_world_size=dcp_world_size,
-                )
-                if can_scale_padded_blocks
-                and (
-                    not has_mamba_prefix_caching
-                    or layer_config.manager_cls.supports_fine_grained_hash_lookup
-                )
+
+        def _eff_block_size(lc: KVCacheLayerConfig, block_size: int) -> int:
+            return block_size * (
+                dcp_world_size
+                if isinstance(lc.spec, AttentionSpec) and lc.spec.dcp_sharded
                 else 1
             )
+
+        all_baseline = (
+            *new_layer_configs.values(),
+            *(lc for _, lc in deferred_nondivisible),
+        )
+        lcm_cap: int | None = None
+        if can_scale_padded_blocks and preserve_scheduler_block_size:
+            lcm_cap = math.lcm(
+                *(_eff_block_size(lc, lc.spec.block_size) for lc in all_baseline)
+            )
+        baseline_mamba_hash_gcd: int | None = None
+        if can_scale_padded_blocks and has_mamba_prefix_caching:
+            baseline_hashing = [
+                _eff_block_size(lc, lc.spec.block_size)
+                for lc in all_baseline
+                if lc.manager_cls.prefix_cacheable(lc.manager_config)
+            ] or [_eff_block_size(lc, lc.spec.block_size) for lc in all_baseline]
+            baseline_gcd = math.gcd(*baseline_hashing)
+            has_baseline_mamba_partial = any(
+                isinstance(lc.manager_config.params, MambaManager.Params)
+                and lc.manager_config.params.enable_prefix_caching
+                and (
+                    (dcp_world_size == 1 and lc.spec.block_size > baseline_gcd)
+                    or (dcp_world_size > 1 and lc.spec.block_size >= baseline_gcd)
+                )
+                for lc in all_baseline
+            )
+            has_unsupported_fine_grained = any(
+                lc.manager_cls.prefix_cacheable(lc.manager_config)
+                and not lc.manager_cls.supports_fine_grained_hash_lookup
+                and _eff_block_size(lc, lc.spec.block_size) != baseline_gcd
+                for lc in all_baseline
+            )
+            if has_baseline_mamba_partial and not has_unsupported_fine_grained:
+                baseline_mamba_hash_gcd = baseline_gcd
+        candidate_ratios = [
+            _largest_padded_block_scale(
+                layer_config,
+                max_page_size,
+                lcm_cap=lcm_cap,
+                dcp_world_size=dcp_world_size,
+            )
+            if can_scale_padded_blocks
+            and (
+                not has_mamba_prefix_caching
+                or layer_config.manager_cls.supports_fine_grained_hash_lookup
+            )
+            else 1
+            for _, layer_config in deferred_nondivisible
+        ]
+        if baseline_mamba_hash_gcd is not None:
+            new_hashing = [
+                _eff_block_size(lc, lc.spec.block_size)
+                for lc in new_layer_configs.values()
+                if lc.manager_cls.prefix_cacheable(lc.manager_config)
+            ] + [
+                _eff_block_size(lc, lc.spec.block_size * ratio)
+                for (_, lc), ratio in zip(deferred_nondivisible, candidate_ratios)
+                if lc.manager_cls.prefix_cacheable(lc.manager_config)
+            ]
+            if not new_hashing:
+                new_hashing = [
+                    _eff_block_size(lc, lc.spec.block_size)
+                    for lc in new_layer_configs.values()
+                ] + [
+                    _eff_block_size(lc, lc.spec.block_size * ratio)
+                    for (_, lc), ratio in zip(deferred_nondivisible, candidate_ratios)
+                ]
+            if math.gcd(*new_hashing) != baseline_mamba_hash_gcd:
+                candidate_ratios = [1] * len(deferred_nondivisible)
+        for (layer_name, layer_config), ratio in zip(
+            deferred_nondivisible, candidate_ratios
+        ):
+            layer_spec = layer_config.spec
+            assert isinstance(layer_spec, AttentionSpec)
             new_spec = replace(
                 layer_spec,
                 block_size=layer_spec.block_size * ratio,

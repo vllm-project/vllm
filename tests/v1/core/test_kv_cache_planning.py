@@ -2761,6 +2761,129 @@ def test_unify_kv_cache_spec_page_size_preserves_prefix_cache_hit_granularity():
     assert nopc_full.block_size == 256
 
 
+def test_unify_kv_cache_spec_page_size_preserves_mamba_partial_prefix_hits():
+    """With Mamba prefix caching enabled and DCP=1, scaling must not raise the
+    auto hash_block_size (GCD) when baseline Mamba partial hash hits are active,
+    so a 128-token sub-block checkpoint remains a cache hit."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.core.single_type_kv_cache_manager import SinkFullAttentionManager
+
+    init_none_hash(sha256)
+    mamba_spec = new_mamba_spec(
+        shapes=((2, 256), (3, 32, 32)),
+        block_size=256,
+        page_size_padded=131072,
+    )
+    mamba_pc = mamba_layer(mamba_spec, enable_prefix_caching=True)
+    small_spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=2,
+        head_size=72,
+        dtype=torch.uint8,
+        block_stride_alignment=MultipleOf(64),
+    )
+    full_small = full_layer(small_spec)
+    swa_small = sliding_window_layer(small_spec, sliding_window=2048)
+
+    pc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    pc_cfg.cache_config.kv_cache_layout = "LBNHC"
+
+    # 1. 2-group (Mamba 256, Full 18 KiB @ 64): keep GCD=64 and 128-token hit.
+    groups = get_kv_cache_groups(pc_cfg, {"mamba": mamba_pc, "full": full_small})
+    assert {g.layer_names[0]: g.block_size for g in groups} == {
+        "mamba": 256,
+        "full": 64,
+    }
+    kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, groups, num_blocks=16
+    )
+    scheduler_bs, hash_bs = kv_cache_utils.resolve_kv_cache_block_sizes(
+        kv_config, pc_cfg
+    )
+    assert (scheduler_bs, hash_bs) == (256, 64)
+    assert kv_cache_utils.partial_hash_hits_enabled(
+        groups,
+        hash_bs,
+        dcp_world_size=1,
+        manager_classes=[g.manager_cls for g in groups],
+    )
+    manager = KVCacheManager(
+        kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        scheduler_block_size=scheduler_bs,
+    )
+    prefix = list(range(128))
+    req1 = make_request("mamba-pc-1", prefix + [999], hash_bs, sha256)
+    computed_blocks, num_computed = manager.get_computed_blocks(req1)[:2]
+    assert num_computed == 0
+    assert manager.allocate_slots(req1, 128, num_computed, computed_blocks) is not None
+    manager.free(req1)
+    manager.new_step_starts()
+
+    req2 = make_request("mamba-pc-2", prefix + list(range(2000, 2064)), hash_bs, sha256)
+    assert manager.get_computed_blocks(req2)[1] == 128
+
+    # 2. 3-group (Mamba 256, Full 64, SWA 64): SWA anchors GCD=64 so Full scales.
+    groups_3 = get_kv_cache_groups(
+        pc_cfg, {"mamba": mamba_pc, "full": full_small, "swa": swa_small}
+    )
+    sizes_3 = {g.layer_names[0]: g.block_size for g in groups_3}
+    assert sizes_3 == {"mamba": 256, "full": 256, "swa": 64}
+    kv_config_3 = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, groups_3, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(kv_config_3, pc_cfg) == (
+        256,
+        64,
+    )
+    assert kv_cache_utils.partial_hash_hits_enabled(
+        groups_3,
+        64,
+        dcp_world_size=1,
+        manager_classes=[g.manager_cls for g in groups_3],
+    )
+
+    # 3. With prefix caching disabled, the 2-group model scales Full to 256.
+    nopc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    nopc_cfg.cache_config.kv_cache_layout = "LBNHC"
+    mamba_nopc = mamba_layer(mamba_spec, enable_prefix_caching=False)
+    groups_nopc = get_kv_cache_groups(
+        nopc_cfg, {"mamba": mamba_nopc, "full": full_small}
+    )
+    assert {g.layer_names[0]: g.block_size for g in groups_nopc} == {
+        "mamba": 256,
+        "full": 256,
+    }
+
+    # 4. Multiple deferred scalable layers must not jointly raise GCD 64 -> 128.
+    sink_128 = SinkFullAttentionManager.layer_config(small_spec, sink_len=128)
+    groups_4 = get_kv_cache_groups(
+        pc_cfg, {"mamba": mamba_pc, "full": full_small, "sink": sink_128}
+    )
+    assert {g.layer_names[0]: g.block_size for g in groups_4} == {
+        "mamba": 256,
+        "full": 64,
+        "sink": 64,
+    }
+    kv_config_4 = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, groups_4, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(kv_config_4, pc_cfg) == (
+        256,
+        64,
+    )
+
+
 def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
     """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
     max_page_size."""
