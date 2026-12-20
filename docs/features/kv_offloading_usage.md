@@ -171,6 +171,8 @@ For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in
 
 Use a separate `root_dir` for each weight version or give each version a distinct request `cache_salt`. Changing the salt for new requests does not update requests retained with `mode="keep"`. If you rely on the salt for isolation, finish or abort those requests before switching weights and submit any retries with the new salt.
 
+With KV cache events enabled via `--kv-events-config`, `FSOffloadingSpec` publishes a `BlockStored` event with medium `STORAGE` for each block it stores successfully. It publishes no `BlockRemoved` events.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |

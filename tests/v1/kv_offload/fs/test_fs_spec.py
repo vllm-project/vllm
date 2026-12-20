@@ -8,7 +8,15 @@ import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
-from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
+from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
+    Medium,
+    OffloadingEvent,
+    ReqContext,
+    StepEndContext,
+    StoreTrigger,
+    make_offload_key,
+)
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -84,6 +92,43 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
 
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path):
+    spec = FSOffloadingSpec(
+        dataclasses.replace(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={"root_dir": str(tmp_path)},
+            ),
+            enable_kv_cache_events=True,
+        )
+    )
+    manager = spec.get_manager(None)
+    stored, failed = make_offload_key(b"a", 0), make_offload_key(b"b", 0)
+    ctx = ReqContext(req_id="r1", _offload_key_positions={stored: 16, failed: 32})
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([stored, failed], ctx, trigger=trigger)
+
+    result = manager.on_step_end(
+        StepEndContext(
+            transfers=[
+                CompletedTransfer([stored], ctx, trigger=trigger),
+                CompletedTransfer([failed], ctx, trigger=trigger, success=False),
+            ]
+        )
+    )
+
+    assert result.events == [
+        OffloadingEvent(
+            keys=[stored],
+            medium=Medium.STORAGE,
+            removed=False,
+            req_id="r1",
+            positions=[16],
+        )
+    ]
 
 
 @pytest.mark.parametrize(

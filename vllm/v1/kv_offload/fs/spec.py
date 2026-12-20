@@ -73,6 +73,7 @@ class FSOffloadingSpec(OffloadingSpec):
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
                 index_size=self.index_size,
+                enable_events=self.kv_events_config.enable_kv_cache_events,
             )
         return self._manager
 
