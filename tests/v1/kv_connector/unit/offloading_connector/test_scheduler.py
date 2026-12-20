@@ -7107,6 +7107,9 @@ def test_fatal_store_is_quarantined(request_runner, async_scheduling: bool):
     ]
     assert any(t.fatal and t.trigger is not None for t in completed)
 
+    assert runner.scheduler_connector.reset_cache() is False
+    runner.manager.reset_cache.assert_not_called()
+
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_successful_store_is_published(request_runner, async_scheduling: bool):
