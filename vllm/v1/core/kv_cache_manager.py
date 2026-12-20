@@ -175,7 +175,6 @@ class SnapshotHit(KVCacheBlocks):
     snapshot: "Snapshot | None"
     num_tokens: int
     extra: int = 0
-    composed: bool = False
 
 
 class KVCacheManager:
@@ -1211,12 +1210,7 @@ class KVCacheManager:
                 assert num_blocks <= len(group_blocks)
             truncated.append(list(group_blocks[:num_blocks]))
         if isinstance(blocks, SnapshotHit):
-            return SnapshotHit(
-                tuple(truncated),
-                blocks.snapshot,
-                num_computed_tokens,
-                composed=blocks.composed,
-            )
+            return SnapshotHit(tuple(truncated), blocks.snapshot, num_computed_tokens)
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:

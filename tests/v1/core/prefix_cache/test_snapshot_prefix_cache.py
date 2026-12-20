@@ -28,7 +28,7 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, SnapshotHit
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
@@ -722,46 +722,6 @@ def test_cache_creation_counts_detached_checkpoint():
     stats = request.prefill_stats
     _run(scheduler, request)
     assert stats is not None and stats.num_cache_creation_tokens == 48
-
-
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_window_hit_from_blocks_two_requests_cached(mode: str):
-    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400, mode=mode)
-    prompt = list(range(1000, 1080))
-    _run(scheduler, _request(prompt))
-    _run(scheduler, _request(prompt[:40]))
-    assert _hit(scheduler, prompt[:48] + [1]) == 48
-
-
-def test_window_probe_borrows_until_allocation():
-    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=400)
-    prompt = list(range(1000, 1080))
-    probe = prompt[:48] + [1]
-    # An older, unheld copy must not hide the snapshot's window.
-    pool = scheduler.kv_cache_manager.block_pool
-    older = pool.get_new_blocks(3)
-    pool.cache_full_blocks(_request(prompt), older, 0, 3, BS, 1)
-    pool.free_blocks(older)
-    _run(scheduler, _request(prompt))
-    assert _hit(scheduler, probe) < 48
-    _run(scheduler, _request(prompt[:40]))
-    cache = _cache(scheduler)
-    before = list(cache.eviction.lru)
-    request = _request(probe)
-    manager = scheduler.kv_cache_manager
-    hit, length, _ = manager.get_computed_blocks(request)
-    assert isinstance(hit, SnapshotHit) and length == 48
-    assert hit.snapshot and hit.snapshot.key not in cache.nodes
-    assert list(cache.eviction.lru) == before
-    check_cache(cache, quiescent=True)
-    assert manager.allocate_slots(request, 1, new_computed_blocks=hit) is not None
-    node = cache.nodes[hit.snapshot.key]
-    assert node.pins == 1 and node.state is not None
-    assert [b.block_hash_num_tokens for b in node.state] == [16, 32, 48]
-    request.num_computed_tokens = request.num_tokens
-    manager.free(request)
-    assert _hit(scheduler, probe) == 48
-    check_cache(cache, quiescent=True)
 
 
 def test_waiting_request_probe_honors_prompt_scoring_limit():

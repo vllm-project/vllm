@@ -205,7 +205,6 @@ class SnapshotCache:
         layout = self.layout
         limit = min(max_cache_hit_length, len(block_hashes) * layout.hash_block_size)
         extra = 0
-        composed = None
         while True:
             blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
             node = self._match_index(block_hashes, limit, num_request_tokens, blocks)
@@ -218,12 +217,6 @@ class SnapshotCache:
                 block_hashes, layout.kv_group_ids[0], position, limit
             )
             if not layout.allow_partial_hash_hits:
-                if layout.composable and end >= position + self.alignment:
-                    composed = self._compose(
-                        block_hashes, node, end, num_request_tokens, blocks
-                    )
-                    if composed is not None:
-                        node, position = composed, composed.position
                 extra = round_down(end, layout.scheduler_block_size) - position
                 break
 
@@ -238,7 +231,7 @@ class SnapshotCache:
             limit = end - 1
         if node is not None:
             node.restore(layout, blocks)
-        return SnapshotHit(tuple(blocks), node, position, extra, composed is not None)
+        return SnapshotHit(tuple(blocks), node, position, extra)
 
     def _match_index(
         self,
@@ -268,55 +261,6 @@ class SnapshotCache:
                 position = round_down(layout.prefix_bound(hashes, position), step)
         return None
 
-    def _compose(
-        self,
-        block_hashes: Sequence[BlockHash],
-        node: Snapshot | None,
-        limit: int,
-        num_request_tokens: int,
-        hit_blocks: list[list[KVCacheBlock]],
-    ) -> Snapshot | None:
-        """Combine already-held windows beyond a hit without refreshing LRU."""
-        g = self.alignment
-        lo = node.position if node is not None else 0
-        q = round_down(limit, g)
-        delta: list[list[KVCacheBlock]] = []
-        while q > lo:
-            window, earlier = self.layout.window_at(block_hashes, q)
-            if window is None:
-                q = round_down(earlier, g)
-                continue
-            # Only a complete window needs KV. A shorter candidate can
-            # reuse the prefix already collected for a longer one.
-            if not delta:
-                delta = [[] for _ in self.layout.block_sizes]
-            end = q
-            for gid in self.layout.kv_group_ids:
-                bs = self.layout.block_sizes[gid]
-                first, stop = lo // bs, end // bs
-                blocks = delta[gid]
-                del blocks[stop - first :]
-                for i in range(first + len(blocks), stop):
-                    key = make_block_hash_with_group_id(
-                        self.layout.key(block_hashes, (i + 1) * bs), gid
-                    )
-                    if (copy := self.layout.held_block(key)) is None:
-                        end = round_down(i * bs, g)
-                        break
-                    blocks.append(copy)
-            if end < q:
-                q = end
-                continue
-            if self.layout.tail_groups and not self.layout.load_draft(
-                block_hashes, q, num_request_tokens, hit_blocks
-            ):
-                q -= g
-                continue
-            key = self.layout.key(block_hashes, q)
-            # Borrow the window. A scheduler probe must not acquire holds.
-            return Snapshot(key, node, q, tuple(delta), window)
-        return None
-
     def acquire(
         self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
     ) -> None:
@@ -330,26 +274,9 @@ class SnapshotCache:
         if node is None or not node.alive:
             return
         if node.position > num_local_tokens:
-            if not hit.composed:
-                rs.cut = node
+            rs.cut = node
             while node is not None and node.position > num_local_tokens:
                 node = node.parent
-        elif hit.composed:
-            # The probe borrowed the window. Do not resurrect a lost hold.
-            if (node.parent is not None and not node.parent.alive) or any(
-                not block.cache_ref_cnt for block in node.iter_blocks()
-            ):
-                rs.committing = False
-                return
-            assert node.state is not None
-            existing = self.nodes.get(node.key)
-            if existing is not None:
-                if existing.state is None:
-                    existing.attach_state(node.state)
-                    self.window_version += 1
-                node = existing
-            else:
-                self._insert_snapshot(node)
         if node is not None and node.alive:
             self._move_pin(rs, node)
 
