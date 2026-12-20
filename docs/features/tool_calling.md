@@ -699,6 +699,11 @@ The parsers route `to=self` and recipient-less messages to reasoning,
 ATEM tool-call extraction. `to=developer` messages are omitted. Framing
 special tokens are preserved for parsing and removed from surfaced content.
 
+For the Python `muse` parser, Responses namespace members use their own
+parameter schemas, just like top-level function tools. A parameter declared
+as `string` keeps its raw ATEM text even when that text is a JSON object,
+array, number, boolean, or `null`; the client receives a JSON string value.
+
 The Rust frontend also provides a Muse unified parser under `muse` and
 `musespark`, and selects it automatically for Muse Spark model names.
 Existing automatic parser selection for Muse Glimmer is unchanged.
