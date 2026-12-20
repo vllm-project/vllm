@@ -115,6 +115,9 @@ class OffloadingParallelConfig:
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
+    # Number of data parallel engines on this node, including dense-model
+    # engines that run as if DP were 1.
+    node_data_parallel_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)

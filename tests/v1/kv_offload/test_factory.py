@@ -4,6 +4,7 @@
 
 import logging
 import os
+import re
 import uuid
 from dataclasses import replace
 from types import SimpleNamespace
@@ -761,11 +762,24 @@ def _install_rocm(monkeypatch, tmp_path, kfd_limit: int | None) -> RocmRuntime:
     return runtime
 
 
+def _fit_bytes(message: str) -> int:
+    """The cpu_bytes_to_use an over-limit message suggests."""
+    match = re.search(r"; cpu_bytes_to_use=(\d+) ", message)
+    assert match, message
+    return int(match.group(1))
+
+
 @pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
 @pytest.mark.parametrize("replicated", [True, False], ids=["replicated", "per-rank"])
-def test_cpu_spec_rocm_kfd_budget(monkeypatch, tmp_path, replicated, over_limit):
+@pytest.mark.parametrize(
+    ("config_dp_size", "node_dp_size"), [(2, 2), (1, 2)], ids=["moe", "dense"]
+)
+def test_cpu_spec_rocm_kfd_budget(
+    monkeypatch, tmp_path, replicated, over_limit, config_dp_size, node_dp_size
+):
     # TP4 x DP2 on one node: the shared region is used iff the registrations of
     # every local worker of every DP engine fit after the per-worker headroom.
+    # Dense-model engines run with DP 1 but still share the node.
     world_size, dp_size = 4, 2
     charged = _PAGE * 16 * world_size * dp_size
     _install_rocm(
@@ -777,7 +791,8 @@ def test_cpu_spec_rocm_kfd_budget(monkeypatch, tmp_path, replicated, over_limit)
         cpu_bytes_to_use=_PAGE * 16 * (1 if replicated else world_size),
         worker_kv_bytes_per_block=_PAGE,
         world_size=world_size,
-        data_parallel_size=dp_size,
+        data_parallel_size=config_dp_size,
+        node_data_parallel_size=node_dp_size,
         replicated_layout=replicated,
     )
 
@@ -787,8 +802,11 @@ def test_cpu_spec_rocm_kfd_budget(monkeypatch, tmp_path, replicated, over_limit)
 
 
 @pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
+@pytest.mark.parametrize(
+    ("blocks_per_chunk", "fit_blocks"), [(1, 15), (4, 12)], ids=["bpc1", "bpc4"]
+)
 def test_cpu_spec_rocm_kfd_budget_with_default_num_blocks(
-    caplog_vllm, monkeypatch, tmp_path, over_limit
+    caplog_vllm, monkeypatch, tmp_path, over_limit, blocks_per_chunk, fit_blocks
 ):
     # Without cpu_bytes_to_use, default_num_blocks sizes both the shared region
     # and the private buffers that replace it over the limit.
@@ -798,24 +816,31 @@ def test_cpu_spec_rocm_kfd_budget_with_default_num_blocks(
         tmp_path,
         _PAGE * 16 * world_size + _KFD_WORKER_HEADROOM * world_size - over_limit,
     )
-    spec = _create_spec(
-        cpu_bytes_to_use=None,
-        default_num_blocks=16,
-        worker_kv_bytes_per_block=_PAGE,
-        world_size=world_size,
-        replicated_layout=True,
-    )
 
+    def create(num_blocks):
+        return _create_spec(
+            cpu_bytes_to_use=None,
+            default_num_blocks=num_blocks,
+            blocks_per_chunk=blocks_per_chunk,
+            worker_kv_bytes_per_block=_PAGE,
+            world_size=world_size,
+            replicated_layout=True,
+        )
+
+    spec = create(16)
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec._uses_shared_region() is not over_limit
-    assert spec.num_chunks == 16
+    assert spec.num_chunks == 16 // blocks_per_chunk
     warnings = [
         r.getMessage() for r in caplog_vllm.records if r.levelno == logging.WARNING
     ]
     if over_limit:
         (message,) = warnings
         assert "16 offloaded blocks register" in message
-        assert "about 15 blocks fit" in message
+        # Whole chunks: the suggestion fits and one more block does not.
+        assert f"at most {fit_blocks} blocks fit" in message
+        assert create(fit_blocks)._uses_shared_region()
+        assert not create(fit_blocks + 1)._uses_shared_region()
     else:
         assert warnings == []
 
@@ -848,13 +873,16 @@ def test_cpu_spec_rocm_kfd_headroom_on_1tib_tp8(
     # the limit.
     mem = int(1007.5 * (1 << 30))
     _install_rocm(monkeypatch, tmp_path, mem - (mem >> 6) - (3 << 29))
-    spec = _create_spec(
-        cpu_bytes_to_use=region_gib << 30,
-        worker_kv_bytes_per_block=3098112,
-        world_size=8,
-        replicated_layout=True,
-    )
 
+    def create(cpu_bytes):
+        return _create_spec(
+            cpu_bytes_to_use=cpu_bytes,
+            worker_kv_bytes_per_block=3098112,
+            world_size=8,
+            replicated_layout=True,
+        )
+
+    spec = create(region_gib << 30)
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.replicated_layout is shared
     warnings = [
@@ -864,14 +892,20 @@ def test_cpu_spec_rocm_kfd_headroom_on_1tib_tp8(
         assert warnings == []
     else:
         (message,) = warnings
-        assert "about 113.8 GiB fits" in message
+        assert "cpu_bytes_to_use=122173241292 (113.7 GiB) fits" in message
         assert "#rocm-host-memory-limit" in message
+        # 120 GiB is not a whole number of chunks: the suggestion still fits,
+        # and one more chunk does not.
+        fit = _fit_bytes(message)
+        assert create(fit).replicated_layout
+        assert not create(fit + round_up(3098112, _PAGE)).replicated_layout
 
 
 @pytest.mark.parametrize(
     ("block_bytes", "canonical", "slots"),
     [
         pytest.param((1 << 20) + 1904, False, True, id="slots"),
+        pytest.param(1 << 20, False, True, id="page-aligned-slots"),
         pytest.param(_PAGE, False, False, id="small-rows"),
         pytest.param(1 << 20, True, False, id="canonical"),
     ],
@@ -906,41 +940,82 @@ def test_tiering_host_registered_bytes(
             region._row_stride = spec.kv_bytes_per_chunk
             region._segments = []
             pinned += sum(size for _, size in region.iter_worker_slot_ranges())
-        assert pinned <= registered <= pinned + 4 * spec.num_chunks * _PAGE
+        if block_bytes % _PAGE:
+            assert pinned <= registered <= pinned + 4 * spec.num_chunks * _PAGE
+        else:
+            # Page-aligned slots start on page boundaries: no extra page.
+            assert registered == pinned
         assert registered < whole_rows
     else:
         assert registered == whole_rows
 
 
 @pytest.mark.parametrize(
-    ("dp_size", "limit", "error"),
+    ("dp_size", "node_dp_size", "budget", "cpu_bytes", "fit"),
     [
-        pytest.param(1, (8 << 30) - 1, "about 1.0 GiB fits", id="over"),
-        # Only this engine counts: other DP engines may run on other nodes.
-        pytest.param(2, 8 << 30, None, id="fits-dp2"),
+        # Each engine registers 8 GiB: 128 chunks of 64 MiB over 8 workers.
+        pytest.param(1, 1, (8 << 30) - 1, 1 << 30, 127 << 23, id="over"),
+        # 7 MiB past the last whole chunk: scaling the bytes would keep 128.
+        pytest.param(
+            1, 1, (8 << 30) - 1, (1 << 30) + (7 << 20), 1072635904, id="remainder"
+        ),
+        pytest.param(1, 1, (64 << 20) - 1, 1 << 30, 0, id="no-chunk-fits"),
+        # Other DP engines may run on other nodes: count only this node's.
+        pytest.param(2, 1, 8 << 30, 1 << 30, None, id="fits-dp2-across-nodes"),
+        pytest.param(2, 2, 8 << 30, 1 << 30, 64 << 23, id="over-dp2-on-one-node"),
+        # Dense-model engines run with DP 1 but still share the node.
+        pytest.param(1, 2, 8 << 30, 1 << 30, 64 << 23, id="over-dense-dp2-on-one-node"),
     ],
 )
 def test_tiering_spec_rocm_rejects_region_over_kfd_limit(
-    monkeypatch, tmp_path, dp_size, limit, error
+    monkeypatch, tmp_path, dp_size, node_dp_size, budget, cpu_bytes, fit
 ):
     # Tiering has no private-buffer fallback, so it fails at construction.
-    _install_rocm(monkeypatch, tmp_path, limit + _KFD_WORKER_HEADROOM * 8)
+    _install_rocm(
+        monkeypatch, tmp_path, budget + _KFD_WORKER_HEADROOM * 8 * node_dp_size
+    )
 
-    def create():
+    def create(size):
         return _create_spec(
             spec_name="TieringOffloadingSpec",
-            cpu_bytes_to_use=1 << 30,
+            cpu_bytes_to_use=size,
             worker_kv_bytes_per_block=1 << 20,
             world_size=8,
             data_parallel_size=dp_size,
+            node_data_parallel_size=node_dp_size,
             canonical_layout=True,
         )
 
-    if error:
-        with pytest.raises(ValueError, match=error):
-            create()
-    else:
-        assert isinstance(create(), TieringOffloadingSpec)
+    if fit is None:
+        assert isinstance(create(cpu_bytes), TieringOffloadingSpec)
+        return
+    with pytest.raises(ValueError) as exc_info:
+        create(cpu_bytes)
+    message = str(exc_info.value)
+    if fit == 0:
+        assert "not even one chunk fits" in message
+        return
+    # The suggestion fits, and one more 8 MiB chunk does not.
+    assert _fit_bytes(message) == fit
+    assert isinstance(create(fit), TieringOffloadingSpec)
+    with pytest.raises(ValueError):
+        create(fit + (8 << 20))
+
+
+def test_tiering_spec_rocm_page_aligned_slots_fit_kfd_limit(monkeypatch, tmp_path):
+    # 256 GiB node, TP8, 512 KiB slots: a 170 GiB tier registers exactly 170 GiB,
+    # under the 170.5 GiB left after the per-worker headroom.
+    mem = 256 << 30
+    _install_rocm(monkeypatch, tmp_path, mem - (mem >> 6) - (3 << 29))
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        cpu_bytes_to_use=170 << 30,
+        worker_kv_bytes_per_block=512 << 10,
+        world_size=8,
+    )
+
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec._host_registered_bytes() == 170 << 30
 
 
 def test_cpu_spec_rocm_kfd_check_skipped_with_no_rows(monkeypatch, tmp_path):

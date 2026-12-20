@@ -362,8 +362,10 @@ class CPUOffloadingSpec(OffloadingSpec):
             reason = "workers span nodes with node-local limits"
         else:
             # Count every DP engine as if on this node: overcounting only keeps
-            # the private buffers.
-            reason = self._shared_region_over_limit(parallel.data_parallel_size)
+            # the private buffers. Dense models run each engine with DP 1.
+            reason = self._shared_region_over_limit(
+                max(parallel.data_parallel_size, parallel.node_data_parallel_size)
+            )
         if reason is None:
             return True
         if parallel.rank == 0:
@@ -382,8 +384,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         if not self.config.canonical_layout and registers_worker_slots(
             stride, slot, page
         ):
-            # A page-rounded slot that need not start on a page boundary.
-            per_worker = round_up(slot, page) + page
+            # Page-rounded slots. Rows are page aligned, so only a slot that
+            # is not a page multiple can start inside a page.
+            per_worker = round_up(slot, page) + (page if slot % page else 0)
         return self.num_chunks * self.config.parallel.local_world_size * per_worker
 
     def _shared_region_over_limit(self, num_engines: int) -> str | None:
@@ -398,18 +401,28 @@ class CPUOffloadingSpec(OffloadingSpec):
         budget = max(budget, 0)
         if registered <= budget:
             return None
+        # The tier is allocated in whole chunks.
+        max_chunks = budget // (registered // self.num_chunks)
         cpu_bytes = int(self.extra_config.get("cpu_bytes_to_use") or 0)
         if cpu_bytes:
             size = f"cpu_bytes_to_use={cpu_bytes / GiB_bytes:.1f} GiB registers"
-            fits = f"{cpu_bytes * budget // registered / GiB_bytes:.1f} GiB fits"
+            # Sizes exactly max_chunks chunks: the remainder past the last
+            # whole chunk scales down with them.
+            fit_bytes = cpu_bytes * max_chunks // self.num_chunks
+            fits = (
+                f"cpu_bytes_to_use={fit_bytes} "
+                f"({fit_bytes * 10 // GiB_bytes / 10:.1f} GiB) fits"
+            )
         else:
             # Sized by default_num_blocks.
             blocks = self.num_chunks * self.blocks_per_chunk
             size = f"{blocks} offloaded blocks register"
-            fits = f"{blocks * budget // registered} blocks fit"
+            fits = f"at most {max_chunks * self.blocks_per_chunk} blocks fit"
+        if max_chunks == 0:
+            fits = "not even one chunk fits"
         return (
             f"{size} {registered / GiB_bytes:.1f} GiB per host, over the "
-            f"host registration budget of {budget / GiB_bytes:.1f} GiB; about "
+            f"host registration budget of {budget / GiB_bytes:.1f} GiB; "
             f"{fits} (see "
             "https://docs.vllm.ai/en/latest/features/kv_offloading_usage/"
             "#rocm-host-memory-limit)"

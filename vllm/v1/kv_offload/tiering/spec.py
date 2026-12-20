@@ -620,9 +620,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     @override
     def _check_shared_region_fits(self) -> bool:
-        # No private-buffer fallback: fail here. Count only this engine, since
-        # other DP engines may run on other nodes.
-        reason = self._shared_region_over_limit(num_engines=1)
+        # No private-buffer fallback: fail here. Count only the DP engines on
+        # this node, since others may run on other nodes.
+        reason = self._shared_region_over_limit(
+            self.config.parallel.node_data_parallel_size
+        )
         if reason is not None:
             raise ValueError(f"TieringOffloadingSpec: {reason}.")
         return True
