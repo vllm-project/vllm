@@ -63,6 +63,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
     EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
     EncoderCudaGraphReplayBuffers,
     EncoderItemSpec,
 )
@@ -630,7 +631,7 @@ class Granite4VisionForConditionalGeneration(
         batch_size: int,
     ) -> torch.Tensor:
         if image_sizes is not None:
-            return image_sizes.cpu()
+            return image_sizes
         return torch.full(
             (batch_size, 2),
             self.config.vision_config.image_size,
@@ -1052,6 +1053,11 @@ class Granite4VisionForConditionalGeneration(
             modalities=["image"] if graph_safe else [],
             buffer_keys=["pixel_values"] if graph_safe else [],
             out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._tokens_per_tile,
+                )
+            },
         )
 
     def get_encoder_cudagraph_budget_range(
@@ -1103,7 +1109,6 @@ class Granite4VisionForConditionalGeneration(
             if image_sizes is None:
                 selected["image_sizes"] = None
             else:
-                image_sizes = image_sizes.cpu()
                 selected["image_sizes"] = (
                     image_sizes[indices] if indices else image_sizes[:0]
                 )

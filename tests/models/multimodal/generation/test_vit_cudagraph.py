@@ -1615,7 +1615,7 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
     use_bf16 = current_platform.is_rocm() or current_platform.has_device_capability(80)
     dtype = torch.bfloat16 if use_bf16 else torch.float16
 
-    # downsampled_side = (64 // 8) * (2/4) = 4 -> 16 tokens/tile; 2, 6, 10 tiles.
+    # downsampled_side = (64 // 8) * (2/4) = 4 -> 16 tokens/tile; max 10 tiles.
     vllm_cfg = VllmConfig(
         model_config=ModelConfig(
             str(cfg_dir),
@@ -1625,7 +1625,7 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
         ),
         compilation_config=CompilationConfig(
             cudagraph_mm_encoder=True,
-            encoder_cudagraph_token_budgets=[32, 96, 160],
+            encoder_cudagraph_token_budgets=[160],
             encoder_cudagraph_max_vision_items_per_batch=3,
         ),
     )
@@ -1644,10 +1644,11 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
 
     cg_cfg = model.get_encoder_cudagraph_config()
     assert cg_cfg.modalities == ["image"] and cg_cfg.out_hidden_size == 128 * 8
+    assert cg_cfg.paths["default"].min_token_budget == 16
     mgr = EncoderCudaGraphManager(
         vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
     )
-    assert mgr.path_token_budgets["default"] == [32, 96, 160]
+    assert mgr.path_token_budgets["default"] == [16 * i for i in range(1, 11)]
     with graph_capture(device=device):
         mgr.capture(graph_pool=current_platform.graph_pool_handle())
 
@@ -1692,8 +1693,8 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
         cg_list = run_and_check(list_batch, 3, 0)
         saved_first = [t.clone() for t in cg_list]
 
-        # Stacked 5D padded batch: 2 + 3 = 5 valid tiles (rounds up to 6-tile
-        # budget 96), exercising [1, 0] reordering and NaN tail stripping.
+        # Stacked 5D padded batch: 2 + 3 = 5 valid tiles (exact 5-tile
+        # budget 80), exercising [1, 0] reordering and NaN tail stripping.
         stacked_batch = {
             "pixel_values": torch.stack(
                 [make_padded_tiles(2, 5, 41), make_padded_tiles(3, 5, 53)]
