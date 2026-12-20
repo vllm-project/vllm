@@ -60,6 +60,12 @@ def test_processor_override(
         assert isinstance(pixels, torch.Tensor)
         assert pixels.shape[0] <= max_crops + 1
 
+    for placeholder in processed["mm_placeholders"]["image"]:
+        # Transformers lets an image's layout and patch tokens attend to each
+        # other as one block.
+        assert placeholder.get_num_embeds() == placeholder.length
+        assert len(placeholder.extract_embeds_range()) == 1
+
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
 def test_multi_image_cache(model_id: str):
