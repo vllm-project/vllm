@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
+from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.utils import copy_weight_, kernel_parameters
 from vllm.utils.math_utils import cdiv
 
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+_MXFP4_WEIGHT_DTYPES = ("gpt_oss_mxfp4", "mxfp4")
+_INTERLEAVED_SHARD_IDS = ("interleaved_w13", "interleaved_w2")
 
 
 def _uses_global_input_scale(
@@ -101,6 +105,7 @@ class RoutedExperts(PluggableLayer):
         ckpt_down_proj_name: str = "down_proj",
         ckpt_up_proj_name: str | None = "up_proj",
         is_fused_checkpoint_transposed: bool = False,
+        is_fused_checkpoint_interleaved: bool = False,
         #
         # Extra params that are needed by quant_methods, pass along for now
         # Prefer getting these from other sources, e.g. moe_config or
@@ -135,6 +140,7 @@ class RoutedExperts(PluggableLayer):
                 "pass None."
             )
         self.is_fused_checkpoint_transposed = is_fused_checkpoint_transposed
+        self.is_fused_checkpoint_interleaved = is_fused_checkpoint_interleaved
         self.expert_map_manager = expert_map_manager
         self.hidden_size = moe_config.hidden_dim
         self.global_num_experts = moe_config.num_experts
@@ -686,6 +692,100 @@ class RoutedExperts(PluggableLayer):
         # _to_scalar's reshape(()) would reject the size-2 weight_shape.
         param_data[expert_id] = loaded_weight
 
+    def _narrow_for_rank(self, loaded_weight: torch.Tensor, dim: int) -> torch.Tensor:
+        """This rank's slice of dim `dim`, as the full-checkpoint loader splits it."""
+        length = loaded_weight.shape[dim]
+        if length == 1:  # not partitioned (e.g. a channelwise w2 scale)
+            return loaded_weight
+        moe = self.moe_config
+        tp_size = moe.moe_parallel_config.tp_size
+        tp_rank = moe.moe_parallel_config.tp_rank
+        # biases of MXFP4 experts are split in whole blocks too
+        mx = getattr(self.quant_method, "weight_dtype", "") in _MXFP4_WEIGHT_DTYPES
+        blocks = moe.intermediate_size // (OCP_MX_BLOCK_SIZE if mx else 1)
+        per_rank = cdiv(blocks, tp_size)
+        start = min(tp_rank * per_rank, blocks) * length // blocks
+        end = min((tp_rank + 1) * per_rank, blocks) * length // blocks
+        return loaded_weight.narrow(dim, start, end - start)
+
+    @staticmethod
+    def _copy_to_expert(expert_data: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        if expert_data.numel() == loaded_weight.numel() == 1:
+            expert_data.copy_(loaded_weight.reshape(()))
+            return
+        while loaded_weight.ndim > expert_data.ndim and loaded_weight.shape[-1] == 1:
+            loaded_weight = loaded_weight.squeeze(-1)
+        slices = tuple(slice(0, size) for size in loaded_weight.shape)
+        expert_data[slices].copy_(loaded_weight)
+
+    def _load_expert_bias(
+        self,
+        expert_data: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        shard_id: str,
+    ) -> None:
+        tp_rank = self.moe_config.moe_parallel_config.tp_rank
+        if shard_id == "interleaved_w13":
+            loaded_weight = self._narrow_for_rank(loaded_weight, 0)
+        elif tp_rank != 0:
+            loaded_weight = torch.zeros_like(loaded_weight)
+        self._copy_to_expert(expert_data, loaded_weight)
+
+    def _load_unquantized_expert(
+        self,
+        expert_data: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        shard_id: str,
+    ) -> None:
+        if shard_id == "interleaved_w13":
+            loaded_weight = self._narrow_for_rank(loaded_weight, 1)
+        else:
+            loaded_weight = self._narrow_for_rank(loaded_weight, 0)
+        loaded_weight = loaded_weight.t().contiguous()
+        self._copy_to_expert(expert_data, loaded_weight)
+
+    def _load_packed_expert(
+        self,
+        expert_data: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+    ) -> None:
+        if weight_name.endswith(("_weight", "_weight_packed")):
+            loaded_weight = loaded_weight.reshape(loaded_weight.shape[0], -1)
+        dim = 0 if shard_id == "interleaved_w13" else -1
+        loaded_weight = self._narrow_for_rank(loaded_weight, dim)
+        self._copy_to_expert(expert_data, loaded_weight)
+
+    def _load_interleaved_expert(
+        self,
+        param: torch.nn.Parameter,
+        loaded_weight: torch.Tensor,
+        weight_name: str,
+        shard_id: str,
+        expert_id: int,
+    ) -> bool:
+        """Load one expert whose gate and up rows are interleaved."""
+        expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
+        if expert_id == -1:
+            return False
+
+        expert_data = param.data[expert_id]
+        weight_dtype = getattr(self.quant_method, "weight_dtype", "")
+        quant_method_name = self.quant_method.__class__.__name__
+
+        if weight_name.endswith("_bias"):
+            self._load_expert_bias(expert_data, loaded_weight, shard_id)
+        elif weight_dtype in _MXFP4_WEIGHT_DTYPES or quant_method_name in (
+            "CompressedTensorsW4A4Nvfp4MoEMethod",
+            "Nvfp4OnlineMoEMethod",
+            "CompressedTensorsWNA16MoEMethod",
+        ):
+            self._load_packed_expert(expert_data, loaded_weight, weight_name, shard_id)
+        else:
+            self._load_unquantized_expert(expert_data, loaded_weight, shard_id)
+        return True
+
     @overload
     def weight_loader(
         self,
@@ -717,6 +817,12 @@ class RoutedExperts(PluggableLayer):
         expert_id: int,
         return_success: bool = False,
     ) -> bool | None:
+        if shard_id in _INTERLEAVED_SHARD_IDS:
+            success = self._load_interleaved_expert(
+                param, loaded_weight, weight_name, shard_id, expert_id
+            )
+            return success if return_success else None
+
         quant_config_name = self.quant_config and self.quant_config.get_name()
         if quant_config_name == "gpt_oss_mxfp4":
             # (FIXME) for gpt-oss all experts are combined
@@ -1111,7 +1217,11 @@ class RoutedExperts(PluggableLayer):
                         f"Layer {self.layer_name} has no parameter {param_name!r} "
                         f"for checkpoint weight {qual_name!r}"
                     )
-                if is_fused:
+                if shard_id in _INTERLEAVED_SHARD_IDS:
+                    # `weight_loader` orients and splits each expert
+                    experts_shard = loaded_weight
+                    start = 0
+                elif is_fused:
                     quant_method = getattr(param, "quant_method", None)
                     # Block scales share the weight's two-dimensional layout.
                     # Other quantization metadata can use independent layouts.
@@ -1194,6 +1304,7 @@ class RoutedExperts(PluggableLayer):
             routed_experts_prefix="",
             include_fused=include_fused,
             is_gated=moe_config.is_act_and_mul,
+            is_interleaved=self.is_fused_checkpoint_interleaved,
         )
 
     @staticmethod
@@ -1240,6 +1351,7 @@ class RoutedExperts(PluggableLayer):
         routed_experts_prefix: str = "routed_experts",
         include_fused: bool = False,
         is_gated: bool = True,
+        is_interleaved: bool = False,
     ) -> list[tuple[str, str, int, str]]:
         """Create expert parameter mapping for weight loading with redundant experts.
 
@@ -1255,6 +1367,8 @@ class RoutedExperts(PluggableLayer):
             include_fused: Prepend the fused pre-fused-checkpoint entries
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
+            is_interleaved: Whether the fused checkpoint alternates gate and up
+                rows, so w13 is loaded whole instead of as w1 and w3
             routed_experts_prefix: Prefix of the routed experts submodule
 
         Returns:
@@ -1263,7 +1377,8 @@ class RoutedExperts(PluggableLayer):
             - param_name: Parameter name in the layer
             - weight_name: Weight name in checkpoint
             - expert_id: Physical expert ID
-            - shard_id: Shard identifier (w1, w2, w3)
+            - shard_id: Shard identifier (w1, w2, w3, interleaved_w13,
+              interleaved_w2)
 
         """
         num_physical_experts = num_experts + num_redundant_experts
@@ -1304,7 +1419,22 @@ class RoutedExperts(PluggableLayer):
                     ckpt_gate_proj_name,
                     ckpt_up_proj_name,
                 )
-            if gate_up is not None:
+            if gate_up is not None and is_interleaved:
+                fused_mapping = [
+                    (f"{param}{target}", f"experts.{proj}{suffix}", 0, shard_id)
+                    # The bare name is last as it also matches the suffixed ones.
+                    for suffix, target in (
+                        ("_blocks", "weight"),
+                        ("_scales", "weight_scale"),
+                        ("_bias", "bias"),
+                        ("", "weight"),
+                    )
+                    for param, proj, shard_id in (
+                        (w13, gate_up, "interleaved_w13"),
+                        (w2, ckpt_down_proj_name, "interleaved_w2"),
+                    )
+                ]
+            elif gate_up is not None:
                 fused_mapping = [
                     # (param_name, weight_name, expert_id, shard_id)
                     # expert_id doubles as the chunk index when splitting w13.
