@@ -33,6 +33,8 @@ def _make_router_gate_linear(
     bias: bool = False,
     params_dtype: torch.dtype = torch.bfloat16,
     out_dtype: torch.dtype | None = torch.float32,
+    force_fp32_compute: bool = False,
+    ll_bf16_available: bool = True,
 ):
     for target in (
         "vllm.model_executor.layers.linear",
@@ -50,7 +52,7 @@ def _make_router_gate_linear(
     )
     monkeypatch.setattr(
         "vllm.model_executor.kernels.linear.cute_dsl.ll_bf16.is_available",
-        lambda: True,
+        lambda: ll_bf16_available,
     )
     return gate_linear.GateLinear(
         input_size=input_size,
@@ -58,6 +60,7 @@ def _make_router_gate_linear(
         bias=bias,
         out_dtype=out_dtype,
         params_dtype=params_dtype,
+        force_fp32_compute=force_fp32_compute,
     )
 
 
@@ -83,6 +86,22 @@ def test_sm120_gate_linear_enables_ll_bf16_for_router_shapes(
     assert not gate.allow_ll_fp32w_gemm
     assert gate.allow_ll_bf16_gemm
     assert gate.LL_BF16_MAX_TOKENS == 32
+
+
+@pytest.mark.parametrize("ll_bf16_available", [True, False])
+def test_sm120_gate_linear_force_fp32_compute(monkeypatch, ll_bf16_available):
+    # Mistral 5 and Nemotron-H build their router with force_fp32_compute.
+    gate = _make_router_gate_linear(
+        monkeypatch,
+        input_size=3072,
+        output_size=512,
+        force_fp32_compute=True,
+        ll_bf16_available=ll_bf16_available,
+    )
+
+    expected = torch.bfloat16 if ll_bf16_available else torch.float32
+    assert gate.weight.dtype == expected
+    assert gate.allow_ll_bf16_gemm == ll_bf16_available
 
 
 def test_sm120_gate_linear_set_out_dtype_enables_ll_bf16(monkeypatch):

@@ -97,9 +97,20 @@ class GateLinear(ReplicatedLinear):
             and not batch_invariant
         )
 
+        sm120_ll_bf16_router = is_sm120 and not bias and not batch_invariant
+        if sm120_ll_bf16_router:
+            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
+                is_available as is_ll_bf16_gemm_available,
+            )
+
+            sm120_ll_bf16_router = is_ll_bf16_gemm_available()
+
         # If fp32 compute is required and no specialized kernel is available,
         # store weights in fp32 so the fallback linear path computes in fp32.
-        if force_fp32_compute and not can_use_specialized_kernels:
+        # The bf16 kernels accumulate in fp32, so they keep the bf16 weight.
+        if force_fp32_compute and not (
+            can_use_specialized_kernels or sm120_ll_bf16_router
+        ):
             params_dtype = torch.float32
 
         super().__init__(
@@ -122,9 +133,7 @@ class GateLinear(ReplicatedLinear):
         can_use_specialized_kernels &= self.is_unquantized
 
         self.allow_specialized_router_gemm = can_use_specialized_kernels
-        self._sm120_ll_bf16_router = (
-            is_sm120 and self.is_unquantized and not bias and not batch_invariant
-        )
+        self._sm120_ll_bf16_router = sm120_ll_bf16_router and self.is_unquantized
 
         # fp32 specialized kernel eligibility (exact dims, fp32 weight)
         self.allow_fp32_router_gemm = (
@@ -226,14 +235,8 @@ class GateLinear(ReplicatedLinear):
                 and self.out_dtype == torch.float32
             )
         elif self._sm120_ll_bf16_router:
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                is_available as is_ll_bf16_gemm_available,
-            )
-
             self.allow_ll_bf16_gemm = (
-                is_ll_bf16_gemm_available()
-                and self.weight.dtype == torch.bfloat16
-                and self.out_dtype == torch.float32
+                self.weight.dtype == torch.bfloat16 and self.out_dtype == torch.float32
             )
             self.LL_BF16_MAX_TOKENS = self.SM120_LL_BF16_MAX_TOKENS
 
