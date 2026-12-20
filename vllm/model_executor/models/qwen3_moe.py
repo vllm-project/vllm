@@ -245,6 +245,8 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
 
 
 class Qwen3MoeAttention(nn.Module):
+    """`attention_bias` controls all four projections and defaults to False."""
+
     def __init__(
         self,
         hidden_size: int,
@@ -254,7 +256,7 @@ class Qwen3MoeAttention(nn.Module):
         max_position_embeddings: int = 8192,
         head_dim: int | None = None,
         rms_norm_eps: float = 1e-06,
-        qkv_bias: bool = False,
+        attention_bias: bool = False,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -287,7 +289,7 @@ class Qwen3MoeAttention(nn.Module):
             self.head_dim,
             self.total_num_heads,
             self.total_num_kv_heads,
-            bias=qkv_bias,
+            bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
@@ -295,7 +297,7 @@ class Qwen3MoeAttention(nn.Module):
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             hidden_size,
-            bias=False,
+            bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
@@ -363,7 +365,7 @@ class Qwen3MoeDecoderLayer(nn.Module):
             rope_parameters=config.rope_parameters,
             max_position_embeddings=max_position_embeddings,
             rms_norm_eps=config.rms_norm_eps,
-            qkv_bias=getattr(config, "attention_bias", False),
+            attention_bias=getattr(config, "attention_bias", False),
             head_dim=getattr(config, "head_dim", None),
             cache_config=cache_config,
             quant_config=quant_config,
