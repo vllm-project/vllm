@@ -791,6 +791,17 @@ class MultiModalConfig:
                         key,
                     )
                 merged[key] = False
+            images_kwargs = merged.get("images_kwargs")
+            for key in ("image_mean", "image_std", "rescale_factor"):
+                if key in merged or (
+                    isinstance(images_kwargs, Mapping) and key in images_kwargs
+                ):
+                    logger.warning_once(
+                        "mm_device_do_normalize is enabled; ignoring "
+                        "mm_processor_kwargs[%r] (device-side normalization "
+                        "uses the model's processor config).",
+                        key,
+                    )
         return merged
 
     def use_gpu_video_backend(self) -> bool:

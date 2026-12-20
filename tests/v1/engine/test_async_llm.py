@@ -118,6 +118,7 @@ def _mock_async_llm_dependencies(monkeypatch: pytest.MonkeyPatch):
 
 def _mock_vllm_config() -> MagicMock:
     vllm_config = MagicMock()
+    vllm_config.lora_config = None
     vllm_config.logging_config = LoggingConfig()
     vllm_config.observability_config.otlp_traces_endpoint = None
     vllm_config.scheduler_config.stream_interval = 1

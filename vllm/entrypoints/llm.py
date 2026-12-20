@@ -435,16 +435,15 @@ class LLM(
         return self.llm_engine.get_tokenizer()
 
     def get_world_size(self, include_dp: bool = True) -> int:
-        """Get the world size from the parallel config.
+        """Return the configured world size.
+
+        The world size is normally `PP × PCP × TP` (pipeline, prefill context,
+        and tensor parallel sizes). With `external_launcher`, it already
+        includes the explicitly configured data parallel size.
 
         Args:
-            include_dp: If True (default), returns the world size including
-                data parallelism (TP * PP * DP). If False, returns the world
-                size without data parallelism (TP * PP).
-
-        Returns:
-            The world size (tensor_parallel_size * pipeline_parallel_size),
-            optionally multiplied by data_parallel_size if include_dp is True.
+            include_dp: If True (the default), multiply the configured world
+                size by `data_parallel_size`.
 
         """
         parallel_config = self.llm_engine.vllm_config.parallel_config

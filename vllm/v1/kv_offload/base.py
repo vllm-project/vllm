@@ -57,6 +57,16 @@ class Medium(Enum):
     STORAGE = "STORAGE"
 
 
+class KVCacheAccess(Enum):
+    """How an offloading worker accesses the device KV cache."""
+
+    IN_PROCESS = auto()
+    """In-process only (torch ops, copy kernels): any allocation works."""
+
+    REGISTERS = auto()
+    """Registers it with an I/O library: one physical allocation per segment."""
+
+
 class Locality(Enum):
     """Locality of a tier's storage relative to the publishing instance."""
 
@@ -142,14 +152,35 @@ class LookupResult(Enum):
     RETRY = auto()
 
 
+class OffloadingParent(ABC):
+    """The connector-side layer above the offloading manager.
+
+    The manager calls it for operations it cannot perform itself. A call is a
+    request, not a completion barrier: the caller may not depend on the work
+    having finished when it returns.
+    """
+
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Ask for a deferred lookup on this request to be retried.
+
+        The implementation retries the deferred lookup and commits the
+        resulting load plan. It does not report completion; the caller may not
+        assume the work has run when it returns. Requests with no deferred
+        lookup are skipped.
+        """
+
+
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
 
     # The chunks are complete. The eager store.
-    ON_COMPUTE = auto()
+    ON_COMPUTE = "on_compute"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
-    ON_HANDOFF = auto()
+    ON_HANDOFF = "on_handoff"
+    # The request is preempted and its GPU blocks are about to be freed.
+    ON_PREEMPTION = "on_preemption"
 
 
 class OffloadPolicy(Enum):
@@ -369,12 +400,20 @@ class OffloadingManager(ABC):
         return nullcontext()
 
     @abstractmethod
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         """Checks whether a single block is offloaded and ready to be read.
 
         Args:
             key: the key identifying the block to lookup.
             req_context: per-request context (e.g. kv_transfer_params).
+            record_sync: record blocking lookup time and queried keys. False
+                for an off-step refresh, which does not block the scheduler.
 
         Returns:
             HIT if the block is offloaded and ready, MISS if not found,
@@ -819,8 +858,16 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
     extra_config_keys: ClassVar[frozenset[str]] = frozenset(
-        {"access_mode", "offload_prompt_only", "self_describing_kv_events"}
+        {
+            "access_mode",
+            "offload_prompt_only",
+            "self_describing_kv_events",
+            "store_trigger",
+        }
     )
 
     @classmethod
@@ -847,6 +894,11 @@ class OffloadingSpec(ABC):
         """
         return ()
 
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        """How this spec's worker accesses the device KV cache."""
+        return KVCacheAccess.IN_PROCESS
+
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:
             raise ValueError(
@@ -867,12 +919,38 @@ class OffloadingSpec(ABC):
             ),
         )
 
+        # When to initiate KV offload stores (e.g. "on_compute", "on_preemption").
+        raw_trigger = self.extra_config.get(
+            "store_trigger", StoreTrigger.ON_COMPUTE.value
+        )
+        try:
+            store_trigger = StoreTrigger(raw_trigger)
+        except ValueError:
+            store_trigger = None
+        if store_trigger is None or store_trigger not in self.STORE_TRIGGERS_ALLOWED:
+            valid = ", ".join(repr(t.value) for t in self.STORE_TRIGGERS_ALLOWED)
+            raise ValueError(
+                f"Invalid store_trigger {raw_trigger!r} for {type(self).__name__}; "
+                f"expected one of {valid}"
+            )
+        self.store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
+        if (
+            StoreTrigger.ON_PREEMPTION in self.store_triggers
+            and "offload_prompt_only" in self.extra_config
+        ):
+            raise ValueError(
+                "offload_prompt_only cannot be set when store_trigger='on_preemption'"
+            )
+
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking).
-        self.offload_prompt_only: bool = bool(
-            self.extra_config.get("offload_prompt_only", True)
+        # reasoning models that strip thinking). Does not apply to
+        # on_preemption, which always spills both prompt and decode KV.
+        self.offload_prompt_only: bool = (
+            False
+            if StoreTrigger.ON_PREEMPTION in self.store_triggers
+            else bool(self.extra_config.get("offload_prompt_only", True))
         )
 
         # Direction(s) in which this connector's managers may transfer data.
@@ -887,10 +965,19 @@ class OffloadingSpec(ABC):
         self.blocks_per_chunk = config.cache.blocks_per_chunk
 
     @abstractmethod
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get an OffloadingManager that will be used
         by the scheduler-side offloading connector to track
         offloaded blocks and manage evictions.
+
+        Args:
+            offloading_parent: The object the manager calls for operations it
+                cannot perform itself. A manager that needs asynchronous
+                lookups stores it and calls `refresh_request()` at a safe
+                point.
+
         """
         pass
 

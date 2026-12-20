@@ -455,14 +455,12 @@ class Qwen4ExpQSAImpl(
             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
         )
         self.index_group = index_group
-        if self.is_nvfp4 and index_group is not None:
-            raise NotImplementedError("QSA NVFP4 does not support HiSparse")
 
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
-        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
-            1, 2
-        )
+        return rows.unflatten(
+            -1, (self.num_kv_heads, 2 * self.cache_head_size)
+        ).transpose(1, 2)
 
     def do_kv_cache_update(
         self,
@@ -518,7 +516,7 @@ class Qwen4ExpQSAImpl(
         token_to_req = token_to_req[:num_tokens]
         out = output[:num_tokens]
         output_gate = output_gate[:num_tokens]
-        if self.is_nvfp4:
+        if self.is_nvfp4 and self.index_group is None:
             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
@@ -677,6 +675,24 @@ class Qwen4ExpQSAImpl(
     ) -> None:
         if query.shape[0] == 0:
             return
+        if self.is_nvfp4:
+            key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                self.cache_head_size, dim=-1
+            )
+            qsa_nvfp4_triton(
+                query,
+                key_cache,
+                value_cache,
+                selected_indices,
+                block_table,
+                token_to_req,
+                positions,
+                layer.indexer.compress_ratio,
+                output,
+                output_gate,
+                valid_counts=valid_counts,
+            )
+            return
         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
         k_scale = v_scale = None
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
@@ -742,19 +758,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase[Qwen4ExpQSAImp
             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
         if model_config.dtype != torch.bfloat16:
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
-        if cache_config.cache_dtype == "nvfp4":
-            architecture = model_config.architecture
-            speculative_config = vllm_config.speculative_config
-            if (
-                architecture == "Qwen4ExpMTP"
-                and speculative_config is not None
-                and speculative_config.target_model_config is not None
-            ):
-                architecture = speculative_config.target_model_config.architecture
-            if architecture != "Qwen4MoeForConditionalGeneration":
-                raise NotImplementedError(
-                    "QSA QAT NVFP4 KV cache requires Qwen4MoeForConditionalGeneration"
-                )
         if cache_config.cache_dtype not in (
             "auto",
             "bfloat16",
@@ -873,7 +876,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase[Qwen4ExpQSAImp
             vllm_config,
             config.indexer_budget // config.indexer_compress_ratio,
             config.indexer_compress_ratio,
-            row_width=self.num_kv_heads * 2 * self.head_dim,
+            row_width=self.num_kv_heads
+            * 2
+            * (
+                nvfp4_kv_cache_full_dim(self.head_dim)
+                if self.kv_cache_dtype == "nvfp4"
+                else self.head_dim
+            ),
             kv_cache_dtype=self.kv_cache_dtype,
             device=topk_indices_buffer.device,
         )
