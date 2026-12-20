@@ -181,7 +181,10 @@ class EngineChannel:
         """Have the receiver thread call `wake` once the next report arrives.
         Returns False if a report is already queued (`wake` may still run)."""
         self._wake = wake
-        return self._incoming.empty()
+        if not self._incoming.empty():
+            self._wake = None
+            return False
+        return True
 
     def _call_wake(self) -> None:
         if (wake := self._wake) is not None:

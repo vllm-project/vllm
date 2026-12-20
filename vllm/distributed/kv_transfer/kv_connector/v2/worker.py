@@ -2,24 +2,27 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The worker end of V2 connectors.
 
-Two threads per worker, neither of them the model thread:
+Two core threads per worker, neither of them the model thread:
 
 - the step waiter waits, in order, for the CUDA event the model thread
   records after each step's GPU work, and publishes the last completed step;
 - the connector thread receives jobs, cancels and connector messages, holds
-  each job until the worker's completed step reaches its `after_step`, calls
-  the connector, and sends its results.
+  each job until the worker's completed step reaches its `after_step`, routes
+  each command to the owning connector, and sends results.
 
 The connector thread holds no model-runner state: its inputs are channel
-messages and the completed step number.
+messages and the completed step number. Errors in helper waiter threads are
+forwarded through the thread-safe outbox as `WorkerFailed` so the engine fails
+fast instead of hanging.
 """
 
 import contextlib
 import os
 import queue
 import threading
-from collections import deque
-from collections.abc import Callable, Sequence
+from collections import defaultdict, deque
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 import torch
@@ -52,11 +55,19 @@ T = TypeVar("T")
 
 class EventWaiter(Generic[T]):
     """A thread that waits, in order and without spinning, for CUDA events
-    created with `blocking=True`, and calls `done(event, value)` after each."""
+    created with `blocking=True`, and calls `done(event, value)` after each.
+    Any exception is forwarded to `on_error` instead of silently killing the
+    daemon thread."""
 
-    def __init__(self, name: str, done: Callable[[torch.Event, T], None]):
+    def __init__(
+        self,
+        name: str,
+        done: Callable[[torch.Event, T], None],
+        on_error: Callable[[Exception], None],
+    ):
         self._device = torch.accelerator.current_device_index()
         self._done = done
+        self._on_error = on_error
         self._queue = queue.SimpleQueue[tuple[torch.Event, T] | None]()
         self._thread = threading.Thread(target=self._run, daemon=True, name=name)
         self._thread.start()
@@ -69,11 +80,15 @@ class EventWaiter(Generic[T]):
         self._thread.join(timeout=5)
 
     def _run(self) -> None:
-        torch.accelerator.set_device_index(self._device)
-        while (item := self._queue.get()) is not None:
-            event, value = item
-            event.synchronize()
-            self._done(event, value)
+        try:
+            torch.accelerator.set_device_index(self._device)
+            while (item := self._queue.get()) is not None:
+                event, value = item
+                event.synchronize()
+                self._done(event, value)
+        except Exception as e:
+            logger.exception("KV connector event waiter failed")
+            self._on_error(e)
 
 
 class KVConnectorWorkerRuntime:
@@ -85,8 +100,7 @@ class KVConnectorWorkerRuntime:
         kv_caches: "KVCacheViews",
     ) -> "KVConnectorWorkerRuntime":
         return cls(
-            factory.connector_name(vllm_config),
-            factory.worker_class(vllm_config),
+            factory.worker_classes(vllm_config),
             vllm_config,
             kv_cache_config,
             kv_caches,
@@ -94,29 +108,37 @@ class KVConnectorWorkerRuntime:
 
     def __init__(
         self,
-        name: str,
-        connector_cls: type[KVConnectorWorker],
+        connector_classes: Mapping[str, type[KVConnectorWorker]],
         vllm_config: "VllmConfig",
         kv_cache_config: "KVCacheConfig",
         kv_caches: "KVCacheViews",
     ):
-        self._name = name
         self._device = torch.accelerator.current_device_index()
         self._rank = vllm_config.parallel_config.rank
         self._outbox: deque[Report] = deque()
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
-        self.connector = connector_cls(
-            self._name,
-            self._rank,
-            vllm_config,
-            kv_cache_config,
-            kv_caches,
-            complete=self._complete,
-            send=self._send_message,
-            request_poll=self._request_poll,
-        )
+        self._poll_lock = threading.Lock()
+        self._poll_requested: set[str] = set()
+        self._error_lock = threading.Lock()
+        self._fatal_error: Exception | None = None
+        self._connector_thread_id: int | None = None
+
+        self.connectors: dict[str, KVConnectorWorker] = {}
+        for name, connector_cls in connector_classes.items():
+            self.connectors[name] = connector_cls(
+                name,
+                self._rank,
+                vllm_config,
+                kv_cache_config,
+                kv_caches,
+                complete=self._complete,
+                send=partial(self._send_message, name),
+                request_poll=partial(self._request_poll, name),
+                on_error=self._on_helper_error,
+            )
+
         self._channel: WorkerChannel | None = None
         self._step_waiter: EventWaiter[int] | None = None
         self._free_events: list[torch.Event] = []
@@ -126,10 +148,9 @@ class KVConnectorWorkerRuntime:
         self._step_lock = threading.Lock()
         self._completed_step = 0
         self._wake_on_step = False
-        self._poll_lock = threading.Lock()
-        self._poll_requested = False
-        self._connector_thread_id: int | None = None
         self._waiting: list[TransferJob] = []
+        # job_id -> connector name for submitted jobs, so cancels route cleanly.
+        self._job_owner: dict[int, str] = {}
         self._stopping = False
         self._thread: threading.Thread | None = None
 
@@ -139,7 +160,11 @@ class KVConnectorWorkerRuntime:
         """Open this worker's end of the channel and start its threads.
         Returns the report address and the command routing id."""
         self._channel = WorkerChannel(engine_id, local_only, command_address)
-        self._step_waiter = EventWaiter("KVConnectorStepWaiter", self._on_step_done)
+        self._step_waiter = EventWaiter(
+            "KVConnectorStepWaiter",
+            self._on_step_done,
+            self._on_helper_error,
+        )
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="KVConnectorWorker"
         )
@@ -164,23 +189,34 @@ class KVConnectorWorkerRuntime:
         if wake:
             self._wake()
 
+    def _on_helper_error(self, error: Exception) -> None:
+        """Record the first error from a helper thread and wake the connector
+        thread so it reports `WorkerFailed` over its own ZMQ socket."""
+        with self._error_lock:
+            if self._fatal_error is not None:
+                return
+            self._fatal_error = error
+        self._wake()
+
     def _wake(self) -> None:
         with contextlib.suppress(BlockingIOError):
             os.write(self._wake_w, b"\0")
 
-    def _request_poll(self) -> None:
+    def _request_poll(self, connector: str) -> None:
         with self._poll_lock:
-            if self._poll_requested:
+            if connector in self._poll_requested:
                 return
-            self._poll_requested = True
+            self._poll_requested.add(connector)
         self._wake()
 
     def _complete(self, results: Sequence[JobResult]) -> None:
         if results:
+            for r in results:
+                self._job_owner.pop(r.job_id, None)
             self._post(JobResults(list(results)))
 
-    def _send_message(self, payload: bytes) -> None:
-        self._post(ConnectorMessage(self._name, payload))
+    def _send_message(self, connector: str, payload: bytes) -> None:
+        self._post(ConnectorMessage(connector, payload))
 
     def _post(self, report: Report) -> None:
         self._outbox.append(report)
@@ -192,26 +228,31 @@ class KVConnectorWorkerRuntime:
         channel = self._channel
         assert channel is not None
         self._connector_thread_id = threading.get_ident()
-        torch.accelerator.set_device_index(self._device)
-        # Copies a connector orders after the current stream need no ordering
-        # here: a job starts only after the steps it depends on completed.
-        torch.cuda.set_stream(torch.cuda.Stream())
-        poller = zmq.Poller()
-        poller.register(channel.commands, zmq.POLLIN)
-        poller.register(self._wake_r, zmq.POLLIN)
         try:
+            torch.accelerator.set_device_index(self._device)
+            # Copies a connector orders after the current stream need no ordering
+            # here: a job starts only after the steps it depends on completed.
+            torch.cuda.set_stream(torch.cuda.Stream())
+            poller = zmq.Poller()
+            poller.register(channel.commands, zmq.POLLIN)
+            poller.register(self._wake_r, zmq.POLLIN)
             while not self._stopping:
+                if self._fatal_error is not None:
+                    raise self._fatal_error
                 poller.poll()
                 with contextlib.suppress(BlockingIOError):
                     while os.read(self._wake_r, 4096):
                         pass
+                if self._fatal_error is not None:
+                    raise self._fatal_error
                 while (command := channel.recv()) is not None:
                     self._handle(command)
                 self._submit_ready()
                 with self._poll_lock:
-                    poll, self._poll_requested = self._poll_requested, False
-                if poll:
-                    self.connector.poll()
+                    to_poll = list(self._poll_requested)
+                    self._poll_requested.clear()
+                for name in to_poll:
+                    self.connectors[name].poll()
                 while self._outbox:
                     channel.send(self._outbox.popleft())
         except Exception as e:
@@ -230,10 +271,15 @@ class KVConnectorWorkerRuntime:
             self._waiting = [j for j in self._waiting if j.job_id not in cancelled]
             if unsubmitted:
                 self._complete([JobResult(job_id, False) for job_id in unsubmitted])
-            self.connector.cancel(cancelled.difference(unsubmitted))
+            by_owner: dict[str, list[int]] = defaultdict(list)
+            for job_id in cancelled.difference(unsubmitted):
+                if (owner := self._job_owner.get(job_id)) is not None:
+                    by_owner[owner].append(job_id)
+            for owner, job_ids in by_owner.items():
+                self.connectors[owner].cancel(job_ids)
         else:
             assert isinstance(command, ConnectorMessage)
-            self.connector.on_message(command.payload)
+            self.connectors[command.connector].on_message(command.payload)
 
     def _submit_ready(self) -> None:
         if not self._waiting:
@@ -243,8 +289,14 @@ class KVConnectorWorkerRuntime:
             ready = [j for j in self._waiting if j.after_step <= completed]
             self._waiting = [j for j in self._waiting if j.after_step > completed]
             self._wake_on_step = bool(self._waiting)
-        if ready:
-            self.connector.submit(ready)
+        if not ready:
+            return
+        by_owner: dict[str, list[TransferJob]] = defaultdict(list)
+        for job in ready:
+            self._job_owner[job.job_id] = job.connector
+            by_owner[job.connector].append(job)
+        for owner, owner_jobs in by_owner.items():
+            self.connectors[owner].submit(owner_jobs)
 
     def shutdown(self) -> None:
         self._stopping = True
@@ -253,6 +305,7 @@ class KVConnectorWorkerRuntime:
         self._wake()
         if self._thread is not None:
             self._thread.join(timeout=5)
-        self.connector.shutdown()
+        for connector in self.connectors.values():
+            connector.shutdown()
         os.close(self._wake_r)
         os.close(self._wake_w)

@@ -23,6 +23,7 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_transfer.kv_checksum.checksum import kv_checksum_enabled
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
@@ -34,8 +35,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
-from vllm.distributed.kv_transfer.kv_connector.v2.base import KVConnectorScheduler
-from vllm.distributed.kv_transfer.kv_connector.v2.jobs import KVTransferJobs
+from vllm.distributed.kv_transfer.kv_connector.v2.base import TransferOutcomes
+from vllm.distributed.kv_transfer.kv_connector.v2.coordinator import KVConnectorV2
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -188,8 +189,8 @@ class Scheduler(SchedulerInterface):
         # KV Connector pushes/pull of remote KVs for P/D and offloading.
         self.connector = None
         self.connector_prefix_cache_stats: PrefixCacheStats | None = None
-        # KV connector API V2: core's transfer job bookkeeping.
-        self.kv_transfer: KVTransferJobs | None = None
+        # KV connector API V2: independent coordinator (self.connector stays None).
+        self.kv_v2: KVConnectorV2 | None = None
         self.recompute_kv_load_failures = True
         self.defer_block_free = False
         self.defer_async_loads = False
@@ -201,44 +202,39 @@ class Scheduler(SchedulerInterface):
             assert not self.is_encoder_decoder, (
                 "Encoder-decoder models are not currently supported with KV connectors"
             )
+            if self.collect_stats:
+                self.connector_prefix_cache_stats = PrefixCacheStats()
+            kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
+            self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
+
             if kv_transfer_config.uses_api_v2:
-                self.connector = v2_factory.create_scheduler(
-                    self.vllm_config, self.kv_cache_config
-                )
+                if kv_checksum_enabled(self.vllm_config):
+                    raise ValueError(
+                        "KV connector API V2 does not support KV checksums yet"
+                    )
             else:
                 self.connector = KVConnectorFactory.create_connector(
                     config=self.vllm_config,
                     role=KVConnectorRole.SCHEDULER,
                     kv_cache_config=self.kv_cache_config,
                 )
-            if self.collect_stats:
-                self.connector_prefix_cache_stats = PrefixCacheStats()
-            kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
-            self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
-
-            # With overlapping batches (async scheduling or PP), a step may
-            # still be writing a freed request's KV blocks. A connector that
-            # receives KV can reallocate and fill those blocks via a load that
-            # isn't ordered against that write, so defer freeing them.
-            # API V2 orders each transfer after the steps that use its blocks.
-            multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
-            if (
-                multiple_inflight_batches
-                and not kv_transfer_config.uses_api_v2
-                and (
+                # With overlapping batches (async scheduling or PP), a step may
+                # still be writing a freed request's KV blocks. A connector that
+                # receives KV can reallocate and fill those blocks via a load that
+                # isn't ordered against that write, so defer freeing them.
+                multiple_inflight_batches = self.vllm_config.max_concurrent_batches > 1
+                if multiple_inflight_batches and (
                     kv_transfer_config.is_kv_consumer
                     or self.connector.has_unordered_loads
+                ):
+                    self.defer_block_free = True
+                # HiSparse keeps reading a released page until the pool reuses it,
+                # so a load into a reused page must also wait for in-flight steps.
+                self.defer_async_loads = (
+                    self.defer_block_free
+                    and kv_cache_config.hisparse_host_num_blocks is not None
                 )
-            ):
-                self.defer_block_free = True
-            # HiSparse keeps reading a released page until the pool reuses it,
-            # so a load into a reused page must also wait for in-flight steps.
-            self.defer_async_loads = (
-                self.defer_block_free
-                and kv_cache_config.hisparse_host_num_blocks is not None
-            )
-
-            self.requires_kv_delivery = self.connector.requires_kv_delivery
+                self.requires_kv_delivery = self.connector.requires_kv_delivery
 
         self.kv_event_publisher = EventPublisherFactory.create(
             self.kv_events_config,
@@ -440,17 +436,13 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
-            if isinstance(self.connector, KVConnectorScheduler):
-                self.kv_transfer = KVTransferJobs(
-                    self.connector,
-                    v2_factory.connector_name(self.vllm_config),
-                    [
-                        manager.block_pool
-                        for manager in (
-                            self.kv_cache_manager.coordinator.single_type_managers
-                        )
-                    ],
-                )
+        elif kv_transfer_config is not None and kv_transfer_config.uses_api_v2:
+            self.kv_v2 = KVConnectorV2(
+                self.vllm_config,
+                self.kv_cache_config,
+                self.kv_cache_manager,
+                v2_factory.create_stores(self.vllm_config, self.kv_cache_config),
+            )
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -577,7 +569,7 @@ class Scheduler(SchedulerInterface):
         # None when not tracked (no KV connector, or no stats or load cap).
         self._kv_fetch_stages: dict[Request, str] | None = (
             {}
-            if self.connector is not None
+            if (self.connector is not None or self.kv_v2 is not None)
             and (self.collect_stats or self.scheduler_config.max_num_inflight_kv_loads)
             else None
         )
@@ -1324,8 +1316,8 @@ class Scheduler(SchedulerInterface):
                         hit_diverged,
                     ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
 
-                    # Get externally-cached tokens if using a KVConnector.
-                    if self.connector is not None:
+                    # Get externally-cached tokens if using a KVConnector (V1 or V2).
+                    if self.connector is not None or self.kv_v2 is not None:
                         # Present a block-aligned local hit to the connector so
                         # a strictly longer remote hit can supersede a local
                         # sub-block tail without racing its copy-on-write.
@@ -1333,13 +1325,34 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
-                        ext_tokens, load_kv_async = (
-                            self.connector.get_num_new_matched_tokens(
-                                request, block_aligned_local
+                        if self.kv_v2 is not None:
+                            if request.skip_reading_external_kv:
+                                ext_tokens, load_kv_async = 0, False
+                            else:
+                                max_hit = (
+                                    request.num_tokens
+                                    if max_cache_hit_length is None
+                                    else min(request.num_tokens, max_cache_hit_length)
+                                )
+                                outcome = self.kv_v2.lookup_external_hit(
+                                    request,
+                                    block_aligned_local,
+                                    max_hit,
+                                )
+                                if outcome is None:
+                                    ext_tokens, load_kv_async = 0, False
+                                else:
+                                    ext_tokens = outcome.num_matched_tokens
+                                    load_kv_async = outcome.load_async
+                        else:
+                            assert self.connector is not None
+                            ext_tokens, load_kv_async = (
+                                self.connector.get_num_new_matched_tokens(
+                                    request, block_aligned_local
+                                )
                             )
-                        )
-                        if request.skip_reading_external_kv:
-                            ext_tokens, load_kv_async = 0, False
+                            if request.skip_reading_external_kv:
+                                ext_tokens, load_kv_async = 0, False
 
                         if self.ec_connector is not None and request.mm_features:
                             self.ec_connector.set_waiting_kv_lookup_blocked(
@@ -1701,7 +1714,11 @@ class Scheduler(SchedulerInterface):
                             request, num_computed_tokens
                         )
                         if load_kv_async and self.connector is not None
-                        else ()
+                        else (
+                            self.kv_v2.get_loaded_group_ids(request_id)
+                            if load_kv_async and self.kv_v2 is not None
+                            else ()
+                        )
                     ),
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
@@ -1711,6 +1728,8 @@ class Scheduler(SchedulerInterface):
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
+                    if self.kv_v2 is not None:
+                        self.kv_v2.cancel_load_plan(request_id)
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager. Encoder-decoder models allocate only after scheduling.
@@ -1720,10 +1739,30 @@ class Scheduler(SchedulerInterface):
                     break
 
                 # KVTransfer: the connector uses this info to determine
-                # if a load is needed. Note that
-                # This information is used to determine if a load is
-                # needed for this request.
-                if self.connector is not None:
+                # if a load is needed.
+                if self.kv_v2 is not None:
+                    self.kv_v2.prepare_load(
+                        request,
+                        self.kv_cache_manager.get_blocks(request_id),
+                        num_new_local_computed_tokens,
+                        num_external_computed_tokens,
+                    )
+                    if (
+                        self.connector_prefix_cache_stats is not None
+                        and connector_prefix_cache_queries != 0
+                    ):
+                        preempted = request.num_preemptions > 0
+                        self.connector_prefix_cache_stats.record(
+                            num_tokens=connector_prefix_cache_queries,
+                            num_hits=connector_prefix_cache_hits,
+                            preempted=preempted,
+                            hits_by_source=(
+                                self.kv_v2.get_hit_sources(request_id)
+                                if connector_prefix_cache_hits and not preempted
+                                else None
+                            ),
+                        )
+                elif self.connector is not None:
                     if load_kv_async and self.kv_checksum is not None:
                         self.kv_checksum.add_recv(
                             request, num_computed_tokens, num_external_computed_tokens
@@ -1926,7 +1965,9 @@ class Scheduler(SchedulerInterface):
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
                 # Recomputing a failed KV load can roll a request back below them.
-                strip_computed_prompt_embeds=self.connector is None
+                strip_computed_prompt_embeds=(
+                    self.connector is None and self.kv_v2 is None
+                )
                 or not self.recompute_kv_load_failures,
             )
             for req in scheduled_new_reqs
@@ -1987,6 +2028,11 @@ class Scheduler(SchedulerInterface):
         )
         step_retained_blocks = cow_retained_blocks + checkpoint_retained_blocks
         if step_retained_blocks:
+            # In API V2, advance the pool step before freeing blocks that this
+            # step's CoW copies or checkpoints read, so a subsequent load waits
+            # for this step rather than the previous one.
+            if self.kv_v2 is not None:
+                self.kv_v2.on_step_retained_blocks_begin()
             # The copies and checkpoints run with this step's execution; the
             # first non-empty step at or after it gets seq `sched_step_seq + 1`
             # (0-token steps do not advance the seq), and its completion implies
@@ -2038,15 +2084,16 @@ class Scheduler(SchedulerInterface):
         # 1. Plan the KV cache store
         # 2. Wrap up all the KV cache load / save ops into an opaque object
         # 3. Clear the internal states of the connector
-        if self.connector is not None:
+        if self.kv_v2 is not None:
+            # API V2: transfers go to the workers on the connector channel.
+            self.kv_v2.on_schedule(
+                scheduler_output, self.requests, boundary_state_offloads
+            )
+        elif self.connector is not None:
             if self.kv_checksum is not None:
                 self.kv_checksum.on_scheduled(scheduler_output, self.requests)
-            if self.kv_transfer is not None:
-                # API V2: transfers go to the workers on the connector channel.
-                self.kv_transfer.on_schedule(scheduler_output)
-            else:
-                meta = self._build_kv_connector_meta(self.connector, scheduler_output)
-                scheduler_output.kv_connector_metadata = meta
+            meta = self._build_kv_connector_meta(self.connector, scheduler_output)
+            scheduler_output.kv_connector_metadata = meta
 
         if self.aux_output_connector is not None:
             scheduler_output.aux_output_connector_metadata = (
@@ -2713,9 +2760,9 @@ class Scheduler(SchedulerInterface):
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
         kv_connector_output = model_runner_output.kv_connector_output
-        if self.kv_transfer is not None:
-            # API V2: transfer results arrive on the connector channel.
-            kv_connector_output = self.kv_transfer.take_output()
+        v2_outcomes: TransferOutcomes | None = (
+            self.kv_v2.take_outcomes() if self.kv_v2 is not None else None
+        )
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
         if self.aux_output_connector is not None:
@@ -2746,6 +2793,10 @@ class Scheduler(SchedulerInterface):
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
+        if v2_outcomes is not None and v2_outcomes.failed_loads:
+            failed_kv_load_req_ids.update(
+                self._handle_failed_recving(v2_outcomes.failed_loads)
+            )
         if kv_connector_output and self.kv_checksum is not None:
             # Adds the loads that fail verification to failed_recving.
             self.kv_checksum.update_from_output(kv_connector_output)
@@ -3089,7 +3140,9 @@ class Scheduler(SchedulerInterface):
                 )
 
         # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
-        if self.connector is not None:
+        if v2_outcomes is not None:
+            self._apply_v2_outcomes(v2_outcomes)
+        elif self.connector is not None:
             self._update_from_kv_xfer_finished(
                 kv_connector_output or KVConnectorOutput()
             )
@@ -3102,7 +3155,18 @@ class Scheduler(SchedulerInterface):
         kv_connector_stats: KVConnectorStats | None = (
             kv_connector_output.kv_connector_stats if kv_connector_output else None
         )
-        if self.connector:
+        if self.kv_v2 is not None:
+            scheduler_kv_connector_stats = self.kv_v2.get_stats()
+            if (
+                scheduler_kv_connector_stats is not None
+                and not scheduler_kv_connector_stats.is_empty()
+            ):
+                kv_connector_stats = (
+                    kv_connector_stats.aggregate(scheduler_kv_connector_stats)
+                    if kv_connector_stats is not None
+                    else scheduler_kv_connector_stats
+                )
+        elif self.connector:
             # Scheduler-side KV connector stats collected after connector update.
             scheduler_kv_connector_stats = self.connector.get_kv_connector_stats()
             if (
@@ -3136,7 +3200,14 @@ class Scheduler(SchedulerInterface):
         events = self.kv_cache_manager.take_events()
 
         # collect KV cache events from connector
-        if self.connector is not None:
+        if self.kv_v2 is not None:
+            connector_events = self.kv_v2.take_events()
+            if connector_events:
+                if events is None:
+                    events = connector_events
+                else:
+                    events.extend(connector_events)
+        elif self.connector is not None:
             connector_events = list(self.connector.take_events())
             if connector_events:
                 if events is None:
@@ -3257,12 +3328,18 @@ class Scheduler(SchedulerInterface):
         if self._holds_kv_blocks(request):
             self.kv_holding_waiting.add_request(request)
         elif (
-            self.connector is not None
+            (self.connector is not None or self.kv_v2 is not None)
             and (
                 self.scheduler_config.max_num_inflight_kv_loads
                 or self.scheduler_config.max_async_kv_loads_per_step
             )
-            and self.connector.may_load_async(request)
+            and (
+                self.kv_v2 is not None
+                or (
+                    self.connector is not None
+                    and self.connector.may_load_async(request)
+                )
+            )
         ):
             self.async_kv_waiting.add_request(request)
         else:
@@ -3545,7 +3622,9 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
-            if self.connector is not None:
+            if self.kv_v2 is not None:
+                self.kv_v2.on_new_request(request)
+            elif self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
             self._enqueue_waiting_request(request)
@@ -3649,9 +3728,9 @@ class Scheduler(SchedulerInterface):
                 )
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
-                if self.kv_transfer is not None and delay_free_blocks:
+                if self.kv_v2 is not None and delay_free_blocks:
                     # Pins keep the loads' blocks until the workers report them.
-                    self.kv_transfer.cancel_loads(request.request_id)
+                    self.kv_v2.cancel_loads(request.request_id)
                     delay_free_blocks = False
 
             request.status = finished_status
@@ -3795,7 +3874,7 @@ class Scheduler(SchedulerInterface):
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
             return True
-        if self.connector is None:
+        if self.connector is None and self.kv_v2 is None:
             return False
         # Finished requests waiting on delayed connector cleanup remain in
         # self.requests after they have been removed from scheduling queues.
@@ -3840,7 +3919,7 @@ class Scheduler(SchedulerInterface):
             self.has_unfinished_requests()
             or self.has_finished_requests()
             or bool(self.dropped_streaming_updates)
-            or (self.kv_transfer is not None and self.kv_transfer.has_jobs())
+            or (self.kv_v2 is not None and self.kv_v2.has_pending_work())
             or (self.connector is not None and self.connector.has_pending_push_work())
             or (
                 self.ec_connector is not None
@@ -3851,7 +3930,7 @@ class Scheduler(SchedulerInterface):
     def waits_only_for_kv_transfers(self) -> bool:
         """KV connector API V2: whether nothing can progress until a transfer
         job reports, so the engine can sleep instead of stepping."""
-        if self.kv_transfer is None or not self.kv_transfer.has_jobs():
+        if self.kv_v2 is None or not self.kv_v2.jobs.has_jobs():
             return False
         if (
             self.running
@@ -3893,6 +3972,14 @@ class Scheduler(SchedulerInterface):
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
 
+        if (
+            reset_connector
+            and self.kv_v2 is not None
+            and not self.kv_v2.can_reset_cache()
+        ):
+            # Preflight before mutating GPU prefix cache state.
+            return False
+
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
@@ -3906,11 +3993,23 @@ class Scheduler(SchedulerInterface):
             reset_successful = self.reset_connector_cache() and reset_successful
 
         if reset_successful and self.aux_output_connector is not None:
-            self.aux_output_connector.reset(clear_dropped=self.connector is None)
+            self.aux_output_connector.reset(
+                clear_dropped=(
+                    (self.connector is None and self.kv_v2 is None) or reset_connector
+                )
+            )
 
         return reset_successful
 
     def reset_connector_cache(self) -> bool:
+        if self.kv_v2 is not None:
+            if not self.kv_v2.reset_cache():
+                return False
+            if self.collect_stats:
+                assert self.connector_prefix_cache_stats is not None
+                self.connector_prefix_cache_stats.reset = True
+            return True
+
         if self.connector is None:
             # No connector attached -> nothing to reset, treat as success so
             # callers that unconditionally request a connector reset (e.g. as
@@ -4022,6 +4121,8 @@ class Scheduler(SchedulerInterface):
             self.kv_event_publisher.shutdown()
         if self.ec_event_publisher:
             self.ec_event_publisher.shutdown()
+        if self.kv_v2 is not None:
+            self.kv_v2.shutdown()
         if self.connector is not None:
             self.connector.shutdown()
 
@@ -4053,7 +4154,7 @@ class Scheduler(SchedulerInterface):
         Returns optional kv transfer parameters to be included with the
         request outputs.
         """
-        if self.connector is None:
+        if self.connector is None and self.kv_v2 is None:
             return False, None
 
         finished_partial_tails: list[tuple[int, int, int]] = []
@@ -4077,6 +4178,12 @@ class Scheduler(SchedulerInterface):
             request_id=request.request_id,
             num_computed_tokens=request.num_computed_tokens,
         )
+        if self.kv_v2 is not None:
+            delay_free = self.kv_v2.on_request_finished(
+                request, block_ids, finished_partial_tails
+            )
+            return delay_free, None
+        assert self.connector is not None
         partial_tail_delay = False
         if finished_partial_tails:
             partial_tail_delay = self.connector.register_finished_partial_tail(
@@ -4153,10 +4260,15 @@ class Scheduler(SchedulerInterface):
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
-        assert self.connector is not None
-        loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
-            request, end_token
-        )
+        if self.kv_v2 is not None:
+            loaded_groups: Sequence[int] = self.kv_v2.get_loaded_group_ids(
+                request.request_id
+            )
+        else:
+            assert self.connector is not None
+            loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                request, end_token
+            )
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
         ).issubset(loaded_groups)
@@ -4188,7 +4300,7 @@ class Scheduler(SchedulerInterface):
         and the request state will be moved back to WAITING from
         WAITING_FOR_REMOTE_KV.
         """
-        assert self.connector is not None
+        assert self.connector is not None or self.kv_v2 is not None
 
         load_failed = request.request_id in self.failed_recving_kv_req_ids
         if load_failed:
@@ -4232,6 +4344,8 @@ class Scheduler(SchedulerInterface):
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
+        if self.kv_v2 is not None:
+            self.kv_v2.clear_load_state(request.request_id)
 
     def _can_start_waiting(self, request: Request) -> bool:
         """Whether `_handle_blocked_waiting_request` and the stale-output guard
@@ -4284,6 +4398,33 @@ class Scheduler(SchedulerInterface):
             return False
 
         return True
+
+    def _apply_v2_outcomes(self, outcomes: TransferOutcomes) -> None:
+        """Apply native V2 transfer outcomes without wrapping `KVConnectorOutput`."""
+        # Under `recompute`, failed loads return through finished_recving so
+        # `_update_waiting_for_remote_kv` frees blocks and reschedules them;
+        # under `fail`, `finish_requests` already removed them above.
+        ready_loads = (
+            outcomes.finished_loads | outcomes.failed_loads
+            if self.recompute_kv_load_failures
+            else outcomes.finished_loads
+        )
+        for req_id in ready_loads:
+            logger.debug("Finished recving V2 KV transfer for request %s", req_id)
+            assert req_id in self.requests
+            self._kv_transfer_req_ids.discard(req_id)
+            req = self.requests[req_id]
+            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self.finished_recving_kv_req_ids.add(req_id)
+                self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+            else:
+                assert RequestStatus.is_finished(req.status)
+                self._aborted_kv_loads.discard(req_id)
+                self._free_blocks(req)
+        for req_id in outcomes.released_requests:
+            logger.debug("Finished sending V2 KV transfer for request %s", req_id)
+            if (req := self.requests.get(req_id)) is not None:
+                self._free_blocks(req)
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.

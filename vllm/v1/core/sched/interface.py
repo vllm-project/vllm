@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
-    from vllm.distributed.kv_transfer.kv_connector.v2.jobs import KVTransferJobs
+    from vllm.distributed.kv_transfer.kv_connector.v2.coordinator import KVConnectorV2
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -213,8 +213,8 @@ class SchedulerInterface(ABC):
         for an in-flight one."""
         return self.has_requests()
 
-    # KV connector API V2: transfer job bookkeeping, if a V2 connector is used.
-    kv_transfer: "KVTransferJobs | None" = None
+    # KV connector API V2: coordinator, if a V2 connector is used.
+    kv_v2: "KVConnectorV2 | None" = None
 
     def waits_only_for_kv_transfers(self) -> bool:
         """Whether nothing can progress until a KV transfer job reports."""

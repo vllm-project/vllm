@@ -212,10 +212,15 @@ class KVTransferConfig:
 
     def kv_cache_access(self) -> KVCacheAccess:
         """How the configured connectors reach the device KV cache, directly or
-        in MultiConnector. Imports the connector class to ask it, through
-        `KVConnectorBase_V1.kv_cache_access`."""
+        in MultiConnector. Routes to the V2 registry when `uses_api_v2`."""
         if self.kv_connector is None:
             return KVCacheAccess.IN_PROCESS
+        if self.uses_api_v2:
+            from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                factory as v2_factory,
+            )
+
+            return v2_factory.get_capabilities(self).kv_cache_access
         from vllm.distributed.kv_transfer.kv_connector.factory import (
             KVConnectorFactory,
         )

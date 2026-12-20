@@ -133,6 +133,14 @@ def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
         return None
     kv_config = vllm_config.kv_transfer_config
     if kv_config is not None:
+        if kv_config.uses_api_v2:
+            from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                factory as v2_factory,
+            )
+
+            return v2_factory.get_capabilities(
+                kv_config, vllm_config
+            ).required_kvcache_layout
         connector_cls = KVConnectorFactory.get_connector_class(kv_config)
         required_kvcache_layout = connector_cls.get_required_kvcache_layout(vllm_config)
         if required_kvcache_layout is not None:
@@ -150,6 +158,10 @@ def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
     kv_config = vllm_config.kv_transfer_config
     if kv_config is None:
         return False
+    if kv_config.uses_api_v2:
+        from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
+
+        return not v2_factory.get_capabilities(kv_config).only_restores_canonical_kv
     connector_cls = KVConnectorFactory.get_connector_class(kv_config)
     return not connector_cls.only_restores_canonical_kv(kv_config)
 

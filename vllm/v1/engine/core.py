@@ -218,9 +218,9 @@ class EngineCore:
         )
         # KV connector API V2: transfer jobs and results use their own channel.
         self.kv_channel: EngineChannel | None = None
-        if (kv_transfer := self.scheduler.kv_transfer) is not None:
+        if (kv_v2 := self.scheduler.kv_v2) is not None:
             self.kv_channel = EngineChannel.connect(self.model_executor)
-            kv_transfer.bind(self.kv_channel)
+            kv_v2.jobs.bind(self.kv_channel)
         elif (connector := self.scheduler.get_kv_connector()) is not None:
             self.model_executor.init_kv_output_aggregator(connector)
         if self.scheduler.ec_connector is not None:
@@ -258,7 +258,11 @@ class EngineCore:
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
         # Lets frontends hash prompt blocks; see EngineCoreRequest.block_hashes.
         self.prefix_hash_config: PrefixHashConfig | None = None
-        if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
+        if (
+            vllm_config.cache_config.enable_prefix_caching
+            or kv_connector is not None
+            or self.scheduler.kv_v2 is not None
+        ):
             caching_hash_fn = get_hash_fn_by_name(
                 vllm_config.cache_config.prefix_caching_hash_algo
             )
@@ -572,8 +576,10 @@ class EngineCore:
                 f"request_id must be a string, got {type(request.request_id)}"
             )
 
-        if request.kv_transfer_params is not None and (
-            not self.scheduler.get_kv_connector()
+        if (
+            request.kv_transfer_params is not None
+            and self.scheduler.get_kv_connector() is None
+            and self.scheduler.kv_v2 is None
         ):
             logger.warning(
                 "Got kv_transfer_params, but no KVConnector found. "
@@ -2722,6 +2728,8 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
+        if self.scheduler.kv_v2 is not None:
+            return "KV connector API V2 does not support process checkpoints yet"
         kv_connector = self.scheduler.get_kv_connector()
         if kv_connector is not None and not kv_connector.supports_checkpoint(
             self.vllm_config

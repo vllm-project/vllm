@@ -1512,14 +1512,26 @@ class VllmConfig:
 
         if self.model_config is not None and self.model_config.enable_sleep_mode:
             # Lazy import to avoid circular dependencies
-            from vllm.distributed.kv_transfer.kv_connector.factory import (
-                KVConnectorFactory,
-            )
+            if self.kv_transfer_config.uses_api_v2:
+                from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                    factory as v2_factory,
+                )
 
-            connector_cls = KVConnectorFactory.get_connector_class(
-                self.kv_transfer_config
-            )
-            if not connector_cls.supports_sleep_mode(self.kv_transfer_config):
+                supports_sleep = v2_factory.get_capabilities(
+                    self.kv_transfer_config
+                ).supports_sleep_mode
+            else:
+                from vllm.distributed.kv_transfer.kv_connector.factory import (
+                    KVConnectorFactory,
+                )
+
+                connector_cls = KVConnectorFactory.get_connector_class(
+                    self.kv_transfer_config
+                )
+                supports_sleep = connector_cls.supports_sleep_mode(
+                    self.kv_transfer_config
+                )
+            if not supports_sleep:
                 raise ValueError(
                     f"{self.kv_transfer_config.kv_connector} does not support "
                     "sleep mode."
@@ -2318,23 +2330,35 @@ class VllmConfig:
                 and self.kv_transfer_config.is_kv_transfer_instance
                 and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
             ):
-                # Lazy import to avoid circular dependencies
-                from vllm.distributed.kv_transfer.kv_connector.factory import (
-                    KVConnectorFactory,
-                )
+                if self.kv_transfer_config.uses_api_v2:
+                    from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                        factory as v2_factory,
+                    )
 
-                connector_cls = KVConnectorFactory.get_connector_class(
-                    self.kv_transfer_config
-                )
-                if connector_cls.requires_piecewise_for_cudagraph(
-                    self.kv_transfer_config.kv_connector_extra_config
-                ):
+                    requires_piecewise = v2_factory.get_capabilities(
+                        self.kv_transfer_config
+                    ).requires_piecewise_for_cudagraph
+                    connector_label = self.kv_transfer_config.kv_connector
+                else:
+                    # Lazy import to avoid circular dependencies
+                    from vllm.distributed.kv_transfer.kv_connector.factory import (
+                        KVConnectorFactory,
+                    )
+
+                    connector_cls = KVConnectorFactory.get_connector_class(
+                        self.kv_transfer_config
+                    )
+                    requires_piecewise = connector_cls.requires_piecewise_for_cudagraph(
+                        self.kv_transfer_config.kv_connector_extra_config
+                    )
+                    connector_label = connector_cls.__name__
+                if requires_piecewise:
                     logger.warning_once(
                         "KV connector %s requires PIECEWISE CUDA graph mode "
                         "due to layerwise async operations that cannot be "
                         "captured in CUDA graphs. "
                         "Overriding cudagraph_mode from %s to PIECEWISE.",
-                        connector_cls.__name__,
+                        connector_label,
                         self.compilation_config.cudagraph_mode.name,
                     )
                     self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
@@ -2656,11 +2680,24 @@ class VllmConfig:
         if self.scheduler_config.disable_hybrid_kv_cache_manager is None:
             # Auto-disable HMA only when the connector config does not support it.
             if self.kv_transfer_config is not None:
-                from vllm.distributed.kv_transfer.kv_connector.factory import (
-                    KVConnectorFactory,
-                )
+                if self.kv_transfer_config.uses_api_v2:
+                    from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                        factory as v2_factory,
+                    )
 
-                if not KVConnectorFactory.supports_hma_config(self.kv_transfer_config):
+                    supports_hma = v2_factory.get_capabilities(
+                        self.kv_transfer_config
+                    ).supports_hma
+                else:
+                    from vllm.distributed.kv_transfer.kv_connector.factory import (
+                        KVConnectorFactory,
+                    )
+
+                    supports_hma = KVConnectorFactory.supports_hma_config(
+                        self.kv_transfer_config
+                    )
+
+                if not supports_hma:
                     need_disable_hybrid_kv_cache_manager = True
                     logger.warning(
                         "Turning off hybrid kv cache manager because "

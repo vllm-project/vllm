@@ -3,20 +3,19 @@
 """Messages on the KV connector channel.
 
 Plain data only: connector-defined content travels as `bytes` that the
-connector encodes itself, so either end of the channel can be implemented in
-another language.
+connector encodes itself.
 """
 
 import msgspec
 
 
 class GroupBlocks(msgspec.Struct, array_like=True, frozen=True):
-    """GPU blocks of one KV cache group, logically contiguous from the
-    request's block `first_block_index`."""
+    """GPU blocks of one KV cache group: `block_ids[i]` is at logical block
+    position `first_block + i` of the request in `group_id`."""
 
     group_id: int
+    first_block: int
     block_ids: list[int]
-    first_block_index: int = 0
 
 
 class GPUBlocks(msgspec.Struct, tag=True, array_like=True, frozen=True):
