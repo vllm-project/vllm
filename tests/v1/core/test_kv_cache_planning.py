@@ -2286,7 +2286,9 @@ def test_unify_kv_cache_spec_page_size_nvfp4_with_larger_fp8_draft_allocator(
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.kv_cache_interface import KVCacheLayout, create_kv_cache_views
 
-    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=64))
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     target_full = full_layer(
         AttentionSpec(
@@ -2308,8 +2310,25 @@ def test_unify_kv_cache_spec_page_size_nvfp4_with_larger_fp8_draft_allocator(
         ),
         sliding_window=2048,
     )
+    # Include target.sw (32 KiB -> exact-divisible 256) matching the hybrid
+    # layout whose baseline lcm is already 256.
+    target_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
     assert target_full.spec.unpadded_page_size_bytes == 18432
+    assert target_swa.spec.page_size_bytes == 32768
     assert draft_swa.spec.page_size_bytes == 131072
+    layer_configs = {
+        "target.full": target_full,
+        "target.sw": target_swa,
+        "draft.sw": draft_swa,
+    }
 
     # Both default (0) and dense (None) retention intervals permit scaling.
     for retention_interval in (0, None):
@@ -2319,19 +2338,13 @@ def test_unify_kv_cache_spec_page_size_nvfp4_with_larger_fp8_draft_allocator(
             )
         )
         cfg_retention.cache_config.kv_cache_layout = "LBNHC"
-        retention_groups = get_kv_cache_groups(
-            cfg_retention,
-            {"target.full": target_full, "draft.sw": draft_swa},
-        )
+        retention_groups = get_kv_cache_groups(cfg_retention, layer_configs)
         retention_full = next(
             g for g in retention_groups if "target.full" in g.layer_names
         )
         assert retention_full.kv_cache_specs["target.full"].block_size == 256
 
-    groups = get_kv_cache_groups(
-        vllm_config,
-        {"target.full": target_full, "draft.sw": draft_swa},
-    )
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
     full_group = next(g for g in groups if "target.full" in g.layer_names)
     full_spec = full_group.kv_cache_specs["target.full"]
     assert isinstance(full_spec, AttentionSpec)
@@ -2598,7 +2611,9 @@ def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
     assert unified_sink_128["target.sink"].spec.block_size == 128
     assert unified_sink_128["target.sink"].spec.page_size_padded == 131072
 
-    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=64))
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     sink_groups = get_kv_cache_groups(
         vllm_config, {"target.sink": sink_128, "draft.sw": draft_swa}
@@ -2670,6 +2685,80 @@ def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
         dcp_world_size=1,
         manager_classes=[g.manager_cls for g in hybrid_groups],
     )
+
+
+def test_unify_kv_cache_spec_page_size_preserves_prefix_cache_hit_granularity():
+    """When enable_prefix_caching=True, a 2-group (18 KiB full @ 64,
+    128 KiB SWA @ 64) model must preserve (64, 64) so a 128-token shared prefix
+    remains a cache hit instead of dropping to 0. With prefix caching disabled,
+    the full group may scale to 256."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    layer_configs = {"target.full": target_full, "draft.sw": draft_swa}
+
+    pc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    pc_cfg.cache_config.kv_cache_layout = "LBNHC"
+    pc_groups = get_kv_cache_groups(pc_cfg, layer_configs)
+    assert sorted(g.block_size for g in pc_groups) == [64, 64]
+
+    pc_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        pc_cfg, pc_groups, num_blocks=16
+    )
+    scheduler_bs, hash_bs = kv_cache_utils.resolve_kv_cache_block_sizes(
+        pc_kv_config, pc_cfg
+    )
+    assert (scheduler_bs, hash_bs) == (64, 64)
+
+    manager = KVCacheManager(
+        pc_kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=hash_bs,
+        scheduler_block_size=scheduler_bs,
+    )
+    prefix = list(range(128))
+    req1 = make_request("pc-1", prefix + list(range(1000, 1064)), 64, sha256)
+    assert manager.allocate_slots(req1, 192) is not None
+    req1.num_computed_tokens = 192
+    manager.free(req1)
+
+    req2 = make_request("pc-2", prefix + list(range(2000, 2064)), 64, sha256)
+    _, num_computed = manager.get_computed_blocks(req2)[:2]
+    assert num_computed == 128
+
+    # With prefix caching disabled, the same 2-group model scales to 256.
+    nopc_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    nopc_cfg.cache_config.kv_cache_layout = "LBNHC"
+    nopc_groups = get_kv_cache_groups(nopc_cfg, layer_configs)
+    nopc_full = next(g for g in nopc_groups if "target.full" in g.layer_names)
+    assert nopc_full.block_size == 256
 
 
 def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():

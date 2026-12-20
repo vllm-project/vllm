@@ -215,7 +215,11 @@ def _pool_bytes_per_block_from_builder(
 
 
 def _largest_padded_block_scale(
-    layer_config: KVCacheLayerConfig, max_page_size: int
+    layer_config: KVCacheLayerConfig,
+    max_page_size: int,
+    *,
+    lcm_cap: int | None = None,
+    dcp_world_size: int = 1,
 ) -> int:
     """Largest power-of-2 block_size multiplier fitting in max_page_size
     whose per-token padded stride satisfies alignment for any kernel block
@@ -235,6 +239,7 @@ def _largest_padded_block_scale(
     sink_len = (
         params.sink_len if isinstance(params, SinkFullAttentionManager.Params) else None
     )
+    eff_scale = dcp_world_size if layer_spec.dcp_sharded else 1
     alignment = layer_spec.block_stride_alignment
     dtype_size = get_dtype_size(layer_spec.dtype)
     sub_page_align = (
@@ -243,9 +248,11 @@ def _largest_padded_block_scale(
     ratio = 1 << (max_ratio.bit_length() - 1)
     while ratio > 1:
         new_block_size = layer_spec.block_size * ratio
-        if (sink_len is None or sink_len % new_block_size == 0) and max_page_size % (
-            new_block_size * sub_page_align
-        ) == 0:
+        if (
+            (sink_len is None or sink_len % new_block_size == 0)
+            and (lcm_cap is None or lcm_cap % (new_block_size * eff_scale) == 0)
+            and max_page_size % (new_block_size * sub_page_align) == 0
+        ):
             candidate = replace(
                 layer_spec,
                 block_size=new_block_size,
@@ -261,6 +268,8 @@ def unify_kv_cache_spec_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
     *,
     allow_padded_block_scaling: bool = False,
+    preserve_scheduler_block_size: bool = False,
+    dcp_world_size: int = 1,
 ) -> dict[str, KVCacheLayerConfig]:
     """Unify the page size of the given KVCacheSpec. If the page size of all layers
     are the same, return the original KVCacheSpec. If not same, unify the page
@@ -283,6 +292,11 @@ def unify_kv_cache_spec_page_size(
             before padding to `max_page_size`. Enable only when the resolved
             layout is layer- and block-compact without KV transfer or
             offloading.
+        preserve_scheduler_block_size: When True and padded block scaling is
+            enabled, cap scaling so each scaled effective block size still
+            divides the baseline `lcm` of effective group block sizes.
+        dcp_world_size: Decode context parallel world size used to compute
+            effective block sizes when `preserve_scheduler_block_size` is True.
 
     Returns:
         The updated KVCacheSpec with the same page_size_bytes.
@@ -307,7 +321,8 @@ def unify_kv_cache_spec_page_size(
         and lc.manager_config.params.enable_prefix_caching
         for lc in layer_configs.values()
     )
-    new_layer_configs = {}
+    new_layer_configs: dict[str, KVCacheLayerConfig] = {}
+    deferred_nondivisible: list[tuple[str, KVCacheLayerConfig]] = []
     for layer_name, layer_config in layer_configs.items():
         layer_spec = layer_config.spec
         if layer_spec.page_size_bytes == max_page_size:
@@ -342,20 +357,8 @@ def unify_kv_cache_spec_page_size(
                     page_size_padded=max_page_size,
                 )
             else:
-                ratio = (
-                    _largest_padded_block_scale(layer_config, max_page_size)
-                    if can_scale_padded_blocks
-                    and (
-                        not has_mamba_prefix_caching
-                        or layer_config.manager_cls.supports_fine_grained_hash_lookup
-                    )
-                    else 1
-                )
-                new_spec = replace(
-                    layer_spec,
-                    block_size=layer_spec.block_size * ratio,
-                    page_size_padded=max_page_size,
-                )
+                deferred_nondivisible.append((layer_name, layer_config))
+                continue
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
@@ -369,6 +372,47 @@ def unify_kv_cache_spec_page_size(
                 )
         assert new_spec.page_size_bytes == max_page_size
         new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
+
+    if deferred_nondivisible:
+        lcm_cap: int | None = None
+        if can_scale_padded_blocks and preserve_scheduler_block_size:
+            eff_sizes = [
+                lc.spec.block_size
+                * (
+                    dcp_world_size
+                    if isinstance(lc.spec, AttentionSpec) and lc.spec.dcp_sharded
+                    else 1
+                )
+                for lc in (
+                    *new_layer_configs.values(),
+                    *(lc for _, lc in deferred_nondivisible),
+                )
+            ]
+            lcm_cap = math.lcm(*eff_sizes)
+        for layer_name, layer_config in deferred_nondivisible:
+            layer_spec = layer_config.spec
+            assert isinstance(layer_spec, AttentionSpec)
+            ratio = (
+                _largest_padded_block_scale(
+                    layer_config,
+                    max_page_size,
+                    lcm_cap=lcm_cap,
+                    dcp_world_size=dcp_world_size,
+                )
+                if can_scale_padded_blocks
+                and (
+                    not has_mamba_prefix_caching
+                    or layer_config.manager_cls.supports_fine_grained_hash_lookup
+                )
+                else 1
+            )
+            new_spec = replace(
+                layer_spec,
+                block_size=layer_spec.block_size * ratio,
+                page_size_padded=max_page_size,
+            )
+            assert new_spec.page_size_bytes == max_page_size
+            new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
     return new_layer_configs
 
 
@@ -1069,6 +1113,10 @@ def get_kv_cache_groups(
         filtered_spec = unify_kv_cache_spec_page_size(
             filtered_spec,
             allow_padded_block_scaling=allow_padded_block_scaling,
+            preserve_scheduler_block_size=(
+                vllm_config.cache_config.enable_prefix_caching
+            ),
+            dcp_world_size=(vllm_config.parallel_config.decode_context_parallel_size),
         )
     except NotImplementedError:
         fallback_groups = _try_get_full_allocation_fallback_groups(layer_configs)
