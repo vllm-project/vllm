@@ -723,6 +723,7 @@ def test_flashinfer_dcp_prefill_trtllm_context(
             window_left=-1,
             logits_soft_cap=None,
             q_data_type=dtype,
+            model_dtype=dtype,
             kv_cache_dtype=dtype,
             prefill_fixed_split_size=-1,
             # Split-KV scratch for the native pass would not fit the workspace.
