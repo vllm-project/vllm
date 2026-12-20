@@ -3,6 +3,7 @@
 """Blocks and group requirements for resuming a cached prefix."""
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from itertools import chain
 from math import lcm
 
 from vllm.utils.gc_utils import gc_untrack, untracked_list
@@ -81,21 +82,28 @@ class Snapshot:
             delta = block_tables[gid][first:stop]
             if len(delta) != stop - first:
                 return None
-            for i, block in enumerate(delta, first):
-                if block.is_null:
+            # Each full block must end at its own boundary. A partial
+            # first block can overlap the parent, even beyond the local hit.
+            overlap = (first + 1) * bs if start % bs else 0
+            ends = range((first + 1) * bs, position + 1, bs)
+            for end, block in zip(ends, delta, strict=False):
+                if (
+                    block.is_null
+                    or block.block_hash is None
+                    or block.block_hash_num_tokens != end
+                    or (
+                        block.cache_ref_cnt
+                        and end > local_hit_length
+                        and end != overlap
+                    )
+                ):
                     return None
-                if (i + 1) * bs > position:
-                    if not layout.hybrid and make_block_hash_with_group_id(
-                        prefix_hash, gid
-                    ) not in layout.pool.block_keys(block):
-                        return None
-                elif (
-                    block.block_hash is None
-                    or block.block_hash_num_tokens != (i + 1) * bs
-                    # A local hit can share KV past the last common checkpoint.
-                    or block.cache_ref_cnt
-                    and (i + 1) * bs > local_hit_length
-                    and not (i == first and start % bs)
+            if position % bs:
+                tail = delta[-1]
+                if tail.is_null or (
+                    not layout.hybrid
+                    and make_block_hash_with_group_id(prefix_hash, gid)
+                    not in layout.pool.block_keys(tail)
                 ):
                     return None
             blocks[gid] = delta
@@ -164,10 +172,7 @@ class Snapshot:
         return nodes
 
     def iter_blocks(self) -> Iterator[KVCacheBlock]:
-        for group in self.blocks:
-            yield from group
-        if self.state is not None:
-            yield from self.state
+        return chain.from_iterable((*self.blocks, self.state or ()))
 
     def restore(
         self, layout: "SnapshotLayout", hit_blocks: list[list[KVCacheBlock]]
@@ -276,6 +281,15 @@ class SnapshotLayout:
             for gid, group in state_groups.items()
         }
         self.composable = self.hybrid and not self.pending_group_ids
+        # Count nodes in (start, end] intervals of 32 possible checkpoints.
+        self.window_stride = 32 * self.alignment
+        # Two recovery points sharing a window block must be this close.
+        # A zero reach does not imply a bounded window.
+        self.window_span = (
+            max(reach + self.block_sizes[g] for g, reach in self.window_reach.items())
+            if self.composable and all(self.window_reach.values())
+            else None
+        )
 
     def can_resume_with_remote_state(
         self, position: int, group_hits: Sequence[int]
@@ -317,9 +331,10 @@ class SnapshotLayout:
         self,
         hashes: Sequence[BlockHash],
         position: int,
-        tables: Sequence[list[KVCacheBlock]] | None = None,
+        tables: Sequence[list[KVCacheBlock]],
         states: Mapping[int, KVCacheBlock] | None = None,
         *,
+        window_counts: Mapping[int, int] | None = None,
         indexed_through: int | None = None,
     ) -> tuple[list[KVCacheBlock] | None, int]:
         """Return the window or the next position worth trying. Probe the edge
@@ -332,36 +347,44 @@ class SnapshotLayout:
                 out.append(state)
                 continue
             start, end = group.get_required_context_block_range(position, position)
-            table = tables[gid] if tables is not None else None
-            if table is not None and end > len(table):
+            table = tables[gid]
+            if end > len(table):
                 return None, 0
             bs = self.block_sizes[gid]
             window = out if len(self.state_groups) == 1 else []
-            indices = (
-                range(start, end) if table is None else range(end - 1, start - 1, -1)
-            )
-            for i in indices:
+            for i in range(end - 1, start - 1, -1):
                 key = make_block_hash_with_group_id(self.key(hashes, (i + 1) * bs), gid)
-                block = table[i] if table is not None else None
-                if block is None or block.block_hash is None:
+                block = table[i]
+                if block.block_hash is None:
                     block = self.held_block(key)
                 elif block.block_hash != key:
                     block = None
                 if block is None:
                     reach = self.window_reach[gid]
-                    if table is None:
-                        return None, i * bs if reach else position - self.alignment
                     if not reach:
                         return None, 0
-                    # Past the last indexed window, only this table can supply
-                    # a block. Skip the whole gap before trying another window.
-                    if indexed_through is not None and (i + 1) * bs >= indexed_through:
-                        while i + 1 < len(table) and table[i + 1].block_hash is None:
-                            i += 1
+                    # Inspect one empty interval at a time. Stop at a local
+                    # key or the first block a later window could cover.
+                    stride = self.window_stride
+                    bucket = i * bs // stride
+                    while i + 1 < len(table):
+                        if (
+                            indexed_through is not None
+                            and (i + 1) * bs >= indexed_through
+                        ):
+                            stop = len(table)
+                        elif window_counts is not None and bucket not in window_counts:
+                            bucket += 1
+                            stop = min(len(table), (bucket * stride - reach) // bs)
+                        else:
+                            break
+                        for j in range(i + 1, stop):
+                            if table[j].block_hash is not None:
+                                return None, j * bs + reach
+                            i = j
                     return None, (i + 1) * bs + reach
                 window.append(block)
-            if table is not None:
-                window.reverse()
+            window.reverse()
             if window is not out:
                 out.extend(window)
         return out, 0

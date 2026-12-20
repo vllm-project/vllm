@@ -167,6 +167,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     p,
                     tables,
                     checkpoints[p] if checkpoints else None,
+                    window_counts=cache.window_counts if layout.composable else None,
                     indexed_through=cache.max_position,
                 )
                 if state is None:
@@ -213,12 +214,15 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             # No group can publish another full block before the next
             # scheduler boundary. A sibling can still supply a missing window.
             checked = self._checked_windows.get(rid)
-            if (
-                checked is not None
-                and checked[0] == self.snapshot_cache.window_version
-                and checked[1] == self.get_num_cacheable_tokens(num_computed_tokens)
-            ):
-                return
+            if checked is not None:
+                version, end = checked
+                cache = self.snapshot_cache
+                if end == self.get_num_cacheable_tokens(
+                    num_computed_tokens
+                ) and not cache.windows_changed(version, rid, end):
+                    if version != cache.window_version:
+                        self._checked_windows[rid] = (cache.window_version, end)
+                    return
         super().cache_blocks(request, num_computed_tokens)
         if self.layout.pending_group_ids and rid not in self._checkpoints:
             return

@@ -162,9 +162,11 @@ class SnapshotCache:
         self.hybrid = layout.hybrid
         self.alignment = layout.alignment
         self.nodes: dict[BlockHash, Snapshot] = {}
+        self.window_counts: dict[int, int] = {}
         # Eviction can leave this upper bound loose, never too small.
         self.max_position = 0
         self.window_version = 0
+        self._recent_windows: tuple[int, ...] = ()
         self.eviction = SnapshotLRU()
         self.reqs: dict[str, _ReqState] = {}
         # A partial prefix published this step is not ready for copy-on-write.
@@ -362,11 +364,29 @@ class SnapshotCache:
                 self._publish_partial(node, cache_partial_block)
             node.attach_state(state_blocks)
             if self.layout.composable:
-                self.window_version += 1
+                self._record_window(node.position)
         node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
             self._move_pin(request_state, node)
         return self._take_released()
+
+    def _record_window(self, position: int) -> None:
+        self.window_version += 1
+        self._recent_windows = (position, *self._recent_windows[:3])
+
+    def windows_changed(self, version: int, request_id: str, end: int) -> bool:
+        """Can a new window fill a gap in this request's checked prefix?"""
+        changes = self.window_version - version
+        if not changes:
+            return False
+        span = self.layout.window_span
+        if span is None or changes > len(self._recent_windows):
+            return True
+        start = self.committed_length(request_id)
+        for position in self._recent_windows[:changes]:
+            if start - span < position <= end + span:
+                return True
+        return False
 
     def _publish_partial(
         self, node: Snapshot, cache_partial_block: CachePartialBlock | None
@@ -381,7 +401,9 @@ class SnapshotCache:
         node.retain(self.layout)
         self.nodes[node.key] = node
         if self.layout.composable:
-            self.window_version += 1
+            self._record_window(node.position)
+            bucket = (node.position - 1) // self.layout.window_stride
+            self.window_counts[bucket] = self.window_counts.get(bucket, 0) + 1
         if node.position > self.max_position:
             self.max_position = node.position
         if node.parent is not None:
@@ -522,6 +544,11 @@ class SnapshotCache:
     def _delete(self, node: Snapshot) -> int:
         node.alive = False
         del self.nodes[node.key]
+        if self.layout.composable:
+            bucket = (node.position - 1) // self.layout.window_stride
+            self.window_counts[bucket] -= 1
+            if not self.window_counts[bucket]:
+                del self.window_counts[bucket]
         self.eviction.discard(node)
         return self._reclaim(node.iter_blocks())
 
@@ -606,6 +633,7 @@ class SnapshotCache:
         for node in self.nodes.values():
             node.alive = False
         self.nodes.clear()
+        self.window_counts.clear()
         self.max_position = 0
         self.eviction.clear()
         self.reqs.clear()
