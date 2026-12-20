@@ -187,7 +187,7 @@ def _derive_dfly_config(
     config.num_nextn_predict_layers = 0
     config.n_predict = 0
     config.mlp_layer_types = ["dense"] * num_layers
-    config.layer_types = ["deepseek_sparse_attention"] * num_layers
+    config.layer_types = ["indexed_attention"] * num_layers
     config.indexer_types = ["full"] * num_layers
     return config
 
@@ -246,6 +246,9 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
         checkpoint_quantized = target.quantization in ("fp8", "compressed-tensors")
         if checkpoint_quantized:
             _validate_dfly_quantization(target.model_arch_config.quantization_config)
+        elif target.quantization == "modelopt_fp4":
+            # ModelOpt NVFP4 target; its exclude list keeps the draft layers BF16
+            pass
         elif target.quantization is not None:
             from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
             from vllm.model_executor.layers.quantization.utils.quant_utils import (
