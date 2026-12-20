@@ -107,12 +107,11 @@ waits can benefit and how to tell.
 The doorbell follows the queue's rules: a waiter announces itself, rechecks,
 then sleeps only if the kernel confirms nothing changed; a ring makes a wake
 syscall only when the owner is parked, and one per park however many threads
-ring. Other idle threads use the same doorbell (`shm_doorbell.py`):
-`VLLM_WAKEUP_EVENTS=auto` (the default) lets the KV-events publisher sleep until
-an event or a replay request arrives, and lets an engine core whose pending
-requests only wait for grammar compilation or streaming input sleep until one
-is posted to its input queue. `VLLM_WAKEUP_EVENTS=off` restores their timed
-polling.
+ring. Other idle threads use the same doorbell (`shm_doorbell.py`): the
+KV-events publisher sleeps until an event or a replay request arrives, and an
+engine core whose pending requests only wait for grammar compilation or
+streaming input sleeps until one is posted to its input queue. The stock
+backend keeps their timed polling.
 
 Two changes to the engine core's busy loop run with either wait backend,
 `stock` included: after a step that ran no model, an input already queued or

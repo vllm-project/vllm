@@ -1,21 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""With VLLM_WAKEUP_EVENTS=auto, the ZMQ KV-events publisher thread sleeps until
-an event or a replay request arrives instead of waking every 100 ms."""
+"""With the futex wait backend, the ZMQ KV-events publisher thread sleeps until
+an event or a replay request arrives instead of waking every 100 ms; the stock
+backend keeps that poll."""
 
 import time
 
 import pytest
 
 import vllm.envs as envs
+from vllm.distributed.device_communicators.shm_utils import resolve_shm_wait_backend
 from vllm.distributed.kv_events import EventPublisherFactory
 
 from .test_events import create_test_events
 
 
-def make_publisher(monkeypatch, publisher_config, mode):
+def make_publisher(monkeypatch, publisher_config, backend):
+    """A publisher on VLLM_SHM_WAIT_BACKEND=`backend`. Where futex can't run, auto
+    must fall back to stock with its reason, and a futex test is skipped."""
     envs.disable_envs_cache()
-    monkeypatch.setenv("VLLM_WAKEUP_EVENTS", mode)
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
+    if backend == "auto":
+        mode, reason = resolve_shm_wait_backend("auto")
+        if mode != "futex":
+            assert mode == "stock" and reason
+            pytest.skip(f"auto selects stock here: {reason}")
     return EventPublisherFactory.create(publisher_config, 0)
 
 
@@ -33,31 +42,30 @@ def count_queue_reads(publisher) -> list[int]:
     return calls
 
 
-@pytest.mark.parametrize("mode", ["auto", "off"])
-def test_idle_publisher_wakes_only_for_work(monkeypatch, publisher_config, mode):
-    publisher = make_publisher(monkeypatch, publisher_config, mode)
+def test_idle_publisher_wakes_only_for_work(monkeypatch, publisher_config):
+    publisher = make_publisher(monkeypatch, publisher_config, "auto")
     try:
-        assert (publisher._doorbell is not None) is (mode == "auto")
+        assert publisher._doorbell is not None
         time.sleep(0.1)  # let the thread reach its wait
         calls = count_queue_reads(publisher)
         time.sleep(0.5)
-        if mode == "auto":
-            # Parked on the doorbell and the replay socket: no reads while idle.
-            assert calls[0] <= 1
-        else:
-            # The timed poll reads the queue every 100 ms.
-            assert calls[0] >= 3
+        # Parked on the doorbell and the replay socket: no reads while idle.
+        assert calls[0] <= 1
     finally:
         publisher.shutdown()
 
 
 def test_stock_wait_backend_keeps_the_timed_poll(monkeypatch, publisher_config):
-    """The doorbell follows VLLM_SHM_WAIT_BACKEND: at stock the publisher keeps
-    its 100 ms poll even with VLLM_WAKEUP_EVENTS=auto."""
-    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "stock")
-    publisher = make_publisher(monkeypatch, publisher_config, "auto")
+    """The doorbell follows VLLM_SHM_WAIT_BACKEND: at stock the publisher has
+    none and keeps its 100 ms poll, as before."""
+    publisher = make_publisher(monkeypatch, publisher_config, "stock")
     try:
         assert publisher._doorbell is None
+        time.sleep(0.1)  # let the thread reach its wait
+        calls = count_queue_reads(publisher)
+        time.sleep(0.5)
+        # The timed poll reads the queue every 100 ms.
+        assert calls[0] >= 3
     finally:
         publisher.shutdown()
 

@@ -364,11 +364,7 @@ class ZmqEventPublisher(EventPublisher):
         # With a doorbell rung on every put, the publisher thread sleeps until an
         # event or a replay request arrives instead of waking every 100 ms. The
         # doorbell follows the wait backend: the stock backend keeps the poll.
-        self._doorbell = (
-            new_doorbell(envs.VLLM_SHM_WAIT_BACKEND, fd=True)
-            if envs.VLLM_WAKEUP_EVENTS == "auto"
-            else None
-        )
+        self._doorbell = new_doorbell(envs.VLLM_SHM_WAIT_BACKEND, fd=True)
         self._event_queue: Queue[EventBatch | None] = (
             Queue(maxsize=max_queue_size)
             if self._doorbell is None

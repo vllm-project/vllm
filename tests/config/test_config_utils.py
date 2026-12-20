@@ -563,7 +563,6 @@ print(hash_factors(envs.compile_factors()))
     [
         ("VLLM_SHM_WAIT_BACKEND", "stock"),
         ("VLLM_SHM_READ_LINGER", "off"),
-        ("VLLM_WAKEUP_EVENTS", "off"),
         ("VLLM_ENGINE_STEP_WAIT_SLICE", "off"),
     ],
 )

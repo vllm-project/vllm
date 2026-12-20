@@ -1396,12 +1396,10 @@ def _new_input_queue() -> queue.Queue[tuple[EngineCoreRequestType, Any]]:
 
 
 def _wakeup_events_enabled(input_queue: queue.Queue[Any]) -> bool:
-    """VLLM_WAKEUP_EVENTS, with the futex wait backend only: an input queue
-    without a doorbell (VLLM_SHM_WAIT_BACKEND=stock) keeps the timed polling."""
-    return (
-        envs.VLLM_WAKEUP_EVENTS == "auto"
-        and getattr(input_queue, "doorbell", None) is not None
-    )
+    """Whether an idle engine core sleeps until an input arrives: only the futex
+    wait backend's input queue has a doorbell, and an input queue without one
+    (VLLM_SHM_WAIT_BACKEND=stock) keeps the timed polling."""
+    return getattr(input_queue, "doorbell", None) is not None
 
 
 class EngineCoreProc(EngineCore):
@@ -1411,7 +1409,7 @@ class EngineCoreProc(EngineCore):
     addresses: EngineZmqAddresses
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
-    # Set from VLLM_WAKEUP_EVENTS in __init__.
+    # Set from the input queue in __init__ (_wakeup_events_enabled).
     _wakeup_events: bool = False
     # The step wait's park slice, set in __init__ (off: one park per wait).
     _step_wait_slice: DeadlineSlice = DeadlineSlice(0.0)

@@ -336,19 +336,20 @@ def test_step_wait_slice_follows_the_output_reader(executor, slice_s):
     assert chosen.slice_s == pytest.approx(slice_s)
 
 
-@pytest.mark.parametrize(
-    ("wakeup", "doorbell", "enabled"),
-    [("auto", True, True), ("auto", False, False), ("off", True, False)],
-)
-def test_wakeup_events_need_the_futex_backend(monkeypatch, wakeup, doorbell, enabled):
-    """VLLM_WAKEUP_EVENTS takes effect only with the futex backend's input queue
-    (a doorbell): VLLM_SHM_WAIT_BACKEND=stock keeps the timed polling."""
-    from vllm.distributed.device_communicators.shm_doorbell import DoorbellQueue
+@pytest.mark.parametrize("backend", ["stock", "auto"])
+def test_wakeup_events_need_the_futex_backend(monkeypatch, backend):
+    """An idle engine core sleeps until an input arrives only with the futex
+    backend's input queue (a doorbell): VLLM_SHM_WAIT_BACKEND=stock, and auto
+    where futex can't run, keep the timed polling."""
+    from vllm.distributed.device_communicators.shm_utils import (
+        resolve_shm_wait_backend,
+    )
 
-    monkeypatch.setenv("VLLM_WAKEUP_EVENTS", wakeup)
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
     envs.disable_envs_cache()
-    inputs = DoorbellQueue(mock.Mock()) if doorbell else queue.Queue()
-    assert engine_core._wakeup_events_enabled(inputs) is enabled
+    futex = resolve_shm_wait_backend(backend)[0] == "futex"
+    inputs = engine_core._new_input_queue()
+    assert engine_core._wakeup_events_enabled(inputs) is futex
 
 
 def make_idle_engine(wakeup_events: bool, idle_until_wakeup: bool):

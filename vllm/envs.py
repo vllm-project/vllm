@@ -19,7 +19,6 @@ if TYPE_CHECKING:
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
     VLLM_SHM_WAIT_BACKEND: Literal["auto", "stock"] = "auto"
     VLLM_SHM_READ_LINGER: Literal["auto", "off"] = "auto"
-    VLLM_WAKEUP_EVENTS: Literal["auto", "off"] = "auto"
     VLLM_ENGINE_STEP_WAIT_SLICE: Literal["auto", "off"] = "auto"
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
@@ -2569,13 +2568,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SHM_READ_LINGER": env_with_choices(
         "VLLM_SHM_READ_LINGER", "auto", ["auto", "off"]
     ),
-    # Idle wake-ups. "auto": with the futex wait backend (VLLM_SHM_WAIT_BACKEND),
-    # an idle engine core waiting only on grammar compilation or streaming input,
-    # and the KV-events publisher, sleep until the event that gives them work
-    # instead of polling on a timer. "off", or the stock backend: the polling.
-    "VLLM_WAKEUP_EVENTS": env_with_choices(
-        "VLLM_WAKEUP_EVENTS", "auto", ["auto", "off"]
-    ),
     # The engine core's park while a step runs (futex backend, local output
     # reader). "auto" (the default): each park lasts at most the slice policy's
     # step slice (vllm.utils.wait_slice), keeping the CPU out of deep idle
@@ -2776,7 +2768,6 @@ def compile_factors() -> dict[str, object]:
         # messages, never the compiled graphs.
         "VLLM_SHM_WAIT_BACKEND",
         "VLLM_SHM_READ_LINGER",
-        "VLLM_WAKEUP_EVENTS",
         "VLLM_ENGINE_STEP_WAIT_SLICE",
         "VLLM_ASSETS_CACHE",
         "VLLM_ASSETS_CACHE_MODEL_CLEAN",
