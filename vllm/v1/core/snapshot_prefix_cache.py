@@ -541,21 +541,19 @@ class SnapshotCache:
         return released
 
     def _reclaim(self, blocks: Iterable[KVCacheBlock]) -> int:
-        """Report each last reference once. Only idle blocks count as freed."""
+        """Leave active blocks to the request that still owns them."""
         released = []
-        freed = 0
         for block in blocks:
             assert block.cache_ref_cnt > 0
             block.cache_ref_cnt -= 1
-            if not block.cache_ref_cnt:
+            if block.cache_ref_cnt:
+                if self.sub_block:
+                    self._trims[block.block_id] = block
+            elif not block.ref_cnt:
                 released.append(block)
-                if not block.ref_cnt:
-                    freed += 1
-            elif self.sub_block:
-                self._trims[block.block_id] = block
         if released:
             self._released.append(released)
-        return freed
+        return len(released)
 
     def _drop_state(self, node: Snapshot) -> int:
         assert node.state is not None
@@ -607,12 +605,12 @@ class SnapshotCache:
         group[group.index(block)] = copy
         copy.cache_ref_cnt += 1
         block.cache_ref_cnt -= 1
-        if not block.cache_ref_cnt:
+        if not block.cache_ref_cnt and not block.ref_cnt:
             self._released.append([block])
 
-    def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> Released:
-        """A partial copy moves every key of one physical block together."""
-        assert block.block_hash is not None
+    def rehome(self, block: KVCacheBlock, copy: KVCacheBlock) -> None:
+        """Move the cache holds to a copy. The request keeps the source."""
+        assert block.ref_cnt and block.block_hash is not None
         gid = get_group_id(block.block_hash)
         for key in self.pool.block_keys(block):
             node = self.nodes.get(get_block_hash(key))
@@ -621,7 +619,6 @@ class SnapshotCache:
                 if group and block in group:
                     self._replace_block(group, block, copy)
         assert block.cache_ref_cnt == 0
-        return self._take_released()
 
     def on_uncached(
         self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
@@ -654,7 +651,7 @@ class SnapshotCache:
                 break
 
         items = list(affected.items())
-        if ordered:
+        if ordered and len(lost) > 1:
             rank = {block_id: i for i, block_id in enumerate(lost)}
             items.sort(key=lambda item: rank[item[0][0]])
         for (block_id, key), nodes in items:

@@ -408,6 +408,8 @@ class BlockPool:
         kv_cache_group_id: int,
         span: range,
         stored_indices: list[int] | None = None,
+        *,
+        curr_mm_idx: int = 0,
     ) -> None:
         """Report a written or reused range. Only block mode permits gaps."""
         block_hashes = resolve_block_hashes(
@@ -420,7 +422,6 @@ class BlockPool:
         lookahead_token_ids: list[list[int]] | None = (
             [] if self.num_hash_lookahead_tokens else None
         )
-        curr_mm_idx = 0
         indices = span if stored_indices is None else stored_indices
         for i in indices:
             block_start = i * block_size
@@ -504,8 +505,10 @@ class BlockPool:
             return None
 
         assert block_size % self.hash_block_size == 0
-        block_hash = self._get_partial_block_hash(request, num_tokens)
+        assert num_tokens % self.hash_block_size == 0
         num_hash_blocks = num_tokens // self.hash_block_size
+        assert 0 < num_hash_blocks <= len(request.block_hashes)
+        block_hash = request.block_hashes[num_hash_blocks - 1]
         block_hash_with_group_id = make_block_hash_with_group_id(
             block_hash, kv_cache_group_id
         )
@@ -514,95 +517,36 @@ class BlockPool:
                 block_hash_with_group_id, block.block_id
             )
         )
-        newly_populated = (
-            block.block_hash_num_tokens is None
-            or block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
-        )
+        previous = block.block_hash_num_tokens
         if (
             not already_cached
             and block.block_hash is not None
-            and block.block_hash_num_tokens is not None
-            and block.block_hash_num_tokens < num_hash_blocks * self.hash_block_size
+            and previous is not None
+            and previous < num_tokens
         ):
             removed_hashes = self._remove_cached_block_hashes(block, rekey=True)
             self._emit_block_removed_events(removed_hashes)
-        self._insert_block_hash(
-            block_hash_with_group_id,
-            block,
-            num_tokens=num_hash_blocks * self.hash_block_size,
-        )
-        if newly_populated:
+        self._insert_block_hash(block_hash_with_group_id, block, num_tokens=num_tokens)
+        if previous is None or previous < num_tokens:
             self._unmaterialized_block_ids.add(block.block_id)
         if self.enable_kv_cache_events and not already_cached:
-            parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
-                request, num_tokens
-            )
-            parent_block_hash = (
-                maybe_convert_block_hash(parent_hash)
-                if parent_hash is not None
-                else None
-            )
-            block_end = num_tokens
+            # Partial entries cover just the last hash block, even in a larger page.
+            start = num_tokens - self.hash_block_size
             curr_mm_idx = 0
-            mm_features = request.mm_features
-            if block_start > 0 and mm_features:
-                last_mm_pos = mm_features[-1].mm_position
-                if last_mm_pos.offset + last_mm_pos.length > block_start:
+            if start and request.mm_features:
+                last = request.mm_features[-1].mm_position
+                if last.offset + last.length > start:
                     curr_mm_idx, _ = get_mm_features_in_window(
-                        mm_features, block_start, block_end
+                        request.mm_features, start, num_tokens
                     )
-            extra_keys, _ = self.generate_event_extra_keys(
-                request, block_start, block_end, curr_mm_idx
-            )
-            self.kv_event_queue.append(
-                BlockStored(
-                    block_hashes=[maybe_convert_block_hash(block_hash)],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=request.all_token_ids[block_start:block_end],
-                    block_size=block_end - block_start,
-                    lora_id=request.lora_request.adapter_id
-                    if request.lora_request
-                    else None,
-                    medium=self.medium,
-                    lora_name=request.lora_request.name
-                    if request.lora_request
-                    else None,
-                    extra_keys=to_event_extra_keys([extra_keys]),
-                    group_idx=kv_cache_group_id,
-                    session_id=request.session_id,
-                    lookahead_token_ids=[
-                        self.get_lookahead_token_ids(request, block_end)
-                    ]
-                    if self.num_hash_lookahead_tokens
-                    else None,
-                )
+            self._emit_stored_blocks(
+                request,
+                self.hash_block_size,
+                kv_cache_group_id,
+                range(num_hash_blocks - 1, num_hash_blocks),
+                curr_mm_idx=curr_mm_idx,
             )
         return block_hash_with_group_id
-
-    def _get_partial_block_hash(
-        self,
-        request: Request,
-        num_tokens: int,
-    ) -> BlockHash:
-        assert num_tokens % self.hash_block_size == 0
-        num_hash_blocks = num_tokens // self.hash_block_size
-        assert 0 < num_hash_blocks <= len(request.block_hashes)
-
-        # Each hash_block_size hash chains over its full prefix, so the partial
-        # entry for any group block size is the hash at that prefix boundary.
-        return request.block_hashes[num_hash_blocks - 1]
-
-    def _get_partial_block_parent_hash_and_start(
-        self,
-        request: Request,
-        num_tokens: int,
-    ) -> tuple[BlockHash | None, int]:
-        num_hash_blocks = num_tokens // self.hash_block_size
-        parent_hash = (
-            request.block_hashes[num_hash_blocks - 2] if num_hash_blocks > 1 else None
-        )
-        block_start = (num_hash_blocks - 1) * self.hash_block_size
-        return parent_hash, block_start
 
     def _remove_cached_block_hashes(
         self,
@@ -720,7 +664,7 @@ class BlockPool:
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         if src_block.cache_ref_cnt:
             assert self.prefix_cache is not None
-            self.release_cache_held(self.prefix_cache.rehome(src_block, dst_block))
+            self.prefix_cache.rehome(src_block, dst_block)
         num_tokens = src_block.block_hash_num_tokens
         moved_hashes = self._remove_cached_block_hashes(src_block)
         for block_hash in moved_hashes:
@@ -807,8 +751,7 @@ class BlockPool:
                     if sub_block:
                         self.retain_block_hashes(block, cache.kept_keys(block))
                     continue
-                if block.ref_cnt:
-                    continue
+                assert not block.ref_cnt
                 self.cached_idle_queue.remove(block)
                 if block.block_hash is not None:
                     if keep_hashes:
