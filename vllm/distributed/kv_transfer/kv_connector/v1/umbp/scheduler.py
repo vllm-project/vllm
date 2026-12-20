@@ -1176,7 +1176,7 @@ class UMBPStoreConnectorScheduler:
             seen_keys.add(key)
             candidates.append((block_id, key, group_id, block_hash))
 
-        idle_blocks = islice(pool.iter_idle_blocks(), self._lazy_target_blocks)
+        idle_blocks = pool.iter_idle_blocks(self._lazy_target_blocks)
         for covered, block in enumerate(idle_blocks):
             if block.is_null or block.block_hash is None:
                 unhashed += 1

@@ -14,6 +14,7 @@ from another cached copy or drops it and its subtree.
 import itertools
 from collections import OrderedDict
 from collections.abc import (
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -114,10 +115,10 @@ class SnapshotLRU:
                 if (entry := nodes.get(k)) is not None and entry.state is not None
             }
 
-    def candidates(self) -> Iterator[tuple[Snapshot, list[KVCacheBlock]]]:
+    def candidates(self) -> Iterator[tuple[Snapshot, Iterable[KVCacheBlock]]]:
         """A branch can lose its state, but its children still need its KV."""
         for node in itertools.chain(self.deprioritized, self.lru):
-            blocks = node.state if node.children else node.all_blocks()
+            blocks = node.state if node.children else node.iter_blocks()
             assert blocks is not None
             yield node, blocks
 
@@ -351,7 +352,7 @@ class SnapshotCache:
         elif hit.composed:
             # The probe borrowed the window. Do not resurrect a lost hold.
             if (node.parent is not None and not node.parent.alive) or any(
-                not block.cache_ref_cnt for block in node.all_blocks()
+                not block.cache_ref_cnt for block in node.iter_blocks()
             ):
                 rs.committing = False
                 return
@@ -501,20 +502,22 @@ class SnapshotCache:
             )
         return self._take_released()
 
-    def iter_eviction_candidates(self) -> Iterator[KVCacheBlock]:
+    def iter_eviction_candidates(self, limit: int) -> Iterator[KVCacheBlock]:
         """Prefer current victims for lazy offload. Eviction can expose new
         candidates as children disappear or the last shared reference drops.
         """
+        # Bound work even when earlier candidates are all active or shared.
+        candidates = itertools.islice(self.eviction.candidates(), limit)
+        blocks = itertools.chain.from_iterable(group for _, group in candidates)
         seen = set()
-        for _, blocks in self.eviction.candidates():
-            for block in blocks:
-                if not block.ref_cnt and block.cache_ref_cnt == 1:
-                    seen.add(block.block_id)
-                    yield block
-        # Shared blocks and pinned paths can still be reclaimed under pressure.
-        for block in self.pool.iter_cached_idle_blocks():
-            if block.block_id not in seen:
+        for block in itertools.islice(blocks, limit):
+            if not block.ref_cnt and block.cache_ref_cnt == 1:
+                seen.add(block.block_id)
                 yield block
+        # Shared blocks and pinned paths can still be reclaimed under pressure.
+        idle = self.pool.iter_cached_idle_blocks()
+        unseen = (block for block in idle if block.block_id not in seen)
+        yield from itertools.islice(unseen, limit - len(seen))
 
     def evict(self, num_blocks: int) -> Released:
         """Release enough idle blocks to cover the pool's shortfall."""
@@ -552,7 +555,7 @@ class SnapshotCache:
             self._trims.clear()
         return released
 
-    def _reclaim(self, blocks: Sequence[KVCacheBlock]) -> int:
+    def _reclaim(self, blocks: Iterable[KVCacheBlock]) -> int:
         """Report each last reference once. Only idle blocks count as freed."""
         released = []
         freed = 0
@@ -610,7 +613,7 @@ class SnapshotCache:
         node.alive = False
         del self.nodes[node.key]
         self.eviction.discard(node)
-        return self._reclaim(node.all_blocks())
+        return self._reclaim(node.iter_blocks())
 
     def _replace_block(
         self, group: list[KVCacheBlock], block: KVCacheBlock, copy: KVCacheBlock
@@ -653,7 +656,7 @@ class SnapshotCache:
         affected: dict[tuple[int, BlockHashWithGroupId], list[Snapshot]] = {}
         remaining = sum(block.cache_ref_cnt for block, _ in lost.values())
         for node in self.nodes.values():
-            for block in node.all_blocks():
+            for block in node.iter_blocks():
                 if block.block_id not in lost:
                     continue
                 _, key = lost[block.block_id]

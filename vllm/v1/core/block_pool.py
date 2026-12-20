@@ -3,6 +3,7 @@
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from itertools import islice
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
@@ -819,11 +820,15 @@ class BlockPool:
         if reusable:
             self.free_block_queue.append_n(reusable)
 
-    def iter_idle_blocks(self) -> Iterator[KVCacheBlock]:
-        """Offer reusable slots first, then snapshot eviction candidates."""
-        yield from self.free_block_queue.iter_blocks_after(None)
-        if self.prefix_cache is not None and self.cached_idle_queue.num_free_blocks:
-            yield from self.prefix_cache.iter_eviction_candidates()
+    def iter_idle_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
+        """Offer up to limit idle blocks, starting with reusable slots."""
+        free = self.free_block_queue
+        yield from islice(free.iter_blocks_after(None), limit)
+        remaining = min(
+            limit - free.num_free_blocks, self.cached_idle_queue.num_free_blocks
+        )
+        if remaining > 0 and self.prefix_cache is not None:
+            yield from self.prefix_cache.iter_eviction_candidates(remaining)
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
         """The idle blocks the prefix cache holds, in the order they went

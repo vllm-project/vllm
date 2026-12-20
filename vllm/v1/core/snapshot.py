@@ -4,6 +4,7 @@
 
 from collections.abc import (
     Callable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -168,11 +169,11 @@ class Snapshot:
         nodes.reverse()
         return nodes
 
-    def all_blocks(self) -> list[KVCacheBlock]:
-        blocks = [block for group in self.blocks for block in group]
+    def iter_blocks(self) -> Iterator[KVCacheBlock]:
+        for group in self.blocks:
+            yield from group
         if self.state is not None:
-            blocks += self.state
-        return blocks
+            yield from self.state
 
     def restore(
         self, layout: "SnapshotLayout", hit_blocks: list[list[KVCacheBlock]]

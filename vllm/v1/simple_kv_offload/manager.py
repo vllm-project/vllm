@@ -631,7 +631,7 @@ class SimpleCPUOffloadScheduler:
             return [], [], [], None
 
         gpu_ids: list[int] = []
-        for node in islice(gpu_pool.iter_idle_blocks(), self._target_free):
+        for node in gpu_pool.iter_idle_blocks(self._target_free):
             bhash = node.block_hash
 
             if (

@@ -451,7 +451,7 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     cache = _cache(scheduler)
     pool = scheduler.kv_cache_manager.block_pool
     # The oldest snapshot cannot free anything until its reader is done.
-    readers = roots[0].all_blocks()
+    readers = list(roots[0].iter_blocks())
     pool.touch(readers)
     assert cache.eviction.victims(3) == roots[1:3]
     pool.release_cache_held(cache.evict(3))
@@ -469,7 +469,8 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     pool = scheduler.kv_cache_manager.block_pool
     held = _pop_uncached(scheduler)
     assert first.state
-    candidates = list(pool.iter_idle_blocks())
+    assert list(pool.iter_idle_blocks(1)) == [first.state[0]]
+    candidates = list(pool.iter_idle_blocks(pool.get_num_free_blocks()))
     assert candidates[0] is first.state[0]
     assert len({b.block_id for b in candidates}) == len(candidates)
     assert len(candidates) == pool.get_num_free_blocks()
