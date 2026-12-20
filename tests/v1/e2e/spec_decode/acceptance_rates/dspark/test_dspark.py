@@ -77,8 +77,7 @@ QWEN3_6_DSPARK_SPECULATORS = DSparkCorrectnessConfig(
     language_model_only=True,
 )
 
-# Top-64 truncation (fused walk) stayed within the full-vocabulary
-# references (accuracy 0.792, acceptance length 3.976 on one H100 run).
+# Top-64 truncation (fused walk) must stay within the full-vocabulary references.
 QWEN3_DSPARK_DEEPSPEC_TOPK = replace(QWEN3_DSPARK_DEEPSPEC, dspark_draft_topk=64)
 
 
