@@ -1424,7 +1424,7 @@ def init_nvfp4_linear_kernel(
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
         # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103, Humming
-        # on SM121, Humming then Marlin where Humming is preferred, and Marlin
+        # on SM120/121, Humming then Marlin where Humming is preferred, and Marlin
         # elsewhere.
         cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
             compute_capability
@@ -1434,7 +1434,7 @@ def init_nvfp4_linear_kernel(
             and FlashInferCuteDslNvFp4W4A16LinearKernel.can_implement(config)[0]
         )
         humming_ok = (
-            compute_capability == 121
+            compute_capability in (120, 121)
             and HummingNvFp4LinearKernel.is_supported(compute_capability)[0]
             and HummingNvFp4LinearKernel.can_implement(config)[0]
         )
