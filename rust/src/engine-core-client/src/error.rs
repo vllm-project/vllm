@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
-use thiserror_ext::Macro;
+use thiserror_ext::{ContextInto, Macro};
 
 use crate::protocol::utility::UtilityCallId;
 use crate::transport::EngineId;
@@ -13,7 +13,7 @@ use crate::transport::EngineId;
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Public error type for the Rust engine-core client.
-#[derive(Debug, Error, Macro)]
+#[derive(Debug, Error, Macro, ContextInto)]
 pub enum Error {
     #[error("messagepack encode failed for {target_type}: {message}")]
     Encode {
@@ -31,8 +31,20 @@ pub enum Error {
     ExtValueDecode { message: String },
     #[error("invalid structured outputs params: {message}")]
     InvalidStructuredOutputsParams { message: String },
-    #[error("io error")]
-    Io(#[from] std::io::Error),
+    /// An OS socket operation failed; `context` names the operation and the
+    /// socket or address it acted on.
+    #[error("{context}")]
+    Io {
+        context: String,
+        source: std::io::Error,
+    },
+    /// Setting up a ZMQ socket failed; `context` names the operation, the
+    /// socket's role and the endpoint.
+    #[error("{context}")]
+    Socket {
+        context: String,
+        source: zeromq::ZmqError,
+    },
     #[error("transport error")]
     Transport(#[from] zeromq::ZmqError),
     #[error("ZMQ runtime task failed")]
@@ -42,10 +54,7 @@ pub enum Error {
     #[error("engine core {engine_id:?} disconnected")]
     EngineDisconnected { engine_id: EngineId },
     #[error("startup handshake timed out while waiting for {stage} after {timeout:?}")]
-    HandshakeTimeout {
-        stage: &'static str,
-        timeout: Duration,
-    },
+    HandshakeTimeout { stage: String, timeout: Duration },
     #[error("engine input registration timed out after {timeout:?}")]
     InputRegistrationTimeout { timeout: Duration },
     #[error("unexpected engine id in startup handshake: expected {expected:?}, got {actual:?}")]
