@@ -178,13 +178,6 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 
 `/v1/decisions` also enforces its schema limit of 255 choices.
 
-Clef, Decision 3.0 and slot models check the text length before tokenization
-using the remaining context and the tokenizer's maximum characters per token.
-Clef keeps the start of the state that fits after reserving space for the
-questions. It returns HTTP 400 if an unusually long sequence of combining
-marks crosses the truncation boundary and exceeds the lookahead limit.
-Other oversized prompts return HTTP 400.
-
 #### Joint reads
 
 With `"joint": true`, a diffusion model reads several questions from one canvas in
