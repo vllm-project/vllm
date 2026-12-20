@@ -175,6 +175,7 @@ class FSOffloadingManager(OffloadingManager):
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
         self._storing.clear()
+        self._fs_lookup.reset()
 
     @override
     def shutdown(self) -> None:

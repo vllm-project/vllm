@@ -56,6 +56,9 @@ class _RequestCacheAccess:
 
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
+    # Keys another request was still writing when this request offered them.
+    # Drains and retains treat them as part of this request's prefix.
+    offered_pending_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
     # Chunks stored from the GPU by key, without tiering promotions. Recorded only
     # for a request-scoped cpu.invalidate, which drops them when the request finishes.
@@ -453,8 +456,12 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             if chunk is None:
                 keys_to_store.append(key)
-            elif chunk.is_ready and not chunk.invalidated:
+            elif chunk.invalidated:
+                continue
+            elif chunk.is_ready:
                 ready_existing_keys.append(key)
+            else:
+                state.offered_pending_keys.add(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -496,9 +503,10 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's prefix, inserted or reused; evicting
-            # that prefix would make the stored suffix unreachable.
-            protected |= state.seen_keys
+            # A drain extends the request's prefix: inserted, reused, or pending
+            # when offered. Evicting that prefix would make the stored suffix
+            # unreachable.
+            protected |= state.seen_keys | state.offered_pending_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
@@ -678,7 +686,9 @@ class CPUOffloadingManager(OffloadingManager):
             return
         stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - (stored_chunks or {}).keys()
+        keys = (state.seen_keys | state.offered_pending_keys) - (
+            stored_chunks or {}
+        ).keys()
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(req_context, keys)
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
@@ -763,6 +773,7 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is None or chunk.is_ready:
                 continue
             self._policy.remove(key)
+            self._retention.on_chunk_evicted(key)
             self._num_write_pending_chunks -= 1
             self._quarantined_chunk_ids.add(chunk.chunk_id)
             held.append(key)
@@ -815,12 +826,13 @@ class CPUOffloadingManager(OffloadingManager):
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
 
-        # Compute cache usage.
-        num_used = (
+        resident = (
             self._num_allocated_chunks
             - len(self._free_list)
-            - self._num_evictable_cache_chunks
+            - len(self._quarantined_chunk_ids)
         )
+        # Compute cache usage.
+        num_used = resident - self._num_evictable_cache_chunks
         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, usage)
 
@@ -845,7 +857,6 @@ class CPUOffloadingManager(OffloadingManager):
         # reports the resident set and the part of it under a lease. The
         # resident set also covers write-pending chunks -- a lease outliving an
         # eviction can retain one before its write completes.
-        resident = self._num_allocated_chunks - len(self._free_list)
         retained = self._retention.resident_retained
         assert retained <= resident
         retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0
