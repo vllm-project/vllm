@@ -708,6 +708,13 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        if self.scheduler.waits_only_for_kv_transfers():
+            return (
+                self.scheduler.update_from_output(
+                    SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
+                ),
+                False,
+            )
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
@@ -832,6 +839,13 @@ class EngineCore:
                     return None, model_executed
 
         elif not batch_queue:
+            if self.scheduler.waits_only_for_kv_transfers():
+                return (
+                    self.scheduler.update_from_output(
+                        SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
+                    ),
+                    False,
+                )
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
@@ -1978,6 +1992,12 @@ class EngineCoreProc(EngineCore):
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
 
+        # KV connector API V2: when no model step is in flight and nothing can
+        # progress until a transfer job reports, wait for a report or client
+        # request instead of stepping with an empty batch.
+        if not self.batch_queue and self._wait_for_kv_transfers():
+            return False
+
         # Step the engine core.
         outputs, model_executed = self.step_fn()
         # Put EngineCoreOutputs into the output queue.
@@ -1992,11 +2012,18 @@ class EngineCoreProc(EngineCore):
         if (
             not model_executed
             and self.scheduler.has_requests()
-            and not self._wait_for_kv_transfers()
+            and not (not self.batch_queue and self._wait_for_kv_transfers())
         ):
             time.sleep(0.001)
 
         return model_executed
+
+    def _apply_kv_transfer_reports(self) -> None:
+        outputs = self.scheduler.update_from_output(
+            SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
+        )
+        for output in outputs.items():
+            self.output_queue.put_nowait(output)
 
     def _wait_for_kv_transfers(self) -> bool:
         """KV connector API V2: when nothing can progress until a transfer job
@@ -2010,13 +2037,12 @@ class EngineCoreProc(EngineCore):
         if self.kv_channel.wake_on_report(wake):
             with get_watch_dog().disable():
                 request = self.input_queue.get()
+            if request[0] != EngineCoreRequestType.WAKEUP:
+                # Apply any reports that arrived before handling the request
+                # (e.g. a prefix-cache reset or a new request after a store).
+                self._apply_kv_transfer_reports()
             self._handle_client_request(*request)
-        # The scheduler applies the reports as in an empty step.
-        outputs = self.scheduler.update_from_output(
-            SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
-        )
-        for output in outputs.items():
-            self.output_queue.put_nowait(output)
+        self._apply_kv_transfer_reports()
         return True
 
     def _notify_idle_state_callbacks(self) -> None:

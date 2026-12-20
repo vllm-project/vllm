@@ -6,11 +6,15 @@ and workers report results without any model step."""
 
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Sequence
+from unittest.mock import Mock
 
 import pytest
 import torch
+from transformers import OPTConfig
 
+from tests.v1.core.utils import create_scheduler
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     FinishedJob,
@@ -41,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.engine.core import EngineCore
 
 _TIMEOUT_S = 10
 
@@ -394,4 +399,66 @@ def test_completion_from_another_thread_reaches_the_engine():
         assert channel.take() == []
     finally:
         runtime.shutdown()
+        channel.close()
+
+
+def test_in_flight_store_keeps_engine_active_without_empty_steps(tmp_path):
+    """After every request finished and was freed, an in-flight V2 store still
+    keeps `has_requests()` True so EngineCore drains its completion and frees
+    its pinned blocks instead of going idle. While waiting only for the store,
+    `should_schedule()` is False and stepping does not run an empty forward."""
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        async_scheduling=True,
+    )
+    pool = scheduler.kv_cache_manager.coordinator.single_type_managers[0].block_pool
+    channel, (worker,) = _open_channel(1)
+    connector = _Scheduler()
+    jobs = KVTransferJobs(connector, "test", [pool])
+    jobs.bind(channel)
+    scheduler.kv_transfer = jobs
+
+    core = EngineCore.__new__(EngineCore)
+    core.scheduler = scheduler
+    core.model_executor = Mock()
+    core.batch_queue = deque()
+    core.batch_queue_size = 2
+    core.deferred_step = None
+    core.is_mm_encoder_only = False
+    core.is_pooling_model = False
+
+    try:
+        [block] = pool.get_new_blocks(1)
+        jobs.dispatch([_save([block.block_id])], step=1)
+        # The request that produced the block finished and released its ref.
+        pool.free_blocks([block])
+        assert block.ref_cnt == 1
+        [job] = _recv(worker).jobs
+
+        assert scheduler.has_requests()
+        assert scheduler.waits_only_for_kv_transfers()
+        assert not scheduler.should_schedule()
+        assert not scheduler.reset_prefix_cache()
+
+        _, executed = core.step()
+        assert not executed
+        _, executed = core.step_with_batch_queue()
+        assert not executed
+        core.model_executor.execute_model.assert_not_called()
+
+        worker.send(JobResults([JobResult(job.job_id, True)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        _, executed = core.step_with_batch_queue()
+        assert not executed
+        core.model_executor.execute_model.assert_not_called()
+
+        assert connector.events == [[(job.job_id, True)]]
+        assert block.ref_cnt == 0
+        assert not jobs.has_jobs()
+        assert not scheduler.has_requests()
+        assert scheduler.reset_prefix_cache()
+    finally:
+        worker.close()
         channel.close()

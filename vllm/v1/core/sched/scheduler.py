@@ -3823,7 +3823,11 @@ class Scheduler(SchedulerInterface):
         )
 
     def should_schedule(self) -> bool:
-        return self._idle_step is None and self.has_requests()
+        return (
+            self._idle_step is None
+            and self.has_requests()
+            and not self.waits_only_for_kv_transfers()
+        )
 
     def has_requests(self) -> bool:
         # Override the interface default to also keep the engine alive while a
@@ -3836,6 +3840,7 @@ class Scheduler(SchedulerInterface):
             self.has_unfinished_requests()
             or self.has_finished_requests()
             or bool(self.dropped_streaming_updates)
+            or (self.kv_transfer is not None and self.kv_transfer.has_jobs())
             or (self.connector is not None and self.connector.has_pending_push_work())
             or (
                 self.ec_connector is not None
