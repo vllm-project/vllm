@@ -75,12 +75,14 @@ def _unique_prompt() -> str:
 
 
 def _external_hits() -> float:
+    # Match on the sample name alone: the two frontends expose counters in
+    # different dialects (the Python one names the TYPE line with the _total
+    # suffix, the Rust one without), so the family the parser reports for a
+    # _total sample differs between them.
     total = 0.0
     for url in DECODE_METRICS_URLS:
         text = requests.get(url, timeout=30).text
         for family in text_string_to_metric_families(text):
-            if family.name != HITS_METRIC:
-                continue
             for sample in family.samples:
                 if sample.name == f"{HITS_METRIC}_total":
                     total += sample.value
