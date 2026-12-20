@@ -116,7 +116,6 @@ from .vision import (
 )
 from .whisper import _create_fake_bias_for_k_proj
 
-
 _AUDIO_CUDAGRAPH_BACKENDS = {
     AttentionBackendEnum.FLASH_ATTN,
     AttentionBackendEnum.TRITON_ATTN,
