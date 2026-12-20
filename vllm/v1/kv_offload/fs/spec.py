@@ -3,6 +3,7 @@
 """Spec for direct device <-> filesystem offloading."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from typing_extensions import override
@@ -44,6 +45,9 @@ class FSOffloadingSpec(OffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        self.kv_events_config = replace(
+            self.kv_events_config, primary_removal_expected=False
+        )
         # Fail at startup, on the scheduler too, if the backend is unknown.
         FSWorkerFactory.get_worker_cls(self.extra_config)
         root_dir = self.extra_config.get("root_dir")
