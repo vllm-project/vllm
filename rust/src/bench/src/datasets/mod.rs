@@ -15,6 +15,8 @@ pub mod timed_trace;
 
 use std::sync::Arc;
 
+use fs_err as fs;
+
 /// Represents a single inference request for benchmarking.
 /// Matches Python's SampleRequest dataclass from datasets.py:71-82.
 ///
@@ -155,8 +157,8 @@ pub fn read_jsonl<T: serde::de::DeserializeOwned>(
 ) -> crate::error::Result<Vec<(usize, T)>> {
     use crate::error::BenchError;
 
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| BenchError::Config(format!("Failed to read {what} '{path}': {e}")))?;
+    let content = fs::read_to_string(path)
+        .map_err(|e| BenchError::Config(format!("Failed to read {what}: {e}")))?;
 
     let mut entries: Vec<(usize, T)> = Vec::new();
     for (lineno, line) in content.lines().enumerate() {
