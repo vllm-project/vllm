@@ -201,8 +201,9 @@ def test_quip_nvfp4_runs_checkpoint_activation_through_humming(
         down_proj = model.model.layers[0].mlp.down_proj
         assert isinstance(down_proj.scheme.kernel, HummingHadamardNvFp4LinearKernel)
         assert down_proj.requires_unquantized_input
-        assert down_proj.weight_schema.hadamard_block_size == 16
-        assert down_proj.scheme.kernel.layer_config.input_quant_mode.should_quantize
+        humming = down_proj.scheme.kernel.humming
+        assert humming.hadamard_block_size == 16
+        assert humming.layer_config.input_quant_mode.should_quantize
 
     with vllm_runner("nm-testing/Llama-3.2-1B-Instruct-quipv16-nvfp4") as llm:
         llm.apply_model(check_model)

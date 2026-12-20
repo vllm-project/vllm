@@ -533,6 +533,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for i, c in enumerate(self._connectors):
             child_results = c.get_transfer_results(finished_req_ids)
             results.kv_checksums.update(child_results.kv_checksums)
+            results.failed_sync_recving.update(child_results.failed_sync_recving)
             if not self._range_load:
                 results.finished_recving.update(child_results.finished_recving)
                 results.failed_recving.update(child_results.failed_recving)
