@@ -44,10 +44,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
-    flashinfer_trtllm_fused_allreduce_norm,
-    fused_allreduce_gemma_rms_norm,
-)
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -72,6 +68,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -121,7 +118,6 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -132,7 +128,6 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
-from .ops.fused_allreduce_norm_quant import fused_allreduce_gemma_rms_norm_quant
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
     gemma_add_rms_norm,
@@ -147,7 +142,7 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     them (requires_unquantized_input).
     """
     key = get_input_quant_key(linear)
-    if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym):
+    if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym, kInt8DynamicTokenSym):
         return key
     # Block-FP8 checkpoints: the norm writes one scale per 128 columns.
     if key == kFp8Dynamic128Sym and linear.input_size_per_partition % 128 == 0:
@@ -252,13 +247,17 @@ class Qwen3_5RMSNorm(nn.Module):
         if key is None:
             if allreduce:
                 assert residual is not None
+                from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                    fused_allreduce_gemma_rms_norm,
+                )
+
                 return None, *fused_allreduce_gemma_rms_norm(x, residual, self)
             if residual is None:
                 return None, self(x), x
             return None, *self(x, residual)
 
         assert linear is not None
-        if key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym):
+        if key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym, kInt8DynamicTokenSym):
             scale = None
         elif key == kNvfp4Dynamic:
             scale = linear.input_global_scale_inv
@@ -266,6 +265,10 @@ class Qwen3_5RMSNorm(nn.Module):
             scale = linear.input_scale
         if allreduce:
             assert residual is not None
+            from .ops.fused_allreduce_norm_quant import (
+                fused_allreduce_gemma_rms_norm_quant,
+            )
+
             out = fused_allreduce_gemma_rms_norm_quant(
                 x, residual, self.weight, self.variance_epsilon, scale, key
             )
@@ -314,8 +317,15 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             get_tensor_model_parallel_world_size() > 1
             and parallel_config.pipeline_parallel_size == 1
             and not self.use_attn_reduce_scatter_for_moe
-            and flashinfer_trtllm_fused_allreduce_norm is not None
         )
+        if self.use_fused_allreduce_norm:
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                flashinfer_trtllm_fused_allreduce_norm,
+            )
+
+            self.use_fused_allreduce_norm = (
+                flashinfer_trtllm_fused_allreduce_norm is not None
+            )
         # Whether this layer's MLP/MoE leaves an un-reduced partial, i.e.
         # whether the *next* norm (or the final norm) must do the all-reduce.
         self.mlp_output_is_partial = self.use_fused_allreduce_norm
@@ -513,10 +523,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if (
-            get_pp_group().is_first_rank
-            or (config.tie_word_embeddings and get_pp_group().is_last_rank)
-            or spec_decode_needs_target_embed(vllm_config)
+        if get_pp_group().is_first_rank or (
+            config.tie_word_embeddings and get_pp_group().is_last_rank
         ):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
@@ -628,6 +636,10 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         if self.mlp_output_is_partial:
             # The last layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
+            from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
+                fused_allreduce_gemma_rms_norm,
+            )
+
             hidden_states, _ = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )
@@ -884,6 +896,7 @@ class Qwen3_5ForConditionalGeneration(
             self.language_model = Qwen3_5ForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
@@ -1090,6 +1103,7 @@ class Qwen3_5MoeForConditionalGeneration(
             self.language_model = Qwen3_5MoeForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors

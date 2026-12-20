@@ -369,6 +369,7 @@ def test_candidate_generation_routes_scores_and_adaptive_inputs(monkeypatch, lil
     spec.seeds = torch.arange(3)
     spec.draft_tokens = torch.empty(3, 2, dtype=torch.long)
     spec.draft_logits = None
+    spec.draft_watermarker = None
     spec.use_fp64_gumbel = False
     spec.enable_adaptive_verification = True
     spec.input_buffers = SimpleNamespace(input_ids=torch.arange(9))
@@ -727,7 +728,9 @@ def owned_head_model(monkeypatch):
         )
         vllm_config = SimpleNamespace(
             speculative_config=SimpleNamespace(
-                draft_model_config=SimpleNamespace(hf_config=config),
+                draft_model_config=SimpleNamespace(
+                    hf_config=config, dtype=torch.float32
+                ),
                 draft_load_config=None,
                 attention_backend=None,
                 kv_cache_dtype=None,
@@ -736,6 +739,8 @@ def owned_head_model(monkeypatch):
             model_config=SimpleNamespace(
                 get_total_num_hidden_layers=lambda: 0,
                 get_vocab_size=lambda: 64,
+                dtype=torch.float32,
+                head_dtype=torch.float32,
             ),
             attention_config=SimpleNamespace(),
             cache_config=SimpleNamespace(),

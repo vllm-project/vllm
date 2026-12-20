@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+    OffloadingEventsTracker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
+    RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
+    StoreJobSink,
 )
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
-from vllm.v1.kv_offload.base import OffloadKey
+from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
+    OffloadKey,
+    PrepareStoreOutput,
+)
 from vllm.v1.request import Request, RequestStatus
 
 
@@ -74,14 +85,7 @@ def select_store_candidates(
     new_offload_key_chunks: list[KeyChunk] = []
     group_store_ranges: list[tuple[int, int]] = []
 
-    reachable_boundaries: tuple[int, ...] = ()
-    if config.retention_interval is not None:
-        reachable_boundaries = replay_boundaries(
-            req.num_prompt_tokens,
-            num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
-        )
-        if req.shared_prefix_boundary:
-            reachable_boundaries += (req.shared_prefix_boundary,)
+    reachable_boundaries = store_boundaries(config, req)
 
     for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
         zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
@@ -121,34 +125,8 @@ def select_store_candidates(
             )
         group_store_ranges.append((start_chunk_idx, num_chunks))
 
-        if group_config.requires_cow_source:
+        if group_config.requires_cow_source or num_chunks <= start_chunk_idx:
             continue
-
-        if num_chunks <= start_chunk_idx:
-            continue
-        # For each chunk, take the last corresponding GPU block. For
-        # blocks_per_chunk=3 and GPU block IDs 1 5 6 7 2 4 9 3 8,
-        # this selects GPU blocks 6 4 8.
-        # A block_id of 0 means either a sliding window / SSM skip
-        # or a stale entry that was zeroed out — skip it either way.
-        offload_block_ids = group_state.block_ids[
-            start_chunk_idx * blocks_per_chunk + blocks_per_chunk - 1 : num_chunks
-            * blocks_per_chunk : blocks_per_chunk
-        ]
-        assert len(offload_block_ids) == num_chunks - start_chunk_idx
-
-        # Use reachable_block_mask to filter unreachable chunks
-        # (SWA/Mamba sparsity + retention interval).
-        # reachable_block_mask operates in KV-block coordinates,
-        # so convert chunk indices to block indices.
-        block_mask = _reachable_store_block_mask(
-            config=config,
-            group_config=group_config,
-            start_chunk_idx=start_chunk_idx,
-            end_chunk_idx=num_chunks,
-            final_segment_end_chunk_idx=store_horizon_chunks,
-            reachable_boundaries=reachable_boundaries,
-        )
 
         prompt_horizon_block_mask: list[bool] | None = None
         if reconsider_final_swa_tail:
@@ -161,39 +139,22 @@ def select_store_candidates(
                 reachable_boundaries=reachable_boundaries,
             )
 
-        for key_idx, block_id in enumerate(offload_block_ids):
-            if block_id == 0:
-                continue
-            abs_chunk_idx = start_chunk_idx + key_idx
-            if (
-                reconsider_final_swa_tail
-                and abs_chunk_idx < stored_chunk_idx
-                and (
-                    prompt_horizon_block_mask is None
-                    or any(
-                        prompt_horizon_block_mask[
-                            key_idx * blocks_per_chunk + block_idx
-                        ]
-                        for block_idx in range(blocks_per_chunk)
-                    )
-                )
-            ):
-                continue
-            # A chunk is reachable if any of its constituent
-            # blocks is reachable.
-            if block_mask is not None and not any(
-                block_mask[key_idx * blocks_per_chunk + b]
-                for b in range(blocks_per_chunk)
-            ):
-                continue
-            # A reachable null block would leave part of the chunk unwritten.
-            chunk_start = abs_chunk_idx * blocks_per_chunk
-            if any(
-                group_state.block_ids[chunk_start + b] == 0
-                and (block_mask is None or block_mask[key_idx * blocks_per_chunk + b])
-                for b in range(blocks_per_chunk)
-            ):
-                continue
+        for abs_chunk_idx in iter_store_chunks(
+            config,
+            group_config,
+            group_state,
+            start_chunk_idx,
+            num_chunks,
+            final_segment_end_chunk_idx=store_horizon_chunks,
+            reachable_boundaries=reachable_boundaries,
+        ):
+            if reconsider_final_swa_tail and abs_chunk_idx < stored_chunk_idx:
+                key_idx = abs_chunk_idx - start_chunk_idx
+                if prompt_horizon_block_mask is None or any(
+                    prompt_horizon_block_mask[key_idx * blocks_per_chunk + b]
+                    for b in range(blocks_per_chunk)
+                ):
+                    continue
             new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
@@ -203,6 +164,141 @@ def select_store_candidates(
         new_offload_key_chunks,
         group_store_ranges,
     )
+
+
+def add_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    offered_keys: Sequence[OffloadKey],
+    offered_chunks: Sequence[KeyChunk],
+    store_output: PrepareStoreOutput,
+    sink: StoreJobSink,
+) -> None:
+    """Build the GPU spec and fencing lists for accepted keys and add the job."""
+    req = req_status.req
+    blocks_per_chunk = config.blocks_per_chunk
+    ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
+    keys_to_store = set(ordered_keys)
+
+    store_chunks: list[list[tuple[int, OffloadKey]]] = [
+        [] for _ in config.kv_group_configs
+    ]
+    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
+        if key in keys_to_store:
+            store_chunks[group_idx].append((chunk_idx, key))
+
+    group_sizes: list[int] = []
+    block_indices: list[int] = []
+    src_block_ids: list[int] = []
+    fenced_block_ids: list[int] = []
+    deferred_fence_block_ids: list[int] = []
+    for group_config, group_state, chunks in zip(
+        config.kv_group_configs,
+        req_status.group_states,
+        store_chunks,
+    ):
+        fence_now = group_config.sliding_window_size_in_chunks is not None
+        block_ids = group_state.block_ids
+        num_group_blocks = 0
+        start_gpu_block_idx: int | None = None
+        for chunk_idx, offload_key in chunks:
+            events_tracker.record_store(req, group_config, chunk_idx, offload_key)
+            gpu_block_idx = chunk_idx * blocks_per_chunk
+            if start_gpu_block_idx is None:
+                start_gpu_block_idx = gpu_block_idx
+            for i in range(blocks_per_chunk):
+                block_id = block_ids[gpu_block_idx + i]
+                # Keep null pages inside the chunk as placeholders so
+                # later blocks retain their logical offsets in the CPU
+                # chunk. The null GPU block is zeroed and can be copied
+                # safely; it must not be fenced as a live allocation.
+                src_block_ids.append(block_id)
+                num_group_blocks += 1
+                if block_id == 0:
+                    continue
+                if fence_now:
+                    fenced_block_ids.append(block_id)
+                else:
+                    deferred_fence_block_ids.append(block_id)
+
+        group_sizes.append(num_group_blocks)
+        block_indices.append(start_gpu_block_idx or 0)
+
+    sink.add_job(
+        req.request_id,
+        ordered_keys,
+        GPULoadStoreSpec(
+            src_block_ids,
+            group_sizes=group_sizes,
+            block_indices=block_indices,
+        ),
+        store_output.store_spec,
+        fenced_block_ids=fenced_block_ids or None,
+        deferred_fence_block_ids=deferred_fence_block_ids or None,
+    )
+
+
+def store_boundaries(
+    config: SchedulerOffloadConfig,
+    req: Request,
+    *,
+    resume_tokens: int = 0,
+) -> tuple[int, ...]:
+    """Prompt replay and optional decode resume points for sparse retention."""
+    if config.retention_interval is None:
+        return ()
+    boundaries: tuple[int, ...] = replay_boundaries(
+        req.num_prompt_tokens,
+        num_hash_lookahead_tokens=config.num_hash_lookahead_tokens,
+    )
+    if req.shared_prefix_boundary:
+        boundaries += (req.shared_prefix_boundary,)
+    if resume_tokens > req.num_prompt_tokens:
+        boundaries += (resume_tokens,)
+    return boundaries
+
+
+def iter_store_chunks(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    group_state: RequestGroupState,
+    start_chunk_idx: int,
+    end_chunk_idx: int,
+    *,
+    final_segment_end_chunk_idx: int | None,
+    reachable_boundaries: tuple[int, ...],
+) -> Iterator[int]:
+    """Yield chunks with live blocks at every position the load path can read."""
+    blocks_per_chunk = config.blocks_per_chunk
+    block_ids = group_state.block_ids
+    assert end_chunk_idx * blocks_per_chunk <= len(block_ids)
+    block_mask = _reachable_store_block_mask(
+        config=config,
+        group_config=group_config,
+        start_chunk_idx=start_chunk_idx,
+        end_chunk_idx=end_chunk_idx,
+        final_segment_end_chunk_idx=final_segment_end_chunk_idx,
+        reachable_boundaries=reachable_boundaries,
+    )
+
+    for chunk_idx in range(start_chunk_idx, end_chunk_idx):
+        start = chunk_idx * blocks_per_chunk
+        if block_ids[start + blocks_per_chunk - 1] == 0:
+            continue
+        # The mask is relative to the selected range. A null page outside
+        # the reachable window is a placeholder, not a missing KV block.
+        offset = (chunk_idx - start_chunk_idx) * blocks_per_chunk
+        if block_mask is not None and not any(
+            block_mask[offset + b] for b in range(blocks_per_chunk)
+        ):
+            continue
+        if any(
+            block_ids[start + b] == 0 and (block_mask is None or block_mask[offset + b])
+            for b in range(blocks_per_chunk)
+        ):
+            continue
+        yield chunk_idx
 
 
 def _reachable_store_block_mask(

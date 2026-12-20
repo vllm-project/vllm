@@ -25,6 +25,7 @@ use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
+    renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
@@ -76,7 +77,16 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_filter("count", length);
     env.add_function("__hf_generation", render_generation);
     env.add_function("strftime_now", |format: String| {
-        chrono::Local::now().format(&format).to_string()
+        // Like Python on glibc, keep unknown directives and a trailing '%' literal.
+        let items = chrono::format::StrftimeItems::new_lenient(&format);
+        let mut output = String::new();
+        chrono::Local::now()
+            .format_with_items(items)
+            .write_to(&mut output)
+            .map_err(|_| {
+                MinijinjaError::new(ErrorKind::InvalidOperation, "invalid strftime format")
+            })?;
+        Ok::<_, MinijinjaError>(output)
     });
     env.add_function("raise_exception", raise_exception);
 
@@ -192,6 +202,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Whether the template renders `tool_reference` parts.
+    renders_tool_references: bool,
 }
 
 /// How a template's content format is chosen.
@@ -234,10 +246,12 @@ impl CompiledChatTemplate {
             &|ctx| render(&env, ctx),
             probe,
         );
+        let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
         Ok(Self {
             env,
             content_format,
             developer_role,
+            renders_tool_references,
         })
     }
 
@@ -258,6 +272,12 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Whether this template renders `tool_reference` parts of messages in
+    /// `content_format`: they reach it only as parts, in the `openai` format.
+    pub fn renders_tool_references(&self, content_format: ChatTemplateContentFormat) -> bool {
+        self.renders_tool_references && content_format == ChatTemplateContentFormat::OpenAi
     }
 }
 
@@ -354,6 +374,17 @@ mod tests {
             date.len() == 10 && is_digit_at(0..4) && is_digit_at(5..7) && is_digit_at(8..10),
             "expected %Y-%m-%d date, got: {date}"
         );
+    }
+
+    #[test]
+    fn test_strftime_now_preserves_unknown_directives_and_trailing_percent() {
+        let template = compile(
+            "{{ strftime_now('literal %Q %% %') }}".to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let result = template.apply(TemplateContext::default()).unwrap();
+        assert_eq!(result, "literal %Q % %");
     }
 
     #[test]

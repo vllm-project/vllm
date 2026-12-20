@@ -4,7 +4,7 @@ from typing import cast
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForImageTextToText, AutoProcessor
+from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 
 import tests.ci_envs as ci_envs
 from tests.models.utils import (
@@ -26,6 +26,7 @@ def vqa_ppl_test(
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
     answer_as_string=False,
+    chat_template: str | None = None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -34,7 +35,19 @@ def vqa_ppl_test(
     if mm_processor_kwargs is None:
         mm_processor_kwargs = {}
 
-    processor = AutoProcessor.from_pretrained(model_info.name)
+    processor = (
+        AutoProcessor.from_pretrained(
+            model_info.name,
+            revision=model_info.revision,
+            trust_remote_code=model_info.trust_remote_code,
+        )
+        if model_info.image_placeholder is None
+        else AutoTokenizer.from_pretrained(
+            model_info.name,
+            revision=model_info.revision,
+            trust_remote_code=model_info.trust_remote_code,
+        )
+    )
     image_token_id = model_info.image_token_id or processor.image_token_id
     ignore_token_ids = [image_token_id, *(model_info.ignore_token_ids or [])]
 
@@ -55,24 +68,32 @@ def vqa_ppl_test(
                         "type": "image",
                     },
                     {"type": "text", "text": question},
-                ],
+                ]
+                if model_info.image_placeholder is None
+                else f"{model_info.image_placeholder}\n{question}",
             },
             {
                 "role": "assistant",
                 "content": answer
-                if answer_as_string
+                if answer_as_string or model_info.image_placeholder is not None
                 else [{"type": "text", "text": answer}],
             },
         ]
 
-        prompt = processor.apply_chat_template(conversation, add_generation_prompt=True)
+        prompt = processor.apply_chat_template(
+            conversation,
+            chat_template=chat_template,
+            add_generation_prompt=False,
+            tokenize=False,
+        )
         prompts.append(prompt)
 
     with vllm_runner(
         model_info.name,
+        revision=model_info.revision,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
-        max_model_len=4096,
+        max_model_len=model_info.max_model_len or 4096,
         mm_processor_kwargs=mm_processor_kwargs,
         **vllm_extra_kwargs,
     ) as vllm_model:
@@ -81,6 +102,8 @@ def vqa_ppl_test(
 
         model_config = vllm_model.llm.llm_engine.model_config
         mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
+        requested = vllm_extra_kwargs.get("mm_device_do_normalize")
+        assert requested is None or mm_device_do_normalize == requested
 
         # Confirm whether vllm is using the correct architecture
         if model_info.architecture:
@@ -141,6 +164,7 @@ def vqa_ppl_test(
                     padding=True,
                     return_tensors="pt",
                     **mm_processor_kwargs,
+                    **(model_info.hf_processor_kwargs or {}),
                 )
                 inputs.pop("labels", None)
                 inputs = inputs.to("cuda")

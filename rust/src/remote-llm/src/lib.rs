@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{Stream, StreamExt, TryStreamExt};
+use serde_json::Value;
 use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -38,6 +39,10 @@ const MODEL_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Prompt logprobs arrive in one message, which can exceed tonic's 4 MiB default.
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 1 << 30;
+
+/// Request metadata through which the worker's `vllm.Inference` takes a
+/// request's global data-parallel rank; the message has no field for it.
+const DATA_PARALLEL_RANK_METADATA_KEY: &str = "x-data-parallel-rank";
 
 /// Token-only client for a vllm.Inference endpoint.
 pub struct GrpcLlm {
@@ -172,8 +177,14 @@ impl Llm for GrpcLlm {
             request.stop_strings = None;
         }
         let external_request_id = std::mem::take(&mut request.request_id);
+        let data_parallel_rank = request.data_parallel_rank.take();
         let rpc_request_id = Uuid::new_v4();
-        let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
+        let mut grpc_request =
+            tonic::Request::new(convert::to_grpc_request(rpc_request_id, request)?);
+        if let Some(rank) = data_parallel_rank {
+            // The worker checks the rank against its engines.
+            grpc_request.metadata_mut().insert(DATA_PARALLEL_RANK_METADATA_KEY, rank.into());
+        }
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
@@ -208,18 +219,8 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<()> {
     if request.kv_hints.is_some() {
         return Err(Error::Unsupported { field: "kv_hints" });
     }
-    if request.data_parallel_rank.is_some() {
-        return Err(Error::Unsupported {
-            field: "data_parallel_rank",
-        });
-    }
 
     let sampling_params = &request.sampling_params;
-    if sampling_params.extra_args.is_some() {
-        return Err(Error::Unsupported {
-            field: "extra_args",
-        });
-    }
     if sampling_params.prompt_logprob_token_ids.is_some() {
         return Err(Error::Unsupported {
             field: "prompt_logprob_token_ids",
@@ -317,8 +318,14 @@ async fn generate_outputs_from_proto(
                 cache_creation_token_count: prompt_cache_creation_tokens.unwrap_or_default()
                     as usize,
             },
-            kv_transfer_params: None,
-            ec_transfer_params: None,
+            kv_transfer_params: transfer_params_from_json(
+                "kv_transfer_params_json",
+                terminal.and_then(|f| f.kv_transfer_params_json.as_deref()),
+            )?,
+            ec_transfer_params: transfer_params_from_json(
+                "ec_transfer_params_json",
+                terminal.and_then(|f| f.ec_transfer_params_json.as_deref()),
+            )?,
             sampling_mask: None,
             spec_decode_metrics: None,
             routed_experts: Default::default(),
@@ -331,6 +338,15 @@ async fn generate_outputs_from_proto(
         }
     }
     Err(remote_error("generation ended without finish info"))
+}
+
+fn transfer_params_from_json(field: &str, json: Option<&str>) -> Result<Option<Box<Value>>> {
+    json.map(|json| {
+        serde_json::from_str(json)
+            .map(|params| Box::new(Value::Object(params)))
+            .map_err(|error| remote_error(format!("invalid worker {field}: {}", error.as_report())))
+    })
+    .transpose()
 }
 
 fn finish_reason_from_proto(info: &pb::FinishInfo) -> Result<FinishReason> {

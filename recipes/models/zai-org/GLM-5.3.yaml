@@ -4,7 +4,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.3 — Frontier Coding with Emergent Cyber Capabilities"
   date_added: 2026-08-28
-  date_updated: 2026-10-19
+  date_updated: 2026-12-13
   tasks:
     - text
   performance_headline: "Latest GLM-5 series MoE — native FP8 by default, 5-token MTP, 1M context"
@@ -23,6 +23,8 @@ meta:
     # NVFP4 + --cpu-offload-gb on 1× GB300 (252 GB HBM + unified host RAM).
     # Do not raise taxonomy vram_gb — host RAM is recipe-specific, not HBM.
     dgx_station_gb300: verified
+    # FP8 + 2-token MTP validated 2026-12-13 on 8× Hygon BW1100 HCU/DCU (TP8).
+    bw1100_8x: verified
 
 model:
   model_id: "zai-org/GLM-5.3"
@@ -62,13 +64,18 @@ features:
     args:
       - "--reasoning-parser"
       - "glm47"
+    hardware_overrides:
+      hcu:
+        args:
+          - "--reasoning-parser"
+          - "glm45"
   spec_decoding:
     description: "Speculative decoding — pick native MTP, DFlash2, or DSpark (external drafts)."
     default_mode: mtp
     modes:
       mtp:
         label: "MTP"
-        description: "Native multi-token prediction head. 5 draft tokens on NVIDIA/AMD, 4 on DGX Station (FlashInfer TRT-LLM MoE), 1 on Ascend (draft stays eager)."
+        description: "Native multi-token prediction head. 5 draft tokens on NVIDIA/AMD, 4 on DGX Station (FlashInfer TRT-LLM MoE), 2 on Hygon DCU, 1 on Ascend (draft stays eager)."
         args:
           - "--speculative-config"
           - '{"method":"mtp","num_speculative_tokens":5}'
@@ -77,12 +84,17 @@ features:
             args:
               - "--speculative-config"
               - '{"method":"mtp","num_speculative_tokens":4,"moe_backend":"flashinfer_trtllm"}'
+          hcu:
+            args:
+              - "--speculative-config"
+              - '{"method":"mtp","num_speculative_tokens":2}'
       dflash:
         label: "DFlash2"
         description: "External DFlash2 drafter (incoai/GLM-5.3-DFlash2). method is dflash; DFlash2 is selected by the draft architecture. num_speculative_tokens must be 7 (block_size 8 minus one)."
         variants: [default]
         hardware:
           amd: unsupported
+          hcu: unsupported
         args:
           - "--speculative-config"
           - '{"method":"dflash","model":"incoai/GLM-5.3-DFlash2","num_speculative_tokens":7}'
@@ -90,12 +102,33 @@ features:
         label: "DSpark"
         description: "External DSpark drafter (RedHatAI/GLM-5.3-speculator.dspark), with a Markov head and confidence head. The model card specifies 8 draft tokens."
         variants: [default]
+        hardware:
+          hcu: unsupported
         args:
           - "--speculative-config"
           - '{"method":"dspark","model":"RedHatAI/GLM-5.3-speculator.dspark","num_speculative_tokens":8}'
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU; under PD, on decode."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    pd_roles: [decode]
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, pd_cluster]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 88 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 220 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 702 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 878 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2063 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 790 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
@@ -110,6 +143,35 @@ variants:
         extra_args:
           - "--max-model-len"
           - "262144"
+      # 8x Hygon BW1100 (1152 GiB total, 144 GiB/DCU): the 704 GiB FP8
+      # checkpoint (including MTP head and TP8 replicated layers) occupies
+      # 94.5 GiB/DCU in vLLM, leaving 35.0 GiB/DCU (601,472 tokens at
+      # fp8_ds_mla, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92.
+      bw1100_8x:
+        docker_image: "harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10"
+        docker_serve_command: "vllm serve"
+        install:
+          pip: false
+          docker:
+            vllm_version: "0.18.1"
+        extra_env:
+          VLLM_HCU_USE_FLASHMLA: "1"
+        extra_args:
+          - "--trust-remote-code"
+          - "--tokenizer-mode"
+          - "auto"
+          - "--kv-cache-dtype"
+          - "fp8_ds_mla"
+          - "--max-model-len"
+          - "300000"
+          - "--max-num-batched-tokens"
+          - "8192"
+          - "--gpu-memory-utilization"
+          - "0.92"
+          - "--max-num-seqs"
+          - "64"
+          - "--block-size"
+          - "64"
   nvfp4:
     model_id: "Inferact/GLM-5.3-NVFP4"
     precision: nvfp4
@@ -176,6 +238,12 @@ compatible_strategies:
   - multi_node_dep
   - pd_cluster
 
+strategy_hardware:
+  single_node_tep:
+    hcu: unsupported
+  pd_cluster:
+    hcu: unsupported
+
 hardware_overrides:
   hopper:
     # H100/H200 use plain fp8 KV cache; Blackwell keeps base_args' fp8_e4m3.
@@ -199,6 +267,9 @@ hardware_notes:
   dgx_station_gb300:
     title: "CPU weight offload (NVFP4)"
     body: "1× GB300 (252 GB HBM) plus unified host RAM. NVFP4 offloads MoE expert weights (w13_weight, w2_weight) with --offload-backend uva and --cpu-offload-gb 222. Set VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY=1. Context is capped at 262K / 8 seqs. FP8/BF16 still do not fit this box."
+  bw1100_8x:
+    title: "Hygon BW1100 8x (DTK 26.04 / vLLM 0.18.1)"
+    body: "8× BW1100 (144 GiB HBM each, 1152 GiB total) serves the 704 GiB FP8 checkpoint via the SourceFind DTK 26.04 container (vLLM 0.18.1, vllm_hcu plugin) with VLLM_HCU_USE_FLASHMLA=1 (FLASHMLA_SPARSE + fp8_ds_mla KV cache). Loaded weights (including MTP and TP8 replicated layers) occupy 94.5 GiB/DCU, leaving 35.0 GiB/DCU (601,472 tokens, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92. Because v0.18.1 predates VLLM_USE_RUST_FRONTEND, --tokenizer-mode glm5_next, and the glm47 reasoning parser, this image serves with the Python frontend (ignoring VLLM_USE_RUST_FRONTEND=1) and selects --tokenizer-mode auto and --reasoning-parser glm45."
 
 guide: |
   ## Overview
@@ -279,6 +350,21 @@ guide: |
   On 8x MI350X with the same image and settings, it reports a 2,013,072-token KV cache and
   3.84x maximum concurrency, and MTP's mean acceptance length is 3.19 with 5 tokens drafted
   per step on a 512-token greedy generation.
+
+  ### FP8 on 8x Hygon BW1100 DCU
+
+  Select **BW1100 8x** under **Hygon** in the command builder above to generate the full DTK 26.04
+  `docker run` launch command (`harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10`).
+  On 8x BW1100 (144 GiB HBM per DCU, 1152 GiB total), the official `zai-org/GLM-5.3` FP8
+  checkpoint (704 GiB on disk) runs at TP8 with `VLLM_HCU_USE_FLASHMLA=1` (`FLASHMLA_SPARSE`
+  attention, `--kv-cache-dtype fp8_ds_mla`, and Triton FP8 MoE). Loaded model weights
+  (including MTP and TP8 replicated layers) occupy 94.5 GiB per DCU, leaving 35.0 GiB per DCU
+  for a 601,472-token KV cache (2.00x maximum concurrency at `--max-model-len 300000` and
+  `--gpu-memory-utilization 0.92`). Note that vLLM 0.18.1 serves with the Python frontend
+  (ignoring `VLLM_USE_RUST_FRONTEND=1`). Enabling **Speculative Decoding (MTP)** drafts 2 tokens
+  per step (`num_speculative_tokens: 2`), achieving a measured mean acceptance length of 2.08–2.34
+  across concurrent chat traffic. For multi-turn chat, pass `"chat_template_kwargs": {"clear_thinking": true}`
+  so prior turns' reasoning blocks are not re-prefilled.
 
   ### FP8 on 8xB200 (full 1M context)
 
@@ -426,3 +512,4 @@ guide: |
   - [BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.3-BF16)
   - [NVFP4 checkpoint (Inferact)](https://huggingface.co/Inferact/GLM-5.3-NVFP4)
   - [DSpark draft](https://huggingface.co/RedHatAI/GLM-5.3-speculator.dspark)
+  - [SourceFind Hygon DCU ModelZoo (GLM-5.3)](https://developer.sourcefind.cn/codes/modelzoo/glm-5.3)
