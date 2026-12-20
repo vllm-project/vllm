@@ -762,49 +762,6 @@ def _allocate(
     check_cache(_cache(scheduler))
 
 
-@pytest.mark.parametrize("trim", [False, True])
-def test_repair_skips_a_snapshot_its_eviction_already_removed(trim: bool):
-    """With a prefix match unit of 8, block 7 holds N120's tail (key 120, no
-    other copy) and N128's full block (key 128; B, mid-prefill, has a copy).
-    Evicting it outside the cache removes N120 and its subtree, N128 too; the
-    repair must not then move dead N128 onto B's copy, which would stay
-    cached with no snapshot to resume it. If N120 already dropped its state
-    and tail, only N128 needs the block, and B can repair it."""
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128, prefix_match_unit=8)
-    hbs = _hash_block_size(scheduler)
-    cache = _cache(scheduler)
-    prompt = list(range(1000, 1121))
-    _run(scheduler, _request(prompt, max_tokens=12, hash_block_size=hbs))
-    shared = prompt + [7] * 7
-    # A child keeps N128 when pressure drops the states up to 128.
-    _run(scheduler, _request(shared + list(range(30)), hash_block_size=hbs))
-    nodes = {n.position: n for n in cache.nodes.values()}
-    block = nodes[128].blocks[0][-1]
-    assert nodes[120].blocks[0][-1] is block
-    if trim:
-        while any(n.state is not None for n in nodes.values() if n.position <= 128):
-            scheduler.kv_cache_manager.block_pool.release_cache_held(cache.evict(1))
-        assert block not in nodes[120].blocks[0]
-    scheduler.max_num_scheduled_tokens = 136
-    b = _request(
-        shared + list(range(5000, 5200)),
-        hash_block_size=hbs,
-        skip_reading_prefix_cache=not trim,
-    )
-    scheduler.add_request(b)
-    _step(scheduler)
-    copy = scheduler.kv_cache_manager.coordinator.get_blocks(b.request_id)[0][7]
-    assert copy.block_hash == block.block_hash and not copy.cache_ref_cnt
-    scheduler.kv_cache_manager.evict_blocks({block.block_id})
-    if trim:
-        assert nodes[128].alive and nodes[128].blocks[0][-1] is copy
-        assert copy.cache_ref_cnt == 1
-    else:
-        assert not nodes[128].alive and not copy.cache_ref_cnt
-    check_cache(cache)
-    _run(scheduler)
-
-
 @pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
 def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None):
     groups = LAYOUTS[layout]()

@@ -7,8 +7,8 @@ resume at `p`, keyed by the request's block hash at `p`. Each node holds one
 cache reference per block it adds; children inherit the parent's blocks.
 
 Invariant: a live node implies that every block of its chain is cached. Every
-loss the cache did not choose reaches `on_uncached`, which repairs the node
-from another cached copy or drops it and its subtree.
+loss the cache did not choose reaches `on_uncached`, which drops the node and
+its subtree.
 """
 
 import itertools
@@ -550,7 +550,7 @@ class SnapshotCache:
     def on_uncached(
         self, lost: Mapping[int, tuple[KVCacheBlock, BlockHashWithGroupId]]
     ) -> Released:
-        """Repair or invalidate snapshots after external block losses."""
+        """Invalidate snapshots after external block losses."""
         self._invalidate(lost, ordered=True)
         return self._take_released()
 
@@ -586,19 +586,6 @@ class SnapshotCache:
             block, _ = lost[block_id]
             if not block.cache_ref_cnt:
                 continue
-            # Only an active copy is guaranteed to survive the eviction batch.
-            copies = self.pool.cached_copies(key)
-            copy = next(
-                (
-                    b
-                    for b in copies
-                    if b.ref_cnt
-                    and b is not block
-                    and not b.cache_ref_cnt
-                    and (b.block_hash == key or self.sub_block)
-                ),
-                None,
-            )
             for node in nodes:
                 if not node.alive:
                     continue
@@ -607,9 +594,7 @@ class SnapshotCache:
                     self.sub_block and node.state is None and block not in group
                 ):
                     continue
-                if copy is not None:
-                    self._replace_block(group, block, copy)
-                elif gid in self.layout.tail_groups:
+                if gid in self.layout.tail_groups:
                     group.remove(block)
                     self._reclaim((block,))
                 elif gid in self.layout.state_groups:
