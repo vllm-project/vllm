@@ -26,6 +26,7 @@ def vqa_ppl_test(
     vllm_extra_kwargs=None,
     tol=PPL_TOL,
     answer_as_string=False,
+    chat_template: str | None = None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -35,7 +36,11 @@ def vqa_ppl_test(
         mm_processor_kwargs = {}
 
     processor = (
-        AutoProcessor.from_pretrained(model_info.name, revision=model_info.revision)
+        AutoProcessor.from_pretrained(
+            model_info.name,
+            revision=model_info.revision,
+            trust_remote_code=model_info.trust_remote_code,
+        )
         if model_info.image_placeholder is None
         else AutoTokenizer.from_pretrained(
             model_info.name,
@@ -76,7 +81,10 @@ def vqa_ppl_test(
         ]
 
         prompt = processor.apply_chat_template(
-            conversation, add_generation_prompt=False, tokenize=False
+            conversation,
+            chat_template=chat_template,
+            add_generation_prompt=False,
+            tokenize=False,
         )
         prompts.append(prompt)
 
@@ -85,7 +93,7 @@ def vqa_ppl_test(
         revision=model_info.revision,
         gpu_memory_utilization=0.7,
         max_num_seqs=1,
-        max_model_len=4096,
+        max_model_len=model_info.max_model_len or 4096,
         mm_processor_kwargs=mm_processor_kwargs,
         **vllm_extra_kwargs,
     ) as vllm_model:
@@ -94,6 +102,8 @@ def vqa_ppl_test(
 
         model_config = vllm_model.llm.llm_engine.model_config
         mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
+        requested = vllm_extra_kwargs.get("mm_device_do_normalize")
+        assert requested is None or mm_device_do_normalize == requested
 
         # Confirm whether vllm is using the correct architecture
         if model_info.architecture:
@@ -154,6 +164,7 @@ def vqa_ppl_test(
                     padding=True,
                     return_tensors="pt",
                     **mm_processor_kwargs,
+                    **(model_info.hf_processor_kwargs or {}),
                 )
                 inputs.pop("labels", None)
                 inputs = inputs.to("cuda")
