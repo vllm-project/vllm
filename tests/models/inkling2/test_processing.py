@@ -19,7 +19,7 @@ from vllm.models.inkling2.processing import (
     Inkling2MultiModalProcessor,
     Inkling2ProcessingInfo,
 )
-from vllm.multimodal.media import MediaWithBytes
+from vllm.multimodal.media import ImageMediaIO, MediaWithBytes
 from vllm.multimodal.processing import (
     InputProcessingContext,
     ProcessorInputs,
@@ -75,11 +75,49 @@ def test_transparency_composited_on_checkerboard():
     expected = np.repeat(expected[:, :, None], 3, axis=2)
     expected[0, 0] = (10, 20, 30)
 
-    flattened = MediaWithBytes(image.convert("RGB"), _png(image))
+    encoded = _png(image)
     processor = Inkling2ImageProcessor()
-    for image_input in (image, _png(image), flattened):
+    loaded = ImageMediaIO(image_mode=None).load_bytes(encoded)
+    for image_input in (image, encoded, loaded):
         patches = processor.preprocess([image_input])["vision_pixels"]
         assert torch.equal(patches[0, :16, :16], _raw(expected))
+
+
+def test_uncached_preprocessing_uses_loaded_pixels(processor):
+    encoded = _png(Image.new("RGBA", (2, 2), (0, 0, 0, 0)))
+    image = ImageMediaIO(rgba_background_color=(10, 20, 30)).load_bytes(encoded)
+    inputs = ProcessorInputs(
+        prompt=[IMAGE_MARKER_ID],
+        mm_data_items=processor.info.parse_mm_data({"image": [image]}),
+    )
+    result = processor.apply(inputs, TimingContext(enabled=False))
+
+    patches = result["mm_kwargs"].get_data()["vision_pixels"]
+    assert torch.equal(patches[0, :2, :2], _raw(np.asarray(image.media)))
+
+
+def test_preprocessing_accepts_decoded_rgb_tensor():
+    image = Image.new("RGB", (4, 2), (10, 20, 30))
+    pixels = np.array(image)
+    loaded = MediaWithBytes(torch.from_numpy(pixels).permute(2, 0, 1), _png(image))
+    patches = Inkling2ImageProcessor().preprocess([loaded])["vision_pixels"]
+
+    assert torch.equal(patches[0, :2, :4], _raw(pixels))
+
+
+def test_preprocessing_accepts_direct_hwc_tensor():
+    pixels = torch.arange(8 * 9 * 3, dtype=torch.uint8).reshape(8, 9, 3)
+    patches = Inkling2ImageProcessor().preprocess([pixels])["vision_pixels"]
+
+    assert torch.equal(patches[0, :8, :9], pixels.bfloat16())
+
+
+def test_encoded_image_respects_pixel_limit(monkeypatch):
+    monkeypatch.setenv("VLLM_MAX_IMAGE_PIXELS", "4")
+    encoded = _png(Image.new("RGB", (3, 2)))
+
+    with pytest.raises(ValueError, match="maximum of 4 pixels"):
+        Inkling2ImageProcessor().preprocess([encoded])
 
 
 def test_placeholder_expansion(processor):

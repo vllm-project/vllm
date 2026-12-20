@@ -9,7 +9,6 @@ replaces it with `<|content_image|>` followed by `rows * cols` copies of
 
 from __future__ import annotations
 
-import io
 import math
 from collections.abc import Mapping, Sequence
 from functools import cached_property
@@ -24,7 +23,7 @@ from transformers.image_transforms import to_pil_image
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
-from vllm.multimodal.media import MediaWithBytes
+from vllm.multimodal.media import ImageMediaIO, MediaWithBytes
 from vllm.multimodal.parse import (
     ImageProcessorItems,
     MultiModalDataItems,
@@ -50,7 +49,7 @@ PATCH_SIZE = 40
 # Dummy (profiling) images are at most this many pixels per side.
 MAX_DUMMY_IMAGE_SIDE = 2048
 
-ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray
+ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray | torch.Tensor
 
 
 def _composite_on_checkerboard(rgba: np.ndarray) -> np.ndarray:
@@ -70,21 +69,17 @@ def _pil_to_rgb(image: Image.Image) -> np.ndarray:
 
 
 def decode_image(image: ImageInput) -> np.ndarray:
-    """Decode an image to HWC uint8 RGB, compositing alpha on a checkerboard.
-
-    Encoded bytes (including `MediaWithBytes.original_bytes`) are preferred
-    over decoded media, so no vLLM-side mode conversion or EXIF handling
-    leaks into the pixels.
-    """
+    """Prepare HWC uint8 RGB pixels, compositing any remaining alpha."""
     if isinstance(image, MediaWithBytes):
-        image = image.original_bytes
+        image = image.media
+        if isinstance(image, torch.Tensor):
+            # TorchCodec returns CHW uint8 RGB.
+            return image.permute(1, 2, 0).contiguous().numpy()
     if isinstance(image, (bytes, bytearray, memoryview)):
         data = bytes(image)
         if data.startswith(b"\xff\xd8") and not data.endswith(b"\xff\xd9"):
             data += b"\xff\xd9"
-        with Image.open(io.BytesIO(data)) as pil:
-            pil.load()
-            return _pil_to_rgb(pil)
+        image = ImageMediaIO(image_mode=None).load_bytes(data).media
     # PIL reads grayscale, LA and RGBA arrays, which to_pil_image rejects.
     if isinstance(image, np.ndarray) and (
         image.ndim == 2 or (image.dtype == np.uint8 and image.shape[-1] in (2, 3, 4))
@@ -219,7 +214,6 @@ class Inkling2MultiModalProcessor(BaseMultiModalProcessor[Inkling2ProcessingInfo
         images = mm_items.get("image")
         processed = None
         if isinstance(images, ImageProcessorItems) and images.get_count():
-            # Raw items keep MediaWithBytes.original_bytes for exact decoding.
             processed = BatchFeature(self.info.image_processor.preprocess(images.data))
         return self._finalize_hf_mm_data(
             hf_data, hf_kwargs, passthrough_data, processed

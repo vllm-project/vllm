@@ -206,6 +206,10 @@ Multi-image input can be extended to perform video captioning. We show this with
 
 When loading images with transparency (including RGBA images and PNGs with a tRNS chunk), vLLM converts them to RGB format. By default, transparent pixels are replaced with white background. You can customize this background color using the `rgba_background_color` parameter in `media_io_kwargs`.
 
+Inkling 2 uses the image returned by the shared media loader with or without
+multimodal processor caching. The loader's image mode, background color, and
+EXIF orientation handling apply in both cases.
+
 ??? code
 
     ```python

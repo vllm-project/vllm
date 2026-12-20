@@ -9,12 +9,14 @@ import httpx
 import numpy as np
 import pytest
 import pytest_asyncio
+import torch
 from PIL import Image
 
 from tests.entrypoints.unit_tests.scale_out.render.test_render import (
     MODEL_NAME,
 )
 from tests.utils import RemoteLaunchRenderServer
+from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import decode_mm_kwargs_item
 from vllm.multimodal.utils import encode_image_url, encode_video_url
 from vllm.tokenizers import get_tokenizer
 
@@ -32,6 +34,36 @@ def server():
 
     with RemoteLaunchRenderServer(MODEL_NAME, args) as remote_server:
         yield remote_server
+
+
+def test_inkling2_render_uses_loaded_pixels_with_cache_disabled():
+    model = "thinkingmachines/Inkling-2-Small"
+    args = [
+        "--mm-processor-cache-gb",
+        "0",
+        "--media-io-kwargs",
+        '{"image": {"rgba_background_color": [10, 20, 30]}}',
+    ]
+    image_url = encode_image_url(Image.new("RGBA", (2, 2)), image_mode=None)
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": image_url}}],
+        }
+    ]
+
+    with RemoteLaunchRenderServer(model, args) as server:
+        response = httpx.post(
+            server.url_for("v1/chat/completions/render"),
+            json={"model": model, "messages": messages},
+            timeout=30,
+        )
+
+    response.raise_for_status()
+    encoded = response.json()["features"]["kwargs_data"]["image"][0]
+    pixels = decode_mm_kwargs_item(encoded)["vision_pixels"].data
+    assert isinstance(pixels, torch.Tensor)
+    assert pixels[0, 0, 0].tolist() == [10, 20, 30]
 
 
 def test_cohere_request_template_rejected_with_server_template():
