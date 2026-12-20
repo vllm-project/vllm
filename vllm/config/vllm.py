@@ -1575,14 +1575,11 @@ class VllmConfig:
 
             # Draft windows need a request-length-aware load plan.
             if (
-                not transfer.kv_connector_module_path
-                and self.speculative_config is None
+                self.speculative_config is None
                 and self.parallel_config.decode_context_parallel_size == 1
+                and KVConnectorFactory.supports_local_snapshots(transfer)
             ):
-                connector = KVConnectorFactory.get_connector_class(transfer)
-                supports = getattr(connector, "supports_local_snapshots", None)
-                if supports is not None and supports(transfer):
-                    return
+                return
             unsupported = f"KV connectors ({transfer.kv_connector})"
         if unsupported is not None:
             if mode == "auto":

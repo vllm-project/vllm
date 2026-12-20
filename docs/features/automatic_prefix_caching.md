@@ -160,9 +160,11 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
 | Speculative decoding | yes |
 | Tensor, pipeline and data parallelism | yes |
-| Mooncake Store, Mooncake, MooncakePull, NIXL push/pull | yes, without speculative decoding or decode context parallelism |
-| OffloadingConnector and SimpleCPUOffloadConnector (CPU, eager or lazy) | yes, without speculative decoding or decode context parallelism |
-| SimpleCPUOffloadConnector disk backend, custom and other connectors | no |
+| Mooncake Store, Mooncake, MooncakePull, NIXL push/pull | yes, subject to the connector restrictions below |
+| OffloadingConnector and SimpleCPUOffloadConnector | yes for CPU offload, eager or lazy |
+| UMBPStoreConnector | yes for eager and lazy stores with `rebuild_sliding_window` disabled |
+| MultiConnector | yes with the default load policy if every child supports local snapshots |
+| SimpleCPUOffloadConnector disk backend, custom modules and other connectors | no |
 | Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes (a snapshot holds each such group's window at its position) |
 | DFlash and DSpark drafters (a sliding window read only before the end of the request) | yes (a hit checks the drafter blocks the request reads, as block mode does) |
 | Models without a full-attention group (e.g. Mamba-only) | no |
@@ -171,7 +173,7 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Decode context parallelism | yes, except with sliding-window or chunked local attention, including DFlash and DSpark drafters |
 | Prefill context parallelism | no |
 
-Built-in connectors opt in with `supports_local_snapshots()` and keep their block transfer protocols. A prefill worker can supply a missing recurrent state when the local attention prefix extends past the last complete snapshot. Other groups, including sliding windows, must cover that prefix. If the transfer falls through, local execution uses the last complete snapshot. An asynchronous load becomes reusable only after the worker reports success.
+With a KV connector, snapshot mode requires speculative decoding and context parallelism to be disabled. Built-in connectors opt in with `supports_local_snapshots()` and keep their block transfer protocols. A prefill worker can supply a missing recurrent state when the local attention prefix extends past the last complete snapshot. Other groups, including sliding windows, must cover that prefix. If the transfer falls through, local execution uses the last complete snapshot. An asynchronous load becomes reusable only after the worker reports success.
 
 With lazy CPU offload, the connector considers free slots first and then idle blocks held by snapshots. It pins the source blocks for the duration of the copy. For unsupported connector configurations, `auto` runs block mode.
 
