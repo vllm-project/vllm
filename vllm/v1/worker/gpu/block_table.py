@@ -48,6 +48,7 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        trailing_null_blocks: list[int] | None = None,
     ):
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
@@ -77,6 +78,10 @@ class BlockTables:
         assert len(sliding_window_reach) == self.num_kv_cache_groups
         self._sliding_window_reach = sliding_window_reach
         self.has_sliding_window_groups = any(r > 0 for r in sliding_window_reach)
+        if trailing_null_blocks is None:
+            trailing_null_blocks = [0] * self.num_kv_cache_groups
+        assert len(trailing_null_blocks) == self.num_kv_cache_groups
+        self._trailing_null_blocks = trailing_null_blocks
 
         # num_kv_cache_groups x [max_num_reqs, max_num_blocks]
         self.block_tables: list[StagedWriteTensor] = []
@@ -133,6 +138,9 @@ class BlockTables:
         self.sliding_window_reach = torch.tensor(
             self._sliding_window_reach, dtype=torch.int32, device=self.device
         )
+        self.trailing_null_blocks = torch.tensor(
+            self._trailing_null_blocks, dtype=torch.int32, device=self.device
+        )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
 
     def append_block_ids(
@@ -155,6 +163,18 @@ class BlockTables:
                 )
             self.block_tables[i].stage_write(req_index, start, block_ids)
             self.num_blocks.np[i, req_index] = end
+
+    def shrink_group_block_ids(
+        self, req_index: int, group_id: int, new_num_blocks: int
+    ) -> None:
+        """Shrink live block count of a single KV group row without staged
+        writes. Gather-side trailing null masking zeroes columns beyond
+        `new_num_blocks`, preventing same-step write-write races."""
+        old_num = int(self.num_blocks.np[group_id, req_index])
+        if new_num_blocks >= old_num:
+            return
+        assert new_num_blocks >= 0
+        self.num_blocks.np[group_id, req_index] = new_num_blocks
 
     def apply_staged_writes(self) -> None:
         if self.num_kv_cache_groups == 0:
@@ -218,6 +238,7 @@ class BlockTables:
             num_computed_tokens,
             self.sliding_window_reach,
             self.block_sizes_tensor,
+            self.trailing_null_blocks,
             MASK_SLIDING_WINDOW=mask_sliding_window,
             BLOCK_SIZE=1024,
         )
@@ -296,6 +317,7 @@ def _gather_block_tables_kernel(
     num_computed_tokens_ptr,  # [max_num_reqs]
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
+    trailing_null_blocks_ptr,  # [num_kv_cache_groups]
     MASK_SLIDING_WINDOW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -333,14 +355,16 @@ def _gather_block_tables_kernel(
             reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
         )
 
-    for i in tl.range(0, num_blocks, BLOCK_SIZE):
+    tail_zero = tl.load(trailing_null_blocks_ptr + group_id)
+    copy_end = tl.minimum(num_blocks + tail_zero, max_num_blocks)
+    for i in tl.range(0, copy_end, BLOCK_SIZE):
         offset = i + tl.arange(0, BLOCK_SIZE)
         block_ids = tl.load(
             src_row_ptr + offset,
             mask=(offset >= num_null) & (offset < num_blocks),
             other=0,
         )
-        tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)
+        tl.store(dst_row_ptr + offset, block_ids, mask=offset < copy_end)
 
 
 @triton.jit
