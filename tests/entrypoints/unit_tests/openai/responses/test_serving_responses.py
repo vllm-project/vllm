@@ -2559,12 +2559,16 @@ def _harmony_segments(msg, *, streamed: bool = True) -> list[Segment]:
     """Segments the parser yields for one message: a content delta (absent
     for a zero-delta message), then the completed message."""
     delta = [Segment(msg.channel, msg.recipient, msg.content[0].text)]
-    completed = Segment(msg.channel, msg.recipient, "", completed_message=msg)
+    # The parser clears the segment channel/recipient once the message ends.
+    completed = Segment(None, None, "", completed_message=msg)
     return (delta if streamed else []) + [completed]
 
 
 async def _harmony_stream_events(
-    segment_chunks: list[list[Segment]], *, enable_per_request_metrics: bool = False
+    segment_chunks: list[list[Segment]],
+    *,
+    enable_per_request_metrics: bool = False,
+    include_reasoning: bool = True,
 ):
     serving = _make_serving_instance(
         enable_per_request_metrics=enable_per_request_metrics
@@ -2575,7 +2579,12 @@ async def _harmony_stream_events(
         ChunkResult(segments=segments, reasoning_token_count=0)
         for segments in segment_chunks
     ]
-    request = ResponsesRequest(input="hi", stream=True, store=False)
+    request = ResponsesRequest(
+        input="hi",
+        stream=True,
+        store=False,
+        include_reasoning=include_reasoning,
+    )
     context = HarmonyContext(
         [], [], frozenset({"get_weather"}), parser, request=request
     )
@@ -2608,6 +2617,118 @@ async def _harmony_stream_events(
             request_metadata=RequestResponseMetadata(request_id="req"),
         )
     ]
+
+
+async def _harmony_full_generator_response(
+    segments: list[Segment],
+    *,
+    include_reasoning: bool = True,
+    finish_reason: str = "stop",
+):
+    serving = _make_serving_instance()
+    serving.use_harmony = True
+    parser = MagicMock(spec=HarmonyParser)
+    parser.process_chunk.return_value = ChunkResult(
+        segments=segments, reasoning_token_count=4
+    )
+    parser.flush.return_value = []
+    request = ResponsesRequest(
+        input="hi",
+        stream=False,
+        store=False,
+        include_reasoning=include_reasoning,
+    )
+    context = HarmonyContext(
+        [], [], frozenset({"get_weather"}), parser, request=request
+    )
+    output = _make_request_output("", [0], finish_reason=finish_reason)
+    output.finished = True
+    context.append_output(output)
+    return await _run_full_generator(serving, request, context, MagicMock())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_harmony_response_respects_include_reasoning(include_reasoning):
+    messages = [
+        _harmony_msg("analysis", "think"),
+        _harmony_msg("commentary", "Checking"),
+        _harmony_msg("final", "Sunny"),
+    ]
+    response = await _harmony_full_generator_response(
+        [segment for msg in messages for segment in _harmony_segments(msg)],
+        include_reasoning=include_reasoning,
+    )
+
+    expected_types = (
+        ["reasoning", "message", "message"]
+        if include_reasoning
+        else ["message", "message"]
+    )
+    assert [item.type for item in response.output] == expected_types
+    expected_text = (
+        ["think", "Checking", "Sunny"] if include_reasoning else ["Checking", "Sunny"]
+    )
+    assert [item.content[0].text for item in response.output] == expected_text
+    assert response.usage.output_tokens_details.reasoning_tokens == 4
+
+
+@pytest.mark.asyncio
+async def test_harmony_response_analysis_only_stays_completed_when_filtered():
+    response = await _harmony_full_generator_response(
+        _harmony_segments(_harmony_msg("analysis", "think")),
+        include_reasoning=False,
+    )
+
+    assert response.output == []
+    assert response.status == "completed"
+    assert response.usage.output_tokens_details.reasoning_tokens == 4
+
+
+@pytest.mark.asyncio
+async def test_harmony_response_include_reasoning_false_keeps_tool_recipient():
+    """Built-in tool recipients are not analysis reasoning even though their
+    ResponseOutputItem is a ResponseReasoningItem."""
+    response = await _harmony_full_generator_response(
+        [
+            segment
+            for msg in (
+                _harmony_msg("analysis", "think"),
+                _harmony_msg("analysis", "print(1)", "python"),
+            )
+            for segment in _harmony_segments(msg)
+        ],
+        include_reasoning=False,
+    )
+
+    assert [item.type for item in response.output] == ["reasoning"]
+    assert response.output[0].content[0].text == "print(1)"
+
+
+@pytest.mark.asyncio
+async def test_harmony_stream_include_reasoning_false_omits_reasoning():
+    messages = [_harmony_msg("analysis", "think"), _harmony_msg("final", "Sunny")]
+    events = await _harmony_stream_events(
+        [_harmony_segments(msg) for msg in messages], include_reasoning=False
+    )
+
+    assert not any(
+        "reasoning" in event.type
+        or getattr(getattr(event, "item", None), "type", None) == "reasoning"
+        or getattr(getattr(event, "part", None), "type", None) == "reasoning_text"
+        for event in events
+    )
+    assert [
+        (event.output_index, event.item.type)
+        for event in events
+        if event.type == "response.output_item.added"
+    ] == [(0, "message")]
+    done_items = [e.item for e in events if e.type == "response.output_item.done"]
+    assert len(done_items) == 1
+    assert events[-1].type == "response.completed"
+    assert [item.type for item in events[-1].response.output] == ["message"]
+    assert events[-1].response.output[0].id == done_items[0].id
+    assert events[-1].response.output[0].content[0].text == "Sunny"
 
 
 @pytest.mark.asyncio

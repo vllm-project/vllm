@@ -99,6 +99,10 @@ from vllm.utils.collection_utils import as_list
 logger = init_logger(__name__)
 
 
+def _is_harmony_reasoning(channel: str | None, recipient: str | None) -> bool:
+    return channel == "analysis" and recipient is None
+
+
 class OpenAIServingResponses(GenerateBaseServing):
     def __init__(
         self,
@@ -768,6 +772,7 @@ class OpenAIServingResponses(GenerateBaseServing):
         if self.use_harmony:
             assert isinstance(context, HarmonyContext)
             output = []
+            has_unfiltered_output = False
             harmony_msgs = context.messages[context.num_init_messages :]
             # Streamed messages are a subsequence of harmony_msgs, in order.
             streamed = iter(context.streamed_items_by_message)
@@ -788,13 +793,17 @@ class OpenAIServingResponses(GenerateBaseServing):
                 if next_streamed is not None and next_streamed[0] is msg:
                     reuse_streamed_item_ids(items, next_streamed[1])
                     next_streamed = next(streamed, None)
-                output.extend(items)
+                has_unfiltered_output |= bool(items)
+                if request.include_reasoning or not _is_harmony_reasoning(
+                    msg.channel, msg.recipient
+                ):
+                    output.extend(items)
 
             if request.enable_response_messages:
                 input_messages = context.messages[: context.num_init_messages]
                 output_messages = context.messages[context.num_init_messages :]
             num_tool_output_tokens = context.num_tool_output_tokens
-            if len(output) > 0:
+            if has_unfiltered_output:
                 if context.finish_reason == "length":
                     status = "incomplete"
                 elif context.finish_reason == "abort":
@@ -1325,6 +1334,19 @@ class OpenAIServingResponses(GenerateBaseServing):
             self._raise_if_error(ctx.finish_reason, request.request_id)
 
             for segment in ctx.last_append_segments:
+                if not request.include_reasoning:
+                    completed = segment.completed_message
+                    channel = (
+                        completed.channel if completed is not None else segment.channel
+                    )
+                    recipient = (
+                        completed.recipient
+                        if completed is not None
+                        else segment.recipient
+                    )
+                    if _is_harmony_reasoning(channel, recipient):
+                        continue
+
                 if segment.token_logprobs is not None:
                     state.pending_logprobs.append(segment.token_logprobs)
 
