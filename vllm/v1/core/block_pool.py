@@ -740,9 +740,10 @@ class BlockPool:
         sub_block = cache.sub_block
         reusable = []
         for group in released:
-            recycled = []
+            filtered = False
             for block in group:
                 if block.cache_ref_cnt:
+                    filtered = True
                     if sub_block:
                         self.retain_block_hashes(block, cache.kept_keys(block))
                     continue
@@ -751,10 +752,15 @@ class BlockPool:
                 if block.block_hash is not None:
                     if keep_hashes:
                         reusable.append(block)
+                        filtered = True
                         continue
                     self._maybe_evict_cached_block(block)
-                recycled.append(block)
-            self.free_block_queue.prepend_n(recycled)
+            # Usually the entire batch is idle and no longer indexed.
+            if filtered:
+                group = [
+                    b for b in group if not b.cache_ref_cnt and b.block_hash is None
+                ]
+            self.free_block_queue.prepend_n(group)
         if reusable:
             self.free_block_queue.append_n(reusable)
 
