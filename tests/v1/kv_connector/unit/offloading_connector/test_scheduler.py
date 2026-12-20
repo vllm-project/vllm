@@ -122,7 +122,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     MambaAttentionBackendEnum,
 )
-from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -3799,7 +3799,10 @@ def test_declined_drain_offer_is_retried_without_a_failure():
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("async_scheduling", [True, False])
-def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling):
+@pytest.mark.parametrize("invalidate", [False, True])
+def test_drain_stores_what_fits_beside_the_requests_own_chunks(
+    async_scheduling, invalidate
+):
     """A drain stores what the CPU tier has room for, even when the rest of
     the tier holds the request's own chunks, which the drain may not evict.
 
@@ -3828,12 +3831,15 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
         request = create_request(
             request_id=2, num_tokens=16, block_size=4, max_tokens=1
         )
+        if invalidate:
+            action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+            request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
         scheduler.add_request(other)
         scheduler.add_request(request)
 
         # The prefill step offers both requests' chunks live, and the next
         # step drains the finished request's two leftover chunks.
-        for _ in range(2):
+        for _ in range(3):
             output = scheduler.schedule()
             meta = output.kv_connector_metadata
             assert isinstance(meta, OffloadingConnectorMetadata)
@@ -3861,7 +3867,7 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
                 for h in req.block_hashes
             ]
 
-        assert stored(request) == [True, True, True, False]
+        assert stored(request) == ([False] * 4 if invalidate else [True] * 3 + [False])
         assert stored(other) == [False]
     finally:
         scheduler.shutdown()

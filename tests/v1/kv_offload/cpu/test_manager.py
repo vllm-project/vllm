@@ -394,7 +394,7 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     """A drained request's prefix may be chunks it reused from the cache, by
     loading them or by offering chunks another request stored, as well as
     chunks it stored. The drain keeps both, but not another request's reused
-    chunk, and retries what does not fit."""
+    chunk."""
     manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
     for req_id, stored in (("writer", [1, 2]), ("other", [9])):
         writer = make_req_context(req_id)
@@ -437,7 +437,7 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     )
     assert output is not None
     assert output.keys_to_store == []
-    assert output.keys_to_retry == to_keys([6])
+    assert not output.keys_to_retry
     assert output.evicted_keys == []
     for key in to_keys([1, 2, 3, 4, 5]):
         assert manager.lookup(key, ctx) is LookupResult.HIT

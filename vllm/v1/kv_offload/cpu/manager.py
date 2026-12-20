@@ -500,12 +500,12 @@ class CPUOffloadingManager(OffloadingManager):
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
             # Protected chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
-                self._get_num_free_chunks()
-                + self._num_evictable_cache_chunks
-                - sum(1 for key in protected if self.is_evictable(key))
-            )
-            if len(keys_to_store) > num_storable_keys:
+            num_protected = sum(1 for key in protected if self.is_evictable(key))
+            num_storable_keys = self.get_num_available_chunks() - num_protected
+            num_usable_chunks = self._num_chunks - len(self._quarantined_chunk_ids)
+            if drain and num_protected >= num_usable_chunks:
+                keys_to_store = []
+            elif len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = {
                     key: (
@@ -531,13 +531,13 @@ class CPUOffloadingManager(OffloadingManager):
                 ]
                 retried_keys = set(keys_to_retry)
                 keys_to_store = [k for k in keys_to_store if k not in retried_keys]
-                if not keys_to_store:
-                    return PrepareStoreOutput(
-                        keys_to_store=[],
-                        store_spec=self._get_load_store_spec([], []),
-                        evicted_keys=[],
-                        keys_to_retry=keys_to_retry,
-                    )
+            if not keys_to_store:
+                return PrepareStoreOutput(
+                    keys_to_store=[],
+                    store_spec=self._get_load_store_spec([], []),
+                    evicted_keys=[],
+                    keys_to_retry=keys_to_retry,
+                )
 
         self.allocation_sizes_in_current_batch.append(len(keys_to_store))
         num_chunks_to_evict = len(keys_to_store) - self._get_num_free_chunks()
