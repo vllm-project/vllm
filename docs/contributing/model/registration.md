@@ -12,6 +12,7 @@ To add a model directly to the vLLM library, start by forking our [GitHub reposi
 This gives you the ability to modify the codebase and test your model.
 
 After you have implemented your model (see [tutorial](basic.md)), put it into the [vllm/model_executor/models](../../../vllm/model_executor/models) directory.
+Some newer models with hardware-specialized code live in their own package under [vllm/models](../../../vllm/models) instead; a plain model goes in `vllm/model_executor/models`.
 Then, add your model class to `_VLLM_MODELS` in [vllm/model_executor/models/registry.py](../../../vllm/model_executor/models/registry.py) so that it is automatically registered upon importing vLLM.
 Finally, update our [list of supported models](../../models/supported_models.md) to promote your model!
 

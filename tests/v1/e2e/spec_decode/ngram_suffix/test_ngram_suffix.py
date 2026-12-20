@@ -20,7 +20,7 @@ from ..utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.spec_decode.dynamic.utils import DynamicSDSchedule
+    from vllm.config.speculative import DynamicSDSchedule
 
 
 @pytest.fixture

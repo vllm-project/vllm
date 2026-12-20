@@ -8,9 +8,9 @@ import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import VllmConfig
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.structured_output import StructuredOutputManager
 
 
