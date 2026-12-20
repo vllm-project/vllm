@@ -38,6 +38,12 @@ def transform_keys(keys: torch.Tensor, smooth: torch.Tensor) -> torch.Tensor:
     return (keys.float() / smooth) @ hadamard
 
 
+def inverse_transform_keys(keys_t: torch.Tensor, smooth: torch.Tensor) -> torch.Tensor:
+    """Undo `transform_keys`, returning keys in the model's original space."""
+    hadamard = hadamard_matrix(keys_t.shape[-1], keys_t.device)
+    return (keys_t.float() @ hadamard.T) * smooth
+
+
 def transform_queries(query: torch.Tensor, smooth: torch.Tensor) -> torch.Tensor:
     """`q diag(smooth) H` for queries `[..., num_heads, head_dim]`, in fp32.
 
