@@ -6,6 +6,7 @@ from operator import attrgetter
 import pytest
 import torch
 import torch.nn as nn
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import vllm.envs as envs
 from vllm.model_executor.offloader import (
@@ -113,6 +114,19 @@ def test_mrv2_weight_offloading(
         envs.disable_envs_cache()
 
 
+class _HostCopySources(TorchDispatchMode):
+    """Records the device each `copy_` into host memory reads from."""
+
+    def __init__(self):
+        super().__init__()
+        self.devices: list[str] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.copy_.default and args[0].device.type == "cpu":
+            self.devices.append(args[1].device.type)
+        return func(*args, **(kwargs or {}))
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike() or not is_pin_memory_available(),
     reason="exact pinning is CUDA/ROCm only",
@@ -148,10 +162,14 @@ def test_uva_offload_pins_weights_at_their_exact_size(
         before = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
 
         offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
-        offloader.wrap_modules(iter([module]))
+        with _HostCopySources() as copies:
+            offloader.wrap_modules(iter([module]))
         after = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
         pinned_bytes = module.weight.untyped_storage().nbytes()
 
+        # The pinned buffer is filled straight from the device: staging through
+        # `.to("cpu")` would hold the weight twice in host memory.
+        assert copies.devices == [device]
         assert after == before
         assert offloader.cpu_offload_bytes == expected.nbytes
         assert pinned_bytes == expected.nbytes
