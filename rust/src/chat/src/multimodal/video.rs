@@ -344,7 +344,7 @@ mod tests {
         assert!(matches!(
             error,
             Error::Multimodal(message)
-                if message.contains("failed to parse video_preprocessor_config.json")
+                if message.contains(&format!("failed to parse {}", video_config_path.display()))
         ));
     }
 

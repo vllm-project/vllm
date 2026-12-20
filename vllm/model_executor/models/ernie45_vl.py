@@ -1791,12 +1791,10 @@ class Ernie4_5_VLMoeForConditionalGeneration(
         self, mm_kwargs: dict[str, Any], path: str = "default"
     ) -> torch.Tensor:
         # ViT only, like the graph: postprocess_encoder_output runs the
-        # resampler on both outputs.
+        # resampler on both outputs. The grids stay on the host, where
+        # prepare_encoder_metadata reads them.
         pixel_values = mm_kwargs["pixel_values"]
-        grid_thw = async_tensor_h2d(
-            mm_kwargs["image_grid_thw"], self.vision_model.device
-        )
-        return self.vision_model(pixel_values, grid_thw)
+        return self.vision_model(pixel_values, mm_kwargs["image_grid_thw"])
 
     def postprocess_encoder_output(
         self,
