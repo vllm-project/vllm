@@ -659,11 +659,22 @@ class Scheduler(SchedulerInterface):
         if not block_size or block_size <= 1:
             return
         max_prefill_tokens = self.max_num_scheduled_tokens
-        limit_name = "max_num_batched_tokens"
         long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
         if 0 < long_prefill_threshold < max_prefill_tokens:
             max_prefill_tokens = long_prefill_threshold
-            limit_name = "long_prefill_token_threshold"
+            limit_desc = f"long_prefill_token_threshold={max_prefill_tokens}"
+            setting_desc = "long_prefill_token_threshold"
+        elif 0 < long_prefill_threshold == max_prefill_tokens:
+            limit_desc = (
+                f"max_num_batched_tokens={max_prefill_tokens} and "
+                f"long_prefill_token_threshold={long_prefill_threshold}"
+            )
+            setting_desc = (
+                "both max_num_batched_tokens and long_prefill_token_threshold"
+            )
+        else:
+            limit_desc = f"max_num_batched_tokens={max_prefill_tokens}"
+            setting_desc = "max_num_batched_tokens"
         if max_prefill_tokens < block_size:
             return
         effective_chunk = (max_prefill_tokens // block_size) * block_size
@@ -676,15 +687,14 @@ class Scheduler(SchedulerInterface):
             logger.warning(
                 "Prefix caching on hybrid Mamba/Attention models clips "
                 "non-final prefill chunks to multiples of block_size=%d "
-                "(%s=%d -> effective chunk %d, %.1f%% of per-step prefill "
+                "(%s -> effective chunk %d, %.1f%% of per-step prefill "
                 "budget unused). Consider setting %s to a multiple of %d "
                 "(e.g., %d) to avoid cold-prefill latency regression.",
                 block_size,
-                limit_name,
-                max_prefill_tokens,
+                limit_desc,
                 effective_chunk,
                 waste_ratio * 100.0,
-                limit_name,
+                setting_desc,
                 block_size,
                 recommended,
             )

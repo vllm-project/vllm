@@ -1129,7 +1129,26 @@ def test_configs_that_would_stall_an_aligned_prefill_are_rejected(kwargs, messag
             2048,
             65536,
             True,
-            ("long_prefill_token_threshold=2048", "effective chunk 1152", "e.g., 2304"),
+            (
+                "long_prefill_token_threshold=2048",
+                "effective chunk 1152",
+                "setting long_prefill_token_threshold",
+                "e.g., 2304",
+            ),
+        ),
+        # Tied limits: both MBT and long_prefill_token_threshold must be flagged.
+        (
+            1152,
+            2048,
+            2048,
+            65536,
+            True,
+            (
+                "max_num_batched_tokens=2048 and long_prefill_token_threshold=2048",
+                "effective chunk 1152",
+                "setting both max_num_batched_tokens and long_prefill_token_threshold",
+                "e.g., 2304",
+            ),
         ),
         # Aligned multiples produce no warning.
         (1152, 2304, 0, 65536, True, ()),
