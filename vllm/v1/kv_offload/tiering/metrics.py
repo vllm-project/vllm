@@ -326,7 +326,8 @@ class TieringMetricsTracker:
         """
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
-            time.monotonic() - job_metadata.transfer_job.submit_time,
+            (time.monotonic() if result.finished_at is None else result.finished_at)
+            - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
                 "success" if result.success else "failure",
