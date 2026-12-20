@@ -437,6 +437,7 @@ def fake_server(monkeypatch):
     scores: list = []
     monkeypatch.setattr(logprob_drift_eval, "load_passages", lambda n: ["p"] * n)
     monkeypatch.setattr(logprob_drift_eval, "passages_sha256", lambda p: "unused")
+    monkeypatch.setattr(logprob_drift_eval, "traffic_prompts", lambda: ["q"])
     monkeypatch.setattr(
         logprob_drift_eval,
         "server_info",
@@ -499,8 +500,15 @@ def test_main_exit_codes(fake_server, monkeypatch, tmp_path):
     fake_server.append(_scored())
     assert _run_main(monkeypatch, "compare", "--reference", str(ref_file)) == 0
     # A malformed reference is an error, not a drift.
-    reference = json.loads(ref_file.read_text())
+    good = ref_file.read_text()
+    reference = json.loads(good)
     reference["passages"][0]["positions"][0]["top"] = []
+    ref_file.write_text(json.dumps(reference))
+    fake_server.append(_scored())
+    assert _run_main(monkeypatch, "compare", "--reference", str(ref_file)) == 2
+    # So is a logprob too large for a float.
+    reference = json.loads(good)
+    reference["passages"][0]["positions"][0]["own"] = 10**400
     ref_file.write_text(json.dumps(reference))
     fake_server.append(_scored())
     assert _run_main(monkeypatch, "compare", "--reference", str(ref_file)) == 2
@@ -697,6 +705,7 @@ def test_record_generation_keeps_outputs_and_seed(fake_server, monkeypatch):
     assert recorded["traffic"] == ["t"] and recorded["decode"] == ["d"]
     meta = recorded["metadata"]
     assert meta["generation"]["traffic_tokens"] > 0 and isinstance(meta["seed"], int)
+    assert "traffic_sha256" in meta["generation"]
     # --append keeps the outputs of the added server.
     appended = append_recording(recorded, recorded)
     assert appended["other_servers"][0]["traffic"] == ["t"]
@@ -706,24 +715,33 @@ def test_record_generation_keeps_outputs_and_seed(fake_server, monkeypatch):
 
 def test_compare_restarts_exit_codes(fake_server, monkeypatch, tmp_path, capsys):
     ref_file, cand_file = str(tmp_path / "ref.json"), str(tmp_path / "cand.json")
+    # The fake server returns TOP_K logprobs; record stores what it was given.
+    rec = ["record", "--top-k", str(TOP_K)]
     # Three reference servers, then one candidate server.
     for i in range(3):
         fake_server.extend([_scored(), _scored()])
-        argv = ["record", "--output", ref_file] + (["--append"] if i else [])
+        argv = [*rec, "--output", ref_file] + (["--append"] if i else [])
         assert _run_main(monkeypatch, *argv) == 0
     restarts = ["compare-restarts", "--reference", ref_file, "--candidate", cand_file]
     fake_server.extend([_scored(), _scored()])
-    assert _run_main(monkeypatch, "record", "--output", cand_file) == 0
+    assert _run_main(monkeypatch, *rec, "--output", cand_file) == 0
     assert _run_main(monkeypatch, *restarts) == 0
     assert "Verdict: same" in capsys.readouterr().out
     # A candidate that differs at every position, against 3 reference servers:
     # 4 splits are too few to call it changed, so the next stage is needed.
     fake_server.extend([_scored(temperature=1.5), _scored(temperature=1.5)])
-    assert _run_main(monkeypatch, "record", "--output", cand_file) == 0
+    assert _run_main(monkeypatch, *rec, "--output", cand_file) == 0
     assert _run_main(monkeypatch, *restarts) == 3
     assert "next stage takes 4 reference and 2 candidate" in capsys.readouterr().out
     missing = str(tmp_path / "missing.json")
     assert _run_main(monkeypatch, *restarts[:-1], missing) == 2
+    # A logprob too large for a float, which only a hand-edited file holds.
+    with open(cand_file) as f:
+        cand = json.load(f)
+    cand["passages"][0]["positions"][0]["top"][0][1] = 10**400
+    with open(cand_file, "w") as f:
+        json.dump(cand, f)
+    assert _run_main(monkeypatch, *restarts) == 2
 
 
 # Freshly started servers the GPU test records the reference on.
@@ -744,7 +762,7 @@ def test_logprob_drift_correctness(config_filename, tmp_path):
     It can still fail in two ways. With zero bars, it fails if that server's
     later passes differ although its first two did not. On a server whose
     passes differ, it fails with the false-alarm chance of check_noise_sample,
-    at most 3 in 60.
+    at most 1 in NOISY_BAR_FALSE_ALARM_ONE_IN.
 
     The servers also record greedy generation, and compare_restarts compares
     the first servers with the last one. Its 3 splits are too few for a
@@ -825,4 +843,4 @@ def test_logprob_drift_correctness(config_filename, tmp_path):
     for part, kls in restarts["matrices"].items():
         kls = np.array(kls)
         assert np.all(np.diag(kls) == 0) and np.all(np.isfinite(kls)), part
-        assert np.all(kls >= -1e-12), part
+        assert np.all(kls >= 0), part

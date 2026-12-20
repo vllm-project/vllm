@@ -61,8 +61,8 @@ def outputs(logits: np.ndarray) -> list[dict]:
 
 def fake_server(passages: np.ndarray, traffic: np.ndarray, seed: int) -> dict:
     """One server's recording from full logits [passages or prompts,
-    positions, vocab]. Decode continues the passages, so it changes with
-    them."""
+    positions, vocab]. Decode is made from the passages (reversed), so it
+    changes with them."""
     return {
         "metadata": {
             "model": "m",
@@ -123,8 +123,8 @@ def test_a_consistent_shift_is_flagged_by_the_passages():
     text = drift.render_restarts(result)
     assert "Verdict: CHANGED" in text and "1 in 126" in text
     assert "mean NLL change +" in text
-    # Fewer servers see the change too, but cannot rule out chance: 1 in 100
-    # at most.
+    # Fewer servers see the change too, but have too few splits to rule out
+    # chance at 1 in 100.
     for n, m in (*drift.STAGES[:-1], (5, 3)):
         assert compare(refs[:n], cands[:m])["verdict"] == "more"
     assert "next stage takes 4 reference and 2 candidate" in drift.render_restarts(
@@ -199,6 +199,31 @@ def test_compare_restarts_refuses_servers_it_cannot_compare():
     def with_meta(server: dict, **changes) -> dict:
         return server | {"metadata": server["metadata"] | changes}
 
+    def with_nan(server: dict) -> dict:
+        decode = json.loads(json.dumps(server["decode"]))
+        decode[0]["top"][0][0][1] = math.nan
+        return server | {"decode": decode}
+
+    def with_empty_top(server: dict) -> dict:
+        passages = json.loads(json.dumps(server["passages"]))
+        passages[0]["positions"][0]["top"] = []
+        return server | {"passages": passages}
+
+    def no_positions(server: dict) -> dict:
+        passages = json.loads(json.dumps(server["passages"]))
+        passages[1]["positions"] = []
+        return server | {"passages": passages}
+
+    def cut(server: dict, part: str) -> dict:
+        items = json.loads(json.dumps(server[part]))
+        key = "positions" if part == "passages" else "top"
+        items[1][key] = items[1][key][:1]
+        return server | {part: items}
+
+    def no_traffic(server: dict) -> dict:
+        generation = GENERATION | {"num_questions": 0}
+        return with_meta(server, generation=generation) | {"traffic": []}
+
     # Each call changes one thing of a comparison that works.
     assert compare(refs, cands)["verdict"] == "same"
     bad = [
@@ -207,7 +232,24 @@ def test_compare_restarts_refuses_servers_it_cannot_compare():
         (refs, [*cands[:3], with_meta(cands[3], vllm_version="1")]),
         (refs, [*cands[:3], with_meta(cands[3], server_args="--enforce-eager")]),
         (refs, [*cands[:3], with_meta(cands[3], generation=None)]),
+        (refs, [*cands[:3], cands[3] | {"traffic": []}]),  # outputs missing
+        (refs, [*cands[:3], cands[3] | {"decode": cands[3]["decode"][1:]}]),
+        # Other traffic prompts (another dataset version).
+        (
+            refs,
+            [
+                *cands[:3],
+                with_meta(cands[3], generation=GENERATION | {"traffic_sha256": "x"}),
+            ],
+        ),
         (refs, [*cands[:3], refs[0]]),  # the same recording twice
+        (refs, [*cands[:3], with_nan(cands[3])]),  # a NaN a file can hold
+        (refs, [*cands[:3], with_empty_top(cands[3])]),
+        # Nothing to compare in a part, on every server alike.
+        ([no_positions(s) for s in refs], [no_positions(s) for s in cands]),
+        ([no_traffic(s) for s in refs], [no_traffic(s) for s in cands]),
+        # Fewer positions or top-k lists than tokens, on one server.
+        *((refs, [*cands[:3], cut(cands[3], p)]) for p in ("passages", "traffic")),
     ]
     for bad_refs, bad_cands in bad:
         with pytest.raises(ValueError):
@@ -223,6 +265,20 @@ def test_bucketed_kl_is_exact_when_k_covers_the_vocab_and_a_lower_bound_when_not
     np.testing.assert_allclose(
         drift.bucketed_kl(ids, lp_a, ids, lp_b), exact, rtol=1e-6
     )
+    # A logprob whose probability underflows to 0 in float64 still counts.
+    half = np.log([0.5, 0.5])
+    far = drift.bucketed_kl(np.arange(2), half, np.arange(2), np.array([0.0, -1000.0]))
+    assert far == pytest.approx(0.5 * (half[0] - 0.0) + 0.5 * (half[1] + 1000.0))
+    # A tiny listed probability whose share of b's floored rest underflows
+    # still gives a finite KL.
+    for tiny in (-730.0, -744.0):
+        kl = drift.bucketed_kl(
+            np.array([0, 1]),
+            np.array([0.0, tiny]),
+            np.array([0, 2]),
+            np.array([0.0, -30.0]),
+        )
+        assert kl == pytest.approx(0.0, abs=1e-12)
 
     # Peaked and flat distributions over 40 ids, near each other or not.
     p = rng.dirichlet(np.full(40, 0.1), size=3000)
@@ -242,7 +298,7 @@ def test_bucketed_kl_is_exact_when_k_covers_the_vocab_and_a_lower_bound_when_not
         np.take_along_axis(q, top_q, -1),
     )
     assert np.all(bucketed <= exact + 1e-9)
-    assert np.all(bucketed >= -1e-12)
+    assert np.all(bucketed >= 0)
 
 
 def test_bucketed_kl_of_identical_lists_is_exactly_zero():
@@ -315,7 +371,7 @@ def test_server_responses_become_arrays():
         "logprobs": {
             "top_logprobs": [
                 {"token_id:7": -0.1, "token_id:9": -2.5},
-                # The listed token besides the top-2, as the server adds it.
+                # More tokens listed than the top-k: the lowest is dropped.
                 {"token_id:5": -4.0, "token_id:3": -0.3, "token_id:7": -2.0},
             ]
         },
@@ -335,10 +391,12 @@ def test_server_responses_become_arrays():
     assert arrays["ids"][0, 1].tolist() == [3, 7]
     assert arrays["lp"][0, 2].tolist() == [-math.inf, -math.inf]
 
-    # One logprob list for two tokens, and fewer logprobs than the top-k.
+    # One logprob list for two tokens, fewer logprobs than the top-k, and
+    # values whose probabilities sum to more than 1.
     for top_logprobs, token_ids in (
         ([{"token_id:1": 0.0, "token_id:2": -1.0}], [1, 2]),
         ([{"token_id:1": 0.0}], [1]),
+        ([{"token_id:1": -0.1, "token_id:2": -0.2}], [1]),
     ):
         logprobs = {"top_logprobs": top_logprobs}
         bad = {"token_ids": token_ids, "text": "", "logprobs": logprobs}

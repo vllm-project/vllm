@@ -14,6 +14,13 @@ then compares the recordings of several freshly started servers of each build,
 with a permutation test over the servers. `record --generation` adds greedy
 decode and batched traffic to the recordings for it.
 
+`compare` and `compare-restarts` read files written by `record` (with
+`--append`); files edited by hand are out of scope. A function's Raises
+section, where it has one, lists only the errors the function checks for
+itself. A malformed file or server response can also raise others, such as
+KeyError, IndexError, TypeError or OverflowError; the command line reports
+these as exit 2.
+
 Usage (from the repository root):
     vllm serve <model> --port 8000 --enforce-eager   # reference build
     python -m tests.evals.logprob_drift.logprob_drift_eval record \
@@ -68,10 +75,10 @@ DECODE_TOKENS = 128
 NUM_QUESTIONS = 250
 NUM_SHOTS = 5
 TRAFFIC_TOKENS = 256
-# Stop strings of the traffic, as in the gsm8k eval.
+# Stop strings of the traffic.
 TRAFFIC_STOP = ["Question", "Assistant:", "<|separator|>"]
 # `compare-restarts`: reference and candidate servers after which a stage
-# decides (see "Server restarts" in the README).
+# decides (see "Comparing over restarts" in the README).
 STAGES = ((2, 1), (4, 2), (5, 4))
 # How often `compare-restarts` may read a candidate the same as the reference
 # as changed. A chosen risk, as NOISY_BAR_FALSE_ALARM_ONE_IN is.
@@ -180,9 +187,8 @@ def score_passages(
     """Teacher-forced scores of each passage, one request at a time.
 
     Raises:
-        ValueError: if the server answers with an error or a response the
-            eval cannot use.
-        requests.RequestException: if a request fails.
+        ValueError: if the server answers with an error, or with no
+            `prompt_token_ids` or `prompt_logprobs`.
 
     """
     scored = []
@@ -217,8 +223,8 @@ def score_passages(
 
 
 def traffic_prompts() -> list[str]:
-    """Few-shot GSM8K prompts as the gsm8k eval builds them, so that they share
-    a prefix for the prefix cache to reuse."""
+    """Few-shot GSM8K prompts that share a prefix for the prefix cache to
+    reuse. The format is this eval's own; a recording stores their SHA-256."""
     train, test = load_gsm8k_data()
     shots = "".join(
         f"Question: {q['question']}\nAnswer: {q['answer']}\n\n"
@@ -241,7 +247,7 @@ def parse_generation(choice: dict, top_k: int) -> dict:
     Raises:
         ValueError: if the server returned no token ids or logprobs, or a
             different number of each. Also if a position has fewer than
-            `top_k` logprobs, or values that are not logprobs.
+            `top_k` logprobs or values that are not logprobs.
 
     """
     token_ids = choice.get("token_ids")
@@ -266,6 +272,11 @@ def parse_generation(choice: dict, top_k: int) -> dict:
                 f"generated position {pos}: a logprob is not finite or above "
                 f"{MAX_LOGPROB}"
             )
+        if sum(math.exp(lp) for lp in row.values()) > 1.0 + MAX_LOGPROB:
+            raise ValueError(
+                f"generated position {pos}: the returned values sum to more "
+                "than probability 1, so they are not logprobs"
+            )
         if len(row) < top_k:
             raise ValueError(
                 f"generated position {pos}: {len(row)} logprobs returned for "
@@ -285,13 +296,12 @@ async def _complete_all(
 
     Raises:
         ValueError: if the server answers a request with an error.
-        aiohttp.ClientError: if a request fails.
 
     """
     order = list(range(len(bodies)))
     random.Random(seed).shuffle(order)
-    # Each request has its own connection: the server closes idle ones, and a
-    # request sent on one as it closes is lost.
+    # Each request has its own connection, so that none is sent on a kept-alive
+    # one the server may be closing.
     connector = aiohttp.TCPConnector(limit=0, force_close=True)
     async with aiohttp.ClientSession(
         timeout=aiohttp.ClientTimeout(total=timeout), connector=connector
@@ -313,6 +323,7 @@ def generate(
     base_url: str,
     model: str,
     scored: list[dict],
+    prompts: list[str],
     top_k: int,
     seed: int,
     timeout: float,
@@ -321,15 +332,12 @@ def generate(
 
     Decode continues the first half of each scored passage's tokens for
     DECODE_TOKENS tokens. It sends one request at a time, so that decode
-    kernels run without batching. Traffic sends `traffic_prompts`, all at
-    once, in an order shuffled by `seed`. These are more requests than fit in
-    one batch. They run prefix caching, chunked prefill mixed with decode,
-    CUDA-graph padding and KV block reuse, which prompt logprobs do not reach.
+    kernels run without batching. Traffic sends `prompts` all at once, in an
+    order shuffled by `seed`, so that they are batched together. Prompt
+    logprobs, scored one at a time, are not batched.
 
     Raises:
-        ValueError: if the server answers with an error or an output the eval
-            cannot use.
-        requests.RequestException, aiohttp.ClientError: if a request fails.
+        ValueError: if the server answers a decode request with an error.
 
     """
     fields = {
@@ -354,7 +362,7 @@ def generate(
         decode.append(parse_generation(response.json()["choices"][0], top_k))
     bodies = [
         fields | {"prompt": p, "max_tokens": TRAFFIC_TOKENS, "stop": TRAFFIC_STOP}
-        for p in traffic_prompts()
+        for p in prompts
     ]
     choices = asyncio.run(_complete_all(base_url, bodies, seed, timeout))
     return {
@@ -690,7 +698,7 @@ def append_recording(reference: dict, new: dict) -> dict:
     Raises:
         ValueError: if the new recording is not of the same model, vLLM
             version, server arguments, passages, top-k and generation
-            settings.
+            settings and traffic prompts.
 
     """
     ref, add = reference["metadata"], new["metadata"]
@@ -748,9 +756,8 @@ def record(
     seed of their order.
 
     Raises:
-        ValueError: if a count is out of range or the server's response is
-            not usable.
-        aiohttp.ClientError: if a traffic request fails.
+        ValueError: if `num_runs` is below 2, or `num_passages` or `top_k`
+            below 1.
 
     """
     if num_runs < 2:
@@ -784,13 +791,19 @@ def record(
     }
     if generation:
         seed = secrets.randbelow(2**31)
-        result |= generate(base_url, info["model"], first, top_k, seed, timeout)
+        prompts = traffic_prompts()
+        result |= generate(
+            base_url, info["model"], first, prompts, top_k, seed, timeout
+        )
         result["metadata"] |= {
             "generation": {
                 "decode_tokens": DECODE_TOKENS,
-                "num_questions": NUM_QUESTIONS,
+                "num_questions": len(prompts),
                 "num_shots": NUM_SHOTS,
                 "traffic_tokens": TRAFFIC_TOKENS,
+                "traffic_stop": TRAFFIC_STOP,
+                # The dataset could change; the settings above would not show it.
+                "traffic_sha256": passages_sha256(prompts),
             },
             "seed": seed,
         }
@@ -806,16 +819,14 @@ def compare(
     **gates: float,
 ) -> dict:
     """Score the reference's passages on the candidate server and gate the
-    drift. `gates` are the tolerances of `check_gates`.
+    drift. `reference` is the content of a file written by `record`.
+    `gates` are the tolerances of `check_gates`.
 
     Raises:
-        ValueError: if a tolerance is out of range, the server arguments,
-            model or dataset differ from the reference's, the reference's
-            rerun noise is not finite or has too few passes, or the server's
-            response is not usable.
+        ValueError: if a tolerance is out of range, or the server arguments,
+            model or dataset differ from the reference's.
         RestartNoiseError: if the reference's servers are not identical
             (checked before scoring).
-        KeyError: if the reference lacks a field the comparison needs.
 
     """
     gates = {
@@ -894,20 +905,27 @@ def compare(
 def bucketed_kl(
     ids_a: np.ndarray, lp_a: np.ndarray, ids_b: np.ndarray, lp_b: np.ndarray
 ) -> np.ndarray:
-    """KL(a || b) per top-k list on the last axis, a lower bound on the true KL.
+    """KL(a || b) per top-k list on the last axis, a lower bound on the true KL
+    except where a tail mass is below TAIL_FLOOR.
 
     Ids both lists hold count one by one. The rest of the vocab falls in two
     buckets: the ids only a lists, and the ids a doesn't list. Merging ids
     never raises KL. b's mass on the first bucket is unknown. Each of its ids
     has at most b's smallest listed probability, and the bound takes the mass
-    in that range that gives the least KL. Padding has id -1 and logprob -inf.
+    in that range that gives the least KL. Padding has id -1 and logprob -inf;
+    each list holds at least one listed id.
+    A tail mass below TAIL_FLOOR counts as TAIL_FLOOR. That can put a result
+    up to about TAIL_FLOOR above the true KL, or slightly below 0. A result
+    below 0 is read as 0, since the true KL is not negative.
     """
-    pa = np.exp(lp_a.astype(np.float64))
-    pb = np.exp(lp_b.astype(np.float64))
-    listed = pa != 0
+    lp_a, lp_b = lp_a.astype(np.float64), lp_b.astype(np.float64)
+    pa, pb = np.exp(lp_a), np.exp(lp_b)
+    # By logprob, not probability: exp underflows to 0 below about -745.
+    listed = lp_a > -np.inf
     match = (ids_a[..., :, None] == ids_b[..., None, :]) & listed[..., None]
     shared = match.any(axis=-1)
     pb_shared = (match * pb[..., None, :]).sum(axis=-1)
+    lpb_shared = np.where(match, lp_b[..., None, :], 0.0).sum(axis=-1)
     only_a = listed & ~shared
     a_only = np.where(only_a, pa, 0.0).sum(axis=-1)
     a_shared = np.where(shared, pa, 0.0).sum(axis=-1)
@@ -916,25 +934,44 @@ def bucketed_kl(
     b_off = np.maximum(1 - pb_shared.sum(axis=-1), TAIL_FLOOR)  # off shared ids
     # b's mass on the ids only a lists. The KL falls until that mass reaches
     # its share of b_off in proportion to a's. b can't give it more than this.
-    b_only_max = np.minimum(only_a.sum(axis=-1) * pb.min(axis=-1), 1 - pb.sum(axis=-1))
-    b_only = np.minimum(
-        b_off * a_only / np.maximum(a_only + a_rest, TAIL_FLOOR),
-        np.maximum(b_only_max, TAIL_FLOOR),
-    )
-    b_rest = np.maximum(b_off - b_only, TAIL_FLOOR)
+    b_min = np.where(lp_b > -np.inf, pb, np.inf).min(axis=-1)  # not padding
+    b_only_max = np.minimum(only_a.sum(axis=-1) * b_min, 1 - pb.sum(axis=-1))
     with np.errstate(divide="ignore", invalid="ignore"):
-        terms = np.where(shared, pa * (np.log(pa) - np.log(pb_shared)), 0.0)
-        only = np.where(a_only > 0, a_only * np.log(a_only / b_only), 0.0)
+        # In logs: b_off * a_only can underflow to 0 for a finite logprob.
+        log_b_only = np.minimum(
+            np.log(b_off)
+            + np.log(a_only)
+            - np.log(np.maximum(a_only + a_rest, TAIL_FLOOR)),
+            np.log(np.maximum(b_only_max, TAIL_FLOOR)),
+        )
+        b_rest = np.maximum(b_off - np.exp(log_b_only), TAIL_FLOOR)
+        terms = np.where(shared, pa * (lp_a - lpb_shared), 0.0)
+        only = np.where(a_only > 0, a_only * (np.log(a_only) - log_b_only), 0.0)
         rest = a_rest * np.log(a_rest / b_rest)
-    return terms.sum(axis=-1) + only + rest
+    return np.maximum(terms.sum(axis=-1) + only + rest, 0.0)
 
 
 def _top_arrays(tops: list[list], top_k: int) -> tuple[np.ndarray, np.ndarray]:
-    """Ids and logprobs of top-k lists, as arrays [lists, top_k]."""
+    """Ids and logprobs of top-k lists, as arrays `[lists, top_k]`.
+
+    Raises:
+        ValueError: if a list is shorter than `top_k`, or a logprob is not
+            finite or above `MAX_LOGPROB`.
+
+    """
     ids = np.full((len(tops), top_k), -1, np.int64)
     lp = np.full((len(tops), top_k), -np.inf)
     for i, top in enumerate(tops):
+        if len(top) < top_k:
+            raise ValueError(
+                f"a recorded top-k list has {len(top)} entries, fewer than the "
+                f"top-k {top_k}"
+            )
         for k, (tok, val) in enumerate(top[:top_k]):
+            if not (math.isfinite(val) and val <= MAX_LOGPROB):
+                raise ValueError(
+                    f"a recorded logprob is not finite or above {MAX_LOGPROB}"
+                )
             # As in compare_passages, a logprob above 0 (rounding) is read as 0.
             ids[i, k], lp[i, k] = tok, min(val, 0.0)
     return ids, lp
@@ -942,9 +979,21 @@ def _top_arrays(tops: list[list], top_k: int) -> tuple[np.ndarray, np.ndarray]:
 
 def server_arrays(server: dict, top_k: int) -> dict:
     """One server's recordings as arrays. Passages: per passage, top-k ids and
-    logprobs [positions, top_k]. Decode and traffic, when recorded: per output,
-    tokens padded with -1 [outputs, length], top-k ids and logprobs [outputs,
-    length, top_k], lengths and texts."""
+    logprobs `[positions, top_k]`. Decode and traffic, when recorded: per
+    output, tokens padded with -1 `[outputs, length]`, top-k ids and logprobs
+    `[outputs, length, top_k]`, lengths and texts.
+
+    Raises:
+        ValueError: unless a passage has one position per token after the
+            first and an output one top-k list per token.
+
+    """
+    for p in server["passages"]:
+        if len(p["positions"]) != len(p["token_ids"]) - 1:
+            raise ValueError(
+                f"a passage has {len(p['positions'])} positions for "
+                f"{len(p['token_ids'])} tokens"
+            )
     passages = [
         _top_arrays([pos["top"] for pos in p["positions"]], top_k)
         for p in server["passages"]
@@ -963,6 +1012,10 @@ def server_arrays(server: dict, top_k: int) -> dict:
         lp = np.full((len(outputs), length, top_k), -np.inf)
         for i, out in enumerate(outputs):
             n = len(out["token_ids"])
+            if len(out["top"]) != n:
+                raise ValueError(
+                    f"a {part} output has {len(out['top'])} top-k lists for {n} tokens"
+                )
             tokens[i, :n] = out["token_ids"]
             if n:
                 ids[i, :n], lp[i, :n] = _top_arrays(out["top"], top_k)
@@ -1012,8 +1065,8 @@ def split_score(matrix: np.ndarray, part: str, ref: tuple[int, ...]) -> float:
 
     Passage and decode restarts are often bit-identical, so their noise is
     pooled from both groups. Traffic noise comes from the reference group
-    alone: random KV-cache corruption makes a candidate's servers disagree with
-    each other, and pooling would count that as noise.
+    alone. Random KV-cache corruption can make a candidate's servers disagree
+    with each other, and pooling would count that as noise.
     """
     cand = tuple(i for i in range(len(matrix)) if i not in ref)
     groups = (ref, cand) if part != "traffic" else (ref,)
@@ -1068,17 +1121,18 @@ def decide(matrices: dict[str, np.ndarray], n: int) -> dict:
 
 
 def all_servers(recording: dict) -> list[dict]:
-    """Each server of a `record` file, the first server first: its metadata
-    and its recordings."""
+    """Each server of a `record` file, the first server first, with its own
+    `metadata`, `rerun_noise` and `passages` (and `decode` and `traffic`
+    from `--generation`)."""
     first = {k: v for k, v in recording.items() if k != "other_servers"}
     return [first, *recording.get("other_servers", [])]
 
 
 def check_restart_sides(refs: list[dict], cands: list[dict]) -> None:
     """Raise ValueError unless the servers of the two sides can be compared."""
-    # Take as many candidate servers as reference servers, all bit-identical
-    # within their build. A change then scores infinite for the reversed
-    # split too, and no split is alone on top.
+    # Were there as many candidate servers as reference servers, all
+    # bit-identical within their build, a change would score infinite for the
+    # reversed split too. No split would then be alone on top.
     most = STAGES[-1][0]
     if not 1 <= len(cands) < len(refs) <= most:
         raise ValueError(
@@ -1113,6 +1167,25 @@ def check_restart_sides(refs: list[dict], cands: list[dict]) -> None:
                 "the passages tokenize differently: compare the same model and "
                 "tokenizer"
             )
+        passages = server["passages"]
+        if not passages or not all(p["positions"] for p in passages):
+            raise ValueError(
+                "a server has no passages or a passage with no positions; record "
+                "it again"
+            )
+        generation = meta.get("generation")
+        decode, traffic = server.get("decode", []), server.get("traffic", [])
+        if generation and (
+            len(decode) != len(passages)
+            or len(traffic) != generation["num_questions"]
+            or not traffic
+        ):
+            raise ValueError(
+                f"a server has {len(decode)} decode outputs for "
+                f"{len(server['passages'])} passages and {len(traffic)} traffic "
+                f"outputs for {generation['num_questions']} questions; record "
+                "it again"
+            )
     seeds = [s["metadata"]["seed"] for s in refs + cands if "seed" in s["metadata"]]
     if len(set(seeds)) < len(seeds):
         raise ValueError("two servers share a seed: the same recording was given twice")
@@ -1131,7 +1204,7 @@ def where(kls: np.ndarray, part: str, n: int, ref: dict, cand: dict) -> list[str
     unit = "passages" if part == "passages" else "outputs"
     head = (
         f"Where: {part}, {int((across > within).sum())} of {len(across)} {unit} "
-        "differ more across builds than between restarts; most, "
+        "differ more across builds than between the reference's restarts; most, "
         f"{unit[:-1]} {item}"
     )
     if part == "passages":
@@ -1162,14 +1235,10 @@ def compare_restarts(reference: dict, candidate: dict) -> dict:
     """Whether the candidate build differs from the reference build by more
     than freshly started servers of the reference differ from each other.
 
-    Both are `record` files of freshly started servers, one recording per
-    server. Each part (passages, and decode and traffic when recorded) gives
-    a matrix of KLs between the servers, and `decide` makes the verdict.
-
-    Raises:
-        ValueError: if the servers cannot be compared (`check_restart_sides`).
-        KeyError: if a file lacks a field the comparison needs.
-
+    Both are the contents of files written by `record` (with `--append`)
+    on freshly started servers, one recording per server. Each part
+    (passages, and decode and traffic when recorded) gives a matrix of KLs
+    between the servers, and `decide` makes the verdict.
     """
     refs, cands = all_servers(reference), all_servers(candidate)
     check_restart_sides(refs, cands)
@@ -1220,7 +1289,9 @@ def render_restarts(result: dict) -> str:
     elif result["verdict"] == "changed":
         verdict = f"Verdict: CHANGED, {got} is above the {needed} needed; {odds}"
     else:
-        refs, cands = next((s for s in STAGES if s[1] > m), STAGES[-1])
+        refs, cands = next(
+            (s for s in STAGES if s[1] > m or (s[1] == m and s[0] > n)), STAGES[-1]
+        )
         verdict = (
             f"Undecided: the builds differ, {got} against the {needed} needed, "
             f"but {odds}. The next stage takes {max(n, refs)} reference and "
@@ -1241,10 +1312,12 @@ def render_restarts(result: dict) -> str:
     return "\n".join([line, noise, verdict, *located])
 
 
-def jsonable(x):
+def jsonable(x: object) -> object:
     """The value with infinite floats as strings, which JSON lacks."""
     if isinstance(x, dict):
         return {k: jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [jsonable(v) for v in x]
     return str(x) if isinstance(x, float) and not math.isfinite(x) else x
 
 
@@ -1257,7 +1330,15 @@ def compare_restarts_main(args: argparse.Namespace) -> int:
         with open(args.candidate) as f:
             candidate = json.load(f)
         result = compare_restarts(reference, candidate)
-    except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError) as e:
+    except (
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+        OverflowError,
+        OSError,
+    ) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 2
     print(render_restarts(result))
@@ -1452,6 +1533,7 @@ def main() -> int:
         IndexError,
         TypeError,
         AttributeError,
+        OverflowError,
         OSError,
         requests.RequestException,
         aiohttp.ClientError,
