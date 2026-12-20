@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from vllm import PoolingParams
 from vllm.entrypoints.pooling import factories
 from vllm.entrypoints.pooling.factories import init_pooling_io_processors
+from vllm.entrypoints.pooling.offline import PoolingOfflineMixin
 from vllm.entrypoints.pooling.pooling.io_processor import (
     PluginWithIOProcessorPlugins,
     UnsupportedCombinedTaskIOProcessor,
@@ -58,7 +59,6 @@ def test_combined_task_without_plugin_uses_rejection_processor():
 
 def test_combined_task_with_plugin_uses_plugin_processor(monkeypatch):
     vllm_config, renderer, chat_template_config = _bge_m3_config("bge_m3_sparse_plugin")
-    monkeypatch.setattr(factories, "has_io_processor", lambda *_: True)
     monkeypatch.setattr(
         "vllm.entrypoints.pooling.pooling.io_processor.get_io_processor",
         lambda *_: MagicMock(),
@@ -80,7 +80,6 @@ def test_combined_task_plain_pooling_request_has_actionable_error(monkeypatch):
     from vllm.entrypoints.pooling.pooling.serving import ServingPooling
 
     vllm_config, renderer, chat_template_config = _bge_m3_config("bge_m3_sparse_plugin")
-    monkeypatch.setattr(factories, "has_io_processor", lambda *_: True)
     monkeypatch.setattr(
         "vllm.entrypoints.pooling.pooling.io_processor.get_io_processor",
         lambda *_: MagicMock(),
@@ -101,6 +100,41 @@ def test_combined_task_plain_pooling_request_has_actionable_error(monkeypatch):
     io_processor = serving.get_io_processor(request)
     with pytest.raises(ValueError, match="plugin request with a 'data' field"):
         io_processor.create_pooling_params(request)
+
+
+@pytest.mark.parametrize("entrypoint", ["offline", "server"])
+def test_pooling_startup_ignores_model_plugin_selection(monkeypatch, entrypoint):
+    from vllm.entrypoints.pooling.pooling.serving import ServingPooling
+
+    config, renderer, chat_template_config = _bge_m3_config()
+    model_config = config.model_config
+    model_config.hf_config.to_dict.return_value = {"io_processor_plugin": "my_plugin"}
+    model_config.trust_remote_code = True
+    engine = MagicMock(renderer=renderer, vllm_config=config)
+    discover = MagicMock()
+    monkeypatch.setattr("vllm.plugins.io_processors.load_plugins_by_group", discover)
+
+    if entrypoint == "offline":
+        llm = MagicMock(
+            model_config=model_config,
+            llm_engine=engine,
+            renderer=renderer,
+            supported_tasks=("embed", "embed&token_classify"),
+        )
+        PoolingOfflineMixin.__init__(llm)
+        processors = llm.pooling_io_processors
+    else:
+        serving = ServingPooling(
+            engine,
+            MagicMock(model_config=model_config),
+            supported_tasks=("embed", "embed&token_classify"),
+            request_logger=None,
+            chat_template_config=chat_template_config,
+        )
+        processors = serving.io_processors
+
+    assert processors.keys() == {"embed&token_classify"}
+    discover.assert_not_called()
 
 
 @pytest.mark.parametrize("task", ["embed", "token_embed"])

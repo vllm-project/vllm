@@ -66,11 +66,7 @@ def init_pooling_io_processors(
 
         processors[pooling_task] = UnsupportedCombinedTaskIOProcessor
 
-    has_plugin = has_io_processor(
-        vllm_config,
-        model_config.io_processor_plugin,
-    )
-    if has_plugin:
+    if has_io_processor(vllm_config):
         from .pooling.io_processor import PluginWithIOProcessorPlugins
 
         processors["plugin"] = PluginWithIOProcessorPlugins

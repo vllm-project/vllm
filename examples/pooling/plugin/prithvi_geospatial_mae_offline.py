@@ -49,6 +49,7 @@ class PrithviMAE:
             dtype="float16",
             enforce_eager=True,
             model_impl="terratorch",
+            trust_remote_code=True,
             enable_mm_embeds=True,
         )
 

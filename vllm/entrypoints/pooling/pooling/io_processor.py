@@ -48,11 +48,7 @@ class PluginWithIOProcessorPlugins(PoolingIOProcessor):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
-        io_processor = get_io_processor(
-            self.vllm_config,
-            self.renderer,
-            self.model_config.io_processor_plugin,
-        )
+        io_processor = get_io_processor(self.vllm_config, self.renderer)
 
         assert io_processor is not None
         self.io_processor = io_processor

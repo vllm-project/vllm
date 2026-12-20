@@ -47,6 +47,7 @@ def server(model_name, plugin):
         "pooling",
         "--enforce-eager",
         "--skip-tokenizer-init",
+        "--trust-remote-code",
         # Limit the maximum number of parallel requests
         # to avoid the model going OOM in CI.
         "--max-num-seqs",
@@ -132,6 +133,7 @@ def test_prithvi_mae_plugin_offline(
         model_name,
         runner="pooling",
         skip_tokenizer_init=True,
+        trust_remote_code=True,
         enable_mm_embeds=True,
         enforce_eager=True,
         # Limit the maximum number of parallel requests

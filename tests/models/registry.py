@@ -702,6 +702,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "Siglip2Model": _HfExamplesInfo("google/siglip2-base-patch16-naflex"),
     "Terratorch": _HfExamplesInfo(
         "ibm-nasa-geospatial/Prithvi-EO-2.0-300M-TL-Sen1Floods11",
+        trust_remote_code=True,
         dtype="float16",
         enforce_eager=True,
         require_embed_inputs=True,

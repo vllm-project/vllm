@@ -2,19 +2,62 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import importlib.util
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from transformers import PreTrainedConfig
 
 from tests.conftest import VllmRunner
 from tests.utils import create_new_process_for_each_test
 
-pytestmark = pytest.mark.skipif(
+requires_terratorch = pytest.mark.skipif(
     importlib.util.find_spec("terratorch") is None,
     reason="terratorch unavailable while PyPI has `lightning` quarantined; see #41376",
 )
 
 
+@pytest.mark.skip_global_cleanup
+@create_new_process_for_each_test()
+@pytest.mark.parametrize("entrypoint", ["model", "runner"])
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_model_factory_requires_trust(trust_remote_code, entrypoint):
+    backend = Mock()
+    with patch.dict(sys.modules, {"terratorch.vllm": backend}):
+        sys.modules.pop("vllm.model_executor.models.terratorch", None)
+        from vllm.model_executor.models.terratorch import (
+            Terratorch,
+            load_inference_runner,
+        )
+
+        pretrained_cfg = {"model": {"init_args": {"num_classes": 2}}}
+        hf_config = PreTrainedConfig(pretrained_cfg=pretrained_cfg)
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                trust_remote_code=trust_remote_code, hf_config=hf_config
+            )
+        )
+        backend.InferenceRunner.return_value.model = torch.nn.Identity()
+
+        def load_runner():
+            if entrypoint == "runner":
+                return load_inference_runner(config.model_config)
+            model = Terratorch(config)  # ty: ignore[abstract-class-instantiation]
+            assert model.model is backend.InferenceRunner.return_value.model
+            return model.inference_runner
+
+        if trust_remote_code:
+            assert load_runner() is backend.InferenceRunner.return_value
+            backend.InferenceRunner.assert_called_once_with(pretrained_cfg)
+        else:
+            with pytest.raises(ValueError, match="trust_remote_code=True"):
+                load_runner()
+            backend.InferenceRunner.assert_not_called()
+
+
+@requires_terratorch
 @create_new_process_for_each_test()  # Hangs otherwise
 @pytest.mark.parametrize(
     "model",
@@ -45,6 +88,7 @@ def test_inference(
         dtype="half",
         enforce_eager=True,
         skip_tokenizer_init=True,
+        trust_remote_code=True,
         enable_mm_embeds=True,
         # Limit the maximum number of sequences to avoid the
         # test going OOM during the warmup run
