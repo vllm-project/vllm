@@ -38,6 +38,15 @@ class PluginWithoutIOProcessorPlugins(PoolingIOProcessor):
     # use plugin tasks in the pooler but do not use IO Processor plugins.
     name = "plugin"
 
+    def get_request_factory_offline(
+        self, ctx: AnyOfflineInputsContext
+    ) -> tuple[RequestFactory, int]:
+        if isinstance(ctx, OfflinePluginInputsContext):
+            raise ValueError(
+                "Set io_processor_plugin on LLM to use prompts with a 'data' field."
+            )
+        return super().get_request_factory_offline(ctx)
+
 
 class PluginWithIOProcessorPlugins(PoolingIOProcessor):
     """IO Processor plugins are a feature that allows pre- and post-processing

@@ -26,7 +26,10 @@ def server():
         DTYPE,
     ]
 
-    with RemoteOpenAIServer(MODEL_NAME, args) as remote_server:
+    # Model metadata alone must not enable the plugin task.
+    with RemoteOpenAIServer(
+        MODEL_NAME, args, override_hf_configs={"io_processor_plugin": "missing_plugin"}
+    ) as remote_server:
         yield remote_server
 
 

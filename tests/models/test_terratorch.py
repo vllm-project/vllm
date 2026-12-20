@@ -3,15 +3,15 @@
 
 import importlib.util
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 import torch
-from transformers import PreTrainedConfig
+from transformers import BertConfig
 
 from tests.conftest import VllmRunner
 from tests.utils import create_new_process_for_each_test
+from vllm.config import ModelConfig, VllmConfig
 
 requires_terratorch = pytest.mark.skipif(
     importlib.util.find_spec("terratorch") is None,
@@ -23,26 +23,29 @@ requires_terratorch = pytest.mark.skipif(
 @create_new_process_for_each_test()
 @pytest.mark.parametrize("entrypoint", ["model", "runner"])
 @pytest.mark.parametrize("trust_remote_code", [False, True])
-def test_model_factory_requires_trust(trust_remote_code, entrypoint):
+def test_model_factory_requires_trust(tmp_path, trust_remote_code, entrypoint):
+    pretrained_cfg = {"model": {"init_args": {"num_classes": 2}}}
+    BertConfig(
+        architectures=["BertModel"], pretrained_cfg=pretrained_cfg
+    ).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            trust_remote_code=trust_remote_code,
+        )
+    )
     backend = Mock()
     with patch.dict(sys.modules, {"terratorch.vllm": backend}):
         sys.modules.pop("vllm.model_executor.models.terratorch", None)
-        from vllm.model_executor.models.terratorch import (
-            Terratorch,
-            load_inference_runner,
-        )
+        from vllm.model_executor.models.terratorch import Terratorch
 
-        pretrained_cfg = {"model": {"init_args": {"num_classes": 2}}}
-        hf_config = PreTrainedConfig(pretrained_cfg=pretrained_cfg)
-        config = SimpleNamespace(
-            model_config=SimpleNamespace(
-                trust_remote_code=trust_remote_code, hf_config=hf_config
-            )
-        )
         backend.InferenceRunner.return_value.model = torch.nn.Identity()
 
         def load_runner():
             if entrypoint == "runner":
+                from vllm.model_executor.models.terratorch import load_inference_runner
+
                 return load_inference_runner(config.model_config)
             model = Terratorch(config)  # ty: ignore[abstract-class-instantiation]
             assert model.model is backend.InferenceRunner.return_value.model

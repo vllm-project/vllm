@@ -38,6 +38,7 @@ def test_single_content(model_name: str):
         "32",
         "--model-impl",
         "terratorch",
+        "--trust-remote-code",
         "--skip-tokenizer-init",
         "--enable-mm-embeds",
     ]

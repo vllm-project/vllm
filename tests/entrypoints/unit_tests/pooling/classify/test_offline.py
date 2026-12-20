@@ -21,6 +21,8 @@ num_labels = 2
 def llm(vllm_runner):
     with vllm_runner(
         MODEL_NAME,
+        # Model metadata alone must not enable the plugin task.
+        hf_overrides={"io_processor_plugin": "missing_plugin"},
         max_model_len=None,
         max_num_batched_tokens=32768,
         tensor_parallel_size=1,
