@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1306,7 +1307,9 @@ def test_scheduler_ships_kv_checksums_with_finished_blocks():
 async def test_record_send_reqs_attaches_kv_checksums():
     """The producer worker keeps a finished request's KV checksums with the
     blocks it sends."""
-    worker = SimpleNamespace(reqs_need_send={}, _kv_lease_duration=None)
+    worker = SimpleNamespace(
+        reqs_need_send={}, _kv_lease_duration=None, _freed_transfer_ids=OrderedDict()
+    )
     meta = MooncakeConnectorMetadata()
     meta.reqs_to_send = {"p-req": ("xfer", [])}
     await MooncakeConnectorWorker.record_send_reqs(worker, meta)
@@ -1664,6 +1667,7 @@ async def test_prefill_early_abort_cleanup_is_idempotent():
     worker.async_zmq_ctx = MagicMock()
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
+    worker._freed_transfer_ids = OrderedDict()
 
     def pending(transfer_id: str) -> SendBlockMeta:
         return SendBlockMeta(
@@ -2759,6 +2763,92 @@ async def test_pull_after_expiry_fails_without_waiting(with_live_req):
 
         producer.sender_loop = sender_loop
         producer.shutdown()
+
+
+@contextlib.contextmanager
+def _sending_producer():
+    """A producer whose sender coroutines run on the test's event loop."""
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
+        producer = MooncakeConnector(
+            vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+        ).connector_worker
+        assert producer is not None
+        producer.kv_caches_base_addr = [0x1000]
+        producer.block_len_per_layer = [256]
+        producer.kv_block_len_per_layer = [256]
+        producer.registered_layer_names = ["model.layers.0.self_attn"]
+        producer.registered_layer_indices = [0]
+        sender_loop = producer.sender_loop
+        producer.sender_loop = asyncio.get_running_loop()
+        try:
+            yield producer
+        finally:
+            producer.sender_loop = sender_loop
+            producer.shutdown()
+
+
+def _pull(producer, req_blocks):
+    """Run one pull through send_kv_to_decode and return P's responses."""
+    metadata = _xfer_meta(
+        [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+        req_blocks,
+    )
+    sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+
+    async def run():
+        with patch.object(producer, "_send_blocks", return_value=None):
+            await producer.send_kv_to_decode(b"consumer", sock, metadata)
+        return [
+            producer._xfer_resp_decoder.decode(c.args[0][1])
+            for c in sock.send_multipart.call_args_list
+        ]
+
+    return run()
+
+
+@pytest.mark.asyncio
+async def test_pull_after_abort_fails_without_waiting():
+    """A pull for a request P already aborted must not wait for it."""
+    with _sending_producer() as producer:
+        scheduled = MooncakeConnectorMetadata()
+        scheduled.reqs_to_send = {"p-req": ("xfer", [])}
+        await producer.record_send_reqs(scheduled)
+        aborted = MooncakeConnectorMetadata()
+        aborted.reqs_not_processed = {"xfer"}
+        await producer.record_send_reqs(aborted)
+
+        (response,) = await asyncio.wait_for(
+            _pull(producer, {"d-req": ("xfer", [[100]])}), timeout=5
+        )
+        assert response.err_reqs == ["d-req"]
+        assert "xfer" not in producer.reqs_need_send
+
+
+@pytest.mark.asyncio
+async def test_empty_pull_for_unknown_transfer_frees_blocks_at_once():
+    """D's release-only pull must not wait for a request P has not seen."""
+    with _sending_producer() as producer:
+        responses = await asyncio.wait_for(
+            _pull(producer, {"d-req": ("xfer", [[]])}), timeout=5
+        )
+        assert [r.err_reqs for r in responses] == [["d-req"]]
+        assert "xfer" not in producer.reqs_need_send
+
+        # P schedules the request later and frees its blocks once it finishes.
+        scheduled = MooncakeConnectorMetadata()
+        scheduled.reqs_to_send = {"p-req": ("xfer", [])}
+        await producer.record_send_reqs(scheduled)
+        # Another D rank's release-only pull still does not wait.
+        responses = await asyncio.wait_for(
+            _pull(producer, {"d-req": ("xfer", [[]])}), timeout=5
+        )
+        assert [r.err_reqs for r in responses] == [["d-req"]]
+        finished = MooncakeConnectorMetadata()
+        finished.reqs_to_send = {"p-req": ("xfer", [[1]])}
+        await producer.record_send_reqs(finished)
+        assert producer.get_finished()[0] == {"p-req"}
+        assert "xfer" not in producer.reqs_need_send
 
 
 # A P worker that takes one pull and never answers it.
@@ -4427,7 +4517,7 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker.pp_size = 1
     worker.use_mla = True
     worker.opaque_packed_storages = set()
-    worker._expired_transfer_ids = {}
+    worker._freed_transfer_ids = {}
     worker.finished_sending_reqs = set()
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.handshake_target_ranks.return_value = [0]
