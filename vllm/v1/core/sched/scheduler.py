@@ -947,7 +947,10 @@ class Scheduler(SchedulerInterface):
             evictions: list[tuple[str, int]] = []
             encoder_compute_cost = 0
             new_cache_hits: list[int] | None = None
-            if request.has_encoder_inputs:
+            if request.has_encoder_inputs and (
+                self.is_encoder_decoder
+                or request.num_computed_tokens < request.num_prompt_tokens
+            ):
                 new_cache_hits = []
                 (
                     encoder_inputs_to_schedule,

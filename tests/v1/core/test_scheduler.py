@@ -11154,6 +11154,31 @@ def test_cpu_encoder_input_updates_wait_for_completed_prefill(async_scheduling):
     assert scheduler.schedule().encoder_input_updates == {}
 
 
+def test_mm_final_prompt_chunk_and_decode():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        max_num_seqs=1,
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=64,
+        mm_positions=[[PlaceholderRange(offset=32, length=32)]],
+    )
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.scheduled_encoder_inputs == {}
+    _model_output(scheduler, first, [[]])
+    last = scheduler.schedule()
+    assert last.scheduled_encoder_inputs == {request.request_id: [0]}
+    _model_output(scheduler, last, [[1]])
+    decode = scheduler.schedule()
+    assert decode.num_scheduled_tokens == {request.request_id: 1}
+    assert decode.scheduled_encoder_inputs == {}
+    assert decode.encoder_input_updates == {request.request_id: {0: None}}
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
     """A real forced preemption reinstalls replay inputs and abort clears state."""
