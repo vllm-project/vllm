@@ -333,6 +333,7 @@ def test_deferring_marlin_experts(rows):
         swiglu_beta=None,
         activation_situ_beta=None,
         activation_situ_linear_beta=None,
+        activation_clamped_relu2_limit=None,
         qat_activation_key=None,
         use_deferred_moe_finalize=True,
         defer_moe_finalize_max_num_tokens=48,
