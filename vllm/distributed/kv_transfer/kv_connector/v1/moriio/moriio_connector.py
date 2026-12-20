@@ -35,6 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
+    KVLoadRange,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
@@ -137,7 +138,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
-    MLAAttentionSpec,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -340,7 +340,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         # READ transfers the recurrent-state slot whenever external tokens
         # remain. A full local hit transfers nothing, because the scheduler then
         # reconciles to the boundary every group agrees on.
-        return self.mode == MoRIIOMode.READ and self._transfers_mamba_state
+        if self.mode == MoRIIOMode.READ:
+            return self._transfers_mamba_state
+        sched = self.connector_scheduler
+        return sched is not None and sched.write_completes_divergent_hits
 
     @property
     def supports_transfer_polling(self) -> bool:
@@ -438,6 +441,36 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.update_state_after_alloc(
             request, blocks, num_external_tokens, self.connector_worker
+        )
+
+    @property
+    def supports_load_range(self) -> bool:
+        # WRITE on D with one full-attention group: P skips the range's prefix.
+        sched = self.connector_scheduler
+        groups = self._kv_cache_config.kv_cache_groups
+        return (
+            sched is not None
+            and sched.mode == MoRIIOMode.WRITE
+            and not sched.is_producer
+            and len(groups) == 1
+            and issubclass(groups[0].manager_cls, FullAttentionManager)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
+    ) -> None:
+        assert self.connector_scheduler is not None
+        block_size = resolve_dcp_kv_block_size(
+            self._kv_cache_config.kv_cache_groups[0],
+            self._vllm_config.parallel_config.decode_context_parallel_size,
+        )
+        self.connector_scheduler.update_state_after_alloc(
+            request,
+            blocks,
+            load_range.num_tokens,
+            self.connector_worker,
+            min_skip_blocks=load_range.start_token // block_size,
+            max_blocks=cdiv(load_range.end_token, block_size),
         )
 
     def on_new_request(self, request: "Request") -> None:
@@ -774,20 +807,6 @@ class MoRIIOConnectorScheduler:
                     f"cache group manager(s): {sorted(set(unsupported))}. Pass "
                     "--disable-hybrid-kv-cache-manager to run without HMA."
                 )
-            # Sliding-window MLA slots are MLA latents — WRITE handles them.
-            if self.mode == MoRIIOMode.WRITE and any(
-                issubclass(g.manager_cls, SlidingWindowManager)
-                and not any(
-                    isinstance(spec, MLAAttentionSpec)
-                    for spec in g.kv_cache_specs.values()
-                )
-                for g in kv_cache_config.transfer_groups
-            ):
-                raise NotImplementedError(
-                    "MoRIIO WRITE mode does not support sliding-window "
-                    "cache groups. Use READ mode, or pass "
-                    "--disable-hybrid-kv-cache-manager."
-                )
 
         self.blocks_per_sw = [
             sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
@@ -932,6 +951,22 @@ class MoRIIOConnectorScheduler:
         # finished (e.g. aborted). A finished one keeps its transfer_id mapping
         # so the late write_done can still release its delayed-free blocks.
         self._write_recvs_in_flight: dict[ReqId, bool] = {}
+
+    @property
+    def write_completes_divergent_hits(self) -> bool:
+        """Whether D may keep a local hit that only full-attention groups
+        reach: P then writes every other group, so each prefix-cacheable group
+        must be transferred."""
+        return (
+            self.mode == MoRIIOMode.WRITE
+            and not self.is_producer
+            and (self._has_mamba or self._is_hma_required)
+            and all(
+                group.enable_kv_transfer
+                for group in self.kv_cache_config.kv_cache_groups
+                if group.prefix_cacheable
+            )
+        )
 
     def get_exchange_clipped_blocks(
         self,
@@ -1093,7 +1128,7 @@ class MoRIIOConnectorScheduler:
         block_notify_list: list,
         host=None,
         port=None,
-        num_skip_blocks: int = 0,
+        num_skip_blocks: int | list[int] = 0,
     ):
         path = make_zmq_path("tcp", host, port)
         if path not in self.paths:
@@ -1115,7 +1150,10 @@ class MoRIIOConnectorScheduler:
             "decode_rank": self._global_dp_rank,
             "type": "remote_blocks",
         }
-        if num_skip_blocks:
+        if isinstance(num_skip_blocks, list):
+            # An older P reads only the int key and writes every block.
+            data["num_skip_blocks_per_group"] = num_skip_blocks
+        elif num_skip_blocks:
             data["num_skip_blocks"] = num_skip_blocks
         serialized_data = msgpack.dumps(data)
         self.paths[path].send(serialized_data)
@@ -1191,6 +1229,8 @@ class MoRIIOConnectorScheduler:
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
         connector_worker: "MoRIIOConnectorWorker | None" = None,
+        min_skip_blocks: int = 0,
+        max_blocks: int | None = None,
     ):
         """Scheduler-side post-allocation hook (decode leg in WRITE mode).
 
@@ -1474,20 +1514,29 @@ class MoRIIOConnectorScheduler:
                             )
 
                     block_notify_list: list[int] | list[list[int]]
-                    num_skip_blocks = 0
+                    num_skip_blocks: int | list[int] = 0
                     if self._has_mamba or self._is_hma_required:
                         block_notify_list = list(
                             self._clamp_to_prompt_blocks(
                                 request, blocks.get_block_ids()
                             )
                         )
-                    else:
-                        block_notify_list = blocks.get_block_ids()[0]
-                        # The hashed leading blocks are the local prefix-cache
-                        # hit and already hold this KV; P writes the rest.
-                        num_skip_blocks = len(block_notify_list) - len(
-                            blocks.get_unhashed_block_ids_all_groups()[0]
+                        skips = self._local_hit_skip_blocks(
+                            request, blocks, block_notify_list
                         )
+                        if any(skips):
+                            num_skip_blocks = skips
+                    else:
+                        block_ids = blocks.get_block_ids()[0]
+                        # The hashed leading blocks are the local prefix-cache
+                        # hit and already hold this KV; P writes the rest, up
+                        # to the end of a range load.
+                        num_skip_blocks = max(
+                            len(block_ids)
+                            - len(blocks.get_unhashed_block_ids_all_groups()[0]),
+                            min_skip_blocks,
+                        )
+                        block_notify_list = block_ids[:max_blocks]
 
                     # Wide-EP multi-pod: a pod binds notify sockets only for
                     # its LOCAL ranks, so the port offset must use the per-pod
@@ -1528,9 +1577,57 @@ class MoRIIOConnectorScheduler:
 
             params["do_remote_prefill"] = False
 
+    def _local_hit_skip_blocks(
+        self,
+        req: "Request",
+        blocks: "KVCacheBlocks",
+        block_notify_list: list[list[int]],
+    ) -> list[int]:
+        """Per notified group, the leading blocks D's prefix cache holds: its
+        hashed blocks plus the null slots before a window's hit. P still writes
+        every Mamba state and ring buffer, and each group's last block."""
+        # 0: P writes the block, 1: null slot, 2: D's prefix-cache hit.
+        held = [
+            [1 if b.is_null else 0 if b.block_hash is None else 2 for b in group]
+            for group in blocks.blocks
+        ]
+        # Same group order and span start as _clamp_to_prompt_blocks: the
+        # skip counts from the first notified block of each group.
+        config = self.kv_cache_config
+        starts = [0] * len(block_notify_list)
+        if self._has_mamba:
+            groups = config.transfer_groups
+            held = list(config.select_transfer_block_ids(held))
+        else:
+            if len(held) != len(self.blocks_per_sw) and len(held) == len(
+                config.kv_cache_groups
+            ):
+                held = list(config.select_transfer_block_ids(held))
+            groups = config.transfer_groups
+            num_tokens = self._write_prompt_tokens(req)
+            starts = [
+                self._prompt_block_span(g, num_tokens)[0]
+                for g in range(len(block_notify_list))
+            ]
+        skips: list[int] = []
+        for group, flags, notified, start in zip(
+            groups, held, block_notify_list, starts, strict=True
+        ):
+            num_skip = 0
+            if issubclass(
+                group.manager_cls, (FullAttentionManager, SlidingWindowManager)
+            ):
+                flags = flags[start : start + max(len(notified) - 1, 0)]
+                num_skip = next((i for i, f in enumerate(flags) if not f), len(flags))
+                # Null slots alone are not a hit.
+                if 2 not in flags[:num_skip]:
+                    num_skip = 0
+            skips.append(num_skip)
+        return skips
+
     def _clamp_to_prompt_blocks(self, req: "Request", block_ids: BlockIds) -> BlockIds:
-        """Drop trailing speculative-lookahead blocks the consumer never
-        allocated, keeping each full-attention group's prompt blocks.
+        """Drop trailing speculative-lookahead blocks, keeping each attention
+        group's prompt blocks.
 
         Args:
             req: Request being saved.

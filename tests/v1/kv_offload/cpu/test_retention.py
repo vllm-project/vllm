@@ -8,10 +8,12 @@ import pytest
 
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
+    CompletedTransfer,
     LookupResult,
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StepEndContext,
     StoreTrigger,
     make_offload_key,
 )
@@ -713,6 +715,21 @@ def test_write_pending_in_flight_load_and_failed_store(
     assert _store(mgr, [_key(4)]) == [k1]
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_retain_covers_a_key_pending_when_offered(
+    clock: _FakeClock, policy: str
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    writer = _ctx(keys=[k1])
+    mgr.prepare_store([k1], writer, trigger=_TRIGGER)
+
+    _store(mgr, [k1], retain="L1")
+    mgr.complete_store([k1], writer, trigger=_TRIGGER)
+    _store(mgr, [k2])
+    assert _store(mgr, [k3]) == [k2]
+
+
 def test_retain_covers_reused_keys_and_max_leases(
     clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -894,6 +911,25 @@ def test_retained_above_resident_fails_the_stats_assertion() -> None:
         mgr.get_stats()
 
 
+def test_quarantine_store_clears_retained_and_excludes_from_stats() -> None:
+    mgr = CPUOffloadingManager(num_chunks=4)
+    k1 = _key(1)
+    _store(mgr, [k1], retain="L1", complete=False)
+    assert _retained(mgr) == 1
+
+    transfer = CompletedTransfer(
+        [k1], _ctx(), trigger=_TRIGGER, success=False, fatal=True
+    )
+    result = mgr.on_step_end(StepEndContext([transfer]))
+    assert result.stats is not None
+    gauges = result.stats.reduce()
+    assert _retained(mgr) == 0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
+    assert gauges[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0.0
+
+
 def _removed(mgr: CPUOffloadingManager) -> list[list[OffloadKey]]:
     return [list(event.keys) for event in mgr.take_events() if event.removed]
 
@@ -1002,6 +1038,36 @@ def test_request_invalidate_preserves_another_requests_store(
         assert mgr.complete_store([key], other, trigger=_TRIGGER) == []
     assert mgr.lookup(key, _ctx()) is LookupResult.HIT
     assert _hint_keys(mgr) == {("cpu.invalidate", "not_cached"): 1}
+
+
+def test_request_invalidate_survives_reset_cache() -> None:
+    mgr = CPUOffloadingManager(num_chunks=3)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+
+    # One request stores before reset; another has no stores (and no counted keys).
+    stored_before = _ctx(_act("cpu.invalidate", scope="request"), keys=[k1, k2])
+    idle_before = _ctx(_act("cpu.invalidate", scope="request"), keys=[k3])
+    mgr.on_new_request(stored_before)
+    mgr.on_new_request(idle_before)
+    out = mgr.prepare_store([k1], stored_before, trigger=_TRIGGER)
+    assert out is not None
+    mgr.complete_store(out.keys_to_store, stored_before, trigger=_TRIGGER)
+
+    mgr.reset_cache()
+    # A second reset must keep the state the first one rebuilt.
+    mgr.reset_cache()
+
+    # k1 restored by another request must not be invalidated by stored_before.
+    _store(mgr, [k1])
+    for req, key in ((stored_before, k2), (idle_before, k3)):
+        out = mgr.prepare_store([key], req, trigger=_TRIGGER)
+        assert out is not None and out.keys_to_store == [key]
+        mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+        mgr.on_request_finished(req)
+
+    assert mgr.lookup(k1, _ctx()) is LookupResult.HIT
+    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
+    assert mgr.lookup(k3, _ctx()) is LookupResult.MISS
 
 
 def test_only_a_request_scoped_invalidate_records_stored_keys(
