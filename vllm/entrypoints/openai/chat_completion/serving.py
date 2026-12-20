@@ -187,13 +187,6 @@ class OpenAIServingChat(GenerateBaseServing):
         self.supports_code_interpreter = False
         self.python_tool = None
 
-    def _effective_chat_template_kwargs(
-        self, request: ChatCompletionRequest
-    ) -> dict[str, Any]:
-        return self.renderer.resolve_chat_params(
-            request.build_chat_params()
-        ).chat_template_kwargs
-
     def _make_parser(
         self,
         request: ChatCompletionRequest,
@@ -310,7 +303,9 @@ class OpenAIServingChat(GenerateBaseServing):
         # Streaming response
         tokenizer = self.renderer.tokenizer
         assert tokenizer is not None
-        chat_template_kwargs = self._effective_chat_template_kwargs(request)
+        chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
+            request
+        )
         parser: Parser | None = None
         if self.parser_cls is not None:
             parser = self._make_parser(request, tokenizer, chat_template_kwargs)
@@ -1010,7 +1005,9 @@ class OpenAIServingChat(GenerateBaseServing):
             if i > 0 and parser is not None:
                 # Parsers are stateful: like streaming, use one per choice.
                 parser = self._make_parser(
-                    request, tokenizer, self._effective_chat_template_kwargs(request)
+                    request,
+                    tokenizer,
+                    self.online_renderer.effective_chat_template_kwargs(request),
                 )
             if parser is not None and final_res.prompt_token_ids is not None:
                 parser.set_prompt_token_ids(final_res.prompt_token_ids)

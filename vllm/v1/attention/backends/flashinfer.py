@@ -103,6 +103,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVQuantMode,
     MultiComponentSpec,
+    get_kv_quant_mode,
     is_quantized_kv_cache,
 )
 from vllm.v1.utils import CpuGpuBuffer
@@ -1389,7 +1390,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
     def _resolve_cache_dtype(self) -> str:
         cache_dtype = self.cache_config.cache_dtype
-        if cache_dtype != "auto":
+        # A group whose quant mode differs from `cache_dtype` (e.g. FP8
+        # sliding-window layers under `nvfp4_swa_fp8`) takes its layers' dtype.
+        if (
+            cache_dtype != "auto"
+            and get_kv_quant_mode(cache_dtype) == self.kv_cache_spec.kv_quant_mode
+        ):
             return cache_dtype
 
         layer_cache_dtype = get_kv_cache_dtype_from_layers(
@@ -2474,8 +2480,6 @@ class FlashInferImpl(AttentionImpl):
         self.kv_cache_dtype = "nvfp4" if self.is_kvcache_nvfp4 else kv_cache_dtype
         self.logits_soft_cap = logits_soft_cap
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(

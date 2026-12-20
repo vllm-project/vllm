@@ -128,6 +128,10 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
+            on, keyed by wire name (see
+            DataTransport.connect_compat_fields). A key absent from the dict
+            means the peer runs that field's absent_default.
         RETENTION_INTERVAL: Optional prefix cache retention interval in tokens.
             Missing or null means the peer may store any chunk.
     """
@@ -140,6 +144,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    TRANSPORT_COMPAT = "transport_compat"
     RETENTION_INTERVAL = "retention_interval_v1"
 
     @staticmethod
@@ -151,6 +156,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
+        if ConnectMsg.TRANSPORT_COMPAT in msg:
+            _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
         interval = msg.get(ConnectMsg.RETENTION_INTERVAL)
         if interval is not None and (type(interval) is not int or interval < 0):
             raise ValueError(f"invalid retention interval: {interval!r}")
@@ -232,8 +239,7 @@ class LookupMsg:
     Fields:
         KV_REQUEST_ID: Identifies this lookup transaction.
         KEYS: List of block keys (OffloadKey bytes) to probe.
-        ROUND_SEQ: Lookup round these probes belong to; pinned supply is
-            parked under it for that round's fetch.
+        ROUND_SEQ: Lookup round these probes belong to.
     """
 
     TYPE = "lookup"
