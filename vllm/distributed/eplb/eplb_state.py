@@ -855,9 +855,9 @@ class EplbState:
         if self.async_runner is not None:
             # Run _move_to_workspace if all ranks have finished transferring the
             # new weights to the intermediate buffer
-            was_in_progress = self.async_runner.cycle_running
+            was_in_progress = self.async_runner.layers_pending
             self.async_runner.poll()
-            if was_in_progress and not self.async_runner.cycle_running:
+            if was_in_progress and not self.async_runner.layers_pending:
                 # Start the next interval after the final commit, allowing
                 # the load window to fill under the new placement.
                 self.expert_rearrangement_step = 0
@@ -885,7 +885,7 @@ class EplbState:
         self._update_layer_should_record(log_stats=log_stats)
 
     def _async_rearrangement_in_progress(self) -> bool:
-        return self.async_runner is not None and self.async_runner.cycle_running
+        return self.async_runner is not None and self.async_runner.layers_pending
 
     def _warn_async_rearrangement_in_progress(self) -> None:
         """Warn with the EP ranks whose async worker is still transferring.

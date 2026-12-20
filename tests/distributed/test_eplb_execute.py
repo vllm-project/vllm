@@ -113,7 +113,7 @@ def test_async_eplb_worker_stops_before_model_teardown(
             async_runner is not None and async_runner._executor.thread.is_alive(),
             None if process is None else process._process.pid,
             # A cycle started: it is running or committed a layer.
-            async_runner is not None and (async_runner.cycle_running or committed),
+            async_runner is not None and (async_runner.layers_pending or committed),
         )
 
     Qwen3MoeConfig(

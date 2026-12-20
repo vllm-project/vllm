@@ -795,9 +795,9 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(async_eplb)
     assert state.expert_rearrangement_step == 0
 
     state.step()
-    assert not state.async_runner.cycle_running
+    assert not state.async_runner.layers_pending
     state.step()
-    assert state.async_runner.cycle_running
+    assert state.async_runner.layers_pending
     state.expert_rearrangement_step_interval = 1000
     finish_async_cycle(state)
 
@@ -821,7 +821,7 @@ def test_reset_drops_the_running_and_the_queued_job(
     reset_eplb_async_state(run.state)
     start_async_rearrangement(run.state)
     reset_eplb_async_state(run.state)
-    assert not run.state.async_runner.cycle_running
+    assert not run.state.async_runner.layers_pending
     rebuilt = dist.new_group([0], backend="gloo")
     monkeypatch.setattr(async_worker.get_eplb_group(), "cpu_group", rebuilt)
     all_reduce = MagicMock(wraps=dist.all_reduce)
@@ -974,7 +974,7 @@ def test_shutdown_stops_the_worker_and_reaps_the_policy_process(async_eplb, in_f
     assert process._process.poll() is not None
     assert state.async_runner is None
     assert state.policy_process is None
-    assert not runner.cycle_running
+    assert not runner.layers_pending
 
 
 def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
@@ -984,7 +984,7 @@ def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
     start_async_rearrangement(run.state)
 
     run.state.drain_async()
-    assert not run.state.async_runner.cycle_running
+    assert not run.state.async_runner.layers_pending
     assert run.transfers == [(0, 0)]
     assert run.applied == []
     assert_placements_match_applied(run)

@@ -182,7 +182,8 @@ class AsyncEplbRunner:
         self.apply_error: Exception | None = None
 
     @property
-    def cycle_running(self) -> bool:
+    def layers_pending(self) -> bool:
+        # Only the active state has layers to apply, and it never has none.
         return self._active is not None
 
     @property

@@ -301,5 +301,5 @@ def step_until(state, condition) -> None:
 
 def finish_async_cycle(state) -> None:
     """Step until the running async cycle has applied every layer."""
-    step_until(state, lambda: not state.async_runner.cycle_running)
+    step_until(state, lambda: not state.async_runner.layers_pending)
     run_forward(state)
