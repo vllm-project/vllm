@@ -286,12 +286,12 @@ def test_swa_decode_meta_of_replay_parts(decodes):
 
 
 def _topk_case(
-    g, max_rows
+    g, max_rows, min_rows=1
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, torch.Tensor]:
     """A decode batch of top-512 rows as the indexer writes them: valid local
     indices first and -1 after them, some rows shorter than 512, some rows
     with a -1 inside the valid entries, and padded tokens."""
-    n = int(torch.randint(1, max_rows + 1, (1,), generator=g))
+    n = int(torch.randint(min_rows, max_rows + 1, (1,), generator=g))
     num_reqs = int(torch.randint(1, n + 1, (1,), generator=g))
     block_size = (32, 64, 128)[int(torch.randint(0, 3, (1,), generator=g))]
     comp_len = int(torch.randint(1, 70000, (1,), generator=g))
@@ -343,6 +343,23 @@ def test_topk_pack_matches_vllm():
         if bad:
             failed.append((i, case[0].shape[0], bad))
     assert not failed, f"batches that differ (case, rows, outputs): {failed}"
+
+
+def test_topk_pack_warmup_covers_every_batch_size():
+    """Warmup compiles the variant of every batch size up to MAX_ROWS, so a
+    step shorter than the captured decode sizes compiles nothing."""
+    from vllm.models.deepseek_v41.amd.ops import topk_pack
+
+    kernel = topk_pack._topk_pack_kernel
+    kernel_cache = kernel.device_caches[torch.accelerator.current_device_index()][0]
+    kernel_cache.clear()
+    topk_pack.TOPK_PACK_KERNEL.warmup(topk=TOPK)
+    num_warmed = len(kernel_cache)
+    assert num_warmed == len(topk_pack.TOPK_PACK_KERNEL.get_warmup_keys(topk=TOPK))
+    g = torch.Generator().manual_seed(1234)
+    for rows in range(1, topk_pack.MAX_ROWS + 1):
+        topk_pack.launch(*_topk_case(g, rows, rows))
+    assert len(kernel_cache) == num_warmed
 
 
 @pytest.mark.parametrize("rows", [1024, 2048])

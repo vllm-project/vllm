@@ -221,7 +221,7 @@ steps:
     tests/kernels/models/amd/test_dsv41_gfx942_decode_meta.py
     tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py
     tests/kernels/models/amd/test_dsv41_mxfp8_input_fusion.py
-    -k "not test_topk_pack_matches_vllm"
+    -k "not test_topk_pack_matches_vllm and not test_topk_pack_warmup"
 
 - label: ':amd: (MI355) DeepSeek-V4-Pro Mono Decode Numerics'
   key: dsv4-mono-decode-numerics-amd

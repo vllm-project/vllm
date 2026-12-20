@@ -25,7 +25,10 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.mhc.triton import MHC_POST_COLLAPSE_RMS_NORM_KERNEL
+from vllm.model_executor.kernels.mhc.triton import (
+    MHC_POST_COLLAPSE_RMS_NORM_KERNEL,
+    MHC_PRE_MIX_KERNEL,
+)
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -33,6 +36,7 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mhc import (
+    HAS_AITER_MHC,
     HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM,
     MHCPostOp,
     MHCPreDelayedOp,
@@ -361,6 +365,13 @@ class DeepseekV4DecoderLayer(nn.Module):
         # attn_norm / ffn_norm into its collapse, so the separate norms are
         # skipped for the seams it takes.
         self.fuse_seam_norm = HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM
+        if HAS_AITER_MHC and not self.fuse_seam_norm:
+            # The unfused delayed seam recovers the pre gate in a Triton kernel.
+            MHC_PRE_MIX_KERNEL.register_warmup(
+                hc_mult=self.hc_mult,
+                hidden_size=self.hidden_size,
+                max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+            )
         # Mega-MHC runs those seams in one launch from packed copies of the fn
         # weights. Its scratch is per stream and must exist before capture,
         # which DBO's ubatch streams do not guarantee.

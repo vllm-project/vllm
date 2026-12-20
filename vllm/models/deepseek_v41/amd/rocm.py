@@ -788,6 +788,10 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         # same thing. The source owns one cache per compress ratio, refreshed
         # when it runs; consumers below it read through.
         self._topk_ragged_cache: dict[int, _TopkRagged] = {}
+        if self.topk_indices_buffer is not None and _gfx942_monokernel():
+            from vllm.models.deepseek_v41.amd.ops.topk_pack import TOPK_PACK_KERNEL
+
+            TOPK_PACK_KERNEL.register_warmup(topk=self.topk_indices_buffer.shape[1])
         self._prefill_topk_ragged_cache: dict[
             str, tuple[torch.Tensor, torch.Tensor]
         ] = {}

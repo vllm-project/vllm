@@ -48,6 +48,9 @@ from vllm.model_executor.warmup.replayssm_warmup import (
     replayssm_autotune_warmup,
     replayssm_lifecycle_warmup,
 )
+from vllm.model_executor.warmup.rocm_aiter_mxfp4_w4a16_moe_warmup import (
+    rocm_aiter_mxfp4_w4a16_moe_warmup,
+)
 from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
     rocm_mxfp4_indexer_warmup,
 )
@@ -346,6 +349,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         qwen4_exp_qsa_triton_warmup(worker)
         if current_platform.is_rocm():
             rocm_mxfp4_indexer_warmup(worker)
+            rocm_aiter_mxfp4_w4a16_moe_warmup(
+                worker.get_model(), worker.scheduler_config.max_num_batched_tokens
+            )
 
     if enable_jit_warmup and current_platform.is_device_capability_family(100):
         _warmup_bf16x3_router_gemm(
