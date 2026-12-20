@@ -744,16 +744,22 @@ class OpenAIServingChat(GenerateBaseServing):
                     # wasn't ready to send a token, then
                     #   get the next token without streaming a chunk
                     hide_stream_metadata = processor.hide_metadata
+                    activation_scores = (
+                        None
+                        if hide_stream_metadata or output.activation_scores is None
+                        else output.activation_scores.tolist()
+                    )
                     if hide_stream_metadata:
                         logprobs = None
 
                     if delta_message is None:
-                        # NOTE: If return_token_ids or logprobs are enabled, we
-                        # still need to send a chunk even if delta_message is None
-                        # to ensure all tokens are included in the response
+                        # The parser may hold this token's text back, yet its
+                        # token ids, logprobs or score rows belong to this step,
+                        # so they still go out in a chunk with an empty delta.
                         if (
                             output.finish_reason is None
                             and logprobs is None
+                            and activation_scores is None
                             and (not request.return_token_ids or hide_stream_metadata)
                         ):
                             continue
@@ -801,6 +807,7 @@ class OpenAIServingChat(GenerateBaseServing):
                             token_ids=(
                                 as_list(output.token_ids) if include_token_ids else None
                             ),
+                            activation_scores=activation_scores,
                         )
 
                     # if the model is finished generating
@@ -820,6 +827,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                 if request.return_weight_versions
                                 else None
                             ),
+                            activation_scores=activation_scores,
                         )
 
                         finish_reason_sent[i] = True
@@ -1080,6 +1088,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     output.finish_reason, request, bool(message.tool_calls)
                 ),
                 stop_reason=output.stop_reason,
+                activation_scores=(
+                    None
+                    if suppress_metadata or output.activation_scores is None
+                    else output.activation_scores.tolist()
+                ),
                 token_ids=(
                     as_list(output.token_ids)
                     if request.return_token_ids and not suppress_metadata

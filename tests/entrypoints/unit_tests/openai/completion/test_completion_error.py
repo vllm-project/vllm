@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from starlette.requests import Request
 
@@ -887,6 +888,7 @@ async def test_completion_logs_outputs_when_enabled(stream: bool):
         pytest.param({"logprobs": 1}, id="logprobs"),
         pytest.param({"return_token_ids": True}, id="token-ids"),
         pytest.param({"return_weight_versions": True}, id="weight-versions"),
+        pytest.param({"return_activation_scores": True}, id="activation-scores"),
         pytest.param({"request_id": "987654321"}, id="ambiguous-template"),
     ],
 )
@@ -939,6 +941,9 @@ async def test_completion_stream_matches_model_serialization(
                             stop_reason=" end" if finish_reason else None,
                             weight_versions=[WeightVersionSpan("v1", 0, 3)]
                             if finish_reason
+                            else None,
+                            activation_scores=np.full((1, 1), token_id, np.float32)
+                            if request.return_activation_scores
                             else None,
                         )
                         for i in range(2)
@@ -1012,6 +1017,12 @@ async def test_completion_stream_matches_model_serialization(
             choice["weight_versions"] == [{"version": "v1", "start": 0, "end": 3}]
             for choice in choices[-4:]
         )
+    if request.return_activation_scores:
+        assert [choice["activation_scores"] for choice in choices] == [
+            [[token_id]] for token_id in (100, 101, 102) for _ in range(4)
+        ]
+    else:
+        assert all("activation_scores" not in choice for choice in choices)
     if request.logprobs is not None:
         assert choices[0]["logprobs"]["token_logprobs"] == [-0.1]
     if request.stream_options and request.stream_options.include_usage:
