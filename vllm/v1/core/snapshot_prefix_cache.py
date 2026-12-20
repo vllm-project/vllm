@@ -163,8 +163,9 @@ class SnapshotCache:
         self.alignment = layout.alignment
         self.nodes: dict[BlockHash, Snapshot] = {}
         self.window_counts: dict[int, int] = {}
-        # Eviction can leave this upper bound loose, never too small.
+        # Eviction may widen these bounds but can never hide a live window.
         self.max_position = 0
+        self.first_window_start = 0
         self.window_version = 0
         self._recent_windows: tuple[int, ...] = ()
         self.eviction = SnapshotLRU()
@@ -371,6 +372,11 @@ class SnapshotCache:
         return self._take_released()
 
     def _record_window(self, position: int) -> None:
+        span = self.layout.window_span
+        if span is not None and (
+            len(self.nodes) == 1 or position - span < self.first_window_start
+        ):
+            self.first_window_start = position - span
         self.window_version += 1
         self._recent_windows = (position, *self._recent_windows[:3])
 
@@ -470,9 +476,7 @@ class SnapshotCache:
         return self._take_released()
 
     def _last_resort(self, num_blocks: int) -> None:
-        """Release the `num_blocks` held blocks that went idle first, as if a
-        connector evicted them: their holders move to another cached copy or
-        are dropped."""
+        """Invalidate snapshots holding the oldest idle blocks."""
         held = (b for b in self.pool.iter_cached_idle_blocks() if b.cache_ref_cnt)
         lost = {}
         for block in itertools.islice(held, num_blocks):
@@ -635,6 +639,7 @@ class SnapshotCache:
         self.nodes.clear()
         self.window_counts.clear()
         self.max_position = 0
+        self.first_window_start = 0
         self.eviction.clear()
         self.reqs.clear()
         self._covered.clear()

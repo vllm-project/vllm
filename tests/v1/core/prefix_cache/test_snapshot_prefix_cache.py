@@ -998,6 +998,21 @@ def test_sparse_prefill_publishes_both_replay_windows_before_free():
     _run(scheduler)
 
 
+def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
+    tokens = list(range(512))
+    _run(scheduler, _request([7] * 385))
+    _run(scheduler, _request(tokens[:129]))
+
+    # The first chunk retains no local window. The shorter sibling can
+    # supply one even though the first indexed snapshot was much deeper.
+    request = _request(tokens)
+    _allocate(scheduler, request, 256)
+    assert _cache(scheduler).committed_length(request.request_id) == 128
+    scheduler.kv_cache_manager.free(request)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def test_window_gap_skips_only_unindexed_blocks():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=512)
     cache = _cache(scheduler)

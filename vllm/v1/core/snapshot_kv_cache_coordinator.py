@@ -169,14 +169,13 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                             start, round_down(min(previous[1], end), layout.alignment)
                         )
                     self._checked_windows[rid] = (cache.window_version, end)
-                    # Another snapshot can supply missing blocks, but only
-                    # up to the deepest position in the index.
-                    if (
-                        window_gap
-                        and start == window_gap[0]
-                        and cache.max_position <= start
-                    ):
-                        start = round_down(window_gap[1], layout.alignment)
+                    # Skip a local gap only where no indexed window can fill it.
+                    if window_gap and start == window_gap[0]:
+                        stop = window_gap[1]
+                        if cache.max_position > start:
+                            stop = min(stop, cache.first_window_start)
+                        if stop > start:
+                            start = round_down(stop, layout.alignment)
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
         if tables is None:
