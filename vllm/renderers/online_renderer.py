@@ -257,9 +257,10 @@ class OnlineRenderer:
     ) -> dict[str, Any]:
         if self.use_harmony:
             return {}
-        return self.renderer.resolve_chat_params(
+        parser_chat_params = self.renderer.resolve_chat_params(
             request.build_chat_params()
-        ).chat_template_kwargs
+        )
+        return parser_chat_params.chat_template_kwargs
 
     async def render_chat(
         self,
