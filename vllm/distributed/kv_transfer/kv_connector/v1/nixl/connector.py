@@ -70,7 +70,7 @@ if TYPE_CHECKING:
         NixlBaseConnectorWorker,
     )
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -203,6 +203,15 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler Side Methods
     ############################################################
 
+    @property
+    def has_unordered_loads(self) -> bool:
+        # A bidirectional producer also pulls KV from D.
+        return super().has_unordered_loads or bool(
+            self._kv_transfer_config.get_from_extra_config(
+                "bidirectional_kv_xfer", False
+            )
+        )
+
     def get_finished_count(self) -> int | None:
         return None
 
@@ -277,7 +286,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     # Worker Side Methods
     ############################################################
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
@@ -294,14 +303,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
         assert self.connector_worker is not None
-        results = self.connector_worker.get_transfer_results()
-        if (
-            self.kv_transfer_config.kv_role == "kv_producer"
-            and self.connector_worker.pcp_rank > 0
-            and not self.connector_worker.pcp_dcp_sharded
-        ):
-            results.finished_sending.clear()
-        return results
+        # Replicated-KV PCP: D sees and reads from rank 0 only. Ranks > 0 report
+        # each request as sent at once, and the aggregation over all world_size
+        # workers needs those reports, so pass them through.
+        return self.connector_worker.get_transfer_results()
 
     def get_block_ids_with_load_errors(self) -> set[int]:
         """Get block IDs that failed to load via NIXL."""
