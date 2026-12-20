@@ -43,7 +43,7 @@ from .diffusion import DiffusionConfig
 from .ec_events import ECEventsConfig
 from .ec_manager_config import EncoderCacheManagerConfig
 from .ec_transfer import ECTransferConfig
-from .engram import EngramConfig, model_has_engram_layers
+from .engram import EngramConfig, is_ple_engram_model, model_has_engram_layers
 from .fault_tolerance import warn_ft_config_conflicts
 from .kernel import NATIVE_MEGA_MOE_BACKENDS, PASSTHROUGH_ALL2ALL_BACKEND, KernelConfig
 from .kv_events import KVEventsConfig
@@ -106,6 +106,16 @@ _QWEN3_5_ARCHITECTURES = frozenset(
     }
 )
 
+_QWEN4_EXP_ARCHITECTURES = frozenset(
+    {
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpMTP",
+        "Clef2ForJointSchema",
+    }
+)
+
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
@@ -145,12 +155,9 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Mistral5MTP",
         "MuseSparkForCausalLM",
         "MuseSparkForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4MoeForConditionalGeneration",
-        "Qwen4ExpMTP",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
+        *_QWEN4_EXP_ARCHITECTURES,
     }
 )
 
@@ -182,13 +189,10 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "HYV4MTPModel",
                     "GlmMoeDsaForCausalLM",
                     "DeepseekV32MTPModel",
-                    "Qwen4ExpForCausalLM",
-                    "Qwen4ExpForConditionalGeneration",
-                    "Qwen4MoeForConditionalGeneration",
-                    "Qwen4ExpMTP",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
+            | _QWEN4_EXP_ARCHITECTURES
         )
     if current_platform.is_cuda():
         # Qwen3.5 migrates to breakable CUDA graphs on NVIDIA and ROCm;
@@ -1761,16 +1765,7 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
-        if (
-            self.engram_config.peer_group_size
-            and model_config is not None
-            and model_config.architecture
-            in (
-                "Qwen4ExpForCausalLM",
-                "Qwen4ExpForConditionalGeneration",
-                "Qwen4MoeForConditionalGeneration",
-            )
-        ):
+        if self.engram_config.peer_group_size and is_ple_engram_model(model_config):
             if self.parallel_config.use_ubatching:
                 raise ValueError(
                     "Qwen4Exp Engram pool does not support DBO or microbatching"
