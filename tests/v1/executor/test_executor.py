@@ -169,6 +169,38 @@ def test_generation_after_repeated_failed_rpc(vllm_runner, monkeypatch, delayed)
 
 
 @pytest.mark.cpu_test
+def test_generation_after_undecodable_rpc_reply(vllm_runner, monkeypatch):
+    """A reply that cannot be unpickled must only fail its own RPC."""
+    monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "20")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
+
+    def undecodable(worker):
+        class Undecodable:
+            def __reduce__(self):
+                return int, ("undecodable reply",)
+
+        return Undecodable()
+
+    with vllm_runner(
+        MODEL,
+        tensor_parallel_size=2,
+        async_scheduling=False,
+        enforce_eager=True,
+        max_model_len=64,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        kv_cache_memory_bytes=64 * 1024 * 1024,
+    ) as runner:
+        params = SamplingParams(temperature=0, max_tokens=4)
+        expected = runner.llm.generate(["Hello"], params)[0].outputs[0].token_ids
+        with pytest.raises(Exception, match="undecodable reply"):
+            runner.llm.collective_rpc(undecodable, timeout=20)
+        actual = runner.llm.generate(["Hello"], params)[0].outputs[0].token_ids
+        assert actual == expected
+
+
+@pytest.mark.cpu_test
 def test_poll_preserves_newer_replies_after_failed_rpc(monkeypatch):
     """Discard a late failure while retaining both replies to the next RPC."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
@@ -342,7 +374,7 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
         ),
     ]
     executor.futures_queue = deque()
-    executor._unread_reply_ids = {}
+    executor._unread_replies = {}
     return executor
 
 

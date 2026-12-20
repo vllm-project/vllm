@@ -152,8 +152,9 @@ class MultiprocExecutor(Executor):
 
     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
         self.monitor_workers = monitor_workers
-        # Last abandoned reply per rank. Futures are collected in RPC order.
-        self._unread_reply_ids: dict[int, int] = {}
+        # Abandoned replies still to be read per rank. Each rank replies once per
+        # RPC, in order, so these always precede the replies to later RPCs.
+        self._unread_replies: dict[int, int] = {}
         super().__init__(vllm_config)
 
     def _init_executor(self) -> None:
@@ -520,7 +521,7 @@ class MultiprocExecutor(Executor):
         self._next_rpc_id += 1
         call_id = self._next_rpc_id
         request = (call_id, send_method, args, kwargs, output_rank)
-        if self._unread_reply_ids:
+        if self._unread_replies:
             self._drain_unread_replies()
         self.rpc_broadcast_mq.enqueue(request)
 
@@ -538,13 +539,11 @@ class MultiprocExecutor(Executor):
         def response_ready() -> bool:
             self._drain_unread_replies()
             for i, mq in enumerate(response_mqs):
-                if received[i] is not None:
+                if received[i] is not None or ranks[i] in self._unread_replies:
                     continue
                 while mq.readable():
                     try:
-                        resp_call_id, status, result = self._dequeue_reply(
-                            ranks[i], timeout=0.0
-                        )
+                        resp_call_id, status, result = mq.dequeue(timeout=0.0)
                     except TimeoutError:
                         break
                     if resp_call_id < call_id:
@@ -570,7 +569,9 @@ class MultiprocExecutor(Executor):
                 # Replies left unread by an early raise are drained later.
                 for rank, reply in zip(ranks, received):
                     if reply is None:
-                        self._unread_reply_ids[rank] = call_id
+                        self._unread_replies[rank] = (
+                            self._unread_replies.get(rank, 0) + 1
+                        )
                 raise
 
         def read_responses():
@@ -590,6 +591,10 @@ class MultiprocExecutor(Executor):
                             raise TimeoutError(
                                 f"RPC call to {method} timed out."
                             ) from e
+                        except Exception as e:
+                            # The reply was consumed but could not be decoded.
+                            received[i] = (WorkerProc.ResponseStatus.FAILURE, str(e))
+                            raise
                         if resp_call_id < call_id:
                             continue
                         received[i] = (status, result)
@@ -637,7 +642,7 @@ class MultiprocExecutor(Executor):
             return responses[0] if output_rank is not None else responses
 
         def wait_for_response(pending: Sized, deadline: float) -> None:
-            if self._unread_reply_ids:
+            if self._unread_replies:
                 deadline = min(deadline, time.monotonic() + _UNREAD_REPLY_POLL_S)
             for i, mq in enumerate(response_mqs):
                 if received[i] is None and not mq.readable():
@@ -654,39 +659,44 @@ class MultiprocExecutor(Executor):
 
         return future if non_block else future.result()
 
-    def _dequeue_reply(self, rank: int, timeout: float | None) -> Any:
-        """Read the next reply and retire the rank's last abandoned call ID."""
-        reply = self.response_mqs[rank].dequeue(timeout=timeout)
-        unread_id = self._unread_reply_ids.get(rank)
-        if unread_id is not None and reply[0] >= unread_id:
-            del self._unread_reply_ids[rank]
-        return reply
+    def _discard_reply(self, rank: int, timeout: float | None) -> None:
+        """Read one abandoned reply, ignoring it even if it cannot be decoded."""
+        try:
+            self.response_mqs[rank].dequeue(timeout=timeout)
+        except TimeoutError:
+            raise
+        except Exception:
+            logger.warning("Discarded an undecodable reply from rank %d", rank)
+        self._unread_replies[rank] -= 1
+        if not self._unread_replies[rank]:
+            del self._unread_replies[rank]
 
     def _drain_unread_replies(self) -> None:
-        """Read available abandoned replies up to each rank's last such ID."""
-        for rank in tuple(self._unread_reply_ids):
+        """Discard the abandoned replies that are already available."""
+        for rank in tuple(self._unread_replies):
             mq = self.response_mqs[rank]
-            while rank in self._unread_reply_ids and mq.readable():
+            while rank in self._unread_replies and mq.readable():
                 try:
-                    self._dequeue_reply(rank, timeout=0.0)
+                    self._discard_reply(rank, timeout=0.0)
                 except TimeoutError:
                     break
 
     def _wait_for_reply(self, rank: int, deadline: float | None) -> Any:
         """Wait for a reply while making progress on abandoned calls."""
         while True:
-            if self._unread_reply_ids:
-                self._drain_unread_replies()
+            self._drain_unread_replies()
             remaining = (
                 None if deadline is None else max(0.0, deadline - time.monotonic())
             )
-            if not self._unread_reply_ids:
+            if not self._unread_replies:
                 return self.response_mqs[rank].dequeue(timeout=remaining)
             step = _UNREAD_REPLY_POLL_S
             if remaining is not None:
                 step = min(step, remaining)
             try:
-                return self._dequeue_reply(rank, step)
+                if rank not in self._unread_replies:
+                    return self.response_mqs[rank].dequeue(timeout=step)
+                self._discard_reply(rank, timeout=step)
             except TimeoutError:
                 if step == remaining:
                     raise
