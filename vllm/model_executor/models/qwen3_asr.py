@@ -62,17 +62,17 @@ from vllm.model_executor.models.qwen2_5_omni_thinker import (
     Qwen2_5OmniAudioFeatureInputs,
     unpad_and_flat_audio_features,
 )
-from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
-from vllm.model_executor.models.qwen3_omni_moe_thinker import (
-    Qwen3OmniMoeAudioEncoder,
-    Qwen3OmniMoeAudioEncoderCudaGraphMixin,
-)
-from vllm.model_executor.models.qwen_audio_utils import (
+from vllm.model_executor.models.qwen2_audio import (
     audio_int_option,
     audio_lengths,
     audio_padding,
     audio_prompt_update,
     prepare_audio_budget_inputs,
+)
+from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
+from vllm.model_executor.models.qwen3_omni_moe_thinker import (
+    Qwen3OmniMoeAudioEncoder,
+    Qwen3OmniMoeAudioEncoderCudaGraphMixin,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
