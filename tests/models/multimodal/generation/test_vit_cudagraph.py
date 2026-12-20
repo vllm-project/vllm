@@ -2171,3 +2171,153 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.mlp1[1].to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def test_bagel_position_grid():
+    """The graph grid must preserve the full table stride for smaller images."""
+    import torch
+
+    from vllm.model_executor.models.bagel import PositionEmbedding
+
+    positions = PositionEmbedding(max_num_patch_per_side=4, hidden_size=16)
+    for side in (2, 4):
+        ids = [row * 4 + col for row in range(side) for col in range(side)]
+        expected = positions.pos_embed[ids]
+        torch.testing.assert_close(positions(side), expected, rtol=0, atol=0)
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_bagel_encoder_cudagraph(dist_init, tmp_path):
+    """Verify BAGEL encoder graph replay, eager fallback and CPU offload."""
+    import json
+
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.models.bagel import BagelForConditionalGeneration
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "bagel_tiny"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "bagel",
+                "architectures": ["BagelForConditionalGeneration"],
+                "visual_gen": False,
+                "visual_und": True,
+                "vit_max_num_patch_per_side": 8,
+                "connector_act": "gelu_pytorch_tanh",
+                "llm_config": {
+                    "model_type": "qwen2",
+                    "vocab_size": 256,
+                    "hidden_size": 64,
+                    "intermediate_size": 128,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 2,
+                    "max_position_embeddings": 512,
+                    "rms_norm_eps": 1e-6,
+                    "tie_word_embeddings": False,
+                },
+                "vit_config": {
+                    "model_type": "siglip_vision_model",
+                    "hidden_size": 32,
+                    "intermediate_size": 64,
+                    "num_attention_heads": 2,
+                    "num_hidden_layers": 1,
+                    "image_size": 32,
+                    "patch_size": 8,
+                    "num_channels": 3,
+                    "layer_norm_eps": 1e-6,
+                    "hidden_act": "gelu_pytorch_tanh",
+                },
+            }
+        )
+    )
+    device = torch.device(current_platform.device_type, 0)
+    dtype = (
+        torch.bfloat16 if current_platform.has_device_capability(80) else torch.float16
+    )
+    vllm_cfg = VllmConfig(
+        model_config=ModelConfig(
+            str(cfg_dir),
+            dtype="bfloat16" if dtype == torch.bfloat16 else "float16",
+            max_model_len=512,
+            skip_tokenizer_init=True,
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=[16, 32],
+            encoder_cudagraph_max_vision_items_per_batch=2,
+        ),
+    )
+    with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
+        model = BagelForConditionalGeneration(  # ty: ignore[abstract-class-instantiation]
+            vllm_config=vllm_cfg
+        )
+    model = model.to(device=device, dtype=dtype).eval()
+    torch.manual_seed(0)
+    for name, param in model.named_parameters():
+        if "norm" in name and param.ndim == 1:
+            if "bias" in name:
+                param.data.zero_()
+            else:
+                param.data.fill_(1.0)
+        else:
+            param.data.normal_(std=0.05)
+
+    cg_cfg = model.get_encoder_cudagraph_config()
+    assert cg_cfg.modalities == ["image"]
+    assert list(cg_cfg.paths) == ["default"]
+
+    mgr = EncoderCudaGraphManager(
+        vllm_config=vllm_cfg, device=device, dtype=dtype, model=model
+    )
+    with graph_capture(device=device):
+        mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def pixels(count: int, seed: int) -> torch.Tensor:
+        gen = torch.Generator(device=device).manual_seed(seed)
+        return torch.randn(
+            (count, 3, 32, 32), generator=gen, device=device, dtype=dtype
+        )
+
+    with torch.inference_mode():
+        for pv in (pixels(1, 1), pixels(2, 2)):
+            eager = model.embed_multimodal(pixel_values=pv)
+            before = mgr.get_cumulative_stats()
+            cg_out = mgr.execute({"pixel_values": pv})
+            after = mgr.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == pv.shape[0]
+            assert after["graph_misses"] - before["graph_misses"] == 0
+            for actual, ref in zip(cg_out, eager):
+                assert actual.device == device and torch.isfinite(actual).all()
+                torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
+
+        # More images than the captured batch size must run eagerly.
+        pv = pixels(3, 3)
+        eager = model.embed_multimodal(pixel_values=pv)
+        before = mgr.get_cumulative_stats()
+        cg_out = mgr.execute({"pixel_values": pv})
+        after = mgr.get_cumulative_stats()
+        assert after["graph_hits"] == before["graph_hits"]
+        assert after["graph_misses"] - before["graph_misses"] == 3
+        for actual, ref in zip(cg_out, eager):
+            torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
+
+    # Non-UVA CPU offload leaves captured modules unsafe for graphs.
+    with gpu_sync_allowed():
+        model.vit_pos_embed.to("cpu")
+    assert model.get_encoder_cudagraph_config().modalities == []
