@@ -1768,17 +1768,20 @@ def _make_pending_attention_scheduler():
         for group in range(3)
     ]
     ready = [keys[0][0], keys[0][1], keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
+    positions = [16, 32, 16, 48, 16, 32]
     pending = [keys[0][2]]
     manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
-        manager.prepare_store(ready, None, producer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(
+            ready, positions, producer, trigger=StoreTrigger.ON_COMPUTE
+        )
         is not None
     )
-    manager.complete_store(ready, None, producer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(ready, positions, producer, trigger=StoreTrigger.ON_COMPUTE)
     assert (
-        manager.prepare_store(pending, None, producer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(pending, [48], producer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
     assert manager.lookup(pending[0], producer) is LookupResult.HIT_PENDING
@@ -1831,14 +1834,14 @@ def test_unconfirmed_attention_does_not_register_junction():
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
-        manager.prepare_store(pending, None, producer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(pending, [16], producer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
     assert (
-        manager.prepare_store(ready, None, producer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.prepare_store(ready, [16], producer, trigger=StoreTrigger.ON_COMPUTE)
         is not None
     )
-    manager.complete_store(ready, None, producer, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(ready, [16], producer, trigger=StoreTrigger.ON_COMPUTE)
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     assert request.shared_prefix_boundary == 0
@@ -2450,12 +2453,13 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     trigger = StoreTrigger.ON_COMPUTE
-    assert manager.prepare_store(keys, None, producer, trigger=trigger) is not None
-    manager.complete_store(keys[:-1], None, producer, trigger=trigger)
+    positions = [16, 32, 48]
+    assert manager.prepare_store(keys, positions, producer, trigger=trigger) is not None
+    manager.complete_store(keys[:-1], positions[:-1], producer, trigger=trigger)
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
 
-    manager.complete_store(keys[-1:], None, producer, trigger=trigger)
+    manager.complete_store(keys[-1:], positions[-1:], producer, trigger=trigger)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
@@ -2501,14 +2505,14 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         producer = ReqContext("producer")
         trigger = StoreTrigger.ON_COMPUTE
         manager.on_new_request(producer)
-        for key in keys:
+        for key, position in zip(keys, [16, 32, 48], strict=True):
             assert (
-                manager.prepare_store([key], None, producer, trigger=trigger)
+                manager.prepare_store([key], [position], producer, trigger=trigger)
                 is not None
             )
         # Leave k0 and k2 pending while k1 is readable so step 1 commits all
         # three and pins k1, then defers on HIT_PENDING.
-        manager.complete_store(keys[1:2], None, producer, trigger=trigger, success=True)
+        manager.complete_store(keys[1:2], [32], producer, trigger=trigger, success=True)
 
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
         assert req_status.load_sources
@@ -2516,7 +2520,7 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         scheduler._release_step()
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
-        manager.complete_store(keys[:1], None, producer, trigger=trigger, success=False)
+        manager.complete_store(keys[:1], [16], producer, trigger=trigger, success=False)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
         assert req_status.load_sources == {}
         assert req_status.partial_tail_boundary is None
@@ -2530,7 +2534,7 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
                 live_plan_req_ids=(),
             )
         )
-        manager.complete_store(keys[2:], None, producer, trigger=trigger, success=True)
+        manager.complete_store(keys[2:], [48], producer, trigger=trigger, success=True)
         assert primary.is_evictable(keys[2])
         manager.on_request_finished(producer)
     finally:
@@ -2558,7 +2562,7 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
-        (), None, req_status.make_req_context()
+        (), (), req_status.make_req_context()
     )
     assert req_status.load_sources == {}
     assert req_status.partial_tail_boundary is None
@@ -2584,7 +2588,7 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
-        (), None, req_status.make_req_context()
+        (), (), req_status.make_req_context()
     )
     assert req_status.load_sources == {}
     assert req_status.partial_tail_boundary is None
@@ -2775,7 +2779,7 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     # Core dropped the hit (for example the local partial tail won).
     scheduler.update_state_after_alloc(request, KVCacheBlocks(()), 0)
 
-    commit_hits.assert_called_once_with((), None, req_status.make_req_context())
+    commit_hits.assert_called_once_with((), (), req_status.make_req_context())
     prepare_load.assert_not_called()
     assert req_status.load_sources == {}
     assert req_status.partial_tail_boundary is None
@@ -3551,6 +3555,20 @@ def _drain_step(scheduler, output: SchedulerOutput):
         )
     )
     return triggers, blocks
+
+
+def test_store_job_rejects_unoffered_key():
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=1)
+    unknown = make_offload_key(b"unoffered", 0)
+    _as_mock(scheduler.manager.prepare_store).side_effect = lambda *args, **kwargs: (
+        generate_store_output([unknown])
+    )
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req"}
+    with pytest.raises(KeyError) as exc:
+        scheduler.build_connector_meta(output)
+    assert exc.value.args == (unknown,)
 
 
 def test_drain_drops_a_chunk_whose_middle_block_was_reused():
@@ -8262,21 +8280,22 @@ def test_shared_sliding_window_block_survives_delayed_store(
     runner.new_request(token_ids=list(range(prompt_length)))
     state = runner.connector_scheduler._req_status["0"]
     occupied = [make_offload_key(bytes([i]) * 32, 99) for i in range(8)]
+    positions = [4 * blocks_per_chunk * i for i in range(1, len(occupied) + 1)]
     stored = manager.prepare_store(
         occupied,
-        None,
+        positions,
         state.make_req_context(),
         trigger=StoreTrigger.ON_COMPUTE,
     )
     assert stored is not None
     manager.complete_store(
         stored.keys_to_store,
-        None,
+        positions,
         state.make_req_context(),
         trigger=StoreTrigger.ON_COMPUTE,
     )
     # Pin every chunk so A's store cannot allocate and the cursor stays put.
-    manager.prepare_load(occupied, None, state.make_req_context())
+    manager.prepare_load(occupied, positions, state.make_req_context())
 
     output = runner.scheduler.schedule()
     metadata = output.kv_connector_metadata
@@ -8513,8 +8532,8 @@ def test_reset_cache_before_binding_the_kv_cache_manager(
     connector.connector_scheduler.manager = manager
     key = make_offload_key(b"\x00", 0)
     req_context = ReqContext("r")
-    manager.prepare_store([key], None, req_context, trigger=StoreTrigger.ON_COMPUTE)
-    manager.complete_store([key], None, req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_store([key], [16], req_context, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store([key], [16], req_context, trigger=StoreTrigger.ON_COMPUTE)
     assert manager.lookup(key, req_context) is LookupResult.HIT
 
     if sliding_window:

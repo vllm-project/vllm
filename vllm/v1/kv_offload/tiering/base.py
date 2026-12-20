@@ -98,7 +98,8 @@ class TransferJob(ABC):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
-        # End-token positions of the job's keys, for those the request has.
+        # End-token positions may include extra keys or omit some job keys.
+        # Look up each of the job's keys with positions.get(key).
         self.positions = positions
         self.submit_time = time.monotonic()
 

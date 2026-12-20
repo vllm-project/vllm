@@ -849,13 +849,13 @@ class TestMockObjTierFailures:
             new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
         )
         manager.on_new_request(_CTX)
-        assert manager.prepare_store(keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert manager.prepare_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
         manager.on_schedule_end(schedule_context)
 
         with patch.object(
             agent, "transfer", side_effect=RuntimeError("transfer failed")
         ):
-            manager.complete_store(keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
 
         block = manager.primary_tier._policy.get(keys[0])
         assert block is not None
@@ -877,11 +877,11 @@ class TestMockObjTierFailures:
         primary_tier = manager.primary_tier
         keys = [key(1)]
         primary_result = primary_tier.prepare_store(
-            keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert primary_result is not None
         primary_tier.complete_store(
-            keys, None, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
         job = manager._claim(keys, {}, _CTX, 0).job
         assert job is not None

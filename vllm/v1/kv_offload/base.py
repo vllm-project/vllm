@@ -251,7 +251,7 @@ class CompletedTransfer:
 
     keys: Sequence[OffloadKey]
     # The positions given to prepare_store() or prepare_load() for `keys`.
-    positions: Sequence[int] | None
+    positions: Sequence[int]
     req_context: ReqContext
     # The trigger given to prepare_store(), or None for a load.
     trigger: StoreTrigger | None
@@ -429,7 +429,7 @@ class OffloadingManager(ABC):
     def commit_hits(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         """Commit to reading `keys` after a converged `lookup`.
@@ -450,8 +450,7 @@ class OffloadingManager(ABC):
 
         Args:
             keys: Every key the load will read.
-            positions: each key's end-token position, parallel to `keys`, or
-                None when the caller tracks no positions.
+            positions: each key's end-token position, parallel to `keys`.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
@@ -466,7 +465,7 @@ class OffloadingManager(ABC):
     def prepare_load(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         """Prepare the given blocks to be read.
@@ -490,7 +489,7 @@ class OffloadingManager(ABC):
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,

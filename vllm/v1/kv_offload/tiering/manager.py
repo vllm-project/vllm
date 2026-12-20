@@ -278,7 +278,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
-        A peer's promotion has no positions for its keys.
+        Positions may be empty, e.g. for a peer's claim.
         """
         return self._prepare_store(keys, positions, req_context)
 
@@ -1048,7 +1048,7 @@ class TieringOffloadingManager(OffloadingManager):
     def commit_hits(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         """Record the set a request will read and return its provenance.
@@ -1067,7 +1067,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         Args:
             keys: Every key the load will read.
-            positions: Each key's end-token position, or None.
+            positions: Each key's end-token position.
             req_context: Per-request context.
 
         Returns:
@@ -1082,11 +1082,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._release_plan(req_id)
             return None
         # Deduplicate once, retaining each key's position for promotion.
-        position_of = (
-            dict.fromkeys(keys)
-            if positions is None
-            else dict(zip(keys, positions, strict=True))
-        )
+        position_of = key_positions(keys, positions)
         wanted = position_of.keys()
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
@@ -1574,7 +1570,7 @@ class TieringOffloadingManager(OffloadingManager):
     def prepare_load(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         """Prepare chunks to be loaded from primary tier to GPU.
@@ -1587,7 +1583,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         Args:
             keys: Chunks to prepare for loading.
-            positions: Each key's end-token position, or None.
+            positions: Each key's end-token position.
             req_context: Per-request context.
 
         Returns:
@@ -1618,7 +1614,7 @@ class TieringOffloadingManager(OffloadingManager):
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -1635,7 +1631,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         Args:
             keys: Chunks to prepare for storing.
-            positions: Each key's end-token position, or None.
+            positions: Each key's end-token position.
             req_context: Per-request context.
             trigger: Why the connector asks for the store.
             drain: Whether the store continues a finished request's tail.
@@ -1779,7 +1775,7 @@ class TieringOffloadingManager(OffloadingManager):
     def complete_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -1900,7 +1896,7 @@ class TieringOffloadingManager(OffloadingManager):
                 req_context=req_context,
                 keys=resident,
                 chunk_ids=primary_chunks_spec.chunk_ids,
-                positions={k: positions[k] for k in resident if k in positions},
+                positions=positions,
             )
             self._register_job(job, tier_idx)
 

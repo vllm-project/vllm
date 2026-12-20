@@ -22,6 +22,7 @@ import pytest
 from tests.v1.kv_offload.conftest import (
     elapse_p2p_retention_window,
     make_offloading_config,
+    positions_for,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
@@ -445,10 +446,10 @@ def test_primary_store_only_cascades_to_p2p_for_producers(
     try:
         tiering.on_new_request(ctx)
         assert (
-            tiering.prepare_store(keys, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
+            tiering.prepare_store(keys, [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
             is not None
         )
-        tiering.complete_store(keys, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        tiering.complete_store(keys, [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
 
         # No P2P submission also means no primary read/pin or job accounting.
         assert {job.tier_idx for job in tiering._jobs.values()} == (
@@ -855,8 +856,8 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     assert prefix_lookup() == pending
     # The primary takes two chunks: the whole prompt is refused, and its
     # prefix commits and issues the single PD fetch.
-    assert tiering.commit_hits(prompt, None, ctx) is None
-    assert tiering.commit_hits(prompt[:2], None, ctx) is not None
+    assert tiering.commit_hits(prompt, [16, 32, 48], ctx) is None
+    assert tiering.commit_hits(prompt[:2], [16, 32], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -867,7 +868,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     primary.complete_write([filler], {}, other, success=False)
     assert primary._get_num_free_chunks() == 1
     assert prefix_lookup() == [*pending[:2], LookupResult.MISS]
-    assert tiering.commit_hits(prompt[:2], None, ctx) is not None
+    assert tiering.commit_hits(prompt[:2], [16, 32], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -3714,12 +3715,12 @@ def _producer_with_cpu_hit(
     with tiering.lock:
         assert (
             tiering.primary_tier.prepare_store(
-                [key], None, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+                [key], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
         tiering.primary_tier.complete_store(
-            [key], None, seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+            [key], [16], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
     return consumer, tiering
 
@@ -3833,8 +3834,8 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
     try:
         seed_ctx = ReqContext(req_id="seed")
         trigger = StoreTrigger.ON_COMPUTE
-        assert primary.prepare_store([unfetched], None, seed_ctx, trigger=trigger)
-        primary.complete_store([unfetched], None, seed_ctx, trigger=trigger)
+        assert primary.prepare_store([unfetched], [16], seed_ctx, trigger=trigger)
+        primary.complete_store([unfetched], [16], seed_ctx, trigger=trigger)
 
         ctx = _req_context(_remote_prefiller_kv_params("B", 2))
         consumer.on_new_request(ctx)
@@ -4111,18 +4112,21 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
     keys = [OffloadKey(b"one"), OffloadKey(b"two")]
     try:
         tiering.on_new_request(ctx)
-        store = tiering.prepare_store(keys, None, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        store = tiering.prepare_store(
+            keys, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert store is not None
         tiering.complete_store(
-            store.keys_to_store, None, ctx, trigger=StoreTrigger.ON_COMPUTE
+            store.keys_to_store, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         tiering.reset_cache()
         tiering.on_reset_flushed()
         assert all(tiering.lookup(key, ctx) is LookupResult.MISS for key in keys)
+        new_keys = [OffloadKey(str(i).encode()) for i in range(8)]
         replacement = tiering.prepare_store(
-            [OffloadKey(str(i).encode()) for i in range(8)],
-            None,
+            new_keys,
+            positions_for(new_keys),
             ctx,
             trigger=StoreTrigger.ON_COMPUTE,
         )
@@ -4201,11 +4205,11 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
 
     def store():
         output = tiering.prepare_store(
-            [key], None, local_ctx, trigger=StoreTrigger.ON_COMPUTE
+            [key], [16], local_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         tiering.complete_store(
-            output.keys_to_store, None, local_ctx, trigger=StoreTrigger.ON_COMPUTE
+            output.keys_to_store, [16], local_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         tiering.on_schedule_end(step)
 

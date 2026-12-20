@@ -37,7 +37,7 @@ class StoreJobSink(Protocol):
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         drain: bool = False,
@@ -46,7 +46,7 @@ class StoreJobSink(Protocol):
 
         Args:
             keys: the chunks to store.
-            positions: each key's end-token position, or None.
+            positions: each key's end-token position.
             req_context: per-request context.
             drain: whether this offer continues a finished request's tail.
 

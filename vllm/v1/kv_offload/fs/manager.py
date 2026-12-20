@@ -97,7 +97,7 @@ class FSOffloadingManager(OffloadingManager):
     def commit_hits(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         # Nothing to pin, and the bounded index may already have dropped a key
@@ -111,7 +111,7 @@ class FSOffloadingManager(OffloadingManager):
     def prepare_load(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         return FSLoadStoreSpec(list(keys))
@@ -120,7 +120,7 @@ class FSOffloadingManager(OffloadingManager):
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,

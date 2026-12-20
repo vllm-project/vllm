@@ -184,16 +184,14 @@ def add_store_job(
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
     # The manager can accept a subset. Keep its order and deduplicate keys.
-    accepted = dict.fromkeys(store_output.keys_to_store, 0)
+    offered = dict(zip(offered_keys, offered_positions, strict=True))
+    accepted = {key: offered[key] for key in store_output.keys_to_store}
 
     store_chunks: list[list[tuple[int, OffloadKey]]] = [
         [] for _ in config.kv_group_configs
     ]
-    for key, position, (group_idx, chunk_idx) in zip(
-        offered_keys, offered_positions, offered_chunks, strict=True
-    ):
+    for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
         if key in accepted:
-            accepted[key] = position
             store_chunks[group_idx].append((chunk_idx, key))
 
     group_sizes: list[int] = []

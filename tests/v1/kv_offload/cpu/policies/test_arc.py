@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.v1.kv_offload.conftest import positions_for
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -354,31 +355,47 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
             [KvHintAction("a0", "cpu.retain", "1.0", {"lease_id": "lease-0"})],
         ),
     )
+    positions = positions_for(keys)
     mgr.on_new_request(retain_ctx)
     out = mgr.prepare_store(
-        keys[:n_retained], None, retain_ctx, trigger=StoreTrigger.ON_COMPUTE
+        keys[:n_retained],
+        positions[:n_retained],
+        retain_ctx,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert out is not None
     mgr.complete_store(
-        keys[:n_retained], None, retain_ctx, trigger=StoreTrigger.ON_COMPUTE
+        keys[:n_retained],
+        positions[:n_retained],
+        retain_ctx,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     mgr.on_request_finished(retain_ctx)
 
     unretained_ctx = ReqContext(req_id="unretained")
     mgr.on_new_request(unretained_ctx)
     out_u = mgr.prepare_store(
-        keys[n_retained:], None, unretained_ctx, trigger=StoreTrigger.ON_COMPUTE
+        keys[n_retained:],
+        positions[n_retained:],
+        unretained_ctx,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert out_u is not None
     mgr.complete_store(
-        keys[n_retained:], None, unretained_ctx, trigger=StoreTrigger.ON_COMPUTE
+        keys[n_retained:],
+        positions[n_retained:],
+        unretained_ctx,
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     mgr.on_request_finished(unretained_ctx)
 
     wrapped = _wrap_indexes(policy)
     new_keys = [_key(n_total + i) for i in range(8)]
     out2 = mgr.prepare_store(
-        new_keys, None, ReqContext(req_id="req-new"), trigger=StoreTrigger.ON_COMPUTE
+        new_keys,
+        positions_for(new_keys),
+        ReqContext(req_id="req-new"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert out2 is not None and len(out2.evicted_keys) == 8
     assert wrapped[0][1].yielded == 0

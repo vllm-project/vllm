@@ -50,10 +50,10 @@ _MAX_RECENTLY_FINISHED_REQ_IDS = 1024
 
 
 def key_positions(
-    keys: Sequence[OffloadKey], positions: Sequence[int] | None
+    keys: Sequence[OffloadKey], positions: Sequence[int]
 ) -> dict[OffloadKey, int]:
     """Map each key to its position, given positions parallel to `keys`."""
-    return {} if positions is None else dict(zip(keys, positions, strict=True))
+    return dict(zip(keys, positions, strict=True))
 
 
 @dataclass(slots=True)
@@ -365,7 +365,7 @@ class CPUOffloadingManager(OffloadingManager):
     def commit_hits(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         # No pins yet: a present key is committable, even while still pending.
@@ -379,7 +379,7 @@ class CPUOffloadingManager(OffloadingManager):
     def prepare_load(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         return self._prepare_load(
@@ -436,7 +436,7 @@ class CPUOffloadingManager(OffloadingManager):
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -636,7 +636,7 @@ class CPUOffloadingManager(OffloadingManager):
     def complete_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,

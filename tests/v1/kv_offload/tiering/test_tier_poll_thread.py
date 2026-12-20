@@ -860,11 +860,11 @@ def test_commit_hits_pins_readable_keys():
         manager.primary_tier.complete_write(write.keys_to_store, {}, ctx, True)
         assert manager.primary_tier.lookup(key, ctx) is LookupResult.HIT
 
-        sources = manager.commit_hits([key], None, ctx)
+        sources = manager.commit_hits([key], [16], ctx)
         assert sources == {key: CacheHitSource.HOST}
         assert key in manager._req_state["req-1"].commit_pins
 
-        manager.commit_hits((), None, ctx)
+        manager.commit_hits((), (), ctx)
     finally:
         manager.shutdown()
 

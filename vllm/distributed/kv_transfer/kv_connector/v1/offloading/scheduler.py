@@ -197,7 +197,7 @@ class _StoreJobSink:
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
-        positions: Sequence[int] | None,
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         drain: bool = False,
@@ -1175,7 +1175,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
         if req_status.load_sources:
-            self.manager.commit_hits((), None, req_status.make_req_context())
+            self.manager.commit_hits((), (), req_status.make_req_context())
             req_status.load_sources = {}
         req_status.partial_tail_boundary = None
 
