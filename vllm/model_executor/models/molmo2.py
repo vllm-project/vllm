@@ -3,7 +3,7 @@
 import math
 from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, fields
-from functools import partial
+from functools import cached_property, lru_cache, partial
 from itertools import islice
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -1304,6 +1304,23 @@ def get_candidate_tilings(max_num: int) -> list[tuple[int, int]]:
     return sorted(tilings, key=lambda x: (x[0] * x[1], x[0]))
 
 
+@lru_cache(maxsize=8)
+def _min_tokens_by_crop_count(
+    tilings: tuple[tuple[int, int], ...], max_batch_size: int
+) -> np.ndarray:
+    """Minimum span tokens for each total crop count, including overviews."""
+    max_crops = max(crops for crops, _ in tilings)
+    costs = np.full(max_batch_size * max_crops + 1, np.inf)
+    costs[0] = 0
+    for i in range(max_batch_size):
+        # Read only the previous batch so each step adds at most one image.
+        prev = costs[: i * max_crops + 1].copy()
+        for crops, tokens in tilings:
+            dst = costs[crops : crops + len(prev)]
+            np.minimum(dst, prev + tokens, out=dst)
+    return costs
+
+
 def select_tiling(
     *,
     height: int,
@@ -1602,7 +1619,8 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         extra = 2 + resize_nrows * (resize_ncols + int(processor.video_use_col_tokens))
         return num_frames * extra
 
-    def get_image_size_with_most_features(self) -> ImageSize:
+    def iter_image_tilings(self) -> Iterable[tuple[ImageSize, int, int]]:
+        """Yield image size, crop count (including overview), and span tokens."""
         processor = self.get_hf_processor()
         image_processor = processor.image_processor
 
@@ -1615,8 +1633,6 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
         crop_window_size = crop_window_patches * base_image_input_d
 
         tilings = get_candidate_tilings(image_processor.max_crops)
-        largest_feature_size, largest_feature_pinpoint = 0, None
-
         for hr, wr in tilings:
             height = hr * crop_window_size + total_margin_pixels
             width = wr * crop_window_size + total_margin_pixels
@@ -1626,14 +1642,13 @@ class Molmo2ProcessingInfo(BaseProcessingInfo):
                 image_width=width,
                 processor=processor,
             )
-            if feat_size > largest_feature_size:
-                largest_feature_size = feat_size
-                largest_feature_pinpoint = ImageSize(width=width, height=height)
+            yield ImageSize(width=width, height=height), 1 + hr * wr, int(feat_size)
 
-        if largest_feature_size == 0 or largest_feature_pinpoint is None:
+    def get_image_size_with_most_features(self) -> ImageSize:
+        largest = max(self.iter_image_tilings(), key=lambda t: t[2], default=None)
+        if largest is None or not largest[2]:
             raise ValueError("Cannot have a largest feature size of 0!")
-
-        return largest_feature_pinpoint
+        return largest[0]
 
     def _get_max_video_frames(
         self,
@@ -2446,8 +2461,18 @@ class Molmo2ForConditionalGeneration(
             out_hidden_size=out_hidden_size,
         )
 
-    def get_max_frames_per_video(self) -> int:
-        return 0
+    @cached_property
+    def _encoder_tilings(self) -> tuple[tuple[int, int], ...]:
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, Molmo2ProcessingInfo)
+        return tuple((crops, tokens) for _, crops, tokens in info.iter_image_tilings())
+
+    def get_encoder_cudagraph_budget_range(
+        self, vllm_config: VllmConfig
+    ) -> tuple[int, int]:
+        min_budget = min(tokens for _, tokens in self._encoder_tilings)
+        _, max_budget = super().get_encoder_cudagraph_budget_range(vllm_config)
+        return min(min_budget, max_budget), max_budget
 
     def get_encoder_cudagraph_item_specs(
         self, mm_kwargs: dict[str, Any]
@@ -2524,13 +2549,9 @@ class Molmo2ForConditionalGeneration(
         vit_config = self.vision_backbone.vit_config
         patch_h, patch_w = vit_config.image_num_patch
         pixel_dim = vit_config.image_patch_size**2 * 3
-        # +1 for the overview crop. Also cap by the budget: in practice a
-        # crop yields at least ~64 span tokens, so larger batches (which
-        # would overflow this buffer) fall back to eager execution.
-        max_crops = min(
-            max_batch_size * (self._get_max_crops_per_item() + 1),
-            max(token_budget // 64, max_batch_size * 2),
-        )
+        costs = _min_tokens_by_crop_count(self._encoder_tilings, max_batch_size)
+        # Explicit budgets below the smallest image still need a nonempty buffer.
+        max_crops = max(1, int(np.flatnonzero(costs <= token_budget)[-1]))
 
         values = {
             "pixel_values": torch.zeros(
@@ -2610,13 +2631,6 @@ class Molmo2ForConditionalGeneration(
             num_image_tokens=mm_kwargs["num_image_tokens"],
         )
         return torch.cat(list(self._process_image_input(image_input)), dim=0)
-
-    def _get_max_crops_per_item(self) -> int:
-        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
-        processor = info.get_hf_processor()
-        image_processor = getattr(processor, "image_processor", None)
-        max_crops = getattr(image_processor, "max_crops", None)
-        return int(max_crops) if max_crops is not None else 8
 
     def embed_input_ids(
         self,
