@@ -4271,20 +4271,26 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._kv_transfer_req_ids.discard(req_id)
-            req = self.requests[req_id]
+            # A late notification cannot retire a different kind of transfer.
+            req = self.requests.get(req_id)
+            if req is None:
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self._kv_transfer_req_ids.discard(req_id)
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-            else:
-                assert RequestStatus.is_finished(req.status)
-                self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+            elif req_id in self._aborted_kv_loads:
+                self._aborted_kv_loads.remove(req_id)
+                self._free_blocks(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            req = self.requests.get(req_id)
+            if (
+                req is not None
+                and req.is_finished()
+                and req_id not in self._aborted_kv_loads
+            ):
+                self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,
