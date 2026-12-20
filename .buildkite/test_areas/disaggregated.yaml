@@ -549,7 +549,7 @@ steps:
   # Nightly only: 4-GPU L4 pods wait behind smaller jobs on per-PR runs.
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -559,14 +559,14 @@ steps:
     - tests/v1/kv_connector/nixl_integration/test_accuracy.py
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - pytest -v -s v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
+    - pytest -v -s tests/v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
 
 - label: ":nvidia: (L4) [Nightly] P2P KV-Offload tier PD accuracy DP/EP"
   key: p2p-kv-offload-pd-accuracy-dp-ep-4-gpus
   automatic_shard: true
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -576,14 +576,14 @@ steps:
     - tests/v1/kv_connector/nixl_integration/test_accuracy.py
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - DP_EP=1 pytest -v -s v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
+    - DP_EP=1 pytest -v -s tests/v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
 
 - label: ":nvidia: (L4) [Nightly] P2P KV-Offload tier PD accuracy hybrid/SWA/fp8"
   key: p2p-kv-offload-pd-accuracy-features-4-gpus
   automatic_shard: true
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
   source_file_dependencies:
@@ -593,14 +593,14 @@ steps:
     - tests/v1/kv_connector/nixl_integration/test_accuracy.py
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - FEATURES=1 pytest -v -s v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
+    - FEATURES=1 pytest -v -s tests/v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
 
 - label: ":nvidia: (H100) [Nightly] P2P KV-Offload tier PD accuracy MLA"
   key: p2p-kv-offload-pd-accuracy-mla-4-gpus
   automatic_shard: true
   optional: true
   timeout_in_minutes: 55
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   device: h100
   num_devices: 4
   source_file_dependencies:
@@ -610,4 +610,4 @@ steps:
     - tests/v1/kv_connector/nixl_integration/test_accuracy.py
   commands:
     - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
-    - MLA=1 pytest -v -s v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
+    - MLA=1 pytest -v -s tests/v1/kv_offload/tiering/p2p/test_accuracy_sweep.py
