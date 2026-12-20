@@ -951,7 +951,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
         else True
     ),
-    # Pipeline stage partition strategy
+    # Comma-separated layer counts in pipeline order, one per stage.
+    # For example, "5,6,7,4" splits 22 layers across four stages.
+    # Counts must be nonnegative and sum to the model's layer count.
+    # Ignored when the pipeline parallel size is 1.
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
     # (CPU backend only) CPU key-value cache space.
     # default is None and will be set as 4 GB
