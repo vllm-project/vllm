@@ -27,8 +27,10 @@ import pytest
 import torch
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.linear import MergedColumnParallelLinear
-from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.linear import (
+    LinearMethodBase,
+    MergedColumnParallelLinear,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import (
     Fp8PerTensorOnlineLinearMethod,
 )
@@ -94,7 +96,7 @@ def test_output_padding_flagged_for_reload_fill(dist_init, bias):
     assert not any(hasattr(p, "fill_on_reload") for p in plain.parameters())
 
 
-class _Method(QuantizeMethodBase):
+class _Method(LinearMethodBase):
     """Post-load processing given as a function of the layer; counts runs."""
 
     def __init__(self, fn):
@@ -377,6 +379,21 @@ class TestUnsent:
         _assert_same(_state(model), _state(_cold_start(expected)))
         model.attn.kv_b.weight.fill_on_reload = True  # zero-filled at begin
         with pytest.raises(RuntimeError, match=r"did not load 1 .*kv_b\.weight"):
+            _reload(model, updated, allow_partial=True)
+
+    def test_partial_update_skips_layers_it_leaves_out_whole(self):
+        model = _cold_start(_checkpoint())
+        updated = _checkpoint(1.01)
+        for name in ("engram.weight", "proj.weight"):  # processed in place
+            del updated[name]
+        _reload(model, updated, allow_partial=True)
+        expected = _checkpoint(1.01)
+        for name in ("engram.weight", "proj.weight"):
+            expected[name] = _checkpoint()[name]
+        _assert_same(_state(model), _state(_cold_start(expected)))
+        assert _runs(model)["engram"] == _runs(model)["proj"] == 1
+        del updated["nvfp4.weight"]  # its weight_scale_2 is still sent
+        with pytest.raises(NotImplementedError, match="nvfp4 got only some"):
             _reload(model, updated, allow_partial=True)
 
     def test_first_update_after_dummy_start_sets_what_is_required(self):
