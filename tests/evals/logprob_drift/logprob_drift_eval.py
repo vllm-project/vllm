@@ -9,6 +9,11 @@ and saves each position's own-token logprob and top-k logprobs; `compare` runs
 on the candidate build and reports how far its logprobs moved from the
 reference. No engine change is needed.
 
+When the reference's own servers disagree, `compare` exits 3. `compare-restarts`
+then compares the recordings of several freshly started servers of each build,
+with a permutation test over the servers. `record --generation` adds greedy
+decode and batched traffic to the recordings for it.
+
 Usage (from the repository root):
     vllm serve <model> --port 8000 --enforce-eager   # reference build
     python -m tests.evals.logprob_drift.logprob_drift_eval record \
@@ -21,19 +26,28 @@ Usage (from the repository root):
     vllm serve <model> --port 8000 --enforce-eager
     python -m tests.evals.logprob_drift.logprob_drift_eval compare \
         --port 8000 --reference reference.json
+    # on exit 3: record the candidate's servers into candidate.json the same
+    # way, then
+    python -m tests.evals.logprob_drift.logprob_drift_eval compare-restarts \
+        --reference reference.json --candidate candidate.json
 """
 
 import argparse
+import asyncio
 import hashlib
 import itertools
 import json
 import math
 import os
+import random
+import secrets
 import shlex
 import sys
 import time
 from collections.abc import Iterable
 
+import aiohttp
+import numpy as np
 import requests
 
 from tests.evals.gsm8k.gsm8k_eval import load_gsm8k_data
@@ -46,6 +60,25 @@ MAX_LOGPROB = 1e-4
 # `compare` may fail a build identical to the reference with chance at most 1
 # in this many, over all gates. A chosen risk, not a measured value.
 NOISY_BAR_FALSE_ALARM_ONE_IN = 20
+
+# The greedy generation that `record --generation` adds, as in #69278. Decode
+# continues each passage's first half for DECODE_TOKENS tokens. Traffic is
+# NUM_QUESTIONS GSM8K questions behind a shared NUM_SHOTS-shot prefix.
+DECODE_TOKENS = 128
+NUM_QUESTIONS = 250
+NUM_SHOTS = 5
+TRAFFIC_TOKENS = 256
+# Stop strings of the traffic, as in the gsm8k eval.
+TRAFFIC_STOP = ["Question", "Assistant:", "<|separator|>"]
+# `compare-restarts`: reference and candidate servers after which a stage
+# decides (see "Server restarts" in the README).
+STAGES = ((2, 1), (4, 2), (5, 4))
+# How often `compare-restarts` may read a candidate the same as the reference
+# as changed. A chosen risk, as NOISY_BAR_FALSE_ALARM_ONE_IN is.
+CHANCE = 1e-2
+# Floor for the tail masses of `bucketed_kl`, so that a log of zero never
+# occurs.
+TAIL_FLOOR = 1e-9
 
 
 class RestartNoiseError(ValueError):
@@ -181,6 +214,153 @@ def score_passages(
         positions = parse_prompt_logprobs(token_ids, prompt_logprobs, top_k)
         scored.append({"token_ids": token_ids, "positions": positions})
     return scored
+
+
+def traffic_prompts() -> list[str]:
+    """Few-shot GSM8K prompts as the gsm8k eval builds them, so that they share
+    a prefix for the prefix cache to reuse."""
+    train, test = load_gsm8k_data()
+    shots = "".join(
+        f"Question: {q['question']}\nAnswer: {q['answer']}\n\n"
+        for q in train[:NUM_SHOTS]
+    )
+    return [f"{shots}Question: {q['question']}\nAnswer:" for q in test[:NUM_QUESTIONS]]
+
+
+def _by_rank(pair: list) -> tuple:
+    """Sort key of a `[token_id, logprob]` pair: highest logprob first, equal
+    logprobs in token-id order."""
+    return -pair[1], pair[0]
+
+
+def parse_generation(choice: dict, top_k: int) -> dict:
+    """One greedy output: its token ids, its text, and each position's top-k
+    `[token_id, logprob]` pairs, highest first and equal logprobs in token-id
+    order. A logprob above 0 (rounding) is read as 0.
+
+    Raises:
+        ValueError: if the server returned no token ids or logprobs, or a
+            different number of each. Also if a position has fewer than
+            `top_k` logprobs, or values that are not logprobs.
+
+    """
+    token_ids = choice.get("token_ids")
+    logprobs = choice.get("logprobs")
+    if token_ids is None or not logprobs:
+        raise ValueError(
+            "the server returned no token_ids or logprobs for an output; it "
+            "needs the `return_token_ids` and `logprobs` fields"
+        )
+    tops = logprobs["top_logprobs"]
+    if len(tops) != len(token_ids):
+        raise ValueError(
+            f"the server returned {len(tops)} logprobs for {len(token_ids)} "
+            "generated tokens"
+        )
+    top_lists = []
+    for pos, entry in enumerate(tops):
+        # Keys are "token_id:<id>" with `return_tokens_as_token_ids`.
+        row = {int(k.removeprefix("token_id:")): float(v) for k, v in entry.items()}
+        if not all(math.isfinite(lp) and lp <= MAX_LOGPROB for lp in row.values()):
+            raise ValueError(
+                f"generated position {pos}: a logprob is not finite or above "
+                f"{MAX_LOGPROB}"
+            )
+        if len(row) < top_k:
+            raise ValueError(
+                f"generated position {pos}: {len(row)} logprobs returned for "
+                f"top-k {top_k}"
+            )
+        top = sorted(([tok, min(lp, 0.0)] for tok, lp in row.items()), key=_by_rank)
+        top_lists.append(top[:top_k])
+    return {"token_ids": token_ids, "text": choice["text"], "top": top_lists}
+
+
+async def _complete_all(
+    base_url: str, bodies: list[dict], seed: int, timeout: float
+) -> list[dict]:
+    """The first choice of each body's completion. The bodies are sent all at
+    once, in an order shuffled by `seed`, and the choices are returned in the
+    bodies' order.
+
+    Raises:
+        ValueError: if the server answers a request with an error.
+        aiohttp.ClientError: if a request fails.
+
+    """
+    order = list(range(len(bodies)))
+    random.Random(seed).shuffle(order)
+    # Each request has its own connection: the server closes idle ones, and a
+    # request sent on one as it closes is lost.
+    connector = aiohttp.TCPConnector(limit=0, force_close=True)
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=timeout), connector=connector
+    ) as session:
+
+        async def complete(body: dict) -> dict:
+            async with session.post(f"{base_url}/v1/completions", json=body) as r:
+                if not r.ok:
+                    text = await r.text()
+                    raise ValueError(f"the server answered {r.status}: {text[:500]}")
+                return (await r.json())["choices"][0]
+
+        sent = await asyncio.gather(*(complete(bodies[i]) for i in order))
+    by_body = dict(zip(order, sent))
+    return [by_body[i] for i in range(len(bodies))]
+
+
+def generate(
+    base_url: str,
+    model: str,
+    scored: list[dict],
+    top_k: int,
+    seed: int,
+    timeout: float,
+) -> dict:
+    """Greedy outputs for `compare-restarts`, after the passages are scored.
+
+    Decode continues the first half of each scored passage's tokens for
+    DECODE_TOKENS tokens. It sends one request at a time, so that decode
+    kernels run without batching. Traffic sends `traffic_prompts`, all at
+    once, in an order shuffled by `seed`. These are more requests than fit in
+    one batch. They run prefix caching, chunked prefill mixed with decode,
+    CUDA-graph padding and KV block reuse, which prompt logprobs do not reach.
+
+    Raises:
+        ValueError: if the server answers with an error or an output the eval
+            cannot use.
+        requests.RequestException, aiohttp.ClientError: if a request fails.
+
+    """
+    fields = {
+        "model": model,
+        "temperature": 0.0,
+        "logprobs": top_k,
+        "return_tokens_as_token_ids": True,
+        "return_token_ids": True,
+    }
+    decode = []
+    for passage in scored:
+        ids = passage["token_ids"]
+        response = requests.post(
+            f"{base_url}/v1/completions",
+            json=fields | {"prompt": ids[: len(ids) // 2], "max_tokens": DECODE_TOKENS},
+            timeout=timeout,
+        )
+        if not response.ok:
+            raise ValueError(
+                f"the server answered {response.status_code}: {response.text[:500]}"
+            )
+        decode.append(parse_generation(response.json()["choices"][0], top_k))
+    bodies = [
+        fields | {"prompt": p, "max_tokens": TRAFFIC_TOKENS, "stop": TRAFFIC_STOP}
+        for p in traffic_prompts()
+    ]
+    choices = asyncio.run(_complete_all(base_url, bodies, seed, timeout))
+    return {
+        "decode": decode,
+        "traffic": [parse_generation(c, top_k) for c in choices],
+    }
 
 
 def kl_estimate(ref_top: list[list], cand_top: list[list]) -> float:
@@ -424,21 +604,6 @@ def check_gates(
     return failures
 
 
-def recording_distance(a: list[dict], b: list[dict]) -> float:
-    """The mean per-position KL estimate between two recordings, averaged over
-    both directions.
-
-    Unused here. A comparison over repeated server starts can build on it (see
-    "Server restarts" in the README). It is symmetric and zero for identical
-    recordings, but it is not a metric. The KL estimate covers only the top-k,
-    so it can be slightly negative. Two top-k lists that differ only in the
-    order of equal logprobs give zero.
-    """
-    return (
-        compare_passages(a, b)["kl_estimate"] + compare_passages(b, a)["kl_estimate"]
-    ) / 2
-
-
 def server_recordings(reference: dict) -> list[list[dict]]:
     """The reference's recordings, one per server: the first server's, then the
     servers `record --append` added. A reference from one server has one."""
@@ -524,11 +689,19 @@ def append_recording(reference: dict, new: dict) -> dict:
 
     Raises:
         ValueError: if the new recording is not of the same model, vLLM
-            version, server arguments, passages and top-k.
+            version, server arguments, passages, top-k and generation
+            settings.
 
     """
     ref, add = reference["metadata"], new["metadata"]
-    for key in ("model", "vllm_version", "num_passages", "passages_sha256", "top_k"):
+    for key in (
+        "model",
+        "vllm_version",
+        "num_passages",
+        "passages_sha256",
+        "top_k",
+        "generation",
+    ):
         if ref.get(key) != add.get(key):
             raise ValueError(
                 f"cannot append: {key} is {add.get(key)!r}, the reference's is "
@@ -540,16 +713,12 @@ def append_recording(reference: dict, new: dict) -> dict:
     ):
         raise ValueError("cannot append: the --server-args differ from the reference's")
     others = reference.get("other_servers", [])
-    return reference | {
-        "other_servers": others
-        + [
-            {
-                "metadata": new["metadata"],
-                "rerun_noise": new["rerun_noise"],
-                "passages": new["passages"],
-            }
-        ]
+    server = {
+        key: new[key]
+        for key in ("metadata", "rerun_noise", "passages", "decode", "traffic")
+        if key in new
     }
+    return reference | {"other_servers": others + [server]}
 
 
 def server_info(base_url: str, model: str | None, timeout: float) -> dict:
@@ -571,14 +740,17 @@ def record(
     num_runs: int = 2,
     server_args: str | None = None,
     timeout: float = 600,
+    generation: bool = False,
 ) -> dict:
     """Score the passages `num_runs` times; keep the first pass as the
     reference and, as the rerun noise, the worst drift of any later pass from
-    it.
+    it. With `generation`, then add the greedy outputs of `generate` and the
+    seed of their order.
 
     Raises:
         ValueError: if a count is out of range or the server's response is
             not usable.
+        aiohttp.ClientError: if a traffic request fails.
 
     """
     if num_runs < 2:
@@ -597,7 +769,7 @@ def record(
     noise = rerun_noise(
         itertools.chain([first], (score() for _ in range(num_runs - 1)))
     )
-    return {
+    result: dict = {
         "metadata": info
         | {
             "server_args": server_args,
@@ -610,6 +782,19 @@ def record(
         "rerun_noise": noise,
         "passages": first,
     }
+    if generation:
+        seed = secrets.randbelow(2**31)
+        result |= generate(base_url, info["model"], first, top_k, seed, timeout)
+        result["metadata"] |= {
+            "generation": {
+                "decode_tokens": DECODE_TOKENS,
+                "num_questions": NUM_QUESTIONS,
+                "num_shots": NUM_SHOTS,
+                "traffic_tokens": TRAFFIC_TOKENS,
+            },
+            "seed": seed,
+        }
+    return result
 
 
 def compare(
@@ -679,9 +864,10 @@ def compare(
             f"the reference's {sum(map(len, states))} fresh servers fall into "
             f"{len(states)} states ({'; '.join(map(str, states))}): its own "
             "restarts differ, so a candidate would fail the gates without any "
-            "change of its own. Telling a change from this noise needs a "
-            "comparison over repeated server starts, which this eval does not "
-            f'make; see "Server restarts" in the README{reruns}'
+            "change of its own. Telling a change from this noise needs "
+            "recordings of several freshly started servers of each build, "
+            'compared with compare-restarts; see "Server restarts" in the '
+            f"README{reruns}"
         )
     check_noise_sample(noise, **gates)
     scored = score_passages(
@@ -699,6 +885,391 @@ def compare(
         "failures": failures,
         "passed": not failures,
     }
+
+
+# The comparison over repeated server starts. Its statistics are those of
+# #69278: a permutation test over the servers, on KL ratios.
+
+
+def bucketed_kl(
+    ids_a: np.ndarray, lp_a: np.ndarray, ids_b: np.ndarray, lp_b: np.ndarray
+) -> np.ndarray:
+    """KL(a || b) per top-k list on the last axis, a lower bound on the true KL.
+
+    Ids both lists hold count one by one. The rest of the vocab falls in two
+    buckets: the ids only a lists, and the ids a doesn't list. Merging ids
+    never raises KL. b's mass on the first bucket is unknown. Each of its ids
+    has at most b's smallest listed probability, and the bound takes the mass
+    in that range that gives the least KL. Padding has id -1 and logprob -inf.
+    """
+    pa = np.exp(lp_a.astype(np.float64))
+    pb = np.exp(lp_b.astype(np.float64))
+    listed = pa != 0
+    match = (ids_a[..., :, None] == ids_b[..., None, :]) & listed[..., None]
+    shared = match.any(axis=-1)
+    pb_shared = (match * pb[..., None, :]).sum(axis=-1)
+    only_a = listed & ~shared
+    a_only = np.where(only_a, pa, 0.0).sum(axis=-1)
+    a_shared = np.where(shared, pa, 0.0).sum(axis=-1)
+    # Floored alike, so that identical lists give exactly 0.
+    a_rest = np.maximum(1 - a_shared - a_only, TAIL_FLOOR)
+    b_off = np.maximum(1 - pb_shared.sum(axis=-1), TAIL_FLOOR)  # off shared ids
+    # b's mass on the ids only a lists. The KL falls until that mass reaches
+    # its share of b_off in proportion to a's. b can't give it more than this.
+    b_only_max = np.minimum(only_a.sum(axis=-1) * pb.min(axis=-1), 1 - pb.sum(axis=-1))
+    b_only = np.minimum(
+        b_off * a_only / np.maximum(a_only + a_rest, TAIL_FLOOR),
+        np.maximum(b_only_max, TAIL_FLOOR),
+    )
+    b_rest = np.maximum(b_off - b_only, TAIL_FLOOR)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        terms = np.where(shared, pa * (np.log(pa) - np.log(pb_shared)), 0.0)
+        only = np.where(a_only > 0, a_only * np.log(a_only / b_only), 0.0)
+        rest = a_rest * np.log(a_rest / b_rest)
+    return terms.sum(axis=-1) + only + rest
+
+
+def _top_arrays(tops: list[list], top_k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Ids and logprobs of top-k lists, as arrays [lists, top_k]."""
+    ids = np.full((len(tops), top_k), -1, np.int64)
+    lp = np.full((len(tops), top_k), -np.inf)
+    for i, top in enumerate(tops):
+        for k, (tok, val) in enumerate(top[:top_k]):
+            # As in compare_passages, a logprob above 0 (rounding) is read as 0.
+            ids[i, k], lp[i, k] = tok, min(val, 0.0)
+    return ids, lp
+
+
+def server_arrays(server: dict, top_k: int) -> dict:
+    """One server's recordings as arrays. Passages: per passage, top-k ids and
+    logprobs [positions, top_k]. Decode and traffic, when recorded: per output,
+    tokens padded with -1 [outputs, length], top-k ids and logprobs [outputs,
+    length, top_k], lengths and texts."""
+    passages = [
+        _top_arrays([pos["top"] for pos in p["positions"]], top_k)
+        for p in server["passages"]
+    ]
+    arrays = {
+        "passages": {"ids": [a[0] for a in passages], "lp": [a[1] for a in passages]}
+    }
+    for part in ("decode", "traffic"):
+        if part not in server:
+            continue
+        outputs = server[part]
+        # Every server's outputs of a part get the same width, its max_tokens.
+        length = server["metadata"]["generation"][f"{part}_tokens"]
+        tokens = np.full((len(outputs), length), -1, np.int64)
+        ids = np.full((len(outputs), length, top_k), -1, np.int64)
+        lp = np.full((len(outputs), length, top_k), -np.inf)
+        for i, out in enumerate(outputs):
+            n = len(out["token_ids"])
+            tokens[i, :n] = out["token_ids"]
+            if n:
+                ids[i, :n], lp[i, :n] = _top_arrays(out["top"], top_k)
+        arrays[part] = {
+            "tokens": tokens,
+            "ids": ids,
+            "lp": lp,
+            "lengths": np.array([len(o["token_ids"]) for o in outputs]),
+            "text": [o["text"] for o in outputs],
+        }
+    return arrays
+
+
+def passage_kls(a: dict, b: dict) -> np.ndarray:
+    """Each passage's mean KL over its positions."""
+    return np.array(
+        [
+            bucketed_kl(ids_a, lp_a, ids_b, lp_b).mean()
+            for ids_a, lp_a, ids_b, lp_b in zip(a["ids"], a["lp"], b["ids"], b["lp"])
+        ]
+    )
+
+
+def generated_kls(a: dict, b: dict) -> np.ndarray:
+    """Each output's mean KL over the positions both servers condition alike:
+    up to and including the first differing token, or the shorter output's
+    end. An output with no such position counts as 0."""
+    n = np.minimum(a["lengths"], b["lengths"])
+    differ = a["tokens"] != b["tokens"]
+    before = np.cumsum(differ, axis=1) - differ
+    compared = (before == 0) & (np.arange(differ.shape[1]) < n[:, None])
+    kl = np.zeros(compared.shape)
+    kl[compared] = bucketed_kl(
+        a["ids"][compared], a["lp"][compared], b["ids"][compared], b["lp"][compared]
+    )
+    return kl.sum(axis=1) / np.maximum(compared.sum(axis=1), 1)
+
+
+def mean(values: np.ndarray) -> float:
+    """The mean, independent of the values' order, so that splits with the same
+    KLs tie exactly."""
+    return math.fsum(values.ravel().tolist()) / values.size
+
+
+def split_score(matrix: np.ndarray, part: str, ref: tuple[int, ...]) -> float:
+    """Mean KL across the groups over the mean KL between restarts.
+
+    Passage and decode restarts are often bit-identical, so their noise is
+    pooled from both groups. Traffic noise comes from the reference group
+    alone: random KV-cache corruption makes a candidate's servers disagree with
+    each other, and pooling would count that as noise.
+    """
+    cand = tuple(i for i in range(len(matrix)) if i not in ref)
+    groups = (ref, cand) if part != "traffic" else (ref,)
+    between = mean(matrix[np.ix_(ref, cand)])  # KL(reference || candidate)
+    noise = mean(
+        np.concatenate(
+            [matrix[np.ix_(g, g)][~np.eye(len(g), dtype=bool)] for g in groups]
+        )
+    )
+    if noise == 0:  # bit-identical restarts: any difference is beyond noise
+        return 0.0 if between == 0 else math.inf
+    return between / noise
+
+
+def decide(matrices: dict[str, np.ndarray], n: int) -> dict:
+    """The verdict from each part's KL matrix between servers, the reference's
+    n servers first: `[i][j]` is KL(server i || server j).
+
+    A split of the servers into two groups scores the largest of its parts'
+    ratios, each about 1 when nothing changed. The builds separate when the
+    real split scores above every other split. Builds that are the same do so
+    1 time in the number of splits. The verdict is "same" when they do not
+    separate. It is "changed" when they do and that chance is at most CHANCE,
+    and "more" when they do with fewer splits.
+    """
+    total = len(next(iter(matrices.values())))
+    real = tuple(range(n))
+    others = (s for s in itertools.combinations(range(total), n) if s != real)
+    ratios = np.array(
+        [
+            [split_score(m, part, ref) for part, m in matrices.items()]
+            for ref in (real, *others)
+        ]
+    )
+    scores = ratios.max(axis=1)
+    needed = float(scores[1:].max())  # the real split must beat every other
+    if scores[0] <= needed:
+        verdict = "same"
+    elif 1 / len(scores) <= CHANCE:
+        verdict = "changed"
+    else:
+        verdict = "more"
+    return {
+        "ratios": dict(zip(matrices, ratios[0].tolist())),
+        "score": float(scores[0]),
+        "needed": needed,
+        "p": int((scores >= scores[0]).sum()) / len(scores),
+        "splits": len(scores),
+        "servers": (n, total - n),
+        "verdict": verdict,
+    }
+
+
+def all_servers(recording: dict) -> list[dict]:
+    """Each server of a `record` file, the first server first: its metadata
+    and its recordings."""
+    first = {k: v for k, v in recording.items() if k != "other_servers"}
+    return [first, *recording.get("other_servers", [])]
+
+
+def check_restart_sides(refs: list[dict], cands: list[dict]) -> None:
+    """Raise ValueError unless the servers of the two sides can be compared."""
+    # Take as many candidate servers as reference servers, all bit-identical
+    # within their build. A change then scores infinite for the reversed
+    # split too, and no split is alone on top.
+    most = STAGES[-1][0]
+    if not 1 <= len(cands) < len(refs) <= most:
+        raise ValueError(
+            f"{len(refs)} reference and {len(cands)} candidate servers: "
+            f"compare-restarts takes 2 to {most} reference servers and fewer "
+            "candidate servers"
+        )
+    for side, servers in (("reference", refs), ("candidate", cands)):
+        versions = {s["metadata"].get("vllm_version") for s in servers}
+        if len(versions) > 1:
+            raise ValueError(
+                f"the {side} servers come from vLLM {sorted(map(str, versions))}: "
+                "give the servers of one build per side"
+            )
+    first = refs[0]
+    for server in refs + cands:
+        meta = server["metadata"]
+        for key in ("model", "num_passages", "passages_sha256", "top_k", "generation"):
+            if meta.get(key) != first["metadata"].get(key):
+                raise ValueError(
+                    f"the servers differ in {key}: record every server with the "
+                    "same model, settings and passages, all with or all without "
+                    "--generation"
+                )
+        if shlex.split(meta.get("server_args") or "") != shlex.split(
+            first["metadata"].get("server_args") or ""
+        ):
+            raise ValueError("the servers' --server-args differ")
+        tokens = [p["token_ids"] for p in server["passages"]]
+        if tokens != [p["token_ids"] for p in first["passages"]]:
+            raise ValueError(
+                "the passages tokenize differently: compare the same model and "
+                "tokenizer"
+            )
+    seeds = [s["metadata"]["seed"] for s in refs + cands if "seed" in s["metadata"]]
+    if len(set(seeds)) < len(seeds):
+        raise ValueError("two servers share a seed: the same recording was given twice")
+
+
+def where(kls: np.ndarray, part: str, n: int, ref: dict, cand: dict) -> list[str]:
+    """Where the builds differ most in a part, for a reader about to debug it.
+
+    It names the item that differs most across builds beyond its restarts,
+    and how the first server of each build reads it. `kls` holds the
+    reference's n servers first; `ref` and `cand` are `server_arrays`.
+    """
+    across = kls[:n, n:].mean(axis=(0, 1))
+    within = kls[:n, :n][~np.eye(n, dtype=bool)].max(axis=0)
+    item = int(np.argmax(across - within))
+    unit = "passages" if part == "passages" else "outputs"
+    head = (
+        f"Where: {part}, {int((across > within).sum())} of {len(across)} {unit} "
+        "differ more across builds than between restarts; most, "
+        f"{unit[:-1]} {item}"
+    )
+    if part == "passages":
+        a, b = (
+            (s["passages"]["ids"][item], s["passages"]["lp"][item]) for s in (ref, cand)
+        )
+        t = int(np.argmax(bucketed_kl(*a, *b)))
+        tops = [
+            ", ".join(f"{i} ({math.exp(x):.3f})" for i, x in zip(ids[t, :3], lp[t, :3]))
+            for ids, lp in (a, b)
+        ]
+        return [
+            f"{head}, at position {t} (token ids, probabilities)",
+            f"  reference: {tops[0]}",
+            f"  candidate: {tops[1]}",
+        ]
+    a, b = (s[part]["text"][item] for s in (ref, cand))
+    same = len(os.path.commonprefix([a, b]))
+    start = max(0, same - 40)
+    return [
+        f"{head}, whose first servers' outputs agree for {same} characters",
+        f"  reference: {'…' * (start > 0)}{a[start : same + 60]!r}",
+        f"  candidate: {'…' * (start > 0)}{b[start : same + 60]!r}",
+    ]
+
+
+def compare_restarts(reference: dict, candidate: dict) -> dict:
+    """Whether the candidate build differs from the reference build by more
+    than freshly started servers of the reference differ from each other.
+
+    Both are `record` files of freshly started servers, one recording per
+    server. Each part (passages, and decode and traffic when recorded) gives
+    a matrix of KLs between the servers, and `decide` makes the verdict.
+
+    Raises:
+        ValueError: if the servers cannot be compared (`check_restart_sides`).
+        KeyError: if a file lacks a field the comparison needs.
+
+    """
+    refs, cands = all_servers(reference), all_servers(candidate)
+    check_restart_sides(refs, cands)
+    top_k = refs[0]["metadata"]["top_k"]
+    arrays = [server_arrays(s, top_k) for s in refs + cands]
+    kl_of = {"passages": passage_kls, "decode": generated_kls, "traffic": generated_kls}
+    parts = [p for p in kl_of if p in arrays[0]]
+    # [i][j][item] is KL(server i || server j) on one passage or output.
+    items = {
+        part: np.array(
+            [[kl_of[part](a[part], b[part]) for b in arrays] for a in arrays]
+        )
+        for part in parts
+    }
+    matrices = {part: kls.mean(axis=-1) for part, kls in items.items()}
+    result = decide(matrices, len(refs))
+    part = max(result["ratios"], key=result["ratios"].get)
+    first = compare_passages(refs[0]["passages"], cands[0]["passages"])
+    if "traffic" in arrays[0]:
+        ref_out, cand_out = refs[0]["traffic"], cands[0]["traffic"]
+        first["traffic_outputs_differ"] = sum(
+            a["token_ids"] != b["token_ids"] for a, b in zip(ref_out, cand_out)
+        ) / len(ref_out)
+    return {
+        "first_servers": first,
+        **result,
+        "where": where(items[part], part, len(refs), arrays[0], arrays[len(refs)]),
+        # Enough to redo the verdict without the recordings.
+        "matrices": {part: m.tolist() for part, m in matrices.items()},
+    }
+
+
+def render_restarts(result: dict) -> str:
+    """The report of `compare_restarts`."""
+
+    def times(x: float) -> str:
+        return f"{x:,.2f}×" if math.isfinite(x) else "∞×"
+
+    first, (n, m) = result["first_servers"], result["servers"]
+    got, needed = times(result["score"]), times(result["needed"])
+    parts = ", ".join(f"{part} {times(x)}" for part, x in result["ratios"].items())
+    odds = f"builds that are the same read this way 1 in {result['splits']:,} times"
+    if result["verdict"] == "same":
+        verdict = (
+            f"Verdict: same within restart noise, {got} is not above the {needed} "
+            f"needed (p = {result['p']:.4f} over {result['splits']:,} splits)"
+        )
+    elif result["verdict"] == "changed":
+        verdict = f"Verdict: CHANGED, {got} is above the {needed} needed; {odds}"
+    else:
+        refs, cands = next((s for s in STAGES if s[1] > m), STAGES[-1])
+        verdict = (
+            f"Undecided: the builds differ, {got} against the {needed} needed, "
+            f"but {odds}. The next stage takes {max(n, refs)} reference and "
+            f"{cands} candidate servers: add them with record --append"
+        )
+    line = (
+        f"First servers: mean NLL change {first['nll_rel_change']:+.4%}, "
+        f"top-1 agreement {first['top1_agreement']:.4%}, "
+        f"KL estimate {first['kl_estimate']:.4g} nats"
+    )
+    if "traffic_outputs_differ" in first:
+        line += f", {first['traffic_outputs_differ']:.1%} of traffic outputs differ"
+    noise = (
+        f"Across builds over restart noise, {n} reference and {m} candidate "
+        f"servers: {parts}"
+    )
+    located = result["where"] if result["verdict"] != "same" else []
+    return "\n".join([line, noise, verdict, *located])
+
+
+def jsonable(x):
+    """The value with infinite floats as strings, which JSON lacks."""
+    if isinstance(x, dict):
+        return {k: jsonable(v) for k, v in x.items()}
+    return str(x) if isinstance(x, float) and not math.isfinite(x) else x
+
+
+def compare_restarts_main(args: argparse.Namespace) -> int:
+    """`compare-restarts`: exit 0 for same, 1 for changed, 2 on an error and
+    3 when the next stage's servers are needed."""
+    try:
+        with open(args.reference) as f:
+            reference = json.load(f)
+        with open(args.candidate) as f:
+            candidate = json.load(f)
+        result = compare_restarts(reference, candidate)
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 2
+    print(render_restarts(result))
+    if args.save_results:
+        try:
+            with open(args.save_results, "w") as f:
+                json.dump(jsonable(result), f, indent=2)
+        except OSError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 2
+        print(f"Results saved to {args.save_results}")
+    return {"same": 0, "changed": 1, "more": 3}[result["verdict"]]
 
 
 def main() -> int:
@@ -753,6 +1324,30 @@ def main() -> int:
             "the same build, with empty caches"
         ),
     )
+    record_parser.add_argument(
+        "--generation",
+        action="store_true",
+        help=(
+            "Also record greedy decode, one request at a time, and batched "
+            "traffic, for compare-restarts. Every server of a file must be "
+            "recorded with it, or none"
+        ),
+    )
+    restarts_parser = subparsers.add_parser(
+        "compare-restarts",
+        help=(
+            "Compare the freshly started servers of two record files with a "
+            "permutation test, when compare exits 3"
+        ),
+    )
+    restarts_parser.add_argument("--reference", type=str, required=True)
+    restarts_parser.add_argument(
+        "--candidate",
+        type=str,
+        required=True,
+        help="A record file of the candidate build, with fewer servers",
+    )
+    restarts_parser.add_argument("--save-results", type=str)
     compare_parser.add_argument("--reference", type=str, required=True)
     compare_parser.add_argument(
         "--max-nll-rel-change",
@@ -775,6 +1370,8 @@ def main() -> int:
     )
     compare_parser.add_argument("--save-results", type=str)
     args = parser.parse_args()
+    if args.mode == "compare-restarts":
+        return compare_restarts_main(args)
     base_url = f"{args.host}:{args.port}"
 
     try:
@@ -787,6 +1384,7 @@ def main() -> int:
                 num_runs=args.num_runs,
                 server_args=args.server_args,
                 timeout=args.request_timeout_seconds,
+                generation=args.generation,
             )
             # This server's own noise, before appending to the reference.
             server_noise = result["rerun_noise"]
@@ -825,11 +1423,12 @@ def main() -> int:
                     file=sys.stderr,
                 )
             if len(states) > 1:
-                # The recordings are kept for a comparison over repeated
-                # starts; compare refuses this reference (exit 3).
+                # The recordings are kept for compare-restarts; compare
+                # refuses this reference (exit 3).
                 print(
                     f"Restart noise: the reference's servers are in {len(states)} "
-                    "states; compare would stop with exit 3",
+                    "states; compare would stop with exit 3, and compare-restarts "
+                    "compares such files",
                     file=sys.stderr,
                 )
                 return 3
@@ -855,6 +1454,7 @@ def main() -> int:
         AttributeError,
         OSError,
         requests.RequestException,
+        aiohttp.ClientError,
     ) as e:
         if isinstance(e, RestartNoiseError):
             print(f"Restart noise: {e}", file=sys.stderr)

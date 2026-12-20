@@ -17,6 +17,7 @@ import shlex
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -32,10 +33,11 @@ from .logprob_drift_eval import (
     check_noise_sample,
     compare,
     compare_passages,
+    compare_restarts,
     kl_estimate,
     parse_prompt_logprobs,
     record,
-    recording_distance,
+    render_restarts,
     rerun_noise,
     restart_states,
     worst_rerun_noise,
@@ -553,12 +555,6 @@ def test_worst_rerun_noise_refuses_a_nan_on_any_server():
             worst_rerun_noise(reference)
 
 
-def test_recording_distance_is_symmetric_and_zero_for_identical_recordings():
-    assert recording_distance(_scored(), _scored()) == 0.0
-    a, b = _scored(), _scored(temperature=1.5)
-    assert recording_distance(a, b) == recording_distance(b, a) > 0.0
-
-
 def test_compare_stops_on_restart_noise(fake_server):
     noisy = _with_servers(_reference(None), _scored(temperature=1.5))
     # It stops before scoring: the empty queue would raise if a pass were asked.
@@ -655,6 +651,7 @@ def test_compare_checks_every_servers_rerun_noise(fake_server):
         ("passages_sha256", "other"),
         ("top_k", TOP_K + 1),
         ("server_args", "--enforce-eager"),
+        ("generation", {"decode_tokens": 1}),
     ],
 )
 def test_append_refuses_another_build_or_setting(key, value):
@@ -692,6 +689,43 @@ def test_record_append_and_compare_exit_codes(
     assert fake_server == []
 
 
+def test_record_generation_keeps_outputs_and_seed(fake_server, monkeypatch):
+    outputs = {"decode": ["d"], "traffic": ["t"]}
+    monkeypatch.setattr(logprob_drift_eval, "generate", lambda *args: outputs)
+    fake_server.extend([_scored(), _scored()])
+    recorded = record("http://unused", generation=True)
+    assert recorded["traffic"] == ["t"] and recorded["decode"] == ["d"]
+    meta = recorded["metadata"]
+    assert meta["generation"]["traffic_tokens"] > 0 and isinstance(meta["seed"], int)
+    # --append keeps the outputs of the added server.
+    appended = append_recording(recorded, recorded)
+    assert appended["other_servers"][0]["traffic"] == ["t"]
+    fake_server.extend([_scored(), _scored()])
+    assert "generation" not in record("http://unused")["metadata"]
+
+
+def test_compare_restarts_exit_codes(fake_server, monkeypatch, tmp_path, capsys):
+    ref_file, cand_file = str(tmp_path / "ref.json"), str(tmp_path / "cand.json")
+    # Three reference servers, then one candidate server.
+    for i in range(3):
+        fake_server.extend([_scored(), _scored()])
+        argv = ["record", "--output", ref_file] + (["--append"] if i else [])
+        assert _run_main(monkeypatch, *argv) == 0
+    restarts = ["compare-restarts", "--reference", ref_file, "--candidate", cand_file]
+    fake_server.extend([_scored(), _scored()])
+    assert _run_main(monkeypatch, "record", "--output", cand_file) == 0
+    assert _run_main(monkeypatch, *restarts) == 0
+    assert "Verdict: same" in capsys.readouterr().out
+    # A candidate that differs at every position, against 3 reference servers:
+    # 4 splits are too few to call it changed, so the next stage is needed.
+    fake_server.extend([_scored(temperature=1.5), _scored(temperature=1.5)])
+    assert _run_main(monkeypatch, "record", "--output", cand_file) == 0
+    assert _run_main(monkeypatch, *restarts) == 3
+    assert "next stage takes 4 reference and 2 candidate" in capsys.readouterr().out
+    missing = str(tmp_path / "missing.json")
+    assert _run_main(monkeypatch, *restarts[:-1], missing) == 2
+
+
 # Freshly started servers the GPU test records the reference on.
 REFERENCE_SERVERS = 3
 
@@ -710,7 +744,12 @@ def test_logprob_drift_correctness(config_filename, tmp_path):
     It can still fail in two ways. With zero bars, it fails if that server's
     later passes differ although its first two did not. On a server whose
     passes differ, it fails with the false-alarm chance of check_noise_sample,
-    at most 3 in 60."""
+    at most 3 in 60.
+
+    The servers also record greedy generation, and compare_restarts compares
+    the first servers with the last one. Its 3 splits are too few for a
+    "changed" verdict. The test checks that real outputs give KL matrices
+    that are 0 on the diagonal and finite and not negative elsewhere."""
     eval_config = yaml.safe_load(config_filename.read_text(encoding="utf-8"))
     server_args = shlex.split(eval_config.get("server_args", ""))
     server_args.append("--disable-uvicorn-access-log")
@@ -743,6 +782,7 @@ def test_logprob_drift_correctness(config_filename, tmp_path):
             top_k=eval_config["top_k"],
             num_runs=num_runs,
             server_args=args,
+            generation=True,
         )
 
     reference = None
@@ -757,6 +797,8 @@ def test_logprob_drift_correctness(config_filename, tmp_path):
             reference = (
                 recorded if reference is None else append_recording(reference, recorded)
             )
+            if i == REFERENCE_SERVERS - 2:
+                first_servers = reference
             if i < REFERENCE_SERVERS - 1:
                 continue
             states = restart_states(reference)
@@ -776,3 +818,11 @@ def test_logprob_drift_correctness(config_filename, tmp_path):
     print(f"  Mean NLL change: {drift['nll_rel_change']:+.4%}")
     print(f"  Top-1 agreement: {drift['top1_agreement']:.4%}")
     assert result["passed"], result["failures"]
+
+    restarts = compare_restarts(first_servers, recorded)
+    print("\n".join(f"  {line}" for line in render_restarts(restarts).splitlines()))
+    assert set(restarts["matrices"]) == {"passages", "decode", "traffic"}
+    for part, kls in restarts["matrices"].items():
+        kls = np.array(kls)
+        assert np.all(np.diag(kls) == 0) and np.all(np.isfinite(kls)), part
+        assert np.all(kls >= -1e-12), part

@@ -1656,4 +1656,4 @@ steps:
   device: cpu-small
   commands:
   # The GPU test skips without CUDA; the other tests use synthetic data.
-  - pytest -v -s evals/logprob_drift/test_logprob_drift.py
+  - pytest -v -s evals/logprob_drift/test_logprob_drift.py evals/logprob_drift/test_logprob_drift_stats.py
