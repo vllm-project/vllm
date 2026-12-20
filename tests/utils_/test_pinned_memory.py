@@ -19,7 +19,7 @@ JUST_OVER_A_POWER_OF_TWO = (64 << 20) + 4096
 
 
 def _caching_allocator_bytes() -> int:
-    return torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
+    return torch.cuda.host_memory_stats().get("active_bytes.current", 0)
 
 
 @requires_cuda_alike

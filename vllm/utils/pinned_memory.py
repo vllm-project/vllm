@@ -101,6 +101,13 @@ def empty_pinned(
     return flat.view(dtype).as_strided(shape, strides)
 
 
+def empty_pinned_like(tensor: torch.Tensor) -> torch.Tensor:
+    """`empty_pinned` with the strides `torch.empty_like` would give: those of
+    `tensor` if it is non-overlapping and dense, contiguous otherwise."""
+    stride = torch.empty_like(tensor, device="meta").stride()
+    return empty_pinned(tensor.size(), tensor.dtype, stride=stride)
+
+
 def _cudart():
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 

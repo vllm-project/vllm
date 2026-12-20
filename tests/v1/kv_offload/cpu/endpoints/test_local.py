@@ -397,14 +397,14 @@ def test_private_rows_pin_their_exact_size(default_vllm_config):
             ]
         ],
     )
-    before = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
+    before = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
 
     endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches, blocks_per_chunk=1, num_cpu_chunks=num_cpu_chunks
     )
     try:
-        cached = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
-        assert cached - before < num_cpu_chunks * page_size_bytes
+        after = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
+        assert after == before
         assert [rows.num_rows for rows in endpoint.cpu_rows] == [num_cpu_chunks] * 2
     finally:
         endpoint.cleanup()

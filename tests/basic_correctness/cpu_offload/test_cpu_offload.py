@@ -117,10 +117,23 @@ def test_mrv2_weight_offloading(
     not current_platform.is_cuda_alike() or not is_pin_memory_available(),
     reason="exact pinning is CUDA/ROCm only",
 )
+@pytest.mark.parametrize(
+    "make_weight",
+    [
+        pytest.param(lambda **kw: torch.randn(33 << 19, **kw), id="dense"),
+        pytest.param(lambda **kw: torch.randn(33, 1 << 20, **kw)[:, ::2], id="sliced"),
+        pytest.param(
+            lambda **kw: torch.randn(1, 33 << 18, **kw).expand(2, -1), id="expanded"
+        ),
+    ],
+)
 @pytest.mark.parametrize("disable_uva", [False, True])
-def test_uva_offload_pins_weights_at_their_exact_size(monkeypatch, disable_uva):
+def test_uva_offload_pins_weights_at_their_exact_size(
+    monkeypatch, disable_uva, make_weight
+):
     """Offloaded weights live as long as the model, so they must not go through
-    torch's caching host allocator, which would pin 64 MiB for this 33 MiB one.
+    torch's caching host allocator, which would pin 64 MiB for these 33 MiB ones.
+    Like `.to("cpu")`, only a non-overlapping dense weight keeps its strides.
     """
     monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY", "0")
     monkeypatch.setenv("VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", str(int(disable_uva)))
@@ -129,18 +142,19 @@ def test_uva_offload_pins_weights_at_their_exact_size(monkeypatch, disable_uva):
         device = current_platform.device_type
         module = nn.Module()
         module.weight = nn.Parameter(
-            torch.randn(33 << 19, dtype=torch.bfloat16, device=device),
-            requires_grad=False,
+            make_weight(dtype=torch.bfloat16, device=device), requires_grad=False
         )
         expected = module.weight.detach().clone()
-        before = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
+        before = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
 
         offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
         offloader.wrap_modules(iter([module]))
-        after = torch.cuda.host_memory_stats().get("allocated_bytes.current", 0)
+        after = torch.cuda.host_memory_stats().get("active_bytes.current", 0)
+        pinned_bytes = module.weight.untyped_storage().nbytes()
 
         assert after == before
         assert offloader.cpu_offload_bytes == expected.nbytes
+        assert pinned_bytes == expected.nbytes
         if disable_uva:
             assert module.weight.data.is_pinned()
         else:
