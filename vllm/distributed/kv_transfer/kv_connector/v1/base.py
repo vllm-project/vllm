@@ -246,6 +246,15 @@ class KVConnectorBase_V1(ABC):
         return True
 
     @classmethod
+    def supports_local_snapshots(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Can this connector use local snapshots with its block transfers?
+
+        Loads must report completion before the engine publishes a prefix.
+        Stores must keep source blocks live until the transfer completes.
+        """
+        return False
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         """How the connector's workers reach the device KV cache, as
         `KVCacheAccess` flags, which decide how the extensible KV cache
