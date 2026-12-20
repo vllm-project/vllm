@@ -136,6 +136,48 @@ class TestDCPCommBackendConfig:
         )
         assert config.dcp_comm_backend == "ag_rs"
 
+    @pytest.mark.parametrize(
+        ("rocm", "requested", "pcp_size", "dsa", "expected"),
+        [
+            (True, None, 1, False, "a2a"),
+            # Other platforms keep the global default.
+            (False, None, 1, False, None),
+            # An explicit backend stays.
+            (True, "ag_rs", 1, False, "ag_rs"),
+            # PCP+DCP supports only ag_rs.
+            (True, None, 4, False, None),
+            # Kimi-K3.1 (DSA) keeps the global default.
+            (True, None, 1, True, None),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "arch", ["KimiK3ForConditionalGeneration", "KimiK3MTPModel"]
+    )
+    def test_kimi_k3_model_default(
+        self, monkeypatch, arch, rocm, requested, pcp_size, dsa, expected
+    ):
+        """Dense Kimi-K3 asks for a2a on ROCm when PCP is off."""
+        from types import SimpleNamespace
+
+        from vllm.model_executor.models import config as models_config
+
+        monkeypatch.setattr(models_config.current_platform, "is_rocm", lambda: rocm)
+        parallel_config = ParallelConfig(dcp_comm_backend=requested)
+        parallel_config.prefill_context_parallel_size = pcp_size
+        vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(dsa_config={} if dsa else None)
+            ),
+            parallel_config=parallel_config,
+            cache_config=SimpleNamespace(cache_dtype="fp8"),
+            attention_config=SimpleNamespace(backend=None),
+            speculative_config=None,
+        )
+
+        models_config.MODELS_CONFIG_MAP[arch].verify_and_update_config(vllm_config)
+
+        assert parallel_config.dcp_comm_backend == expected
+
 
 class TestLSEWeightedCombine:
     """Test LSE-weighted combination logic (CPU only, no GPU).

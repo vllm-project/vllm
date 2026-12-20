@@ -1067,14 +1067,22 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         """Default the kv-cache dtype when the text backbone carries DSA:
         per-tensor fp8 for FLASHINFER_MLA_SPARSE, the default on SM10x, and
-        "fp8_ds_mla" otherwise."""
+        "fp8_ds_mla" otherwise. Dense Kimi-K3 on ROCm defaults to the A2A
+        DCP combine."""
         hf_config = vllm_config.model_config.hf_config
         # Multimodal composite configs carry dsa_config on text_config;
         # text-only models have it at the top level.
         hf_text_config = getattr(hf_config, "text_config", hf_config)
         if getattr(hf_text_config, "dsa_config", None) is None:
+            # On MI355X the A2A combine is faster than all-gather +
+            # reduce-scatter. PCP+DCP supports only the latter.
+            parallel_config = vllm_config.parallel_config
+            if (
+                current_platform.is_rocm()
+                and parallel_config.prefill_context_parallel_size == 1
+            ):
+                parallel_config.set_dcp_defaults(comm_backend="a2a")
             return
-        from vllm.platforms import current_platform
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
         cache_config = vllm_config.cache_config
