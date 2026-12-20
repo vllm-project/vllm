@@ -1498,7 +1498,7 @@ mod tests {
             code: RequestError::VALIDATION_ERROR.into(),
             message: "Invalid structured outputs.".into(),
             retryable: false,
-            // The scheduler can add cache reasons to an existing validation error.
+            // Cache reasons alone must not trigger CACHE_LOAD_FAILED details.
             reasons: vec!["KV_LOAD_FAILED".into()],
         };
         let fin = finished(FinishReason::Error(Some(Box::new(error))));
