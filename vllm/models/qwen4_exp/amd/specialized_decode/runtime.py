@@ -81,6 +81,33 @@ def gdn_groups(layer_types: list[str], ple_layers: set[int]) -> list[list[int]]:
     return groups
 
 
+# The gfx942 GPU the launches are validated on, as vllm.platforms.rocm names it
+# (the MI325X and the MI300X HF share its architecture and are refused).
+GFX942_DEVICE = "AMD_Instinct_MI300X"
+
+
+def launch_arch() -> str | None:
+    """The architecture GPU 0 runs the launches as: "gfx950", "gfx942" (an MI300X:
+    the split plan with bf16 experts, see the README), or None (unsupported)."""
+    from vllm.platforms import current_platform
+
+    arch = torch.cuda.get_device_properties(0).gcnArchName
+    if "gfx950" in arch:
+        return "gfx950"
+    if "gfx942" in arch and current_platform.get_device_name(0) == GFX942_DEVICE:
+        return "gfx942"
+    return None
+
+
+def _gfx942() -> bool:
+    """Whether the launches are compiled for gfx942: the split plan, bf16 experts and
+    steps of at most `GFX942_MAX_T` rows (its 64 KB of LDS, no MXFP4 MFMA, FNUZ
+    FP8)."""
+    from .mono.common.arch import GFX942
+
+    return GFX942
+
+
 def unsupported(vllm_config: VllmConfig) -> list[str]:
     """Why `--monokernel` cannot serve this deployment (empty: it can)."""
     from vllm.platforms import current_platform
@@ -97,9 +124,10 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     if not current_platform.is_rocm():
         reasons.append("not ROCm")
     else:
-        arch = torch.cuda.get_device_properties(0).gcnArchName
-        if "gfx950" not in arch:
-            reasons.append(f"GPU {arch} (gfx950 only)")
+        if launch_arch() is None:
+            arch = torch.cuda.get_device_properties(0).gcnArchName
+            name = current_platform.get_device_name(0)
+            reasons.append(f"GPU {arch} {name} (gfx950, or an MI300X, only)")
         cus = torch.cuda.get_device_properties(0).multi_processor_count
         if cus < BLOCKS:
             reasons.append(f"{cus} CUs (a launch needs {BLOCKS}, a whole GPU)")
@@ -107,6 +135,16 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         import flydsl  # noqa: F401
     except ImportError:
         reasons.append("FlyDSL is not installed")
+    else:
+        # FlyDSL compiles for an overridden architecture (FLYDSL_GPU_ARCH,
+        # HSA_OVERRIDE_GFX_VERSION) or the first GPU it finds: it must be GPU 0's.
+        # Asked only on a GPU the launches take: without a ROCm GPU to find,
+        # FlyDSL's detection raises instead of answering.
+        if current_platform.is_rocm() and (got := launch_arch()) is not None:
+            from .mono.common.arch import target_arch
+
+            if not target_arch().startswith(got):
+                reasons.append(f"FlyDSL compiles for {target_arch()}, GPU 0 is {got}")
     for what, size in (
         ("tensor", pc.tensor_parallel_size),
         ("pipeline", pc.pipeline_parallel_size),
@@ -367,7 +405,8 @@ class MonoDecode:
                 + "; ".join(reasons or [str(fmts)])
             )
         self.moe_fmt = cast(str, fmts.pop())
-        self.max_reqs = min(self.max_reqs, MAX_ROWS // self.L)
+        max_rows = mono.config.GFX942_MAX_T if _gfx942() else MAX_ROWS
+        self.max_reqs = min(self.max_reqs, max_rows // self.L)
         for i in sorted(self.in_group):
             self.views[i] = _Views.build(layers[i], self.moe_fmt)
         C = mono.config
@@ -723,7 +762,7 @@ class MonoDecode:
         """Why the full plan cannot serve this model (empty: it can)."""
         layers = self.model.layers
         mlen = self.vllm_config.model_config.max_model_len
-        reasons = []
+        reasons = ["gfx942: the split plan only"] if _gfx942() else []
         for i, layer in enumerate(layers):
             if layer.layer_type != "linear_attention":
                 reasons += _qsa_reasons(i, layer.self_attn, mlen)
@@ -1309,7 +1348,7 @@ class MonoDraft:
         L = spec.num_speculative_tokens + 1
         self.max_reqs = min(C.MAX_R, MAX_ROWS_FULL // L)
         layer = mtp.layers[0]
-        reasons = []
+        reasons = ["gfx942: the split plan only"] if _gfx942() else []
         if len(mtp.layers) != 1 or layer.layer_type == "linear_attention":
             reasons.append("an MTP drafter other than one QSA layer")
         else:
