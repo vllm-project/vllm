@@ -79,6 +79,26 @@ def sequence_parallel_supported(vllm_config: VllmConfig) -> bool:
     )
 
 
+def ulysses_prefill_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether the sequence-parallel steps run Ulysses attention: two all-to-all
+    exchanges swap tokens for heads, and full QKV and O weights replace the
+    all-gather and reduce-scatter around attention."""
+    extra = vllm_config.additional_config
+    mode = extra.get("ulysses_prefill", "off") if isinstance(extra, dict) else "off"
+    if mode not in ("off", "full"):
+        raise ValueError(f'ulysses_prefill must be "off" or "full", got {mode!r}.')
+    if mode == "off":
+        return False
+    if not sequence_parallel_supported(vllm_config):
+        logger.warning(
+            "Ergo ulysses_prefill is ignored: it needs sequence parallelism "
+            "(TP > 1 with expert parallelism, VLLM_RESIDUAL_SP_MIN_TOKENS > 0, no "
+            "QuickReduce quantization, DP / PP / context parallel 1)."
+        )
+        return False
+    return True
+
+
 class ErgoDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -237,6 +257,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                     attn or self.sequence_parallel, ffn or self.sequence_parallel
                 )
         self.sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
+        self.ulysses_prefill = ulysses_prefill_enabled(vllm_config)
+        for layer in self.layers:
+            layer.attention.ulysses = self.ulysses_prefill
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -253,6 +276,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
     def process_weights_after_loading(self) -> None:
         self._prepare_boundaries()
+        if self.ulysses_prefill:
+            nbytes = sum(
+                w.nbytes for m in self.layers for w in m.attention.ulysses_weights
+            )
+            logger.info_once(
+                "Ergo Ulysses prefill: full QKV/O weights %.2f GiB.", nbytes / 2**30
+            )
         if self.use_vocab_table:
             self._prepare_vocab_table()
 
@@ -271,7 +301,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                         "Ergo sequence parallelism disabled: the "
                         "experts reduce their output"
                     )
-                    self.sequence_parallel = False
+                    self.sequence_parallel = self.ulysses_prefill = False
+                    for m in self.layers:
+                        m.attention.ulysses = False
+                        m.attention.ulysses_weights = None
                 ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
                 ffn.shared_down_proj.reduce_results = True
                 layer.ffn_boundary = None
