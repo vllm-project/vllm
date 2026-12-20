@@ -820,9 +820,10 @@ class BlockPool:
             self.free_block_queue.append_n(reusable)
 
     def iter_idle_blocks(self) -> Iterator[KVCacheBlock]:
-        """Offer reusable slots first, then idle blocks held by the cache."""
+        """Offer reusable slots first, then snapshot eviction candidates."""
         yield from self.free_block_queue.iter_blocks_after(None)
-        yield from self.iter_cached_idle_blocks()
+        if self.prefix_cache is not None and self.cached_idle_queue.num_free_blocks:
+            yield from self.prefix_cache.iter_eviction_candidates()
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
         """The idle blocks the prefix cache holds, in the order they went

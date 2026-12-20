@@ -14,6 +14,7 @@ from another cached copy or drops it and its subtree.
 import itertools
 from collections import OrderedDict
 from collections.abc import (
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -113,15 +114,20 @@ class SnapshotLRU:
                 if (entry := nodes.get(k)) is not None and entry.state is not None
             }
 
+    def candidates(self) -> Iterator[tuple[Snapshot, list[KVCacheBlock]]]:
+        """A branch can lose its state, but its children still need its KV."""
+        for node in itertools.chain(self.deprioritized, self.lru):
+            blocks = node.state if node.children else node.all_blocks()
+            assert blocks is not None
+            yield node, blocks
+
     def victims(self, num_blocks: int) -> list[Snapshot]:
         """Batch independent victims in order. Reconsider earlier candidates
         as soon as dropping a shared block or a child can make one eligible.
         """
         batch = []
         shared = None
-        for node in itertools.chain(self.deprioritized, self.lru):
-            blocks = node.state if node.children else node.all_blocks()
-            assert blocks is not None
+        for node, blocks in self.candidates():
             independent = node.parent is None and not node.children
             freed = 0
             for block in blocks:
@@ -494,6 +500,21 @@ class SnapshotCache:
                 tip, hit, junction, self.nodes, self.pool.num_gpu_blocks
             )
         return self._take_released()
+
+    def iter_eviction_candidates(self) -> Iterator[KVCacheBlock]:
+        """Prefer current victims for lazy offload. Eviction can expose new
+        candidates as children disappear or the last shared reference drops.
+        """
+        seen = set()
+        for _, blocks in self.eviction.candidates():
+            for block in blocks:
+                if not block.ref_cnt and block.cache_ref_cnt == 1:
+                    seen.add(block.block_id)
+                    yield block
+        # Shared blocks and pinned paths can still be reclaimed under pressure.
+        for block in self.pool.iter_cached_idle_blocks():
+            if block.block_id not in seen:
+                yield block
 
     def evict(self, num_blocks: int) -> Released:
         """Release enough idle blocks to cover the pool's shortfall."""

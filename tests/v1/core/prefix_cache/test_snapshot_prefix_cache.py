@@ -460,6 +460,25 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     check_cache(cache, quiescent=True)
 
 
+def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    _turn(scheduler, [1000] * 37)
+    first = _turn(scheduler, list(range(37)))
+    _turn(scheduler, list(range(53)))
+    _turn(scheduler, list(range(69)))
+    pool = scheduler.kv_cache_manager.block_pool
+    held = _pop_uncached(scheduler)
+    assert first.state
+    candidates = list(pool.iter_idle_blocks())
+    assert candidates[0] is first.state[0]
+    assert len({b.block_id for b in candidates}) == len(candidates)
+    assert len(candidates) == pool.get_num_free_blocks()
+    (victim,) = pool.get_new_blocks(1)
+    assert victim is candidates[0]
+    pool.free_blocks([victim, *held])
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def test_decode_eviction_order():
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     cache = _cache(scheduler)
