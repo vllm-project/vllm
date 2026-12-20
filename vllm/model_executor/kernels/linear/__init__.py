@@ -1414,12 +1414,23 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
+    checkpoint_activation_key = activation_quant_key
     activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
+    if checkpoint_activation_key is None and activation_quant_key is not None:
+        # W4A4 kernels quantize activations with the checkpoint's static
+        # `input_global_scale`, which a weight-only layer does not have.
+        raise ValueError(
+            "quantization_config.linear.activation="
+            f"{activation_quant_key} needs an NVFP4 input scale, but this "
+            "layer is weight-only (W4A16). Omit the override or set it to null."
+        )
     # NVFP4 kernels either quantize activations to FP4 (W4A4) or run them
     # unquantized (W4A16); the weight-only path is keyed by `None`.
     use_a16 = activation_quant_key is None
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    config = NvFp4LinearLayerConfig(
+        act_dtype=act_dtype, activation_quant_key=activation_quant_key
+    )
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,

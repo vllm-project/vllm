@@ -17,7 +17,6 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kNvfp4Dynamic,
-    kNvfp4DynamicToken,
     kNvfp4Static,
 )
 
@@ -32,9 +31,12 @@ class NvFp4LinearLayerConfig:
     byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
     scales for both weights and activations. `act_dtype` is the activation
     dtype of weight-only layers, when the caller knows it.
+    `activation_quant_key` is the selected activation format: `kNvfp4Dynamic`
+    for W4A4, `None` for weight-only.
     """
 
     act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic
 
 
 class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
@@ -56,16 +58,14 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
 
         Selection uses this to dispatch on the requested activation format
         (from the checkpoint or `--quantization-config.linear.activation`).
-        NVFP4 weights run W4A4 (`kNvfp4Dynamic` / `kNvfp4DynamicToken`) or
-        weight-only (`None`); the W4A16-only vs W4A4-only split between kernel
-        classes is still applied separately by the selector. Kernels for other
-        activation formats override this.
+        NVFP4 weights run W4A4 with the checkpoint's static input global
+        scale (`kNvfp4Dynamic`, see `prepare_input`) or weight-only (`None`).
+        No linear kernel computes per-token global scales
+        (`kNvfp4DynamicToken`, MoE only). The W4A16-only vs W4A4-only split
+        between kernel classes is still applied separately by the selector.
+        Kernels for other activation formats override this.
         """
-        return weight_key == kNvfp4Static and activation_key in (
-            None,
-            kNvfp4Dynamic,
-            kNvfp4DynamicToken,
-        )
+        return weight_key == kNvfp4Static and activation_key in (None, kNvfp4Dynamic)
 
     def prepare_input(
         self,
