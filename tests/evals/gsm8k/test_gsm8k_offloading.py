@@ -155,6 +155,10 @@ class OffloadingModelConfig:
     spec_name: str = "CPUOffloadingSpec"
     # `store_trigger` of the offloading connector, for example "on_overwrite".
     store_trigger: str | None = None
+    # Questions are grouped by this size and each group gets its own few-shot
+    # examples, so the prompt prefixes are as few as the tier that holds them.
+    # 0 keeps one shot set for every question.
+    rotate_shots: int = 0
     assert_reload: bool = False
     num_shots: int = NUM_FEWSHOT
     max_tokens: int = 256
@@ -232,8 +236,8 @@ MODELS = [
         id="offloading-lazy-deepseek-v2-lite",
         model="deepseek-ai/DeepSeek-V2-Lite",
         connector="OffloadingConnector",
-        # Baseline 0.360/0.345 over two runs (measured on 2xA100), as for the
-        # eager tiering config.
+        # Lazy with rotated shots: 0.355-0.380 over four runs on 2x H100. The
+        # eager tiering config scores 0.360/0.345 on 2x A100.
         accuracy_threshold=0.35,
         # TP=2, like the eager config, so the lazy store runs on more than one
         # rank.
@@ -245,6 +249,9 @@ MODELS = [
             "--kv-cache-memory-bytes",
             "2G",
         ],
+        # A prefix shared by every question is never overwritten and cannot be
+        # lazily stored, so groups of 4 questions get their own shots.
+        rotate_shots=4,
         store_trigger="on_overwrite",
         cpu_offload_gib=8,
         # Lazy stores happen only when a block is reused, so a second run that
@@ -257,9 +264,15 @@ MODELS = [
         model="nvidia/Nemotron-H-8B-Base-8K",
         connector="OffloadingConnector",
         # The Mamba `align` layout zeroes a new block. 12 shots fill a 1088
-        # block; scores 0.715-0.755 on H200, as in the eager config.
+        # block. Lazy with rotated shots: 0.715-0.755 over four runs on 1x H100,
+        # as the eager config scores on H200.
         num_shots=12,
         accuracy_threshold=0.68,
+        # A lazy store needs a full chunk that belongs to one question only. A
+        # shared 12-shot block never qualifies, so groups of 4 questions get
+        # their own shots: 50 prefixes, about one 17.8 MB chunk each, which a
+        # 1 GiB tier holds.
+        rotate_shots=4,
         extra_server_args=[
             # Same cap as the DeepSeek-V2-Lite lazy config, tightened for the
             # 1088-token Mamba blocks.
@@ -268,6 +281,7 @@ MODELS = [
         ],
         store_trigger="on_overwrite",
         cpu_offload_gib=1,
+        assert_reload=True,
         startup_timeout=1200,
     ),
     # ── SimpleCPUOffloadConnector ────────────────────────────────────
@@ -408,6 +422,7 @@ def test_gsm8k_offloading_correctness(cfg: OffloadingModelConfig):
                 max_tokens=cfg.max_tokens,
                 use_chat_completions=cfg.use_chat_completions,
                 chat_template_kwargs=cfg.chat_template_kwargs,
+                rotate_shots=cfg.rotate_shots,
                 host=f"http://{server.host}",
                 port=server.port,
             )
