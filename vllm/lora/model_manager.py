@@ -522,6 +522,9 @@ class LoRAModelManager:
             existing_wrapper = wrapped_by_id.get(id(module))
             if existing_wrapper is not None and "lm_head" not in module_name:
                 parent = self.model.get_submodule(_parent_module(module_name))
+                # The alias's holder may be wrapped itself, e.g. a MoERunner.
+                if isinstance(parent, BaseLayerWithLoRA):
+                    parent = parent.base_layer
                 setattr(parent, module_name.rpartition(".")[-1], existing_wrapper)
                 continue
 

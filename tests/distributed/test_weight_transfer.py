@@ -58,6 +58,8 @@ from vllm.distributed.weight_transfer.ipc_engine import (
     IPCWeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
+    build_manifest,
+    check_manifest,
     run_trainer_rendezvous,
     uid_init_process_group,
 )
@@ -436,9 +438,7 @@ class TestNCCLEngineParsing:
         engine = self._make_engine()
         engine.model_update_group = MagicMock()
         engine._plan = MagicMock()
-        engine._plan_manifest = nccl_engine_mod._manifest(
-            [ParamMeta("w", torch.float32, (4,))]
-        )
+        engine._plan_manifest = build_manifest([ParamMeta("w", torch.float32, (4,))])
         consumed = []
         monkeypatch.setattr(
             nccl_engine_mod,
@@ -462,9 +462,9 @@ class TestNCCLEngineParsing:
 
 @pytest.mark.parametrize("backend", ["nccl", "sparse_nccl"])
 def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
-    """The dense backend without metadata, and the sparse backend, refuse
-    `use_load_plan` after the group forms, so the error reaches the trainer,
-    and destroy the group."""
+    """Both dense and sparse NCCL backends refuse `use_load_plan` without
+    metadata after the group forms, so the error reaches the trainer, and
+    destroy the group."""
     import vllm.distributed.weight_transfer.nccl_engine as nccl_engine_mod
     import vllm.distributed.weight_transfer.sparse_nccl_engine as sparse_mod
 
@@ -489,23 +489,17 @@ def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
         world_size=2,
         use_load_plan=True,
     )
-    match = "dense NCCL backend" if sparse else "metadata"
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match="metadata"):
         engine.init_transfer_engine(init_info)
     group.destroy.assert_called_once()
     assert engine.model_update_group is None
 
 
 def test_nccl_update_must_match_the_load_plan_manifest():
-    from vllm.distributed.weight_transfer.nccl_engine import (
-        _check_manifest,
-        _manifest,
-    )
-
-    manifest = _manifest(
+    manifest = build_manifest(
         [ParamMeta("w", torch.float32, (4,)), ParamMeta("v", torch.float32, (4,))]
     )
-    _check_manifest(manifest, [("w", torch.float32, [4])])  # a subset
+    check_manifest(manifest, [("w", torch.float32, [4])])  # a subset
     for sent in (
         ("x", torch.float32, [4]),
         ("w", torch.bfloat16, [4]),
@@ -513,7 +507,7 @@ def test_nccl_update_must_match_the_load_plan_manifest():
     ):
         problem = "not declared" if sent[0] == "x" else "declared at init as"
         with pytest.raises(ValueError, match=f"{sent[0]!r}.*{problem}.*re-init"):
-            _check_manifest(manifest, [sent])
+            check_manifest(manifest, [sent])
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -1341,7 +1335,7 @@ def _sparse_test_patch(name, indices, values, dtype, full_shape=(4,)):
     )
 
 
-def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
+def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=False):
     """Send patches over a fake wire. Returns the receiving toy model, the wire, the
     tensors received, the number received at each load, and the receive call."""
     monkeypatch.setattr(
@@ -1392,37 +1386,56 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
     receiver.model_update_group = MagicMock()
     receiver.model_update_group.device = torch.device("cpu")
     receiver.model_update_group.broadcast.side_effect = receive_broadcast
+    if use_load_plan:
+        from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+        from vllm.model_executor.model_loader.reload.direct import (
+            record_checkpoint_layout,
+        )
+
+        metas = {
+            p.name: ParamMeta(p.name, p.values.dtype, p.full_shape) for p in patches
+        }
+        record_checkpoint_layout(model)
+        receiver._plan = SparsePlan(plan_loads(model, metas.values(), in_place=True))
+        receiver._plan_manifest = build_manifest(metas.values())
+        loads.clear()
     info = SparseNCCLWeightTransferUpdateInfo(**client.last_update_info)
     return model, wire, received, loads, lambda: receiver.receive_weights(info)
 
 
+@pytest.mark.parametrize("use_load_plan", [False, True])
 @pytest.mark.parametrize(
     ("batch_bytes", "received_at_each_load"),
     [(1, [2, 4, 6]), (18, [2, 4]), (1 << 20, [3, 3])],
 )
 def test_sparse_nccl_wire_batches_land_every_patch_cpu(
-    monkeypatch, batch_bytes, received_at_each_load
+    monkeypatch, batch_bytes, received_at_each_load, use_load_plan
 ):
     """Each batch is applied before the next is received, and every patch lands in
-    input order, including one name sent in two dtypes."""
+    input order, including a repeated name; a plan scatters without the loader."""
     model, _, _, loads, receive = _replay_sparse_patches(
         monkeypatch,
         [
             _sparse_test_patch("a", [0, 1, 2], [1.0, 2.0, 3.0], torch.bfloat16),
             _sparse_test_patch("b", [3], [4.0], torch.float32, (2, 2)),
-            _sparse_test_patch("a", [0], [5.0], torch.float32),
+            # A planned name must keep the dtype declared at init.
+            _sparse_test_patch(
+                "a", [0], [5.0], torch.bfloat16 if use_load_plan else torch.float32
+            ),
         ],
         batch_bytes,
+        use_load_plan,
     )
 
     receive()
 
-    assert loads == received_at_each_load
+    assert loads == ([] if use_load_plan else received_at_each_load)
     assert model.a.tolist() == [5.0, 2.0, 3.0, -1.0]
     assert model.b.tolist() == [[-1.0, -1.0], [-1.0, 4.0]]
 
 
-def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
+@pytest.mark.parametrize("use_load_plan", [False, True])
+def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch, use_load_plan):
     """A failed batch skips the rest of the update but raises only once every
     broadcast has its receive, since an unmatched one would hang the trainer."""
     model, wire, received, _, receive = _replay_sparse_patches(
@@ -1433,6 +1446,7 @@ def test_sparse_nccl_failed_batch_still_drains_the_wire_cpu(monkeypatch):
             _sparse_test_patch("b", [3], [7.0], torch.float32, (2, 2)),
         ],
         1,
+        use_load_plan,
     )
 
     with pytest.raises(ValueError, match="NaN"):

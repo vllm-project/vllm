@@ -310,9 +310,10 @@ fn try_convert_value(param_type: &JsonParamType<'_>, input: &ParamInput) -> Opti
 fn try_convert_text_value(param_type: &JsonParamType<'_>, value: &str) -> Option<Value> {
     match param_type {
         JsonParamType::String => Some(Value::String(value.to_string())),
-        JsonParamType::Integer => {
-            convert_integer_text(value).or_else(|| convert_whole_number_text(value))
+        JsonParamType::Integer if value.contains(['.', 'e', 'E']) => {
+            convert_integral_float_text(value)
         }
+        JsonParamType::Integer => convert_integer_text(value),
         JsonParamType::Number => convert_number_text(value),
         JsonParamType::Boolean => try_convert_boolean(value),
         JsonParamType::Object(_) if value.trim().is_empty() => Some(Value::Object(Map::new())),
@@ -413,15 +414,15 @@ fn without_digit_separators(value: &str) -> Option<std::borrow::Cow<'_, str>> {
 /// Convert raw text to a JSON integer, as for an `integer` parameter.
 pub(crate) fn convert_integer_text(value: &str) -> Option<Value> {
     without_digit_separators(value.trim())?
-        .parse::<i64>()
+        .parse::<i128>()
         .ok()
-        .map(Number::from)
+        .and_then(Number::from_i128)
         .map(Value::Number)
 }
 
-/// Convert a whole number written as a float (`3.0`) to a JSON integer, since JSON Schema
+/// Convert a float spelling with an integral value (`3.0`) to a JSON integer, since JSON Schema
 /// counts any number with a zero fractional part as an `integer`.
-fn convert_whole_number_text(value: &str) -> Option<Value> {
+fn convert_integral_float_text(value: &str) -> Option<Value> {
     let number = without_digit_separators(value.trim())?.parse::<f64>().ok()?;
     let in_range = number >= i64::MIN as f64 && number < i64::MAX as f64;
     (number.fract() == 0.0 && in_range).then(|| Value::Number(Number::from(number as i64)))
@@ -618,7 +619,7 @@ mod tests {
     }
 
     #[test]
-    fn integers_accept_whole_number_floats() {
+    fn integers_accept_integral_floats() {
         let params = ToolSchema::from_schema(json!({
             "type": "object",
             "properties": {
@@ -633,6 +634,25 @@ mod tests {
         assert_eq!(params.convert("either", text("3.5")), json!(3.5));
         for invalid in ["3.5", "inf", "NaN", "1e300"] {
             assert_eq!(params.convert("count", text(invalid)), json!(invalid));
+        }
+    }
+
+    #[test]
+    fn integers_outside_i64_are_preserved() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" }
+            }
+        }));
+
+        assert_eq!(
+            params.convert("count", text("9223372036854775809")),
+            json!(9223372036854775809_u64)
+        );
+        // Beyond `i64::MIN` and `u64::MAX`, `Number` cannot hold the value, so the text stays.
+        for text_value in ["-9223372036854775809", "18446744073709551616"] {
+            assert_eq!(params.convert("count", text(text_value)), json!(text_value));
         }
     }
 

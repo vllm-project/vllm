@@ -2288,6 +2288,47 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 
 @pytest.mark.cpu_test
+def test_refused_commit_loads_the_primary_tier_hit():
+    """A commit the manager refuses, for lack of room to promote its
+    secondary-tier chunks, falls back to the primary-tier hit when no larger
+    boundary commits."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {}, num_tokens=46
+    )
+    resident = _resident_lookup({0: {b"h3", b"h6"}, 1: {b"h6"}})
+    secondary = _resident_lookup({0: {b"h7", b"h10"}, 1: {b"h10"}})
+
+    def lookup(key, req_context):
+        if resident(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT
+        if not req_context.load_tier_filter.allows(None, None):
+            return LookupResult.MISS
+        if secondary(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT_PENDING
+        return LookupResult.MISS
+
+    def commit_hits(keys, req_context):
+        if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
+
+    manager = scheduler.manager
+    _as_mock(manager.lookup).side_effect = lookup
+    commit = _as_mock(manager.commit_hits)
+    commit.side_effect = commit_hits
+
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
+    calls = commit.call_args_list
+    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
+    refused, floor, final = calls[0], calls[1], calls[-1]
+    assert refused.args[1].load_tier_filter is TierFilter.ALL
+    assert floor.args[1].load_tier_filter == TierFilter(matchers=())
+    assert final.args[0] == floor.args[0]
+    assert set(req_status.load_sources) == set(final.args[0])
+
+
+@pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the next walk that sees the set readable loads it."""
@@ -7747,6 +7788,61 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
         )
         + (((1, 5),) if extra_retained > 1 else ()),
     )
+
+
+@pytest.mark.parametrize(
+    ("sliding_window", "expected_window_chunks"),
+    [(8, 2), (9, 2), (12, 3), (13, 3)],
+)
+def test_swa_lookup_matches_stored_replay_tail(
+    request_runner, sliding_window: int, expected_window_chunks: int
+):
+    """Replay hits the stored SWA tail when sliding_window is k * chunk + 1.
+
+    Attention includes the query token, so the store path keeps
+    cdiv(sliding_window - 1, tokens_per_chunk) chunks at the replay boundary.
+    The lookup window must match that tail rather than demanding one extra
+    chunk.
+    """
+    full_attn_block_size = 16
+    swa_block_size = 4
+    prompt_tokens = 65  # 4 full-attention blocks (64 tokens) + 1 query token
+
+    runner = request_runner(
+        block_size=swa_block_size,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=_full_and_swa_groups(
+            full_attn_block_size, swa_block_size, sliding_window
+        ),
+        retention_interval=0,
+    )
+
+    num_swa_blocks = (prompt_tokens - 1) // swa_block_size
+    expected_swa_tail = tuple(
+        (1, idx)
+        for idx in range(num_swa_blocks - expected_window_chunks, num_swa_blocks)
+    )
+    expected_blocks = ((0, 0), (0, 1), (0, 2), (0, 3), *expected_swa_tail)
+
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0])
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_blocks)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.lookup.side_effect = lambda key, ctx: (
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected_blocks)
+    swa_config = runner.connector_scheduler.config.kv_group_configs[1]
+    assert swa_config.sliding_window_size_in_chunks == expected_window_chunks
 
 
 def _full_and_swa_groups(

@@ -199,7 +199,8 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             # Other drafters may read lm_head.weight directly. The ROCm Muse
             # Spark drafter builds its own vocabulary heads quantized instead.
             supported = {"DSparkDraftModel", "DSparkV41DraftModel"}
-            if current_platform.is_rocm() and spec.draft_lm_head_quantization == "fp8":
+            is_fp8 = str(spec.draft_lm_head_quantization) == "fp8_per_channel_static"
+            if current_platform.is_rocm() and is_fp8:
                 supported.add("MuseSparkDSparkModel")
             if not supported & set(draft.architectures):
                 raise ValueError(

@@ -18,6 +18,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
 from vllm.outputs import CompletionOutput
 from vllm.renderers import BaseRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.utils.mistral import is_mistral_tokenizer
 
@@ -126,13 +127,14 @@ def _derender_hermes_chat(
     model_config = MagicMock()
     model_config.model = MODEL_NAME
     model_config.hf_config.model_type = "llama"
-    derenderer = OnlineDerenderer(
+    online_renderer = OnlineRenderer(
         model_config,
         renderer,
         request_logger=None,
         enable_auto_tools=True,
         tool_parser="hermes",
     )
+    derenderer = OnlineDerenderer(online_renderer)
     if parser_cls is not None:
         derenderer.parser = parser_cls
     request = ChatCompletionRequest(
@@ -229,7 +231,13 @@ def test_derender_chat_drops_tool_calls_with_none_tool_choice(use_stub_parser):
     assert choice.finish_reason == "stop"
 
 
-def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs):
+def _make_derenderer(
+    tokenizer,
+    generation_config: dict | None = None,
+    *,
+    response_role: str = "assistant",
+    **kwargs,
+):
     renderer = MagicMock(
         chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
     )
@@ -241,12 +249,10 @@ def _make_derenderer(tokenizer, generation_config: dict | None = None, **kwargs)
     model_config.model = MODEL_NAME
     model_config.hf_config.model_type = "llama"
     model_config.try_get_generation_config.return_value = generation_config or {}
-    return OnlineDerenderer(
-        model_config,
-        renderer,
-        request_logger=None,
-        **kwargs,
+    online_renderer = OnlineRenderer(
+        model_config, renderer, request_logger=None, **kwargs
     )
+    return OnlineDerenderer(online_renderer, response_role=response_role)
 
 
 _STOP_TEXT = "one two three four"

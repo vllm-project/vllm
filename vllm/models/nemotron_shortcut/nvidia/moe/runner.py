@@ -176,12 +176,14 @@ class NemotronShortcutMoERunner(MoERunner):
 
         Only the all-gather/reduce-scatter transport, the one these experts
         use with DP. DBO overlaps it with the other microbatch instead, and
-        PCP adds collectives outside the kernel.
+        PCP adds collectives outside the kernel. MoE LoRA is wired through
+        `FusedMoEKernel.apply`, which the side-stream path does not call.
         """
         kernel = self._quant_method.moe_kernel
         return (
             current_platform.is_cuda()
             and not self.enable_dbo
+            and not self.moe_config.is_lora_enabled
             and self.moe_config.pcp_size == 1
             and kernel is not None
             and isinstance(

@@ -31,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
 )
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
@@ -435,7 +436,7 @@ def init_kv_cache(
     block_tables: "BlockTables | None" = None,
     attn_groups: Iterable[AttentionGroup] = (),
     allocate: Callable[[int], torch.Tensor] | None = None,
-) -> dict[str, Any]:
+) -> KVCacheViews:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
         if vllm_config.attention_config.hisparse_config is not None:
@@ -457,9 +458,10 @@ def init_kv_cache(
                 kernel_block_sizes,
                 allocate=allocate,
             )
-    return bind_kv_caches(
+    bind_kv_caches(
         kv_caches, forward_context, kv_cache_config, vllm_config, attn_groups
     )
+    return kv_caches
 
 
 def bind_kv_caches(

@@ -2073,6 +2073,19 @@ class EngineArgs:
         return engine_args
 
     def create_model_config(self) -> ModelConfig:
+        from vllm.config.quantization import QuantizationConfigArgs
+
+        quantization_config = self.quantization_config
+        if (
+            isinstance(quantization_config, QuantizationConfigArgs)
+            and quantization_config.draft_lm_head is not None
+        ):
+            # A drafter setting: `create_speculative_config` passes it on.
+            quantization_config = dataclasses.replace(
+                quantization_config, draft_lm_head=None
+            )
+            if quantization_config == QuantizationConfigArgs():
+                quantization_config = None
         if not envs.VLLM_ENABLE_V1_MULTIPROCESSING:
             logger.warning(
                 "The global random seed is set to %d. Since "
@@ -2103,7 +2116,7 @@ class EngineArgs:
             tokenizer_revision=self.tokenizer_revision,
             max_model_len=self.max_model_len,
             quantization=self.quantization,
-            quantization_config=self.quantization_config,
+            quantization_config=quantization_config,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             return_sampling_mask=self.return_sampling_mask,
@@ -2219,12 +2232,25 @@ class EngineArgs:
                 )
             self.speculative_config[key] = value
 
+        draft_lm_head = getattr(self.quantization_config, "draft_lm_head", None)
         if self.speculative_config is None:
+            if draft_lm_head is not None:
+                raise ValueError(
+                    "quantization_config.draft_lm_head requires --speculative-config"
+                )
             return None
 
         self.speculative_config = {
             k.replace("-", "_"): v for k, v in self.speculative_config.items()
         }
+        if draft_lm_head is not None:
+            key = "draft_lm_head_quantization"
+            if self.speculative_config.get(key) not in (None, draft_lm_head):
+                raise ValueError(
+                    "quantization_config.draft_lm_head and "
+                    f"--speculative-config['{key}'] are mutually exclusive"
+                )
+            self.speculative_config[key] = draft_lm_head
 
         # Note(Shangming): These parameters are not obtained from the cli arg
         # '--speculative-config' and must be passed in when creating the engine

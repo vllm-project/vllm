@@ -136,8 +136,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.cudagraph_logging = None
         if self.vllm_config.observability_config.cudagraph_metrics:
             self.cudagraph_logging = CUDAGraphLogging(
-                self.vllm_config.compilation_config.cudagraph_mode,
-                self.vllm_config.compilation_config.cudagraph_capture_sizes,
+                self.vllm_config.compilation_config
             )
         self.last_prompt_throughput: float = 0.0
         self.last_generation_throughput: float = 0.0

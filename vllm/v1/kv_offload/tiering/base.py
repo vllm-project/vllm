@@ -224,9 +224,9 @@ class ParentManager(ABC):
         `HIT` keys are pinned and included in the job. `HIT_PENDING` keys are
         reported pending. With `promote`, a key held only by a secondary tier
         is queued for promotion and reported pending (its primary slot is
-        claimed when the promotion materializes), or rejected once the
-        request's promotion budget is spent; without `promote`, such a key is
-        missing. A `RETRY` key is reported pending for a later claim.
+        claimed when the promotion materializes), or rejected when the primary
+        tier has no room for it; without `promote`, such a key is missing. A
+        `RETRY` key is reported pending for a later claim.
 
         A caller does not claim again a key its earlier claim still pins.
 

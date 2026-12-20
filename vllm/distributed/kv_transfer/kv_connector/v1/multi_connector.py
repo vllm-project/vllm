@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -388,7 +388,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return ret
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: "KVCacheViews"):
         for c in self._connectors:
             c.register_kv_caches(kv_caches)
 

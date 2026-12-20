@@ -50,7 +50,6 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self.tp_rank = moe_parallel_config.tp_rank
         self.device = _get_lora_device(base_layer)
 
-        self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
         self._init_lora_stream_context()
         # For non-gated MoE (is_act_and_mul=False), only 1 slice is needed
         # since there's only up_proj (w1), not gate_proj + up_proj (w1 + w3)
@@ -126,8 +125,6 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     def _init_lora_stream_context(self) -> None:
         self._lora_stream: torch.cuda.Stream | None = None
         self._events: tuple[torch.cuda.Event, ...] | None = None
-        if not self._enable_aux_cuda_stream:
-            return
         if not current_platform.is_cuda_alike():
             return
         self._lora_stream = _get_lora_aux_cuda_stream()
@@ -137,11 +134,7 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
         self._events = tuple(torch.cuda.Event() for _ in range(4))
 
     def _build_lora_context(self):
-        use_dual_stream = (
-            self._enable_aux_cuda_stream
-            and not self.fully_sharded
-            and self._lora_stream is not None
-        )
+        use_dual_stream = not self.fully_sharded and self._lora_stream is not None
         return MoELoRAContext(
             w13_lora_a_stacked=self.w13_lora_a_stacked,
             w13_lora_b_stacked=self.w13_lora_b_stacked,

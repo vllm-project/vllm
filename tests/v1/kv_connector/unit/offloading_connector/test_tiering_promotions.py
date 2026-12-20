@@ -158,15 +158,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
             )
 
         assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
-        assert hit is not None
-        multi_group = len(kv_cache_config.kv_cache_groups) > 1
-        if multi_group and prompt_chunks > CAPACITY_CHUNKS:
-            # The connector cannot yet shrink a multi-group promotion set:
-            # joint demand over the capacity collapses the walk to zero.
-            # Assert against expected_hit_tokens when it can.
-            assert hit == 0
-        else:
-            assert hit == expected_hit_tokens
+        assert hit == expected_hit_tokens
     finally:
         scheduler.shutdown()
 

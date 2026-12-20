@@ -1123,18 +1123,18 @@ class TestTieringOffloadingManager:
         assert count_hits(self.manager, chunks) == 3
 
     def test_promotion_batch_larger_than_primary_capacity(self, manager_setup):
-        """A promotion batch larger than the primary capacity shrinks to the
-        primary capacity: lookup reports only a capacity-sized prefix as
-        promotable, the rest MISS, and a commit past it is refused whole.
+        """Lookup reports every secondary-only key whatever the primary has
+        room for; a commit that cannot fit its promotions is refused whole,
+        and one that fits is accepted.
         """
         keys = to_keys(range(15))
         for key in keys:
             self.secondary_tier1.chunks[key] = True
 
         self._start_request()
-        results = [self.manager.lookup(key, _CTX) for key in keys]
-        assert all(r is LookupResult.HIT_PENDING for r in results[:5])
-        assert all(r is LookupResult.MISS for r in results[5:])
+        for _ in range(2):
+            results = [self.manager.lookup(key, _CTX) for key in keys]
+            assert results == [LookupResult.HIT_PENDING] * len(keys)
         # Lookup only discovers.
         assert not self.manager._pending_load_submissions
 
@@ -1143,33 +1143,58 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(keys[:5], _CTX) is not None
 
         self._simulate_on_schedule_end()
-        # After the promotion lands, the connector walk stops at the first
-        # MISS: a stable capacity-sized prefix hit, no retry loop back to
-        # HIT_PENDING on all 15.
-        walked: list[LookupResult] = []
-        for key in keys:
-            result = self.manager.lookup(key, _CTX)
-            if result is LookupResult.MISS:
-                break
-            walked.append(result)
-        assert len(walked) == 5
-        assert all(r is LookupResult.HIT for r in walked)
+        assert count_hits(self.manager, keys[:5]) == 5
 
-    def test_repeated_walk_keeps_the_promotable_prefix(self, manager_setup):
-        """A key the budget rejected does not count against a rescan of the
-        same keys in the same step."""
-        keys = to_keys(range(6))
-        for key in keys:
+    def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
+        """A promotion queued for one request holds its room until it claims a
+        slot, so another request's commit cannot count the same room."""
+        first, second = to_keys(range(3)), to_keys(range(3, 6))
+        for key in [*first, *second]:
             self.secondary_tier1.chunks[key] = True
-
+        other = ReqContext(req_id="other")
         self._start_request()
-        for _ in range(2):
-            results = [self.manager.lookup(key, _CTX) for key in keys]
-            assert results == [LookupResult.HIT_PENDING] * 5 + [LookupResult.MISS]
+        self._start_request(other)
 
-    def test_commit_reserves_only_the_evictable_hits_it_loads(self, manager_setup):
-        """Evictable primary hits the walk saw outside the committed set do
-        not count against the commit's promotion budget."""
+        assert self.manager.commit_hits(first, _CTX) is not None
+        assert self.manager.commit_hits(second, other) is None
+        assert self.manager.commit_hits(second[:2], other) is not None
+
+    def test_store_of_a_queued_promotion_holds_its_room(self, manager_setup):
+        """A store that writes keys queued for promotion holds their slots,
+        so admission does not count that room twice."""
+        queued, wanted = to_keys(range(3)), to_keys(range(3, 5))
+        for key in [*queued, *wanted]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        assert self.manager.commit_hits(queued, _CTX) is not None
+        trigger = StoreTrigger.ON_COMPUTE
+        assert self.manager.prepare_store(queued, other, trigger=trigger)
+        assert self.manager.commit_hits(wanted, other) is not None
+
+    def test_failed_promotion_submit_frees_its_room(self, manager_setup, monkeypatch):
+        """A promotion whose submit raises gives back the room it held."""
+        first, second = to_keys(range(3)), to_keys(range(3, 6))
+        for key in [*first, *second]:
+            self.secondary_tier1.chunks[key] = True
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+
+        def submit_raising(job_metadata):
+            raise RuntimeError("submit failed")
+
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", submit_raising)
+        assert self.manager.commit_hits(first, _CTX) is not None
+        with pytest.raises(RuntimeError, match="submit failed"):
+            self._simulate_on_schedule_end()
+        assert self.manager.commit_hits(second, other) is not None
+
+    def test_lookups_reserve_no_room_for_promotions(self, manager_setup):
+        """Lookups reserve nothing: evictable chunks the walk saw outside the
+        committed set are room for the commit's promotions."""
         resident = to_keys(range(5))
         secondary = to_keys([5])[0]
         self.secondary_tier1.chunks[secondary] = True
@@ -2363,7 +2388,7 @@ class TestTieringOffloadingManager:
         [pending] = self.manager._pending_load_submissions.values()
         assert pending[_CTX.req_id].keys == [chunk]
 
-    def test_claim_rejects_promotions_beyond_the_request_budget(self, manager_setup):
+    def test_claim_rejects_promotions_beyond_the_primary_space(self, manager_setup):
         """With room for one more chunk, the claim queues the first promotion
         and rejects the second."""
         first, second = to_keys([44, 45])
@@ -2438,9 +2463,9 @@ class TestTieringOffloadingManager:
         }
 
     def test_commit_promotes_all_or_nothing(self, manager_setup):
-        """When the request's budget cannot cover every promotion its commit
-        needs, the commit is refused whole: nothing is queued and nothing is
-        pinned, and the budget it did not use is still there."""
+        """When the primary tier cannot fit every promotion a commit needs,
+        the commit is refused whole: nothing is queued and nothing is pinned,
+        and a smaller commit can still use the room."""
         resident = to_keys([50])[0]
         secondary = to_keys(range(51, 55))
         for key in secondary:

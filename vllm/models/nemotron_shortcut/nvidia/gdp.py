@@ -29,7 +29,10 @@ from vllm.distributed.utils import divide
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNormGated
-from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    RowParallelLinear,
+)
 from vllm.model_executor.layers.mamba.abstract import (
     MambaBase,
     get_mamba_prefill_checkpoint_alignment,
@@ -232,29 +235,16 @@ def _make_gdp_sharded_weight_loader(
     return weight_loader
 
 
-def install_gdp_in_proj_loaders(
-    in_proj: nn.Module, blocks: list[tuple[int, int]], tp_size: int, tp_rank: int
-) -> None:
-    """Give the fused GDP projection's weight and block scales the head-wise loader.
+def gdp_in_proj_output_sizes(blocks: list[tuple[int, int]]) -> list[int]:
+    """The fused GDP projection's slices: one per block, and one per
+    householder for the householder-major blocks.
 
-    The default column-parallel loader would shard by flat column. A quantized
-    checkpoint's block scales with one row per weight row (e.g. MXFP8
-    `weight_scale` of shape [rows, K / 32]) follow the weight's row layout, so
-    they need the same sharding; otherwise a rank pairs its weight rows with the
-    wrong scales whenever `tp_size > 1`. Scales with coarser rows (e.g. FP8
-    128x128 block scales) or no row dimension (per-tensor) are not row-aligned
-    and keep their loader.
+    A `MergedColumnParallelLinear` shards each slice contiguously, so every
+    rank gets the same heads from every householder.
     """
-    in_proj.weight.weight_loader = _make_gdp_sharded_weight_loader(
-        blocks, tp_size, tp_rank
-    )
-    weight_rows = in_proj.weight.shape[0]
-    for scale_name in ("weight_scale", "weight_scale_inv"):
-        scale = getattr(in_proj, scale_name, None)
-        if scale is not None and scale.dim() == 2 and scale.shape[0] == weight_rows:
-            scale.weight_loader = _make_gdp_sharded_weight_loader(
-                blocks, tp_size, tp_rank
-            )
+    return [
+        rows // householder for rows, householder in blocks for _ in range(householder)
+    ]
 
 
 @dataclass
@@ -441,16 +431,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             (config.gdp_num_heads, 1),
         ]
         conv_blocks = in_proj_blocks[1:4]
-        projection_size = sum(rows for rows, _ in in_proj_blocks)
 
-        self.in_proj = ColumnParallelLinear(
+        self.in_proj = MergedColumnParallelLinear(
             config.hidden_size,
-            projection_size,
+            gdp_in_proj_output_sizes(in_proj_blocks),
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.in_proj",
         )
-        install_gdp_in_proj_loaders(self.in_proj, in_proj_blocks, tp_size, tp_rank)
         self.conv1d = nn.Conv1d(
             self.conv_dim,
             self.conv_dim,
