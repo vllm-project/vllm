@@ -2464,9 +2464,7 @@ def test_parity_repeated_history_scopes(make_parity_samplers, scope):
         rows, gpu_contexts.to(torch.int32)
     )
     cpu_repeated = cpu_sampler._get_repeated_contexts(rows, cpu_contexts)
-    # Known, deliberate consumption divergence (out of scope here): the CPU
-    # sampler folds the dedup mask into its SBW skip mask and gates SBW on
-    # temperature != 0; the GPU SBW bias path does neither. The computation
-    # compared here is shared and must agree.
+    # Both backends fold this mask into the SBW bias path as per-row delta 0
+    # (the settled context-guard contract), and both compute it identically.
     assert torch.equal(gpu_repeated, cpu_repeated)
     assert gpu_repeated.item()

@@ -58,10 +58,15 @@ class WatermarkDetector(ABC):
         prefix = [-1] * self.context_width
         for token_id in token_ids:
             context = tuple(prefix[-self.context_width :])
+            # A partial context (-1 padded) has no well-defined green list:
+            # generation does not bias those positions, so scoring them
+            # would add unwatermarked evidence to the z-test.
+            partial = -1 in context
             # Reusing a context reuses one keyed random vector, so the resulting
             # token scores are not independent evidence.
-            if not self.deduplicate_contexts or not _is_repeated_context(
-                context, seen_contexts
+            if not partial and (
+                not self.deduplicate_contexts
+                or not _is_repeated_context(context, seen_contexts)
             ):
                 contexts.append(context)
                 targets.append(token_id)

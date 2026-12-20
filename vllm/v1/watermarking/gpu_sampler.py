@@ -91,6 +91,14 @@ class GPUWatermarkSampler(Sampler):
             if np.any(watermarking):
                 contexts = self._get_contexts(expanded_idx_mapping)
                 enabled = self.watermarking.gpu[expanded_idx_mapping]
+                # Same context guards as the noise path below: no watermark
+                # on a partial context (-1 padded) or on one repeated within
+                # the configured dedup scope (the anti-degeneration guard).
+                enabled &= ~(contexts < 0).any(dim=-1)
+                if self.deduplicate_contexts != "none":
+                    enabled &= ~self._get_repeated_contexts(
+                        expanded_idx_mapping, contexts
+                    )
                 logits = self.watermarker.bias(logits, contexts, enabled)
         return super().sample(
             logits,

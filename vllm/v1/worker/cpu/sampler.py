@@ -896,12 +896,17 @@ class CPUWatermarkSampler(CPUSampler):
 
         Runs before temperature, min-p and top-k/top-p so the transforms see
         the promoted distribution, matching GPUWatermarkSampler.sample.
+        Skips partial contexts and contexts repeated within the configured
+        dedup scope.
         """
         watermarking = self.watermarking_np[idx_mapping_np]
         if not np.any(watermarking):
             return logits
         contexts = self._get_contexts(expanded_idx_mapping)
         enabled = self.watermarking[expanded_idx_mapping]
+        enabled &= ~(contexts < 0).any(dim=-1)
+        if self.deduplicate_contexts != "none":
+            enabled &= ~self._get_repeated_contexts(expanded_idx_mapping, contexts)
         return self.watermarker.bias(logits, contexts, enabled)
 
     def sample(

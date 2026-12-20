@@ -325,18 +325,22 @@ class TestSBWDetector:
         assert detection.p_value > 0.01
 
     def test_detector_deduplicates_by_default(self):
-        """Repeated contexts should be deduplicated (same as Gumbel detector)."""
+        """Repeated contexts deduplicate (same as Gumbel detector), and the
+        first partial context position is not scored."""
         detector = SBWWatermarkDetector(key=42, scheme="lefthash", context_width=1)
-        # All tokens are the same → all contexts are identical → only 2 scored.
+        # Position 0 is partial (-1 padded); positions 1-4 share one context
+        # → only 1 scored.
         detection = detector.detect([1, 1, 1, 1, 1])
-        assert detection.num_scored_tokens == 2
+        assert detection.num_scored_tokens == 1
 
     def test_detector_can_disable_deduplication(self):
         detector = SBWWatermarkDetector(
             key=42, scheme="lefthash", context_width=1, deduplicate_contexts=False
         )
+        # With dedup off every full context scores: the one partial position
+        # stays excluded.
         detection = detector.detect([1, 1, 1, 1, 1])
-        assert detection.num_scored_tokens == 5
+        assert detection.num_scored_tokens == 4
 
 
 # ---------------------------------------------------------------------------
@@ -621,6 +625,123 @@ def test_parity_processed_scores_min_p_promotion():
     expected[winner] = 5.0 + delta
     for out in (gpu_out.cpu(), cpu_out):
         assert torch.equal(out[0], expected)
+
+
+# ---------------------------------------------------------------------------
+# Context-guard contract: partial and repeated contexts are not biased
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
+@pytest.mark.parametrize("scope", ["none", "single_turn", "all"])
+def test_parity_context_guards_partial_and_repeated(scope):
+    """Partial and repeated contexts must be unbiased, per the scope knob.
+
+    A fresh request's first decode steps have a partial context window
+    (-1 padded): those rows are guarded in every scope. A row whose context
+    already occurred in the generated history is guarded unless the scope is
+    "none". Fails on the pre-fix samplers, which biased both rows.
+    """
+    delta = 5.0
+    vocab_size = 128
+    watermarker = _make_watermarker(scheme="lefthash", context_width=1, delta=delta)
+    # History with a repetition: [7, 8, 9, 10] occurs, then recurs; with
+    # context_width 1, generating after the second 10 repeats context 10.
+    history = [7, 8, 9, 10, 7, 8, 9, 10, 7, 8]
+    gpu_sampler, gpu_req_states = _make_cuda_watermark_sampler(
+        watermarker, 2, vocab_size
+    )
+    cpu_sampler, cpu_req_states = _make_cpu_watermark_sampler(
+        watermarker, 2, vocab_size
+    )
+    for sampler in (gpu_sampler, cpu_sampler):
+        sampler.deduplicate_contexts = scope
+    # Slot 0: mid-decode, full context, but the context repeated earlier.
+    _seed_decode_step(gpu_req_states, 0, prompt=[1, 2, 3, 4], generated=history)
+    _seed_cpu_decode_step(cpu_req_states, 0, prompt=[1, 2, 3, 4], generated=history)
+    # Slot 1: fresh request with a 1-token prompt -> partial context
+    # ([-1, -1, -1, 1]): the window needs 4 preceding tokens.
+    _seed_decode_step(gpu_req_states, 1, prompt=[1], generated=[])
+    _seed_cpu_decode_step(cpu_req_states, 1, prompt=[1], generated=[])
+    for req_idx in range(2):
+        params = SamplingParams(watermarking=True, temperature=1.0, seed=0)
+        gpu_sampler.add_request(req_idx, params)
+        cpu_sampler.add_request(req_idx, params)
+    gpu_sampler.apply_staged_writes()
+
+    raw = torch.randn(2, vocab_size, generator=torch.Generator().manual_seed(3))
+    rows = torch.tensor([0, 1])
+    gpu_out = _sample_both_rows(gpu_sampler, raw.cuda(), rows, total_len=[14, 1])
+    cpu_out = _cpu_draw_input_two_rows(cpu_sampler, raw, rows, total_len=[14, 1])
+
+    # Row 0's context repeats within the generated history: unbiased unless
+    # the scope is "none" (the off switch restores bias on repeats). Row 1's
+    # context is partial: never biased, in any scope.
+    assert torch.equal(gpu_out.cpu(), cpu_out)
+    repeated_is_unbiased = torch.equal(gpu_out[0].cpu(), raw[0])
+    assert repeated_is_unbiased == (scope != "none")
+    assert torch.equal(gpu_out[1].cpu(), raw[1]), (
+        "partial-context row must never be biased, in any scope"
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
+def test_detector_skips_partial_contexts():
+    """The detector must not score -1-padded (partial) context positions.
+
+    Generation never biases them; scoring them would add unwatermarked
+    evidence to the z-test. With context_width w and fewer than w tokens,
+    every position is partial: nothing is scored.
+    """
+    detector = SBWWatermarkDetector(key=42, scheme="lefthash", context_width=4)
+    result = detector.detect([7, 8, 9])
+    assert result.num_scored_tokens == 0
+    assert result.score == 0.0
+    assert not result.is_watermarked
+
+    # Mixed stream: the first w positions are partial (each needs w
+    # preceding tokens), the rest are scored.
+    tokens = [7, 8, 9, 10, 11, 12]
+    result = detector.detect(tokens)
+    assert result.num_scored_tokens == len(tokens) - 4
+
+
+def _sample_both_rows(
+    sampler: GPUWatermarkSampler, raw: torch.Tensor, rows: torch.Tensor, total_len
+):
+    """Run the real GPU sample() over two rows with per-row total_len."""
+    expanded = rows.to(torch.int64).to(raw.device)
+    total = torch.tensor(total_len, dtype=torch.int64, device=raw.device)
+    _, out = sampler.sample(
+        raw,
+        expanded,
+        expanded,
+        rows.numpy(),
+        total,
+        torch.tensor([9, 9], device=raw.device),
+        torch.zeros(len(rows), dtype=torch.int64, device=raw.device),
+        np.ones(len(rows), dtype=np.int64),
+    )
+    return out
+
+
+def _cpu_draw_input_two_rows(
+    sampler: CPUWatermarkSampler, raw: torch.Tensor, rows: torch.Tensor, total_len
+):
+    """Run the real CPU pre-draw pipeline over two rows."""
+    expanded = rows.to(torch.int64)
+    biased = sampler._bias_raw_logits(raw, expanded, rows.numpy())
+    return sampler.apply_sampling_params(
+        biased,
+        expanded,
+        expanded,
+        rows.numpy(),
+        torch.tensor(total_len, dtype=torch.int64),
+        torch.tensor([9, 9]),
+        torch.zeros(len(rows), dtype=torch.int64),
+        np.ones(len(rows), dtype=np.int64),
+        skip_top_k_top_p=True,
+    )
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")

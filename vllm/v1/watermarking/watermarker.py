@@ -89,6 +89,11 @@ class Watermarker(ABC):
         before top-k/top-p lets the bias promote a green token just outside
         the candidate set.
 
+        Samplers pass `enabled_mask=False` for partial contexts (-1 padded)
+        and contexts repeated within the configured dedup scope. The detector
+        also skips partial contexts and can deduplicate within the supplied
+        tokens; it does not reproduce the sampler's prompt or history window.
+
         Args:
             logits: (B, V) raw logit tensor.
             contexts: (B, context_width) PRF context per row (-1 padded).
