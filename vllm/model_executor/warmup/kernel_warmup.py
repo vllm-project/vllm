@@ -29,6 +29,7 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     get_flashinfer_mm_encoder_autotune_config,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
+    runs_flashinfer_autotune,
     use_flashinfer_autotune_v2,
 )
 from vllm.model_executor.warmup.flashinfer_sparse_mla_warmup import (
@@ -427,10 +428,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         flashinfer_pcie_ipc_all_reduce.warmup_flashinfer_pcie_ipc_allreduce(worker)
 
-    # FlashInfer autotune for Hopper (SM 9.0) and Blackwell (SM 10.0) GPUs
     if not worker.vllm_config.kernel_config.enable_flashinfer_autotune:
         logger.info_once("Skipping FlashInfer autotune because it is disabled.")
-    elif has_flashinfer() and current_platform.has_device_capability(90):
+    elif has_flashinfer() and joins_flashinfer_autotune(worker.model_runner):
         with _outside_kv_cache_transient_window(worker):
             flashinfer_autotune(worker.model_runner)
 
@@ -608,6 +608,21 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     if not loaded:
         tuner.clear_cache()
     return loaded
+
+
+def joins_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
+    """Below SM90 only PP stages with FlashInfer MoE experts or NVFP4 GEMMs need
+    the autotune, but every rank joins it once one does: it ends in a world
+    barrier."""
+    from vllm.distributed.parallel_state import get_pp_group, get_world_group
+
+    runs = runs_flashinfer_autotune(runner)
+    if current_platform.has_device_capability(90) or get_pp_group().world_size == 1:
+        return runs
+    world = get_world_group()
+    gathered: list[bool | None] = [None] * world.world_size
+    torch.distributed.all_gather_object(gathered, runs, group=world.cpu_group)
+    return any(gathered)
 
 
 @instrument(span_name="FlashInfer autotune")

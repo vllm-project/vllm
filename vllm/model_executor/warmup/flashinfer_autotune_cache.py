@@ -68,6 +68,7 @@ def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
         return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
 
     from vllm.model_executor.kernels.linear import FlashInferCuteDslNvFp4LinearKernel
+    from vllm.platforms import current_platform
 
     skip_ops: set[str] = set()
     model_config = runner.vllm_config.model_config
@@ -84,8 +85,11 @@ def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
             kernel = getattr(getattr(module, holder_name, None), "kernel", None)
             # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
             # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+            # the "fp4_gemm" op name, so skip only when cute-dsl is selected,
+            # on SM100+ where its CuTe-DSL kernels run.
+            if isinstance(
+                kernel, FlashInferCuteDslNvFp4LinearKernel
+            ) and current_platform.has_device_capability(100):
                 skip_ops.add("fp4_gemm")
     return skip_ops or None
 
@@ -176,6 +180,64 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         "skip_ops": sorted(flashinfer_autotune_skip_ops(runner) or ()),
     }
     return hash_factors(factors)
+
+
+def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
+    """FlashInfer tunes its kernels from SM90, and below only its MoE experts
+    and NVFP4 GEMMs, which pick among their tactics per token count."""
+    from vllm.platforms import current_platform
+
+    if current_platform.has_device_capability(90):
+        return True
+
+    from vllm.model_executor.kernels.linear import (
+        FlashInferCudnnNvFp4LinearKernel,
+        FlashInferCuteDslNvFp4LinearKernel,
+        FlashInferCuteDslNvFp4W4A16LinearKernel,
+        FlashInferCutlassNvFp4LinearKernel,
+        FlashInferTrtllmNvFp4LinearKernel,
+    )
+    from vllm.model_executor.layers.fused_moe import MoERunner
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (
+        FlashInferCuteDSLExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
+        FlashInferExperts,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
+        TrtLlmMxfp4ExpertsBase,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
+        TrtLlmNvFp4ExpertsBase,
+    )
+
+    flashinfer_experts = (
+        FlashInferCuteDSLExperts,
+        FlashInferExperts,
+        TrtLlmMxfp4ExpertsBase,
+        TrtLlmNvFp4ExpertsBase,
+    )
+    flashinfer_gemms = (
+        FlashInferCudnnNvFp4LinearKernel,
+        FlashInferCuteDslNvFp4LinearKernel,
+        FlashInferCuteDslNvFp4W4A16LinearKernel,
+        FlashInferCutlassNvFp4LinearKernel,
+        FlashInferTrtllmNvFp4LinearKernel,
+    )
+    # The drafter is outside the target's module tree.
+    for model in (runner.get_model(), runner.get_draft_model()):
+        for module in model.modules() if model is not None else ():
+            for holder_name in ("quant_method", "scheme"):
+                holder = getattr(module, holder_name, None)
+                if isinstance(getattr(holder, "kernel", None), flashinfer_gemms):
+                    return True
+            if isinstance(module, MoERunner):
+                kernel = getattr(module._quant_method, "moe_kernel", None)
+                if kernel is not None and isinstance(
+                    kernel.impl.fused_experts, flashinfer_experts
+                ):
+                    return True
+    return False
 
 
 def flashinfer_autotune_root() -> Path:
@@ -273,10 +335,9 @@ def sync_flashinfer_autotune_cache(
         and runner.vllm_config.kernel_config.enable_flashinfer_autotune
     ):
         try:
-            from vllm.platforms import current_platform
             from vllm.utils.flashinfer import has_flashinfer
 
-            if has_flashinfer() and current_platform.has_device_capability(90):
+            if has_flashinfer() and runs_flashinfer_autotune(runner):
                 from flashinfer.autotuner import AutoTuner
 
                 with tempfile.TemporaryDirectory() as temp_dir:

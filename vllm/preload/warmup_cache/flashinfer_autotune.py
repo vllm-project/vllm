@@ -64,13 +64,18 @@ class FlashInferWarmupCache(WarmupCache):
         if (
             not vllm_config.kernel_config.enable_flashinfer_autotune
             or not has_flashinfer()
-            or not current_platform.has_device_capability(90)
+            or not current_platform.has_device_capability(80)
             or is_draft_model_cacheable(vllm_config.speculative_config)
         ):
             return
-        from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
+        from vllm.model_executor.warmup.kernel_warmup import (
+            flashinfer_autotune,
+            joins_flashinfer_autotune,
+        )
 
         with warmup_runner(daemon) as runner:
+            if not joins_flashinfer_autotune(runner):
+                return
             # Shared stores come before D2D: they are built for read fan-out.
             if not self._adopt_from_stores(runner):
                 transport.adopt(self, runner)
