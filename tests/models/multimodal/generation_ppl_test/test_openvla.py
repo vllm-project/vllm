@@ -27,6 +27,9 @@ def test_ppl(hf_runner, vllm_runner, mm_device_do_normalize: bool):
         hf_runner,
         vllm_runner,
         MODEL_INFO,
-        vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
+        vllm_extra_kwargs={
+            "enforce_eager": True,
+            "mm_device_do_normalize": mm_device_do_normalize,
+        },
         chat_template=CHAT_TEMPLATE,
     )
