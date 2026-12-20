@@ -801,8 +801,13 @@ def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     manager.enable_kv_cache_events = True
     retry = _request(list(range(49)))
     retry.kv_cache_report_mode = "full"
-    assert manager.get_computed_blocks(retry)[1] == 48
+    hit, length, _ = manager.get_computed_blocks(retry)
+    assert length == 48 and not manager.block_pool.take_events()
+    _allocate(
+        scheduler, retry, 1, new_computed_blocks=hit, num_new_computed_tokens=length
+    )
     replayed = manager.block_pool.take_events()
+    manager.free(retry)
     assert {e.group_idx for e in replayed if isinstance(e, BlockStored)} == set(
         range(4)
     )
@@ -1407,14 +1412,55 @@ def test_failed_sync_load_does_not_republish_windows():
     _run(scheduler)
 
 
+@pytest.mark.parametrize("load", [False, True])
+def test_full_report_uses_only_the_adopted_prefix(load: bool):
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
+    manager = scheduler.kv_cache_manager
+    tokens = list(range(113))
+    for n in (33, 97):
+        _run(scheduler, _request(tokens[:n]))
+    node = next(n for n in _cache(scheduler).nodes.values() if n.position == 96)
+    assert node.state
+    manager.evict_blocks({node.state[0].block_id})
+    manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
+    request = _request(tokens)
+    request.kv_cache_report_mode = "full"
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    hit, length, _, diverged = manager.get_computed_blocks_for_connector(request)
+    assert diverged and length == 96
+    if not load:
+        hit, length, _ = manager.get_computed_blocks(request)
+        assert length == 32
+    assert not manager.take_events()
+    _allocate(
+        scheduler,
+        request,
+        0 if load else 1,
+        new_computed_blocks=hit,
+        num_new_computed_tokens=length,
+        num_external_computed_tokens=16 if load else 0,
+        delay_cache_blocks=load,
+    )
+    stored = [
+        (e.group_idx, len(e.token_ids))
+        for e in manager.take_events()
+        if isinstance(e, BlockStored)
+    ]
+    assert stored == ([(0, 96)] if load else [(0, 32), (1, 16)])
+    manager.free(request)
+
+
 def test_loaded_checkpoint_shares_attention_without_a_fork_snapshot():
-    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    groups = LAYOUTS["mamba"]() + [_swa_group(bounded_replay=True)]
+    scheduler = _scheduler(groups, num_blocks=64)
     manager = scheduler.kv_cache_manager
     first = list(range(97))
     second = first[:64] + list(range(200, 217))
     _run(scheduler, _request(first))
     request = _request(second)
     request.kv_transfer_params = {"do_remote_prefill": True}
+    request.kv_cache_report_mode = "full"
+    manager.enable_kv_cache_events = manager.block_pool.enable_kv_cache_events = True
     blocks, local, _, diverged = manager.get_computed_blocks_for_connector(request)
     assert diverged and local == 64
     _allocate(
@@ -1426,6 +1472,10 @@ def test_loaded_checkpoint_shares_attention_without_a_fork_snapshot():
         num_external_computed_tokens=16,
         delay_cache_blocks=True,
     )
+    # Replay-only groups allocate scratch space, but never supply cached KV.
+    assert [
+        e.group_idx for e in manager.take_events() if isinstance(e, BlockStored)
+    ] == [0]
     manager.cache_blocks(request, 80)
     manager.free(request)
     assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80

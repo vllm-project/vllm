@@ -387,6 +387,8 @@ class KVCacheCoordinator(ABC):
             if snapshot_length is None:
                 pool.emit_cached_block_events(request, len(blocks), size, gid)
                 continue
+            if not self.kv_cache_config.kv_cache_groups[gid].prefix_cacheable:
+                continue
             # A snapshot can skip the head of a window and end inside a block.
             first = null_head_len(blocks)
             full, tail = divmod(snapshot_length, size)

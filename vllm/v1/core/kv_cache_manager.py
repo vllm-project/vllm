@@ -533,19 +533,15 @@ class KVCacheManager:
             )
             blocks = self.create_kv_cache_blocks(computed_blocks)
 
-        # When kv_cache_report_mode is "full", emit BlockStored events
-        # for the reused prefix cache blocks so that external consumers
-        # (e.g. gateway) can learn about them.
+        # Block mode reports on lookup. A snapshot probe can still be
+        # shortened or replaced, so report it only when acquired.
         if (
-            num_new_computed_tokens > 0
+            cache is None
+            and num_new_computed_tokens > 0
             and self.enable_kv_cache_events
             and getattr(request, "kv_cache_report_mode", "incremental") == "full"
         ):
-            self.coordinator.emit_cached_block_events(
-                request,
-                blocks.blocks,
-                num_new_computed_tokens if cache is not None else None,
-            )
+            self.coordinator.emit_cached_block_events(request, blocks.blocks)
 
         # The junction to pin is where the lagging sparse-retention group stops
         # (``num_new_computed_tokens``) plus the uncached shared prefix -- i.e.
@@ -608,12 +604,15 @@ class KVCacheManager:
             hit, num_tokens, _ = local
             # Transfers replace the recurrent state. Every other cacheable
             # group must already cover the proposed attention prefix.
+            assert self.snapshot_cache is not None
+            layout = self.snapshot_cache.layout
             if num_local <= num_tokens or any(
-                length > num_local
-                or (length < num_local and manager.snapshot_storage != "checkpoint")
-                for manager, length in zip(
-                    coordinator.single_type_managers, per_group_hits
+                per_group_hits[gid] > num_local
+                or (
+                    per_group_hits[gid] < num_local
+                    and gid not in layout.pending_group_ids
                 )
+                for gid in layout.cacheable_group_ids
             ):
                 return *local, False
             parent = hit.snapshot if isinstance(hit, SnapshotHit) else None
@@ -893,6 +892,18 @@ class KVCacheManager:
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
             )
+            if (
+                self.enable_kv_cache_events
+                and self.snapshot_cache is not None
+                and num_new_computed_tokens
+                and getattr(request, "kv_cache_report_mode", "incremental") == "full"
+            ):
+                # Managers may skip local windows replaced by a longer load.
+                self.coordinator.emit_cached_block_events(
+                    request,
+                    self.coordinator.get_blocks(request.request_id),
+                    num_new_computed_tokens,
+                )
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,
