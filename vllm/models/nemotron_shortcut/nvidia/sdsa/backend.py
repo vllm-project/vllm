@@ -668,13 +668,11 @@ _NVFP4_UNION_MIN_DECODES = 16
 # Most row groups (requests, or parts of a long prefill) per compaction launch;
 # sizes its key bitmap (a bit per key of max_model_len per group).
 _NVFP4_MAX_GROUPS = 256
-# Rows per trtllm-gen launch over the converted K/V. trtllm-gen picks its
-# kernel (split-KV or not, hence the summation order) by the launch's rows.
-# Prefill takes 256-row launches, those of the earlier per-row conversion, so
-# its outputs are bit-identical to it. A decode conversion launch's rows attend
-# in one launch, in trtllm-gen's own configuration for that many rows (one CTA
-# per row once they fill the GPU, no KV split).
-_NVFP4_PREFILL_FMHA_ROWS = 256
+# Rows per trtllm-gen launch over the converted K/V (0: one launch). Prefill,
+# like decode, attends to all of a conversion launch's rows in one launch.
+# trtllm-gen picks its kernel (split-KV or not, hence the summation order) by
+# the launch's rows, so outputs can differ in rounding from smaller launches.
+_NVFP4_PREFILL_FMHA_ROWS = 0
 # Conversion launch tuning (tokens per program, warps); no numerical effect.
 _NVFP4_CONVERT_TOKENS = 16
 _NVFP4_CONVERT_WARPS = 4
