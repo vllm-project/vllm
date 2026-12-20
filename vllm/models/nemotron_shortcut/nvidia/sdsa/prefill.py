@@ -52,6 +52,11 @@ INDEXER_FORMATS = {
     "nvfp4": (torch.uint8, 64, 8),
     "bf16": (torch.bfloat16, 256, 0),
 }
+KV_CACHE_TO_INDEXER_DTYPE: dict[str, Literal["nvfp4", "bf16"]] = {
+    "auto": "bf16",
+    "bfloat16": "bf16",
+    "nvfp4": "nvfp4",
+}
 # Rows per stock top_k_per_row_prefill call. The stock kernel sorts its first
 # 12288 rows with insertion sort and the rest with radix sort (sampler.cu,
 # kSortingAlgorithmThreshold), so every panel row takes the insertion path.
@@ -152,7 +157,9 @@ def get_indexer_cache_dtype(
             "SDSA's indexer has no FP8 keys yet: set sdsa_indexer_dtype "
             '(or sdsa_mtp_indexer_dtype) to "nvfp4" or "bf16"'
         )
-    return "nvfp4" if kv_cache_dtype == "nvfp4" else "bf16"
+    if kv_cache_dtype not in KV_CACHE_TO_INDEXER_DTYPE:
+        raise ValueError(f"SDSA does not support KV cache dtype {kv_cache_dtype!r}")
+    return KV_CACHE_TO_INDEXER_DTYPE[kv_cache_dtype]
 
 
 def get_mtp_indexer_cache_dtype(text_config: Any) -> Literal["auto", "nvfp4", "bf16"]:

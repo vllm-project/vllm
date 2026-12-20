@@ -8,6 +8,7 @@ from dataclasses import dataclass, fields
 from typing import Self
 
 from vllm.config import VllmConfig
+from vllm.config.cache import KV_CACHE_DTYPE_RECIPES
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.kv_cache_interface import (
@@ -75,6 +76,9 @@ def sdsa_core_cache_dtypes(vllm_config: VllmConfig) -> tuple[str, ...]:
     target = vllm_config.cache_config.cache_dtype
     spec_config = vllm_config.speculative_config
     draft = spec_config.kv_cache_dtype if spec_config is not None else None
+    # The draft override can still be a recipe here. SDSA uses full attention.
+    if draft is not None and draft in KV_CACHE_DTYPE_RECIPES:
+        draft = KV_CACHE_DTYPE_RECIPES[draft][0]
     if draft is None or draft == target or not num_mtp_sdsa_layers(vllm_config):
         return (target,)
     return (target, draft)
