@@ -68,7 +68,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SparseSlidingWindowManager,
 )
-from vllm.v1.core.snapshot_cache import SnapshotEvictionPolicy
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
 from vllm.v1.kv_cache_interface import (
@@ -8491,13 +8490,10 @@ def test_evict_superseded_prompts_in_order(reuse):
     assert hits == ([32, 32, 64, 80] if reuse else [0, 48, 64, 80])
 
 
-@pytest.mark.parametrize("policy", [None, SnapshotEvictionPolicy.PREFER_LAST])
 @pytest.mark.parametrize("reuse", [False, True])
-def test_sparse_decode_tail_eviction(reuse, policy):
-    """A reused tail stays in LRU under either policy."""
+def test_sparse_decode_tail_eviction(reuse):
+    """Reusing a decode tail promotes it to the regular LRU."""
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
-    if policy is not None:
-        manager.coordinator.snapshot_cache.eviction_policy = policy
     rollout_a = make_request("a", [1] * 32, 16, sha256)
     assert manager.allocate_slots(rollout_a, 32)
     rollout_a.num_computed_tokens = 32
@@ -8519,13 +8515,12 @@ def test_sparse_decode_tail_eviction(reuse, policy):
     if reuse:
         assert _run_finished_request(manager, replay_a, [49]) == 48
     _allocate_past_uncached_blocks(manager.block_pool)
-    keep_tail = reuse or policy is SnapshotEvictionPolicy.PREFER_LAST
-    assert manager.get_computed_blocks(older)[1] == (0 if keep_tail else 32)
+    assert manager.get_computed_blocks(older)[1] == (0 if reuse else 32)
 
     # Branching from the same prompt must not discard the reused continuation.
     rollout_b = make_request("b", [1] * 32 + [200] * 16, 16, sha256)
     assert _run_finished_request(manager, rollout_b, [48]) == 32
-    assert manager.get_computed_blocks(replay_a)[1] == (48 if keep_tail else 32)
+    assert manager.get_computed_blocks(replay_a)[1] == (48 if reuse else 32)
 
 
 @pytest.mark.parametrize(

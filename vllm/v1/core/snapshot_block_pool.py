@@ -6,7 +6,12 @@ from itertools import islice
 from typing import TYPE_CHECKING
 
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import BlockHashWithGroupId, KVCacheBlock
+from vllm.v1.core.kv_cache_utils import (
+    BlockHashWithGroupId,
+    KVCacheBlock,
+    get_block_hash,
+    get_group_id,
+)
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 
 if TYPE_CHECKING:
@@ -46,14 +51,22 @@ class SnapshotBlockPool(BlockPool):
         super()._insert_block_hash(block_hash_with_group_id, block, num_tokens)
 
     def move_block_hashes(
-        self,
-        src_block: KVCacheBlock,
-        dst_block: KVCacheBlock,
-    ) -> None:
-        moved_hashes = self._move_block_hashes(src_block, dst_block)
-        if src_block.cache_ref_cnt:
+        self, src_block: KVCacheBlock, dst_block: KVCacheBlock
+    ) -> list[BlockHashWithGroupId]:
+        moved_hashes = super().move_block_hashes(src_block, dst_block)
+        # Snapshots referencing the partial tail must follow the private copy.
+        for key in moved_hashes:
+            if not src_block.cache_ref_cnt:
+                break
             assert self.snapshot_cache is not None
-            self.snapshot_cache.move_tail(src_block, dst_block, moved_hashes)
+            node = self.snapshot_cache.nodes.get(get_block_hash(key))
+            blocks = node.blocks[get_group_id(key)] if node else None
+            if blocks and blocks[-1] is src_block:
+                blocks[-1] = dst_block
+                src_block.release_from_snapshot()
+                dst_block.retain_for_snapshot()
+        assert not src_block.cache_ref_cnt
+        return moved_hashes
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Allocate from the free queue, keeping excess eviction returns for later."""

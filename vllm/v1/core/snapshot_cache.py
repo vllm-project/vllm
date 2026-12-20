@@ -5,30 +5,15 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from enum import Enum, auto
 from itertools import chain, islice
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    BlockHashWithGroupId,
-    KVCacheBlock,
-    get_block_hash,
-    get_group_id,
-)
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
 if TYPE_CHECKING:
     from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
-
-
-class SnapshotEvictionPolicy(Enum):
-    """Evict early candidates in FIFO order, then use LRU. A hit restores LRU."""
-
-    TAIL_FIRST = auto()  # Oldest leaf, then its parent.
-    PREFER_RECENT_PROMPTS = auto()  # Decode snapshots and older prompts first.
-    PREFER_LAST = auto()  # Superseded decode snapshots and older prompts first.
 
 
 @dataclass(slots=True)
@@ -83,11 +68,6 @@ class SnapshotCache:
         self.block_sizes = {
             i: g.block_size for g in self.fixed_context_groups for i in g.group_ids
         }
-        self.eviction_policy = (
-            SnapshotEvictionPolicy.PREFER_RECENT_PROMPTS
-            if self.has_fixed_window
-            else SnapshotEvictionPolicy.TAIL_FIRST
-        )
 
     def find_snapshot(
         self,
@@ -134,7 +114,7 @@ class SnapshotCache:
 
     def finish_request(self, key: BlockHash) -> None:
         """Mark this prompt complete and keep the last two prompts in LRU order."""
-        if self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST:
+        if not self.has_fixed_window:
             return
         node = self.nodes.get(key)
         if node is None or node.completed_prompt:
@@ -159,7 +139,6 @@ class SnapshotCache:
 
     def evict_in_order(self, pool: SnapshotBlockPool) -> Iterator[BlockHash]:
         """Yield each evicted prefix after its blocks return to their pools."""
-        tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
         while self._evict_first or self.lru:
@@ -171,7 +150,7 @@ class SnapshotCache:
             defer_shared = first_pass and queue is self.lru and len(node.children) > 1
             # After trying the other leaves, tail-first may have to remove
             # a fully referenced leaf to reach its idle parent.
-            check_readers = first_pass or not tail_first
+            check_readers = first_pass or self.has_fixed_window
             if defer_shared or (
                 check_readers
                 and all(
@@ -199,9 +178,8 @@ class SnapshotCache:
         for block in chain.from_iterable(node.blocks):
             block.retain_for_snapshot()
 
-        policy = self.eviction_policy
         decode = node.num_tokens > num_prompt_tokens
-        if decode and policy is SnapshotEvictionPolicy.PREFER_RECENT_PROMPTS:
+        if decode and self.has_fixed_window:
             self._evict_first[prefix_hash] = None
         else:
             self.lru[prefix_hash] = None
@@ -210,7 +188,7 @@ class SnapshotCache:
             return
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
-        if policy is SnapshotEvictionPolicy.TAIL_FIRST:
+        if not self.has_fixed_window:
             self.lru.pop(node.parent, None)
         elif decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
@@ -230,25 +208,6 @@ class SnapshotCache:
                 node.blocks[gid].append(block)
                 block.retain_for_snapshot()
 
-    def move_tail(
-        self,
-        src_block: KVCacheBlock,
-        dst_block: KVCacheBlock,
-        moved_hashes: list[BlockHashWithGroupId],
-    ) -> None:
-        """Update snapshots that reference a copied partial tail."""
-        for key in moved_hashes:
-            node = self.nodes.get(get_block_hash(key))
-            blocks = node.blocks[get_group_id(key)] if node else None
-            if not blocks or blocks[-1] is not src_block:
-                continue
-            blocks[-1] = dst_block
-            src_block.release_from_snapshot()
-            dst_block.retain_for_snapshot()
-            if not src_block.cache_ref_cnt:
-                break
-        assert not src_block.cache_ref_cnt
-
     def _released_groups(
         self, node: SnapshotNode, child: SnapshotNode | None = None
     ) -> Iterator[list[KVCacheBlock]]:
@@ -267,7 +226,6 @@ class SnapshotCache:
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview blocks near eviction for lazy offloading. Consume before mutation."""
-        tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
         pending: set[BlockHash] = set()
         for queued in islice(chain(self._evict_first, self.lru), limit):
             key: BlockHash | None = queued
@@ -277,7 +235,7 @@ class SnapshotCache:
                     break
 
                 # Tail-first immediately evicts each newly exposed parent.
-                if tail_first or not node.children or key in pending:
+                if not self.has_fixed_window or not node.children or key in pending:
                     yield from chain.from_iterable(node.blocks)
                     key = node.parent
                     continue
@@ -329,10 +287,7 @@ class SnapshotCache:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
-            if (
-                self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
-                and not parent.children
-            ):
+            if not self.has_fixed_window and not parent.children:
                 self.lru[node.parent] = None
                 self.lru.move_to_end(node.parent, last=False)
             elif not node.children and parent.children:

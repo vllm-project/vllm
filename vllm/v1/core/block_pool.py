@@ -718,18 +718,13 @@ class BlockPool:
         self,
         src_block: KVCacheBlock,
         dst_block: KVCacheBlock,
-    ) -> None:
-        """Re-point `src_block`'s prefix-cache entries to `dst_block`.
+    ) -> list[BlockHashWithGroupId]:
+        """Move prefix-cache entries to `dst_block` and return their hashes.
 
         Used when the request owning `src_block` keeps writing into it
         : the prefix cache holds a private copy (`dst_block`)
         under the same hashes instead. Entries stay live; no events emitted.
         """
-        self._move_block_hashes(src_block, dst_block)
-
-    def _move_block_hashes(
-        self, src_block: KVCacheBlock, dst_block: KVCacheBlock
-    ) -> list[BlockHashWithGroupId]:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
