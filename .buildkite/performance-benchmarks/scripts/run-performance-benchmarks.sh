@@ -110,14 +110,19 @@ json2envs() {
   # example:
   # input: { "VLLM_CPU_KVCACHE_SPACE": 5 }
   # output: VLLM_CPU_KVCACHE_SPACE=5
-  local json_string=$1
-  local args=$(
+  local json_string=${1:-}
+  if [[ -z "$json_string" || "$json_string" == "null" ]]; then
+    return 0
+  fi
+  local args
+  args=$(
     echo "$json_string" | jq -r '
+      (. // {}) |
       to_entries |
       map((.key ) + "=" + (.value | tostring)) |
       join(" ")
     '
-  )
+  ) || return $?
   echo "$args"
 }
 
@@ -514,7 +519,7 @@ run_benchmark_tests() {
     # get arguments
     bench_params=$(echo "$params" | jq -r '.parameters')
     bench_args=$(json2args "$bench_params")
-    bench_environment_variables=$(echo "$params" | jq -r '.environment_variables')
+    bench_environment_variables=$(echo "$params" | jq -r '.environment_variables // {}')
     bench_envs=$(json2envs "$bench_environment_variables")
 
     # check if there is enough GPU to run the test
@@ -560,7 +565,14 @@ run_benchmark_tests() {
 }
 
 run_latency_tests() { run_benchmark_tests "latency" "$1"; }
-run_startup_tests() { run_benchmark_tests "startup" "$1"; }
+run_startup_tests() {
+  local test_file=${1:-}
+  if [[ ! -f "$test_file" ]]; then
+    echo "Startup test file $test_file not found. Skip startup tests."
+    return 0
+  fi
+  run_benchmark_tests "startup" "$test_file"
+}
 run_throughput_tests() { run_benchmark_tests "throughput" "$1"; }
 
 merge_serving_tests_stream() {
@@ -649,7 +661,7 @@ run_serving_tests() {
 
     # get client and server arguments (after merged the default parameters)
     server_params=$(echo "$params" | jq -r '.server_parameters')
-    server_envs=$(echo "$params" | jq -r '.server_environment_variables')
+    server_envs=$(echo "$params" | jq -r '.server_environment_variables // {}')
     client_params=$(echo "$params" | jq -r '.client_parameters')
 
     # vLLM serve CLI: model must be positional (no --model). Convert server_parameters accordingly.
