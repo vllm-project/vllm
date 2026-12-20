@@ -802,8 +802,6 @@ def rearrange_expert_weights_inplace(
             ep_rank=ep_rank,
         )
 
-        # Lets the communicator wait for these copies before the next layer
-        # reuses the buffer, as consumed_event does in async EPLB.
         communicator.record_buffer_consumed()
 
 
