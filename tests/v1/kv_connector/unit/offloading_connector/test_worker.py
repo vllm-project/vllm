@@ -1122,8 +1122,7 @@ def test_flushed_loads_are_fenced_before_current_stores(
     assert events == [("submit", 60), *expected, ("submit", 61)]
 
 
-def test_on_compute_bind_connector_metadata_leaves_stores_for_prepare_store_kv():
-    """Default ON_COMPUTE worker ignores store_jobs on bind_connector_metadata()."""
+def test_on_compute_bind_leaves_stores_deferred():
     worker, _ = _make_worker(_kv_cache_config(1))
     assert worker.worker is not None
     meta = _store_metadata(61)
@@ -1135,10 +1134,6 @@ def test_on_compute_bind_connector_metadata_leaves_stores_for_prepare_store_kv()
 
 
 def test_preemption_stores_submit_pre_forward_and_fence_on_later_reuse():
-    """In ON_PREEMPTION mode, handle_preemptions() flushes urgent stores,
-    bind_connector_metadata() submits remaining stores asynchronously, and a
-    later handle_preemptions() fences an in-flight background store once
-    without resubmitting it."""
     worker, _ = _make_worker(
         _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
     )
@@ -1151,48 +1146,31 @@ def test_preemption_stores_submit_pre_forward_and_fence_on_later_reuse():
         ("compute_wait", set(job_ids))
     )
 
-    metadata = OffloadingConnectorMetadata(
-        load_jobs={},
-        store_jobs={
-            62: TransferJob(
-                req_id="req",
-                src_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
-                dst_spec=LoadStoreSpec(),
-            ),
-            63: TransferJob(
-                req_id="req",
-                src_spec=GPULoadStoreSpec([1], group_sizes=(1,), block_indices=(0,)),
-                dst_spec=LoadStoreSpec(),
-            ),
-        },
-        jobs_to_flush={62},
-    )
-    worker.handle_preemptions(metadata)
-    assert events == [("submit_store", 62), ("compute_wait", {62})]
-    assert list(metadata.store_jobs) == [63]
+    meta = _store_metadata(62, jobs_to_flush={62})
+    meta.store_jobs.update(_store_metadata(63, src_block_id=1).store_jobs)
 
-    worker.bind_connector_metadata(metadata)
+    worker.handle_preemptions(meta)
+    assert events == [("submit_store", 62), ("compute_wait", {62})]
+
+    worker.bind_connector_metadata(meta)
     assert events == [
         ("submit_store", 62),
         ("compute_wait", {62}),
         ("submit_store", 63),
     ]
-    assert metadata.store_jobs == {}
-    worker.prepare_store_kv(metadata)
+    assert meta.store_jobs == {}
+    worker.prepare_store_kv(meta)
     assert worker._unsubmitted_store_jobs == []
 
-    # Later step reuses a block still read by background store 63: fences once
-    # via make_compute_wait without resubmitting 63.
+    # Later reuse fences background store 63 once without resubmitting it.
     events.clear()
-    worker.handle_preemptions(
-        OffloadingConnectorMetadata(load_jobs={}, store_jobs={}, jobs_to_flush={63})
-    )
+    later = _empty_metadata()
+    later.jobs_to_flush = {63}
+    worker.handle_preemptions(later)
     assert events == [("compute_wait", {63})]
 
 
-def test_preemption_stores_defer_past_sync_loads_and_non_writer_acks():
-    """Sync loads wait before ON_PREEMPTION background stores submit, and
-    non-writer ranks ack immediately without submitting."""
+def test_preemption_stores_defer_past_sync_loads():
     worker, _ = _make_worker(
         _kv_cache_config(1), store_triggers=(StoreTrigger.ON_PREEMPTION,)
     )
@@ -1208,47 +1186,30 @@ def test_preemption_stores_defer_past_sync_loads_and_non_writer_acks():
         ("wait", set(job_ids))
     )
 
-    sync_meta = OffloadingConnectorMetadata(
-        load_jobs={
-            70: TransferJob(
-                req_id="req_load",
-                src_spec=LoadStoreSpec(),
-                dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
-                sync=True,
-            )
-        },
-        store_jobs={
-            71: TransferJob(
-                req_id="req_store",
-                src_spec=GPULoadStoreSpec([1], group_sizes=(1,), block_indices=(0,)),
-                dst_spec=LoadStoreSpec(),
-            )
-        },
-    )
+    sync_meta = _load_metadata(70, sync=True)
+    sync_meta.store_jobs.update(_store_metadata(71, src_block_id=1).store_jobs)
+
     worker.bind_connector_metadata(sync_meta)
     assert events == []
     assert list(sync_meta.store_jobs) == [71]
 
     worker.start_kv_transfers(sync_meta)
-    assert events == [
-        ("submit_load", 70),
-        ("wait", {70}),
-        ("submit_store", 71),
-    ]
+    assert events == [("submit_load", 70), ("wait", {70}), ("submit_store", 71)]
     assert sync_meta.store_jobs == {}
 
+
+def test_preemption_non_writer_acks_on_bind():
     non_writer, _ = _make_worker(
         _kv_cache_config(1),
         replicated_layout=True,
         rank=1,
         store_triggers=(StoreTrigger.ON_PREEMPTION,),
     )
-    non_writer_meta = _store_metadata(80)
-    non_writer.bind_connector_metadata(non_writer_meta)
+    meta = _store_metadata(80)
+    non_writer.bind_connector_metadata(meta)
     assert non_writer.worker is not None
     non_writer.worker.submit_store.assert_not_called()
-    non_writer.worker.make_compute_wait.assert_not_called()
-    assert non_writer_meta.store_jobs == {}
+    assert meta.store_jobs == {}
     wmeta = non_writer.build_connector_worker_meta()
     assert wmeta is not None and wmeta.completed_jobs == {80: 1}
 

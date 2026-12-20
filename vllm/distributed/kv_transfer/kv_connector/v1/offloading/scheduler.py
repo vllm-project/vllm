@@ -213,7 +213,9 @@ class _StoreJobSink:
         return self._scheduler._has_pending_work()
 
     @property
-    def write_candidate_block_ids(self) -> AbstractSet[int]:
+    def split_write_candidates(self) -> AbstractSet[int] | None:
+        if self._scheduler._flush_all_preemption_stores:
+            return None
         return self._scheduler._current_batch_write_candidate_block_ids
 
     def record_allocation_failure(self) -> None:
@@ -252,6 +254,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
     """Implementation of Scheduler side methods"""
 
     _offloading_enabled = True
+    _flush_all_preemption_stores = False
+
+    def on_unordered_loads_present(self) -> None:
+        self._flush_all_preemption_stores = True
 
     def __init__(
         self,
@@ -1827,7 +1833,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         deferred_fence_block_ids: list[int] | None,
     ) -> int:
         """Give a store job a job ID, track it, and return the ID."""
-        if trigger is StoreTrigger.ON_PREEMPTION and deferred_fence_block_ids:
+        if (
+            trigger is StoreTrigger.ON_PREEMPTION
+            and not self._flush_all_preemption_stores
+            and deferred_fence_block_ids
+        ):
             # All source blocks of a preempted request are already freed, so
             # fence every block from transfer creation (cleaned up on finish).
             fenced_block_ids = (
@@ -1867,14 +1877,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             job_id,
         )
 
-        # Flush an ON_PREEMPTION store before this step's forward only if a
+        # Flush an ON_PREEMPTION store before this step's forward when
+        # unordered loads are present in a MultiConnector composition or when a
         # source block may be overwritten this step; otherwise future steps
         # fence on reuse via _block_id_to_pending_jobs.
-        if (
-            trigger is StoreTrigger.ON_PREEMPTION
-            and job_status.fenced_block_ids
-            and not self._current_batch_write_candidate_block_ids.isdisjoint(
+        if trigger is StoreTrigger.ON_PREEMPTION and (
+            self._flush_all_preemption_stores
+            or (
                 job_status.fenced_block_ids
+                and not self._current_batch_write_candidate_block_ids.isdisjoint(
+                    job_status.fenced_block_ids
+                )
             )
         ):
             self._current_batch_jobs_to_flush.add(job_id)

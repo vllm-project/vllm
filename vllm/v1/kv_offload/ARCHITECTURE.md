@@ -119,7 +119,9 @@ search for `from vllm` under the package and fix the one you touch.
    stores whose source blocks are not reused this step are submitted
    asynchronously before forward — in `bind_connector_metadata`, or after sync
    loads wait in `start_kv_transfers` — while chunks reused this step are
-   flushed in `handle_preemptions`. An async load makes the request wait for
+   flushed in `handle_preemptions` (when unordered loads are present in a
+   `MultiConnector` composition, `ON_PREEMPTION` retains unconditional flush
+   in `handle_preemptions`). An async load makes the request wait for
    `finished_recving`; a sync load runs in the same step.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are

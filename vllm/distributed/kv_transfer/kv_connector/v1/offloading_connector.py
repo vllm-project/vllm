@@ -90,6 +90,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # Loads wait for the compute stream before writing to the device.
         return False
 
+    def on_unordered_loads_present(self) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.on_unordered_loads_present()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
