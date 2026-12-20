@@ -98,7 +98,6 @@ REQUIRES = "futex requires 64-bit Linux x86_64/aarch64 CPython with the GIL enab
         pytest.param("auto", object(), ("futex", None), id="auto"),
         pytest.param("stock", NOT_IMPORTED, ("stock", None), id="stock"),
         pytest.param("auto", MISSING, ("stock", NOT_INSTALLED), id="auto-missing"),
-        pytest.param("futex", MISSING, ModuleNotFoundError, id="futex-missing"),
         pytest.param(
             "auto",
             ModuleNotFoundError(name="transitive_dependency"),
@@ -110,8 +109,8 @@ REQUIRES = "futex requires 64-bit Linux x86_64/aarch64 CPython with the GIL enab
     ],
 )
 def test_supported_runtime_selection(monkeypatch, mode, extension, expected):
-    """Only a missing optional extension falls back, and only for auto: a broken
-    installation is never hidden."""
+    """Only a missing optional extension falls back to stock: a broken installation
+    is never hidden."""
     if isinstance(expected, type):
         with pytest.raises(expected):
             resolve_on(monkeypatch, mode, extension)
@@ -124,8 +123,6 @@ def test_supported_runtime_selection(monkeypatch, mode, extension, expected):
     [{"platform": "darwin"}, {"machine": "s390x"}, {"gil": False}],
     ids=["darwin", "s390x", "free-threaded"],
 )
-def test_unsupported_runtime_falls_back_only_for_auto(monkeypatch, runtime):
+def test_unsupported_runtime_falls_back_to_stock(monkeypatch, runtime):
     expected = ("stock", REQUIRES)
     assert resolve_on(monkeypatch, "auto", NOT_IMPORTED, **runtime) == expected
-    with pytest.raises(ValueError, match=REQUIRES):
-        resolve_on(monkeypatch, "futex", NOT_IMPORTED, **runtime)

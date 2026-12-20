@@ -11,6 +11,7 @@ import pytest
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+from vllm.distributed.device_communicators.shm_utils import resolve_shm_wait_backend
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.outputs import DraftTokenIds
 
@@ -272,9 +273,14 @@ def test_collective_rpc_discards_stale_failure_and_timeout_replies():
 
 def test_collective_rpc_reports_closed_worker_queue(monkeypatch):
     """A worker's shutdown() closes its futex queues; the executor's RPCs then
-    fail with a clear error instead of the queue's BrokenPipeError."""
+    fail with a clear error instead of the queue's BrokenPipeError. Where futex
+    can't run, auto falls back to stock, which has no such signal."""
     envs.disable_envs_cache()
-    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "auto")
+    mode, reason = resolve_shm_wait_backend("auto")
+    if mode != "futex":
+        assert mode == "stock" and reason
+        pytest.skip(f"auto selects stock here: {reason}")
     rpc_mq, response_writer = (
         MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=2) for _ in range(2)
     )

@@ -45,6 +45,29 @@ def stock_wait_backend(monkeypatch):
     monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "stock")
 
 
+def selects_futex(backend: str) -> bool:
+    """Whether VLLM_SHM_WAIT_BACKEND=`backend` selects futex here; where futex
+    can't run, auto falls back to stock and names the reason."""
+    from vllm.distributed.device_communicators.shm_utils import resolve_shm_wait_backend
+
+    mode, reason = resolve_shm_wait_backend(backend)
+    assert mode == "futex" or backend == "stock" or reason
+    return mode == "futex"
+
+
+def require_futex(monkeypatch) -> None:
+    """Select auto for a futex-only test. Where futex can't run here, check that
+    auto fell back to stock with its reason, and skip the test."""
+    from vllm.distributed.device_communicators.shm_utils import resolve_shm_wait_backend
+
+    envs.disable_envs_cache()
+    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "auto")
+    mode, reason = resolve_shm_wait_backend("auto")
+    if mode != "futex":
+        assert mode == "stock" and reason
+        pytest.skip(f"auto selects stock here: {reason}")
+
+
 def get_arrays(n: int, seed: int = 0) -> list[np.ndarray]:
     np.random.seed(seed)
     sizes = np.random.randint(1, 10_000, n)
@@ -190,7 +213,7 @@ def worker_fn():
             print(f"StatelessProcessGroup passed the test! Rank {rank}")
 
 
-@pytest.mark.parametrize("backend", ["stock", "futex"])
+@pytest.mark.parametrize("backend", ["stock", "auto"])
 def test_shm_broadcast(monkeypatch, backend):
     envs.disable_envs_cache()
     monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
@@ -722,7 +745,7 @@ def test_busy_reader_consumes_write_notifications():
         reader.shutdown()
 
 
-@pytest.mark.parametrize("backend", ["stock", "futex"])
+@pytest.mark.parametrize("backend", ["stock", "auto"])
 def test_acquire_read_releases_slot_when_reader_raises(monkeypatch, backend):
     envs.disable_envs_cache()
     monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
@@ -732,7 +755,8 @@ def test_acquire_read_releases_slot_when_reader_raises(monkeypatch, backend):
         max_chunk_bytes=1024 * 1024,
         max_chunks=1,
     )
-    assert (writer.export_handle().event_handle is not None) == (backend == "futex")
+    futex = selects_futex(backend)
+    assert (writer.export_handle().event_handle is not None) == futex
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
     try:
         writer.wait_until_ready()
@@ -746,7 +770,7 @@ def test_acquire_read_releases_slot_when_reader_raises(monkeypatch, backend):
         ):
             raise RuntimeError("reader failed")
 
-        if backend == "stock":
+        if not futex:
             # Stock keeps slot state in the ring metadata; the futex backend keeps
             # it in its control block, so only the reacquire below is common.
             with writer.buffer.get_metadata(0) as metadata_buffer:
@@ -760,7 +784,7 @@ def test_acquire_read_releases_slot_when_reader_raises(monkeypatch, backend):
         reader.shutdown()
 
 
-@pytest.mark.parametrize("backend", ["stock", "futex"])
+@pytest.mark.parametrize("backend", ["stock", "auto"])
 def test_ring_slot_views_are_released_after_each_message(monkeypatch, backend):
     """On both wait backends every message's slot views are released: after
     traffic around the ring, its shared memory closes with no view left."""
@@ -786,7 +810,7 @@ def test_ring_slot_views_are_released_after_each_message(monkeypatch, backend):
     writer.buffer.shared_memory.close()
 
 
-@pytest.mark.parametrize("backend", ["stock", "futex"])
+@pytest.mark.parametrize("backend", ["stock", "auto"])
 def test_readable_reports_pending_message_without_consuming(monkeypatch, backend):
     envs.disable_envs_cache()
     monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
@@ -796,7 +820,7 @@ def test_readable_reports_pending_message_without_consuming(monkeypatch, backend
         max_chunk_bytes=1024 * 1024,
         max_chunks=2,
     )
-    assert (writer.export_handle().event_handle is not None) is (backend == "futex")
+    assert (writer.export_handle().event_handle is not None) is selects_futex(backend)
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
     try:
         writer.wait_until_ready()
@@ -821,7 +845,7 @@ def test_readable_reports_pending_message_without_consuming(monkeypatch, backend
         reader.shutdown()
 
 
-@pytest.mark.parametrize("backend", ["stock", "futex"])
+@pytest.mark.parametrize("backend", ["stock", "auto"])
 def test_spin_until_readable_returns_on_each_condition(monkeypatch, backend):
     envs.disable_envs_cache()
     monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", backend)
@@ -831,7 +855,7 @@ def test_spin_until_readable_returns_on_each_condition(monkeypatch, backend):
         max_chunk_bytes=1024 * 1024,
         max_chunks=2,
     )
-    assert (writer.export_handle().event_handle is not None) is (backend == "futex")
+    assert (writer.export_handle().event_handle is not None) is selects_futex(backend)
     reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
     try:
         writer.wait_until_ready()
@@ -874,8 +898,7 @@ def test_readable_does_not_wait_on_remote_socket():
 @pytest.fixture
 def futex_queue_pair(monkeypatch, request):
     readers = request.param
-    envs.disable_envs_cache()
-    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    require_futex(monkeypatch)
     writer = MessageQueue(
         n_reader=readers,
         n_local_reader=readers,
@@ -1069,9 +1092,7 @@ def test_futex_timeouts_follow_the_stock_path(
     )
 
 
-@pytest.mark.parametrize(
-    "selection", [None, "futex", "stock"], ids=["default", "explicit", "opt-out"]
-)
+@pytest.mark.parametrize("selection", [None, "stock"], ids=["default", "opt-out"])
 def test_writer_handle_preserves_policy_for_attaching_reader(monkeypatch, selection):
     """An attaching reader follows its writer, not its own environment."""
     envs.disable_envs_cache()
@@ -1081,12 +1102,10 @@ def test_writer_handle_preserves_policy_for_attaching_reader(monkeypatch, select
         monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", selection)
     writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=1)
     handle = writer.export_handle()
-    if selection == "stock":
-        assert handle.event_handle is None
-    else:
-        assert handle.event_handle is not None
+    futex = selection is None and selects_futex("auto")
+    assert (handle.event_handle is not None) == futex
     monkeypatch.setenv(
-        "VLLM_SHM_WAIT_BACKEND", "futex" if selection == "stock" else "stock"
+        "VLLM_SHM_WAIT_BACKEND", "auto" if selection == "stock" else "stock"
     )
     reader = MessageQueue.create_from_handle(handle, rank=0)
     try:
@@ -1112,8 +1131,7 @@ def test_writer_handle_preserves_policy_for_attaching_reader(monkeypatch, select
 )
 def test_futex_payload_survives_ring_reuse(monkeypatch, nbytes, arena, readonly):
     """Real payloads retain their values without intercepting serialization."""
-    envs.disable_envs_cache()
-    monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", "futex")
+    require_futex(monkeypatch)
     writer = MessageQueue(
         1,
         1,
@@ -1151,16 +1169,9 @@ def test_futex_payload_survives_ring_reuse(monkeypatch, nbytes, arena, readonly)
 
 
 @pytest.mark.parametrize("n_local_reader", [0, 1], ids=["remote-only", "mixed"])
-@pytest.mark.parametrize("selection", [None, "futex"], ids=["default", "explicit"])
-def test_futex_preserves_remote_payload_transport(
-    monkeypatch, n_local_reader, selection
-):
+def test_futex_preserves_remote_payload_transport(monkeypatch, n_local_reader):
     """Futex controls local slots only; remote readers still receive bytes."""
-    envs.disable_envs_cache()
-    if selection is None:
-        monkeypatch.delenv("VLLM_SHM_WAIT_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_SHM_WAIT_BACKEND", selection)
+    require_futex(monkeypatch)
     n_reader = n_local_reader + 1
     writer = MessageQueue(
         n_reader,

@@ -16,7 +16,6 @@ unchanged.
 | --- | --- |
 | `auto` (default) | futex on 64-bit Linux x86_64/aarch64 CPython with the GIL enabled and the `vllm._shm_wait` extension installed; stock otherwise |
 | `stock` | the spinning and polling wait; needs no native extension |
-| `futex` | futex, or an error where it is unsupported or the extension is missing |
 
 vLLM logs `Using futex MessageQueue wait backend.` when it selects futex, and the
 reason when `auto` falls back to stock. A broken installation (an import error

@@ -19,8 +19,8 @@ def attach_shared_memory(name: str | None) -> shared_memory.SharedMemory:
 
 
 def resolve_shm_wait_backend(mode: str) -> tuple[str, str | None]:
-    """The backend that VLLM_SHM_WAIT_BACKEND's `mode` selects, and why `auto` fell
-    back to stock; never hides a broken native installation."""
+    """The backend that VLLM_SHM_WAIT_BACKEND's `mode` ("auto" or "stock") selects,
+    and why auto fell back to stock; never hides a broken native installation."""
     if mode == "stock":
         return "stock", None
 
@@ -36,14 +36,12 @@ def resolve_shm_wait_backend(mode: str) -> tuple[str, str | None]:
         reason = (
             "futex requires 64-bit Linux x86_64/aarch64 CPython with the GIL enabled"
         )
-        if mode == "futex":
-            raise ValueError(reason)
         return "stock", reason
 
     try:
         importlib.import_module("vllm._shm_wait")
     except ModuleNotFoundError as error:
-        if mode != "auto" or error.name != "vllm._shm_wait":
+        if error.name != "vllm._shm_wait":
             raise
         return "stock", "optional vllm._shm_wait extension is not installed"
     return "futex", None

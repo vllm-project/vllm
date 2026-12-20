@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     VLLM_USE_MODELSCOPE: bool = False
     VLLM_USE_FASTOKENS: bool = False
     VLLM_RINGBUFFER_WARNING_INTERVAL: int = 60
-    VLLM_SHM_WAIT_BACKEND: Literal["auto", "stock", "futex"] = "auto"
+    VLLM_SHM_WAIT_BACKEND: Literal["auto", "stock"] = "auto"
     VLLM_NCCL_SO_PATH: str | None = None
     LD_LIBRARY_PATH: str | None = None
     VLLM_ROCM_SLEEP_MEM_CHUNK_SIZE: int = 256
@@ -782,7 +782,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_FASTOKENS": lambda: bool(int(os.getenv("VLLM_USE_FASTOKENS", "0"))),
     # Interval in seconds to log a message while a shared-memory message queue
     # keeps waiting: a writer on a full ring buffer, or a reader with no message.
-    # With the futex VLLM_SHM_WAIT_BACKEND, a value <= 0 turns the message off.
+    # On the futex wait backend, a value <= 0 turns the message off.
     "VLLM_RINGBUFFER_WARNING_INTERVAL": lambda: int(
         os.environ.get("VLLM_RINGBUFFER_WARNING_INTERVAL", "60")
     ),
@@ -2552,10 +2552,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # How a multi-process engine's processes wait on their local shared-memory
     # message queues. "auto" sleeps on futexes where supported (64-bit Linux
     # x86_64/aarch64, GIL-enabled CPython, vLLM built with vllm._shm_wait) and
-    # otherwise uses "stock", logging why. "stock" is the polling wait; "futex"
-    # fails where it is unsupported. See docs/design/futex_message_queue.md.
+    # otherwise uses "stock", logging why. "stock" is the polling wait. See
+    # docs/design/futex_message_queue.md.
     "VLLM_SHM_WAIT_BACKEND": env_with_choices(
-        "VLLM_SHM_WAIT_BACKEND", "auto", ["auto", "stock", "futex"]
+        "VLLM_SHM_WAIT_BACKEND", "auto", ["auto", "stock"]
     ),
     # Comma-separated GPU_BDF=NIC_BDF pairs for RDMA NIC selection.
     # Must be set together with VLLM_NIC_SELECTION_VARS.
