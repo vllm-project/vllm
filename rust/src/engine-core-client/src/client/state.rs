@@ -14,6 +14,7 @@ pub(crate) use crate::client::output_channel::{OutputReceiver, OutputSender};
 use crate::client::stream::EngineCoreStreamOutput;
 use crate::error::{Error, Result};
 use crate::protocol::output::{EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput};
+use crate::protocol::request::BlockHash;
 use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::UtilityOutput;
 use crate::transport::ConnectedEngine;
@@ -137,6 +138,75 @@ impl EngineRoutingState {
     }
 }
 
+/// Remember where we routed a prefix. A later turn may reuse the same
+/// engine's KV cache. The engine still checks the full prefix on arrival,
+/// so an eviction or a failed send only makes the routing hint stale.
+#[derive(Debug)]
+struct PrefixAffinity {
+    /// A short key suffices for routing. Never use it to look up cached data.
+    owners: HashMap<u64, (EngineId, u64)>,
+    /// Counts recorded prompts, to evict the least recently recorded hashes.
+    tick: u64,
+    capacity: usize,
+}
+
+impl PrefixAffinity {
+    /// Hashes kept before the least recently recorded half is dropped.
+    const CAPACITY: usize = 1 << 20;
+    /// Record every `STRIDE`-th block of a prompt, and its last block. The last
+    /// block is what the next turn of a conversation matches.
+    const STRIDE: usize = 8;
+
+    fn new(capacity: usize) -> Self {
+        Self {
+            owners: HashMap::default(),
+            tick: 0,
+            capacity,
+        }
+    }
+
+    fn key(hash: &BlockHash) -> Option<u64> {
+        let bytes: [u8; 8] = hash.0.get(..8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(bytes))
+    }
+
+    /// The longest recorded prefix of `hashes`: its length in blocks and the
+    /// engine it was routed to.
+    fn longest_match(&self, hashes: &[BlockHash]) -> Option<(usize, &EngineId)> {
+        hashes.iter().enumerate().rev().find_map(|(index, hash)| {
+            let (engine_id, _) = self.owners.get(&Self::key(hash)?)?;
+            Some((index + 1, engine_id))
+        })
+    }
+
+    fn record(&mut self, hashes: &[BlockHash], engine_id: &EngineId) {
+        let Some(last) = hashes.len().checked_sub(1) else {
+            return;
+        };
+        self.tick += 1;
+        for (index, hash) in hashes.iter().enumerate() {
+            if (index + 1) % Self::STRIDE != 0 && index != last {
+                continue;
+            }
+            if let Some(key) = Self::key(hash) {
+                self.owners.insert(key, (engine_id.clone(), self.tick));
+            }
+        }
+        if self.owners.len() > self.capacity {
+            let mut ticks: Vec<u64> = self.owners.values().map(|(_, tick)| *tick).collect();
+            let middle = ticks.len() / 2;
+            let cutoff = *ticks.select_nth_unstable(middle).1;
+            self.owners.retain(|_, (_, tick)| *tick > cutoff);
+        }
+    }
+}
+
+/// How far above the least loaded engine's routing score a request may still be
+/// routed to the engine holding its prefix: half that score, and at least 4.
+fn affinity_slack(least_score: usize) -> usize {
+    (least_score / 2).max(4)
+}
+
 /// Internal registry for tracking active requests and their output stream
 /// senders.
 ///
@@ -149,6 +219,7 @@ pub struct RequestRegistry {
     requests: HashMap<String, TrackedRequest>,
     active_lora_requests: usize,
     routing_per_engine: BTreeMap<EngineId, EngineRoutingState>,
+    prefix_affinity: PrefixAffinity,
 }
 
 impl RequestRegistry {
@@ -161,18 +232,12 @@ impl RequestRegistry {
                 .iter()
                 .map(|engine| (engine.engine_id.clone(), EngineRoutingState::default()))
                 .collect(),
+            prefix_affinity: PrefixAffinity::new(PrefixAffinity::CAPACITY),
         }
     }
 
-    /// Register a newly added request. Create the per-request output channel
-    /// bound to its `request_id` and return the selected engine id.
-    ///
-    /// When `data_parallel_rank` is provided, the request is routed directly to
-    /// the engine at that rank index, bypassing load balancing. Otherwise
-    /// the engine with the lowest routing score is chosen.
-    ///
-    /// `stream_interval` sets how many new tokens the channel batches into one
-    /// delivery after the first output; see [`OutputSender::send`].
+    /// [`Self::register_with_block_hashes`] without the prompt's block hashes.
+    #[cfg(test)]
     pub fn register(
         &mut self,
         request_id: String,
@@ -180,11 +245,41 @@ impl RequestRegistry {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
     ) -> Result<(EngineId, OutputReceiver)> {
+        self.register_with_block_hashes(
+            request_id,
+            lora_name,
+            data_parallel_rank,
+            stream_interval,
+            None,
+        )
+    }
+
+    /// Register a newly added request. Create the per-request output channel
+    /// bound to its `request_id` and return the selected engine id.
+    ///
+    /// An explicit rank takes precedence. Otherwise use the prompt's block
+    /// hashes, when available, to prefer the engine that saw the prefix.
+    ///
+    /// `stream_interval` sets how many new tokens the channel batches into one
+    /// delivery after the first output; see [`OutputSender::send`].
+    pub fn register_with_block_hashes(
+        &mut self,
+        request_id: String,
+        lora_name: Option<String>,
+        data_parallel_rank: Option<u32>,
+        stream_interval: NonZeroU32,
+        block_hashes: Option<&[BlockHash]>,
+    ) -> Result<(EngineId, OutputReceiver)> {
         if self.requests.contains_key(&request_id) {
             return Err(Error::DuplicateRequestId { request_id });
         }
 
-        let engine_id = self.choose_engine_for_request(data_parallel_rank)?;
+        let engine_id = self.choose_engine_for_request(data_parallel_rank, block_hashes)?;
+        if self.routing_per_engine.len() > 1
+            && let Some(hashes) = block_hashes
+        {
+            self.prefix_affinity.record(hashes, &engine_id);
+        }
         let (tx, rx) = output_channel(stream_interval);
         let lora = lora_name.map(|adapter_name| LoraRequestState {
             adapter_name,
@@ -220,7 +315,11 @@ impl RequestRegistry {
         tracked.observer = Some(observer);
     }
 
-    fn choose_engine_for_request(&mut self, data_parallel_rank: Option<u32>) -> Result<EngineId> {
+    fn choose_engine_for_request(
+        &mut self,
+        data_parallel_rank: Option<u32>,
+        block_hashes: Option<&[BlockHash]>,
+    ) -> Result<EngineId> {
         if let Some(rank) = data_parallel_rank {
             let engine_id = u16::try_from(rank).ok().map(EngineId::from_engine_index);
             return engine_id
@@ -235,12 +334,35 @@ impl RequestRegistry {
                 });
         }
 
-        Ok(self
+        let (least_loaded, least_score) = self
             .routing_per_engine
             .iter()
-            .min_by_key(|(_, state)| state.routing_score())
-            .map(|(engine_id, _)| engine_id.clone())
-            .expect("request registry must contain at least one engine"))
+            .map(|(engine_id, state)| (engine_id, state.routing_score()))
+            .min_by_key(|(_, score)| *score)
+            .expect("request registry must contain at least one engine");
+        if let Some(owner) = self.cached_prefix_owner(block_hashes, least_score) {
+            return Ok(owner);
+        }
+        Ok(least_loaded.clone())
+    }
+
+    /// Favor a previous destination only when at least half the prompt's
+    /// blocks match and the extra load stays within the routing slack.
+    fn cached_prefix_owner(
+        &self,
+        block_hashes: Option<&[BlockHash]>,
+        least_score: usize,
+    ) -> Option<EngineId> {
+        let hashes = block_hashes.filter(|hashes| !hashes.is_empty())?;
+        if self.routing_per_engine.len() < 2 {
+            return None;
+        }
+        let (matched, owner) = self.prefix_affinity.longest_match(hashes)?;
+        if matched * 2 < hashes.len() {
+            return None;
+        }
+        let owner_score = self.routing_per_engine.get(owner)?.routing_score();
+        (owner_score <= least_score + affinity_slack(least_score)).then(|| owner.clone())
     }
 
     /// Filter the given request IDs to the subset that are still tracked as
@@ -533,14 +655,15 @@ mod tests {
 
     use crate::EngineId;
     use crate::client::state::{
-        EngineLoadSnapshot, EngineRoutingState, OutputReceiver, RequestObserver, RequestRegistry,
-        UtilityRegistry,
+        EngineLoadSnapshot, EngineRoutingState, OutputReceiver, PrefixAffinity, RequestObserver,
+        RequestRegistry, UtilityRegistry,
     };
     use crate::client::stream::EngineCoreStreamOutput;
     use crate::mock_engine::default_ready_response;
     use crate::protocol::output::{
         EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
     };
+    use crate::protocol::request::BlockHash;
     use crate::transport::ConnectedEngine;
 
     fn connected_engine(engine_id: EngineId) -> ConnectedEngine {
@@ -1292,6 +1415,136 @@ mod tests {
         let (chosen, _) =
             registry.register("req-dp".to_string(), None, Some(0), NonZeroU32::MIN).unwrap();
         assert_eq!(chosen, engine_0);
+    }
+
+    /// Distinct 32-byte block hashes for blocks `range` of one prompt.
+    fn block_hashes(prompt: u8, range: std::ops::Range<u8>) -> Vec<BlockHash> {
+        range
+            .map(|block| {
+                BlockHash([[prompt, block, 1, 2, 3, 4, 5, 6], [7; 8], [8; 8], [9; 8]].concat())
+            })
+            .collect()
+    }
+
+    fn register_hashed(
+        registry: &mut RequestRegistry,
+        request_id: &str,
+        hashes: &[BlockHash],
+    ) -> EngineId {
+        registry
+            .register_with_block_hashes(
+                request_id.into(),
+                None,
+                None,
+                NonZeroU32::MIN,
+                Some(hashes),
+            )
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn register_routes_an_extended_prompt_to_the_engine_caching_its_prefix() {
+        let engine_0 = EngineId::from_engine_index(0);
+        let engine_1 = EngineId::from_engine_index(1);
+        let mut registry = RequestRegistry::new(&[
+            connected_engine(engine_0.clone()),
+            connected_engine(engine_1.clone()),
+        ]);
+
+        // The first turn goes to the least loaded engine, then the other engine
+        // gets a request too.
+        assert_eq!(
+            register_hashed(&mut registry, "turn-1", &block_hashes(1, 0..20)),
+            engine_0
+        );
+        registry.register("other".into(), None, None, NonZeroU32::MIN).unwrap();
+        // Engine 0 is now busier, but the next turn extends turn 1's prompt.
+        registry
+            .register_with_block_hashes("busy".into(), None, Some(0), NonZeroU32::MIN, None)
+            .unwrap();
+        assert_eq!(
+            register_hashed(&mut registry, "turn-2", &block_hashes(1, 0..23)),
+            engine_0
+        );
+        // A prompt that shares no prefix still goes to the least loaded engine.
+        assert_eq!(
+            register_hashed(&mut registry, "fresh", &block_hashes(2, 0..20)),
+            engine_1
+        );
+    }
+
+    #[test]
+    fn register_balances_load_when_the_prefix_engine_is_much_busier() {
+        let engine_0 = EngineId::from_engine_index(0);
+        let engine_1 = EngineId::from_engine_index(1);
+        let mut registry = RequestRegistry::new(&[
+            connected_engine(engine_0.clone()),
+            connected_engine(engine_1.clone()),
+        ]);
+
+        assert_eq!(
+            register_hashed(&mut registry, "turn-1", &block_hashes(1, 0..20)),
+            engine_0
+        );
+        // Engine 0 runs 5 more requests than engine 1: past the slack of 4.
+        for index in 0..5 {
+            registry
+                .register_with_block_hashes(
+                    format!("pinned-{index}"),
+                    None,
+                    Some(0),
+                    NonZeroU32::MIN,
+                    None,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            register_hashed(&mut registry, "turn-2", &block_hashes(1, 0..21)),
+            engine_1
+        );
+        // turn-2 now owns the prefix: the next turn follows it to engine 1.
+        assert_eq!(
+            register_hashed(&mut registry, "turn-3", &block_hashes(1, 0..22)),
+            engine_1
+        );
+    }
+
+    #[test]
+    fn register_ignores_a_cached_prefix_shorter_than_half_the_prompt() {
+        let engine_0 = EngineId::from_engine_index(0);
+        let engine_1 = EngineId::from_engine_index(1);
+        let mut registry = RequestRegistry::new(&[
+            connected_engine(engine_0.clone()),
+            connected_engine(engine_1.clone()),
+        ]);
+
+        assert_eq!(
+            register_hashed(&mut registry, "short", &block_hashes(1, 0..8)),
+            engine_0
+        );
+        // Matches 8 of 20 blocks: routed by load instead.
+        assert_eq!(
+            register_hashed(&mut registry, "long", &block_hashes(1, 0..20)),
+            engine_1
+        );
+    }
+
+    #[test]
+    fn prefix_affinity_drops_the_least_recently_recorded_hashes_past_its_capacity() {
+        let engine_0 = EngineId::from_engine_index(0);
+        let engine_1 = EngineId::from_engine_index(1);
+        let mut affinity = PrefixAffinity::new(4);
+        affinity.record(&block_hashes(1, 0..1), &engine_0);
+        for prompt in 2..7 {
+            affinity.record(&block_hashes(prompt, 0..1), &engine_1);
+        }
+        assert!(affinity.owners.len() <= 4);
+        assert!(affinity.longest_match(&block_hashes(1, 0..1)).is_none());
+        assert_eq!(
+            affinity.longest_match(&block_hashes(6, 0..1)),
+            Some((1, &engine_1))
+        );
     }
 
     #[test]

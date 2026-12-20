@@ -28,7 +28,7 @@ use crate::client::{AbortCause, AbortRequest};
 use crate::error::{client_closed, dispatcher_closed, unexpected_dispatcher_output};
 use crate::metrics::{EngineSleepState, IterationMetricHandles, SchedulerStatsRecorder};
 use crate::protocol::output::{EngineCoreOutput, EngineCoreOutputs};
-use crate::protocol::request::{EngineCoreRequest, EngineCoreRequestType};
+use crate::protocol::request::{BlockHash, EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::{EngineCoreUtilityRequest, UtilityOutput};
 use crate::protocol::{encode_msgpack, msgpack_zero_copy_threshold};
@@ -134,6 +134,7 @@ impl ClientInner {
     /// When `data_parallel_rank` is provided, the request is routed to that
     /// specific engine rank, bypassing load balancing. `lora_name` is the
     /// request's LoRA adapter, tracked for `vllm:lora_requests_info`.
+    /// `block_hashes` let the client route a follow-up to the same engine.
     pub fn register_request(
         &self,
         request_id: String,
@@ -141,16 +142,18 @@ impl ClientInner {
         data_parallel_rank: Option<u32>,
         stream_interval: NonZeroU32,
         observer: Option<Box<dyn RequestObserver>>,
+        block_hashes: Option<&[BlockHash]>,
     ) -> Result<(EngineId, OutputReceiver)> {
         let mut registry = self.request_reg.lock();
         if registry.is_closed() {
             return Err(self.closed_error());
         }
-        let registered = registry.register(
+        let registered = registry.register_with_block_hashes(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
+            block_hashes,
         )?;
         if let Some(observer) = observer {
             registry.observe(&request_id, observer);

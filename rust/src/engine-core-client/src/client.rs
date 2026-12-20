@@ -838,6 +838,7 @@ impl EngineCoreClient {
             data_parallel_rank,
             stream_interval,
             observer,
+            req.block_hashes.as_deref(),
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

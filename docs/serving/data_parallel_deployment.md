@@ -31,6 +31,11 @@ At startup, the frontend waits up to 120 seconds for the DP coordinator to repor
 
 vLLM supports "self-contained" data parallel deployments that expose a single API endpoint.
 
+When the Rust frontend has prompt block hashes, it prefers the rank that last saw a matching prefix.
+At least half the blocks must match and the rank must be close in load to the least busy rank.
+Otherwise the client chooses the least busy rank. An explicit rank always takes precedence.
+The engine checks its own cache because it may have evicted the prefix since the previous request.
+
 It can be configured by simply including e.g. `--data-parallel-size=4` in the vllm serve command line arguments. This will require 4 GPUs. It can be combined with tensor parallel, for example `--data-parallel-size=4 --tensor-parallel-size=2`, which would require 8 GPUs. When sizing DP deployments, remember that `--max-num-seqs` applies per DP rank.
 
 By contrast, the admission control limits `--max-num-queued-reqs` and `--max-num-queued-tokens` apply to the whole server, not per DP rank: each API server process counts in-flight requests and prefill backlog across all DP ranks it routes to. For example, with `--data-parallel-size=4 --max-num-seqs=256 --max-num-queued-reqs=256`, the deployment rejects new requests once 256 are in-flight in total, even though ranks could jointly run 1024. To keep ranks saturating, size the cap as roughly `data-parallel-size * max-num-seqs` plus the desired queue depth.
