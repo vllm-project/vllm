@@ -154,8 +154,9 @@ def test_strategy_selection():
     # Clef-Omni scores options with its head, so it reads no logprobs.
     clef = model("ClefOmniForJointSchema", "raw_logits")
     assert select_read_strategy(clef, ("token_classify",)) is JointSchemaStrategy
-    clef_flash = model("ClefFlashForJointSchema", "raw_logits")
-    assert select_read_strategy(clef_flash, ("token_classify",)) is ClefFlashStrategy
+    for architecture in ("ClefFlashForJointSchema", "Clef2ForJointSchema"):
+        clef_vl = model(architecture, "raw_logits")
+        assert select_read_strategy(clef_vl, ("token_classify",)) is ClefFlashStrategy
     d3 = model("D3ForSequenceClassification", "raw_logits")
     assert select_read_strategy(d3, ("classify",)) is D3Strategy
     kanana = model("KananaVDecideModel", "raw_logits")

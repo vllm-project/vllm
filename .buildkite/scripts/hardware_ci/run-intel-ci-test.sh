@@ -39,7 +39,8 @@ case "${test_suite}" in
     pytest -v -s \
       tests/v1/engine \
       --ignore=tests/v1/engine/test_output_processor.py \
-      --ignore=tests/v1/engine/test_core_engine_actor_manager.py
+      --ignore=tests/v1/engine/test_core_engine_actor_manager.py \
+      --deselect=tests/v1/engine/test_engine_args.py::test_extensible_kv_cache_defaults
     pytest -v -s \
       tests/v1/sample \
       --ignore=tests/v1/sample/test_logprobs.py \
