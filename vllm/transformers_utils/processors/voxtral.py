@@ -19,7 +19,7 @@ from vllm.tokenizers.mistral import MistralTokenizer
 
 class MistralCommonFeatureExtractor(SequenceFeatureExtractor):
     """Provide a HF-compatible interface for
-    `mistral_common.tokens.tokenizers.multimodal.AudioEncoder`.
+    `mistral_common.tokens.tokenizers.audio.AudioEncoder`.
     """
 
     def __init__(self, audio_encoder: AudioEncoder) -> None:
