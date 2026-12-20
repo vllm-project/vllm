@@ -138,7 +138,7 @@ Without memory pressure, hits usually match block mode. On hybrid and sliding-wi
 | Setup | Snapshot mode |
 | --- | --- |
 | Hybrid full attention + Mamba or Gated DeltaNet (e.g. Qwen3.5, Qwen3-Next) | yes |
-| Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes |
+| Full attention + sliding-window or chunked local attention, with or without Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes |
 | Speculative decoding, including DFlash and DSpark drafters | yes |
 | Tensor, pipeline and data parallelism | yes |
 | `--prefix-match-unit` and sub-block Mamba checkpoints | yes |

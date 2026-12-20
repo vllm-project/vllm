@@ -312,13 +312,13 @@ class CacheConfig:
 
     - "auto" (default): use snapshots on supported hybrid layouts. Keep
       block mode for full-attention layouts and unsupported setups.
-    - "block": opt out of snapshots. Evict cached blocks in LRU order.
+    - "block": opt out of snapshots. Match and evict individual blocks.
     - "snapshot": require a supported setup. Index each prefix the engine can
       resume from (for hybrid models, this requires a saved state).
-      Hits are the deepest snapshot on the request's path, and the least
-      recently used snapshots are evicted first. See the "Snapshot mode"
-      section of `docs/features/automatic_prefix_caching.md` for the
-      supported setups."""
+      Match the longest resumable prefix. Eviction considers deprioritized
+      checkpoints first, then other eligible snapshots in LRU order.
+      See "Snapshot mode" in `docs/features/automatic_prefix_caching.md`
+      for supported setups."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)
     """Token interval between retained sliding-window and Mamba prefix-cache
     checkpoints. `0` retains only semantic checkpoints, including the latest
