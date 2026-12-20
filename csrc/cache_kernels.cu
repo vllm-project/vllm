@@ -987,11 +987,25 @@ void reshape_and_cache_flash(
                   "k_scale and v_scale must be of shape [1] or [num_heads]");
   int kv_scale_stride = (k_scale.numel() > 1) ? 1 : 0;
 
+  if (num_tokens == 0 || num_heads == 0 ||
+      (v_head_size == head_size && head_size == 0)) {
+    return;
+  }
+
   dim3 grid(num_tokens);
   // Only models with v_head_size != head_size take the kernel below; everything
   // else keeps using the kernel above, so its codegen is untouched.
   if (v_head_size == head_size) {
-    dim3 block(std::min(num_heads * head_size, 512));
+    const bool is_contiguous_heads = (head_stride == head_size);
+    // The contiguous single-scale path distributes n_elems across all threads,
+    // whereas the per-head path assigns one 32-thread warp per head and
+    // iterates with stride (blockDim.x >> 5). Size the per-head launch in
+    // whole warps so warps_per_block >= 1 (avoiding an infinite loop when
+    // num_heads * head_size < 32) and no partial trailing warp overlaps heads
+    // with warp 0.
+    dim3 block(is_contiguous_heads && kv_scale_stride == 0
+                   ? std::min(num_heads * head_size, 512)
+                   : 32 * std::min(num_heads, 16));
     DISPATCH_BY_KV_CACHE_DTYPE(key.scalar_type(), kv_cache_dtype,
                                CALL_RESHAPE_AND_CACHE_FLASH);
   } else {

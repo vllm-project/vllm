@@ -626,6 +626,95 @@ def test_reshape_and_cache_flash_asymmetric_tiny_head() -> None:
     torch.testing.assert_close(value_cache, expected_value)
 
 
+@pytest.mark.parametrize(
+    ("num_tokens", "num_heads", "head_size", "layout", "per_head_scale", "kv_dtype"),
+    [
+        (4, 2, 8, "NHD", True, "auto"),
+        (4, 2, 8, "NHD", True, "fp8"),
+        (4, 1, 8, "HND", False, "auto"),
+        (4, 3, 16, "HND", True, "auto"),
+        (4, 20, 8, "NHD", True, "auto"),
+        (4, 2, 8, "NHD", False, "auto"),
+        (0, 2, 8, "NHD", True, "auto"),
+    ],
+    ids=[
+        "nhd-2x8-per-head-bf16",
+        "nhd-2x8-per-head-fp8",
+        "hnd-1x8-bf16",
+        "hnd-3x16-per-head-bf16",
+        "nhd-20x8-per-head-bf16",
+        "nhd-2x8-single-scale-bf16",
+        "empty-tokens",
+    ],
+)
+@torch.inference_mode()
+def test_reshape_and_cache_flash_per_head_small_and_unaligned_blocks(
+    num_tokens: int,
+    num_heads: int,
+    head_size: int,
+    layout: str,
+    per_head_scale: bool,
+    kv_dtype: str,
+) -> None:
+    """Per-head launches avoid warp hangs, partial-warp races, and empty grids."""
+    set_random_seed(0)
+    device = "cuda:0"
+    block_size, num_blocks = 16, 2
+    dtype = torch.bfloat16
+
+    key = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device=device)
+    value = torch.randn(num_tokens, num_heads, head_size, dtype=dtype, device=device)
+    if layout == "HND":
+        key_cache = torch.zeros(
+            num_blocks, num_heads, block_size, head_size, dtype=dtype, device=device
+        ).transpose(1, 2)
+        value_cache = torch.zeros(
+            num_blocks, num_heads, block_size, head_size, dtype=dtype, device=device
+        ).transpose(1, 2)
+    else:
+        key_cache = torch.zeros(
+            num_blocks, block_size, num_heads, head_size, dtype=dtype, device=device
+        )
+        value_cache = torch.zeros(
+            num_blocks, block_size, num_heads, head_size, dtype=dtype, device=device
+        )
+    if kv_dtype == "fp8":
+        key_cache = key_cache.to(current_platform.fp8_dtype())
+        value_cache = value_cache.to(current_platform.fp8_dtype())
+
+    slots = torch.tensor([0, 5, 16, 31][:num_tokens], dtype=torch.long, device=device)
+    scale_shape = (num_heads,) if per_head_scale else (1,)
+    k_scale = torch.ones(scale_shape, dtype=torch.float32, device=device)
+    v_scale = torch.ones(scale_shape, dtype=torch.float32, device=device)
+
+    ops.reshape_and_cache_flash(
+        key, value, key_cache, value_cache, slots, kv_dtype, k_scale, v_scale
+    )
+
+    if num_tokens == 0:
+        return
+
+    expected_key = torch.zeros_like(key_cache)
+    expected_value = torch.zeros_like(value_cache)
+    for token, slot in enumerate(slots.tolist()):
+        block, offset = slot // block_size, slot % block_size
+        if kv_dtype == "fp8":
+            expected_key[block, offset] = key[token].to(current_platform.fp8_dtype())
+            expected_value[block, offset] = value[token].to(
+                current_platform.fp8_dtype()
+            )
+        else:
+            expected_key[block, offset] = key[token]
+            expected_value[block, offset] = value[token]
+
+    if kv_dtype == "fp8":
+        torch.testing.assert_close(key_cache.float(), expected_key.float())
+        torch.testing.assert_close(value_cache.float(), expected_value.float())
+    else:
+        torch.testing.assert_close(key_cache, expected_key)
+        torch.testing.assert_close(value_cache, expected_value)
+
+
 @pytest.mark.parametrize("kv_cache_layout", ASYM_LAYOUTS)
 @pytest.mark.parametrize("kv_scale_type", KV_SCALE_TYPES)
 @pytest.mark.parametrize("kv_cache_dtype", KV_CACHE_DTYPE)
