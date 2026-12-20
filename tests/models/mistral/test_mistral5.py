@@ -667,10 +667,10 @@ def test_mistral5_cake_gdp_call_passes_decay_lower_bound_only_when_set(
 
 @pytest.mark.parametrize(
     ("capability", "expected"),
-    [(90, True), (100, True), (103, True), (120, True), (121, True), (89, False)],
+    [(90, 32), (100, 32), (103, 32), (120, 5), (121, 5), (89, 0)],
 )
 def test_mistral5_decay_beta_ll_bf16_gate(
-    monkeypatch: pytest.MonkeyPatch, capability: int, expected: bool
+    monkeypatch: pytest.MonkeyPatch, capability: int, expected: int
 ):
     from vllm.models.mistral.mistral5.nvidia import gdp
 
@@ -684,8 +684,8 @@ def test_mistral5_decay_beta_ll_bf16_gate(
         ),
     )
     monkeypatch.setattr(gdp, "is_ll_bf16_gemm_available", lambda: True)
-    assert gdp._use_ll_bf16_decay_beta(torch.bfloat16, 3072) is expected
-    assert not gdp._use_ll_bf16_decay_beta(torch.float32, 3072)
+    assert gdp._ll_bf16_decay_beta_max_tokens(torch.bfloat16, 3072) == expected
+    assert gdp._ll_bf16_decay_beta_max_tokens(torch.float32, 3072) == 0
 
 
 def test_mistral5_sparse_mqa_sm100_kernel_selection():

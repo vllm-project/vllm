@@ -87,6 +87,9 @@ logger = init_logger(__name__)
 # Largest decode batch whose decay/beta projection runs on ll_bf16_gemm rather
 # than cuBLAS (split-K wins up to 32 rows for Mistral 5's K >= 2048 shapes).
 LL_BF16_DISPATCH_MAX_TOKENS = 32
+# On SM12x the default (6, 4) split-K config is slower than cuBLAS from 8 rows
+# on the unsharded shape (3072, 96), so ll_bf16_gemm takes up to 5 rows there.
+LL_BF16_DISPATCH_MAX_TOKENS_SM12X = 5
 
 # Optional GPU-only kernels: CPU-only environments may lack cuDNN's frontend or
 # FlashInfer.
@@ -705,8 +708,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             prefix=f"{prefix}.w_decay_beta",
         )
         # Small batches take ll_bf16_gemm through a custom op, as the
-        # MoE router does.
-        self.ll_bf16_decay_beta = _use_ll_bf16_decay_beta(
+        # MoE router does; 0 keeps every batch on cuBLAS.
+        self.ll_bf16_decay_beta_max_tokens = _ll_bf16_decay_beta_max_tokens(
             self.w_decay_beta.weight.dtype, hidden_size
         )
         self.o_proj = RowParallelLinear(
@@ -914,7 +917,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         GEMM outputs bf16. Only split-K shapes (K >= 2048, as in Mistral 5) are warmed:
         dot-product shapes compile a kernel per M, which would add boot time for
         small test models, so they compile on first use."""
-        if not self.ll_bf16_decay_beta:
+        max_tokens = self.ll_bf16_decay_beta_max_tokens
+        if max_tokens <= 0:
             return
         from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
             ll_bf16_gemm_c1_pdl_kernel,
@@ -932,7 +936,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         )
         ll_bf16_gemm_kernel.warmup(
             shapes=((k, n),),
-            m_values=range(2, LL_BF16_DISPATCH_MAX_TOKENS + 1),
+            m_values=range(2, max_tokens + 1),
             output_dtype=torch.bfloat16,
         )
 
@@ -1061,7 +1065,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 self.local_v_heads * (1 + self.num_householder),
             )
         if (
-            self.ll_bf16_decay_beta
+            self.ll_bf16_decay_beta_max_tokens > 0
             and hidden_states.dtype == torch.bfloat16
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
         ):
@@ -1069,7 +1073,9 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             assert isinstance(weight, torch.Tensor), (
                 f"Expected an unquantized decay/beta weight, got {type(weight)}"
             )
-            return _ll_bf16_linear(hidden_states, weight, LL_BF16_DISPATCH_MAX_TOKENS)
+            return _ll_bf16_linear(
+                hidden_states, weight, self.ll_bf16_decay_beta_max_tokens
+            )
         decay_beta, _ = self.w_decay_beta(hidden_states)
         return decay_beta
 
@@ -1547,20 +1553,24 @@ direct_register_custom_op(
 )
 
 
-def _use_ll_bf16_decay_beta(weight_dtype: torch.dtype, hidden_size: int) -> bool:
-    return (
-        LL_BF16_DISPATCH_MAX_TOKENS > 0
-        and not envs.VLLM_BATCH_INVARIANT
-        and current_platform.is_cuda()
-        and (
-            current_platform.is_device_capability((9, 0))
-            or current_platform.is_device_capability_family(100)
-            or current_platform.is_device_capability_family(120)
-        )
-        and is_ll_bf16_gemm_available()
-        and weight_dtype == torch.bfloat16
-        and hidden_size % 8 == 0
-    )
+def _ll_bf16_decay_beta_max_tokens(weight_dtype: torch.dtype, hidden_size: int) -> int:
+    """Largest decode batch whose decay/beta projection runs on ll_bf16_gemm,
+    0 where it does not run at all."""
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        or not current_platform.is_cuda()
+        or not is_ll_bf16_gemm_available()
+        or weight_dtype != torch.bfloat16
+        or hidden_size % 8 != 0
+    ):
+        return 0
+    if current_platform.is_device_capability(
+        (9, 0)
+    ) or current_platform.is_device_capability_family(100):
+        return LL_BF16_DISPATCH_MAX_TOKENS
+    if current_platform.is_device_capability_family(120):
+        return LL_BF16_DISPATCH_MAX_TOKENS_SM12X
+    return 0
 
 
 def _ll_bf16_linear(
