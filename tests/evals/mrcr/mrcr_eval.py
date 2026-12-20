@@ -154,8 +154,9 @@ def score_mrcr(response: str, answer: str, random_prefix: str) -> float:
     """Prefix-gated SequenceMatcher ratio; 0 if the prefix is missing."""
     if not response.startswith(random_prefix):
         return 0.0
-    stripped = response[len(random_prefix) :]
-    return SequenceMatcher(a=answer, b=stripped, autojunk=False).ratio()
+    response = response.removeprefix(random_prefix)
+    answer = answer.removeprefix(random_prefix)
+    return SequenceMatcher(a=answer, b=response, autojunk=False).ratio()
 
 
 async def _call_chat(

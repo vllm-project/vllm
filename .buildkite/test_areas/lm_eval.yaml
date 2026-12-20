@@ -53,6 +53,7 @@ steps:
   - vllm/platforms/rocm.py
   - .buildkite/lm-eval-harness/
   commands:
+  - pytest -s -v test_lm_eval_harness_unit.py
   - pytest -s -v test_lm_eval_correctness.py --config-list-file=configs/models-small-rocm.txt
 
 - label: ":nvidia: (H200 MIG 35GB) LM Eval Watermarking"
@@ -1876,6 +1877,7 @@ steps:
   - tests/evals/mrcr/
   working_dir: "/vllm-workspace/"
   commands:
+    - pytest -s -v tests/evals/mrcr/test_mrcr_eval.py
     - pytest -s -v tests/evals/mrcr/test_mrcr_correctness.py --config-list-file=tests/evals/mrcr/configs/models-small.txt
   mirror:
     amd:
