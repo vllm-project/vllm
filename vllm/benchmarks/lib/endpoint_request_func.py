@@ -115,6 +115,14 @@ def _update_server_metrics(
     output: RequestFuncOutput,
     data: dict[str, Any],
 ) -> None:
+    # Usage may accompany a choice or arrive in a separate trailer.
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        if (completion_tokens := usage.get("completion_tokens")) is not None:
+            output.output_tokens = completion_tokens
+        if (prompt_tokens := usage.get("prompt_tokens")) is not None:
+            output.prompt_len = prompt_tokens
+
     metrics = data.get("metrics")
     if not isinstance(metrics, dict):
         return
@@ -299,10 +307,6 @@ async def async_request_openai_completions(
 
                                 most_recent_timestamp = timestamp
                                 generated_text += text or ""
-                            elif usage := data.get("usage"):
-                                output.output_tokens = usage.get("completion_tokens")
-                                if (pt := usage.get("prompt_tokens")) is not None:
-                                    output.prompt_len = pt
                 if stream_error is not None:
                     output.success = False
                     output.error = stream_error
@@ -500,10 +504,6 @@ async def async_request_openai_chat_completions(
                                 # Only token chunks advance the request end;
                                 # the trailing usage chunk carries no token.
                                 most_recent_timestamp = timestamp
-                            elif usage := data.get("usage"):
-                                output.output_tokens = usage.get("completion_tokens")
-                                if (pt := usage.get("prompt_tokens")) is not None:
-                                    output.prompt_len = pt
 
                 output.generated_text = generated_text
                 if stream_error is not None:

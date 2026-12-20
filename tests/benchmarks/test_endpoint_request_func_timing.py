@@ -122,8 +122,7 @@ def _build_stream(
 ) -> list[tuple[float, bytes]]:
     """Build `(delay_before_chunk, payload)` pairs for one streamed response.
 
-    `vllm bench serve` always requests `stream_options.include_usage`, so a
-    choice-less usage chunk always trails the final token.
+    Model a server that sends usage separately after the final token.
     """
     chunks = [
         (ttft_delay if i == 0 else itl_delay, _token_chunk(i, chat=chat))
@@ -430,6 +429,38 @@ def test_prompt_len_comes_from_server_usage(
     output = _run(request_func, api_url, endpoint_id, chunks, n_tokens)
 
     assert output.prompt_len == 1504
+
+
+@pytest.mark.parametrize(
+    "endpoint_id,request_func,api_url,chat",
+    STREAMING_ENDPOINTS[:2],
+    ids=[e[0] for e in STREAMING_ENDPOINTS[:2]],
+)
+def test_usage_in_final_choice_chunk(
+    endpoint_id: str,
+    request_func,
+    api_url: str,
+    chat: bool,
+) -> None:
+    """A server may send usage alongside the last choice, even with empty text."""
+    choice = {"delta": {"content": "end"}} if chat else {"text": ""}
+    final = _sse(
+        {
+            "choices": [{"index": 0, "finish_reason": "stop", **choice}],
+            "usage": {"prompt_tokens": 17, "completion_tokens": 3},
+        }
+    )
+    chunks = [
+        (0.0, _token_chunk(0, chat=chat)),
+        (0.0, final),
+        (0.0, b"data: [DONE]\n\n"),
+    ]
+    output = _run(request_func, api_url, endpoint_id, chunks, n_tokens=128)
+
+    assert output.output_tokens == 3
+    assert output.prompt_len == 17
+    assert output.generated_text == ("tok0 end" if chat else "tok0 ")
+    assert len(output.itl) == 1
 
 
 @pytest.mark.parametrize(
