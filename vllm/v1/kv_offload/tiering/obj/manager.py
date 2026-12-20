@@ -76,7 +76,6 @@ class TransferEntry(NamedTuple):
     xfer_handle: "nixl_xfer_handle"
     files_desc: object
     obj_handle: "nixl_prepped_dlist_handle"
-    posted_at: float
 
 
 def _build_primary_dram_descriptors(
@@ -358,7 +357,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             xfer_handle=xfer_handle,
             files_desc=files_desc,
             obj_handle=obj_handle,
-            posted_at=time.monotonic(),
         )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
@@ -468,11 +466,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                     job_id=job_id,
                     success=success,
                     transfer_time=transfer_time,
-                    finished_at=(
-                        None
-                        if transfer_time is None
-                        else entry.posted_at + transfer_time
-                    ),
                 )
             )
 

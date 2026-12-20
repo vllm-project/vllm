@@ -550,23 +550,13 @@ class TestMockObjTierBasic:
 
     def test_store_then_load_roundtrip(self):
         """Completed stores and loads report transfer timing without an env override."""
-        with patch("time.monotonic", return_value=100.0):
-            self.tier.submit_store(make_job(1, [key(1), key(2)], [0, 1]))
+        self.tier.submit_store(make_job(1, [key(1), key(2)], [0, 1]))
         results = drain(self.tier)
-        assert results == [
-            JobResult(
-                job_id=1, success=True, transfer_time=0.001, finished_at=100.0 + 0.001
-            )
-        ]
+        assert results == [JobResult(job_id=1, success=True, transfer_time=0.001)]
 
-        with patch("time.monotonic", return_value=200.0):
-            self.tier.submit_load(make_job(2, [key(1), key(2)], [0, 1]))
+        self.tier.submit_load(make_job(2, [key(1), key(2)], [0, 1]))
         results = drain(self.tier)
-        assert results == [
-            JobResult(
-                job_id=2, success=True, transfer_time=0.001, finished_at=200.0 + 0.001
-            )
-        ]
+        assert results == [JobResult(job_id=2, success=True, transfer_time=0.001)]
         assert not self.tier._transfers
         assert list(self.tier.get_finished_jobs()) == []
 
