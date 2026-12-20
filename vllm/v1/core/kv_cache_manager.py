@@ -423,6 +423,13 @@ class KVCacheManager:
         """
         if not self.prefix_cache_lookup_enabled(request):
             return 0
+        if self.snapshot_cache is not None:
+            # Prompt scoring can cap reuse without shortening the drafter's input.
+            return self.snapshot_cache.match(
+                request.block_hashes,
+                request.get_max_cache_hit_length(),
+                request.num_tokens,
+            ).num_tokens
         # Mirrors `get_computed_blocks`: the last token is always recomputed.
         _, num_computed_tokens, _ = self.coordinator.find_longest_cache_hit(
             request.block_hashes, request.num_tokens - 1

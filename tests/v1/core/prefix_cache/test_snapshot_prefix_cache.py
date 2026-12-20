@@ -852,6 +852,21 @@ def test_window_probe_borrows_until_allocation():
     check_cache(cache, quiescent=True)
 
 
+def test_waiting_request_probe_honors_prompt_scoring_limit():
+    scheduler = _scheduler(LAYOUTS["dflash"](), num_blocks=128)
+    manager = scheduler.kv_cache_manager
+    prompt = list(range(97))
+    _run(scheduler, _request(prompt))
+    request = _request(prompt)
+    assert manager.get_num_cached_tokens(request) == 96
+    request.prefix_cache_hit_limit = 32
+    assert (
+        manager.get_num_cached_tokens(request)
+        == manager.get_computed_blocks(request)[1]
+        == 32
+    )
+
+
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
 def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
     """Drafter blocks cached below an existing snapshot are kept and hit."""
