@@ -2,10 +2,29 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import pytest
+import torch
 
-from vllm.model_executor.offloader.prefetch import _get_next_prefetch_index
+from vllm.model_executor.offloader.prefetch import (
+    PrefetchOffloader,
+    _get_next_prefetch_index,
+)
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_custom_prefetch_only_affects_its_layer() -> None:
+    def negate(name: str, dst: torch.Tensor, src: torch.Tensor) -> None:
+        dst.copy_(src, non_blocking=True).neg_()
+
+    offloader = PrefetchOffloader(1, 1, 2)
+    custom, default = offloader.wrap_modules(
+        torch.nn.LayerNorm(1, device="cuda") for _ in range(2)
+    )
+    offloader.module_offloaders[0].stage_weight = negate
+    offloader.post_init()
+    offloader.sync_prev_onload()
+    assert (custom.weight.item(), default.weight.item()) == (-1, 1)
 
 
 @pytest.mark.parametrize(

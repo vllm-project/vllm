@@ -10,7 +10,7 @@ graph captures, ensuring H2D copies are properly captured.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Any
 
@@ -410,6 +410,11 @@ class _ModuleOffloader:
         self.device = next(module.parameters()).device
         self.copy_stream = copy_stream
         self.layer_idx = layer_idx
+        # A model can stage only a subset of a weight if it supplies the
+        # missing rows before use. Keep the slot fences around either load.
+        self.stage_weight: Callable[[str, torch.Tensor, torch.Tensor], None] | None = (
+            None
+        )
         self.offloaded_bytes = 0
 
         # Event to signal when H2D copy to static buffer is complete.
@@ -560,7 +565,10 @@ class _ModuleOffloader:
                     "causes stream synchronization that breaks "
                     "event-based fork synchronization."
                 )
-                gpu_buffer.copy_(cpu_storage, non_blocking=True)
+                if self.stage_weight is not None:
+                    self.stage_weight(name, gpu_buffer, cpu_storage)
+                else:
+                    gpu_buffer.copy_(cpu_storage, non_blocking=True)
 
         # Record completion event for _wait_for_layer to use
         self._copy_done_event.record(self.copy_stream)

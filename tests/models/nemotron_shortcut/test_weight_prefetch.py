@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU weight prefetch through the engine on a tiny random-weight model."""
+"""CPU weight prefetch for routed experts and dense layers."""
 
 import itertools
 import math
@@ -16,6 +16,41 @@ from vllm.model_executor.model_loader import dummy_loader, weight_utils
 VOCAB = 32
 # The last token id is the image token, so the prompt does not use it.
 PROMPT = [random.Random(0).randrange(VOCAB - 1) for _ in range(300)]
+
+
+def test_sparse_prefetch_repairs_overwritten_rows() -> None:
+    """Two layers share a slot. The second can overwrite a predicted row."""
+    from vllm.models.nemotron_shortcut.nvidia.moe.prefetch import SparseExpertPrefetch
+
+    owners: dict[int, torch.Tensor] = {}
+    first, second = [
+        SparseExpertPrefetch(4, torch.device("cuda"), i, owners) for i in range(2)
+    ]
+    host = torch.empty(4, 256, 256, dtype=torch.uint8, pin_memory=True)
+    host.copy_(torch.arange(4, dtype=torch.uint8)[:, None, None])
+    other = torch.full_like(host, 255, pin_memory=True)
+    slot = torch.empty_like(host, device="cuda")
+    observed = torch.empty_like(slot)
+    route = torch.tensor([0, 1, 1, -1], device="cuda")
+    competing = torch.tensor([1, 2], device="cuda")
+
+    def load() -> None:
+        first.stage("w13_weight", slot, host)
+        first.ensure(route)
+        observed.copy_(slot)
+        second.stage("w13_weight", slot, other)
+        second.ensure(competing)
+
+    load()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        load()
+    for expert in [1, 1, 0, 3, 3]:
+        competing[0] = expert
+        graph.replay()
+        torch.testing.assert_close(observed[:2].cpu(), host[:2])
+        rows = [expert, 2]
+        torch.testing.assert_close(slot.cpu()[rows], other[rows])
 
 
 def _same_weights_on_every_device(monkeypatch) -> None:

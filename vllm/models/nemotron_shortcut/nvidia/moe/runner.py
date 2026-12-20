@@ -167,6 +167,7 @@ class NemotronShortcutMoERunner(MoERunner):
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
+        self.ensure_prefetched: Callable[[torch.Tensor], None] | None = None
 
     def _op_layer_name(self) -> _LayerNameType:
         # Always the real name: the shared "from_forward_context" counter
@@ -396,6 +397,8 @@ class NemotronShortcutMoERunner(MoERunner):
                 router_logits=router_logits,
                 topk_indices_dtype=self._quant_method.topk_indices_dtype,
             )
+            if self.ensure_prefetched is not None:
+                self.ensure_prefetched(topk_ids)
             tokens = None
             if dispatch:
                 kernel = self._quant_method.moe_kernel
