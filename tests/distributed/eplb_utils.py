@@ -161,8 +161,9 @@ def make_eplb_state(
     device: torch.device,
     communicator: str = "torch_gloo",
     shift: int = 1,
+    use_async: bool = True,
 ) -> EplbState:
-    """Register the models for async EPLB with a policy that moves every
+    """Register the models for EPLB with a policy that moves every
     physical expert `shift` slots to the right.
     """
 
@@ -178,11 +179,14 @@ def make_eplb_state(
     # The interval is large enough that finishing a cycle never triggers another
     # one; tests start each rearrangement with start_async_rearrangement().
     eplb_config = EPLBConfig(
-        window_size=2, step_interval=1000, use_async=True, communicator=communicator
+        window_size=2,
+        step_interval=1000,
+        use_async=use_async,
+        communicator=communicator,
     )
     state = RollEplbState(ParallelConfig(eplb_config=eplb_config), device)
     if state.device_index is None:
-        pytest.skip("Async EPLB needs a CUDA or XPU device")
+        pytest.skip("EPLB needs a CUDA or XPU device")
     for index, model in enumerate(models):
         state.add_model(model, moe_model_config(index), f"model{index}")
     state.start_async_loop()
@@ -285,10 +289,6 @@ def start_async_rearrangement(state) -> None:
     state.step()
 
 
-def async_cycle_running(state) -> bool:
-    return state.async_runner.cycle_running
-
-
 def step_until(state, condition) -> None:
     """Run forwards and steps until the condition holds."""
     deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
@@ -301,5 +301,5 @@ def step_until(state, condition) -> None:
 
 def finish_async_cycle(state) -> None:
     """Step until the running async cycle has applied every layer."""
-    step_until(state, lambda: not async_cycle_running(state))
+    step_until(state, lambda: not state.async_runner.cycle_running)
     run_forward(state)

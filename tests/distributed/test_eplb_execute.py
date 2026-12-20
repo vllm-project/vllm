@@ -514,14 +514,11 @@ def _hold_back_copies_out_of_the_buffer(monkeypatch: pytest.MonkeyPatch):
 
 
 def _test_async_transfer_layer_without_mtp_worker(
-    env,
-    world_size: int,
-    num_layers: int,
-    num_local_experts: int,
-    num_logical_experts: int,
-    eplb_communicator: str,
+    env, world_size: int, eplb_communicator: str
 ) -> None:
     set_env_vars_and_device(env)
+    # The first layer's copy may compile its kernel for longer than the delay.
+    num_layers, num_local_experts, num_logical_experts = 3, 2, 3
 
     vllm_config = VllmConfig()
     vllm_config.parallel_config.tensor_parallel_size = world_size
@@ -813,22 +810,9 @@ def _test_rearrange_expert_weights_no_change(env, world_size) -> None:
 
 
 @pytest.mark.parametrize(
-    "world_size,num_layers,num_local_experts,num_logical_experts",
-    [
-        # The first layer's copy may compile its kernel for longer than the delay.
-        (2, 3, 2, 3),
-    ],
-)
-@pytest.mark.parametrize(
     "eplb_communicator", ["torch_gloo", "torch_xccl", "pynccl", "nixl", "symm_mem"]
 )
-def test_async_transfer_layer_without_mtp(
-    world_size: int,
-    num_layers: int,
-    num_local_experts: int,
-    num_logical_experts: int,
-    eplb_communicator: str,
-):
+def test_async_transfer_layer_without_mtp(eplb_communicator: str):
     """Async EPLB moves real weights of several layers through one buffer; a
     layer's transfer must wait until the previous layer left the buffer."""
     if eplb_communicator == "nixl" and not has_nixl():
@@ -839,19 +823,12 @@ def test_async_transfer_layer_without_mtp(
         pytest.skip("torch_xccl requires XPU")
     if eplb_communicator == "pynccl" and not current_platform.is_cuda_alike():
         pytest.skip("pynccl requires CUDA or ROCm")
-    if torch.accelerator.device_count() < world_size:
-        pytest.skip(f"Need at least {world_size} GPUs to run the test")
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Need at least 2 GPUs to run the test")
     if eplb_communicator == "symm_mem":
-        _skip_unless_symm_mem(world_size)
+        _skip_unless_symm_mem(2)
 
-    distributed_run(
-        _test_async_transfer_layer_without_mtp_worker,
-        world_size,
-        num_layers,
-        num_local_experts,
-        num_logical_experts,
-        eplb_communicator,
-    )
+    distributed_run(_test_async_transfer_layer_without_mtp_worker, 2, eplb_communicator)
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -1078,10 +1055,9 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
             state.stop_async_loop()
 
 
-@pytest.mark.parametrize("world_size", [2])
-def test_async_eplb_failure_on_one_rank_raises_on_every_rank(world_size):
+def test_async_eplb_failure_on_one_rank_raises_on_every_rank():
     """A job or an apply that fails on one rank stops async EPLB on every rank,
     and EPLB resumes after a reset."""
-    if torch.accelerator.device_count() < world_size:
-        pytest.skip(f"Need at least {world_size} GPUs to run the test")
-    distributed_run(_test_async_eplb_rank_failure_worker, world_size)
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Need at least 2 GPUs to run the test")
+    distributed_run(_test_async_eplb_rank_failure_worker, 2)
