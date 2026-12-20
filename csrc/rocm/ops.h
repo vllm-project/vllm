@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-// Skinny GEMMs, registered by torch_bindings_stable.cpp.
+// Skinny GEMMs, registered by torch_bindings.cpp.
 
 torch::stable::Tensor LLMM1(torch::stable::Tensor& in_a,
                             torch::stable::Tensor& in_b,
@@ -58,7 +58,7 @@ void wvSplitKQ(const torch::stable::Tensor& in_a,
                const torch::stable::Tensor& scale_a,
                const torch::stable::Tensor& scale_b, const int64_t CuCount);
 
-// Paged attention, registered by torch_bindings_stable.cpp.
+// Paged attention, registered by torch_bindings.cpp.
 
 void paged_attention(
     torch::stable::Tensor& out, torch::stable::Tensor& exp_sums,
@@ -74,7 +74,7 @@ void paged_attention(
     const std::optional<torch::stable::Tensor>& fp8_out_scale,
     const std::string& mfma_type, bool use_interleaved_v_cache);
 
-// RDNA kernels, registered by torch_bindings_stable.cpp.
+// RDNA kernels, registered by torch_bindings.cpp.
 
 torch::stable::Tensor mxfp4_w4a8_gemv_rdna3(
     const torch::stable::Tensor& a, const torch::stable::Tensor& b_q,
