@@ -95,7 +95,7 @@ def _xpu_batch_memcpy(
         return torch.from_numpy(np.ctypeslib.as_array(ptr, shape=(count,)))
 
     with torch.xpu.stream(stream):
-        err, failed_copy = torch.ops._C_cache_ops.memcpy_batch_async(
+        err, failed_copy = torch.ops._C.memcpy_batch_async(
             as_tensor(dsts),
             as_tensor(srcs),
             as_tensor(sizes),
@@ -114,7 +114,7 @@ def _resolve_batch_memcpy() -> tuple[Any, int]:
     (old CUDA driver, ROCm < 7.1, unusual install).
     """
     if current_platform.is_xpu():
-        if not hasattr(torch.ops._C_cache_ops, "memcpy_batch_async"):
+        if not hasattr(torch.ops._C, "memcpy_batch_async"):
             raise RuntimeError(
                 "SimpleCPUOffloadConnector on XPU requires vllm-xpu-kernels "
                 "with the memcpy_batch_async operator."
