@@ -213,8 +213,37 @@ def _pool_bytes_per_block_from_builder(
     return backing_sizes.pop()
 
 
+def _largest_padded_block_scale(layer_spec: AttentionSpec, max_page_size: int) -> int:
+    """Largest power-of-2 block_size multiplier fitting in max_page_size
+    whose per-token padded stride satisfies alignment for any kernel block
+    size dividing the scaled block size."""
+    max_ratio = max_page_size // layer_spec.unpadded_page_size_bytes
+    if max_ratio < 2:
+        return 1
+    alignment = layer_spec.block_stride_alignment
+    dtype_size = get_dtype_size(layer_spec.dtype)
+    sub_page_align = (
+        math.lcm(alignment, dtype_size) if isinstance(alignment, int) else dtype_size
+    )
+    ratio = 1 << (max_ratio.bit_length() - 1)
+    while ratio > 1:
+        new_block_size = layer_spec.block_size * ratio
+        if max_page_size % (new_block_size * sub_page_align) == 0:
+            candidate = replace(
+                layer_spec,
+                block_size=new_block_size,
+                page_size_padded=max_page_size,
+            )
+            if max_page_size % candidate.get_block_stride_alignment() == 0:
+                return ratio
+        ratio >>= 1
+    return 1
+
+
 def unify_kv_cache_spec_page_size(
     layer_configs: dict[str, KVCacheLayerConfig],
+    *,
+    allow_padded_block_scaling: bool = False,
 ) -> dict[str, KVCacheLayerConfig]:
     """Unify the page size of the given KVCacheSpec. If the page size of all layers
     are the same, return the original KVCacheSpec. If not same, unify the page
@@ -232,6 +261,11 @@ def unify_kv_cache_spec_page_size(
 
     Args:
         layer_configs: The KV cache config of each attention layer in the model
+        allow_padded_block_scaling: Whether non-divisible non-MLA attention
+            specs may scale `block_size` by an aligned power-of-2 ratio
+            before padding to `max_page_size`. Enable only when the resolved
+            layout is layer- and block-compact without KV transfer or
+            offloading.
 
     Returns:
         The updated KVCacheSpec with the same page_size_bytes.
@@ -243,6 +277,12 @@ def unify_kv_cache_spec_page_size(
         return layer_configs
 
     max_page_size = max(page_sizes)
+    # ChunkedLocalAttentionManager requires all groups to share the same
+    # block_size (alignment_tokens == block_size) during prefix lookup.
+    can_scale_padded_blocks = allow_padded_block_scaling and not any(
+        issubclass(lc.manager_cls, ChunkedLocalAttentionManager)
+        for lc in layer_configs.values()
+    )
     new_layer_configs = {}
     for layer_name, layer_config in layer_configs.items():
         layer_spec = layer_config.spec
@@ -278,7 +318,16 @@ def unify_kv_cache_spec_page_size(
                     page_size_padded=max_page_size,
                 )
             else:
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                ratio = (
+                    _largest_padded_block_scale(layer_spec, max_page_size)
+                    if can_scale_padded_blocks
+                    else 1
+                )
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
@@ -974,8 +1023,23 @@ def get_kv_cache_groups(
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
     # be unified, try a supported allocation-only fallback before failing.
+    layout = (
+        vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if vllm_config.cache_config.kv_cache_layout is not None
+        else None
+    )
+    allow_padded_block_scaling = (
+        layout is not None
+        and layout.is_layer_compact
+        and layout.is_block_compact
+        and vllm_config.kv_transfer_config is None
+        and vllm_config.cache_config.kv_offloading_size is None
+    )
     try:
-        filtered_spec = unify_kv_cache_spec_page_size(filtered_spec)
+        filtered_spec = unify_kv_cache_spec_page_size(
+            filtered_spec,
+            allow_padded_block_scaling=allow_padded_block_scaling,
+        )
     except NotImplementedError:
         fallback_groups = _try_get_full_allocation_fallback_groups(layer_configs)
         if fallback_groups is None:

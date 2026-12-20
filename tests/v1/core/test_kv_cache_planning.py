@@ -2275,6 +2275,226 @@ def test_unify_kv_cache_spec_page_size_padded_attention(
     assert sw_spec.page_size_bytes == draft_page
 
 
+@pytest.mark.parametrize("kernel_block_size", [16, 64, 256])
+def test_unify_kv_cache_spec_page_size_nvfp4_with_larger_fp8_draft_allocator(
+    kernel_block_size,
+):
+    """Non-divisible NVFP4 full-attention pages (18 KiB) unified against a
+    larger power-of-2 FP8 draft page (128 KiB) scale by the largest aligned
+    power-of-2 ratio (4x -> block_size 256) in LBNHC without KV transfer/offload,
+    and allocate cleanly across kernel block sizes dividing 256."""
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.kv_cache_interface import KVCacheLayout, create_kv_cache_views
+
+    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=64))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            # FlashInfer SM80/90/120 stamps MultipleOf(64) via
+            # customize_attention_spec.
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+    assert target_full.spec.unpadded_page_size_bytes == 18432
+    assert draft_swa.spec.page_size_bytes == 131072
+
+    groups = get_kv_cache_groups(
+        vllm_config,
+        {"target.full": target_full, "draft.sw": draft_swa},
+    )
+    full_group = next(g for g in groups if "target.full" in g.layer_names)
+    full_spec = full_group.kv_cache_specs["target.full"]
+    assert isinstance(full_spec, AttentionSpec)
+    assert full_spec.block_size == 256
+    assert full_spec.page_size_padded == 131072
+    assert full_spec.page_size_bytes == 131072
+
+    num_blocks = 2
+    kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks
+    )
+    tensor = next(t for t in kv_config.kv_cache_tensors if "target.full" in t.layers)
+    assert tensor.block_stride == 131072
+
+    raw = torch.zeros(tensor.size, dtype=torch.int8)
+    views = create_kv_cache_views(
+        raw,
+        full_spec,
+        num_blocks,
+        KVCacheLayout.LBNHC,
+        tensor,
+        kernel_block_size=kernel_block_size,
+    )
+    expected_ratio = 256 // kernel_block_size
+    assert len(views) == 1
+    assert views[0].shape[0] == num_blocks * expected_ratio
+    assert views[0].stride(0) == 131072 // expected_ratio
+
+
+def test_unify_kv_cache_spec_page_size_padded_scaling_guards():
+    """Verify fallback to ratio=1 when layout, transfer, offloading, dtype
+    alignment under sub-block splitting, or int stride alignment disqualifies
+    padded block scaling."""
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+        )
+    )
+    draft_swa = sliding_window_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        sliding_window=2048,
+    )
+
+    # 1. Non-layer-compact layout (BLNHC).
+    # 2. kv_transfer_config set.
+    # 3. cache_config.kv_offloading_size set.
+    for layout_name, offload_size, transfer_cfg in [
+        ("BLNHC", None, None),
+        (
+            "LBNHC",
+            None,
+            KVTransferConfig(
+                kv_connector="ExampleConnector",
+                kv_role="kv_both",
+            ),
+        ),
+        ("LBNHC", 1.0, None),
+    ]:
+        cache_cfg = CacheConfig(block_size=64, kv_offloading_size=offload_size)
+        cache_cfg.kv_cache_layout = layout_name
+        cfg = VllmConfig(cache_config=cache_cfg, kv_transfer_config=transfer_cfg)
+        groups = get_kv_cache_groups(
+            cfg,
+            {"target.full": target_full, "draft.sw": draft_swa},
+        )
+        full_group = next(g for g in groups if "target.full" in g.layer_names)
+        assert full_group.kv_cache_specs["target.full"].block_size == 64
+
+    # 4. BF16 counterexample: 1284 // 64 is not divisible by bf16 itemsize (2).
+    bf16_small = full_layer(
+        AttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=5,
+            dtype=torch.bfloat16,
+        )
+    )
+    bf16_large = sliding_window_layer(
+        AttentionSpec(
+            block_size=32,
+            num_kv_heads=1,
+            head_size=5,
+            dtype=torch.bfloat16,
+            page_size_padded=1284,
+        ),
+        sliding_window=1024,
+    )
+    unified_bf16 = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"small": bf16_small, "large": bf16_large},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_bf16["small"].spec.block_size == 32
+    assert unified_bf16["small"].spec.page_size_padded == 1284
+
+    # 5. Strict int block_stride_alignment disqualifies non-aligned sub-pages.
+    aligned_small = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=4096,
+        )
+    )
+    unified_aligned = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {"target.full": aligned_small, "draft.sw": draft_swa},
+        allow_padded_block_scaling=True,
+    )
+    assert unified_aligned["target.full"].spec.block_size == 64
+    assert unified_aligned["target.full"].spec.page_size_padded == 131072
+
+
+def test_unify_kv_cache_spec_page_size_chunked_local_prefix_lookup():
+    """Mixing a non-divisible full-attention page (18 KiB) with a larger
+    chunked-local page (128 KiB) must keep block_size=64 on both groups so
+    ChunkedLocalAttentionManager's block_size == alignment_tokens invariant
+    holds during prefix lookup."""
+    from tests.v1.core.test_prefix_caching import make_request
+    from vllm.utils.hashing import sha256
+    from vllm.v1.attention.backend import MultipleOf
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+
+    init_none_hash(sha256)
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=True)
+    )
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    target_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=2,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
+    target_local = chunked_local_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        ),
+        attention_chunk_size=512,
+    )
+    layer_configs = {"target.full": target_full, "target.local": target_local}
+
+    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
+        layer_configs, allow_padded_block_scaling=True
+    )
+    assert unified["target.full"].spec.block_size == 64
+    assert unified["target.local"].spec.block_size == 64
+
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
+    assert sorted(g.block_size for g in groups) == [64, 64]
+
+    kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        vllm_config, groups, num_blocks=16
+    )
+    manager = KVCacheManager(
+        kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=64,
+        scheduler_block_size=64,
+    )
+    req = make_request("chunked-local-req", list(range(128)), 64, sha256)
+    _, num_computed = manager.get_computed_blocks(req)[:2]
+    assert num_computed == 0
+
+
 def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
     """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
     max_page_size."""
