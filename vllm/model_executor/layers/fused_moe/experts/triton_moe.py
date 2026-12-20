@@ -844,10 +844,6 @@ class TritonWNA16Experts(TritonExperts):
     def _supports_expert_bias() -> bool:
         return False
 
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if current_platform.is_rocm() and self.w1_scale is not None:
-            rocm_int4_moe_m1.pick_variant(self.w1_scale)
-
     @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_cuda_alike() or current_platform.is_xpu()

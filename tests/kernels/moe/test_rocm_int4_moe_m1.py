@@ -48,13 +48,11 @@ def _inputs(seed, m=1):
     return x, tw.float(), ids
 
 
-def _moe(w1, s1, w2, s2, loaded=True):
+def _moe(w1, s1, w2, s2):
     qc = int4_w4a16_moe_quant_config(w1_scale=s1, w2_scale=s2, block_shape=[0, G])
     fn = modular_triton_fused_moe(
         make_dummy_moe_config(), qc, experts_cls=TritonWNA16Experts
     )
-    if loaded:
-        fn.fused_experts.process_weights_after_loading(torch.nn.Module())
 
     def run(x, tw, ids):
         return fn.apply(
@@ -69,7 +67,6 @@ def _moe(w1, s1, w2, s2, loaded=True):
             apply_router_weight_on_input=False,
         )
 
-    run.fused_experts = fn.fused_experts
     return run
 
 
@@ -143,24 +140,28 @@ def test_falls_back(monkeypatch, used, workspace_init):
         assert used == []
         _run(monkeypatch, False, fn, *_inputs(3))
         assert used == [False]
-        fresh = _moe(w1, s1.clone(), w2, s2.clone(), loaded=False)
-        _run(monkeypatch, True, fresh, *_inputs(3))
-        assert used == [False, False]
 
 
-def test_reload_in_place(monkeypatch, used, workspace_init):
+@pytest.mark.parametrize("graph", [False, True])
+def test_reload_in_place(graph, monkeypatch, used, workspace_init):
     w1, s1, w2, s2 = _weights(0)
     fn = _moe(w1, s1, w2, s2)
-    x, tw, _ = _inputs(5)
-    ids = torch.tensor([[0, 7, 14, 21, 28, 35, 1, 2]], dtype=torch.int32, device=DEV)
+    x, tw, ids = (t[5:6].contiguous() for t in _inputs(100, m=8))
     with set_current_vllm_config(VllmConfig()):
-        _run(monkeypatch, True, fn, x, tw, ids)
-        assert getattr(s1, m1._VARIANT) == m1._FAST
+        monkeypatch.setenv("VLLM_ROCM_INT4_MOE_M1", "1")
+        out = fn(x, tw, ids)
+        if graph:
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                out = fn(x, tw, ids)
         for k, b in enumerate([0x75B5, -2621, 0x7635, -2399, 0x7835, 0x7F35]):
             s1.view(torch.int16)[k * 7 % E, 3 * k + 1, 10 + k] = b
-        fn.fused_experts.process_weights_after_loading(torch.nn.Module())
-        assert getattr(s1, m1._VARIANT) == m1._WIDE
+        if graph:
+            g.replay()
+        else:
+            out = fn(x, tw, ids)
+        torch.accelerator.synchronize()
+        out = out.clone()
         ref = _run(monkeypatch, False, fn, x, tw, ids)
-        out = _run(monkeypatch, True, fn, x, tw, ids)
-    assert used[-1] is True
+    assert used == [True, True, False]
     assert _bits(out, ref) == 0
