@@ -31,6 +31,7 @@ from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_manager import SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
+    get_group_id,
     get_request_block_hasher,
     init_none_hash,
     maybe_convert_block_hash,
@@ -758,6 +759,27 @@ def test_kimi_hits_at_least_block_mode(dcp: int, budget: str):
     assert sum(h % (BS * dcp) != 0 for h in hits["block"]) > len(hits["block"]) // 2
 
 
+def test_sparse_snapshot_events_describe_only_stored_ranges():
+    pool = _scheduler(LAYOUTS["swa"](), num_blocks=64).kv_cache_manager.block_pool
+    pool.enable_kv_cache_events = True
+    request = _request(list(range(7 * BS + 1)))
+    blocks = pool.get_new_blocks(6)
+    blocks.insert(4, pool.null_block)
+    pool.cache_full_blocks(request, blocks, 1, 7, BS, 0, block_mask=[False] * 6)
+    assert not pool.take_events()
+
+    mask = [False, True, True, True, False, True]
+    pool.cache_full_blocks(request, blocks, 1, 7, BS, 0, block_mask=mask)
+    events = pool.take_events()
+    assert len(events) == 2
+    hashes = list(map(maybe_convert_block_hash, request.block_hashes))
+    for event, (start, end) in zip(events, [(2, 4), (6, 7)]):
+        assert isinstance(event, BlockStored)
+        assert event.parent_block_hash == hashes[start - 1]
+        assert event.block_hashes == hashes[start:end]
+        assert event.token_ids == list(range(start * BS, end * BS))
+
+
 def test_partial_snapshot_event_describes_the_checkpoint_prefix():
     """The MLA block spans 64 tokens, but the checkpoint ends at 48."""
     scheduler = _scheduler(_kimi_groups(), num_blocks=128, dcp=4)
@@ -1031,12 +1053,20 @@ def test_duplicate_copies_and_repair():
         held += pool.get_new_blocks(1)
         check_cache(cache)
     assert tip.alive and tip.blocks[0] == [r1_copy]
+    assert r1_copy.block_hash is not None
+    key = (0, maybe_convert_block_hash(get_block_hash(r1_copy.block_hash)))
+    removals = pool.take_events()
+    assert _replay(removals)[key] == 0
+    events.extend(removals)
     pool.free_blocks(held)
     _run(scheduler)
 
     stored = _replay(events)
     cached = Counter(
-        maybe_convert_block_hash(get_block_hash(b.block_hash))
+        (
+            get_group_id(b.block_hash),
+            maybe_convert_block_hash(get_block_hash(b.block_hash)),
+        )
         for b in pool.blocks
         if b.block_hash is not None
     )
@@ -1044,11 +1074,14 @@ def test_duplicate_copies_and_repair():
     # Each group holds one copy. Extra copies can keep their hashes on
     # the free queue until the pool reuses them.
     owned = Counter(
-        maybe_convert_block_hash(get_block_hash(b.block_hash))
+        (
+            get_group_id(b.block_hash),
+            maybe_convert_block_hash(get_block_hash(b.block_hash)),
+        )
         for b in pool.blocks
         if b.cache_ref_cnt and b.block_hash is not None
     )
-    assert owned == Counter(dict.fromkeys(cached, 2))
+    assert owned == Counter(dict.fromkeys(cached, 1))
     check_cache(cache, quiescent=True)
     pool.get_new_blocks(pool.get_num_free_blocks())
     assert not _hashed(scheduler)
@@ -1061,9 +1094,9 @@ def _replay(events: list) -> Counter:
     stored: Counter = Counter()
     for event in events:
         if isinstance(event, BlockStored):
-            stored.update(event.block_hashes)
+            stored.update((event.group_idx, h) for h in event.block_hashes)
         elif isinstance(event, BlockRemoved):
-            stored.subtract(event.block_hashes)
+            stored.subtract((event.group_idx, h) for h in event.block_hashes)
     return stored
 
 
