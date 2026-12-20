@@ -5,7 +5,7 @@
 import inspect
 from dataclasses import dataclass, fields
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from typing import ClassVar
 
 import numpy as np
@@ -119,12 +119,34 @@ logger = init_logger(__name__)
 # The mm-prefix (PrefixLM) prefill wrapper evaluates causal OR per-request
 # bidirectional ranges on every KV tile from the (N, 2) rows of
 # fill_mm_prefix_query_ranges; no dense mask is materialized.
-_MM_PREFIX_KV_DTYPES = (None, "auto", "float16", "bfloat16", "fp8", "fp8_e4m3", "nvfp4")
+_MM_PREFIX_KV_DTYPES = (
+    None,
+    "auto",
+    "float16",
+    "bfloat16",
+    "fp8",
+    "fp8_e4m3",
+    "nvfp4",
+    "nvfp4_4over6",
+)
 # An SM100 NVFP4 cache keeps its V scales in the trtllm-gen swizzle.
 _MM_PREFIX_READS_SWIZZLED_V_SF = (
     "v_sf_swizzled"
     in inspect.signature(BatchPrefillWithCausalBidirectionalRangesWrapper).parameters
 )
+_NVFP4_APPEND_SUPPORTS_4OVER6 = (
+    "nvfp4_4over6"
+    in inspect.signature(
+        nvfp4_quantize_append_paged_kv_cache_with_slot_mapping
+    ).parameters
+)
+
+
+@cache
+def _nvfp4_4over6_kv_config():
+    from flashinfer import NVFP44Over6Config
+
+    return NVFP44Over6Config(err_mode="MSE")
 
 
 def _native_mm_prefix(vllm_config: VllmConfig | None) -> bool:
@@ -832,8 +854,11 @@ class FlashInferBackend(AttentionBackend):
     def supports_kv_cache_dtype(cls, kv_cache_dtype: CacheDType | None) -> bool:
         if kv_cache_dtype is not None and kv_cache_dtype.startswith("nvfp4"):
             if _nvfp4_kv_on_fa2():
-                # The slot-mapping writer has no scale search.
-                return kv_cache_dtype == "nvfp4"
+                if kv_cache_dtype == "nvfp4":
+                    return True
+                return (
+                    kv_cache_dtype == "nvfp4_4over6" and _NVFP4_APPEND_SUPPORTS_4OVER6
+                )
             return (
                 current_platform.is_device_capability_family(100)
                 and supports_trtllm_attention(is_prefill=True)
@@ -2476,6 +2501,7 @@ class FlashInferImpl(AttentionImpl):
         self.cache_dtype = kv_cache_dtype
         self.is_kvcache_nvfp4 = kv_cache_dtype.startswith("nvfp4")
         self.nvfp4_fa2 = self.is_kvcache_nvfp4 and _nvfp4_kv_on_fa2()
+        self.nvfp4_4over6 = self.nvfp4_fa2 and self.cache_dtype == "nvfp4_4over6"
         self.nvfp4_trtllm = self.is_kvcache_nvfp4 and not self.nvfp4_fa2
         self.kv_cache_dtype = "nvfp4" if self.is_kvcache_nvfp4 else kv_cache_dtype
         self.logits_soft_cap = logits_soft_cap
@@ -3378,6 +3404,11 @@ class FlashInferImpl(AttentionImpl):
                 data, scales, kv_layout = _nvfp4_kv_views(
                     kv_cache, self.num_kv_heads, self.head_size
                 )
+                nvfp4_kwargs = (
+                    {"nvfp4_4over6": _nvfp4_4over6_kv_config()}
+                    if self.nvfp4_4over6
+                    else {}
+                )
                 nvfp4_quantize_append_paged_kv_cache_with_slot_mapping(
                     key,
                     value,
@@ -3387,6 +3418,7 @@ class FlashInferImpl(AttentionImpl):
                     layer._k_scale,
                     layer._v_scale,
                     kv_layout=kv_layout,
+                    **nvfp4_kwargs,
                 )
                 return
             if self.is_kvcache_nvfp4:
