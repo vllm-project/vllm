@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import mmap
 import threading
+import time
 import weakref
 from array import array
 from collections.abc import Callable, Iterable
@@ -149,6 +150,8 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.fs.manager import FSOffloadingManager
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
@@ -1679,9 +1682,9 @@ def test_shared_prefix_junction_is_not_lowered():
     assert request.shared_prefix_boundary == 24
 
 
-def _make_pending_attention_scheduler():
-    """Full attention readable to 32 with its third chunk pending; two
-    window-16 sparse groups cut the converged hit to 16."""
+def _make_pending_attention_scheduler(pending_chunk: int = 2):
+    """Full attention stored to 32 with one chunk pending (the third by
+    default); two window-16 sparse groups cut the converged hit to 16."""
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
@@ -1711,8 +1714,9 @@ def _make_pending_attention_scheduler():
         [make_offload_key(block_hash, group) for block_hash in request.block_hashes]
         for group in range(3)
     ]
-    ready = [keys[0][0], keys[0][1], keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
-    pending = [keys[0][2]]
+    ready = [keys[0][chunk] for chunk in (0, 1) if chunk != pending_chunk]
+    ready += [keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
+    pending = [keys[0][pending_chunk]]
     manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
@@ -1738,23 +1742,16 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
     assert manager.lookup(pending[0], producer) is LookupResult.HIT_PENDING
 
 
-def test_recommitted_plan_registers_shared_prefix_junction():
-    """The core resets the junction before every poll, so a plan committed
-    again without a walk still registers the one its walk found."""
-    scheduler, request, manager, _, _ = _make_pending_attention_scheduler()
-    commit_hits = manager.commit_hits
-    readable = False
-
-    def commit(keys, req_context):
-        committed = commit_hits(keys, req_context)
-        return committed and committed._replace(readable=readable)
-
-    manager.commit_hits = commit  # type: ignore[method-assign]
+def test_plan_readable_after_waiting_registers_the_stored_junction():
+    """A plan that waited on a full-attention chunk registers the junction
+    that chunk extends once it is stored."""
+    scheduler, request, manager, producer, pending = _make_pending_attention_scheduler(
+        pending_chunk=0
+    )
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-    assert scheduler._req_status[request.request_id].committed_plan is not None
+    assert request.shared_prefix_boundary == 0
 
-    request.shared_prefix_boundary = 0
-    readable = True
+    manager.complete_store(pending, producer, trigger=StoreTrigger.ON_COMPUTE)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
     assert request.shared_prefix_boundary == 32
 
@@ -2357,7 +2354,7 @@ def test_refused_commit_loads_the_primary_tier_hit():
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the plan is then committed again, not re-walked, until the
-    commit reports it readable."""
+    commit reports it readable, which walks again."""
     scheduler = _make_partial_tail_scheduler()
     request, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
@@ -2377,13 +2374,14 @@ def test_committed_set_must_be_readable_before_the_hit_is_reported():
     assert plan is not None
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
-    commit_hits.return_value = CommittedHits(sources, readable=True)
-    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
     walk.assert_called_once()
-    assert (
-        commit_hits.call_args_list[1:]
-        == [call(plan.keys, req_status.make_req_context())] * 2
-    )
+    assert commit_hits.call_args_list[1:] == [
+        call(plan.keys, req_status.make_req_context())
+    ]
+
+    commit_hits.return_value = CommittedHits(sources, readable=True)
+    scheduler.get_num_new_matched_tokens(request, 0)
+    assert walk.call_count == 2
 
 
 @pytest.mark.cpu_test
@@ -2421,16 +2419,28 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
-def _make_tiering_env(tmp_path):
-    """A connector over a real tiering manager, and a 48-token request whose
-    three keys a producer is storing."""
+def _make_connector_over(manager: OffloadingManager):
+    """A connector over manager, and a new 48-token request of three keys."""
     vllm_config = _make_vllm_config()
     vllm_config.speculative_config = None
     vllm_config.num_hash_lookahead_tokens = 0
     vllm_config.kv_events_config = None
     kv_config = _make_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = None
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_config))
+    spec.manager = manager
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
+    request = create_request(num_tokens=48, block_size=16, max_tokens=1)
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    keys = list(req_status.group_states[0].offload_keys)
+    assert len(keys) == 3
+    return scheduler, request, req_status, keys
 
+
+def _make_tiering_env(tmp_path):
+    """A connector over a real tiering manager, and a 48-token request whose
+    three keys a producer is storing."""
     page = mmap.PAGESIZE
     region = SharedOffloadRegion(
         engine_id="zero-hit-release-test",
@@ -2449,14 +2459,7 @@ def _make_tiering_env(tmp_path):
         primary_tier=primary,
         secondary_tiers=[],
     )
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_config))
-    spec.manager = manager
-    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_config)
-    request = create_request(num_tokens=48, block_size=16, max_tokens=1)
-    scheduler.on_new_request(request)
-    req_status = scheduler._req_status[request.request_id]
-    keys = list(req_status.group_states[0].offload_keys)
-    assert len(keys) == 3
+    scheduler, request, req_status, keys = _make_connector_over(manager)
     producer = ReqContext("producer")
     manager.on_new_request(producer)
     for key in keys:
@@ -2516,8 +2519,8 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
 
 @pytest.mark.cpu_test
 def test_waiting_plan_is_committed_again_without_lookups(tmp_path):
-    """A deferred request commits its plan again each step instead of walking,
-    and reports the hit once the commit finds every key readable."""
+    """A deferred request commits its plan again each step instead of walking
+    while a key is pending."""
     env = _make_tiering_env(tmp_path)
     scheduler, manager = env.scheduler, env.manager
     request, keys, trigger = env.request, env.keys, StoreTrigger.ON_COMPUTE
@@ -2531,10 +2534,72 @@ def test_waiting_plan_is_committed_again_without_lookups(tmp_path):
             assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
             scheduler._release_step()
             manager.on_schedule_end(_NO_LIVE_PLANS)
-
-            manager.complete_store(keys[2:], env.producer, trigger=trigger)
-            assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
             lookup.assert_not_called()
+
+        manager.complete_store(keys[2:], env.producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_plan_readable_after_waiting_picks_up_a_longer_hit(tmp_path):
+    """Chunks stored while a plan waits extend the hit it reports."""
+    env = _make_tiering_env(tmp_path)
+    scheduler, manager = env.scheduler, env.manager
+    request, keys, trigger = env.request, env.keys, StoreTrigger.ON_COMPUTE
+    try:
+        manager.complete_store(keys[:1], env.producer, trigger=trigger)
+        manager.complete_store(keys[2:], env.producer, trigger=trigger, success=False)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        scheduler._release_step()
+        manager.on_schedule_end(_NO_LIVE_PLANS)
+
+        assert manager.prepare_store(keys[2:], env.producer, trigger=trigger)
+        manager.complete_store(keys[1:], env.producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 48
+    finally:
+        scheduler._release_step()
+        manager.shutdown()
+
+
+@pytest.mark.cpu_test
+def test_plan_readable_after_a_failed_store_reports_only_stored_chunks(tmp_path):
+    """A failed store under a waiting plan shortens the hit to the chunks
+    stored before it, even on a tier that commits without checking presence."""
+    manager = FSOffloadingManager(
+        FileMapper(
+            root_dir=str(tmp_path),
+            model_name="test",
+            tokens_per_hash=16,
+            blocks_per_file=1,
+            tp_size=1,
+            pp_size=1,
+            pcp_size=1,
+            dcp_size=1,
+            rank=0,
+            dtype="float16",
+            kv_cache_layout="LBNHC",
+        )
+    )
+    scheduler, request, _, keys = _make_connector_over(manager)
+    producer, trigger = ReqContext("producer"), StoreTrigger.ON_COMPUTE
+    try:
+        assert manager.prepare_store(keys, producer, trigger=trigger)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        scheduler._release_step()
+
+        manager.complete_store(keys[1:2], producer, trigger=trigger, success=False)
+        manager.complete_store(keys[::2], producer, trigger=trigger)
+        deadline = time.monotonic() + 10
+        # The failed chunk is probed on disk before the walk can settle.
+        while (hit := scheduler.get_num_new_matched_tokens(request, 0)[0]) is None:
+            assert time.monotonic() < deadline, "disk lookup did not resolve"
+            scheduler._release_step()
+            manager.on_schedule_end(_NO_LIVE_PLANS)
+            time.sleep(0.01)
+        assert hit == 16
     finally:
         scheduler._release_step()
         manager.shutdown()

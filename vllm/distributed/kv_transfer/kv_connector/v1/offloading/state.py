@@ -442,7 +442,6 @@ class CommittedLoadPlan(NamedTuple):
     """A committed load that waits for its keys to become readable."""
 
     keys: tuple[OffloadKey, ...]
-    num_hit_tokens: int
     inputs: LoadPlanInputs
 
 

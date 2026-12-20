@@ -823,14 +823,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
             max_num_new_tokens,
             probe=probe,
         )
-        # The tail search may look past the readable prefix; the junction may
-        # not, since a pending chunk would pin state the recompute lacks.
-        junction_boundary = probe.readable_full_attention_boundary
-        if junction_boundary is None:
-            junction_boundary = full_attention_hit_boundary
-        req_status.junction_boundary = junction_boundary
-        if probe.scheduling and num_hit_tokens is not None:
-            self._register_junction(req_status, num_hit_tokens)
+        if probe.scheduling:
+            # The tail search may look past the readable prefix; the junction
+            # may not, since a pending chunk would pin state the recompute
+            # lacks.
+            junction_boundary = probe.readable_full_attention_boundary
+            if junction_boundary is None:
+                junction_boundary = full_attention_hit_boundary
+            req_status.junction_boundary = junction_boundary
+            if num_hit_tokens is not None and junction_boundary is not None:
+                self._maybe_register_shared_prefix_junction(
+                    req_status, junction_boundary, num_hit_tokens
+                )
         return num_hit_tokens
 
     def _lookup_partial_tail_hit(
@@ -1016,14 +1020,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if boundary > request.shared_prefix_boundary:
             request.shared_prefix_boundary = boundary
 
-    def _register_junction(
-        self, req_status: RequestOffloadState, num_hit_tokens: int
-    ) -> None:
-        """Register the junction the last walk found; the core resets it from
-        the local hit before every scheduling attempt."""
+    def _pin_junction_for_recompute(self, req_status: RequestOffloadState) -> None:
+        """A refused commit recomputes the hit, so pin the junction the load
+        would have covered."""
         if req_status.junction_boundary is not None:
             self._maybe_register_shared_prefix_junction(
-                req_status, req_status.junction_boundary, num_hit_tokens
+                req_status, req_status.junction_boundary, 0
             )
 
     def on_new_request(self, request: Request) -> None:
@@ -1167,8 +1169,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
     ) -> int | None:
-        """Commit the committed plan again while its inputs hold; otherwise
-        walk and commit a new one.
+        """Commit a waiting plan again while its keys are pending; otherwise
+        walk and commit a new one, as the tiers may have changed meanwhile.
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if nothing can be committed.
@@ -1176,13 +1178,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
         if plan is not None:
-            if plan.inputs == inputs:
-                num_hit_tokens = self._recommit_plan(req_status, plan, probe)
-                if num_hit_tokens != 0:
-                    return num_hit_tokens
-            else:
-                # The local prefix grew, a cap moved, or the request changed.
-                self._release_plan(req_status)
+            if plan.inputs == inputs and self._recommit_pending_plan(req_status, plan):
+                return None
+            self._release_plan(req_status)
         num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
         if num_hit_tokens:
             num_hit_tokens = self._commit_load(
@@ -1190,31 +1188,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         return num_hit_tokens
 
-    def _recommit_plan(
-        self,
-        req_status: RequestOffloadState,
-        plan: CommittedLoadPlan,
-        probe: _LookupProbe,
-    ) -> int | None:
-        """Commit a waiting plan's keys again, without re-walking them.
-
-        Returns the plan's hit count once its keys are readable, None while
-        pending, and 0 if the commit is refused.
-        """
+    def _recommit_pending_plan(
+        self, req_status: RequestOffloadState, plan: CommittedLoadPlan
+    ) -> bool:
+        """Commit a waiting plan's keys again, without re-walking them, and
+        return whether the request should keep waiting on them."""
         if self._chunks_being_loaded and not self._chunks_being_loaded.isdisjoint(
             plan.keys
         ):
             # Another request is loading some of these chunks; wait for it.
-            return None
+            return True
         committed = self.manager.commit_hits(plan.keys, req_status.make_req_context())
         if committed is None:
-            req_status.committed_plan = None
             req_status.load_sources = {}
-            return 0
+            return False
         req_status.load_sources = dict(committed.sources)
-        if probe.scheduling:
-            self._register_junction(req_status, plan.num_hit_tokens)
-        return plan.num_hit_tokens if committed.readable else None
+        return not committed.readable
 
     def _commit_load(
         self,
@@ -1260,14 +1249,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
             if probe.scheduling:
-                # The recompute covers the hit; pin the junction the load would.
-                self._register_junction(req_status, 0)
+                self._pin_junction_for_recompute(req_status)
             return 0
 
         req_status.load_sources = dict(committed.sources)
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), num_hit_tokens, inputs
-        )
+        req_status.committed_plan = CommittedLoadPlan(tuple(keys), inputs)
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and commit the plan again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
@@ -1349,9 +1335,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # The winner holds a commit: its own probe or the re-commit above.
         assert committed is not None
         num_hit_tokens = num_cached_tokens - local_tokens
-        req_status.committed_plan = CommittedLoadPlan(
-            tuple(keys), num_hit_tokens, inputs
-        )
+        req_status.committed_plan = CommittedLoadPlan(tuple(keys), inputs)
         readable = self._confirm_readable(req_status, num_cached_tokens, probe)
         if not (readable and committed.readable):
             return None
