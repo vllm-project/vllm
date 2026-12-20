@@ -80,7 +80,6 @@ def test_llm_generated_sequence_is_watermarked(vllm_runner, enforce):
 def test_greedy_draft_generated_sequence_is_watermarked(
     vllm_runner, monkeypatch, algorithm, detector_cls
 ):
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     watermark_config = {"key": 42, "context_width": 4}
     detector = detector_cls(**watermark_config)
