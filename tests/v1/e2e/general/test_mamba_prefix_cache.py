@@ -1148,6 +1148,7 @@ def test_snapshot_mode_matches_block_mode(vllm_runner, monkeypatch):
             ):
                 cache = manager.coordinator.snapshot_cache
                 check_cache(cache, quiescent=True)
+                assert all(b.is_null or b.ref_cnt == 0 for b in cache.pool.blocks)
                 results.append(sum(b.cache_ref_cnt > 0 for b in cache.pool.blocks))
             return results
 

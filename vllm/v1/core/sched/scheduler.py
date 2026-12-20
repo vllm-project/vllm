@@ -2100,11 +2100,11 @@ class Scheduler(SchedulerInterface):
         )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        request.status = RequestStatus.PREEMPTED
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -4029,9 +4029,7 @@ class Scheduler(SchedulerInterface):
         # the connector, on the processed-token basis (see `allocate_slots`).
         self.kv_cache_manager.remove_skipped_blocks(
             request_id=request.request_id,
-            processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
-            ),
+            processed_computed_tokens=request.num_processed_tokens,
             num_prompt_tokens=request.num_prompt_tokens,
         )
 

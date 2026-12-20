@@ -350,6 +350,23 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
+@pytest.mark.parametrize(("completed", "expected"), [(95, 32), (96, 96)])
+def test_abort_keeps_only_completed_windows(completed: int, expected: int):
+    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=128)
+    prompt = list(range(40))
+    request = _request(prompt, max_tokens=120)
+    scheduler.add_request(request)
+    for _ in range(completed):
+        if request.num_computed_tokens == completed:
+            break
+        _step(scheduler)
+    assert request.num_computed_tokens == completed
+    output = _step(scheduler, abort=request)
+    assert output.num_scheduled_tokens[request.request_id] == 1
+    assert _hit(scheduler, prompt + [7] * 60) == expected
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool
@@ -501,7 +518,8 @@ def test_fork_point_is_not_deprioritized():
     assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
 
 
-def test_preempted_prefill_resumes_from_its_state():
+@pytest.mark.parametrize("preempt", [True, False])
+def test_only_preemption_saves_incomplete_prefill(preempt: bool):
     prompt = list(range(100))
     scheduler = _load_scheduler(
         True, "snapshot", num_blocks=64, max_num_batched_tokens=48
@@ -510,10 +528,13 @@ def test_preempted_prefill_resumes_from_its_state():
     scheduler.add_request(request)
     _step(scheduler)
     assert request.num_computed_tokens == 48
-    scheduler.running.remove(request)
-    scheduler._preempt_request(request, 0.0)
+    if preempt:
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, 0.0)
+    else:
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     check_cache(_cache(scheduler))
-    assert _hit(scheduler, prompt) == 48
+    assert _hit(scheduler, prompt) == (48 if preempt else 0)
 
 
 def _oracle(scheduler: Scheduler):
@@ -634,6 +655,17 @@ def test_match_equals_block_mode_finder(
             )
             _, hit, junction = coordinator.find_longest_cache_hit(hashes, max_len)
             assert (hit, junction) == (expected, expected_junction)
+
+
+def test_no_kv_tail_without_lookahead_hash():
+    scheduler = _scheduler(
+        SPEC_LAYOUTS["mamba32+mtp"](),
+        num_blocks=128,
+        num_hash_lookahead_tokens=2,
+        num_speculative_tokens=2,
+    )
+    _run(scheduler, _request(list(range(BS)), num_hash_lookahead_tokens=2))
+    assert not _cache(scheduler).nodes
 
 
 def _sessions(

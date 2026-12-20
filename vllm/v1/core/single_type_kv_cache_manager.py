@@ -2997,12 +2997,10 @@ class MambaManager(SingleTypeKVCacheManager):
 
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache the held latest decode-crossed boundary state."""
-        # The scheduler frees a preempted request before changing RUNNING to
-        # PREEMPTED. Finished and failed requests cannot publish prefill state.
-        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        processed = request.num_processed_tokens
         preempted = (
             self.on_checkpoint is not None
-            and request.status == RequestStatus.RUNNING
+            and request.status == RequestStatus.PREEMPTED
             and 0 < processed < request.num_prompt_tokens
         )
         if not self.keep_decode_resume_state and not preempted:
@@ -3035,10 +3033,7 @@ class MambaManager(SingleTypeKVCacheManager):
         if self.on_checkpoint is not None:
             # An earlier eviction may have dropped the cache's last hold on
             # the completed boundary while the request still owned it.
-            end = round_down(
-                max(0, request.num_computed_tokens - request.num_in_flight_tokens),
-                self.scheduler_block_size,
-            )
+            end = round_down(request.num_processed_tokens, self.scheduler_block_size)
             table = self.req_to_blocks.get(request.request_id, ())
             i = end // self.block_size - 1
             if 0 <= i < len(table) and table[i].block_hash_num_tokens == end:

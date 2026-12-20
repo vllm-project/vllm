@@ -126,7 +126,7 @@ With prefix caching enabled, the engine matches and evicts whole snapshots on su
 Choose the mode with `--prefix-caching-mode`:
 
 - `auto` (default) uses snapshots for [supported setups](#supported-setups) and block mode otherwise. All-full-attention layouts keep block lookup.
-- `block` uses block-level matching and eviction.
+- `block` uses block-level matching and eviction in the local cache. Both modes check that remote loads cover all required cache groups.
 - `snapshot` fails at startup on an unsupported setup.
 
 The mode does not enable prefix caching; `--no-enable-prefix-caching` turns off both.

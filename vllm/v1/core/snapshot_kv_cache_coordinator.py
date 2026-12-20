@@ -262,7 +262,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             manager.cache_blocks_on_free(request)
         # Hash lookahead can leave a computed tail without a prefix key.
         processed = min(
-            max(0, request.num_computed_tokens - request.num_in_flight_tokens),
+            request.num_processed_tokens,
             len(request.block_hashes) * self.layout.hash_block_size,
         )
         boundary = round_down(processed, self.scheduler_block_size)

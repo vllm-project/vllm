@@ -344,6 +344,11 @@ class Request:
         return len(self._all_token_ids)
 
     @property
+    def num_processed_tokens(self) -> int:
+        """Conservative local progress excluding outstanding steps, even stale ones."""
+        return max(0, self.num_computed_tokens - self.num_in_flight_tokens)
+
+    @property
     def num_tokens_with_spec(self) -> int:
         return len(self._all_token_ids) + len(self.spec_token_ids)
 
