@@ -162,6 +162,39 @@ def _sample_local_expert_ids(
     return owned[picks].to(torch.int32)
 
 
+def _usable_by_triton_kernel(
+    experts: "TritonExperts",
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+) -> bool:
+    """Mirror the weight-scale asserts of `invoke_fused_moe_triton_kernel`.
+
+    A layer can hold its live weights in the layout of another MoE kernel
+    stack that owns it: on SM10x, DeepGEMM rewrites w13/w2 and their block
+    scales into its packed scale-factor layout. Warming such a layer with a
+    direct `apply` would trip the kernel's layout asserts and abort
+    startup, while serving never routes the layer to Triton -- so the
+    warmup must skip it instead.
+    """
+    quant_config = experts.quant_config
+    block_shape = experts.block_shape
+    if block_shape is None:
+        return True
+    if quant_config.use_int8_w8a16 or quant_config.use_int4_w4a16:
+        # The kernel only allows a zero group size for these schemes.
+        return block_shape[0] == 0
+    if block_shape[0] == 0:
+        return True
+    for weight, scale in ((w13, experts.w1_scale), (w2, experts.w2_scale)):
+        if scale is None:
+            return False
+        if (weight.size(-2) + block_shape[0] - 1) // block_shape[0] != scale.size(-2):
+            return False
+        if (weight.size(-1) + block_shape[1] - 1) // block_shape[1] != scale.size(-1):
+            return False
+    return True
+
+
 def _warmup_expert_gemms(
     experts: "TritonExperts",
     layer: "RoutedExperts",
@@ -176,6 +209,14 @@ def _warmup_expert_gemms(
     device = w13.device
     act_dtype = layer.params_dtype
     quant_config = experts.quant_config
+
+    if not _usable_by_triton_kernel(experts, w13, w2):
+        logger.info_once(
+            "Skipping Triton fused MoE warmup for a layer whose weight "
+            "scales are laid out for another MoE kernel stack (e.g. "
+            "DeepGEMM on SM10x); serving never routes it to Triton."
+        )
+        return
 
     m_values = _warmup_m_values(
         max_tokens,
