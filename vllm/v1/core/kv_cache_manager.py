@@ -169,11 +169,8 @@ class KVCacheBlocks:
 
 @dataclass
 class SnapshotHit(KVCacheBlocks):
-    """A local hit is a borrowed snapshot until allocation accepts it.
-
-    num_tokens is the accepted length. A connector may shorten it while
-    retaining the original snapshot as the source of the borrowed prefix.
-    """
+    """A borrowed snapshot until allocation accepts it. A connector may shorten
+    `num_tokens` while the snapshot stays the source of the prefix."""
 
     snapshot: "Snapshot | None"
     num_tokens: int

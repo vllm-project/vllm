@@ -194,13 +194,10 @@ class BlockPool:
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
 
-        # A cache holding cached blocks beyond their requests (snapshot mode);
-        # None in block mode.
+        # Snapshot mode's cache; None in block mode.
         self.prefix_cache: SnapshotCache | None = None
         # Idle blocks the prefix cache holds, in the order they went idle:
-        # out of the free queue, counted as free. Linked through the same
-        # `prev_free_block`/`next_free_block` slots, so a block is in at most
-        # one of the two queues.
+        # counted as free, linked through the free-queue slots.
         self.cached_idle_queue = FreeKVCacheBlockQueue([])
         # Per key, the `BlockRemoved` events of copies uncached while another
         # copy stays cached, emitted with the last copy's.
@@ -802,11 +799,7 @@ class BlockPool:
     def release_cache_held(
         self, released: Released, *, keep_hashes: bool = False
     ) -> None:
-        """Return idle blocks after their last snapshot releases them.
-
-        On explicit invalidation the caller already removed the bad keys.
-        Other groups' blocks remain available to transfers until reuse.
-        """
+        """Return idle blocks after their last snapshot releases them."""
         cache = self.prefix_cache
         assert cache is not None
         sub_block = cache.sub_block

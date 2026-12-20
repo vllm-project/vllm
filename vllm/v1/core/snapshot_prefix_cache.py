@@ -2,29 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Snapshot prefix caching (`--prefix-caching-mode snapshot`).
 
-A snapshot at position `p` holds the blocks needed to resume at `p`.
-Each group's manager defines the required context: the full prefix, a
-sliding window or a recurrent state. Draft groups also depend on the
-incoming request length, so their blocks are checked at lookup.
-A node is keyed by the request's block hash at its position, so a request
-matches the deepest node among its own block hashes.
+A snapshot at position `p` holds the blocks each group's manager needs to
+resume at `p`, keyed by the request's block hash at `p`. Each node holds one
+cache reference per block it adds; children inherit the parent's blocks.
 
-Each node adds one cache reference per block it stores. Inherited blocks
-stay with the parent. The pool tracks active request references separately.
-An idle held block counts toward available capacity but stays off the free queue.
-When the queue runs short, the pool asks the cache to evict snapshots.
-A hybrid node can give up its state and keep shared KV for its children.
-
-When hybrid Mamba models hit finer than a block (`--prefix-match-unit`, a
-hash block smaller than the Mamba block, or decode context parallelism),
-snapshots sit on hash-block boundaries inside a full-attention block, as
-block mode's partial hits do. A partly filled block is then shared by the
-snapshots inside it and keeps, of its keys, the ones a live node needs.
-
-Invariant: a live node implies that every block of its chain is cached, so
-a hit at `p` covers all of `[0, p)`. Every loss the cache did not choose
-(connector evictions, rollbacks, re-keying) reaches `on_uncached`, which
-repairs the node from another cached copy or drops it and its subtree.
+Invariant: a live node implies that every block of its chain is cached. Every
+loss the cache did not choose reaches `on_uncached`, which repairs the node
+from another cached copy or drops it and its subtree.
 """
 
 import itertools
@@ -174,13 +158,8 @@ class _ReqState:
 
 
 class SnapshotCache:
-    """Track reusable prefixes independently of request block tables.
-
-    A lookup may only be a probe. acquire() records the prefix a request
-    actually uses. commit() updates the request's current snapshot.
-    finish_request() drops the request's pin, leaving reusable snapshots cached.
-    Pins affect eviction order. They do not increment block reference counts.
-    """
+    """Track reusable prefixes independently of request block tables. Pins
+    affect eviction order only, not block reference counts."""
 
     def __init__(self, layout: SnapshotLayout) -> None:
         self.layout = layout
@@ -219,19 +198,14 @@ class SnapshotCache:
             keep[block.block_hash] = block.block_hash_num_tokens
         return keep
 
-    # Match.
-
     def match(
         self,
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> SnapshotHit:
-        """Return block tables, reusable tokens and the extra shared prefix.
-
-        Probing does not pin a snapshot or refresh its recency. Only acquire()
-        records which prefix a request actually uses.
-        """
+        """Return block tables, reusable tokens and the extra shared prefix,
+        without pinning or refreshing any snapshot."""
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         limit = min(
@@ -355,8 +329,6 @@ class SnapshotCache:
             return candidate
         return None
 
-    # Request lifecycle.
-
     def acquire(
         self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
     ) -> None:
@@ -437,12 +409,8 @@ class SnapshotCache:
         state_blocks: list[KVCacheBlock] | None,
         cache_partial_block: CachePartialBlock | None = None,
     ) -> Released:
-        """Advance this request to the snapshot for the prefix ending at position.
-
-        The request ID selects the parent. The hash identifies the prefix
-        across requests. Borrow the tables only to build a new segment or
-        fill missing draft blocks. A KV-only tail does not advance the pin.
-        """
+        """Advance this request to the snapshot ending at `position`. A KV-only
+        tail does not advance the pin."""
         request_state = self.reqs.get(request_id)
         if request_state is None:
             request_state = self.reqs[request_id] = _ReqState()
@@ -530,8 +498,6 @@ class SnapshotCache:
                 tip, hit, junction, prompt_length, self.nodes, self.pool.num_gpu_blocks
             )
         return self._take_released()
-
-    # Eviction.
 
     def evict(self, num_blocks: int) -> Released:
         """Release enough idle blocks to cover the pool's shortfall."""
@@ -725,7 +691,6 @@ class SnapshotCache:
                     self._remove(node)
 
     def clear(self) -> None:
-        """Drop every snapshot."""
         for node in self.nodes.values():
             node.alive = False
         self.nodes.clear()

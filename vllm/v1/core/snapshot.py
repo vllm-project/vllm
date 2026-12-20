@@ -24,11 +24,8 @@ CachePartialBlock = Callable[[KVCacheBlock, int, int, int], BlockHashWithGroupId
 
 
 class Snapshot:
-    """A snapshot. Nodes and their containers are hidden from the cyclic GC
-    (millions of long-lived objects otherwise drive full collections), so
-    nothing a node refers to may refer back to it: a node holds its parent
-    and its children's keys, never its children. A cycle through a node
-    would never be freed."""
+    """A snapshot. Nodes are hidden from the cyclic GC, so a node holds its
+    parent and its children's keys, never its children: no cycles."""
 
     __slots__ = (
         "key",
@@ -49,29 +46,21 @@ class Snapshot:
         position: int,
         blocks: tuple[list[KVCacheBlock], ...],
     ) -> None:
-        # The request's block hash ending at `position`.
         self.key = key
         self.parent = parent
         self.position = position
-        # Per KV cache group, the blocks overlapping `[parent.position,
-        # position)`; with hits finer than a block, the first one can also be
-        # the parent's last. For a tail group, those of them it has cached.
-        # Empty for window and scratch groups. Hidden from the
-        # cyclic GC: they hold only blocks.
+        # Per KV group, the blocks overlapping `[parent.position, position)`
+        # (sub-block hits: the first can be the parent's last). Empty for
+        # window and scratch groups.
         for group in blocks:
             gc_untrack(group)
         self.blocks = gc_untrack(blocks)
-        # Hybrid: the window blocks ending at `position` of every window group,
-        # concatenated in group order (one block per Mamba group). Windows of
-        # nearby snapshots may share blocks.
+        # Hybrid: the window blocks ending at `position`, in group order.
         self.state: list[KVCacheBlock] | None = None
-        # The children's keys, not the children (see the class docstring).
         self.children: list[BlockHash] = untracked_list()
-        # Requests currently pinned to this snapshot.
         self.pins = 0
         self.alive = True
-        # Clock value of the last touch: a full-attention release through
-        # it, or its unpin.
+        # Clock value of the last release through it or unpin.
         self.last_use = 0
         gc_untrack(self)
 
@@ -172,7 +161,6 @@ class Snapshot:
         )
 
     def chain(self) -> list["Snapshot"]:
-        """The nodes from the root to this one."""
         nodes: list[Snapshot] = []
         node: Snapshot | None = self
         while node is not None:
@@ -283,16 +271,12 @@ class SnapshotLayout:
         self.kv_tail_unit = lcm(
             self.alignment, *(self.block_sizes[gid] for gid in kv_group_ids)
         )
-        # Snapshots inside a block (partial prefix-cache hits): a
-        # full-attention delta may end in a tail block keyed at the node's
-        # position, and a Mamba state may sit inside its block.
+        # Snapshots inside a block, as block mode's partial hits.
         self.sub_block = any(
             self.block_sizes[gid] > self.alignment for gid in prefix_and_state
         )
-        # Drafter groups that read only the window before a request's end
-        # (DFlash), by the tokens they read: a hit at `p` for a request of
-        # `L` tokens needs their blocks in `[L - reach, p)`, which lookups
-        # check in the pool. A node holds those its delta covers.
+        # Drafters reading only the window before a request's end (DFlash):
+        # a hit at `p` for `L` tokens needs their blocks in `[L - reach, p)`.
         self.tail_groups = tail_groups
         self.cacheable_group_ids = tuple(sorted((*prefix_and_state, *self.tail_groups)))
         self.hash_block_size = block_pool.hash_block_size
@@ -307,11 +291,8 @@ class SnapshotLayout:
         return block_hashes[position // self.hash_block_size - 1]
 
     def prefix_bound(self, hashes: Sequence[BlockHash], limit: int) -> int:
-        """A missing full-attention block rules out all snapshots past it.
-
-        Positive probes never imply a hit. Even if the pool has holes, we
-        only prune at an observed miss, retaining possible partial tails.
-        """
+        """A missing full-attention block rules out all snapshots past it. Prune
+        only at an observed miss: positive probes never imply a hit."""
         gid = self.kv_group_ids[0]
         size = self.block_sizes[gid]
         lo, hi = 0, limit // size + 1
@@ -341,11 +322,8 @@ class SnapshotLayout:
         *,
         indexed_through: int | None = None,
     ) -> tuple[list[KVCacheBlock] | None, int]:
-        """Return the window or the next position worth trying.
-
-        Commit walks forward through request tables. Lookup walks backward
-        through held blocks. Probe the edge that rules out the most windows.
-        """
+        """Return the window or the next position worth trying. Probe the edge
+        that rules out the most windows."""
         out: list[KVCacheBlock] = []
         for gid, group in self.state_groups.items():
             if gid in self.pending_group_ids:

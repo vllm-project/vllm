@@ -296,11 +296,9 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
     def _rollback_uncomputed_blocks(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], hit_length: int
     ) -> None:
-        # Blocks this request hashed for a step that never ran (preempted
-        # inside the scheduling step that cached them) hold no KV. A failed
-        # async load frees the request at 0 computed tokens; its hit stays.
-        # Only the partial block and later slots can extend past the
-        # computed prefix. Earlier full blocks cannot need rollback.
+        # Blocks hashed for a step that never ran hold no KV. A failed async
+        # load frees the request at 0 computed tokens; its hit stays. Earlier
+        # full blocks cannot extend past the computed prefix.
         start = max(hit_length, request.num_computed_tokens)
         for gid in self.layout.cacheable_group_ids:
             for block in tables[gid][start // self.group_block_sizes[gid] :]:

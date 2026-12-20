@@ -47,14 +47,9 @@ _FALLBACK_TIP: Final = BlockHash(b"")
 def supersede_tip(
     tips: dict[BlockHash, BlockHash | None], hit: BlockHash | None, tip: BlockHash
 ) -> BlockHash | None:
-    """Advance the tip chains (`MambaManager._tips`) for a finished request
-    that resumed from `hit` and saved its state at `tip`.
-
-    Returns:
-        The state that `hit` resumed from, two turns behind `tip`, for the
-        caller to evict first; None if there is none.
-
-    """
+    """Advance the tip chains (`MambaManager._tips`) for a request that resumed
+    from `hit` and saved `tip`. Returns the state two turns behind `tip`, for
+    the caller to evict first, or None."""
     if hit is None or hit not in tips:
         tips[tip] = None
     elif (prev := tips[hit]) == _FALLBACK_TIP:
