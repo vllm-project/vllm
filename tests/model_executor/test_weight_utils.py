@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import tempfile
+import threading
+from contextlib import closing
 from unittest.mock import Mock
 
 import huggingface_hub.constants
 import pytest
 import torch
 from huggingface_hub.utils import LocalEntryNotFoundError
+from safetensors.torch import load_file, save_file
 
 import vllm.model_executor.model_loader.weight_utils as weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
@@ -16,6 +19,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     initialize_single_dummy_weight,
     load_attention_sink,
     maybe_remap_kv_scale_name,
+    multi_thread_safetensors_weights_iterator,
 )
 from vllm.platforms import current_platform
 
@@ -529,6 +533,62 @@ def test_dummy_norm_weights_are_neutral(default_vllm_config):
             param.data.uniform_(-5, 5)
             initialize_single_dummy_weight(param, name=name)
             assert torch.all(param == values[name]), (type(norm).__name__, name)
+
+
+def test_multi_thread_safetensors_iterator_bounds_in_flight_shards(
+    tmp_path, monkeypatch
+):
+    """At most `max_workers` shards are loaded before earlier ones are consumed."""
+    max_workers = 2
+    expected: dict[str, torch.Tensor] = {}
+    files: list[str] = []
+    for i in range(6):
+        path = str(tmp_path / f"model-{i + 1:05d}-of-00006.safetensors")
+        tensors = {
+            f"layers.{i}.a": torch.full((4,), float(i)),
+            f"layers.{i}.b": torch.full((4,), float(i) + 0.5),
+        }
+        save_file(tensors, path)
+        files.append(path)
+        expected.update(tensors)
+
+    lock = threading.Lock()
+    loaded_count = 0
+    window_filled = threading.Event()
+    overflow = threading.Event()
+
+    def tracked_load_file(st_file: str, device: str = "cpu"):
+        nonlocal loaded_count
+        result = load_file(st_file, device=device)
+        with lock:
+            loaded_count += 1
+            if loaded_count >= max_workers:
+                window_filled.set()
+            if loaded_count > max_workers:
+                overflow.set()
+        return result
+
+    monkeypatch.setattr(weight_utils, "load_file", tracked_load_file)
+
+    with closing(
+        multi_thread_safetensors_weights_iterator(
+            files, use_tqdm_on_load=False, max_workers=max_workers
+        )
+    ) as it:
+        first_name, first_tensor = next(it)
+        assert window_filled.wait(timeout=5.0)
+        assert not overflow.wait(timeout=0.1), (
+            f"loaded {loaded_count} shards before first shard finished yielding "
+            f"(expected <= {max_workers})"
+        )
+        loaded = {first_name: first_tensor}
+        for name, tensor in it:
+            loaded[name] = tensor
+
+    assert loaded_count == len(files)
+    assert set(loaded) == set(expected)
+    for name, tensor in expected.items():
+        assert torch.equal(loaded[name], tensor)
 
 
 if __name__ == "__main__":
