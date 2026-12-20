@@ -180,8 +180,15 @@ from vllm.model_executor.kernels.linear.mxfp4.pytorch import (
 from vllm.model_executor.kernels.linear.mxfp4.rdna3_hip import (
     Rdna3W4A8MxFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
+    Rdna4Mxfp4EmulationLinearKernel,
+    Rdna4Mxfp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
+    ZentorchMxFp4LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp6 import (
     MxFp6LinearKernel,
@@ -416,11 +423,15 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "conch": {
         ConchLinearKernel,
     },
+    "flydsl": {
+        Rdna4Mxfp4LinearKernel,
+    },
     "emulation": {
         EmulationMxfp8LinearKernel,
         EmulationNvFp4LinearKernel,
         EmulationMxfp6LinearKernel,
         EmulationMxfp4LinearKernel,
+        Rdna4Mxfp4EmulationLinearKernel,
     },
     "xpu": {
         XPUW8A8Fp8LinearKernel,
@@ -684,11 +695,14 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.ROCM: [
+        Rdna4Mxfp4LinearKernel,
         Rdna3W4A8MxFp4LinearKernel,
         AiterMxfp4LinearKernel,
+        Rdna4Mxfp4EmulationLinearKernel,
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.CPU: [
+        ZentorchMxFp4LinearKernel,
         CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
@@ -1240,6 +1254,8 @@ def _resolve_linear_activation_key(
 
 def init_mxfp4_linear_kernel(
     activation_quant_key: QuantKey | None = None,
+    *,
+    has_static_input_scale: bool = False,
 ) -> MxFp4LinearKernel:
     """Select and instantiate the best MXFP4 linear kernel for the
     current platform.
@@ -1250,12 +1266,13 @@ def init_mxfp4_linear_kernel(
         return FakeMxFp4LinearKernel()
 
     activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
-    config = MxFp4LinearLayerConfig(
-        activation_quant_key=activation_quant_key,
-    )
-
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
+    if platform is PlatformEnum.ROCM:
+        from vllm.platforms.rocm import on_rdna4
+
+        rdna4_kernels = (Rdna4Mxfp4LinearKernel, Rdna4Mxfp4EmulationLinearKernel)
+        possible = [k for k in possible if k not in rdna4_kernels or on_rdna4()]
 
     if envs.VLLM_BATCH_INVARIANT and platform in (
         PlatformEnum.CUDA,
@@ -1270,6 +1287,11 @@ def init_mxfp4_linear_kernel(
         quantization="mxfp4",
     )
 
+    config = MxFp4LinearLayerConfig(
+        activation_quant_key=activation_quant_key,
+        has_static_input_scale=has_static_input_scale,
+        activation_override_is_set=_user_linear_activation_override_is_set(),
+    )
     kernel_cls, failure_reasons = _first_usable_kernel(
         possible,
         config,
