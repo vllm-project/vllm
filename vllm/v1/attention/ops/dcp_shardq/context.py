@@ -28,7 +28,7 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
 from vllm.v1.attention.ops.cp_common import direct_cp_enabled, symm_mem
-from vllm.v1.attention.ops.gathered_context import PAGE_TOKENS, TABLE_PAGES_ALIGN
+from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 if TYPE_CHECKING:
@@ -39,13 +39,6 @@ if TYPE_CHECKING:
 INDEX_SCALE_BYTES = 4
 
 GatheredContextPlanner = Callable[..., "GatheredContext"]
-
-
-def _sections(token_bytes: int, index: bool) -> tuple[tuple[int, int], ...]:
-    if not index:
-        return ((0, token_bytes),)
-    values = token_bytes - INDEX_SCALE_BYTES
-    return ((0, values), (PAGE_TOKENS * values, INDEX_SCALE_BYTES))
 
 
 def _token_bytes(spec: KVCacheSpec) -> int:
@@ -238,13 +231,12 @@ class GatheredContext:
     """One step's plan to gather one cache's shards of a set of requests."""
 
     vllm_config: "VllmConfig"
-    sections: tuple[tuple[int, int], ...]
+    scale_bytes: int
     token_bytes: int
     # Where this cache's pages start in the workspace.
     offset: int
     pages: int
     rank: int
-    interleave: int
     pushes: list[_Push]
     # Most local 64-token pages of any pushed request on any rank.
     max_local_pages: int
@@ -266,7 +258,7 @@ class GatheredContext:
 
     def gather(self, cache: torch.Tensor) -> torch.Tensor:
         """Push this rank's KV shards into every rank's workspace."""
-        from vllm.v1.attention.ops.gathered_context.gather import (
+        from vllm.v1.attention.ops.dcp_shardq.gather import (
             DCP_CONTEXT_PUSH_KERNEL,
         )
 
@@ -284,7 +276,7 @@ class GatheredContext:
             if self.max_local_pages:
                 DCP_CONTEXT_PUSH_KERNEL(
                     cache=cache.view(torch.uint8),
-                    sections=self.sections,
+                    scale_bytes=self.scale_bytes,
                     block_table=push.block_table,
                     seq_lens=push.seq_lens,
                     page_starts=push.page_starts,
@@ -292,7 +284,6 @@ class GatheredContext:
                     dst_addrs=buffer.peer_ptrs,
                     dst_offset=self.offset,
                     rank=self.rank,
-                    interleave=self.interleave,
                 )
             buffer.handle.barrier()
             if result is not view:
@@ -322,7 +313,6 @@ def _plan(
     world: int,
     rank: int,
     device: torch.device,
-    interleave: int = 1,
 ) -> GatheredContext:
     """The context of the rows after `num_decodes` of a rank-local batch.
     Every rank pushes its shard of the requests of the batch's
@@ -379,16 +369,13 @@ def _plan(
     mla_bytes, _ = _regions(vllm_config)
     return GatheredContext(
         vllm_config=vllm_config,
-        sections=_sections(token_bytes, index),
+        scale_bytes=INDEX_SCALE_BYTES if index else 0,
         token_bytes=token_bytes,
         offset=max_pages * PAGE_TOKENS * mla_bytes if index else 0,
         pages=max_pages,
         rank=rank,
-        interleave=interleave,
         pushes=pushes,
-        max_local_pages=cdiv(
-            cdiv(int(seq_lens.max()), world * interleave) * interleave, PAGE_TOKENS
-        ),
+        max_local_pages=cdiv(int(seq_lens.max()), world * PAGE_TOKENS),
         block_table=_upload(block_table, torch.int32, device),
     )
 
@@ -404,16 +391,15 @@ def make_gathered_context_planner(
             "whole 64-token pages, and an fp8 or MXFP4 indexer cache."
         )
     # gather imports cutlass, so import it only when used.
-    from vllm.v1.attention.ops.gathered_context.gather import DCP_CONTEXT_PUSH_KERNEL
+    from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
 
     assert isinstance(spec, MLAAttentionSpec)
     index = spec.cache_role is SparseCacheRole.INDEXER
     group = get_max_dcp_group()
-    interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
     DCP_CONTEXT_PUSH_KERNEL.register_warmup(
         world=group.world_size,
-        sections=_sections(token_bytes, index),
-        interleave=interleave,
+        token_bytes=token_bytes,
+        scale_bytes=INDEX_SCALE_BYTES if index else 0,
     )
     return partial(
         _plan,
@@ -422,6 +408,5 @@ def make_gathered_context_planner(
         index=index,
         world=group.world_size,
         rank=group.rank_in_group,
-        interleave=interleave,
         device=device,
     )

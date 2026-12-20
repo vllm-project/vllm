@@ -1470,28 +1470,28 @@ class Gfx942FlyDslDecodeTopKKernel(
 _GFX942_FLYDSL_DECODE_TOP_K_KERNEL = Gfx942FlyDslDecodeTopKKernel()
 
 
-def _gathers_topk(k_cache_prefix: str) -> bool:
+def _gathers_shardq_topk(k_cache_prefix: str) -> bool:
     layer = get_forward_context().no_compile_layers.get(k_cache_prefix)
-    return getattr(layer, "gather_attention_pcp_topk", False)
+    return getattr(layer, "gather_shardq_topk", False)
 
 
-def reserve_topk_exchange(k_cache_prefix: str, *gathered: torch.Tensor) -> None:
+def reserve_shardq_exchange(k_cache_prefix: str, *gathered: torch.Tensor) -> None:
     """Profiling run: the layer's ShardQ gathers, live together."""
-    if _gathers_topk(k_cache_prefix):
+    if _gathers_shardq_topk(k_cache_prefix):
         _ = [torch.empty_like(t) for t in gathered]
 
 
-def exchange_topk(
+def exchange_shardq_topk(
     k_cache_prefix: str,
     metadata: DeepseekV32IndexerMetadata,
     topk_buffer: torch.Tensor,
     width: int,
 ) -> None:
     """Each rank scored only its attention PCP rows, after the decode rows;
-    for layers with `gather_attention_pcp_topk`, gather every rank's rows
+    for layers with `gather_shardq_topk`, gather every rank's rows
     back into token order."""
     batch = metadata.attention_pcp
-    if batch is None or not _gathers_topk(k_cache_prefix):
+    if batch is None or not _gathers_shardq_topk(k_cache_prefix):
         return
     assert batch.token_ids is not None
     start = batch.num_decode_tokens
@@ -1635,7 +1635,7 @@ def rocm_aiter_sparse_attn_indexer(
                 ),
             )
         if topk_indices_buffer is not None:
-            reserve_topk_exchange(k_cache_prefix, q_fp8, weights, topk_indices_buffer)
+            reserve_shardq_exchange(k_cache_prefix, q_fp8, weights, topk_indices_buffer)
 
         return rocm_aiter_sparse_attn_indexer_fake(
             hidden_states,
@@ -1730,7 +1730,7 @@ def rocm_aiter_sparse_attn_indexer(
         k_fp8_full, k_scale_full, *gather_bufs = workspace_manager.get_simultaneous(
             *_prefill_k_workspace_specs(total_seq_lens, head_dim), *gather_specs
         )
-        # Under attention PCP the rows query the query_rows tokens. The
+        # ShardQ indexes the prefill chunks in query_rows order. The
         # candidate source and consumers keep their rows in that order too.
         prefill_q, prefill_weights = q_fp8, weights
         if (indices := layer_attn_metadata.query_rows) is not None:
@@ -1872,7 +1872,7 @@ def rocm_aiter_sparse_attn_indexer(
                     chunk.cu_seqlen_ks,
                 )
 
-        exchange_topk(
+        exchange_shardq_topk(
             k_cache_prefix, layer_attn_metadata, topk_indices_buffer, topk_tokens
         )
 

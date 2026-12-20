@@ -389,8 +389,8 @@ def test_prefill_shardq_rows_match_replicated(monkeypatch):
     length, heads, topk = 4096, 32, 2048
     config = create_vllm_config(max_model_len=length)
     config.model_config.hf_text_config.index_topk = topk
-    config.attention_config.sparse_mla_attention_pcp_min_tokens = 1024
-    config.attention_config.sparse_mla_attention_pcp_min_avg_context = None
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
     monkeypatch.setattr(
         shardq,
         "get_pcp_group",

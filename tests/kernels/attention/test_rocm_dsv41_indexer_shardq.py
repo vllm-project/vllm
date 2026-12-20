@@ -139,7 +139,7 @@ def _run(monkeypatch, cache, batch=None, tokens=None, cand=None, write=False):
     )
     context = SimpleNamespace(
         attn_metadata={PREFIX: metadata},
-        no_compile_layers={PREFIX: SimpleNamespace(gather_attention_pcp_topk=True)},
+        no_compile_layers={PREFIX: SimpleNamespace(gather_shardq_topk=True)},
         cudagraph_runtime_mode=CUDAGraphMode.NONE,
     )
     monkeypatch.setattr(rocm_aiter_mla_sparse, "get_forward_context", lambda: context)

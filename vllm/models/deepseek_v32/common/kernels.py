@@ -242,12 +242,12 @@ def _fused_norm_rope_kernel(
         return
 
     if pid == 1:
+        slot_idx = (
+            tl.load(slot_mapping_ptr + tok_idx) if slot_mapping_ptr is not None else -1
+        )
         # Dense prefill needs K on every rank, even for remote cache slots.
-        if kv_out_ptr is None and kpe_out_ptr is None:
-            if slot_mapping_ptr is None:
-                return
-            if tl.load(slot_mapping_ptr + tok_idx) < 0:
-                return
+        if kv_out_ptr is None and kpe_out_ptr is None and slot_idx < 0:
+            return
         # KV RMS Norm + KV RoPE + MLA concat_and_cache.
         # Merged so the normed kv_c and RoPE'd k_pe can be written
         # to the MLA KV cache directly without a separate kernel.
@@ -293,7 +293,6 @@ def _fused_norm_rope_kernel(
             if mla_cache_entry_stride == 0:
                 return
 
-            slot_idx = tl.load(slot_mapping_ptr + tok_idx)
             if slot_idx < 0:
                 return
             mla_block_size = MLA_CACHE_BLOCK_SIZE

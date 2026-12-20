@@ -454,7 +454,7 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
         assert out.decode.requires_padding == ref.decode.requires_padding
 
 
-def test_prefill_plans_on_attention_pcp_rows(monkeypatch):
+def test_prefill_plans_on_shardq_query_ranges(monkeypatch):
     """Under attention PCP the chunks cover this rank's rows, so they are
     planned on the rank-local batch's query ranges, not the step's; the rank
     holds no row of the step's first request."""

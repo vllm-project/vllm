@@ -30,6 +30,7 @@ from vllm.config import VllmConfig
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 
 class _FakeAiter(ModuleType):
@@ -338,7 +339,9 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
     )
     monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
     return sparse_mod.ROCMAiterMLASparseMetadataBuilder(
-        SimpleNamespace(block_size=1),
+        MLAAttentionSpec(
+            block_size=1, num_kv_heads=1, head_size=576, dtype=torch.uint8
+        ),
         ["layers.0"],
         vllm_config,
         torch.device("cpu"),

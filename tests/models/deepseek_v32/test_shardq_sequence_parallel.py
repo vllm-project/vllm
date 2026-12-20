@@ -320,7 +320,7 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "FLASHMLA_SPARSE",
-                "sparse_mla_attention_pcp_min_tokens": shardq_min_tokens
+                "sparse_mla_shard_q_min_tokens": shardq_min_tokens
                 if use_shardq
                 else 2048,
             },
@@ -391,6 +391,7 @@ def test_parallel_groups_match_tp(shardq_runner, shardq_checkpoint, monkeypatch)
             enable_prefix_caching=False,
             enforce_eager=True,
             max_num_batched_tokens=1537,
+            kv_cache_memory_bytes=1 << 30,
             kv_cache_dtype="fp8_ds_mla",
             attention_config={"backend": "FLASHMLA_SPARSE"},
         ) as runner:
@@ -456,8 +457,8 @@ def test_rocm_shardq_matches_head_sharded_prefill(
             kv_cache_dtype=kv_cache_dtype,
             attention_config={
                 "backend": "ROCM_AITER_MLA_SPARSE",
-                "sparse_mla_attention_pcp_min_tokens": 64,
-                "sparse_mla_attention_pcp_min_avg_context": 1,
+                "sparse_mla_shard_q_min_tokens": 64,
+                "sparse_mla_shard_q_min_avg_context": 1,
             },
             prefill_context_parallel_group_sizes={"attention": 2 if use_shardq else 1},
         ) as runner:

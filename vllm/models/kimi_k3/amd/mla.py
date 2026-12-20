@@ -68,7 +68,6 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             and self.q_b_proj is not None
             and isinstance(self.q_b_proj.quant_method, UnquantizedLinearMethod)
             and self.rotary_emb is None
-            and not self.dcp_q_replicate
             and self.indexer is None
         )
         self._w_fold: torch.Tensor | None = None
@@ -370,7 +369,7 @@ class KimiK3MultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         output_shape = (num_tokens, self.num_heads * self.v_head_dim)
 
         attn_metadata = layer = kv_cache = slot_mapping = None
-        fuse = self._fused_qk_prep and not self.dcp_q_replicate
+        fuse = self._fused_qk_prep
         if fuse:
             attn_metadata, layer, kv_cache, slot_mapping = get_attention_context(
                 self.mla_attn.layer_name

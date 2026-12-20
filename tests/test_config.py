@@ -2281,23 +2281,29 @@ def test_deprecated_dcp_q_replicate(monkeypatch):
     assert q_tp(tensor_parallel_group_sizes={"q_proj": 4}) == 4
 
 
-@pytest.mark.parametrize("arch", ["Gemma2", "DeepseekV4", "DeepseekV41"])
-def test_unsupported_parallel_groups(tmp_path, arch):
-    from transformers import DeepseekV4Config, Gemma2Config
+@pytest.mark.parametrize("arch", ["DeepseekV4", "DeepseekV41"])
+def test_indexer_inherits_model_dcp(tmp_path, arch):
+    from transformers import DeepseekV4Config
 
-    gemma = arch == "Gemma2"
-    config_cls = Gemma2Config if gemma else DeepseekV4Config
-    config_cls(architectures=[f"{arch}ForCausalLM"]).save_pretrained(tmp_path)
-    model = ModelConfig(
-        model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
+    from vllm.config import set_current_vllm_config
+    from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache as V4Cache
+    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache as V41Cache
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
+
+    DeepseekV4Config(architectures=[f"{arch}ForCausalLM"]).save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
+        ),
+        parallel_config=_group_config(dcp={"indexer": 4}),
+        cache_config=CacheConfig(block_size=256),
     )
-    parallel = (
-        _group_config(tp={"q_proj": 2}, model_dcp=2)
-        if gemma
-        else _group_config(dcp={"indexer": 4})
-    )
-    with pytest.raises(ValueError, match="tp.q_proj" if gemma else "dcp.indexer"):
-        VllmConfig(model_config=model, parallel_config=parallel)
+    cache_cls = V4Cache if arch == "DeepseekV4" else V41Cache
+    with set_current_vllm_config(config):
+        cache_cls(132, torch.uint8, "indexer", config.cache_config, compress_ratio=4)
+        assert not get_kv_cache_layer_configs(config)["indexer"].spec.dcp_sharded
+        config.parallel_config = _group_config(model_dcp=4, dcp={"indexer": 1})
+        assert get_kv_cache_layer_configs(config)["indexer"].spec.dcp_sharded
 
 
 @pytest.mark.parametrize(
@@ -2328,13 +2334,9 @@ def test_deprecated_shard_q_settings(enabled, mode, groups, expected):
         attention_config=AttentionConfig(
             sparse_mla_shard_q=enabled,
             sparse_mla_shard_q_mode=mode,
-            sparse_mla_shard_q_min_tokens=512,
-            sparse_mla_shard_q_min_avg_context=1024,
         ),
     )
     assert config.parallel_config.prefill_context_parallel_group_sizes == expected
-    assert config.attention_config.sparse_mla_attention_pcp_min_tokens == 512
-    assert config.attention_config.sparse_mla_attention_pcp_min_avg_context == 1024
 
 
 def test_parallel_group_sizes_override_model_wide_sizes():
@@ -2355,9 +2357,9 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.for_group(None).decode_context_parallel_size == 1
     assert config.max_dcp_size == 4
 
-    config = _group_config(dcp={"attention": 4, "indexer": 1})
+    config = _group_config(dcp={"attention": 4, "attention.indexer": 1})
     assert config.decode_context_parallel_size == 4
-    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 1
+    assert config.for_group(ParallelGroup("indexer")).decode_context_parallel_size == 1
     draft = replace(config, decode_context_parallel_size=1)
     assert draft.max_dcp_size == 1
 
@@ -2368,13 +2370,6 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.for_group(ParallelGroup.INDEXER).prefill_context_parallel_size == 1
     assert config.prefill_context_parallel_size == 1
     assert config.world_size == 4
-
-
-def test_parallel_group_paths():
-    for group in ParallelGroup:
-        parent, _, name = group.rpartition(".")
-        assert group.parent == (ParallelGroup(parent) if parent else None)
-        assert ParallelGroup(name) is group
 
 
 @pytest.mark.parametrize(

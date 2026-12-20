@@ -5987,10 +5987,10 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
 
 
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
-def test_bf16_flash_mla_kernel_limits_unsharded_head_width(
+def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     workspace_init, monkeypatch, hy_v4_sinks
 ):
-    """An unsharded HiSparse call pads to its own width even when the q
+    """A non-ShardQ HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
     with 64- and 128-head workspaces, also through HY V4's sink-aware kernel
     wrapper, and require identical results."""
@@ -6061,7 +6061,7 @@ def test_bf16_flash_mla_kernel_limits_unsharded_head_width(
 
 
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
-    """The rank-local call reads its output through padded_out[:, :heads].
+    """The ShardQ-local call reads its output through padded_out[:, :heads].
     On the SM90 small-head kernel, the kernel must write that strided layout
     rather than a packed one."""
     from vllm.v1.attention.ops import flashmla

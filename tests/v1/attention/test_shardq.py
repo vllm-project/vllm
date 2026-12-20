@@ -68,7 +68,7 @@ def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
         (2048, 2048, CUDAGraphMode.NONE, 2048, 2048, True),
     ],
 )
-def test_sp_requires_matching_projection_layout(
+def test_sp_shardq_requires_matching_projection_layout(
     num_tokens, input_tokens, mode, prefill_limit, capture_limit, expected
 ):
     """Graph capture and DP padding must preserve the local query layout."""
@@ -108,7 +108,7 @@ def _run_round_trip(tmp_path, worker, *args):
 
 def _round_trip_config(model_path, world):
     config = VllmConfig(model_config=ModelConfig(model=model_path))
-    config.attention_config.sparse_mla_attention_pcp_min_tokens = 1
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1
     config.parallel_config.prefill_context_parallel_group_sizes[
         ParallelGroup.ATTENTION
     ] = world
@@ -247,15 +247,16 @@ def _pcp_config(monkeypatch, world, rank, min_tokens, index_topk, num_spec=0):
         parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1),
         speculative_config=(
             SimpleNamespace(
-                num_speculative_tokens=num_spec, max_num_new_slots_for_drafting=0
+                num_speculative_tokens=num_spec,
+                max_num_new_slots_for_drafting=0,
             )
             if num_spec
             else None
         ),
         attention_config=SimpleNamespace(
             hisparse_config=None,
-            sparse_mla_attention_pcp_min_tokens=min_tokens,
-            sparse_mla_attention_pcp_min_avg_context=None,
+            sparse_mla_shard_q_min_tokens=min_tokens,
+            sparse_mla_shard_q_min_avg_context=None,
         ),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(index_topk=index_topk)
@@ -291,11 +292,11 @@ def test_build_attention_pcp_batch_after_indexer_decodes(monkeypatch, num_spec):
     vllm_config.model_config.hf_text_config.index_topk = 5300
     assert build_attention_pcp_batch(metadata, vllm_config) is None
     vllm_config.model_config.hf_text_config.index_topk = 5299
-    vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens = 9101
+    vllm_config.attention_config.sparse_mla_shard_q_min_tokens = 9101
     assert build_attention_pcp_batch(metadata, vllm_config) is None
     # Five tokens split into eight chunks, three of them empty, leaving rank 2
     # without tokens.
-    vllm_config.attention_config.sparse_mla_attention_pcp_min_tokens = 1
+    vllm_config.attention_config.sparse_mla_shard_q_min_tokens = 1
     short = _cpu_step([5], [5300])
     assert build_attention_pcp_batch(short, vllm_config) is None
 
@@ -317,7 +318,7 @@ def test_build_attention_pcp_batch_requires_long_mean_context(
     """Count the full context of a short chunk deep into a long prompt."""
     metadata = _cpu_step(query_lens, seq_lens)
     vllm_config = _pcp_config(monkeypatch, 4, 0, 1, 2048)
-    vllm_config.attention_config.sparse_mla_attention_pcp_min_avg_context = 4096
+    vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
     assert (build_attention_pcp_batch(metadata, vllm_config) is not None) == expected
 
 
@@ -486,7 +487,7 @@ def _round_trip(
 @pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("use_sm", [False, True])
 @pytest.mark.parametrize("num_decode_tokens", [0, 33])
-def test_attention_pcp_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
+def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
     """The remaps move each rank's tokens to it with all heads and back,
     through symmetric memory or NCCL, after the decode tokens."""
     _run_round_trip(tmp_path, _round_trip, use_sm, q_dtype, num_decode_tokens)
@@ -503,8 +504,8 @@ def test_indexer_build_survives_next_build(monkeypatch):
     device = torch.device("cuda")
     config = create_vllm_config(max_model_len=8192)
     config.model_config.hf_text_config.index_topk = 2048
-    config.attention_config.sparse_mla_attention_pcp_min_tokens = 1024
-    config.attention_config.sparse_mla_attention_pcp_min_avg_context = None
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
     config.compilation_config.static_forward_context = {
         "indexer": SimpleNamespace(token_sharded_groups=shardq.ATTENTION_ONLY),
     }
@@ -661,7 +662,7 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                     fp8_metadata,
                     FlashMLASparseMetadata.FP8SeparatePrefillDecode,
                 )
-                assert fp8_metadata.is_rank_local is False
+                assert fp8_metadata.is_shardq_local is False
 
                 local = prefill_batch.attn_metadata
                 assert isinstance(local, FlashMLASparseMetadata)
@@ -678,7 +679,10 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                     ids + mixed_metadata.num_decode_tokens
                 ]
                 torch.testing.assert_close(
-                    local.req_id_per_token, expected_ids, atol=0, rtol=0
+                    local.req_id_per_token,
+                    expected_ids,
+                    atol=0,
+                    rtol=0,
                 )
 
                 local_fp8 = local.fp8_extra_metadata
@@ -686,7 +690,7 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
                     local_fp8,
                     FlashMLASparseMetadata.FP8SeparatePrefillDecode,
                 )
-                assert local_fp8.is_rank_local is True
+                assert local_fp8.is_shardq_local is True
                 assert local_fp8.prefill is not None
                 torch.testing.assert_close(
                     local_fp8.prefill.request_ids,
@@ -719,7 +723,7 @@ def _check_builder_attention_pcp_route(rank, world, rendezvous, hisparse=False):
 
 
 @pytest.mark.parametrize("hisparse", [False, True])
-def test_builder_selects_mqa_for_attention_pcp_rows(hisparse):
+def test_builder_selects_mqa_after_shardq_split(hisparse):
     """Select the MQA route only after resolving the split and HiSparse."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:

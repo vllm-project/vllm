@@ -61,7 +61,7 @@ from .model import ModelConfig
 from .model_share import ModelShareConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
-from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig, ParallelGroup
+from .parallel import ALL2ALL_TIMEOUT_BACKENDS, ParallelConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
 from .scheduler import SchedulerConfig
@@ -2267,25 +2267,10 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
-        # Eligible sparse layers shard prefill across TP by default.
-        attention = self.attention_config
-        fuse_sp = attention.sparse_mla_shard_q_mode == "fuse_sp"
-        pc = self.parallel_config
-        tp = pc.tensor_parallel_size
-        dcp = pc.decode_context_parallel_size
-        if (
-            attention.sparse_mla_shard_q is not False
-            and tp > 1
-            and self.model_config is not None
-            and hasattr(self.model_config.hf_text_config, "index_topk")
-            and pc.prefill_context_parallel_size == 1
-            and dcp in (1, tp)
-            and pc.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == dcp
+        if self.model_config is not None and hasattr(
+            self.model_config.hf_text_config, "index_topk"
         ):
-            pcp_sizes = pc.prefill_context_parallel_group_sizes
-            size = pcp_sizes.setdefault(ParallelGroup.ATTENTION, tp)
-            if fuse_sp and size == tp and dcp == 1 and pc.use_sequence_parallel_moe:
-                pcp_sizes.setdefault(ParallelGroup.Q_PROJ, tp)
+            self.attention_config.set_shardq_defaults(self.parallel_config)
 
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled

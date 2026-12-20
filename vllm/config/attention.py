@@ -6,12 +6,8 @@ from typing import Any, Literal
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import (
-    CompileFactors,
-    config,
-    get_compile_factors,
-    handle_deprecated,
-)
+from vllm.config.parallel import ParallelConfig, ParallelGroup
+from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -168,20 +164,14 @@ class AttentionConfig:
     """Deprecated. Use `-pcp.attention` instead. Removed in v0.38.0."""
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] | None = None
     """Deprecated. Use `-pcp.q_proj` instead. Removed in v0.38.0."""
-    sparse_mla_shard_q_min_tokens: int | None = Field(default=None, ge=1)
-    """Deprecated. Use `sparse_mla_attention_pcp_min_tokens` instead.
-    Removed in v0.38.0."""
-    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
-    """Deprecated. Use `sparse_mla_attention_pcp_min_avg_context` instead.
-    Removed in v0.38.0."""
 
-    sparse_mla_attention_pcp_min_tokens: int = Field(default=1024, ge=1)
+    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
     """Minimum number of tokens after a step's decodes (requests of at most
     `max_decode_query_len` tokens) for attention PCP (`-pcp.attention`)
     to apply. Below it the all-to-all exchanges can cost more than they
     save."""
 
-    sparse_mla_attention_pcp_min_avg_context: int | None = Field(default=None, ge=1)
+    sparse_mla_shard_q_min_avg_context: int | None = Field(default=None, ge=1)
     """Threshold the mean context length of a step's tokens after its decodes
     (sequence length, weighted by query tokens) must exceed for
     attention PCP to apply. Batches of short prefills save too little
@@ -253,12 +243,6 @@ class AttentionConfig:
                 "sparse_mla_shard_q and sparse_mla_shard_q_mode are deprecated "
                 "and will be removed in v0.38.0. Use -pcp.attention and -pcp.q_proj."
             )
-        for suffix in ("min_tokens", "min_avg_context"):
-            old = f"sparse_mla_shard_q_{suffix}"
-            handle_deprecated(
-                self, old, f"sparse_mla_attention_pcp_{suffix}", "v0.38.0"
-            )
-            setattr(self, old, None)
 
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {
             AttentionBackendEnum.CUTLASS_MSA: "cutlass",
@@ -295,6 +279,23 @@ class AttentionConfig:
                 "(indexer_kv_dtype 'auto', 'bf16', 'fp8' or 'fp8_e4m3'), got "
                 f"{self.indexer_kv_dtype!r}"
             )
+
+    def set_shardq_defaults(self, pc: ParallelConfig) -> None:
+        """Shard sparse MLA prefill across TP unless explicitly overridden."""
+        if self.sparse_mla_shard_q is False or pc.prefill_context_parallel_size > 1:
+            return
+        tp, dcp = pc.tensor_parallel_size, pc.decode_context_parallel_size
+        if tp == 1 or dcp not in (1, tp):
+            return
+        indexer = pc.for_group(ParallelGroup.INDEXER)
+        if indexer.decode_context_parallel_size != dcp:
+            return
+
+        sizes = pc.prefill_context_parallel_group_sizes
+        size = sizes.setdefault(ParallelGroup.ATTENTION, tp)
+        fuse_sp = self.sparse_mla_shard_q_mode == "fuse_sp"
+        if fuse_sp and size == tp and dcp == 1 and pc.use_sequence_parallel_moe:
+            sizes.setdefault(ParallelGroup.Q_PROJ, tp)
 
     def resolve_indexer_kv_dtype(
         self, default: IndexerKVDType | str
