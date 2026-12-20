@@ -3,7 +3,7 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -66,7 +66,7 @@ _media_request_budgets: ContextVar[MediaRequestBudgets | None] = ContextVar(
 
 
 @contextmanager
-def use_media_request_budgets(budgets: MediaRequestBudgets) -> Iterator[None]:
+def use_media_request_budgets(budgets: MediaRequestBudgets) -> Generator[None]:
     """Share byte budgets among trackers created in one request."""
     token = _media_request_budgets.set(budgets)
     try:
@@ -155,20 +155,37 @@ def _merge_embeds(
             transformers.BatchFeature(data_merged),
             {},
         )
-        parsed_fields = {key: parsed_configs[key].field for key in first_keys}
+        parsed_fields = {
+            key: parsed_configs[key].field for key in first_keys & parsed_configs.keys()
+        }
         keys_to_update = [
             key
-            for key in first_keys
+            for key, field in parsed_fields.items()
             if (
-                fields[key] != parsed_fields[key]
+                fields[key] != field
                 and not isinstance(fields[key], _BatchedSingleItemField)
             )
         ]
 
         for key in keys_to_update:
-            data_merged[key] = parsed_fields[key]._reduce_data(
+            field = parsed_fields[key]
+            data_merged[key] = field._reduce_data(
                 [item[key] for item in data_items], pin_memory=False
             )
+            # Concatenation hides per-item sizes, so check them against the
+            # metadata-derived slices.
+            if isinstance(field, MultiModalFlatField) and field.slices:
+                slices = [
+                    s if isinstance(s, slice) else s[field.dim] for s in field.slices
+                ]
+                if [s.stop - s.start for s in slices] != [
+                    item[key].shape[field.dim] for item in data_items
+                ]:
+                    raise VLLMValidationError(
+                        f"Each item's {key} must match the size given by its metadata."
+                    )
+    except VLLMValidationError:
+        raise
     except Exception:
         logger.exception(
             "Error when parsing merged embeddings. "
@@ -321,7 +338,7 @@ class BaseMultiModalItemTracker(ABC, Generic[_T]):
 
         # Track original modality for vision_chunk items
         if use_vision_chunk:
-            self._items_by_modality[input_modality].append(item)  # type: ignore
+            self._items_by_modality[input_modality].append(item)
             self._modality_order["vision_chunk"].append(original_modality)
         else:
             self._items_by_modality[original_modality].append(item)

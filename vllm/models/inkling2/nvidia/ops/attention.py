@@ -699,8 +699,10 @@ def _verify_mma(
                 o_tmem,
                 use_acc=j > 0,
                 mbarriers=[kv_empty.index(j % STAGES), o_done],
+                mbarrier_preds=[j + STAGES < num_iters, i < num_iters],
             )
-    _bw.tcgen05_commit(o_final)
+    if num_iters > 0:
+        _bw.tcgen05_commit(o_final)
 
 
 @gluon.jit
@@ -823,11 +825,12 @@ def _verify_softmax(
         x = gl.fma(s, scale_log2, -(m_use * scale_log2)[:, None])
         p = gl.where(emu[None, :], _gl_ex2_emu(x), _gl_ex2(x))
         l_i = l_i * alpha + gl.sum(p, 1)
-        if i > 0 and gl.min(alpha, 0) < 1.0:
-            _bw.mbarrier.wait(o_done, i - 1 & 1)
-            o = o_tmem.load(o_layout)
-            o_tmem.store(o * gl.convert_layout(alpha, o_row_layout)[:, None])
         _verify_p(s_tmem, i % 2, BLOCK_M, BLOCK_N).store(p.to(gl.bfloat16))
+        if i > 0:
+            _bw.mbarrier.wait(o_done, i - 1 & 1)
+            if gl.min(alpha, 0) < 1.0:
+                o = o_tmem.load(o_layout)
+                o_tmem.store(o * gl.convert_layout(alpha, o_row_layout)[:, None])
         _bw.mbarrier.arrive(p_ready.index(i % 2), count=1)
 
     # The combine kernel (PDL) may start loading the gate and sink.

@@ -17,7 +17,13 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from tests.v1.core.utils import full_layer, new_kv_cache_group, sliding_window_layer
+from tests.v1.core.utils import (
+    element_byte_addrs,
+    full_layer,
+    new_kv_cache_group,
+    sliding_window_layer,
+    span_bytes,
+)
 from vllm.config import (
     CacheConfig,
     DeviceConfig,
@@ -26,6 +32,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -34,11 +41,10 @@ from vllm.v1.core.kv_cache_planning import (
     _get_packed_kv_cache_groups,
     _pool_bytes_per_block,
     get_kv_cache_config_from_groups,
-    get_kv_cache_configs,
     get_kv_cache_groups,
+    plan_kv_cache,
 )
 from vllm.v1.core.kv_cache_utils import (
-    generate_scheduler_kv_cache_config,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -226,7 +232,7 @@ def test_packed_draft_capacity_constraints(
         workers = [first, {n: s for n, s in specs.items() if n not in first}]
         budgets, expected_blocks = [3 * 1024**3, 200 * 1024**2], [5120, 5120]
     groups = get_kv_cache_groups(config, specs)
-    configs = get_kv_cache_configs(config, workers, budgets, groups)
+    _, configs = plan_kv_cache(config, workers, budgets, groups)
     assert [cache.num_blocks for cache in configs] == expected_blocks
     assert len(groups) == 2
 
@@ -297,7 +303,6 @@ def _bind(config, layout: str):
 class _MambaLayer(MambaBase):
     def __init__(self, spec: MambaSpec):
         self.spec = spec
-        self.state_alignment = spec.state_alignment
 
     def get_state_shape(self):
         return self.spec.shapes
@@ -318,23 +323,25 @@ def _mamba_states(cache, spec):
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
 def test_replayssm_low_head_packed_alignment(layout):
-    # Two-head STP leaves a 136-byte dt ring before the B ring.
+    # The page `MambaBase.get_kv_cache_config` builds with FlashInfer ReplaySSM
+    # for two-head STP: conv, ssm, x, B, a 136-byte dt ring and the trackers.
+    # dt goes after x and B, so the states FlashInfer reads with 16-byte
+    # copies (ssm, x, B) stay aligned without padding between states.
     spec = MambaSpec(
         block_size=16,
-        shapes=((3, 384), (2, 64, 128), (2, 17, 64), (2, 17), (1, 17, 128)),
+        shapes=((3, 384), (2, 64, 128), (2, 17, 64), (1, 17, 128), (2, 17), (2,)),
         dtypes=(
             torch.bfloat16,
             torch.float16,
             torch.bfloat16,
-            torch.float32,
             torch.bfloat16,
+            torch.float32,
+            torch.int32,
         ),
-        state_alignment=16,
         block_stride_alignment=16,
     )
-    with pytest.raises(AssertionError, match="page_size_padded must be aligned"):
-        replace(spec, page_size_padded=spec.state_content_size_bytes + 1)
-    padded_page_size = spec.state_content_size_bytes + 16
+    # Hybrid models pad the Mamba page to a multiple of the attention page.
+    padded_page_size = round_up(spec.state_content_size_bytes, 16) + 16
     spec = replace(spec, page_size_padded=padded_page_size)
     assert spec.page_size_bytes == padded_page_size
     # Block-outer packing must also align an overlay with a larger, odd page.
@@ -358,8 +365,12 @@ def test_replayssm_low_head_packed_alignment(layout):
         for state in layer_states:
             assert state[0].is_contiguous()
             assert state.stride(0) * state.element_size() % 16 == 0
+        # FlashInfer reads ssm, x and B with 16-byte copies; dt and the
+        # trackers need only 4-byte alignment.
+        for index, state in enumerate(layer_states):
+            alignment = 16 if index in (1, 2, 3) else 4
             for slot in range(config.num_blocks):
-                assert state[slot].data_ptr() % 16 == 0
+                assert state[slot].data_ptr() % alignment == 0
     for index, state in enumerate((*states[0], *states[1]), start=1):
         state[1].fill_(index)
     for index, state in enumerate((*states[0], *states[1]), start=1):
@@ -400,6 +411,87 @@ def test_mamba_grouping_allows_different_state_shapes_with_equal_page_size():
     other = replace(spec, shapes=(*spec.shapes[:2], (1, 4), *spec.shapes[3:]))
     assert other.page_size_bytes == spec.page_size_bytes
     assert MambaManager.can_share_block_table([spec, other])
+
+
+def _placement_cases():
+    """(Case, groups, layouts) for the placement test: every layout that can
+    express the groups."""
+    gqa = AttentionSpec(block_size=16, num_kv_heads=4, head_size=8, dtype=torch.float16)
+    padded_mla = replace(_mla(64), alignment=1000)
+    assert padded_mla.page_size_bytes > padded_mla.unpadded_page_size_bytes
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((3, 8), (2, 4, 4)),
+        dtypes=(torch.bfloat16, torch.float32),
+        page_size_padded=gqa.page_size_bytes,
+    )
+    every = list(KVCacheLayout)
+    block_outer = [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC]
+    return [
+        ("gqa", [_uniform_group({f"a.{i}": gqa for i in range(3)})], every),
+        (
+            "overlaid",
+            [
+                _uniform_group({f"full.{i}": gqa for i in range(2)}),
+                new_kv_cache_group(["swa.0"], sliding_window_layer(gqa, 32)),
+            ],
+            every,
+        ),
+        ("padded_mla", [_uniform_group({"mla.0": padded_mla})], every),
+        (
+            "mamba",
+            [
+                _uniform_group({"attn.0": gqa}),
+                new_kv_cache_group(["ssm.0", "ssm.1"], mamba),
+            ],
+            [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC, *block_outer],
+        ),
+        ("mixed_pages", _mixed_page_groups()[0], block_outer),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("groups", "layout"),
+    [
+        pytest.param(groups, layout, id=f"{case}-{layout.name}")
+        for case, groups, layouts in _placement_cases()
+        for layout in layouts
+    ],
+)
+@pytest.mark.parametrize("num_blocks", [NUM_BLOCKS, 1])
+def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blocks):
+    """Each layer's regions hold exactly its view's bytes in every block, plus
+    the padding of a padded page, and lie in one segment's block slots, for any
+    number of blocks."""
+    config = get_kv_cache_config_from_groups(
+        _mock_vllm_config(layout.name), groups, num_blocks
+    )
+    kv_caches = _bind(config, layout.name)
+    memory = kv_caches.memory
+    pages = _pages(groups)
+    assert memory.layer_spans.keys() == pages.keys()
+    for name, spans in memory.layer_spans.items():
+        for block in (0, num_blocks - 1):
+            viewed = set(element_byte_addrs(kv_caches[name][block]))
+            held = span_bytes(memory, spans, block)
+            assert min(held) == min(viewed) and viewed <= held
+            assert len(held) == pages[name]
+        for span in spans:
+            slots = [
+                s
+                for s in memory.segments
+                if (s.pool, s.block_stride) == (span.pool, span.block_stride)
+                and s.offset <= span.offset
+                and span.offset + span.length <= s.offset + s.block_stride
+            ]
+            assert len(slots) == 1
+    # Segments are disjoint runs of whole block slots.
+    end = 0
+    for segment in memory.segments:
+        assert segment.length == segment.block_stride
+        assert segment.offset >= end
+        end = segment.offset + num_blocks * segment.block_stride
+    assert end <= memory.base_tensors[0].numel()
 
 
 MAIN_KV_PAGE_BYTES = 2_048
@@ -564,9 +656,8 @@ class TestCSALinearGrouping:
             config, _make_csa_linear_specs(enable_prefix_caching=True)
         )
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
-        scheduler_config = generate_scheduler_kv_cache_config([kv_cache_config])
         manager = KVCacheManager(
-            scheduler_config,
+            kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
             hash_block_size=16,
@@ -575,13 +666,13 @@ class TestCSALinearGrouping:
         blocks = manager.create_kv_cache_blocks(
             tuple(
                 manager.block_pool.get_new_blocks(3) if group.prefix_cacheable else []
-                for group in scheduler_config.kv_cache_groups
+                for group in kv_cache_config.kv_cache_groups
             )
         )
         truncated = manager.truncate_computed_blocks(blocks, 48)
         scratch_index = next(
             i
-            for i, group in enumerate(scheduler_config.kv_cache_groups)
+            for i, group in enumerate(kv_cache_config.kv_cache_groups)
             if not group.prefix_cacheable
         )
         assert truncated.blocks[scratch_index] == []
@@ -856,33 +947,24 @@ class TestDensePacking:
         assert idx_tensor.offset == mla_page * config.num_blocks
         _bind(config, "LBNHC")
 
-    @pytest.mark.parametrize(
-        ("layout", "n_swa"),
-        [
-            ("BLNHC", 5),
-            # Layer-compact overlays the groups only where the overlaid layers
-            # have the same page: 3 swa layers on the 3 mla layers.
-            ("LBNHC", 3),
-        ],
-    )
-    def test_overlaid_groups_alias_and_stay_isolated(self, layout, n_swa):
-        groups, g1, g2 = _mixed_page_groups(n_swa=n_swa)
+    def test_overlaid_groups_alias_and_stay_isolated(self):
+        groups, g1, g2 = _mixed_page_groups()
+        # Overlay models resolve to a block-outer layout at backend selection (the
+        # model's backend declares it); mirror that here.
         config = get_kv_cache_config_from_groups(
-            _mock_vllm_config(layout), groups, NUM_BLOCKS
+            _mock_vllm_config("BLNHC"), groups, NUM_BLOCKS
         )
         assert config.num_blocks == NUM_BLOCKS
         assert {t.size for t in config.kv_cache_tensors} == {
             _expected_bytes_per_block(groups) * NUM_BLOCKS
         }
         assert _pool_bytes_per_block(
-            _mock_vllm_config(layout), groups
+            _mock_vllm_config("BLNHC"), groups
         ) == _expected_bytes_per_block(groups)
 
-        views = _bind(config, layout)
+        views = _bind(config, "BLNHC")
         assert set(views) == set(g1) | set(g2)
-        for i in range(3):
-            assert views[f"swa.{i}"].data_ptr() == views[f"mla.{i}"].data_ptr()
-        assert len({views[name].data_ptr() for name in g1}) == len(g1)
+        assert views["swa.0"].data_ptr() == views["mla.0"].data_ptr()
 
         # A block is owned by one group at a time: writes to group-owned
         # blocks never disturb the other group's blocks.
@@ -904,30 +986,16 @@ class TestDensePacking:
             assert (views[name][0].to(torch.int32) == i + 1).all()
 
     def test_layer_compact_layout_rejected_for_overlaid_groups(self):
-        # swa.3 and swa.4 would share the regions of the idx layers, whose block
-        # stride differs, so a layer-compact layout is refused.
-        groups, _, _ = _mixed_page_groups(n_swa=5)
+        # The layout has a single writer (backend-selection resolution); a layer-
+        # compact layout reaching an overlay model's allocation is an error, not a
+        # silent flip.
+        groups, _, _ = _mixed_page_groups()
         with pytest.raises(
             ValueError, match="cannot express this model's mixed page sizes"
         ):
             get_kv_cache_config_from_groups(
                 _mock_vllm_config("LBNHC"), groups, NUM_BLOCKS
             )
-
-    def test_layer_compact_overlay_follows_the_placement_order(self):
-        # Layers with the same spec are placed together, so mla.0, idx.0, mla.1,
-        # idx.1 has the regions [512, 512, 128, 128]: two swa layers share the
-        # mla regions.
-        mixed = {"mla.0": _mla(512), "idx.0": _mla(128)}
-        mixed |= {"mla.1": _mla(512), "idx.1": _mla(128)}
-        swa = {f"swa.{i}": _mla(512) for i in range(2)}
-        groups = [_uniform_group(mixed), _uniform_group(swa)]
-        config = get_kv_cache_config_from_groups(
-            _mock_vllm_config("LBNHC"), groups, NUM_BLOCKS
-        )
-        views = _bind(config, "LBNHC")
-        for i in range(2):
-            assert views[f"swa.{i}"].data_ptr() == views[f"mla.{i}"].data_ptr()
 
     def test_unresolved_layout_rejected(self):
         groups, _, _ = _mixed_page_groups()
@@ -1009,7 +1077,7 @@ class TestCompressorRingGroup:
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
         assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (128, 64)
         manager = KVCacheManager(
-            generate_scheduler_kv_cache_config([kv_cache_config]),
+            kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
             hash_block_size=64,
@@ -1058,7 +1126,7 @@ class TestSWABoundedReplayGrouping:
         ] * 4 + [(True, 0)]
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
         manager = KVCacheManager(
-            generate_scheduler_kv_cache_config([kv_cache_config]),
+            kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
             hash_block_size=128,
