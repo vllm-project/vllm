@@ -48,12 +48,14 @@ def test_omnievie_token_embeddings_use_normalized_prefix(omnievie_model) -> None
         },
     ]
     for prompt in prompts:
-        # Encode both requests together so the comparison isolates pooling
-        # from numerical differences due to different model batch shapes.
-        full, prefix = omnievie_model.encode(
-            [prompt, prompt],
+        # Encode the requests separately so both run with the same batch shape.
+        # Rows of one batch are not guaranteed to round identically, and the
+        # scheduler may or may not put both requests in the same step.
+        (full,) = omnievie_model.encode([prompt], pooling_task="token_embed")
+        (prefix,) = omnievie_model.encode(
+            [prompt],
             pooling_task="token_embed",
-            pooling_params=[PoolingParams(), PoolingParams(dimensions=64)],
+            pooling_params=PoolingParams(dimensions=64),
         )
         assert full.outputs.data.shape == (len(full.prompt_token_ids), 2048)
         norms = full.outputs.data.float().norm(dim=-1)

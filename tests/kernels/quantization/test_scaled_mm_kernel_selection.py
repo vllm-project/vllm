@@ -19,13 +19,17 @@ from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
     AiterInt8LinearKernel,
+    ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
+    CutlassFp8BlockLinearKernel,
     Fp8BlockLinearKernel,
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    PerTensorTorchFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
     XPUFp8BlockLinearKernel,
     XPUFp8W8A16BlockLinearKernel,
@@ -40,7 +44,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
+    kFp8StaticChannelSym,
     kFp8StaticTensorSym,
 )
 from vllm.platforms import PlatformEnum, current_platform
@@ -189,6 +195,33 @@ def test_aiter_int8_kernel_can_implement_scale_layouts(
         is_fused_module=is_fused_module,
     )
     can_impl, _ = AiterInt8LinearKernel.can_implement(config)
+    assert can_impl is expected
+
+
+@pytest.mark.parametrize(
+    ("is_sm12x", "weight_shape", "expected"),
+    [
+        (True, (2816, 2048), True),
+        # Gemma 4 26B-A4B shared-MLP down_proj
+        (True, (2816, 2112), False),
+        # DeepSeek-V3 kv_a_proj_with_mqa
+        (True, (576, 7168), False),
+        (False, (576, 7168), True),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.fp8.cutlass.current_platform")
+def test_cutlass_fp8_block_kernel_can_implement_shapes(
+    platform_mock, is_sm12x, weight_shape, expected
+):
+    platform_mock.is_device_capability_family.return_value = is_sm12x
+    config = Fp8LinearLayerConfig(
+        weight_quant_key=kFp8Static128BlockSym,
+        activation_quant_key=kFp8Dynamic128Sym,
+        weight_shape=weight_shape,
+        input_dtype=torch.bfloat16,
+        out_dtype=torch.bfloat16,
+    )
+    can_impl, _ = CutlassFp8BlockLinearKernel.can_implement(config)
     assert can_impl is expected
 
 
@@ -766,6 +799,45 @@ def test_xpu_fp8_fallback_to_w8a8(platform_mock, xpu_platform_mock, monkeypatch,
                 weight_shape=(128, 128),
             )
             assert type(kernel) is XPUFp8BlockLinearKernel
+
+
+@pytest.mark.skipif(
+    kFp8StaticTensorSym.dtype != torch.float8_e4m3fn,
+    reason="XPU FP8 linear kernels require float8_e4m3fn QuantKeys",
+)
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("act_key", "w_key", "expected"),
+    [
+        (kFp8DynamicTokenSym, kFp8StaticChannelSym, RowWiseTorchFp8LinearKernel),
+        (kFp8StaticTensorSym, kFp8StaticTensorSym, PerTensorTorchFp8LinearKernel),
+        (kFp8StaticTensorSym, kFp8StaticChannelSym, ChannelWiseTorchFp8LinearKernel),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.fp8.pytorch.current_platform")
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_xpu_fp8_torch_backend_selection(
+    platform_mock, pytorch_platform_mock, out_dtype, act_key, w_key, expected
+):
+    """XPU with --linear-backend=torch uses fused RowWiseTorchFp8LinearKernel
+    for per-token x per-channel FP8 in both bf16 and fp16."""
+    for mock_p in (platform_mock, pytorch_platform_mock):
+        mock_p._enum = PlatformEnum.XPU
+        mock_p.is_xpu.return_value = True
+        mock_p.is_rocm.return_value = False
+        mock_p.is_cpu.return_value = False
+        mock_p.is_cuda_alike.return_value = False
+
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="torch"))
+    with set_current_vllm_config(config):
+        kernel = init_fp8_linear_kernel(
+            activation_quant_key=act_key,
+            weight_quant_key=w_key,
+            input_dtype=out_dtype,
+            out_dtype=out_dtype,
+            weight_shape=(128, 128),
+        )
+    assert type(kernel) is expected
 
 
 @pytest.mark.parametrize(
