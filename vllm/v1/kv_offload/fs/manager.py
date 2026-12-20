@@ -67,7 +67,13 @@ class FSOffloadingManager(OffloadingManager):
         return RequestOffloadingContext()
 
     @override
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+        *,
+        record_sync: bool = True,
+    ) -> LookupResult:
         if key in self._index:
             self._index.move_to_end(key)
             return LookupResult.HIT
@@ -165,6 +171,7 @@ class FSOffloadingManager(OffloadingManager):
         # Pre-reset jobs never reach complete_store, so drop them here too.
         self._index.clear()
         self._storing.clear()
+        self._fs_lookup.reset()
 
     @override
     def shutdown(self) -> None:

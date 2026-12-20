@@ -57,7 +57,6 @@ from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
-from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
 
 logger = init_logger(__name__)
@@ -75,50 +74,6 @@ def can_reuse_fused_moe_kernel(parallel_config: ParallelConfig) -> bool:
     disconnected, masked, or unmasked.
     """
     return parallel_config.all2all_backend in ("nixl_ep", "mooncake_ep")
-
-
-def batch_transfer_weights(
-    model: nn.Module,
-    is_sender: bool,
-    peer_rank: int,
-    dp_group: StatelessGroupCoordinator,
-    expert_weights: Sequence[Iterable[torch.Tensor]],
-) -> None:
-    device_comm = dp_group.device_communicator
-    if device_comm is None:
-        raise ValueError("No device communicator found")
-
-    expert_weights_set = set()
-    for weight_group in expert_weights:
-        for weight in weight_group:
-            expert_weights_set.add(weight.data_ptr())
-
-    state_dict = model.state_dict()
-    all_params = []
-
-    for name, param in state_dict.items():
-        if name.endswith("expert_map") or name.find("._shared_experts") != -1:
-            continue
-        if param.data_ptr() not in expert_weights_set:
-            all_params.append(param.data)
-
-    assert len(all_params) > 0
-    p2p_ops = []
-    for param in all_params:
-        # PyNccl transfers flat memory and does not honor tensor strides.
-        transfer_param = param.contiguous()
-        op = object.__new__(P2POp)
-        op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
-        op.tensor = transfer_param
-        op.group_peer = peer_rank
-        p2p_ops.append(op)
-        if transfer_param is not param:
-            device_comm.batch_isend_irecv(p2p_ops)
-            p2p_ops.clear()
-            if not is_sender:
-                param.copy_(transfer_param)
-    if p2p_ops:
-        device_comm.batch_isend_irecv(p2p_ops)
 
 
 def broadcast_expert_mapping(
@@ -172,6 +127,73 @@ class ElasticEPScalingExecutor:
     def _can_reuse_fused_moe_kernel(self) -> bool:
         return can_reuse_fused_moe_kernel(
             self.worker.vllm_config.parallel_config,
+        )
+
+    def _transfer_non_expert_weights(
+        self,
+        model: nn.Module,
+        is_sender: bool,
+        peer_rank: int,
+        dp_group: StatelessGroupCoordinator,
+        expert_weights: Sequence[Iterable[torch.Tensor]],
+    ) -> None:
+        """Transfer model weights excluding routed experts to or from a peer.
+
+        Used by existing and joining workers during scale-up. `peer_rank`
+        is relative to `dp_group`; `is_sender` selects send or receive.
+        Routed-expert weights are redistributed separately by EPLB.
+        """
+        device_comm = dp_group.device_communicator
+        if device_comm is None:
+            raise ValueError("No device communicator found")
+
+        expert_weights_set = set()
+        for weight_group in expert_weights:
+            for weight in weight_group:
+                expert_weights_set.add(weight.data_ptr())
+
+        state_dict = model.state_dict()
+        all_params = []
+
+        for name, param in state_dict.items():
+            if name.endswith("expert_map") or name.find("._shared_experts") != -1:
+                continue
+            if param.data_ptr() not in expert_weights_set:
+                all_params.append(param.data)
+
+        assert len(all_params) > 0
+        p2p_ops = []
+        for param in all_params:
+            # PyNccl transfers flat memory and does not honor tensor strides.
+            transfer_param = param.contiguous()
+            op = object.__new__(P2POp)
+            op.op = torch.distributed.isend if is_sender else torch.distributed.irecv
+            op.tensor = transfer_param
+            op.group_peer = peer_rank
+            p2p_ops.append(op)
+            if transfer_param is not param:
+                device_comm.batch_isend_irecv(p2p_ops)
+                p2p_ops.clear()
+                if not is_sender:
+                    param.copy_(transfer_param)
+        if p2p_ops:
+            device_comm.batch_isend_irecv(p2p_ops)
+
+    def _prepare_standby_groups(
+        self,
+        reconfig_request: ReconfigureDistributedRequest,
+        use_all2all: bool,
+    ) -> None:
+        """Create inactive communication groups for the requested DP size."""
+        new_dp_size = reconfig_request.new_data_parallel_size
+        parallel_config = self.worker.vllm_config.parallel_config
+        create_standby_groups(
+            new_dp_size=new_dp_size,
+            new_world_size_across_dp=parallel_config.world_size * new_dp_size,
+            master_ip=reconfig_request.new_data_parallel_master_ip,
+            coord_store_port=reconfig_request.coord_store_port,
+            use_all2all=use_all2all,
+            enable_eplb=parallel_config.enable_eplb,
         )
 
     @contextmanager
@@ -278,17 +300,7 @@ class ElasticEPScalingExecutor:
         self.reconfig_request = reconfig_request
         new_dp_size = reconfig_request.new_data_parallel_size
         old_dp_size = get_dp_group().world_size
-        parallel_config = self.worker.vllm_config.parallel_config
-        world_size = parallel_config.world_size
-        new_world_size_across_dp = world_size * new_dp_size
-        create_standby_groups(
-            new_dp_size=new_dp_size,
-            new_world_size_across_dp=new_world_size_across_dp,
-            master_ip=reconfig_request.new_data_parallel_master_ip,
-            coord_store_port=reconfig_request.coord_store_port,
-            use_all2all=use_all2all,
-            enable_eplb=parallel_config.enable_eplb,
-        )
+        self._prepare_standby_groups(reconfig_request, use_all2all)
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
@@ -352,7 +364,7 @@ class ElasticEPScalingExecutor:
 
         model = self.worker.model_runner.get_model()
         for new_worker_rank in sorted(ranks_to_send):
-            batch_transfer_weights(
+            self._transfer_non_expert_weights(
                 model=model,
                 is_sender=True,
                 peer_rank=new_worker_rank,
@@ -693,7 +705,7 @@ class ElasticEPScalingExecutor:
             for module in model.modules()
             if is_moe_layer(module)
         ]
-        batch_transfer_weights(
+        self._transfer_non_expert_weights(
             model=model,
             is_sender=False,
             peer_rank=sender_rank,
@@ -723,6 +735,9 @@ class ElasticEPScalingExecutor:
             self.warm_and_capture()
 
     def warm_and_capture(self) -> None:
+        # Not at module level: the frontend imports this module too.
+        from vllm.v1.worker.gpu.warmup import preserve_serving_state
+
         # _ensure_workspace_size allocates a fresh tensor on grow, leaving
         # any captured CUDA graph with a stale data pointer; drop graphs
         # before re-warm so captures realign with the resized buffer.
