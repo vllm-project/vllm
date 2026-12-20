@@ -663,7 +663,8 @@ class ParallelConfig:
 
     node_data_parallel_size: int = Field(init=False)
     """The data parallel engines on this node: `data_parallel_size_local`, but
-    not overridden for dense models."""
+    not overridden for dense models. Used by the KV offload host memory check
+    on ROCm."""
 
     _api_process_count: int = Field(default=1, gt=0)
     """

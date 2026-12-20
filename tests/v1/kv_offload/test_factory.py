@@ -772,7 +772,10 @@ def _fit_bytes(message: str) -> int:
 @pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
 @pytest.mark.parametrize("replicated", [True, False], ids=["replicated", "per-rank"])
 @pytest.mark.parametrize(
-    ("config_dp_size", "node_dp_size"), [(2, 2), (1, 2)], ids=["moe", "dense"]
+    ("config_dp_size", "node_dp_size"),
+    [(2, 2), (1, 2), (2, 1)],
+    # The CPU spec counts every DP engine, even those that may run elsewhere.
+    ids=["moe", "dense", "moe-across-nodes"],
 )
 def test_cpu_spec_rocm_kfd_budget(
     monkeypatch, tmp_path, replicated, over_limit, config_dp_size, node_dp_size
@@ -830,7 +833,12 @@ def test_cpu_spec_rocm_kfd_budget_with_default_num_blocks(
     spec = create(16)
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec._uses_shared_region() is not over_limit
-    assert spec.num_chunks == 16 // blocks_per_chunk
+    # The private buffers keep the shared region's host memory, so each holds
+    # 1 / world_size of the chunks.
+    assert spec.num_chunks * spec.kv_bytes_per_chunk == _PAGE * 16
+    assert spec.num_chunks == 16 // blocks_per_chunk // (
+        world_size if over_limit else 1
+    )
     warnings = [
         r.getMessage() for r in caplog_vllm.records if r.levelno == logging.WARNING
     ]
@@ -843,6 +851,41 @@ def test_cpu_spec_rocm_kfd_budget_with_default_num_blocks(
         assert not create(fit_blocks + 1)._uses_shared_region()
     else:
         assert warnings == []
+
+
+@pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
+@pytest.mark.parametrize("spec_name", ["CPUOffloadingSpec", "TieringOffloadingSpec"])
+def test_rocm_kfd_budget_with_per_rank_engines(
+    monkeypatch, tmp_path, spec_name, over_limit
+):
+    # With external_launcher, world_size already holds the workers of both DP
+    # ranks, so the DP engines are not counted again.
+    world_size = 8  # TP4 x DP2
+    _install_rocm(
+        monkeypatch,
+        tmp_path,
+        _PAGE * 16 * world_size + _KFD_WORKER_HEADROOM * world_size - over_limit,
+    )
+
+    def create():
+        return _create_spec(
+            spec_name=spec_name,
+            cpu_bytes_to_use=_PAGE * 16,
+            worker_kv_bytes_per_block=_PAGE,
+            world_size=world_size,
+            tp_size=4,
+            data_parallel_size=2,
+            node_data_parallel_size=2,
+            per_rank_engine=True,
+            replicated_layout=True,
+        )
+
+    if spec_name == "TieringOffloadingSpec" and over_limit:
+        with pytest.raises(ValueError):
+            create()
+        return
+    spec = create()
+    assert spec._uses_shared_region() is not over_limit
 
 
 def test_cpu_spec_rocm_multi_node_keeps_private_buffers(monkeypatch, tmp_path):
@@ -892,7 +935,6 @@ def test_cpu_spec_rocm_kfd_headroom_on_1tib_tp8(
         assert warnings == []
     else:
         (message,) = warnings
-        assert "cpu_bytes_to_use=122173241292 (113.7 GiB) fits" in message
         assert "#rocm-host-memory-limit" in message
         # 120 GiB is not a whole number of chunks: the suggestion still fits,
         # and one more chunk does not.

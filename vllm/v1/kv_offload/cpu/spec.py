@@ -230,6 +230,12 @@ class CPUOffloadingSpec(OffloadingSpec):
         region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
         if self._uses_shared_region() and not self._check_shared_region_fits():
             self._shared_region_fits = False
+            if not cpu_bytes_to_use:
+                # default_num_blocks comes from a host memory budget planned for
+                # the shared region: keep its bytes, not its block count.
+                cpu_bytes_to_use = (
+                    self.num_chunks * self.kv_bytes_per_chunk * region_copies
+                )
             region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
         if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
             logger.info(
@@ -353,26 +359,28 @@ class CPUOffloadingSpec(OffloadingSpec):
         this to fail instead."""
         parallel = self.config.parallel
         reason: str | None
+        log = logger.warning
         if (
             self._runtime.capabilities.host_registration_limit
             and parallel.local_world_size < parallel.world_size
         ):
             # Each node has its own limit, so nodes could size the tier
-            # differently from the scheduler.
+            # differently from the scheduler. Nothing for the user to fix.
             reason = "workers span nodes with node-local limits"
+            log = logger.info
         else:
             # Count every DP engine as if on this node: overcounting only keeps
-            # the private buffers. Dense models run each engine with DP 1.
+            # the private buffers. Dense models run each engine with DP 1, and
+            # external_launcher already counts every DP rank in world_size.
             reason = self._shared_region_over_limit(
-                max(parallel.data_parallel_size, parallel.node_data_parallel_size)
+                1
+                if parallel.per_rank_engine
+                else max(parallel.data_parallel_size, parallel.node_data_parallel_size)
             )
         if reason is None:
             return True
         if parallel.rank == 0:
-            logger.warning(
-                "CPU KV offload: %s. Using a private buffer per worker.",
-                reason,
-            )
+            log("CPU KV offload: %s. Using a private buffer per worker.", reason)
         return False
 
     def _host_registered_bytes(self) -> int:
