@@ -743,8 +743,8 @@ Supported models:
 The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
 At that level every call is `{"name": <declared tool>, "arguments": <JSON object>}` between the `<ctrl3>` and `<ctrl4>` tokens, but argument keys and values are free: a key with a broken closing quote can still be generated, and the grammar rejects it only when the call ends. Use `--tool-strict-level parameter`, or `strict: true` on the tools, to reject it where it breaks.
 
-The raw paths (`/v1/completions` and `/inference/v1/generate`) take no tool list, so the
-caller supplies the constraint:
+The raw paths (`/v1/completions` and `/inference/v1/generate`) do not build a tool-call
+grammar, so the caller supplies it:
 
 * `/v1/chat/completions/render` (see [Renderer APIs](../serving/online_serving/renderer.md))
   takes the chat request with its tools and returns the prompt token IDs, the tool-call
