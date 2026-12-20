@@ -95,6 +95,19 @@ def test_dummy_batch_preserves_dp_agreement(physical_tokens, query_len):
     assert reused is sync
 
 
+def test_make_dummy_pads_rows_past_max_num_active_reqs():
+    """Graph rows past the cap get no tokens: the drafter sizes its inputs by
+    the active rows."""
+    buffers = InputBuffers(8, 8, torch.device("cpu"))
+    batch = InputBatch.make_dummy(8, 8, buffers, max_query_len=3, max_num_active_reqs=6)
+    assert batch.num_reqs == 6
+    assert batch.num_reqs_after_padding == 8
+    assert batch.num_tokens == batch.num_tokens_after_padding == 8
+    assert batch.seq_lens.tolist() == [1, 1, 1, 1, 2, 2, 0, 0]
+    assert batch.query_start_loc_np.tolist() == [0, 1, 2, 3, 4, 6, 8, 8, 8]
+    assert batch.query_start_loc.tolist() == [0, 1, 2, 3, 4, 6, 8, 8, 8]
+
+
 @pytest.mark.parametrize(
     "num_reqs,num_tokens",
     [

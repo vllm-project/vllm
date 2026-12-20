@@ -969,6 +969,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_blocks=self.kv_cache_config.num_blocks,
         )
 
+    def _max_num_dummy_reqs(self) -> int:
+        """Most dummy requests whose draft inputs fit in max_num_batched_tokens."""
+        if self.speculator is None:
+            return self.max_num_reqs
+        assert self.speculative_config is not None
+        draft_slots = self.speculative_config.max_num_new_slots_for_drafting
+        # Every request needs its query tokens plus its draft slots.
+        tokens_per_req = self.speculator.num_query_per_req + draft_slots
+        return min(self.max_num_reqs, self.max_num_tokens // tokens_per_req)
+
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
     def _dummy_run(
@@ -1003,9 +1013,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
-            # Every request needs its query tokens plus its draft slots.
-            tokens_per_req = self.speculator.num_query_per_req + draft_slots
-            num_reqs = min(num_reqs, self.max_num_tokens // tokens_per_req)
+            num_reqs = min(num_reqs, self._max_num_dummy_reqs())
             num_tokens = min(num_tokens, self.max_num_tokens - num_reqs * draft_slots)
         # The block tables only fit max_model_len tokens per request, but
         # max_num_batched_tokens can exceed num_reqs * max_model_len (e.g.
@@ -2113,6 +2121,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc.num_tokens,
                 self.input_buffers,
                 max_query_len=batch_desc.max_query_len,
+                # Graph rows past what the drafter fits are padding.
+                max_num_active_reqs=self._max_num_dummy_reqs(),
                 uniform_token_count=(
                     dp_sync_state.uniform_token_count
                     if dp_sync_state is not None

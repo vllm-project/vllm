@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from contextlib import nullcontext
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -54,6 +55,7 @@ def _run_dummy_batch(
         maybe_dummy_run_with_lora=lambda *args, **kwargs: nullcontext(),
         execute_model=execute_model,
     )
+    runner._max_num_dummy_reqs = partial(GPUModelRunner._max_num_dummy_reqs, runner)
 
     with pytest.raises(_StopDummyRun):
         GPUModelRunner._dummy_run(
@@ -99,3 +101,25 @@ def test_dummy_run_keeps_already_fitting_parallel_draft_batch():
 def test_dummy_run_keeps_default_speculator_batch():
     scheduler_output = _run_dummy_batch(_DefaultSpeculator())
     assert len(scheduler_output.num_scheduled_tokens) == 512
+
+
+def test_adaptive_verification_startup_fits_parallel_drafts(vllm_runner):
+    """128 seqs * (8 drafts + 1) > 1024 tokens: startup replays FULL verify
+    graphs with more rows than the drafter's inputs fit."""
+    with vllm_runner(
+        "Qwen/Qwen3.5-4B",
+        speculative_config={
+            "method": "dflash",
+            "model": "z-lab/Qwen3.5-4B-DFlash",
+            "num_speculative_tokens": 8,
+            "enable_adaptive_verification": True,
+        },
+        # vllm_runner's default capture sizes keep the verify graphs too small.
+        compilation_config={"max_decode_cudagraph_capture_requests": 128},
+        language_model_only=True,
+        max_model_len=1024,
+        max_num_batched_tokens=1024,
+        max_num_seqs=128,
+    ) as llm:
+        outputs = llm.generate_greedy(["The capital of France is"], max_tokens=8)
+    assert outputs[0][1]

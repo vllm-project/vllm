@@ -146,11 +146,15 @@ class InputBatch:
         is_padding: bool = True,
         uniform_token_count: int | None = None,
         is_prefill: bool = False,
+        max_num_active_reqs: int | None = None,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
         num_reqs_after_padding = num_reqs
         num_tokens_after_padding = num_tokens
+        if max_num_active_reqs is not None:
+            # Rows past the cap are graph padding.
+            num_reqs = min(num_reqs, max_num_active_reqs)
         if uniform_token_count is not None:
             # Keep the uniform rows; any remaining graph capacity is padding.
             num_reqs = min(num_reqs, num_tokens // uniform_token_count)

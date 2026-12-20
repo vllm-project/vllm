@@ -112,6 +112,7 @@ def test_idle_dp_dummy_batch_respects_max_model_len(
         ),
     )
     runner.gather_batch_req_state.return_value = (None, 1)
+    runner._max_num_dummy_reqs.return_value = max_num_reqs
     dummy_batches = []
 
     def stop(input_batch, *args):
