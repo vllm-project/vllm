@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Number, Value};
 
-use crate::schema::{JsonType, OptionSource, SchemaRoot};
+use crate::schema::{JsonType, ObjectSchema, OptionSource, SchemaRoot};
 use crate::tool::Tool;
 
 /// Normalized parameter schemas for all tools in one request.
@@ -73,8 +73,7 @@ enum JsonParamType<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ObjectType<'a> {
     root: SchemaRoot<'a>,
-    properties: Option<&'a Map<String, Value>>,
-    additional_properties: Option<&'a Value>,
+    object: ObjectSchema<'a>,
 }
 
 /// An array type whose item type is normalized on access.
@@ -172,14 +171,12 @@ impl ToolSchema {
         convert_with_optional_schema(self.param_type(name).as_ref(), &input)
     }
 
-    /// The normalized type of the parameter named `name`, or `None` when the
-    /// schema does not constrain it.
+    /// The normalized type of the parameter named `name`, from its declared
+    /// schema or the additional properties' schema, or `None` when the schema
+    /// does not constrain it.
     fn param_type(&self, name: &str) -> Option<JsonParamType<'_>> {
         let root = SchemaRoot::new(&self.parameters);
-        root.resolved()
-            .get("properties")
-            .and_then(|properties| properties.get(name))
-            .and_then(|schema| JsonParamType::from_schema(&root, schema))
+        JsonParamType::from_schema(&root, root.object().property(name)?)
     }
 }
 
@@ -210,12 +207,7 @@ impl<'a> JsonParamType<'a> {
                 JsonType::Null => Self::Null,
                 JsonType::Object => Self::Object(ObjectType {
                     root: *root,
-                    properties: schema
-                        .and_then(|schema| schema.get("properties"))
-                        .and_then(Value::as_object),
-                    additional_properties: schema
-                        .and_then(|schema| schema.get("additionalProperties"))
-                        .filter(|schema| schema.is_object()),
+                    object: schema.map(ObjectSchema::new).unwrap_or_default(),
                 }),
                 JsonType::Array => Self::Array(ArrayType {
                     root: *root,
@@ -241,11 +233,7 @@ impl<'a> ObjectType<'a> {
     /// The type of the field named `name`, from its declared schema or the
     /// additional properties' schema.
     fn field(&self, name: &str) -> Option<JsonParamType<'a>> {
-        let schema = self
-            .properties
-            .and_then(|properties| properties.get(name))
-            .or(self.additional_properties)?;
-        JsonParamType::from_schema(&self.root, schema)
+        JsonParamType::from_schema(&self.root, self.object.property(name)?)
     }
 }
 
@@ -490,6 +478,71 @@ mod tests {
         assert_eq!(params.convert("unknown_schema", text("42")), json!("42"));
         assert_eq!(params.convert("unknown_type", text("42")), json!("42"));
         assert_eq!(params.convert("known", text("42")), json!(42));
+    }
+
+    #[test]
+    fn undeclared_keys_take_the_additional_properties_schema() {
+        let params = ToolSchema::from_schema(json!({
+            "type": "object",
+            "properties": {
+                "label": { "type": "string" },
+                "note": {}
+            },
+            "additionalProperties": { "type": "integer" }
+        }));
+
+        assert_eq!(params.convert("count", text("2")), json!(2));
+        // Declared keys keep their own schema, even one that accepts any value.
+        assert_eq!(params.convert("label", text("2")), json!("2"));
+        assert_eq!(params.convert("note", text("2")), json!("2"));
+    }
+
+    #[test]
+    fn additional_properties_resolve_through_a_root_reference() {
+        let params = ToolSchema::from_schema(json!({
+            "$ref": "#/$defs/counts",
+            "$defs": {
+                "counts": {
+                    "type": "object",
+                    "additionalProperties": { "$ref": "#/$defs/count" }
+                },
+                "count": { "type": "integer" }
+            }
+        }));
+
+        assert_eq!(params.convert("apples", text("3")), json!(3));
+    }
+
+    #[test]
+    fn undeclared_keys_without_an_additional_properties_schema_stay_text() {
+        for schema in [
+            json!({ "type": "object", "properties": { "label": { "type": "string" } } }),
+            json!({ "type": "object" }),
+            json!({ "type": "object", "additionalProperties": true }),
+            json!({ "type": "object", "additionalProperties": false }),
+        ] {
+            let params = ToolSchema::from_schema(schema.clone());
+            assert_eq!(params.convert("count", text("2")), json!("2"), "{schema}");
+        }
+    }
+
+    #[test]
+    fn undeclared_keys_stream_verbatim_under_a_string_additional_schema() {
+        let tools = ToolSchemas::from_tools(&[
+            test_tool(
+                "strings",
+                json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+            ),
+            test_tool(
+                "counts",
+                json!({ "type": "object", "additionalProperties": { "type": "integer" } }),
+            ),
+            test_tool("open", json!({ "type": "object" })),
+        ]);
+
+        assert!(tools.is_verbatim_string("strings", "note"));
+        assert!(!tools.is_verbatim_string("counts", "note"));
+        assert!(!tools.is_verbatim_string("open", "note"));
     }
 
     #[test]
