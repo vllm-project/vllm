@@ -16,6 +16,7 @@ from vllm.config import (
     ParallelConfig,
     SchedulerConfig,
     SpeculativeConfig,
+    StructuredOutputsConfig,
     VllmConfig,
 )
 from vllm.config.model import RunnerOption
@@ -103,6 +104,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    structured_outputs_config: StructuredOutputsConfig | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -231,6 +233,8 @@ def create_scheduler(
         ),
         kv_transfer_config=kv_transfer_config,
         speculative_config=speculative_config,
+        structured_outputs_config=structured_outputs_config
+        or StructuredOutputsConfig(),
         diffusion_config=diffusion_config,
         ec_transfer_config=ec_transfer_config,
         lora_config=lora_config,

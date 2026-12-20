@@ -4,7 +4,10 @@
 import time
 from concurrent.futures import Future
 
+import pytest
+
 from tests.v1.core.utils import create_requests, create_scheduler
+from vllm.config import StructuredOutputsConfig
 from vllm.outputs import RequestError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.engine import FinishReason
@@ -14,8 +17,11 @@ from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 from vllm.v1.structured_output.request import StructuredOutputRequest
 
 
-def test_pending_compilation_is_cancelled_at_deadline():
+@pytest.mark.parametrize("running", [False, True])
+def test_expired_compilation_keeps_timeout(running: bool):
     future: Future[StructuredOutputGrammar] = Future()
+    if running:
+        future.set_running_or_notify_cancel()
     request = StructuredOutputRequest(
         params=StructuredOutputsParams(regex="[a-z]+"),
         compilation_submit_time=10,
@@ -24,18 +30,20 @@ def test_pending_compilation_is_cancelled_at_deadline():
 
     assert request.grammar is None
     assert request.cancel_grammar_if_expired(1, now=12)
-    assert future.cancelled()
+    if running:
+        future.set_exception(ValueError("late failure"))
+    else:
+        assert future.cancelled()
+    assert request.is_grammar_ready
+    assert isinstance(request.grammar, TimeoutError)
 
 
-def test_disabled_deadline_keeps_pending_compilation():
-    future: Future[StructuredOutputGrammar] = Future()
-    request = StructuredOutputRequest(
-        params=StructuredOutputsParams(regex="[a-z]+"),
-        compilation_submit_time=10,
-    )
-    request.grammar = future
+def test_scheduler_keeps_pending_compilation_by_default():
+    scheduler = create_scheduler(skip_tokenizer_init=True)
+    request, future = _expired_request(60)
+    scheduler.add_request(request)
 
-    assert not request.cancel_grammar_if_expired(0, now=12)
+    assert not scheduler.schedule().num_scheduled_tokens
     assert not future.done()
 
 
@@ -71,8 +79,11 @@ def _expired_request(timeout: int) -> tuple[Request, Future[StructuredOutputGram
 
 
 def test_scheduler_reports_timeout_even_if_it_schedules_again_before_output():
-    scheduler = create_scheduler(skip_tokenizer_init=True)
-    timeout = scheduler.vllm_config.structured_outputs_config.compilation_timeout
+    timeout = 1
+    scheduler = create_scheduler(
+        skip_tokenizer_init=True,
+        structured_outputs_config=StructuredOutputsConfig(compilation_timeout=timeout),
+    )
     request, future = _expired_request(timeout)
     scheduler.add_request(request)
 
@@ -99,7 +110,12 @@ def test_scheduler_reports_timeout_even_if_it_schedules_again_before_output():
 
 
 def test_scheduler_expires_grammar_while_all_slots_are_active():
-    scheduler = create_scheduler(max_num_seqs=1, skip_tokenizer_init=True)
+    timeout = 1
+    scheduler = create_scheduler(
+        max_num_seqs=1,
+        skip_tokenizer_init=True,
+        structured_outputs_config=StructuredOutputsConfig(compilation_timeout=timeout),
+    )
     healthy_request = create_requests(num_requests=1, ignore_eos=True)[0]
     scheduler.add_request(healthy_request)
     healthy_output = ModelRunnerOutput(
@@ -107,7 +123,6 @@ def test_scheduler_expires_grammar_while_all_slots_are_active():
     )
     scheduler.update_from_output(scheduler.schedule(), healthy_output)
 
-    timeout = scheduler.vllm_config.structured_outputs_config.compilation_timeout
     request, future = _expired_request(timeout)
     scheduler.add_request(request)
     scheduler_output = scheduler.schedule()

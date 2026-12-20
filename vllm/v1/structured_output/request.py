@@ -66,7 +66,10 @@ class StructuredOutputRequest:
             or future.done()
         ):
             return False
-        return future.cancel() or not future.done()
+        if not future.cancel() and future.done():
+            return False
+        self._grammar = TimeoutError(f"Grammar compilation timed out after {timeout}s.")
+        return True
 
     @property
     def is_grammar_ready(self) -> bool:
