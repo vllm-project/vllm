@@ -10,8 +10,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.snapshot_eviction import SnapshotLRU
-from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
+from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, SnapshotLRU
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:

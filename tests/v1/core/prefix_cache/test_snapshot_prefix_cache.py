@@ -46,9 +46,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SparseSlidingWindowManager,
 )
 from vllm.v1.core.snapshot import Snapshot
-from vllm.v1.core.snapshot_eviction import SnapshotLRU
 from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
-from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
+from vllm.v1.core.snapshot_prefix_cache import SnapshotCache, SnapshotLRU
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -500,18 +499,14 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     check_cache(cache, quiescent=True)
 
 
-@pytest.mark.parametrize("decode_first", [False, True])
-def test_decode_eviction_order(decode_first: bool):
+def test_decode_eviction_order():
     scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
     cache = _cache(scheduler)
-    cache.eviction = SnapshotLRU(decode_first=decode_first)
     prompt = list(range(40))
     _run(scheduler, _request(prompt, max_tokens=30))
     labels = {n: str(n.position) for n in cache.nodes.values() if n.state is not None}
     assert sorted(labels.values()) == ["32", "64"]
-    assert _eviction_order(scheduler, labels) == (
-        ["64", "32"] if decode_first else ["32", "64"]
-    )
+    assert _eviction_order(scheduler, labels) == ["32", "64"]
 
 
 @pytest.mark.parametrize("layout", ["mamba", "full", "swa"])
