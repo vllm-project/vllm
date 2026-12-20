@@ -43,7 +43,7 @@ EXTRA_ENGINE_KWARGS: dict = (
 # FIXME(zhuohan): The test can not pass if we:
 #   1. Increase max_tokens to 256.
 #   2. Increase beam_width to 8.
-#   3. Use the model "vllm-project/llama-7b".
+#   3. Use the model "vllm/llama-7b".
 MAX_TOKENS = [64]
 BEAM_WIDTHS = [4]
 MM_BEAM_WIDTHS = [2]
@@ -340,7 +340,9 @@ def test_beam_search_passes_multimodal_data(
             audios=audios,
         )
 
-    with vllm_runner(model, dtype=dtype, **EXTRA_ENGINE_KWARGS) as vllm_model:
+    with vllm_runner(
+        model, dtype=dtype, max_model_len=2048, **EXTRA_ENGINE_KWARGS
+    ) as vllm_model:
         vllm_outputs = vllm_model.generate_beam_search(
             prompts,
             beam_width=beam_width,
@@ -469,7 +471,9 @@ def test_beam_search_bounds_finished_histories(monkeypatch, later_wins):
         return production_step(**kwargs)
 
     monkeypatch.setattr(llm, "_beam_search_step", checked_step)
-    prompts = [{"type": "token", "prompt_token_ids": [token]} for token in (3, 4)]
+    prompts: list[TokensInput] = [
+        {"type": "token", "prompt_token_ids": [token]} for token in (3, 4)
+    ]
     results = llm.beam_search(prompts, BeamSearchParams(beam_width=2, max_tokens=5))
     for prompt, result in zip(prompts, results):
         winner = prompt["prompt_token_ids"] + ([9] if later_wins else [])

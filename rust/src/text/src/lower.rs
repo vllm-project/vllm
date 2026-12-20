@@ -19,7 +19,7 @@ use vllm_engine_core_client::protocol::sampling::{
 use vllm_engine_core_client::protocol::structured_outputs::{
     EngineCoreStructuredOutputsParams, StructuredOutputBackend,
 };
-use vllm_llm::GenerateRequest;
+use vllm_llm::{GenerateRequest, StopStrings};
 use vllm_tokenizer::Tokenizer;
 
 use crate::backend::{DefaultMaxTokens, SamplingHints, SamplingLimits};
@@ -109,6 +109,15 @@ pub fn lower_text_request(
         lora_request: request.lora_request.clone(),
         arrival_time: request.arrival_time,
         trace_headers: None,
+        stop_strings: request
+            .decode_options
+            .stop_strings
+            .clone()
+            .filter(|strings| !strings.is_empty())
+            .map(|strings| StopStrings {
+                strings,
+                skip_special_tokens: request.decode_options.skip_special_tokens,
+            }),
     };
 
     Ok(PreparedTextRequest {
@@ -454,7 +463,6 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::num::NonZeroU32;
 
-    use serial_test::file_serial;
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
     use vllm_engine_core_client::protocol::multimodal::{
@@ -955,6 +963,7 @@ mod tests {
                 is_embed: None,
             },
             mm_hash: Some("hash-1".to_string()),
+            is_metadata_only: false,
         }];
         let mut request = sample_request();
         request.mm_features = Some(features.clone());
@@ -993,6 +1002,7 @@ mod tests {
                         is_embed: None,
                     },
                     mm_hash: Some("hash-1".to_string()),
+                    is_metadata_only: false,
                 }]);
             }
             lower_text_request(
@@ -1038,7 +1048,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[file_serial(hf_qwen3)]
     async fn lower_text_request_uses_real_qwen_generation_defaults() {
         let model_id = "Qwen/Qwen3-0.6B";
         let files =
@@ -1461,10 +1470,12 @@ mod tests {
     }
 
     #[test]
-    fn lower_sampling_params_rejects_out_of_vocab_allowed_token_ids() {
+    fn lower_sampling_params_bounds_allowed_token_ids_by_model_vocab() {
+        // Tokenizer larger than the model (input-only placeholder tokens): IDs
+        // past the model vocabulary are rejected.
         let error = lower_sampling_params_with_limits(
             SamplingParams {
-                allowed_token_ids: Some(vec![1999, 2000]),
+                allowed_token_ids: Some(vec![999, 1000, 1999]),
                 ..Default::default()
             },
             sample_sampling_limits(),
@@ -1476,9 +1487,25 @@ mod tests {
             Error::TokenIds(TokenIdsError::OutOfVocab {
                 parameter: "allowed_token_ids",
                 token_ids,
-                vocab_size: 2000,
-            }) if token_ids == vec![2000]
+                vocab_size: 1000,
+            }) if token_ids == vec![1000, 1999]
         ));
+
+        // Model larger than the tokenizer (padded embedding rows, e.g. Qwen3):
+        // IDs within the model vocabulary are accepted.
+        let params = lower_sampling_params_with_limits(
+            SamplingParams {
+                allowed_token_ids: Some(vec![1500, 1999]),
+                ..Default::default()
+            },
+            SamplingLimits {
+                model_vocab_size: 2000,
+                tokenizer_vocab_size: 1000,
+                ..sample_sampling_limits()
+            },
+        )
+        .unwrap();
+        assert_eq!(params.allowed_token_ids, Some(vec![1500, 1999]));
     }
 
     #[test]

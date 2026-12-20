@@ -15,6 +15,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.mm_serde import (
     encode_mm_kwargs_item,
 )
 from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
+    MMTensorReference,
     MultiModalFeatures,
     PlaceholderRangeInfo,
 )
@@ -47,6 +48,7 @@ def _encode_metadata_items(
     items: Sequence[MultiModalKwargsItem | None],
     *,
     declared: Collection[str],
+    include_empty: bool,
 ) -> list[str | None]:
     """Serialize placeholder-metadata and `keep_on_cpu` fields per item."""
     metadata_items: list[str | None] = []
@@ -63,7 +65,9 @@ def _encode_metadata_items(
             }
         )
         metadata_items.append(
-            encode_mm_kwargs_item(metadata_item) if metadata_item else None
+            encode_mm_kwargs_item(metadata_item)
+            if metadata_item or include_empty
+            else None
         )
     return metadata_items
 
@@ -72,6 +76,7 @@ def _encode_mm_metadata(
     raw_mm_kwargs: MultiModalKwargsOptionalItems,
     *,
     metadata_fields_for: Callable[[str], Collection[str]] | None = None,
+    include_empty: bool = False,
 ) -> dict[str, list[str | None]] | None:
     """Serialize metadata-only subsets, or `None` if a modality has none."""
     metadata_by_modality: dict[str, list[str | None]] = {}
@@ -82,7 +87,11 @@ def _encode_mm_metadata(
             if metadata_fields_for is not None
             else set()
         )
-        metadata_items = _encode_metadata_items(items, declared=declared)
+        metadata_items = _encode_metadata_items(
+            items, declared=declared, include_empty=include_empty
+        )
+        if include_empty and any(item is None for item in metadata_items):
+            return None
         if not any(item is not None for item in metadata_items):
             return None
         metadata_by_modality[modality] = metadata_items
@@ -92,27 +101,64 @@ def _encode_mm_metadata(
 
 def mm_kwargs_from_features(
     features: MultiModalFeatures,
+    *,
+    reference_loader: (
+        Callable[[str, MMTensorReference], MultiModalKwargsItem] | None
+    ) = None,
 ) -> dict[str, list[MultiModalKwargsItem | None]]:
-    """Deserialize `features` into per-modality kwargs for `mm_input`."""
+    """Deserialize `features` into per-modality kwargs for `mm_input`.
+
+    `reference_loader(modality, reference)` loads each `kwargs_refs` item.
+    """
     mm_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {}
     kwargs_data = features.kwargs_data or {}
+    kwargs_refs = features.kwargs_refs or {}
     mm_metadata = features.mm_metadata or {}
     for modality, hashes in features.mm_hashes.items():
         n = len(hashes)
-        kwargs_items = [
-            decode_mm_kwargs_item(item) if item is not None else None
-            for item in kwargs_data.get(modality, [None] * n)
-        ]
+        kwargs_items: list[MultiModalKwargsItem | None] = []
+        for item, ref in zip(
+            kwargs_data.get(modality, [None] * n),
+            kwargs_refs.get(modality, [None] * n),
+            strict=True,
+        ):
+            if item is not None:
+                kwargs_items.append(decode_mm_kwargs_item(item))
+            elif ref is not None:
+                if reference_loader is None:
+                    raise ValueError("kwargs_refs require a reference loader")
+                kwargs_items.append(reference_loader(modality, ref))
+            else:
+                kwargs_items.append(None)
         metadata_items = [
             decode_mm_kwargs_item(item) if item is not None else None
             for item in mm_metadata.get(modality, [None] * n)
         ]
+        # A referenced item was validated against the model as loaded, so
+        # metadata may only repeat its fields, and the loaded item is kept
+        # as is (element equality doesn't compare field settings).
+        refs = kwargs_refs.get(modality, [None] * n)
+        for i, (ref, kwargs_item, metadata_item) in enumerate(
+            zip(refs, kwargs_items, metadata_items)
+        ):
+            if ref is None or kwargs_item is None or metadata_item is None:
+                continue
+            for key, elem in metadata_item.items():
+                if kwargs_item.get(key) != elem:
+                    raise ValueError(
+                        f"mm_metadata field {key!r} of {modality} item {i} "
+                        "doesn't match its kwargs_refs object"
+                    )
         mm_kwargs[modality] = [
-            merge_mm_kwargs_items(kwargs_item, metadata_item)
-            for kwargs_item, metadata_item in zip(
-                kwargs_items, metadata_items, strict=True
+            kwargs_item
+            if ref is not None
+            else merge_mm_kwargs_items(kwargs_item, metadata_item)
+            for ref, kwargs_item, metadata_item in zip(
+                refs, kwargs_items, metadata_items, strict=True
             )
         ]
+        if any(item is not None and "self" in item for item in mm_kwargs[modality]):
+            raise ValueError("Multimodal features must not contain reserved key 'self'")
     return mm_kwargs
 
 
@@ -174,6 +220,7 @@ def extract_mm_features(
     *,
     metadata_fields_for: Callable[[str], Collection[str]] | None = None,
     mm_payload: MMPayload = "tensors",
+    include_empty_metadata: bool = False,
 ) -> MultiModalFeatures | None:
     """Extract multimodal features from a rendered engine prompt.
 
@@ -181,8 +228,9 @@ def extract_mm_features(
     intersection of processed kwargs that prefill needs after EC transfer:
     fields declared as embedding metadata, plus fields marked
     `keep_on_cpu` (for example M-RoPE grid dims). It is `None` if any
-    modality has no such fields. `mm_payload="metadata"` omits `kwargs_data`
-    and `mm_payload="none"` omits both.
+    modality has no such fields, unless `include_empty_metadata` represents
+    those items as empty maps for an EC handoff. `mm_payload="metadata"`
+    omits `kwargs_data` and `mm_payload="none"` omits both.
     """
     if engine_input.get("type") != "multimodal":
         return None
@@ -199,6 +247,7 @@ def extract_mm_features(
         mm_metadata = _encode_mm_metadata(
             raw_mm_kwargs,
             metadata_fields_for=metadata_fields_for,
+            include_empty=include_empty_metadata,
         )
         if mm_payload == "metadata" and mm_metadata is None:
             raise ValueError(
