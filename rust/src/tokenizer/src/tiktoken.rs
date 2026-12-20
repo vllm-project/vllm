@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
@@ -617,16 +618,16 @@ impl Tokenizer for TiktokenTokenizer {
         })
     }
 
-    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+    fn token_bytes(&self, token_id: u32) -> Option<Cow<'_, [u8]>> {
         match &self.backend {
-            Backend::Fastokens(backend) => backend.token_bytes(token_id).map(<[u8]>::to_vec),
-            Backend::Riptoken(backend) => backend.inner.decode_single_token_bytes(token_id).ok(),
-            // Same bound as `TiktokenRsBackend::decode`, which would panic past it.
-            Backend::TiktokenRs(backend) => {
-                (token_id < self.metadata.vocab_upper_bound).then(|| {
-                    backend.inner._decode_native_and_split(vec![token_id]).flatten().collect()
-                })
+            Backend::Fastokens(backend) => backend.token_bytes(token_id).map(Cow::Borrowed),
+            Backend::Riptoken(backend) => {
+                backend.inner.decode_single_token_bytes(token_id).ok().map(Cow::Owned)
             }
+            // Same bound as `TiktokenRsBackend::decode`, which would panic past it.
+            Backend::TiktokenRs(backend) => (token_id < self.metadata.vocab_upper_bound)
+                .then(|| backend.inner._decode_native_and_split(vec![token_id]).flatten().collect())
+                .map(Cow::Owned),
         }
     }
 
@@ -831,7 +832,10 @@ mod tests {
         let (backends, _dir) = tiktoken_backends();
         for backend in backends {
             let ids = backend.encode("你!", false).unwrap();
-            let bytes = ids.iter().map(|&id| backend.token_bytes(id).unwrap()).collect::<Vec<_>>();
+            let bytes = ids
+                .iter()
+                .map(|&id| backend.token_bytes(id).unwrap().into_owned())
+                .collect::<Vec<_>>();
             assert_eq!(bytes, [[0xe4], [0xbd], [0xa0], [b'!']]);
             for (&id, bytes) in ids.iter().zip(&bytes) {
                 assert_eq!(
@@ -839,7 +843,10 @@ mod tests {
                     String::from_utf8_lossy(bytes)
                 );
             }
-            assert_eq!(backend.token_bytes(300).unwrap(), b"<|reserved_token_300|>");
+            assert_eq!(
+                backend.token_bytes(300).as_deref(),
+                Some(b"<|reserved_token_300|>".as_slice())
+            );
             assert_eq!(
                 backend.decode(&[300], false).unwrap(),
                 "<|reserved_token_300|>"

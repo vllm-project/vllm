@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
+
 use super::attribution::AttributedTextBuffer;
 use super::{DecodedText, IncrementalDecoder};
 use crate::{Result, Tokenizer};
@@ -50,7 +52,7 @@ impl<'a, T: Tokenizer + ?Sized> ByteDecodeStream<'a, T> {
     }
 
     /// The bytes `token_id` adds to decoded text, or `None` when it adds none.
-    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+    fn token_bytes(&self, token_id: u32) -> Option<Cow<'a, [u8]>> {
         if self.skip_special_tokens && self.tokenizer.is_special_id(token_id) {
             return None;
         }
@@ -66,13 +68,31 @@ impl<'a, T: Tokenizer + ?Sized> ByteDecodeStream<'a, T> {
                 break;
             }
             if let Some(bytes) = self.token_bytes(token_id) {
-                tail.splice(0..0, bytes);
+                tail.splice(0..0, bytes.iter().copied());
             }
+        }
+        if std::str::from_utf8(&tail).is_ok() {
+            return;
         }
         // An incomplete last character starts within the last three bytes, so
         // a window of at least three bytes finds it.
         tail.drain(..decode_complete(&tail, None).complete_len);
         self.bytes = tail;
+    }
+
+    /// Decode `token_bytes` after any pending bytes without mutating them.
+    fn preview_bytes(&mut self, token_bytes: &[u8]) -> String {
+        if self.bytes.is_empty() {
+            return match std::str::from_utf8(token_bytes) {
+                Ok(text) => text.to_owned(),
+                Err(_) => decode_complete(token_bytes, None).text,
+            };
+        }
+        let pending_len = self.bytes.len();
+        self.bytes.extend_from_slice(token_bytes);
+        let text = decode_complete(&self.bytes, None).text;
+        self.bytes.truncate(pending_len);
+        text
     }
 }
 
@@ -130,9 +150,17 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
             self.decoded.record_zero_width_token(token_id);
             return Ok(0);
         };
+        self.prompt_tail_only = false;
+        if self.bytes.is_empty()
+            && let Ok(text) = std::str::from_utf8(&token_bytes)
+        {
+            self.decoded.record_pending_token(token_id);
+            self.decoded.append_visible_text(text);
+            return Ok(text.len());
+        }
+
         let token_start = self.bytes.len();
         self.bytes.extend_from_slice(&token_bytes);
-        self.prompt_tail_only = false;
 
         let Decoded {
             text,
@@ -163,13 +191,44 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for ByteDecodeStream<'_, T> {
 
     fn preview_token(&mut self, token_id: u32) -> Result<String> {
         if self.skip_special_tokens && self.tokenizer.is_special_id(token_id) {
-            return self.tokenizer.decode(&[token_id], false);
+            return match self.tokenizer.token_bytes(token_id) {
+                Some(Cow::Borrowed(bytes)) => Ok(String::from_utf8_lossy(bytes).into_owned()),
+                Some(Cow::Owned(bytes)) => Ok(String::from_utf8(bytes)
+                    .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())),
+                None => self.tokenizer.decode(&[token_id], false),
+            };
         }
         let Some(token_bytes) = self.token_bytes(token_id) else {
             return Ok(String::new());
         };
         // The text pushing it would release, decoded after the pending bytes.
-        Ok(decode_complete(&[&self.bytes[..], &token_bytes].concat(), None).text)
+        if self.bytes.is_empty()
+            && let Cow::Owned(bytes) = token_bytes
+        {
+            return Ok(String::from_utf8(bytes)
+                .unwrap_or_else(|err| decode_complete(err.as_bytes(), None).text));
+        }
+        Ok(self.preview_bytes(&token_bytes))
+    }
+
+    fn preview_token_with_bytes(&mut self, token_id: u32) -> Result<(String, Vec<u8>)> {
+        let raw = self.tokenizer.token_bytes(token_id);
+        if self.skip_special_tokens && self.tokenizer.is_special_id(token_id) {
+            let token = match raw.as_deref() {
+                Some(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                None => self.tokenizer.decode(&[token_id], false)?,
+            };
+            let bytes = raw.map_or_else(|| token.as_bytes().to_vec(), Cow::into_owned);
+            return Ok((token, bytes));
+        }
+        let Some(raw) = raw else {
+            return Ok((String::new(), Vec::new()));
+        };
+        if raw.is_empty() {
+            return Ok((String::new(), raw.into_owned()));
+        }
+        let token = self.preview_bytes(&raw);
+        Ok((token, raw.into_owned()))
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
@@ -206,6 +265,9 @@ mod tests {
 
     const SPECIAL: u32 = 7;
     const UNKNOWN: u32 = 8;
+    const UTF8_MULTI: u32 = 9;
+    const EMOJI_TAIL: u32 = 10;
+    const EMPTY: u32 = 11;
 
     /// Byte pieces like byte-level BPE tokens, where one token can finish a
     /// character and start the next: ធ is E1 9E 92.
@@ -219,12 +281,19 @@ mod tests {
             5 => b"\x80",
             6 => b"\xf0\x9f",
             SPECIAL => b"<s>",
+            UTF8_MULTI => "你好🚀".as_bytes(),
+            EMOJI_TAIL => b"\x9a\x80",
+            EMPTY => b"",
             _ => return None,
         })
     }
 
     #[derive(Debug)]
-    struct BytePieceBackend;
+    struct BytePieceBackend {
+        borrowed: bool,
+    }
+
+    const BORROWED: BytePieceBackend = BytePieceBackend { borrowed: true };
 
     impl Tokenizer for BytePieceBackend {
         fn encode_with(&self, _: &str, _: bool, _: AddedTokens) -> Result<Vec<u32>> {
@@ -242,8 +311,14 @@ mod tests {
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
 
-        fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
-            piece(token_id).map(<[u8]>::to_vec)
+        fn token_bytes(&self, token_id: u32) -> Option<Cow<'_, [u8]>> {
+            piece(token_id).map(|bytes| {
+                if self.borrowed {
+                    Cow::Borrowed(bytes)
+                } else {
+                    Cow::Owned(bytes.to_vec())
+                }
+            })
         }
 
         fn token_to_id(&self, _: &str) -> Option<u32> {
@@ -266,7 +341,7 @@ mod tests {
         token_ids: &[u32],
         skip_special_tokens: bool,
     ) -> (Vec<usize>, String, Vec<TokenAnchor>) {
-        let mut decoder = ByteDecodeStream::new(&BytePieceBackend, prompt, skip_special_tokens, 0);
+        let mut decoder = ByteDecodeStream::new(&BORROWED, prompt, skip_special_tokens, 0);
         let new_bytes = token_ids.iter().map(|&id| decoder.push_token(id).unwrap()).collect();
         let (_, full) = decoder.flush(None).unwrap();
         let anchors = full.attributions.iter().map(|attribution| attribution.anchor).collect();
@@ -404,11 +479,18 @@ mod tests {
             for prompt in alphabet.clone() {
                 for token_ids in &sequences {
                     let mut decoder =
-                        ByteDecodeStream::new(&BytePieceBackend, &[prompt], skip_special_tokens, 0);
+                        ByteDecodeStream::new(&BORROWED, &[prompt], skip_special_tokens, 0);
                     let mut chunks = String::new();
                     for (i, &token_id) in token_ids.iter().enumerate() {
                         // A preview is the text pushing the token releases.
                         let preview = decoder.preview_token(token_id).unwrap();
+                        let (preview_text, preview_bytes) =
+                            decoder.preview_token_with_bytes(token_id).unwrap();
+                        assert_eq!(preview_text, preview);
+                        assert_eq!(
+                            preview_bytes,
+                            piece(token_id).map(<[u8]>::to_vec).unwrap_or_default()
+                        );
                         let before = decoder.output().len();
                         decoder.push_token(token_id).unwrap();
                         if !(skip_special_tokens && token_id == SPECIAL) {
@@ -432,6 +514,60 @@ mod tests {
                     assert_eq!(chunks, full.text);
                     assert_eq!(full.attributions.len(), token_ids.len());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_path_utf8_and_special_transitions_preserve_anchors_and_previews() {
+        let tokens = [4, UTF8_MULTI, EMPTY, 6, EMOJI_TAIL, 5, SPECIAL, UNKNOWN, 4];
+        for borrowed in [true, false] {
+            let backend = BytePieceBackend { borrowed };
+            for (skip_special, expected_text, expected_anchors) in [
+                (
+                    true,
+                    "!你好🚀🚀\u{FFFD}!",
+                    vec![
+                        TokenAnchor::Visible { byte_offset: 0 },
+                        TokenAnchor::Visible { byte_offset: 1 },
+                        TokenAnchor::ZeroWidth { byte_offset: 11 },
+                        TokenAnchor::Visible { byte_offset: 11 },
+                        TokenAnchor::Visible { byte_offset: 11 },
+                        TokenAnchor::Visible { byte_offset: 15 },
+                        TokenAnchor::ZeroWidth { byte_offset: 18 },
+                        TokenAnchor::ZeroWidth { byte_offset: 18 },
+                        TokenAnchor::Visible { byte_offset: 18 },
+                    ],
+                ),
+                (
+                    false,
+                    "!你好🚀🚀\u{FFFD}<s>!",
+                    vec![
+                        TokenAnchor::Visible { byte_offset: 0 },
+                        TokenAnchor::Visible { byte_offset: 1 },
+                        TokenAnchor::ZeroWidth { byte_offset: 11 },
+                        TokenAnchor::Visible { byte_offset: 11 },
+                        TokenAnchor::Visible { byte_offset: 11 },
+                        TokenAnchor::Visible { byte_offset: 15 },
+                        TokenAnchor::Visible { byte_offset: 18 },
+                        TokenAnchor::ZeroWidth { byte_offset: 21 },
+                        TokenAnchor::Visible { byte_offset: 21 },
+                    ],
+                ),
+            ] {
+                let mut stream = ByteDecodeStream::new(&backend, &[4], skip_special, 0);
+                for &id in &tokens {
+                    let preview = stream.preview_token(id).unwrap();
+                    let (text, bytes) = stream.preview_token_with_bytes(id).unwrap();
+                    assert_eq!(text, preview);
+                    assert_eq!(bytes, piece(id).map(<[u8]>::to_vec).unwrap_or_default());
+                    stream.push_token(id).unwrap();
+                }
+                let (_, full) = stream.flush(None).unwrap();
+                assert_eq!(full.text, expected_text);
+                let anchors: Vec<TokenAnchor> =
+                    full.attributions.iter().map(|a| a.anchor).collect();
+                assert_eq!(anchors, expected_anchors);
             }
         }
     }

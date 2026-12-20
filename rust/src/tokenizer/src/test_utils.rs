@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::{
@@ -278,10 +279,21 @@ impl Tokenizer for TestTokenizer {
         Ok(output)
     }
 
-    fn token_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+    fn token_bytes(&self, token_id: u32) -> Option<Cow<'_, [u8]>> {
+        static BYTES: [u8; 256] = {
+            let mut bytes = [0; 256];
+            let mut i = 0;
+            while i < 256 {
+                bytes[i] = i as u8;
+                i += 1;
+            }
+            bytes
+        };
         match self.id_to_token.get(&token_id) {
-            Some(token) => Some(token.text.clone().into_bytes()),
-            None => u8::try_from(token_id).ok().map(|byte| vec![byte]),
+            Some(token) => Some(Cow::Borrowed(token.text.as_bytes())),
+            None => u8::try_from(token_id)
+                .ok()
+                .map(|byte| Cow::Borrowed(std::slice::from_ref(&BYTES[usize::from(byte)]))),
         }
     }
 

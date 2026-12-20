@@ -29,6 +29,15 @@ pub trait IncrementalDecoder: Send {
     /// output.
     fn preview_token(&mut self, token_id: u32) -> Result<String>;
 
+    /// Return both the previewed text from [`Self::preview_token`] and the raw
+    /// bytes this token contributes to decoded text, or the UTF-8 bytes of the
+    /// previewed text when the backend has no per-token raw bytes.
+    fn preview_token_with_bytes(&mut self, token_id: u32) -> Result<(String, Vec<u8>)> {
+        let token = self.preview_token(token_id)?;
+        let bytes = token.as_bytes().to_vec();
+        Ok((token, bytes))
+    }
+
     /// Consume any text which is currently ready.
     fn next_chunk(&mut self) -> Option<DecodedText>;
 

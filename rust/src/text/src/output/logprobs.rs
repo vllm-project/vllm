@@ -89,10 +89,9 @@ pub struct DecodedPromptLogprobs {
 /// keep their spelling. Without a tokenizer the request outputs no text, so the
 /// token strings stay empty.
 ///
-/// Each candidate's bytes are its own raw bytes from `tokenizer`, whatever the
-/// history, or the UTF-8 of its string where the backend has none.
-pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
-    tokenizer: Option<&T>,
+/// Each candidate's bytes are its own raw bytes from the tokenizer, whatever
+/// the history, or the UTF-8 of its string where the backend has none.
+pub(super) fn decode_position_logprobs(
     decoder: &mut dyn IncrementalDecoder,
     position: &PositionLogprobs,
 ) -> Result<DecodedPositionLogprobs, Error> {
@@ -101,10 +100,7 @@ pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
             .entries
             .iter()
             .map(|entry| {
-                let token = decoder.preview_token(entry.token_id)?;
-                let bytes = tokenizer
-                    .and_then(|tokenizer| tokenizer.token_bytes(entry.token_id))
-                    .unwrap_or_else(|| token.clone().into_bytes());
+                let (token, bytes) = decoder.preview_token_with_bytes(entry.token_id)?;
                 Ok::<_, Error>(DecodedTokenLogprob {
                     token_id: entry.token_id,
                     token,
@@ -153,7 +149,7 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
         .iter()
         .zip(&prompt_token_ids[scored_from..])
         .map(|(position, &token_id)| {
-            let decoded = decode_position_logprobs(tokenizer, &mut *decoder, position)?;
+            let decoded = decode_position_logprobs(&mut *decoder, position)?;
             decoder.push_token(token_id)?;
             Ok::<_, Error>(decoded)
         })
@@ -196,7 +192,7 @@ mod tests {
         };
 
         assert_eq!(
-            decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap(),
+            decode_position_logprobs(&mut *decoder, &position).unwrap(),
             DecodedPositionLogprobs {
                 entries: vec![
                     DecodedTokenLogprob::from_text(b'a' as u32, "a", -0.1, 3),
@@ -228,7 +224,7 @@ mod tests {
                 Some(tokenizer) => tokenizer.create_decode_stream(&[0xe4], false, 0),
                 None => Box::new(TokenOnlyDecoder),
             };
-            let decoded = decode_position_logprobs(tokenizer, &mut *decoder, &position).unwrap();
+            let decoded = decode_position_logprobs(&mut *decoder, &position).unwrap();
             decoded
                 .entries
                 .iter()
@@ -324,8 +320,7 @@ mod tests {
             assert_eq!(tokenizer.decode(&[3], false).unwrap(), "");
 
             let mut decoder = tokenizer.create_decode_stream(&[1], false, 0);
-            let sample =
-                decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap();
+            let sample = decode_position_logprobs(&mut *decoder, &position).unwrap();
             let prompt = decode_prompt_logprobs(
                 Some(&tokenizer),
                 &[1, 1],
@@ -423,6 +418,117 @@ mod tests {
                     entries: vec![DecodedTokenLogprob::from_text(b'x' as u32, "x", -0.4, 1)],
                 }],
             }
+        );
+    }
+
+    #[test]
+    fn decode_position_logprobs_byte_level_stream_handles_ascii_split_utf8_and_specials() {
+        // GPT-2 ByteLevel maps bytes 0x61 ('a'), 0xC3 ('Ã'), and 0xA9 ('©')
+        // directly to U+0061, U+00C3, and U+00A9.
+        let config = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [{
+                "id": 3,
+                "content": "<|eos|>",
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }],
+            "normalizer": null,
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "post_processor": null,
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "trim_offsets": true,
+                "use_regex": true
+            },
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "ignore_merges": false,
+                "vocab": {
+                    "a": 0,
+                    "\u{00c3}": 1,
+                    "\u{00a9}": 2,
+                    "<|eos|>": 3
+                },
+                "merges": []
+            }
+        });
+        let dir = tempdir().expect("create temp dir");
+        let path = dir.path().join("tokenizer.json");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        let tokenizer = HuggingFaceTokenizer::new_fastokens(&path).unwrap();
+
+        // é = C3 A9 (ids 1, 2); ASCII 'a' = 0; special = 3; unknown = 9999.
+        let position = PositionLogprobs {
+            entries: [1, 2, 0, 3, 9999]
+                .into_iter()
+                .enumerate()
+                .map(|(i, token_id)| TokenLogprob {
+                    token_id,
+                    logprob: -0.1 * (i as f32 + 1.0),
+                    rank: i as u32 + 1,
+                })
+                .collect(),
+        };
+        let preview = |prompt: &[u32], skip_special: bool| {
+            let mut decoder = tokenizer.create_decode_stream(prompt, skip_special, 0);
+            decode_position_logprobs(&mut *decoder, &position)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|e| (e.token, e.bytes))
+                .collect::<Vec<_>>()
+        };
+
+        for skip_special in [false, true] {
+            assert_eq!(
+                preview(&[], skip_special),
+                vec![
+                    (String::new(), vec![0xc3]),
+                    ("\u{FFFD}".to_string(), vec![0xa9]),
+                    ("a".to_string(), b"a".to_vec()),
+                    ("<|eos|>".to_string(), b"<|eos|>".to_vec()),
+                    (String::new(), vec![]),
+                ],
+                "empty history skip_special={skip_special}"
+            );
+        }
+        assert_eq!(
+            preview(&[1], true),
+            vec![
+                ("\u{FFFD}".to_string(), vec![0xc3]),
+                ("é".to_string(), vec![0xa9]),
+                ("\u{FFFD}a".to_string(), b"a".to_vec()),
+                ("<|eos|>".to_string(), b"<|eos|>".to_vec()),
+                (String::new(), vec![]),
+            ]
+        );
+        assert_eq!(
+            preview(&[1], false),
+            vec![
+                ("\u{FFFD}".to_string(), vec![0xc3]),
+                ("é".to_string(), vec![0xa9]),
+                ("\u{FFFD}a".to_string(), b"a".to_vec()),
+                ("\u{FFFD}<|eos|>".to_string(), b"<|eos|>".to_vec()),
+                (String::new(), vec![]),
+            ]
         );
     }
 }
