@@ -9,6 +9,7 @@ import uvloop
 
 import vllm
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.entrypoints.cli.types import CLISubcommand
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
@@ -26,7 +27,13 @@ from vllm.reasoning import ReasoningParserManager
 from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.network_utils import get_tcp_uri
-from vllm.v1.engine.utils import CoreEngineProcManager, launch_core_engines
+from vllm.utils.numa_utils import resolve_numa_bind
+from vllm.utils.system_utils import get_mp_context
+from vllm.v1.engine.utils import (
+    CoreEngineProcManager,
+    _configure_uniproc_startup_threads,
+    launch_core_engines,
+)
 from vllm.v1.executor import Executor
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
@@ -197,6 +204,28 @@ def cmd_init() -> list[CLISubcommand]:
     return [ServeSubcommand()]
 
 
+def _supports_direct_launch(args: argparse.Namespace, config: VllmConfig) -> bool:
+    parallel = config.parallel_config
+    return (
+        envs.VLLM_USE_RUST_FRONTEND is True
+        and config.shutdown_timeout == 0
+        and parallel.nnodes == 1
+        and parallel.node_rank == 0
+        and parallel.data_parallel_size == parallel.data_parallel_size_local == 1
+        and parallel.data_parallel_rank == 0
+        and parallel.distributed_executor_backend in ("mp", "uni")
+        and not (
+            args.data_parallel_rank is not None
+            or args.data_parallel_start_rank is not None
+            or args.data_parallel_external_lb
+            or args.data_parallel_hybrid_lb
+            or args.data_parallel_multi_port_external_lb
+            or args.headless_client_handshake_address
+        )
+        and not parallel.numa_bind
+    )
+
+
 def run_headless(args: argparse.Namespace):
     if args.api_server_count > 1:
         raise ValueError("api_server_count can't be set in headless mode")
@@ -271,6 +300,24 @@ def run_headless(args: argparse.Namespace):
         not engine_args.disable_log_stats
         or vllm_config.observability_config.otlp_traces_endpoint is not None
     )
+
+    executor_class = Executor.get_class(vllm_config)
+    if _supports_direct_launch(args, vllm_config):
+        # Forced spawn can make auto NUMA binding eligible, so resolve it first.
+        get_mp_context()
+        if not resolve_numa_bind(parallel_config, 0, 0):
+            from vllm.v1.engine.core import EngineCoreProc
+
+            with _configure_uniproc_startup_threads(executor_class, 1):
+                logger.info("Running EngineCore in the headless process")
+                EngineCoreProc.run_engine_core(
+                    vllm_config=vllm_config,
+                    local_client=False,
+                    handshake_address=handshake_address,
+                    executor_class=executor_class,
+                    collect_stats=collect_stats,
+                )
+            return
 
     # Create the engines.
     engine_manager = CoreEngineProcManager(

@@ -713,13 +713,15 @@ def test_b12x_nvfp4_force_a16_updates_quant_config(
     assert quant_config.quant_dtype == expected_quant_dtype
 
 
-def test_b12x_nvfp4_force_a16_updates_weight_preparation(
+@pytest.mark.parametrize("force_a16", [False, True])
+def test_b12x_nvfp4_reorders_w13(
     monkeypatch: pytest.MonkeyPatch,
+    force_a16: bool,
 ) -> None:
     monkeypatch.setattr(
         nvfp4_oracle.envs,
         "VLLM_B12X_MOE_FP4_FORCE_A16",
-        True,
+        force_a16,
     )
     reorder_w13 = None
 
@@ -1165,7 +1167,7 @@ def _make_b12x_moe_case(
             1.0 / w2_global_scale,
             input_scale,
             is_act_and_mul=activation.is_gated,
-            reorder_w13=activation_dtype is None and activation.is_gated,
+            reorder_w13=True,
         )
         w1_q, w1_scale, w1_alpha, a1_scale = prepared[:4]
         w2_q, w2_scale, w2_alpha, a2_scale = prepared[4:]
@@ -1473,7 +1475,7 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
                 alpha,
                 input_scale,
                 is_act_and_mul=True,
-                reorder_w13=csf_scales,
+                reorder_w13=True,
             )
             if csf_scales:
                 expected_scales = (prepared[1].clone(), prepared[5].clone())

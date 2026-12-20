@@ -332,8 +332,9 @@ async fn try_load_local(model_id: &str) -> Result<Tokenizer> {
 
     // 2. Try direct path to tokenizer.json
     if Path::new(model_id).exists() && model_id.ends_with("tokenizer.json") {
-        return Tokenizer::from_file(model_id)
-            .map_err(|e| BenchError::Tokenizer(format!("Failed to load tokenizer: {e}")));
+        return Tokenizer::from_file(model_id).map_err(|e| {
+            BenchError::Tokenizer(format!("Failed to load tokenizer from {model_id}: {e}"))
+        });
     }
 
     // 3. If model_id is a local directory, don't try HF Hub — let tiktoken fallback handle it
@@ -350,8 +351,12 @@ async fn try_load_local(model_id: &str) -> Result<Tokenizer> {
         .await
         .map_err(|e| BenchError::Tokenizer(format!("No tokenizer.json for '{model_id}': {e}")))?;
 
-    Tokenizer::from_file(&tokenizer_path)
-        .map_err(|e| BenchError::Tokenizer(format!("Failed to load downloaded tokenizer: {e}")))
+    Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+        BenchError::Tokenizer(format!(
+            "Failed to load downloaded tokenizer {}: {e}",
+            tokenizer_path.display()
+        ))
+    })
 }
 
 #[cfg(test)]
