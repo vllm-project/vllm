@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-from collections.abc import Sequence
 from itertools import islice
 from typing import TYPE_CHECKING
 
@@ -30,26 +29,6 @@ class SnapshotBlockPool(BlockPool):
     ) -> None:
         super().__init__(*args, **kwargs)
         self.snapshot_cache = snapshot_cache
-
-    def retain_for_snapshot(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """Keep snapshot blocks off the free queue without pinning them for readers."""
-        for block in blocks:
-            # A block found by hash may already be on the free queue.
-            if block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-                self._num_idle_snapshot_blocks += 1
-            block.cache_ref_cnt += 1
-
-    def release_from_snapshot(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """Return idle blocks to the free queue, keeping hashes until reuse."""
-        for block in blocks:
-            assert block.cache_ref_cnt > 0
-            block.cache_ref_cnt -= 1
-            if not block.cache_ref_cnt and not block.ref_cnt:
-                self._num_idle_snapshot_blocks -= 1
-                # Copied or invalidated blocks already lost their hashes.
-                if block.block_hash is not None:
-                    self.free_block_queue.append(block)
 
     @property
     def max_snapshot_tokens(self) -> int:

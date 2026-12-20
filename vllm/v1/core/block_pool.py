@@ -156,8 +156,6 @@ class BlockPool:
         # list of free blocks (including eviction candidates when caching is
         # enabled).
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
-        # Idle snapshot blocks are reclaimable but not on the free queue.
-        self._num_idle_snapshot_blocks = 0
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -174,6 +172,8 @@ class BlockPool:
         # avoid freeing it.
         self.null_block = self.free_block_queue.popleft()
         self.null_block.is_null = True
+        # Only readers pin capacity. Snapshots affect eviction order.
+        self._num_free_blocks = num_gpu_blocks - 1
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
@@ -757,6 +757,7 @@ class BlockPool:
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+        self._num_free_blocks -= num_blocks
 
         if self._reuse_watchers:
             self._notify_reuse(ret)
@@ -813,9 +814,8 @@ class BlockPool:
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
-                if block.cache_ref_cnt:
-                    self._num_idle_snapshot_blocks += 1
-                else:
+                self._num_free_blocks += 1
+                if not block.cache_ref_cnt:
                     released.append(block)
         self.free_block_queue.append_n(released)
 
@@ -824,12 +824,13 @@ class BlockPool:
         after uncached blocks but before normal LRU-cached blocks, in FIFO
         order.
 
-        Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
-        left unchanged.
+        Leave referenced blocks and blocks outside this pool's free queue alone.
         """
         moved: list[KVCacheBlock] = []
         for block in blocks:
-            if block.pool is self._weak_self and block.prev_free_block is not None:
+            if block.pool is None or block.pool() is not self:
+                continue
+            if block.total_ref_cnt == 0 and block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -870,9 +871,8 @@ class BlockPool:
             if block.is_null:
                 continue
             if block.ref_cnt == 0:
-                if block.cache_ref_cnt:
-                    self._num_idle_snapshot_blocks -= 1
-                else:
+                self._num_free_blocks -= 1
+                if not block.cache_ref_cnt:
                     self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
@@ -906,9 +906,10 @@ class BlockPool:
             block.ref_cnt -= 1
             if block.ref_cnt:
                 continue
+            self._num_free_blocks += 1
             if block.cache_ref_cnt:
-                self._num_idle_snapshot_blocks += 1
-            elif (block.block_hash is not None and self.enable_caching) or (
+                continue
+            if (block.block_hash is not None and self.enable_caching) or (
                 snapshots and block.block_id in self._reuse_watchers
             ):
                 cached.append(block)
@@ -988,7 +989,7 @@ class BlockPool:
 
     def get_num_free_blocks(self) -> int:
         """Include idle blocks that snapshot eviction can reclaim."""
-        return self.free_block_queue.num_free_blocks + self._num_idle_snapshot_blocks
+        return self._num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that

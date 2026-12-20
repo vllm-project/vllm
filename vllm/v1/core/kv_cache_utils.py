@@ -184,6 +184,29 @@ class KVCacheBlock:
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
 
+    @property
+    def total_ref_cnt(self) -> int:
+        """References held by readers and snapshots."""
+        return self.ref_cnt + self.cache_ref_cnt
+
+    def retain_for_snapshot(self) -> None:
+        """A block found by hash may already be on its pool's free queue."""
+        if self.prev_free_block is not None:
+            pool = self.pool() if self.pool else None
+            assert pool is not None
+            pool.free_block_queue.remove(self)
+        self.cache_ref_cnt += 1
+
+    def release_from_snapshot(self) -> None:
+        """Return an idle block to its pool after its last snapshot releases it."""
+        assert self.cache_ref_cnt > 0
+        self.cache_ref_cnt -= 1
+        # Copied or invalidated blocks already lost their hashes.
+        if self.total_ref_cnt == 0 and self.block_hash is not None:
+            pool = self.pool() if self.pool else None
+            assert pool is not None
+            pool.free_block_queue.append(self)
+
     def set_block_hash(
         self,
         block_hash: BlockHashWithGroupId,

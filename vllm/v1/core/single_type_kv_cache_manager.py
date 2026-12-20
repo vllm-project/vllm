@@ -261,8 +261,8 @@ class SingleTypeKVCacheManager(ABC):
         # First block not yet processed by cache_blocks for each running request.
         # Sparse retention can leave earlier blocks unhashed. Preemption resets it.
         self.num_cached_block: dict[str, int] = {}
-        # First block to revisit, including after sparse prefill or a draft tail.
-        self._num_retired_blocks: dict[str, int] = {}
+        # First block to revisit on the next remove_skipped_blocks call.
+        self._num_skipped_blocks: dict[str, int] = {}
 
         self.kv_cache_group_id = kv_cache_group_id
         self._null_block = block_pool.null_block
@@ -747,7 +747,7 @@ class SingleTypeKVCacheManager(ABC):
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
-        self._num_retired_blocks.pop(request_id, None)
+        self._num_skipped_blocks.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 
@@ -819,11 +819,11 @@ class SingleTypeKVCacheManager(ABC):
         keep: int | None = None,
     ) -> None:
         """Free blocks in `[first_block, last_block)` and replace with null_block."""
-        retired = self._num_retired_blocks.get(request_id, 0)
-        if last_block <= retired:
+        skipped = self._num_skipped_blocks.get(request_id, 0)
+        if last_block <= skipped:
             return
         blocks = self.req_to_blocks.get(request_id, [])
-        first_block = max(first_block, retired)
+        first_block = max(first_block, skipped)
         # An external cache hit may extend past the blocks allocated so far.
         last_block = min(last_block, len(blocks))
         if first_block >= last_block:
@@ -841,7 +841,7 @@ class SingleTypeKVCacheManager(ABC):
         # Revisit a held decode state once it is superseded.
         if keep is not None and first_block <= keep < last_block:
             last_block = keep
-        self._num_retired_blocks[request_id] = last_block
+        self._num_skipped_blocks[request_id] = last_block
 
     def remove_skipped_blocks(
         self,
@@ -1506,7 +1506,7 @@ class _TailBackedSlidingWindowManager(SlidingWindowManager):
         # The request span bounds short prompts; in-flight tails bound long ones.
         assert self.max_admission_blocks_per_request is not None
         blocks = self.req_to_blocks.get(request_id, ())
-        start = self._num_retired_blocks.get(request_id, 0)
+        start = self._num_skipped_blocks.get(request_id, 0)
         num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
@@ -2163,7 +2163,7 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # remove_skipped_blocks replaces retired states with null blocks.
+            # remove_skipped_blocks replaces skipped states with null blocks.
             # The block table still needs a slot for each position up to max_len,
             # even when only a few state blocks are resident.
             return cdiv(max_len, block_size) + params.num_speculative_blocks
@@ -2382,7 +2382,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 and not blocks[resume_idx].is_null
             ):
                 # Hold one common-boundary state; `_remove_blocks_in_range`
-                # retires the previous one and the states in between.
+                # frees the previous one and the states in between.
                 self._decode_resume_blocks[request_id] = resume_idx
         keep = self._decode_resume_blocks.get(request_id)
         skipped = self.get_num_skipped_tokens(processed_computed_tokens)

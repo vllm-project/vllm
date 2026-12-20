@@ -17,17 +17,10 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
 )
-from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
 
 if TYPE_CHECKING:
+    from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
-
-
-def _owner(block: KVCacheBlock) -> SnapshotBlockPool:
-    # Each KV group has one pool. HiSparse snapshots span host and device groups.
-    pool = block.pool() if block.pool is not None else None
-    assert isinstance(pool, SnapshotBlockPool)
-    return pool
 
 
 class SnapshotEvictionPolicy(Enum):
@@ -203,9 +196,8 @@ class SnapshotCache:
     ) -> None:
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
-        for blocks in node.blocks:
-            if blocks:
-                _owner(blocks[0]).retain_for_snapshot(blocks)
+        for block in chain.from_iterable(node.blocks):
+            block.retain_for_snapshot()
 
         policy = self.eviction_policy
         decode = node.num_tokens > num_prompt_tokens
@@ -236,7 +228,7 @@ class SnapshotCache:
                 and block.block_hash not in held
             ):
                 node.blocks[gid].append(block)
-                _owner(block).retain_for_snapshot((block,))
+                block.retain_for_snapshot()
 
     def move_tail(
         self,
@@ -251,8 +243,8 @@ class SnapshotCache:
             if not blocks or blocks[-1] is not src_block:
                 continue
             blocks[-1] = dst_block
-            _owner(src_block).release_from_snapshot((src_block,))
-            _owner(dst_block).retain_for_snapshot((dst_block,))
+            src_block.release_from_snapshot()
+            dst_block.retain_for_snapshot()
             if not src_block.cache_ref_cnt:
                 break
         assert not src_block.cache_ref_cnt
@@ -276,37 +268,33 @@ class SnapshotCache:
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview blocks near eviction for lazy offloading. Consume before mutation."""
         tail_first = self.eviction_policy is SnapshotEvictionPolicy.TAIL_FIRST
-        # A parent can release its shared history once both it and its child
-        # have come up for eviction, in either order.
-        pending_parents: set[BlockHash] = set()
-        for key in islice(chain(self._evict_first, self.lru), limit):
-            node = self.nodes[key]
-            if len(node.children) == 1 and key not in pending_parents:
-                # Parent first. The child still needs part of its history.
-                pending_parents.add(key)
-                (child,) = node.children
-                yield from chain.from_iterable(
-                    self._released_groups(node, self.nodes[child])
-                )
-                continue
+        pending: set[BlockHash] = set()
+        for queued in islice(chain(self._evict_first, self.lru), limit):
+            key: BlockHash | None = queued
+            while key is not None:
+                node = self.nodes[key]
+                if len(node.children) > 1:
+                    break
 
-            # Walk back from the leaf until a branch or a parent still queued.
-            # Tail-first eviction puts each newly exposed parent at the front.
-            while len(node.children) <= 1:
-                yield from chain.from_iterable(node.blocks)
-                parent = node.parent
-                if parent is None:
-                    break
-                if not tail_first and parent not in pending_parents:
-                    pending_parents.add(parent)
-                    break
-                node = self.nodes[parent]
+                # Tail-first immediately evicts each newly exposed parent.
+                if tail_first or not node.children or key in pending:
+                    yield from chain.from_iterable(node.blocks)
+                    key = node.parent
+                    continue
+
+                # Shared history waits for both parent and child. If the parent
+                # came first, it can already release blocks outside the child's window.
+                pending.add(key)
+                if key == queued:
+                    (child,) = node.children
+                    groups = self._released_groups(node, self.nodes[child])
+                    yield from chain.from_iterable(groups)
+                break
 
     def clear(self) -> None:
         for node in self.nodes.values():
-            for blocks in node.blocks:
-                if blocks:
-                    _owner(blocks[0]).release_from_snapshot(blocks)
+            for block in chain.from_iterable(node.blocks):
+                block.release_from_snapshot()
         self.nodes.clear()
         self.max_tokens = 0
         self.lru.clear()
@@ -325,7 +313,8 @@ class SnapshotCache:
                     invalid = invalid or any(b.block_hash is None for b in blocks)
                 elif lost := [b for b in blocks if b.block_hash is None]:
                     # The next request may refill the missing context.
-                    _owner(lost[0]).release_from_snapshot(lost)
+                    for block in lost:
+                        block.release_from_snapshot()
                     node.blocks[gid] = [b for b in blocks if b.block_hash is not None]
             if invalid:
                 self.lru.pop(key, None)
@@ -370,9 +359,9 @@ class SnapshotCache:
                     continue
                 inherited = blocks[start:end]
                 child.blocks[gid][:0] = inherited
-                if child is not first_child and inherited:
-                    _owner(inherited[0]).retain_for_snapshot(inherited)
+                if child is not first_child:
+                    for block in inherited:
+                        block.retain_for_snapshot()
 
-        for blocks in self._released_groups(node, first_child):
-            if blocks:
-                _owner(blocks[0]).release_from_snapshot(blocks)
+        for block in chain.from_iterable(self._released_groups(node, first_child)):
+            block.release_from_snapshot()

@@ -718,7 +718,8 @@ class KVCacheCoordinator(ABC):
         self._snapshot_cursor.pop(request.request_id, None)
         if not self.block_pool.enable_caching:
             return
-        if self.retention_interval is None and not self.block_pool.max_snapshot_tokens:
+        cache = self.snapshot_cache
+        if self.retention_interval is None and (cache is None or not cache.nodes):
             return
 
         processed = min(
@@ -732,7 +733,7 @@ class KVCacheCoordinator(ABC):
                 self._cache_window(request, boundary)
 
         # Only count completed requests that extended the shared prefix.
-        if self.snapshot_cache is not None and request.status in (
+        if cache is not None and request.status in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_REPETITION,
@@ -740,7 +741,7 @@ class KVCacheCoordinator(ABC):
             prompt = min(request.num_prompt_tokens, processed)
             pos = round_down(prompt, self._cache_hit_alignment_tokens)
             if pos > request.shared_prefix_boundary:
-                self.snapshot_cache.finish_request(
+                cache.finish_request(
                     request.block_hashes[pos // self.hash_block_size - 1]
                 )
 
