@@ -201,6 +201,9 @@ def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
     from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_moe import (
         FlashInferCuteDSLExperts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (  # noqa: E501
+        FlashInferCuteDSLMxfp4Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
         FlashInferExperts,
     )
@@ -213,6 +216,7 @@ def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
 
     flashinfer_experts = (
         FlashInferCuteDSLExperts,
+        FlashInferCuteDSLMxfp4Experts,
         FlashInferExperts,
         TrtLlmMxfp4ExpertsBase,
         TrtLlmNvFp4ExpertsBase,
