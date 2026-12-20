@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import inspect
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -101,6 +102,14 @@ def test_trace_replay_accepts_stop_strings_without_tokenizer():
     """Trace replay disables stop strings, so they need no tokenizer."""
     params = SamplingParams(stop="END", trace_decode_token_ids=[1, 2, 3])
     params.verify(MockModelConfig(), None, None, None)
+
+
+def test_return_activation_scores_comes_last():
+    """Existing callers that pass `SamplingParams` fields or `from_optional`
+    arguments positionally must keep their meaning."""
+    assert SamplingParams.__struct_fields__[-1] == "return_activation_scores"
+    parameters = inspect.signature(SamplingParams.from_optional).parameters
+    assert list(parameters)[-1] == "return_activation_scores"
 
 
 def test_verify_leaves_logits_processors_to_admission():
