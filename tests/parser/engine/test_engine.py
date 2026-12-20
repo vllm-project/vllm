@@ -581,6 +581,20 @@ class TestReasoningTokenCounts:
         assert engine.reasoning_token_count == 2
         assert sum(e.token_count for e in events if e.type == EventType.TEXT_CHUNK) == 1
 
+    def test_counts_tokens_after_deferred_start_terminal_with_partial_prefix(self):
+        engine = StreamingParserEngine(_token_think_config(), _make_think_tokenizer())
+
+        assert engine.feed("prefix ", [_START_ID, 1, 2]) == []
+        events = engine.feed("<think>tok1tok2", [])
+        events.extend(engine.finish())
+
+        reasoning = [e for e in events if e.type == EventType.REASONING_CHUNK]
+        content = [e for e in events if e.type == EventType.TEXT_CHUNK]
+        assert "".join(e.value for e in content) == "prefix "
+        assert "".join(e.value for e in reasoning) == "tok1tok2"
+        assert sum(e.token_count for e in reasoning) == 2
+        assert engine.reasoning_token_count == 2
+
 
 def _func_prefix_config() -> ParserEngineConfig:
     """Config mixing token-ID terminals (TOOL_START/END) with

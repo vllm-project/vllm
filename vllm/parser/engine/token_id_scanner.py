@@ -402,6 +402,7 @@ class TokenIDScanner:
         # Build results left-to-right using the resolved positions.
         new_results: list[LexerInput] = []
         consumed = 0
+        last_deferred = False
         for i, anchor in enumerate(anchors):
             pos = positions[i]
             if pos >= consumed:
@@ -413,8 +414,11 @@ class TokenIDScanner:
                             count_groups[i],
                         )
                     )
+                elif count_groups[i]:
+                    new_results.append(TextChunk("", token_count=count_groups[i]))
                 new_results.append(anchor)
                 consumed = pos + len(anchor.text)
+                last_deferred = False
             else:
                 has_later_valid = any(p >= 0 for p in positions[i + 1 :])
                 # DROP anchors (EOS, etc.) may have text that never
@@ -430,6 +434,7 @@ class TokenIDScanner:
                     consumed = len(delta_text)
                 self._deferred_terminals.append(anchor)
                 self._deferred_prefix_token_counts.append(count_groups[i])
+                last_deferred = True
         if consumed < len(delta_text):
             new_results.append(
                 TextChunk(
@@ -438,4 +443,9 @@ class TokenIDScanner:
                     count_groups[-1],
                 )
             )
+        elif count_groups[-1]:
+            if last_deferred:
+                self._deferred_trailing_token_count += count_groups[-1]
+            else:
+                new_results.append(TextChunk("", token_count=count_groups[-1]))
         return new_results
