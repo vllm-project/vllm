@@ -13,6 +13,7 @@ import torch.nn as nn
 from transformers import AutoProcessor, BatchFeature
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -201,8 +202,8 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
         # Call the image processor directly because the remote processor's
         # `__call__` is incompatible with Transformers v5.23.
         result = BatchFeature()
+        merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
         if images := hf_data.get("images"):
-            merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
             images_kwargs = merged_kwargs.get("images_kwargs", {})
             result.update(
                 image_processor(
@@ -221,7 +222,7 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
             )
         metadata = mm_items.get_items("video", VideoProcessorItems).metadata
         video_kwargs = dict(
-            cast(Mapping[str, object], hf_kwargs.get("videos_kwargs", {}))
+            cast(Mapping[str, object], merged_kwargs.get("videos_kwargs", {}))
         )
         pixels, grids, prompts = [], [], []
         assert isinstance(videos, list)
@@ -255,9 +256,10 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
                 **video_kwargs,
             )
             grids.append(data["video_grid_thw"][0].clone())
-            pixels.append(
-                data["pixel_values_videos"].to(self.info.ctx.model_config.dtype)
-            )
+            pixel_values = data["pixel_values_videos"]
+            if not self.info.ctx.get_mm_config().mm_device_do_normalize:
+                pixel_values = pixel_values.to(self.info.ctx.model_config.dtype)
+            pixels.append(pixel_values)
             # Use the checkpoint's expansion to retain its exact timestamps/wrappers.
             text = processor._expand_video_tokens([VIDEO_PLACEHOLDER], dict(data))[0]
             prompts.append(
@@ -380,6 +382,7 @@ class BailingMoeV3VisionTransformer(Qwen3_VisionTransformer):
         vision_config: Any,
         norm_eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
+        input_norm: nn.Module | None = None,
         prefix: str = "",
     ) -> None:
         # Honor whole-tower exclusions before the parent creates linear layers.
@@ -393,6 +396,7 @@ class BailingMoeV3VisionTransformer(Qwen3_VisionTransformer):
             vision_config,
             norm_eps=norm_eps,
             quant_config=quant_config,
+            input_norm=input_norm,
             prefix=prefix,
         )
         if vision_config.disable_merger_proj:
@@ -499,6 +503,7 @@ class BailingMoeV3VLForConditionalGeneration(
     """Native vLLM wrapper for `BailingMoeV3VLConfig` checkpoints."""
 
     supports_encoder_tp_data = True
+    supports_mm_device_do_normalize = True
 
     packed_modules_mapping = {
         **BailingMoeV3ForCausalLM.packed_modules_mapping,
@@ -567,6 +572,7 @@ class BailingMoeV3VLForConditionalGeneration(
                 vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=quant_config,
+                input_norm=build_mm_input_norm(self.model_config),
                 prefix=maybe_prefix(prefix, "visual"),
             )
             self.linear_proj = BailingMoeV3VLProjector(
@@ -638,7 +644,7 @@ class BailingMoeV3VLForConditionalGeneration(
         if vision_input["type"] == embeds_key:
             embeddings = vision_input[embeds_key]
         else:
-            pixels = vision_input[vision_input["type"]].type(self.visual.dtype)
+            pixels = vision_input[vision_input["type"]]
             if self.use_data_parallel:
                 # Keep the adapter transient to preserve checkpoint module names.
                 encoder = _BailingVisionEncoder(

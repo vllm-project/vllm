@@ -80,6 +80,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 | name                       | Architecture                                  | Example HF Models                                     |
 | -------------------------- | --------------------------------------------- | ----------------------------------------------------- |
+| `bailing`                  | `BailingMoeV3VLForConditionalGeneration`      | `inclusionAI/Ling-3.0-flash-VL`, etc.                 |
 | `bee`                      | `BeeForConditionalGeneration`                 | `Open-Bee/Bee-8B-RL`                                  |
 | `blip-2`                   | `Blip2ForConditionalGeneration`               | `Salesforce/blip2-opt-2.7b`, etc.                     |
 | `clip`                     | `CLIPModel`                                   | `openai/clip-vit-base-patch32`, etc.                  |
