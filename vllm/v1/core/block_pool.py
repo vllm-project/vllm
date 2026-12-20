@@ -745,6 +745,13 @@ class BlockPool:
         cache = self.prefix_cache
         assert cache is not None
         sub_block = cache.sub_block
+        # Delay moving idle blocks only when no observer can see the batch.
+        batch = not (
+            keep_hashes
+            or self.enable_kv_cache_events
+            or self.cached_block_hashes_by_block
+            or self.metrics_collector
+        )
         reusable = []
         for group in released:
             filtered = False
@@ -755,6 +762,12 @@ class BlockPool:
                         self.retain_block_hashes(block, cache.kept_keys(block))
                     continue
                 assert not block.ref_cnt
+                if batch:
+                    key = block.block_hash
+                    if key is not None:
+                        block.reset_hash()
+                        self.cached_block_hash_to_block.pop(key, block.block_id)
+                    continue
                 self.cached_idle_queue.remove(block)
                 if block.block_hash is not None:
                     if keep_hashes:
@@ -767,7 +780,10 @@ class BlockPool:
                 group = [
                     b for b in group if not b.cache_ref_cnt and b.block_hash is None
                 ]
-            self.free_block_queue.prepend_n(group)
+            if batch:
+                self.cached_idle_queue.move_to_front(group, self.free_block_queue)
+            else:
+                self.free_block_queue.prepend_n(group)
         if reusable:
             self.free_block_queue.append_n(reusable)
 

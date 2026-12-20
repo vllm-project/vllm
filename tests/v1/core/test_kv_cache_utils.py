@@ -856,6 +856,26 @@ def test_free_kv_cache_block_queue_append_n():
     )
 
 
+def test_move_to_front_preserves_order_and_cached_boundaries():
+    blocks = [KVCacheBlock(block_id=i) for i in range(8)]
+    src, dst = FreeKVCacheBlockQueue([]), FreeKVCacheBlockQueue([])
+    src.append_n(blocks[:4])
+    dst.append(blocks[4])
+    src.move_to_front([blocks[2], blocks[0]], dst)
+
+    # The next insertion must still precede each queue's first cached block.
+    src.insert_before_cached([blocks[5]])
+    dst.insert_before_cached([blocks[6]])
+    assert [b.block_id for b in src.get_all_free_blocks()] == [5, 1, 3]
+    assert [b.block_id for b in dst.get_all_free_blocks()] == [2, 0, 6, 4]
+
+    src.move_to_front([blocks[3], blocks[1], blocks[5]], dst)
+    assert src.num_free_blocks == 0
+    src.insert_before_cached([blocks[7]])
+    assert src.popleft() is blocks[7]
+    assert [b.block_id for b in dst.popleft_n(7)] == [3, 1, 5, 2, 0, 6, 4]
+
+
 def test_free_kv_cache_block_queue_prepend_n():
     # Seed the queue with one block so prepend has an existing head to splice
     # in front of (fake_head->b0->fake_tail).

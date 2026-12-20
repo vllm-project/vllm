@@ -450,6 +450,36 @@ class FreeKVCacheBlockQueue:
 
         self.num_free_blocks += 1
 
+    def move_to_front(
+        self, blocks: list[KVCacheBlock], dst: "FreeKVCacheBlockQueue"
+    ) -> None:
+        """Move distinct members of this queue to the front of another queue.
+
+        The destination receives the blocks in the supplied order.
+        """
+        if not blocks:
+            return
+        prev = dst.fake_free_list_head
+        first = prev.next_free_block
+        assert first is not None and self is not dst
+        head = self._cached_head
+        for block in blocks:
+            left, right = block.prev_free_block, block.next_free_block
+            assert left is not None and right is not None
+            left.next_free_block = right
+            right.prev_free_block = left
+            if block is head:
+                head = right
+            block.prev_free_block = prev
+            prev.next_free_block = block
+            prev = block
+
+        self._cached_head = None if head is self.fake_free_list_tail else head
+        prev.next_free_block = first
+        first.prev_free_block = prev
+        self.num_free_blocks -= len(blocks)
+        dst.num_free_blocks += len(blocks)
+
     def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks at the front of the free list."""
         if len(blocks) == 0:
