@@ -794,6 +794,8 @@ steps:
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
+  - tests/models/utils.py
+  - tests/models/test_logprobs_close.py
   - tests/models/test_utils.py
   - tests/models/test_vision.py
   - tests/models/test_adapters.py
@@ -828,6 +830,7 @@ steps:
   commands:
     - >-
       pytest -v -s
+      tests/models/test_logprobs_close.py
       tests/models/test_utils.py
       tests/models/test_vision.py
       tests/models/test_adapters.py
