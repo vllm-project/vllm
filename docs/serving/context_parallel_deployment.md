@@ -244,7 +244,7 @@ Unless noted otherwise, constraints in the **PCP** column also apply to combined
     - **`FLASH_ATTN` / `FLASHINFER`**: DCP for compatible non-MLA models. FlashAttention 4 with FP8 KV dequantization on Hopper (SM90) does not support DCP.
     - **`FLASH_ATTN_DIFFKV`**: DCP for models with unequal Q/K and V head dimensions (FlashAttention 3 or 4).
     - **`FLASHMLA` / `FLASHINFER_MLA` / `ROCM_AITER_MLA`**: Dense MLA supports PCP or DCP separately. `FLASHINFER_MLA` DCP requires `--cp-kv-cache-interleave-size 1`.
-    - **`FLASHMLA_SPARSE`**: Combined PCP + DCP on CUDA with `--kv-cache-dtype fp8_ds_mla`. Prefill uses direct exchange on SM100 with symmetric memory, CuTe DSL, interleave 1 and no microbatching. Other configurations use NCCL all-gather.
+    - **`FLASHMLA_SPARSE`**: Combined PCP + DCP on CUDA with `--kv-cache-dtype fp8_ds_mla`.
     - **`FLASHINFER_MLA_SPARSE`**: DCP on Blackwell (SM100); does not support combined PCP + DCP.
     - **`ROCM_AITER_MLA_SPARSE`**: Combined PCP + DCP on ROCm with plain `--kv-cache-dtype fp8` (`fp8_ds_mla` and `bfloat16` are not supported).
 

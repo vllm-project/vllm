@@ -43,7 +43,6 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 if TYPE_CHECKING:
     from vllm.config import CompilationConfig, VllmConfig
     from vllm.v1.attention.backend import AttentionMetadataBuilder
-    from vllm.v1.attention.ops.dcp_shardq.context import GatheredContextPlanner
 
 ATTENTION_ONLY = frozenset({ParallelGroup.ATTENTION})
 
@@ -71,7 +70,7 @@ class AttentionPCPBatch:
     common_attn_metadata: CommonAttentionMetadata
     # The step's request of each row, and the step's tokens the rows query
     # (None when the query arrives split, under sequence parallelism).
-    row_requests: np.ndarray
+    row_requests: torch.Tensor
     query_rows: torch.Tensor | None
 
 
@@ -117,7 +116,7 @@ def _rank_local_metadata(
     rows: tuple[np.ndarray, np.ndarray, np.ndarray],
     query_rows: torch.Tensor,
     cp_interleave: int,
-) -> tuple[CommonAttentionMetadata, np.ndarray]:
+) -> tuple[CommonAttentionMetadata, torch.Tensor]:
     """Keep the decode rows and end each local row at its last query token."""
     device = cam.query_start_loc.device
     qsl = cam.query_start_loc_cpu[: cam.num_reqs + 1].numpy()
@@ -184,26 +183,21 @@ def _rank_local_metadata(
         req_idx=row_requests if cam.req_idx is None else cam.req_idx[row_requests],
         rswa_prefix_lens=select_rows(cam.rswa_prefix_lens),
     )
-    return local, row_requests
+    return local, row_requests_gpu
 
 
 def build_attention_pcp_batch(
     common_attn_metadata: CommonAttentionMetadata,
     vllm_config: "VllmConfig",
     token_sharded_groups: frozenset[ParallelGroup] = ATTENTION_ONLY,
-    max_context_pages: int | None = None,
     *,
     exchange_tokens: bool = True,
 ) -> AttentionPCPBatch | None:
     """This step's rank-local batch over the attention PCP group, splitting
     the tokens after the decodes (requests of at most `max_decode_query_len`
     tokens) zigzag. None when too few tokens follow the decodes, none of
-    their requests is longer than the top-k, a rank would own no tokens, or
-    their requests take more than `max_context_pages` 64-token pages (the DCP
-    gathered context's workspace).
+    their requests is longer than the top-k, or a rank would own no tokens.
     """
-    from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS
-
     cam = common_attn_metadata
     decode_threshold = max_decode_query_len(vllm_config)
     num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
@@ -229,11 +223,6 @@ def build_attention_pcp_batch(
     prefill_seq_lens = seq_lens[num_decodes:num_reqs].numpy()
     topk_tokens = vllm_config.model_config.hf_text_config.index_topk
     if int(prefill_seq_lens.max()) <= topk_tokens:
-        return None
-    if (
-        max_context_pages is not None
-        and (-(-prefill_seq_lens // PAGE_TOKENS)).sum() > max_context_pages
-    ):
         return None
     qsl = cam.query_start_loc_cpu.numpy()
     prefill_starts = qsl[num_decodes : num_reqs + 1]
@@ -328,15 +317,10 @@ def token_sharded_groups(layer: object) -> frozenset[ParallelGroup]:
     return getattr(layer, "token_sharded_groups", frozenset())
 
 
-def make_prefill_planners(
-    builder: "AttentionMetadataBuilder", dcp_world_size: int
-) -> tuple[
-    Callable[[CommonAttentionMetadata], AttentionPCPBatch | None] | None,
-    "GatheredContextPlanner | None",
-]:
-    """Plan this builder's prefill rows and the KV they attend."""
-    from vllm.v1.attention.ops.dcp_shardq import context
-
+def make_prefill_planner(
+    builder: "AttentionMetadataBuilder",
+) -> Callable[[CommonAttentionMetadata], AttentionPCPBatch | None] | None:
+    """Plan this builder's rank-local prefill rows."""
     vllm_config = builder.vllm_config
     layers = vllm_config.compilation_config.static_forward_context
     own = [layers.get(name) for name in builder.layer_names]
@@ -344,21 +328,8 @@ def make_prefill_planners(
         frozenset.intersection(*map(token_sharded_groups, own)) if own else frozenset()
     )
 
-    # Model-wide PCP already split the rows. Both kinds of PCP need the
-    # complete context when this cache is sharded.
-    plan_context = None
-    if dcp_world_size > 1 and (
-        groups
-        or (
-            vllm_config.parallel_config.prefill_context_parallel_size > 1
-            and context.use_direct_gather(vllm_config)
-        )
-    ):
-        plan_context = context.make_gathered_context_planner(
-            builder.kv_cache_spec, vllm_config, builder.device
-        )
     if not groups:
-        return None, plan_context
+        return None
 
     # Indexers normally score local rows in place, but some gather the top-k
     # back into token order.
@@ -369,12 +340,11 @@ def make_prefill_planners(
     )
 
     def plan(cam: CommonAttentionMetadata) -> AttentionPCPBatch | None:
-        pages = context.workspace_pages(vllm_config) if plan_context else None
         return build_attention_pcp_batch(
-            cam, vllm_config, groups, pages, exchange_tokens=exchange_tokens
+            cam, vllm_config, groups, exchange_tokens=exchange_tokens
         )
 
-    return plan, plan_context
+    return plan
 
 
 @triton.jit

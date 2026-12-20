@@ -13,6 +13,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, ParallelGroup, get_current_vllm_config
 from vllm.distributed import (
+    get_dcp_group,
     get_dcp_world_size_and_rank,
     get_tensor_model_parallel_world_size,
 )
@@ -35,6 +36,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.torch_utils import (
     PIN_MEMORY,
     np_to_pinned_tensor,
@@ -57,10 +59,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_filter_and_convert_dcp_index,
 )
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+from vllm.v1.attention.ops.cp_common import direct_cp_enabled
 from vllm.v1.attention.ops.dcp import MLADCPManager
-from vllm.v1.attention.ops.dcp_shardq.context import use_direct_gather
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
-from vllm.v1.attention.ops.shardq import make_prefill_planners
+from vllm.v1.attention.ops.shardq import make_prefill_planner
 from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     build_hisparse_prefill_staging_plan,
@@ -444,12 +446,19 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         self._prefill_backend = (
             layer_prefill_backend.clone() if layer_prefill_backend is not None else None
         )
-        self.plan_rank_local, self.plan_context = make_prefill_planners(
-            self, self.dcp_world_size
-        )
+        self.plan_rank_local = make_prefill_planner(self)
+        self.plan_context = None
+        if self.plan_rank_local and self.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import make_dcp_shardq_planner
+
+            self.plan_context = make_dcp_shardq_planner(
+                kv_cache_spec, attention_layer, device
+            )
+            if self.plan_context is None:
+                self.plan_rank_local = None
         self.prefill_req_id_per_token_buffer = (
             torch.empty_like(self.req_id_per_token_buffer)
-            if self.plan_rank_local or self.plan_context is not None
+            if self.plan_rank_local
             else None
         )
 
@@ -538,41 +547,31 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         common_attn_metadata: "CommonAttentionMetadata",
         fast_build: bool = False,
     ) -> T:
-        """Build step metadata and, for attention PCP or PCP+DCP, a prefill batch."""
         cam = common_attn_metadata
         batch = self.plan_rank_local(cam) if self.plan_rank_local else None
-        local = None
-        if batch is not None:
-            local = batch.common_attn_metadata
-            num_decodes, num_decode_tokens = batch.num_decodes, batch.num_decode_tokens
-        elif self.plan_context is not None and cam.pcp_partitioned:
-            num_decodes, num_prefills, num_decode_tokens, _ = self._split(cam)
-            if num_prefills:
-                local = cam
-        metadata = self._build_batch(
-            common_prefix_len,
-            cam,
-            fast_build,
-            separate_prefill_start=None if local is None else num_decode_tokens,
-        )
-        if local is None:
-            return metadata
+        if batch is None:
+            return self._build_batch(common_prefix_len, cam, fast_build)
+        num_decodes, num_decode_tokens = batch.num_decodes, batch.num_decode_tokens
+        local = batch.common_attn_metadata
         context = None
         block_table = local.block_table_tensor
         if self.plan_context is not None:
-            step = () if batch is None else (cam, batch.row_requests)
-            context = self.plan_context(local, num_decodes, *step)
-            block_table = context.block_table
+            context = self.plan_context(
+                cam, num_decode_tokens, batch.local_token_ids_cpu
+            )
+            if context is None:
+                return self._build_batch(common_prefix_len, cam, fast_build)
+            block_table = context.block_table[batch.row_requests]
+        metadata = self._build_batch(
+            common_prefix_len, cam, fast_build, separate_prefill_start=num_decode_tokens
+        )
         prefill_meta = self._build_batch(
             0,
             prefill_batch_metadata(local, num_decodes, num_decode_tokens, block_table),
             fast_build,
             prefill_topk_start=num_decode_tokens,
         )
-        if (
-            batch is not None
-            and self.vllm_config.attention_config.hisparse_config is not None
-        ):
+        if self.vllm_config.attention_config.hisparse_config is not None:
             # Host staging is per original request, shared by both zigzag rows.
             assert batch.local_token_ids is not None
             prefill_meta.req_id_per_token = metadata.req_id_per_token[
@@ -1002,7 +1001,7 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
     supports_shardq: ClassVar[bool] = False
     # Whether forward_mqa also runs them over a DCP gathered context
     # (kv_gathered metadata) and is validated.
-    supports_gathered_context: ClassVar[bool] = False
+    supports_dcp_shardq: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -1104,10 +1103,15 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             and (
                 dcp_size == 1
                 or (
-                    self.supports_gathered_context
+                    self.supports_dcp_shardq
                     and not decode_instance
                     and dcp_size == qp_size == parallel_config.tensor_parallel_size
-                    and use_direct_gather(vllm_config)
+                    and parallel_config.cp_kv_cache_interleave_size == 1
+                    and not parallel_config.use_ubatching
+                    and current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(100)
+                    and has_cutedsl()
+                    and direct_cp_enabled(get_dcp_group(), torch.uint8, None)
                 )
             )
             and parallel_config.prefill_context_parallel_size == 1

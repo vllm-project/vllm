@@ -283,12 +283,6 @@ def test_build_attention_pcp_batch_after_indexer_decodes(monkeypatch, num_spec):
     assert batch.num_decodes == 3
     assert batch.num_decode_tokens == 3 * (1 + num_spec)
     assert sum(batch.num_tokens_per_rank) == 9100
-    # The prefill requests take 7 + 83 + 68 64-token pages.
-    for pages, fits in ((158, True), (157, False)):
-        batch = build_attention_pcp_batch(
-            metadata, vllm_config, max_context_pages=pages
-        )
-        assert (batch is not None) == fits
     vllm_config.model_config.hf_text_config.index_topk = 5300
     assert build_attention_pcp_batch(metadata, vllm_config) is None
     vllm_config.model_config.hf_text_config.index_topk = 5299

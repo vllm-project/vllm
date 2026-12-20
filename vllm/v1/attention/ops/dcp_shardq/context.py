@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prefill rows under DCP attending a gathered context.
+"""ShardQ prefill steps under DCP: attention over a gathered context.
 
 A DCP prefill step runs every query token with all heads against each rank's
 1/W of the keys, then merges the indexer top-k and combines the attention
-partials across ranks. Instead, per layer, every rank pushes its shard of the
-step's prefill requests' KV (indexer pages from the indexer, MLA pages from the
-MLA layer after its cache write) into every rank's symmetric-memory workspace,
-and each rank scores and attends the prefill rows of its rank-local batch (PCP
-or attention PCP) over that context, as without DCP. The step's leading
-decodes keep the DCP path.
+partials across ranks. When the DCP group is the TP group, it can instead run
+as a TP ShardQ step (vllm.v1.attention.ops.shardq): per layer, the indexer
+pushes every rank's KV shard of the step's prefill requests (MLA and indexer
+pages) into every rank's symmetric-memory workspace, then each rank scores and
+attends its slice of the query tokens with all heads over that context. The
+MLA layer writes the new tokens' MLA KV, which every rank computes, into its
+own workspace.
+
+The step's leading decodes keep the DCP path. A step whose prefill requests do
+not fit the workspace (`max_model_len` tokens plus a page per request) takes
+the DCP path whole.
 """
 
 from collections.abc import Callable
@@ -20,122 +25,57 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import torch
 
-from vllm.config import get_current_vllm_config
-from vllm.distributed import get_max_dcp_group
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+import vllm.envs as envs
+from vllm.distributed import get_dcp_group
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
-from vllm.v1.attention.ops.cp_common import direct_cp_enabled, symm_mem
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerMetadataBuilder,
+    DeepseekV32IndexerPrefillChunkMetadata,
+    build_prefill_chunk_metadata,
+    get_max_prefill_buffer_size,
+)
+from vllm.v1.attention.ops.cp_common import symm_mem
 from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
-from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
+logger = init_logger(__name__)
+
 # Indexer key formats (fp8 or MXFP4): 16-byte aligned values, one 4-byte scale.
 INDEX_SCALE_BYTES = 4
 
-GatheredContextPlanner = Callable[..., "GatheredContext"]
+DcpShardQPlanner = Callable[
+    [CommonAttentionMetadata, int, np.ndarray], "DcpShardQContext | None"
+]
 
 
-def _token_bytes(spec: KVCacheSpec) -> int:
-    """Cache bytes per token of a cache the gathered context can hold, or 0:
-    one-byte entries in blocks of whole pages, and the indexer's fp8 or MXFP4
-    keys."""
+def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttention") -> tuple[int, int]:
+    """(MLA, indexer) cache bytes per token of a layer DCP ShardQ can gather,
+    or (0, 0): one-byte MLA entries in blocks of whole pages, and an indexer."""
+    index_bytes = mla_layer.shardq_index_entry_bytes
     if (
         not isinstance(spec, MLAAttentionSpec)
         or get_dtype_size(spec.dtype) != 1
         or spec.block_size % PAGE_TOKENS
+        or index_bytes % 16 != INDEX_SCALE_BYTES
     ):
-        return 0
-    token_bytes = spec.state_content_size_bytes
-    if (
-        spec.cache_role is SparseCacheRole.INDEXER
-        and token_bytes % 16 != INDEX_SCALE_BYTES
-    ):
-        return 0
-    return token_bytes
-
-
-def can_gather(*layers: Any) -> bool:
-    """Whether the gathered context can hold these layers' caches (None:
-    absent)."""
-    vllm_config = get_current_vllm_config()
-    return all(
-        _token_bytes(layer.get_kv_cache_config(vllm_config).spec)
-        for layer in layers
-        if layer is not None
-    )
-
-
-def use_direct_gather(vllm_config: "VllmConfig") -> bool:
-    """Use the direct cache exchange only on supported DCP groups."""
-    from vllm.platforms import current_platform
-    from vllm.utils.import_utils import has_cutedsl
-
-    pc = vllm_config.parallel_config
-    return (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(100)
-        and pc.cp_kv_cache_interleave_size == 1
-        and not pc.use_ubatching
-        and has_cutedsl()
-        and direct_cp_enabled(get_max_dcp_group(), torch.uint8, None)
-    )
-
-
-def gathers_context(layer: Any, vllm_config: "VllmConfig") -> bool:
-    """Whether a layer's prefill rows attend a gathered context: under DCP,
-    in rank-local batches (PCP or attention PCP)."""
-    from vllm.v1.attention.ops.shardq import token_sharded_groups
-
-    parallel_config = vllm_config.parallel_config
-    return parallel_config.for_group(
-        getattr(layer, "parallel_group", None)
-    ).decode_context_parallel_size > 1 and (
-        bool(token_sharded_groups(layer))
-        or (
-            parallel_config.prefill_context_parallel_size > 1
-            and use_direct_gather(vllm_config)
-        )
-    )
+        return 0, 0
+    return spec.state_content_size_bytes, index_bytes
 
 
 def workspace_pages(vllm_config: "VllmConfig") -> int:
-    """Workspace pages per cache: `max_model_len` tokens, each request rounded
-    up."""
+    """Workspace pages: `max_model_len` tokens, each request rounded up."""
     return (
         cdiv(vllm_config.model_config.max_model_len, PAGE_TOKENS)
         + vllm_config.scheduler_config.max_num_seqs
     )
-
-
-# The workspace holds the MLA pages, then the indexer pages, each region sized
-# for the largest such cache of a layer that gathers its context.
-_region_token_bytes: tuple[int, int] | None = None
-
-
-def _regions(vllm_config: "VllmConfig") -> tuple[int, int]:
-    global _region_token_bytes
-    if _region_token_bytes is None:
-        mla = index = 0
-        for layer in vllm_config.compilation_config.static_forward_context.values():
-            if not isinstance(layer, AttentionLayerBase) or not gathers_context(
-                layer, vllm_config
-            ):
-                continue
-            config = layer.get_kv_cache_config(vllm_config)
-            if config is None or not isinstance(config.spec, MLAAttentionSpec):
-                continue
-            if config.spec.cache_role is SparseCacheRole.INDEXER:
-                index = max(index, _token_bytes(config.spec))
-            else:
-                mla = max(mla, _token_bytes(config.spec))
-        _region_token_bytes = mla, index
-    return _region_token_bytes
 
 
 @dataclass
@@ -150,13 +90,11 @@ class _Workspace:
 _workspace_buffer: _Workspace | None = None
 
 
-def _workspace(vllm_config: "VllmConfig", device: torch.device) -> _Workspace:
+def _workspace(nbytes: int, device: torch.device) -> _Workspace:
     """The symmetric-memory workspace; every rank allocates it together."""
     global _workspace_buffer
     if _workspace_buffer is None:
-        nbytes = workspace_pages(vllm_config) * PAGE_TOKENS * sum(_regions(vllm_config))
-        group = get_max_dcp_group().device_group
-        assert symm_mem is not None
+        group = get_tp_group().device_group
         storage = symm_mem.empty(nbytes, dtype=torch.uint8, device=device)
         handle = symm_mem.rendezvous(storage, group.group_name)
         peer_ptrs = torch.tensor(
@@ -168,23 +106,29 @@ def _workspace(vllm_config: "VllmConfig", device: torch.device) -> _Workspace:
             device=storage.device,
         )
         _workspace_buffer = _Workspace(storage, handle, peer_ptrs)
+    assert _workspace_buffer.storage.numel() >= nbytes
     return _workspace_buffer
 
 
 _dcp_path_warmed_up = False
 
 
-def reserve_gathered_context(mla_layer: "MLAAttention", device: torch.device) -> None:
+def reserve_dcp_shardq(mla_layer: "MLAAttention", device: torch.device) -> None:
     """In the memory profile run: allocate the workspace (symmetric memory is
     non-torch memory), and run one full step of the DCP path's query gather
-    and combine. The gathered context takes most prefill steps off that path,
-    so its first step may come late, after the KV cache took the memory its
-    NCCL collectives allocate on first use."""
+    and combine. DCP ShardQ takes most prefill steps off that path, so its
+    first step may come late, after the KV cache took the memory its NCCL
+    collectives allocate on first use."""
     global _dcp_path_warmed_up
     vllm_config = mla_layer._vllm_config
-    if not _token_bytes(mla_layer.get_kv_cache_config(vllm_config).spec):
+    mla_bytes, index_bytes = _token_bytes(
+        mla_layer.get_kv_cache_config(vllm_config).spec, mla_layer
+    )
+    if not mla_bytes:
         return
-    _workspace(vllm_config, device)
+    _workspace(
+        workspace_pages(vllm_config) * PAGE_TOKENS * (mla_bytes + index_bytes), device
+    )
     dcp = mla_layer.dcp_manager
     assert dcp is not None
     if _dcp_path_warmed_up:
@@ -217,196 +161,252 @@ def reserve_gathered_context(mla_layer: "MLAAttention", device: torch.device) ->
 
 
 @dataclass
-class _Push:
-    """Requests that fit together in the symmetric workspace."""
+class DcpShardQContext:
+    """One step's gathered-context plan. The workspace holds `pages` MLA pages,
+    then as many indexer pages."""
 
-    block_table: torch.Tensor
-    seq_lens: torch.Tensor
-    page_starts: torch.Tensor
-    output_pages: slice
-
-
-@dataclass
-class GatheredContext:
-    """One step's plan to gather one cache's shards of a set of requests."""
-
-    vllm_config: "VllmConfig"
-    scale_bytes: int
-    token_bytes: int
-    # Where this cache's pages start in the workspace.
-    offset: int
-    pages: int
+    mla_token_bytes: int
+    index_token_bytes: int
     rank: int
-    pushes: list[_Push]
-    # Most local 64-token pages of any pushed request on any rank.
+    pages: int
+    # The step's leading decodes, which keep the DCP path.
+    num_decodes: int
+    num_decode_tokens: int
+    # The prefill requests' int32 sequence lengths and query start locations.
+    seq_lens: torch.Tensor
+    query_start_loc: torch.Tensor
+    # Most local 64-token pages of any prefill request on any rank.
     max_local_pages: int
-    # int32 [num_reqs, width]: workspace page of each row's request's 64-token
+    # int32 [num_reqs, width]: workspace page of each request's 64-token
     # block (width a multiple of TABLE_PAGES_ALIGN; decode rows unused).
     block_table: torch.Tensor
+    # int64 [num_prefill_tokens]: workspace slot of each new prefill token.
+    slot_mapping: torch.Tensor
+    # Indexer prefill chunks over the workspace, in the non-DCP form, over
+    # the tokens of gather_indices.
+    indexer_chunks: list[DeepseekV32IndexerPrefillChunkMetadata]
+    # The tokens the indexer scores, in top-k order: every decode token in
+    # place, then this rank's ShardQ tokens.
+    gather_indices: torch.Tensor
 
     block_size = PAGE_TOKENS
 
-    def view(self, cache: torch.Tensor) -> torch.Tensor:
-        """The workspace's pages of this cache, in its dtype."""
-        storage = _workspace(self.vllm_config, cache.device).storage
+    @property
+    def _index_offset(self) -> int:
+        return self.pages * PAGE_TOKENS * self.mla_token_bytes
+
+    def _view(self, dtype: torch.dtype, offset: int, token_bytes: int, device):
+        nbytes = self._index_offset + self.pages * PAGE_TOKENS * self.index_token_bytes
         return torch.as_strided(
-            storage.view(cache.dtype),
-            (self.pages, PAGE_TOKENS, self.token_bytes),
-            (PAGE_TOKENS * self.token_bytes, self.token_bytes, 1),
-            self.offset,
+            _workspace(nbytes, device).storage.view(dtype),
+            (self.pages, PAGE_TOKENS, token_bytes),
+            (PAGE_TOKENS * token_bytes, token_bytes, 1),
+            offset,
         )
 
-    def gather(self, cache: torch.Tensor) -> torch.Tensor:
-        """Push this rank's KV shards into every rank's workspace."""
-        from vllm.v1.attention.ops.dcp_shardq.gather import (
-            DCP_CONTEXT_PUSH_KERNEL,
+    def mla_view(self, mla_cache: torch.Tensor) -> torch.Tensor:
+        return self._view(mla_cache.dtype, 0, self.mla_token_bytes, mla_cache.device)
+
+    def index_view(self, index_cache: torch.Tensor) -> torch.Tensor:
+        return self._view(
+            index_cache.dtype,
+            self._index_offset,
+            self.index_token_bytes,
+            index_cache.device,
         )
 
-        view = self.view(cache)
+    def push(
+        self,
+        mla_cache: torch.Tensor,
+        mla_block_table: torch.Tensor,
+        index_cache: torch.Tensor,
+        index_block_table: torch.Tensor,
+        dst_addrs: torch.Tensor,
+    ) -> None:
+        """Copy this rank's KV shard of the prefill requests from one layer's
+        DCP-local caches into the workspaces at `dst_addrs`."""
+        if self.max_local_pages:
+            # gather imports cutlass, so import it only on the SM100 path.
+            from vllm.v1.attention.ops.dcp_shardq.gather import (
+                DCP_CONTEXT_PUSH_KERNEL,
+            )
+
+            first = self.num_decodes
+            DCP_CONTEXT_PUSH_KERNEL(
+                mla_cache=mla_cache,
+                mla_block_table=mla_block_table[first:],
+                index_cache=index_cache,
+                index_block_table=index_block_table[first:],
+                seq_lens=self.seq_lens,
+                query_start_loc=self.query_start_loc,
+                dst_block_table=self.block_table[first:],
+                max_local_pages=self.max_local_pages,
+                dst_addrs=dst_addrs,
+                dst_index_offset=self._index_offset,
+                rank=self.rank,
+            )
+
+    def gather(
+        self,
+        mla_cache: torch.Tensor,
+        mla_block_table: torch.Tensor,
+        index_cache: torch.Tensor,
+        index_block_table: torch.Tensor,
+    ) -> torch.Tensor:
+        """Push this rank's KV shard of one layer into every rank's workspace
+        and return the workspace's indexer view once every shard landed."""
+        index_view = self.index_view(index_cache)
         buffer = _workspace_buffer
         assert buffer is not None
-        # Usually the whole step fits in the workspace. For several long
-        # cached prefixes, save each push before reusing its pages.
-        result = view
-        if len(self.pushes) > 1:
-            pages = self.pushes[-1].output_pages.stop
-            result = view.new_empty((pages, *view.shape[1:]))
-        for push in self.pushes:
-            buffer.handle.barrier()  # Peers finished reading the previous push.
-            if self.max_local_pages:
-                DCP_CONTEXT_PUSH_KERNEL(
-                    cache=cache.view(torch.uint8),
-                    scale_bytes=self.scale_bytes,
-                    block_table=push.block_table,
-                    seq_lens=push.seq_lens,
-                    page_starts=push.page_starts,
-                    max_local_pages=self.max_local_pages,
-                    dst_addrs=buffer.peer_ptrs,
-                    dst_offset=self.offset,
-                    rank=self.rank,
-                )
-            buffer.handle.barrier()
-            if result is not view:
-                dst = result[push.output_pages]
-                dst.copy_(view[: dst.shape[0]])
-        return result
+        # Peers may still read the previous layer from their workspaces.
+        buffer.handle.barrier()
+        self.push(
+            mla_cache, mla_block_table, index_cache, index_block_table, buffer.peer_ptrs
+        )
+        buffer.handle.barrier()
+        return index_view
 
 
-def _upload(
-    array: np.ndarray, dtype: torch.dtype, device: torch.device
-) -> torch.Tensor:
-    host = torch.from_numpy(np.ascontiguousarray(array)).to(dtype)
-    if device.type == "cuda":
-        host = host.pin_memory()
-    return host.to(device, non_blocking=True)
-
-
-def _plan(
+def build_dcp_shardq_context(
     common_attn_metadata: CommonAttentionMetadata,
-    num_decodes: int,
-    step_metadata: CommonAttentionMetadata | None = None,
-    row_requests: np.ndarray | None = None,
+    num_decode_tokens: int,
+    local_token_ids: np.ndarray,
     *,
-    vllm_config: "VllmConfig",
-    token_bytes: int,
-    index: bool,
+    mla_token_bytes: int,
+    index_token_bytes: int,
+    max_pages: int,
+    max_indexer_keys: int,
+    max_logits_bytes: int,
     world: int,
     rank: int,
     device: torch.device,
-) -> GatheredContext:
-    """The context of the rows after `num_decodes` of a rank-local batch.
-    Every rank pushes its shard of the requests of the batch's
-    rows; under attention PCP, of the requests of the step's
-    (`step_metadata`) rows after `num_decodes`, `row_requests` mapping the
-    batch's rows to the step's. Every rank derives the same pages."""
-    cam = common_attn_metadata
-    num_reqs = cam.num_reqs
-    if step_metadata is None:
-        # A dummy batch bypasses the PCP manager: one row per request.
-        req_idx = cam.req_idx if cam.req_idx is not None else np.arange(num_reqs)
-        bounds = request_row_bounds(req_idx[num_decodes:num_reqs])
-        push_rows = num_decodes + bounds[:-1]
-        requests = np.repeat(np.arange(bounds.size - 1), np.diff(bounds))
-        request_seq_lens = cam.request_seq_lens_cpu
-        if request_seq_lens is None:
-            assert cam.seq_lens_cpu_upper_bound is not None
-            request_seq_lens = cam.seq_lens_cpu_upper_bound.numpy()
-        seq_lens = np.asarray(request_seq_lens)[push_rows].astype(np.int64)
-        push_rows_gpu = _upload(push_rows, torch.int64, device)
-        push_block_table = cam.block_table_tensor[push_rows_gpu]
-    else:
-        assert row_requests is not None
-        step_reqs = slice(num_decodes, step_metadata.num_reqs)
-        requests = row_requests[num_decodes:num_reqs] - num_decodes
-        assert step_metadata.seq_lens_cpu_upper_bound is not None
-        seq_lens = step_metadata.seq_lens_cpu_upper_bound[step_reqs].numpy()
-        push_block_table = step_metadata.block_table_tensor[step_reqs]
-    pages = -(-seq_lens.astype(np.int64) // PAGE_TOKENS)
-    max_pages = workspace_pages(vllm_config)
+) -> DcpShardQContext | None:
+    """The context plan of this step on DCP rank `rank` of `world`, or
+    None when its prefill requests do not fit `max_pages` workspace pages.
+    Every rank derives the same plan."""
+    num_reqs = common_attn_metadata.num_reqs
+    query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu[: num_reqs + 1]
+    all_qsl = query_start_loc_cpu.numpy().astype(np.int64)
+    num_decodes = int(np.searchsorted(all_qsl, num_decode_tokens))
+    if all_qsl[num_decodes] != num_decode_tokens:
+        return None
+    seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+    assert seq_lens_cpu is not None
+    # Exact for prefill requests.
+    seq_lens_cpu = seq_lens_cpu[:num_reqs]
+    all_seq_lens = seq_lens_cpu.numpy().astype(np.int64)
+    qsl = all_qsl[num_decodes:]
+    query_lens = np.diff(qsl)
+    seq_lens = all_seq_lens[num_decodes:]
+    pages = -(-seq_lens // PAGE_TOKENS)
+    if pages.sum() > max_pages:
+        return None
+    page_start = np.cumsum(pages) - pages
+
+    # Rank 0 holds the most tokens: ceil(seq_len / world).
+    max_local_pages = -(-int(seq_lens.max()) // (world * PAGE_TOKENS))
     # Columns past a request's pages are never addressed.
     width = -(-int(pages.max()) // TABLE_PAGES_ALIGN) * TABLE_PAGES_ALIGN
-    ends = np.cumsum(pages)
-    starts = ends - pages
-    block_table = np.zeros((num_reqs, width), dtype=np.int32)
-    block_table[num_decodes:] = starts[requests, None] + np.arange(width)
+    block_table = np.zeros((num_reqs, width), dtype=np.int64)
+    block_table[num_decodes:] = page_start[:, None] + np.arange(width)
+    slot_mapping = np.repeat(
+        page_start * PAGE_TOKENS + seq_lens - query_lens - (qsl[:-1] - qsl[0]),
+        query_lens,
+    ) + np.arange(int(qsl[-1] - qsl[0]))
 
-    pushes = []
-    start = offset = 0
-    while start < len(pages):
-        stop = int(ends.searchsorted(offset + max_pages, side="right"))
-        assert stop > start  # Each request fits alone.
-        end = int(ends[stop - 1])
-        rows = slice(start, stop)
-        pushes.append(
-            _Push(
-                block_table=push_block_table[rows],
-                seq_lens=_upload(seq_lens[rows], torch.int32, device),
-                page_starts=_upload(starts[rows] - offset, torch.int32, device),
-                output_pages=slice(offset, end),
-            )
+    # The indexer scores every decode token in place, then this rank's tokens
+    # compactly, each at its position; the query ranges are renumbered over
+    # those tokens.
+    gather_indices = np.concatenate(
+        (np.arange(num_decode_tokens), local_token_ids + num_decode_tokens)
+    )
+    token_to_req = np.searchsorted(all_qsl[1:], gather_indices, side="right")
+    positions = gather_indices + all_seq_lens[token_to_req] - all_qsl[token_to_req + 1]
+    compact_qsl = np.searchsorted(gather_indices, all_qsl)
+
+    def to_device(array: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
+        host = torch.from_numpy(np.ascontiguousarray(array)).to(dtype)
+        if device.type == "cuda":
+            host = host.pin_memory()
+        return host.to(device, non_blocking=True)
+
+    block_table_gpu = to_device(block_table, torch.int32)
+    compact_qsl_cpu = torch.from_numpy(compact_qsl).to(torch.int32)
+    compact_qsl_gpu = to_device(compact_qsl, torch.int32)
+    positions_gpu = to_device(positions, torch.int32)
+    seq_lens_gpu = common_attn_metadata.seq_lens[:num_reqs]
+    chunk_specs = DeepseekV32IndexerMetadataBuilder._split_indexer_prefill_chunks(
+        seq_lens_cpu[num_decodes:],
+        torch.diff(compact_qsl_cpu[num_decodes:]),
+        max_indexer_keys,
+        max_logits_bytes,
+        request_offset=num_decodes,
+    )
+    indexer_chunks = [
+        build_prefill_chunk_metadata(
+            req_slice.start,
+            req_slice.stop,
+            compact_qsl_gpu,
+            compact_qsl_cpu,
+            seq_lens_gpu,
+            seq_lens_gpu,
+            seq_lens_cpu,
+            block_table_gpu,
+            1,
+            query_slice=query_slice,
+            skip_kv_gather=query_slice.start > 0,
+            positions=positions_gpu,
         )
-        start, offset = stop, end
-    mla_bytes, _ = _regions(vllm_config)
-    return GatheredContext(
-        vllm_config=vllm_config,
-        scale_bytes=INDEX_SCALE_BYTES if index else 0,
-        token_bytes=token_bytes,
-        offset=max_pages * PAGE_TOKENS * mla_bytes if index else 0,
-        pages=max_pages,
+        for req_slice, query_slice in chunk_specs
+    ]
+    return DcpShardQContext(
+        mla_token_bytes=mla_token_bytes,
+        index_token_bytes=index_token_bytes,
         rank=rank,
-        pushes=pushes,
-        max_local_pages=cdiv(int(seq_lens.max()), world * PAGE_TOKENS),
-        block_table=_upload(block_table, torch.int32, device),
+        pages=max_pages,
+        num_decodes=num_decodes,
+        num_decode_tokens=num_decode_tokens,
+        seq_lens=seq_lens_gpu[num_decodes:],
+        query_start_loc=common_attn_metadata.query_start_loc[
+            num_decodes : num_reqs + 1
+        ],
+        max_local_pages=max_local_pages,
+        block_table=block_table_gpu,
+        slot_mapping=to_device(slot_mapping, torch.int64),
+        indexer_chunks=[chunk for chunk in indexer_chunks if chunk is not None],
+        gather_indices=to_device(gather_indices, torch.int64),
     )
 
 
-def make_gathered_context_planner(
-    spec: KVCacheSpec, vllm_config: "VllmConfig", device: torch.device
-) -> GatheredContextPlanner:
-    """Plan prefill gathers for this builder's sharded cache."""
-    token_bytes = _token_bytes(spec)
-    if not token_bytes:
-        raise NotImplementedError(
-            "The DCP gathered context needs one-byte MLA caches in blocks of "
-            "whole 64-token pages, and an fp8 or MXFP4 indexer cache."
+def make_dcp_shardq_planner(
+    spec: KVCacheSpec, mla_layer: "MLAAttention", device: torch.device
+) -> DcpShardQPlanner | None:
+    """The step planner of a sparse MLA metadata builder under DCP, or None
+    when DCP ShardQ cannot gather the layer's caches."""
+    mla_bytes, index_bytes = _token_bytes(spec, mla_layer)
+    if not mla_bytes:
+        logger.warning_once(
+            "DCP ShardQ needs a one-byte MLA cache in blocks of whole 64-token "
+            "pages and an fp8 or MXFP4 indexer cache; DCP prefill steps keep "
+            "the DCP path."
         )
-    # gather imports cutlass, so import it only when used.
+        return None
+    # gather imports cutlass, so import it only on the SM100 path.
     from vllm.v1.attention.ops.dcp_shardq.gather import DCP_CONTEXT_PUSH_KERNEL
 
-    assert isinstance(spec, MLAAttentionSpec)
-    index = spec.cache_role is SparseCacheRole.INDEXER
-    group = get_max_dcp_group()
+    vllm_config = mla_layer._vllm_config
+    world = get_dcp_group().world_size
     DCP_CONTEXT_PUSH_KERNEL.register_warmup(
-        world=group.world_size,
-        token_bytes=token_bytes,
-        scale_bytes=INDEX_SCALE_BYTES if index else 0,
+        world=world, mla_token_bytes=mla_bytes, index_token_bytes=index_bytes
     )
     return partial(
-        _plan,
-        vllm_config=vllm_config,
-        token_bytes=token_bytes,
-        index=index,
-        world=group.world_size,
-        rank=group.rank_in_group,
+        build_dcp_shardq_context,
+        mla_token_bytes=mla_bytes,
+        index_token_bytes=index_bytes,
+        max_pages=workspace_pages(vllm_config),
+        max_indexer_keys=get_max_prefill_buffer_size(vllm_config),
+        max_logits_bytes=envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
+        world=world,
+        rank=get_dcp_group().rank_in_group,
         device=device,
     )

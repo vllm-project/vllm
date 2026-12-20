@@ -341,7 +341,7 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.index_group import (
         SparseMLAIndexGroupBuilder,
     )
-    from vllm.v1.attention.ops.dcp_shardq.context import GatheredContext
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 logger = init_logger(__name__)
 
@@ -674,18 +674,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             and isinstance(q_proj, ColumnParallelLinear)
             and q_proj.tp_size < kv_b_proj.tp_size
         )
-        from vllm.v1.attention.ops.dcp_shardq.context import (
-            can_gather,
-            gathers_context,
-        )
-
-        indexer_cache = getattr(indexer, "k_cache", None)
         self.token_sharded_groups: frozenset[ParallelGroup] = frozenset()
-        impl.use_shardq = (
-            shardq_eligible
-            and impl.use_shardq
-            and (impl.dcp_world_size == 1 or can_gather(self, indexer_cache))
-        )
+        self.shardq_index_entry_bytes = 0
+        impl.use_shardq = shardq_eligible and impl.use_shardq
         if impl.use_shardq:
             self.parallel_group = ParallelGroup.ATTENTION
             sizes = parallel_config.prefill_context_parallel_group_sizes
@@ -697,8 +688,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 sizes[ParallelGroup.ATTENTION],
                 ", ".join(sorted(self.token_sharded_groups)),
             )
+            indexer_cache = getattr(indexer, "k_cache", None)
             if indexer_cache is not None:
                 indexer_cache.token_sharded_groups = self.token_sharded_groups
+                if impl.dcp_world_size > 1:
+                    indexer_cache.shardq_layer_name = self.layer_name
+                    self.shardq_index_entry_bytes = indexer_cache.head_dim
             dtype = vllm_config.model_config.dtype
             fp8_query = (
                 is_quantized_kv_cache(self.kv_cache_dtype)
@@ -712,7 +707,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 current_platform.fp8_dtype() if fp8_query else dtype,
                 dtype,
             )
-        self.gathers_context = gathers_context(self, vllm_config)
         index_group = getattr(impl, "index_group", None)
         self.hisparse_cache = (
             index_group.cache(cast(Any, impl).index_group_index)
@@ -975,12 +969,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         k = like.new_empty((*shape, self.qk_nope_head_dim + self.qk_rope_head_dim))
         del kv_nope, k
         self.impl.reserve_workspace()
-        if self.gathers_context:
-            from vllm.v1.attention.ops.dcp_shardq.context import (
-                reserve_gathered_context,
-            )
+        if self.token_sharded_groups and self.impl.dcp_world_size > 1:
+            from vllm.v1.attention.ops.dcp_shardq.context import reserve_dcp_shardq
 
-            reserve_gathered_context(self, like.device)
+            reserve_dcp_shardq(self, like.device)
 
     @property
     def chunked_prefill_workspace_size(self) -> int:
@@ -1249,7 +1241,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         q_dcp_replicated = None
         if self.dcp_q_replicate:
             prefill_batch = getattr(attn_metadata, "prefill_batch", None)
-            if prefill_batch is None or prefill_batch.exchange is None:
+            if prefill_batch is None:
                 q_dcp_replicated = q
             if num_mha_tokens or q_dcp_replicated is None:
                 start = self.impl.dcp_rank * self.num_heads
@@ -1322,6 +1314,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_cache,
                 attn_metadata,
                 output[:num_mqa_tokens],
+                kv_c=k_c_normed,
+                k_pe=k_pe,
                 query_gathered=mqa_q_prepared is not None
                 or q_dcp_replicated is not None,
             )
@@ -1381,6 +1375,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         metadata: "MLACommonMetadata",
         output: torch.Tensor,
         *,
+        kv_c: torch.Tensor | None = None,
+        k_pe: torch.Tensor | None = None,
         query_gathered: bool = False,
     ) -> None:
         """Attend the ordinary batch (or just its decode prefix) over local KV.
@@ -1442,6 +1438,21 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     out = finalize_mla_pcp_decode(out, self.num_heads)
 
         if prefill_batch is not None:
+            if (context := prefill_batch.context) is not None:
+                # The indexer gathered the prior context. Each rank has all new KV.
+                assert kv_c is not None and k_pe is not None
+                n = context.num_decode_tokens
+                kv_cache = context.mla_view(kv_cache)
+                if k_pe.ndim == 2:
+                    k_pe = k_pe.unsqueeze(1)
+                self.impl.do_kv_cache_update(  # type: ignore[attr-defined]
+                    kv_c[n:],
+                    k_pe[n:],
+                    kv_cache,
+                    context.slot_mapping,
+                    self.kv_cache_dtype,
+                    self._k_scale,
+                )
             out = self._forward_prefill_batch(q, kv_cache, prefill_batch, out)
         assert out is not None
         self._v_up_proj(out, output)
@@ -1460,7 +1471,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             # selected keys. It returns (0, -inf) for empty rows.
             return None, None
         n = metadata.num_decodes
-        if prefill_batch is not None and prefill_batch.exchange is not None:
+        if prefill_batch is not None:
             n = prefill_batch.exchange.num_decodes
         if metadata.decode is not None:
             seq_lens = metadata.decode.seq_lens
@@ -1477,23 +1488,17 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         batch: "PrefillBatch",
         decode_out: torch.Tensor | None,
     ) -> torch.Tensor:
-        # Keep split queries for the backend's fused pack unless they move.
-        if batch.exchange is not None:
-            if isinstance(q, tuple):
-                q = torch.cat(q, dim=-1)
-            q = remap_parallelism(
-                q, ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION, batch.exchange
-            )
-        if batch.context is not None:
-            kv_cache = batch.context.gather(kv_cache)
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        q = remap_parallelism(
+            q, ParallelGroup.Q_PROJ, ParallelGroup.ATTENTION, batch.exchange
+        )
         # Last: the output may be a view of the backend's workspace.
         out, _ = self.impl.forward_mqa(  # type: ignore[attr-defined]
             q, kv_cache, batch.attn_metadata, self
         )
         out = remap_parallelism(out, ParallelGroup.ATTENTION, None, batch.exchange)
         if decode_out is not None:
-            if batch.exchange is None:
-                return torch.cat((decode_out, out))
             out[: batch.num_decode_tokens] = decode_out
         return out
 
@@ -2262,8 +2267,8 @@ class PrefillBatch:
 
     num_decode_tokens: int
     attn_metadata: Any
-    exchange: AttentionPCPBatch | None = None
-    context: "GatheredContext | None" = None
+    exchange: AttentionPCPBatch
+    context: "DcpShardQContext | None" = None
 
 
 @dataclass

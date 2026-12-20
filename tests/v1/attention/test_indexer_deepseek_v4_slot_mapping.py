@@ -450,6 +450,9 @@ def test_indexer_warmup_includes_pcp_normalized_dcp_key(
     # i32 values (including zero) to 16.
     expected = {(2, 2), (16, 1)} if normalized else {(2, 2)}
     assert {(key.dcp_rank, key.dcp_world) for key in keys} == expected
+    assert all(
+        key.has_positions == (attention_pcp > 1 and key.dcp_world == 1) for key in keys
+    )
     assert {
         (
             key.input_variant.is_aligned("uncompressed_seq_lens"),
