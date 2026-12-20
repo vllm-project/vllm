@@ -35,11 +35,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    KV_LOAD_TIERS_KEY,
+    KV_STORE_TIERS_KEY,
     GroupOffloadConfig,
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
-    parse_load_tier_filter,
+    parse_tier_filter,
     resolve_mamba_align_size,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
@@ -133,7 +135,8 @@ def _create_req_context(req: Request) -> ReqContext:
         kv_transfer_params=params,
         kv_hints=req.kv_hints,
         session_id=req.session_id,
-        load_tier_filter=parse_load_tier_filter(params),
+        load_tier_filter=parse_tier_filter(params, KV_LOAD_TIERS_KEY),
+        store_tier_filter=parse_tier_filter(params, KV_STORE_TIERS_KEY),
         num_computed_tokens=req.num_computed_tokens,
         num_in_flight_tokens=req.num_in_flight_tokens,
         num_prompt_tokens=req.num_prompt_tokens,

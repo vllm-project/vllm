@@ -2860,6 +2860,11 @@ class TestTieringOffloadingManager:
         self.manager.on_request_finished(ctx)
         assert ctx.req_id not in self.manager._req_state
 
+        ctx = ReqContext(
+            req_id="primary_only", store_tier_filter=TierFilter(matchers=())
+        )
+        assert self.manager.on_new_request(ctx).policy == OffloadPolicy.CHUNK_LEVEL
+
     @pytest.mark.parametrize("new_ids", [(), (3, 4)], ids=["fully_warm", "mixed"])
     def test_prepare_store_cascades_existing_chunks_to_request_level_tiers(
         self, manager_setup, monkeypatch, new_ids
@@ -3189,6 +3194,23 @@ class TestTieringOffloadingManager:
         tier1_drain_jobs.assert_called_once()
         tier2_drain_jobs.assert_called_once()
         assert self.manager._jobs == {}
+
+    def test_store_tier_filter_limits_cascades(self, manager_setup):
+        self.secondary_tier1.locality = Locality.LOCAL
+        self.secondary_tier2.locality = Locality.REMOTE
+        ctx = ReqContext(
+            req_id="local_store",
+            store_tier_filter=TierFilter(
+                matchers=(TierMatcher(locality=Locality.LOCAL),)
+            ),
+        )
+        self._start_request(ctx)
+        (stored,) = to_keys([1])
+        self._store_ready([stored], ctx)
+
+        assert self.primary_tier.lookup(stored, ctx) is LookupResult.HIT
+        assert stored in self.secondary_tier1.chunks
+        assert stored not in self.secondary_tier2.chunks
 
     @pytest.mark.parametrize(
         "load_tier_filter",

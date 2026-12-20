@@ -52,6 +52,28 @@ it can satisfy a resident hit directly and is the required staging tier for
 secondary-to-GPU loads. Consequently, an empty tier list allows CPU hits but
 does not query any secondary tier.
 
+## Per-request store control
+
+`kv_store_tiers` selects the secondary tiers that receive a request's stores.
+It takes the same matchers as `kv_load_tiers`, and the two lists are
+independent. CPU always stores. An empty list skips every secondary tier, and
+omitting the field stores to all of them.
+
+With storage tiers labeled `LOCAL` and `REMOTE`, this request reads from both
+and writes only to CPU and local storage:
+
+```json
+{
+  "kv_transfer_params": {
+    "kv_store_tiers": [{"medium": "STORAGE", "locality": "LOCAL"}]
+  }
+}
+```
+
+A tier matches if it satisfies any entry. An unspecified medium or locality on
+either side matches any value, so set `locality` on each tier to filter by
+location.
+
 ## Terminology: Chunks
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.

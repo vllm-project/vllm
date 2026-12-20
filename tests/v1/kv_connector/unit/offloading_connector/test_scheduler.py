@@ -4869,7 +4869,10 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
 
     expected_filter = TierFilter(matchers=(TierMatcher(medium=Medium.CPU),))
     request = create_request(num_tokens=64, block_size=16)
-    request.kv_transfer_params = {"kv_load_tiers": [{"medium": "CPU"}]}
+    request.kv_transfer_params = {
+        "kv_load_tiers": [{"medium": "CPU"}],
+        "kv_store_tiers": [],
+    }
     request.num_computed_tokens = 0
     request.num_in_flight_tokens = 16
     request_ref = weakref.ref(request)
@@ -4893,6 +4896,7 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
         scheduler.on_new_request(request)
         start_ctx = manager.on_new_request.call_args.args[0]
         assert start_ctx.load_tier_filter == expected_filter
+        assert start_ctx.store_tier_filter == TierFilter(matchers=())
         assert snapshot(start_ctx) == initial_counts
         with pytest.raises(FrozenInstanceError):
             start_ctx.num_computed_tokens = 1
@@ -4939,6 +4943,7 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
 
     finish_ctx = manager.on_request_finished.call_args.args[0]
     assert finish_ctx.load_tier_filter == expected_filter
+    assert finish_ctx.store_tier_filter == TierFilter(matchers=())
     assert snapshot(finish_ctx) == finish_counts
     if registered:
         assert finish_ctx is not start_ctx

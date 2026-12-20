@@ -41,6 +41,7 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
+KV_STORE_TIERS_KEY = "kv_store_tiers"
 MATCHER_MEDIUM_KEY = "medium"
 MATCHER_LOCALITY_KEY = "locality"
 
@@ -482,9 +483,9 @@ def _parse_tier_filter(raw: Any) -> TierFilter:
     return TierFilter(matchers=tuple(matchers))
 
 
-def parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
+def parse_tier_filter(params: dict[str, Any] | None, key: str) -> TierFilter:
     if params:
-        raw = params.get(KV_LOAD_TIERS_KEY)
+        raw = params.get(key)
         if raw is not None:
             return _parse_tier_filter(raw)
     return TierFilter.ALL
@@ -496,6 +497,7 @@ class RequestOffloadState:
     req: Request
     offloading_context: RequestOffloadingContext
     load_tier_filter: TierFilter = field(init=False)
+    store_tier_filter: TierFilter = field(init=False)
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
     max_load_tokens: int | None = None
@@ -558,7 +560,8 @@ class RequestOffloadState:
             for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
-        self.load_tier_filter = parse_load_tier_filter(params)
+        self.load_tier_filter = parse_tier_filter(params, KV_LOAD_TIERS_KEY)
+        self.store_tier_filter = parse_tier_filter(params, KV_STORE_TIERS_KEY)
 
         # NOTE: This field is experimental and subject to change in the future.
         raw = params.get("max_load_tokens") if params else None
@@ -602,6 +605,7 @@ class RequestOffloadState:
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
             load_tier_filter=load_tier_filter,
+            store_tier_filter=self.store_tier_filter,
             num_computed_tokens=self.req.num_computed_tokens,
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,

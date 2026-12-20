@@ -162,6 +162,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     """Create a manager with stubbed __init__."""
     mgr = P2PSecondaryTierManager.__new__(P2PSecondaryTierManager)
     mgr.tier_type = "p2p"
+    mgr.locality = None
     mgr.manager_lock = lock or threading.Lock()
     mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
@@ -424,7 +425,6 @@ def test_primary_store_only_cascades_to_p2p_for_producers(
     monkeypatch, manager_lock, kv_params, expect_p2p_store
 ):
     p2p = _make_manager(manager_lock)
-    p2p.locality = None
     _attach_fake_transports(p2p)
     monkeypatch.setattr(p2p, "_get_or_create_session", lambda peer_id: None)
     region = _mock_mmap_region(4)
@@ -805,7 +805,6 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
 
     peer = "10.0.0.1:8000"
     p2p_tier = _make_manager(manager_lock)
-    p2p_tier.locality = None
     _attach_fake_transports(p2p_tier)
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=3, mmap_region=_mock_mmap_region(3)

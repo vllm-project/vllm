@@ -1819,7 +1819,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> RequestOffloadingContext:
         """Query each secondary tier for its offload policy preference.
 
-        Returns REQUEST_LEVEL if ANY secondary tier wants request-level.
+        Returns REQUEST_LEVEL if any matching secondary tier wants request-level.
         Record request-level and cascade opt-out decisions separately.
         """
         state = RequestState(req_context=req_context)
@@ -1828,11 +1828,12 @@ class TieringOffloadingManager(OffloadingManager):
             if tier_idx == exclude_tier_idx:
                 continue
             tier_ctx = tier.on_new_request(req_context)
-            if not tier_ctx.receives_stores:
+            allowed = req_context.store_tier_filter.allows(tier.medium, tier.locality)
+            if not allowed or not tier_ctx.receives_stores:
                 if state.skip_cascade_tiers is None:
                     state.skip_cascade_tiers = set()
                 state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
+            if allowed and tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
                 if state.request_level_tiers is None:
                     state.request_level_tiers = set()
                 state.request_level_tiers.add(tier_idx)
