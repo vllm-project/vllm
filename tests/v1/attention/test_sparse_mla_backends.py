@@ -6297,7 +6297,9 @@ def test_flashmla_pcp_dcp_rejects_nvfp4(monkeypatch):
         sparse_mla_module, "get_dcp_world_size_and_rank", lambda _: (2, 0)
     )
     spec = create_standard_kv_cache_spec(cfg)
-    with pytest.raises(NotImplementedError, match="requires fp8_ds_mla"):
+    with pytest.raises(
+        NotImplementedError, match="fp8_ds_mla upconvert; got a nvfp4_ds_mla cache"
+    ):
         FlashMLASparseMetadataBuilder(
             spec, ["placeholder"], cfg, torch.device(DEVICE_TYPE)
         )

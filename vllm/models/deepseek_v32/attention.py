@@ -703,6 +703,8 @@ class DeepseekV32Attention(MLAAttention):
             kv_cache,
             attn_metadata,
             output[:num_actual],
+            kv_c=kv_c,
+            k_pe=k_pe,
         )
         if self.use_pcp and num_actual < output.shape[0]:
             output[num_actual:].zero_()

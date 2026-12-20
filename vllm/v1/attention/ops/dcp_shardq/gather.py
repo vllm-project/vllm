@@ -109,8 +109,9 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
     @dataclass(frozen=True)
     class CompileKey:
         world: int
-        token_bytes: int
-        scale_bytes: int
+        mla_token_bytes: int
+        # Indexer cache entry: values, then a 4-byte scale.
+        index_token_bytes: int
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -118,16 +119,13 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
         tokens_per_cta = DcpContextPushKernel.tokens_per_cta
         ctas_per_page = PAGE_TOKENS // tokens_per_cta
         world = compile_key.world
-        page_bytes = PAGE_TOKENS * compile_key.token_bytes
-        scale_bytes = compile_key.scale_bytes
-        values = compile_key.token_bytes - scale_bytes
-        assert values % 16 == 0
+        mla_bytes = compile_key.mla_token_bytes
+        index_bytes = compile_key.index_token_bytes - 4
+        assert mla_bytes % 16 == 0 and index_bytes % 16 == 0
+        mla_page = PAGE_TOKENS * mla_bytes
+        index_page = PAGE_TOKENS * compile_key.index_token_bytes
         # An indexer page holds its tokens' values, then their scales.
-        sections = (
-            ((0, values), (PAGE_TOKENS * values, scale_bytes))
-            if scale_bytes
-            else ((0, values),)
-        )
+        scale_offset = PAGE_TOKENS * index_bytes
 
         @cute.jit
         def copy_tokens(
@@ -169,73 +167,112 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
 
         @cute.kernel
         def device_kernel(
-            src_base: Int64,
-            src_block_stride: Int64,
-            src_pages_per_block: Int32,
-            src_block_table: cute.Tensor,
+            mla_base: Int64,
+            mla_block_stride: Int64,
+            mla_pages_per_block: Int32,
+            mla_block_table: cute.Tensor,
+            index_base: Int64,
+            index_block_stride: Int64,
+            index_block_table: cute.Tensor,
             seq_lens: cute.Tensor,
-            page_starts: cute.Tensor,
+            query_start_loc: cute.Tensor,
+            dst_block_table: cute.Tensor,
             dst_addrs: cute.Tensor,
-            dst_offset: Int64,
+            dst_index_offset: Int64,
             rank: Int32,
         ):
             bidx, req, _ = cute.arch.block_idx()
             page = bidx // ctas_per_page
             local0 = (bidx % ctas_per_page) * tokens_per_cta
+            # The request's local tokens: t < n with t % world == rank. Its MLA
+            # entries stop at the prior context, since every rank writes the
+            # new tokens' MLA entries itself.
             seq_len = seq_lens[req]
+            context_len = seq_len - (query_start_loc[req + 1] - query_start_loc[req])
             local_seq_len = cutlass.max(seq_len - rank + world - 1, 0) // world
+            local_context_len = cutlass.max(context_len - rank + world - 1, 0) // world
             first_local = page * PAGE_TOKENS + local0
-            num_tokens = cutlass.max(
+            num_index = cutlass.max(
                 cutlass.min(local_seq_len - first_local, tokens_per_cta), 0
             )
-            if num_tokens > 0:
+            num_mla = cutlass.max(
+                cutlass.min(local_context_len - first_local, tokens_per_cta), 0
+            )
+            if num_index > 0:
                 # Local page j holds global tokens [W * 64 * j, W * 64 * (j + 1)).
-                dst_page = Int64(page_starts[req]) + Int64(world * page)
-                dst = [Int64(dst_addrs[d]) + dst_offset for d in range(world)]
-                # Blocks may span several pages.
-                src = (
-                    src_base
-                    + Int64(src_block_table[req, page // src_pages_per_block])
-                    * src_block_stride
-                    + Int64((page % src_pages_per_block) * page_bytes)
+                dst_page = Int64(dst_block_table[req, 0]) + Int64(world * page)
+                mla_dst = [Int64(dst_addrs[d]) for d in range(world)]
+                index_dst = [
+                    Int64(dst_addrs[d]) + dst_index_offset for d in range(world)
+                ]
+
+                # MLA blocks may span several pages.
+                mla_src = (
+                    mla_base
+                    + Int64(mla_block_table[req, page // mla_pages_per_block])
+                    * mla_block_stride
+                    + Int64((page % mla_pages_per_block) * mla_page)
                 )
-                # A static loop: not over a range.
-                for section, token_bytes in sections:
+                copy_tokens(
+                    mla_src,
+                    mla_dst,
+                    dst_page,
+                    rank,
+                    local0,
+                    num_mla,
+                    mla_page,
+                    0,
+                    mla_bytes,
+                )
+                index_src = (
+                    index_base
+                    + Int64(index_block_table[req, page]) * index_block_stride
+                )
+                # Values, then scales (a static loop: not over a range).
+                for section, token_bytes in ((0, index_bytes), (scale_offset, 4)):
                     copy_tokens(
-                        src,
-                        dst,
+                        index_src,
+                        index_dst,
                         dst_page,
                         rank,
                         local0,
-                        num_tokens,
-                        page_bytes,
+                        num_index,
+                        index_page,
                         section,
                         token_bytes,
                     )
 
         @cute.jit
         def host_entrypoint(
-            src_base: Int64,
-            src_block_stride: Int64,
-            src_pages_per_block: Int32,
-            src_block_table: cute.Tensor,
+            mla_base: Int64,
+            mla_block_stride: Int64,
+            mla_pages_per_block: Int32,
+            mla_block_table: cute.Tensor,
+            index_base: Int64,
+            index_block_stride: Int64,
+            index_block_table: cute.Tensor,
             seq_lens: cute.Tensor,
-            page_starts: cute.Tensor,
+            query_start_loc: cute.Tensor,
+            dst_block_table: cute.Tensor,
             dst_addrs: cute.Tensor,
-            dst_offset: Int64,
+            dst_index_offset: Int64,
             rank: Int32,
             max_local_pages: Int32,
             stream: CUstream,
         ):
             device_kernel(
-                src_base,
-                src_block_stride,
-                src_pages_per_block,
-                src_block_table,
+                mla_base,
+                mla_block_stride,
+                mla_pages_per_block,
+                mla_block_table,
+                index_base,
+                index_block_stride,
+                index_block_table,
                 seq_lens,
-                page_starts,
+                query_start_loc,
+                dst_block_table,
                 dst_addrs,
-                dst_offset,
+                dst_index_offset,
                 rank,
             ).launch(
                 grid=(max_local_pages * ctas_per_page, seq_lens.shape[0], 1),
@@ -266,8 +303,12 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
             Int64(0),
             Int32(1),
             table(),
+            Int64(0),
+            Int64(0),
+            table(),
             vector(),
             vector(),
+            table(),
             dst_addrs,
             Int64(0),
             Int32(0),
@@ -278,31 +319,47 @@ class DcpContextPushKernel(VllmCuTeDSLJitKernel["DcpContextPushKernel.CompileKey
     def __call__(
         self,
         *,
-        cache: torch.Tensor,
-        scale_bytes: int,
-        block_table: torch.Tensor,
+        mla_cache: torch.Tensor,
+        mla_block_table: torch.Tensor,
+        index_cache: torch.Tensor,
+        index_block_table: torch.Tensor,
         seq_lens: torch.Tensor,
-        page_starts: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        dst_block_table: torch.Tensor,
         max_local_pages: int,
         dst_addrs: torch.Tensor,
-        dst_offset: int,
+        dst_index_offset: int,
         rank: int,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
-        """Push this rank's KV of each request's `seq_lens` tokens to the
-        workspace pages from `page_starts` on. The cache is a byte view of
-        [blocks, block_size, token_bytes]."""
-        assert cache.shape[1] % PAGE_TOKENS == 0
-        assert cache.element_size() == 1 and cache.stride(1) == cache.shape[2]
-        compile_key = self.CompileKey(dst_addrs.shape[0], cache.shape[-1], scale_bytes)
+        """Push this rank's KV of each request's `seq_lens` tokens (MLA entries
+        of its context only) to the workspace pages from `dst_block_table[:, 0]`
+        on. The caches are [blocks, block_size, token_bytes] byte views (MLA
+        blocks of whole pages, indexer blocks of one page). `dst_addrs` holds
+        every rank's workspace: MLA pages, then indexer pages at
+        `dst_index_offset`."""
+        assert mla_cache.shape[1] % PAGE_TOKENS == 0 and index_cache.shape[1] == (
+            PAGE_TOKENS
+        )
+        for cache in (mla_cache, index_cache):
+            assert cache.element_size() == 1 and cache.stride(1) == cache.shape[2]
+        compile_key = self.CompileKey(
+            world=dst_addrs.shape[0],
+            mla_token_bytes=mla_cache.shape[-1],
+            index_token_bytes=index_cache.shape[-1],
+        )
         return compile_key, (
-            cache.data_ptr(),
-            cache.stride(0),
-            cache.shape[1] // PAGE_TOKENS,
-            block_table,
+            mla_cache.data_ptr(),
+            mla_cache.stride(0),
+            mla_cache.shape[1] // PAGE_TOKENS,
+            mla_block_table,
+            index_cache.data_ptr(),
+            index_cache.stride(0),
+            index_block_table,
             seq_lens,
-            page_starts,
+            query_start_loc,
+            dst_block_table,
             dst_addrs,
-            dst_offset,
+            dst_index_offset,
             rank,
             max_local_pages,
         )

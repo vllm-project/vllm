@@ -43,6 +43,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     deep_select_topk,
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.kernels.attention.dsa.dcp_topk_direct import (
         DirectDCPTopKWorkspace,
     )
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 if current_platform.is_xpu():
     from vllm._xpu_ops import xpu_ops
@@ -581,6 +583,24 @@ def kv_cache_as_quant_view(
     return kv_cache.unsqueeze(-2)
 
 
+def dcp_shardq_context(
+    forward_context, k_cache_prefix: str
+) -> "tuple[str, DcpShardQContext] | None":
+    """The MLA layer and gathered context of a DCP ShardQ step whose MLA
+    layer this indexer cache follows (`shardq_layer_name`), or None."""
+    k_cache = forward_context.no_compile_layers.get(k_cache_prefix)
+    mla_layer_name = getattr(k_cache, "shardq_layer_name", "")
+    if not mla_layer_name:
+        return None
+    mla_metadata = forward_context.attn_metadata[mla_layer_name]
+    assert isinstance(mla_metadata, MLACommonMetadata)
+    batch = mla_metadata.prefill_batch
+    gathered_context = None if batch is None else batch.context
+    if gathered_context is None:
+        return None
+    return mla_layer_name, gathered_context
+
+
 def should_skip_indexer_scoring(
     mla_metadata: object, cudagraph_runtime_mode: CUDAGraphMode
 ) -> bool:
@@ -689,10 +709,12 @@ def sparse_attn_indexer(
             ((RADIX_TOPK_WORKSPACE_SIZE,), torch.uint8),
         ]
         if use_pcp and dcp_world_size > 1:
-            from vllm.v1.attention.ops.dcp_shardq.context import use_direct_gather
-
-            if not use_direct_gather(get_current_vllm_config()):
-                profile_specs.extend([values_spec, scales_spec] * 2)
+            # The PCP+DCP path takes an all-gather destination and a
+            # de-interleaved result.
+            gather_spec = _gather_workspace_shapes(
+                total_seq_lens, head_dim, fp8_dtype, use_fp4_cache
+            )
+            profile_specs.extend(gather_spec * 2)
         current_workspace_manager().get_simultaneous(*profile_specs)
         if fused_mqa_topk:
             # Allocate the largest fused_mqa_topk workspaces so they are
@@ -843,12 +865,24 @@ def sparse_attn_indexer(
         prefill_chunks = prefill_metadata.chunks
         prefill_kv_cache = kv_cache
         prefill_dcp_world_size = dcp_world_size
-        if (gathered_context := prefill_metadata.gathered_context) is not None:
-            # The prefill rows score over a gathered copy of their keys, as
-            # without DCP: no top-k merge across ranks. The decode rows keep
-            # the DCP decode path.
-            prefill_kv_cache = gathered_context.gather(kv_cache)
+        indices = attn_metadata_narrowed.query_rows
+        if dcp_world_size > 1 and (
+            dcp_shardq := dcp_shardq_context(forward_context, k_cache_prefix)
+        ):
+            # A DCP ShardQ step scores its prefill tokens over a gathered copy
+            # of their keys, as a non-DCP ShardQ step does: no top-k merge
+            # across ranks. Its decode tokens keep the DCP decode path.
+            mla_layer_name, gathered_context = dcp_shardq
+            assert num_decode_tokens == gathered_context.num_decode_tokens
+            prefill_kv_cache = gathered_context.gather(
+                forward_context.no_compile_layers[mla_layer_name].kv_cache,
+                attn_metadata[mla_layer_name].block_table,  # type: ignore[attr-defined]
+                kv_cache,
+                attn_metadata_narrowed.block_table,
+            )
+            prefill_chunks = gathered_context.indexer_chunks
             prefill_dcp_world_size = 1
+            indices = gathered_context.gather_indices
 
         # Get the shared workspace buffers once, sized for this batch's largest
         # chunk rather than the profiled bound (total_seq_lens), so the scratch
@@ -888,7 +922,6 @@ def sparse_attn_indexer(
         if pcp_chunks:
             prefill_dcp_world_size = 1
         prefill_q, prefill_q_scale, prefill_weights = q_quant, q_scale, weights
-        indices = attn_metadata_narrowed.query_rows
         assert indices is None or candidate_blocks is None
         if indices is not None and q_quant.shape[0] != indices.shape[0]:
             prefill_q, prefill_weights = q_quant[indices], weights[indices]

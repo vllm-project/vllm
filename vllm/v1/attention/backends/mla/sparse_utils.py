@@ -427,12 +427,12 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
-        attention = parallel_config.for_group(ParallelGroup.ATTENTION)
-        if dcp_size > 1 and attention.prefill_context_parallel_size > 1:
+        pcp_sizes = parallel_config.prefill_context_parallel_group_sizes
+        if dcp_size > 1 and pcp_sizes.get(ParallelGroup.ATTENTION, 1) > 1:
             from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
 
-            # Prefill rows of rank-local batches remap onto the gathered
-            # context's pages, without DCP (vllm.v1.attention.ops.dcp_shardq).
+            # DCP ShardQ steps remap onto the gathered context's pages, without
+            # DCP (vllm.v1.attention.ops.dcp_shardq).
             keys.append(
                 self.dispatch(
                     BLOCK_SIZE=PAGE_TOKENS,
