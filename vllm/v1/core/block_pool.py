@@ -899,14 +899,18 @@ class BlockPool:
                 "prefix cache's holds"
             )
 
-    def release_cache_held(self, released: Released) -> None:
-        """Apply the holds the prefix cache dropped: each group, in order,
-        its blocks that lost their last hold no longer held, the idle ones
-        uncached at the free queue head. A block it still holds keeps the
-        keys its holders need (`kept_keys`)."""
+    def release_cache_held(
+        self, released: Released, *, keep_hashes: bool = False
+    ) -> None:
+        """Return idle blocks after their last snapshot releases them.
+
+        On explicit invalidation the caller already removed the bad keys.
+        Other groups' blocks remain available to transfers until reuse.
+        """
         cache = self.prefix_cache
         assert cache is not None
         sub_block = cache.sub_block
+        reusable = []
         for group in released:
             recycled = []
             for block in group:
@@ -916,11 +920,21 @@ class BlockPool:
                     continue
                 if block.ref_cnt:
                     continue
-                if block.block_hash is not None:
-                    self._maybe_evict_cached_block(block)
                 self.cached_idle_queue.remove(block)
+                if block.block_hash is not None:
+                    if keep_hashes:
+                        reusable.append(block)
+                        continue
+                    self._maybe_evict_cached_block(block)
                 recycled.append(block)
             self.free_block_queue.prepend_n(recycled)
+        if reusable:
+            self.free_block_queue.append_n(reusable)
+
+    def iter_idle_blocks(self) -> Iterator[KVCacheBlock]:
+        """Offer reusable slots first, then idle blocks held by the cache."""
+        yield from self.free_block_queue.iter_blocks_after(None)
+        yield from self.iter_cached_idle_blocks()
 
     def iter_cached_idle_blocks(self) -> Iterator[KVCacheBlock]:
         """The idle blocks the prefix cache holds, in the order they went
@@ -1094,7 +1108,9 @@ class BlockPool:
             self._maybe_evict_cached_block(block, lost)
         if lost:
             assert self.prefix_cache is not None
-            self.release_cache_held(self.prefix_cache.on_uncached(lost))
+            self.release_cache_held(
+                self.prefix_cache.on_uncached(lost), keep_hashes=True
+            )
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF

@@ -28,24 +28,14 @@ repairs the node from another cached copy or drops it and its subtree.
 """
 
 import itertools
-from collections import OrderedDict
 from collections.abc import (
-    Callable,
-    Iterable,
-    Iterator,
     Mapping,
     Sequence,
 )
-from functools import partial
-from math import lcm
-from typing import cast
 
-from vllm.utils.gc_utils import gc_untrack, untracked_list
-from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool, Released
-from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
+from vllm.utils.math_utils import round_down
+from vllm.v1.core.block_pool import Released
 from vllm.v1.core.kv_cache_manager import SnapshotHit
-from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -53,263 +43,9 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
     make_block_hash_with_group_id,
-    partial_hash_hits_enabled,
 )
-from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage, supersede_tip
-from vllm.v1.core.snapshot_lookup import SnapshotLookup
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup, PrefixLookupGroup
-from vllm.v1.request import Request, RequestStatus
-
-
-def snapshot_storage(group: KVCacheGroup) -> SnapshotStorage | None:
-    """A derived manager may have different retention or allocation rules."""
-    cls = group.manager_cls
-    return cls.snapshot_storage if "snapshot_storage" in vars(cls) else None
-
-
-def snapshot_layout_error(
-    groups: Sequence[KVCacheGroup], dcp_world_size: int
-) -> str | None:
-    """Check compatibility before constructing a pool or any group manager."""
-    has_prefix = False
-    for group in groups:
-        storage = snapshot_storage(group)
-        if group.prefix_cacheable:
-            if storage is None:
-                return f"{group.manager_cls.__name__} groups"
-            has_prefix |= storage == "prefix"
-        if dcp_world_size > 1 and group.dcp_sharded and storage != "prefix":
-            return "decode context parallelism with this layout"
-    if not has_prefix:
-        return "models without full-attention layers"
-    return None
-
-
-CachePartialBlock = Callable[[KVCacheBlock, int, int, int], BlockHashWithGroupId | None]
-
-
-class Snapshot:
-    """A snapshot. Nodes and their containers are hidden from the cyclic GC
-    (millions of long-lived objects otherwise drive full collections), so
-    nothing a node refers to may refer back to it: a node holds its parent
-    and its children's keys, never its children. A cycle through a node
-    would never be freed."""
-
-    __slots__ = (
-        "key",
-        "parent",
-        "position",
-        "blocks",
-        "state",
-        "children",
-        "pins",
-        "alive",
-        "last_use",
-    )
-
-    def __init__(
-        self,
-        key: BlockHash,
-        parent: "Snapshot | None",
-        position: int,
-        blocks: tuple[list[KVCacheBlock], ...],
-    ) -> None:
-        # The request's block hash ending at `position`.
-        self.key = key
-        self.parent = parent
-        self.position = position
-        # Per KV cache group, the blocks overlapping `[parent.position,
-        # position)`; with hits finer than a block, the first one can also be
-        # the parent's last. For a tail group, those of them it has cached.
-        # Empty for window and scratch groups. Hidden from the
-        # cyclic GC: they hold only blocks.
-        for group in blocks:
-            gc_untrack(group)
-        self.blocks = gc_untrack(blocks)
-        # Hybrid: the window blocks ending at `position` of every window group,
-        # concatenated in group order (one block per Mamba group). Windows of
-        # nearby snapshots may share blocks.
-        self.state: list[KVCacheBlock] | None = None
-        # The children's keys, not the children (see the class docstring).
-        self.children: list[BlockHash] = untracked_list()
-        # Requests currently pinned to this snapshot.
-        self.pins = 0
-        self.alive = True
-        # Clock value of the last touch: a full-attention release through
-        # it, or its unpin.
-        self.last_use = 0
-        gc_untrack(self)
-
-    @classmethod
-    def from_block_tables(
-        cls,
-        layout: "SnapshotLayout",
-        parent: "Snapshot | None",
-        prefix_hash: BlockHash,
-        position: int,
-        block_tables: Sequence[list[KVCacheBlock]],
-        state_blocks: list[KVCacheBlock] | None,
-    ) -> "Snapshot | None":
-        """Borrow the tables and keep only the KV beyond the parent."""
-        start = parent.position if parent is not None else 0
-        blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
-        for gid in layout.kv_group_ids:
-            bs = layout.block_sizes[gid]
-            first, stop = start // bs, cdiv(position, bs)
-            delta = block_tables[gid][first:stop]
-            if len(delta) != stop - first:
-                return None
-            for i, block in enumerate(delta, first):
-                if block.is_null:
-                    return None
-                if (i + 1) * bs > position:
-                    # A hybrid checkpoint can supply a missing partial key.
-                    if not layout.hybrid and make_block_hash_with_group_id(
-                        prefix_hash, gid
-                    ) not in layout.pool.block_keys(block):
-                        return None
-                elif (
-                    block.block_hash is None
-                    or block.block_hash_num_tokens != (i + 1) * bs
-                    or block.cache_ref_cnt
-                    and not (i == first and start % bs)
-                ):
-                    return None
-            blocks[gid] = delta
-        snapshot = cls(prefix_hash, parent, position, tuple(blocks))
-        snapshot.state = state_blocks
-        return snapshot
-
-    def publish_partial_blocks(
-        self, layout: "SnapshotLayout", cache_partial_block: CachePartialBlock | None
-    ) -> bool:
-        """Register missing partial keys only after all groups passed validation."""
-        published = False
-        for gid in layout.kv_group_ids:
-            block_size = layout.block_sizes[gid]
-            if self.position % block_size == 0:
-                continue
-            block = self.blocks[gid][-1]
-            key = make_block_hash_with_group_id(self.key, gid)
-            if key not in layout.pool.block_keys(block):
-                assert cache_partial_block is not None
-                cache_partial_block(block, self.position, gid, block_size)
-                published = True
-        return published
-
-    def restore_tails(
-        self, layout: "SnapshotLayout", tables: Sequence[list[KVCacheBlock]]
-    ) -> bool:
-        """A new checkpoint at a KV-only node supplies its own partial blocks."""
-        tails = []
-        for gid in layout.kv_group_ids:
-            i, offset = divmod(self.position, layout.block_sizes[gid])
-            if offset:
-                if i >= len(tables[gid]) or tables[gid][i].is_null:
-                    return False
-                tails.append((gid, tables[gid][i]))
-        for gid, block in tails:
-            self.blocks[gid].append(block)
-            block.cache_ref_cnt += 1
-        return True
-
-    def group_blocks(
-        self, layout: "SnapshotLayout", gid: int
-    ) -> list[KVCacheBlock] | None:
-        return self.state if gid in layout.state_groups else self.blocks[gid]
-
-    def uses_prefix_key(
-        self, layout: "SnapshotLayout", gid: int, block: KVCacheBlock
-    ) -> bool:
-        """Whether this snapshot needs `block` under the key at its own position: a
-        Mamba state, or a full-attention tail ending inside its block. Other
-        blocks it needs under their full-block key."""
-        if gid in layout.pending_group_ids:
-            return True
-        return (
-            gid in layout.kv_group_ids
-            and self.position % layout.block_sizes[gid] != 0
-            and (not layout.pending_group_ids or self.state is not None)
-            and self.blocks[gid][-1] is block
-        )
-
-    def chain(self) -> list["Snapshot"]:
-        """The nodes from the root to this one."""
-        nodes: list[Snapshot] = []
-        node: Snapshot | None = self
-        while node is not None:
-            nodes.append(node)
-            node = node.parent
-        nodes.reverse()
-        return nodes
-
-    def all_blocks(self) -> list[KVCacheBlock]:
-        blocks = [block for group in self.blocks for block in group]
-        if self.state is not None:
-            blocks += self.state
-        return blocks
-
-    def restore(
-        self, layout: "SnapshotLayout", hit_blocks: list[list[KVCacheBlock]]
-    ) -> None:
-        """Read KV from the chain and state from this snapshot."""
-        position = self.position
-        chain = self.chain()
-        for gid in layout.kv_group_ids:
-            bs = layout.block_sizes[gid]
-            out = hit_blocks[gid]
-            for ancestor in chain:
-                # The child supplies its own copy of a partial parent block.
-                blocks = ancestor.blocks[gid]
-                if (
-                    ancestor is not self
-                    and ancestor.position % bs
-                    and (not layout.pending_group_ids or ancestor.state is not None)
-                ):
-                    blocks = blocks[:-1]
-                out.extend(blocks)
-
-        if self.state is not None:
-            offset = 0
-            for gid, group in layout.state_groups.items():
-                start, end = group.get_required_context_block_range(position, position)
-                size = end - start
-                hit_blocks[gid] = [layout.pool.null_block] * start + self.state[
-                    offset : offset + size
-                ]
-                offset += size
-
-    def add_draft_blocks(
-        self, layout: "SnapshotLayout", tables: Sequence[Sequence[KVCacheBlock]]
-    ) -> None:
-        """Keep newly cached drafter blocks in this segment."""
-        if not layout.tail_groups:
-            return
-        start = self.parent.position if self.parent is not None else 0
-        for gid in layout.tail_groups:
-            bs = layout.block_sizes[gid]
-            held = {b.block_hash for b in self.blocks[gid]}
-            for block in tables[gid][start // bs : self.position // bs]:
-                if (
-                    block.block_hash is not None
-                    and block.block_hash not in held
-                    and not block.cache_ref_cnt
-                ):
-                    self.blocks[gid].append(block)
-                    block.cache_ref_cnt += 1
-
-    def retain(self, layout: "SnapshotLayout") -> None:
-        """Take direct holds only. The parent already holds the shared KV."""
-        for gid in layout.kv_group_ids:
-            for block in self.blocks[gid]:
-                block.cache_ref_cnt += 1
-        if self.state is not None:
-            self.attach_state(self.state)
-
-    def attach_state(self, window: list[KVCacheBlock]) -> None:
-        self.state = gc_untrack(window)
-        for block in window:
-            block.cache_ref_cnt += 1
+from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
+from vllm.v1.core.snapshot_eviction import SnapshotEvictionPolicy, SnapshotLRU
 
 
 class _ReqState:
@@ -322,312 +58,6 @@ class _ReqState:
         self.num_hit = num_hit
 
 
-class SnapshotLayout:
-    """Block sizes and the history each group needs to resume a prefix."""
-
-    def __init__(
-        self,
-        block_pool: BlockPool,
-        block_sizes: Sequence[int],
-        kv_group_ids: Sequence[int],
-        state_groups: Mapping[int, PrefixLookupGroup],
-        scheduler_block_size: int,
-        allow_partial_hash_hits: bool,
-        pending_group_ids: Sequence[int],
-        tail_groups: Mapping[int, PrefixLookupGroup],
-    ) -> None:
-        self.pool = block_pool
-        self.block_sizes = tuple(block_sizes)
-        self.kv_group_ids = tuple(kv_group_ids)
-        # Window groups, in the order of `Snapshot.state`.
-        self.state_groups = state_groups
-        prefix_and_state = (*kv_group_ids, *state_groups)
-        self.hybrid = bool(state_groups)
-        # Groups that can publish a state outside the request's block table.
-        self.pending_group_ids = tuple(pending_group_ids)
-        self.scheduler_block_size = scheduler_block_size
-        self.allow_partial_hash_hits = allow_partial_hash_hits
-        self.alignment = (
-            block_pool.hash_block_size
-            if allow_partial_hash_hits
-            else scheduler_block_size
-        )
-        self.lookup = SnapshotLookup(block_pool.hash_block_size, self.alignment)
-        self.kv_tail_unit = lcm(
-            self.alignment, *(self.block_sizes[gid] for gid in kv_group_ids)
-        )
-        # Snapshots inside a block (partial prefix-cache hits): a
-        # full-attention delta may end in a tail block keyed at the node's
-        # position, and a Mamba state may sit inside its block.
-        self.sub_block = any(
-            self.block_sizes[gid] > self.alignment for gid in prefix_and_state
-        )
-        # Drafter groups that read only the window before a request's end
-        # (DFlash), by the tokens they read: a hit at `p` for a request of
-        # `L` tokens needs their blocks in `[L - reach, p)`, which lookups
-        # check in the pool. A node holds those its delta covers.
-        self.tail_groups = tail_groups
-        self.cacheable_group_ids = tuple(sorted((*prefix_and_state, *self.tail_groups)))
-        self.hash_block_size = block_pool.hash_block_size
-        self.window_reach = {
-            gid: group.manager_cls.sliding_window_reach(group.manager_config)
-            for gid, group in state_groups.items()
-        }
-        # Window-only layouts: snapshots composed at lookup (`_compose`).
-        self.composable = self.hybrid and not self.pending_group_ids
-
-    def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
-        return block_hashes[position // self.hash_block_size - 1]
-
-    def prefix_bound(self, hashes: Sequence[BlockHash], limit: int) -> int:
-        """A missing full-attention block rules out all snapshots past it.
-
-        Positive probes never imply a hit. Even if the pool has holes, we
-        only prune at an observed miss, retaining possible partial tails.
-        """
-        gid = self.kv_group_ids[0]
-        size = self.block_sizes[gid]
-        lo, hi = 0, limit // size + 1
-        probe = 1
-        while lo + 1 < hi:
-            if self.pool.get_cached_block(self.key(hashes, probe * size), [gid]):
-                lo = probe
-            else:
-                hi = probe
-            probe = (lo + hi) // 2
-        return min(limit, hi * size - 1)
-
-    def held_block(self, key: BlockHashWithGroupId) -> KVCacheBlock | None:
-        """The pool's copy of `key` if a snapshot holds it (a block cached by
-        a running request alone is its own to commit)."""
-        for block in self.pool.cached_copies(key):
-            if block.cache_ref_cnt:
-                return block
-        return None
-
-    def window_at(
-        self,
-        hashes: Sequence[BlockHash],
-        position: int,
-        tables: Sequence[list[KVCacheBlock]] | None = None,
-        states: Mapping[int, KVCacheBlock] | None = None,
-        *,
-        indexed_through: int | None = None,
-    ) -> tuple[list[KVCacheBlock] | None, int]:
-        """Return the window or the next position worth trying.
-
-        Commit walks forward through request tables. Lookup walks backward
-        through held blocks. Probe the edge that rules out the most windows.
-        """
-        out: list[KVCacheBlock] = []
-        for gid, group in self.state_groups.items():
-            if gid in self.pending_group_ids:
-                if states is None or (state := states.get(gid)) is None:
-                    return None, 0
-                out.append(state)
-                continue
-            start, end = group.get_required_context_block_range(position, position)
-            table = tables[gid] if tables is not None else None
-            if table is not None and end > len(table):
-                return None, 0
-            bs = self.block_sizes[gid]
-            window = []
-            indices = (
-                range(start, end) if table is None else range(end - 1, start - 1, -1)
-            )
-            for i in indices:
-                key = make_block_hash_with_group_id(self.key(hashes, (i + 1) * bs), gid)
-                block = table[i] if table is not None else None
-                if block is None or block.block_hash is None:
-                    block = self.held_block(key)
-                elif block.block_hash != key:
-                    block = None
-                if block is None:
-                    reach = self.window_reach[gid]
-                    if table is None:
-                        return None, i * bs if reach else position - self.alignment
-                    if not reach:
-                        return None, 0
-                    # Past the last indexed window, only this table can supply
-                    # a block. Skip the whole gap before trying another window.
-                    if indexed_through is not None and (i + 1) * bs >= indexed_through:
-                        while i + 1 < len(table) and table[i + 1].block_hash is None:
-                            i += 1
-                    return None, (i + 1) * bs + reach
-                window.append(block)
-            if table is not None:
-                window.reverse()
-            if len(self.state_groups) == 1:
-                return window, 0
-            out.extend(window)
-        return out, 0
-
-    def extend_hit(
-        self,
-        block_hashes: list[BlockHash],
-        gid: int,
-        position: int,
-        limit: int,
-    ) -> int:
-        """Find a possible fork beyond the hit without replacing its blocks."""
-        bs = self.block_sizes[gid]
-        hbs = self.hash_block_size
-        end = position
-        for p in range(round_down(position, bs) + bs, limit + 1, bs):
-            if not self.pool.get_cached_block(block_hashes[p // hbs - 1], [gid]):
-                break
-            end = p
-        if not self.allow_partial_hash_hits:
-            return end
-        # Only the first missing full block can have a matching partial key.
-        top = min(limit, round_down(end, bs) + bs - hbs)
-        for i in range(top // hbs, end // hbs, -1):
-            if self.pool.get_cached_block(block_hashes[i - 1], [gid]):
-                return i * hbs
-        return end
-
-    def load_draft(
-        self,
-        block_hashes: Sequence[BlockHash],
-        position: int,
-        num_request_tokens: int,
-        blocks: list[list[KVCacheBlock]],
-    ) -> bool:
-        """A failed candidate must leave the previous hit's draft windows intact."""
-        draft = {}
-        for gid, group in self.tail_groups.items():
-            bs = self.block_sizes[gid]
-            start, end = group.get_required_context_block_range(
-                position, num_request_tokens
-            )
-            window = [self.pool.null_block] * start
-            for i in range(start, end):
-                key = self.key(block_hashes, min((i + 1) * bs, position))
-                cached = self.pool.get_cached_block(key, [gid])
-                if not cached:
-                    return False
-                window.append(cached[0])
-            draft[gid] = window
-        for gid, window in draft.items():
-            blocks[gid] = window
-        return True
-
-
-class SnapshotLRU:
-    """Order unpinned snapshots. Only the cache edits the tree or releases blocks."""
-
-    def __init__(self) -> None:
-        # Eviction candidates, least recently used first (by `last_use`).
-        self.lru: OrderedDict[Snapshot, None] = OrderedDict()
-        # Hybrid: superseded candidates, evicted before `lru` in FIFO order.
-        self.deprioritized: OrderedDict[Snapshot, None] = OrderedDict()
-        self.clock = 0
-        self.tips: dict[BlockHash, BlockHash | None] = {}
-
-    def clear(self) -> None:
-        self.lru.clear()
-        self.deprioritized.clear()
-        self.tips.clear()
-        self.clock = 0
-
-    def candidates(self) -> Iterator[Snapshot]:
-        return itertools.chain(self.deprioritized, self.lru)
-
-    def discard(self, node: Snapshot) -> None:
-        self.lru.pop(node, None)
-        self.deprioritized.pop(node, None)
-
-    def touch(self, node: Snapshot) -> None:
-        self.clock += 1
-        node.last_use = self.clock
-        self.lru[node] = None
-
-    def refresh_chain(self, tip: Snapshot) -> None:
-        for node in tip.chain():
-            self.clock += 1
-            node.last_use = self.clock
-
-    def deprioritize(self, node: Snapshot) -> None:
-        self.discard(node)
-        self.deprioritized[node] = None
-
-    def restore_order(self, node: Snapshot) -> None:
-        """Make `node` a candidate at its place by `last_use`."""
-        if node.pins or node in self.lru:
-            return
-        older = []
-        for n in self.lru:
-            if n.last_use > node.last_use:
-                break
-            older.append(n)
-        self.lru[node] = None
-        self.lru.move_to_end(node, last=False)
-        for n in reversed(older):
-            self.lru.move_to_end(n, last=False)
-
-    def finish_request(
-        self,
-        request: Request,
-        rs: _ReqState,
-        layout: SnapshotLayout,
-        nodes: Mapping[BlockHash, Snapshot],
-    ) -> None:
-        """Age superseded checkpoints, keeping the previous turn for rollback."""
-        if not layout.hybrid:
-            if rs.current_snapshot is not None and rs.current_snapshot.alive:
-                self.refresh_chain(rs.current_snapshot)
-            return
-        if not layout.pending_group_ids:
-            return
-        if request.status not in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        ):
-            return
-        tips = self.tips
-        hashes = request.block_hashes
-        junction = round_down(request.shared_prefix_boundary, layout.alignment)
-        junction_key = None
-        if 0 < junction <= len(hashes) * layout.hash_block_size:
-            junction_key = layout.key(hashes, junction)
-            tips.pop(junction_key, None)
-        hit = layout.key(hashes, rs.num_hit) if rs.num_hit else None
-        tip = rs.current_snapshot.key if rs.current_snapshot is not None else None
-        if tip is None or tip in (hit, junction_key):
-            return
-
-        if (
-            (prev := supersede_tip(tips, hit, tip)) is not None
-            and (node := nodes.get(prev)) is not None
-            and not node.pins
-            and (node.state is not None or not node.children)
-        ):
-            self.deprioritize(node)
-
-        if len(tips) > layout.pool.num_gpu_blocks:
-            self.tips = {
-                k: v
-                for k, v in tips.items()
-                if (entry := nodes.get(k)) is not None and entry.state is not None
-            }
-
-    def victim(self) -> Snapshot | None:
-        """Prefer a snapshot that releases an idle block on its own."""
-        shared = None
-        for node in self.candidates():
-            blocks = node.state if node.children else node.all_blocks()
-            assert blocks is not None
-            for block in blocks:
-                if block.ref_cnt:
-                    continue
-                if block.cache_ref_cnt == 1:
-                    return node
-                if shared is None:
-                    shared = node
-        return shared
-
-
 class SnapshotCache:
     """Track reusable prefixes independently of request block tables.
 
@@ -638,7 +68,7 @@ class SnapshotCache:
     """
 
     def __init__(
-        self, layout: SnapshotLayout, eviction: SnapshotLRU | None = None
+        self, layout: SnapshotLayout, eviction: SnapshotEvictionPolicy | None = None
     ) -> None:
         self.layout = layout
         self.pool = layout.pool
@@ -706,11 +136,10 @@ class SnapshotCache:
         composed = None
         while True:
             node = None
-            for _, candidate in layout.lookup.candidates(
+            for candidate in layout.candidates(
                 block_hashes,
                 min(limit, self.max_position),
                 self.nodes,
-                layout.prefix_bound,
             ):
                 if self.hybrid and candidate.state is None:
                     continue
@@ -857,7 +286,7 @@ class SnapshotCache:
         if self.hybrid and old.state is None and not old.children:
             self._remove(old)
         elif old.state is not None or not old.children:
-            self.eviction.touch(old)
+            self.eviction.add(old)
 
     def committed_length(self, request_id: str) -> int:
         rs = self.reqs.get(request_id)
@@ -911,7 +340,7 @@ class SnapshotCache:
             node.add_draft_blocks(self.layout, block_tables)
             self._insert_snapshot(node)
             if kv_only:
-                self.eviction.touch(node)
+                self.eviction.add(node)
         elif not kv_only:
             if state_blocks is not None and node.state is None:
                 if self.sub_block and self.layout.pending_group_ids:
@@ -940,18 +369,26 @@ class SnapshotCache:
         if node.parent is not None:
             node.parent.children.append(node.key)
 
-    def finish_request(self, request: Request) -> Released:
-        """End this request's use of the cache, including on abort or preemption.
-
-        Full attention refreshes the whole chain. Hybrid snapshots become
-        eviction candidates as the last request moves off each tip.
-        The managers release the request's block references separately.
-        """
-        rs = self.reqs.pop(request.request_id, None)
+    def finish_request(
+        self,
+        request_id: str,
+        *,
+        prompt_length: int | None = None,
+        hit: BlockHash | None = None,
+        junction: BlockHash | None = None,
+    ) -> Released:
+        """Drop the request pin. Only completed turns affect retention."""
+        rs = self.reqs.pop(request_id, None)
         if rs is None:
             return []
-        self.eviction.finish_request(request, rs, self.layout, self.nodes)
+        tip = rs.current_snapshot
+        if not self.hybrid and tip is not None and tip.alive:
+            self.eviction.refresh_chain(tip)
         self._move_pin(rs, None)
+        if prompt_length is not None:
+            self.eviction.finish_turn(
+                tip, hit, junction, prompt_length, self.nodes, self.pool.num_gpu_blocks
+            )
         return self._take_released()
 
     # Eviction.
@@ -959,11 +396,14 @@ class SnapshotCache:
     def evict(self, num_blocks: int) -> Released:
         """Release enough idle blocks to cover the pool's shortfall."""
         while num_blocks > 0:
-            victim = self.eviction.victim()
-            if victim is None:
+            victims = self.eviction.victims(num_blocks)
+            if not victims:
                 self._last_resort(num_blocks)
                 break
-            num_blocks -= self._drop(victim)
+            for victim in victims:
+                num_blocks -= self._drop(victim)
+                if num_blocks <= 0:
+                    break
         return self._take_released()
 
     def _drop(self, node: Snapshot) -> int:
@@ -1039,7 +479,7 @@ class SnapshotCache:
             if parent.children or parent.pins or parent.state is not None:
                 break
             if not self.hybrid:
-                self.eviction.restore_order(parent)
+                self.eviction.add(parent, accessed=False)
                 break
             # A KV-only node with no children and no pins resumes nothing.
             node, parent = parent, parent.parent
@@ -1164,324 +604,3 @@ class SnapshotCache:
         self.eviction.clear()
         self.reqs.clear()
         self._covered.clear()
-
-
-class SnapshotKVCacheCoordinator(KVCacheCoordinator):
-    """Prefix caching by snapshot: one cache over every prefix-cacheable
-    group, classified by `snapshot_storage`. Needs a full-attention
-    group."""
-
-    def __init__(
-        self,
-        kv_cache_config: KVCacheConfig,
-        max_model_len: int,
-        max_in_flight_tokens: int,
-        enable_kv_cache_events: bool,
-        dcp_world_size: int,
-        scheduler_block_size: int,
-        hash_block_size: int,
-        metrics_collector: KVCacheMetricsCollector | None = None,
-        num_hash_lookahead_tokens: int = 0,
-        allow_partial_hash_hits: bool = True,
-    ):
-        super().__init__(
-            kv_cache_config,
-            max_model_len,
-            max_in_flight_tokens,
-            True,
-            enable_kv_cache_events,
-            dcp_world_size=dcp_world_size,
-            scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-            metrics_collector=metrics_collector,
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-        groups = kv_cache_config.kv_cache_groups
-        kv_group_ids: list[int] = []
-        state_groups: dict[int, PrefixLookupGroup] = {}
-        pending_group_ids: list[int] = []
-        self._checkpoints: dict[str, dict[int, dict[int, KVCacheBlock]]] = {}
-        tail_groups: dict[int, PrefixLookupGroup] = {}
-        for gid, (group, manager) in enumerate(zip(groups, self.single_type_managers)):
-            if not group.prefix_cacheable:
-                continue
-            kind = snapshot_storage(group)
-            if kind == "prefix":
-                kv_group_ids.append(gid)
-                continue
-            lookup = PrefixLookupGroup(group.manager_config, manager.block_size, [gid])
-            if kind == "tail":
-                tail_groups[gid] = lookup
-            else:
-                state_groups[gid] = lookup
-                if kind == "checkpoint":
-                    pending_group_ids.append(gid)
-                    manager.on_checkpoint = self._record_checkpoint
-        # Partial hits as `HybridKVCacheCoordinator` has them: snapshots then
-        # sit on hash-block boundaries inside a block.
-        self.enable_partial_hash_hits = allow_partial_hash_hits and (
-            partial_hash_hits_enabled(
-                groups,
-                hash_block_size,
-                dcp_world_size,
-                [type(manager) for manager in self.single_type_managers],
-            )
-        )
-        alignment = (
-            hash_block_size if self.enable_partial_hash_hits else scheduler_block_size
-        )
-        for manager in self.single_type_managers:
-            manager.cache_hit_alignment_tokens = alignment
-        if kv_cache_config.cache_hit_alignment_tokens not in (None, alignment):
-            raise ValueError(
-                "Expected prefix-cache hits every "
-                f"{kv_cache_config.cache_hit_alignment_tokens}"
-                f" tokens but the KV cache groups require {alignment}."
-            )
-        self.layout = SnapshotLayout(
-            self.block_pool,
-            self.group_block_sizes,
-            kv_group_ids,
-            state_groups,
-            scheduler_block_size=scheduler_block_size,
-            allow_partial_hash_hits=self.enable_partial_hash_hits,
-            pending_group_ids=pending_group_ids,
-            tail_groups=tail_groups,
-        )
-        self.snapshot_cache = SnapshotCache(self.layout)
-        # Previously checked window positions, valid until a sibling adds a window.
-        self._checked_windows: dict[str, tuple[int, int]] = {}
-        self.block_pool.prefix_cache = self.snapshot_cache
-        # As on `HybridKVCacheCoordinator` (read by the aux output connector).
-        self.full_attention_group_id = kv_group_ids[0]
-
-    def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
-        # As `HybridKVCacheCoordinator`: sub-block Mamba tails publish only at
-        # the exact chunk end.
-        if self.enable_partial_hash_hits:
-            return num_computed_tokens
-        return round_down(num_computed_tokens, self.scheduler_block_size)
-
-    def find_longest_cache_hit(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-        num_request_tokens: int | None = None,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        hit = self.snapshot_cache.match(
-            block_hashes, max_cache_hit_length, num_request_tokens
-        )
-        return (
-            cast(tuple[list[KVCacheBlock], ...], hit.blocks),
-            hit.num_tokens,
-            hit.extra,
-        )
-
-    def new_step_starts(self) -> None:
-        super().new_step_starts()
-        self.snapshot_cache.new_step_starts()
-
-    def _record_checkpoint(
-        self, request_id: str, gid: int, position: int, block: KVCacheBlock
-    ) -> None:
-        """Stage the manager's own state until all groups finish caching."""
-        if position % self.snapshot_cache.alignment == 0 and not block.cache_ref_cnt:
-            self._checkpoints.setdefault(request_id, {}).setdefault(position, {})[
-                gid
-            ] = block
-
-    def _commit_snapshots(
-        self,
-        request: Request,
-        tables: Sequence[list[KVCacheBlock]],
-        *,
-        final_length: int | None = None,
-    ) -> None:
-        """Commit complete recovery points from a load, prefill or decode."""
-        cache = self.snapshot_cache
-        pool = self.block_pool
-        rid = request.request_id
-        layout = self.layout
-        checkpoints = self._checkpoints.pop(rid, {})
-        start = cache.committed_length(rid)
-        if layout.pending_group_ids:
-            # Only positions actually produced by a checkpoint group can resume.
-            positions: Iterable[int] = sorted(checkpoints)
-        else:
-            end = min(
-                self.single_type_managers[gid].num_cached_block.get(rid, 0)
-                * self.group_block_sizes[gid]
-                for gid in layout.kv_group_ids
-            )
-            if layout.composable:
-                previous = self._checked_windows.pop(rid, None)
-                # On free, retained windows can appear behind the cursor.
-                if final_length is None:
-                    if previous is not None and previous[0] == cache.window_version:
-                        start = max(
-                            start, round_down(min(previous[1], end), layout.alignment)
-                        )
-                    self._checked_windows[rid] = (cache.window_version, end)
-            positions = range(start + layout.alignment, end + 1, layout.alignment)
-
-        # A later pass can use newly loaded blocks or a sibling's window.
-        blocked_until = start + layout.alignment
-        # Only partial-block events need the original request's token metadata.
-        cache_partial_block = (
-            partial(pool.cache_partial_block, request) if layout.sub_block else None
-        )
-        for p in positions:
-            if p < blocked_until:
-                continue
-            state = None
-            if checkpoints and len(layout.pending_group_ids) == len(
-                layout.state_groups
-            ):
-                # Checkpoint-only groups have already supplied the exact state.
-                groups = checkpoints[p]
-                if len(groups) != len(layout.pending_group_ids):
-                    continue
-                state = [groups[gid] for gid in layout.pending_group_ids]
-            elif layout.hybrid:
-                state, blocked_until = layout.window_at(
-                    request.block_hashes,
-                    p,
-                    tables,
-                    checkpoints.get(p),
-                    indexed_through=cache.max_position,
-                )
-                if state is None:
-                    continue
-            released = cache.commit(
-                rid,
-                prefix_hash=layout.key(request.block_hashes, p),
-                position=p,
-                block_tables=tables,
-                state_blocks=state,
-                cache_partial_block=cache_partial_block,
-            )
-            if released:
-                pool.release_cache_held(released)
-
-        if final_length is not None and layout.kv_tail_unit < self.scheduler_block_size:
-            # Keep complete KV after the final checkpoint for future forks.
-            last = round_down(final_length, self.scheduler_block_size)
-            end = round_down(final_length, layout.kv_tail_unit)
-            if last <= cache.committed_length(rid) < end:
-                released = cache.commit(
-                    rid,
-                    prefix_hash=layout.key(request.block_hashes, end),
-                    position=end,
-                    block_tables=tables,
-                    state_blocks=None,
-                )
-                pool.release_cache_held(released)
-        if checkpoints:
-            # Discard states from incomplete recovery points.
-            pool.evict_blocks(
-                [
-                    block.block_id
-                    for groups in checkpoints.values()
-                    for block in groups.values()
-                    if not block.cache_ref_cnt
-                ]
-            )
-
-    def cache_blocks(self, request: Request, num_computed_tokens: int) -> None:
-        rid = request.request_id
-        if self.layout.composable and not self.enable_partial_hash_hits:
-            # No group can publish another full block before the next
-            # scheduler boundary. A sibling can still supply a missing window.
-            checked = self._checked_windows.get(rid)
-            if (
-                checked is not None
-                and checked[0] == self.snapshot_cache.window_version
-                and checked[1] == self.get_num_cacheable_tokens(num_computed_tokens)
-            ):
-                return
-        self._cache_group_blocks(request, num_computed_tokens)
-        if self.layout.pending_group_ids and rid not in self._checkpoints:
-            return
-        self._commit_snapshots(request, self.get_blocks(rid))
-
-    def _cache_windows_on_free(
-        self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
-    ) -> None:
-        """Hash the windows ending at the same boundary as the decode state."""
-        if not 0 < boundary <= len(request.block_hashes) * self.layout.hash_block_size:
-            return
-        for gid, group in self.layout.state_groups.items():
-            if gid in self.layout.pending_group_ids:
-                continue
-            bs = self.group_block_sizes[gid]
-            start, end = group.get_required_context_block_range(boundary, boundary)
-            blocks = tables[gid]
-            if end > len(blocks):
-                continue
-            self.block_pool.cache_full_blocks(
-                request=request,
-                blocks=blocks,
-                num_cached_blocks=start,
-                num_full_blocks=end,
-                block_size=bs,
-                kv_cache_group_id=gid,
-                block_mask=[b.block_hash is None for b in blocks[start:end]],
-                materialized=True,
-            )
-
-    def _finish_request(self, request: Request) -> None:
-        """Finish cache bookkeeping while the managers still hold the blocks."""
-        cache = self.snapshot_cache
-        tables = self.get_blocks(request.request_id)
-        hit_length = cache.local_hit_length(request.request_id)
-        self._rollback_uncomputed_blocks(request, tables, hit_length)
-        for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
-        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
-        boundary = round_down(processed, self.scheduler_block_size)
-        self._cache_windows_on_free(request, tables, boundary)
-        self._commit_snapshots(request, tables, final_length=processed)
-        if cache.sub_block:
-            self._discard_unused_hashes(tables)
-        self.block_pool.release_cache_held(cache.finish_request(request))
-
-    def _rollback_uncomputed_blocks(
-        self, request: Request, tables: Sequence[list[KVCacheBlock]], hit_length: int
-    ) -> None:
-        # Blocks this request hashed for a step that never ran (preempted
-        # inside the scheduling step that cached them) hold no KV. A failed
-        # async load frees the request at 0 computed tokens; its hit stays.
-        # Only the partial block and later slots can extend past the
-        # computed prefix. Earlier full blocks cannot need rollback.
-        start = max(hit_length, request.num_computed_tokens)
-        for gid in self.layout.cacheable_group_ids:
-            for block in tables[gid][start // self.group_block_sizes[gid] :]:
-                if (
-                    block.block_hash is not None
-                    and block.block_hash_num_tokens is not None
-                    and block.block_hash_num_tokens > request.num_computed_tokens
-                ):
-                    self.block_pool.evict_blocks((block.block_id,))
-
-    def _discard_unused_hashes(self, tables: Sequence[list[KVCacheBlock]]) -> None:
-        cache = self.snapshot_cache
-        pool = self.block_pool
-        # A held block always keeps its full key. Only partial or additional
-        # keys can need trimming.
-        for gid in self.layout.cacheable_group_ids:
-            bs = self.group_block_sizes[gid]
-            for i, block in enumerate(tables[gid]):
-                if block.cache_ref_cnt and (
-                    block.block_hash_num_tokens != (i + 1) * bs
-                    or len(pool.block_keys(block)) > 1
-                ):
-                    pool.retain_block_hashes(block, cache.kept_keys(block))
-
-    def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        self._finish_request(request)
-        return self._order_blocks_for_free(
-            [
-                m.pop_blocks_for_free(request.request_id)
-                for m in self.single_type_managers
-            ]
-        )

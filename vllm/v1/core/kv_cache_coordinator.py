@@ -639,10 +639,8 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         return hit_blocks, hit_length, 0
 
 
-class HybridKVCacheCoordinator(KVCacheCoordinator):
-    """KV cache coordinator for hybrid models with multiple KV cache types, and
-    thus multiple kv cache groups.
-    """
+class MultiGroupKVCacheCoordinator(KVCacheCoordinator):
+    """Shared group layout, hit alignment and per-group transfer lookup."""
 
     def __init__(
         self,
@@ -741,7 +739,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         self.attention_groups = prefix_lookup_groups(groups)
 
         assert self.attention_groups, (
-            "HybridKVCacheCoordinator requires at least one cacheable group."
+            "At least one KV cache group must support prefix caching."
         )
 
         # Put full attention first: its efficient left-to-right scan provides
@@ -768,6 +766,48 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         if self.enable_partial_hash_hits:
             return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
+
+    def find_longest_cache_hit_per_group(
+        self,
+        block_hashes: list[BlockHash],
+        max_cache_hit_length: int,
+        num_request_tokens: int | None = None,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
+        """Like find_longest_cache_hit but evaluates each group independently.
+
+        Returns:
+            (blocks_per_group, hit_lengths_per_group)
+
+        """
+        if num_request_tokens is None:
+            num_request_tokens = max_cache_hit_length + 1
+        num_groups = len(self.kv_cache_config.kv_cache_groups)
+        hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
+        hit_lengths: list[int] = [0] * num_groups
+
+        for manager_config, block_size, group_ids in self.attention_groups:
+            manager_cls = manager_config.manager_cls
+            manager = self.single_type_managers[group_ids[0]]
+            blocks, group_hit = manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,
+                max_length=max_cache_hit_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=manager.block_pool,
+                block_size=block_size,
+                manager_config=manager_config,
+                alignment_tokens=self._cache_hit_alignment_tokens,
+                dcp_world_size=manager.dcp_world_size,
+                num_request_tokens=num_request_tokens,
+            )
+            for gid, blks in zip(group_ids, blocks):
+                hit_blocks[gid] = blks
+                hit_lengths[gid] = group_hit
+
+        return tuple(hit_blocks), tuple(hit_lengths)
+
+
+class HybridKVCacheCoordinator(MultiGroupKVCacheCoordinator):
+    """Reconcile per-group block hits at a common prefix boundary."""
 
     def _order_blocks_for_free(
         self, tables: list[list[KVCacheBlock]]
@@ -926,44 +966,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         )
         return cache_hit_blocks, hit_length, num_uncached_common_prefix_tokens
 
-    def find_longest_cache_hit_per_group(
-        self,
-        block_hashes: list[BlockHash],
-        max_cache_hit_length: int,
-        num_request_tokens: int | None = None,
-    ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        """Like find_longest_cache_hit but evaluates each group independently.
-
-        Returns:
-            (blocks_per_group, hit_lengths_per_group)
-
-        """
-        if num_request_tokens is None:
-            num_request_tokens = max_cache_hit_length + 1
-        num_groups = len(self.kv_cache_config.kv_cache_groups)
-        hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
-        hit_lengths: list[int] = [0] * num_groups
-
-        for manager_config, block_size, group_ids in self.attention_groups:
-            manager_cls = manager_config.manager_cls
-            manager = self.single_type_managers[group_ids[0]]
-            blocks, group_hit = manager_cls.find_longest_cache_hit(
-                block_hashes=block_hashes,
-                max_length=max_cache_hit_length,
-                kv_cache_group_ids=group_ids,
-                block_pool=manager.block_pool,
-                block_size=block_size,
-                manager_config=manager_config,
-                alignment_tokens=self._cache_hit_alignment_tokens,
-                dcp_world_size=manager.dcp_world_size,
-                num_request_tokens=num_request_tokens,
-            )
-            for gid, blks in zip(group_ids, blocks):
-                hit_blocks[gid] = blks
-                hit_lengths[gid] = group_hit
-
-        return tuple(hit_blocks), tuple(hit_lengths)
-
 
 def get_kv_cache_coordinator(
     kv_cache_config: KVCacheConfig,
@@ -979,8 +981,9 @@ def get_kv_cache_coordinator(
     allow_partial_hash_hits: bool = True,
     prefix_caching_mode: PrefixCachingMode = "block",
 ) -> KVCacheCoordinator:
+    multi_group_cls: type[MultiGroupKVCacheCoordinator] = HybridKVCacheCoordinator
     if enable_caching and prefix_caching_mode != "block":
-        from vllm.v1.core.snapshot_prefix_cache import (
+        from vllm.v1.core.snapshot_kv_cache_coordinator import (
             SnapshotKVCacheCoordinator,
             snapshot_layout_error,
             snapshot_storage,
@@ -1004,18 +1007,7 @@ def get_kv_cache_coordinator(
             logger.info_once("Using block prefix caching for %s.", reason)
         else:
             logger.info_once("Using snapshot prefix caching.")
-            return SnapshotKVCacheCoordinator(
-                kv_cache_config,
-                max_model_len,
-                max_in_flight_tokens,
-                enable_kv_cache_events,
-                dcp_world_size=dcp_world_size,
-                scheduler_block_size=scheduler_block_size,
-                hash_block_size=hash_block_size,
-                metrics_collector=metrics_collector,
-                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-                allow_partial_hash_hits=allow_partial_hash_hits,
-            )
+            multi_group_cls = SnapshotKVCacheCoordinator
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
             kv_cache_config,
@@ -1041,7 +1033,7 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    return HybridKVCacheCoordinator(
+    return multi_group_cls(
         kv_cache_config,
         max_model_len,
         max_in_flight_tokens,

@@ -10,11 +10,13 @@ from vllm.v1.core.kv_cache_utils import (
     get_group_id,
     make_block_hash_with_group_id,
 )
+from vllm.v1.core.snapshot_eviction import SnapshotLRU
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 
 def check_cache(cache: SnapshotCache, quiescent: bool = False) -> None:
     """Check ownership, including reusable free blocks that still have a hash."""
+    assert isinstance(cache.eviction, SnapshotLRU)
     holds: Counter[int] = Counter()
     g = cache.alignment
     for key, node in cache.nodes.items():

@@ -44,11 +44,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SinkFullAttentionManager,
     SparseSlidingWindowManager,
 )
-from vllm.v1.core.snapshot_prefix_cache import (
-    Snapshot,
-    SnapshotCache,
-    SnapshotKVCacheCoordinator,
-)
+from vllm.v1.core.snapshot import Snapshot
+from vllm.v1.core.snapshot_eviction import SnapshotLRU
+from vllm.v1.core.snapshot_kv_cache_coordinator import SnapshotKVCacheCoordinator
+from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
@@ -485,6 +484,35 @@ def _turn(scheduler: Scheduler, tokens: list[int]) -> Snapshot:
     return _cache(scheduler).nodes[request.block_hashes[pos // BS - 1]]
 
 
+def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    roots = [_turn(scheduler, [i] * 17) for i in range(4)]
+    cache = _cache(scheduler)
+    pool = scheduler.kv_cache_manager.block_pool
+    # The oldest snapshot cannot free anything until its reader is done.
+    readers = roots[0].all_blocks()
+    pool.touch(readers)
+    assert cache.eviction.victims(3) == roots[1:3]
+    pool.release_cache_held(cache.evict(3))
+    assert list(cache.nodes.values()) == [roots[0], roots[3]]
+    pool.free_blocks(readers)
+    check_cache(cache, quiescent=True)
+
+
+@pytest.mark.parametrize("decode_first", [False, True])
+def test_decode_eviction_order(decode_first: bool):
+    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=48)
+    cache = _cache(scheduler)
+    cache.eviction = SnapshotLRU(decode_first=decode_first)
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt, max_tokens=30))
+    labels = {n: str(n.position) for n in cache.nodes.values() if n.state is not None}
+    assert sorted(labels.values()) == ["32", "64"]
+    assert _eviction_order(scheduler, labels) == (
+        ["64", "32"] if decode_first else ["32", "64"]
+    )
+
+
 @pytest.mark.parametrize("layout", ["mamba", "full", "swa"])
 def test_superseded_turn_goes_first(layout: str):
     """Block mode's `_deprioritize_superseded_state`: a superseded state goes
@@ -503,6 +531,7 @@ def test_superseded_turn_goes_first(layout: str):
             node = _turn(scheduler, list(range(base, base + end)))
             labels[node] = f"{name}{turn + 1}"
     if layout != "mamba":
+        assert isinstance(cache.eviction, SnapshotLRU)
         assert not cache.eviction.deprioritized and not cache.eviction.tips
     order = _eviction_order(scheduler, labels)
     assert (
@@ -527,6 +556,7 @@ def test_fork_point_is_not_deprioritized():
     labels[_turn(scheduler, x[:53])] = "x2"
     labels[_turn(scheduler, a + [2] * 21)] = "y2"
     labels[_turn(scheduler, x)] = "x3"
+    assert isinstance(cache.eviction, SnapshotLRU)
     assert not cache.eviction.deprioritized
     assert _eviction_order(scheduler, labels) == ["b", "a1", "y2", "x2", "x3"]
 
@@ -769,6 +799,7 @@ def test_window_probe_borrows_until_allocation():
     assert _hit(scheduler, probe) < 48
     _run(scheduler, _request(prompt[:40]))
     cache = _cache(scheduler)
+    assert isinstance(cache.eviction, SnapshotLRU)
     before = list(cache.eviction.lru)
     request = _request(probe)
     manager = scheduler.kv_cache_manager
@@ -810,6 +841,7 @@ def test_shared_window_blocks_are_reclaimed():
     _run(scheduler, _request(prompt))
     _run(scheduler, _request(prompt[:96] + list(range(500, 533))))
     n96, n112, n128 = sorted(cache.nodes.values(), key=lambda n: n.position)
+    assert isinstance(cache.eviction, SnapshotLRU)
     assert list(cache.eviction.lru) == [n96, n112, n128]
     readers = [b for n in cache.eviction.lru for b in n.blocks[0]]
     readers += [
@@ -1173,6 +1205,7 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     check_cache(cache)
     _run(scheduler)
     assert scheduler.reset_prefix_cache()
+    assert isinstance(cache.eviction, SnapshotLRU)
     assert not cache.nodes and not cache.eviction.lru
     assert not any(
         b.cache_ref_cnt for b in scheduler.kv_cache_manager.block_pool.blocks
@@ -1185,17 +1218,14 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
 # Supported and unsupported setups.
 
 
-@pytest.mark.parametrize(
-    ("name", "role"),
-    [
-        ("NixlConnector", "kv_producer"),
-        ("OffloadingConnector", "kv_both"),
-    ],
-)
-def test_connectors_run_block_mode(name: str, role: str):
-    """Unverified connectors keep block prefix caching: `auto` falls back to it and
-    an explicit snapshot request is rejected."""
-    vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role=role)
+@pytest.mark.parametrize("name", ["ExampleConnector", "SimpleCPUOffloadConnector"])
+def test_unsupported_connector_falls_back_only_in_auto(name: str):
+    config = (
+        {"kv_offload_backend": "disk"} if name == "SimpleCPUOffloadConnector" else {}
+    )
+    vllm_config = pd_utils.create_vllm_config(
+        kv_connector=name, kv_role="kv_both", kv_connector_extra_config=config
+    )
     vllm_config.cache_config.prefix_caching_mode = "auto"
     vllm_config._verify_prefix_caching_mode()
     assert vllm_config.cache_config.prefix_caching_mode == "block"
@@ -1456,7 +1486,7 @@ def test_rejected_commit_adds_no_key():
     assert not cache.reqs[request.request_id].committing
     assert tail.block_hash is None
     assert len(pool.cached_block_hash_to_block) == num_keys
-    pool.release_cache_held(cache.finish_request(request))
+    pool.release_cache_held(cache.finish_request(request.request_id))
     pool.free_blocks([tail, state])
     check_cache(cache, quiescent=True)
 
@@ -1615,13 +1645,88 @@ def test_full_attention_groups_evict_a_position_together(
 
 
 @pytest.mark.parametrize("mode", ["auto", "snapshot", "block"])
-def test_mooncake_store_keeps_local_cache_mode(mode):
-    config = pd_utils.create_vllm_config(
-        kv_connector="MooncakeStoreConnector", kv_role="kv_both"
-    )
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+        "MooncakeStoreConnector",
+        "MooncakeConnector",
+        "MooncakePullConnector",
+        "NixlConnector",
+        "NixlPullConnector",
+        "NixlPushConnector",
+    ],
+)
+def test_connector_keeps_local_cache_mode(mode, connector):
+    config = pd_utils.create_vllm_config(kv_connector=connector, kv_role="kv_both")
     config.cache_config.prefix_caching_mode = mode
     config._verify_prefix_caching_mode()
     assert config.cache_config.prefix_caching_mode == mode
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_cpu_offload_restores_snapshot(lazy):
+    from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion
+    from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
+        SimpleCPUOffloadConnector,
+    )
+    from vllm.v1.simple_kv_offload.metadata import SimpleCPUOffloadMetadata
+
+    config = pd_utils.create_vllm_config(
+        block_size=BS,
+        max_num_batched_tokens=512,
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"num_cpu_blocks": 64, "lazy_offload": lazy},
+    )
+    kv = pd_utils.make_kv_cache_config(
+        BS, mamba_enabled=True, num_blocks=32, enable_prefix_caching=True
+    )
+    kv.prefix_cache_retention_interval = 0
+    scheduler = pd_utils.create_scheduler(
+        config, num_blocks=32, kv_cache_config=kv, hash_block_size=BS
+    )
+    tokens = list(range(65))
+    req = _request(tokens)
+    scheduler.add_request(req)
+    assert isinstance(scheduler.connector, SimpleCPUOffloadConnector)
+    offload = scheduler.connector.scheduler_manager
+    assert offload is not None
+    # Lazy offload sees idle blocks on the step after the request finishes.
+    for _ in range(5):
+        idle = req.is_finished()
+        meta = _step(scheduler).kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        if meta.store_event >= 0:
+            simulate_store_completion(offload, meta.store_event)
+        elif idle and not offload.has_pending_stores():
+            break
+    assert _cache(scheduler).nodes and scheduler.reset_prefix_cache(
+        reset_connector=False
+    )
+    req = _request(tokens)
+    scheduler.add_request(req)
+    _step(scheduler)
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not _cache(scheduler).nodes
+    _step(scheduler, finished_recving={req.request_id})
+    assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == 64
+    assert _hit(scheduler, tokens) == 64
+
+
+def test_remote_state_cannot_replace_missing_window():
+    scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    tokens = list(range(97))
+    _run(scheduler, _request(tokens[:72]))
+    node = next(n for n in _cache(scheduler).nodes.values() if n.position == 64)
+    assert node.state
+    manager.evict_blocks({node.state[0].block_id})
+    req = _request(tokens)
+    req.kv_transfer_params = {"do_remote_prefill": True}
+    _, length, _, diverged = manager.get_computed_blocks_for_connector(req)
+    assert not diverged and length == _hit(scheduler, tokens) < 64
 
 
 @pytest.mark.parametrize("failed", [True, False])

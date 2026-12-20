@@ -617,7 +617,7 @@ class SimpleCPUOffloadScheduler:
     ]:
         """Offload cached GPU blocks near eviction.
 
-        Walks the GPU free queue from its head, counting blocks that are
+        Walks idle GPU blocks, counting blocks that are
         free-or-offloaded (safe for the allocator to evict). Stops when
         target_free blocks are covered or CPU capacity is reached.
         """
@@ -630,8 +630,8 @@ class SimpleCPUOffloadScheduler:
 
         gpu_ids: list[int] = []
 
-        for info in kv_cache_manager.iter_free_block_hashes(self._target_free):
-            if len(gpu_ids) >= num_cpu_free:
+        for covered, node in enumerate(gpu_pool.iter_idle_blocks()):
+            if covered >= self._target_free or len(gpu_ids) >= num_cpu_free:
                 break
 
             bhash = info.block_hash

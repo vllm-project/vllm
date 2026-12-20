@@ -1569,11 +1569,26 @@ class VllmConfig:
         if self.parallel_config.prefill_context_parallel_size > 1:
             unsupported = "prefill context parallelism"
         elif transfer is not None and transfer.kv_connector:
-            # The store supplies a complete prefix using its existing block
-            # protocol. Draft windows need a request-length-aware load plan.
+            # These connectors transfer blocks into request-owned slots.
+            # Draft windows need a request-length-aware load plan.
             if (
-                transfer.kv_connector == "MooncakeStoreConnector"
+                transfer.kv_connector
+                in {
+                    "OffloadingConnector",
+                    "SimpleCPUOffloadConnector",
+                    "MooncakeStoreConnector",
+                    "MooncakeConnector",
+                    "MooncakePullConnector",
+                    "NixlConnector",
+                    "NixlPullConnector",
+                    "NixlPushConnector",
+                }
                 and not transfer.kv_connector_module_path
+                and not (
+                    transfer.kv_connector == "SimpleCPUOffloadConnector"
+                    and transfer.kv_connector_extra_config.get("kv_offload_backend")
+                    == "disk"
+                )
                 and self.speculative_config is None
                 and self.parallel_config.decode_context_parallel_size == 1
             ):

@@ -12,7 +12,7 @@ from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
-    HybridKVCacheCoordinator,
+    MultiGroupKVCacheCoordinator,
     get_kv_cache_coordinator,
     replay_boundaries,
 )
@@ -39,7 +39,8 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
-    from vllm.v1.core.snapshot_prefix_cache import Snapshot, SnapshotCache
+    from vllm.v1.core.snapshot import Snapshot
+    from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 
 logger = init_logger(__name__)
 
@@ -434,7 +435,7 @@ class KVCacheManager:
         if not self.prefix_cache_lookup_enabled(request):
             return (0,) * self.num_kv_cache_groups
         coordinator = self.coordinator
-        if isinstance(coordinator, HybridKVCacheCoordinator):
+        if isinstance(coordinator, MultiGroupKVCacheCoordinator):
             _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
                 request.block_hashes, request.num_tokens - 1
             )
@@ -571,7 +572,7 @@ class KVCacheManager:
         coordinator = self.coordinator
         if not (
             self.kv_cache_config.has_mamba_layers
-            and isinstance(coordinator, HybridKVCacheCoordinator)
+            and isinstance(coordinator, MultiGroupKVCacheCoordinator)
             and coordinator.full_attention_group_id is not None
         ):
             return *self.get_computed_blocks(request, max_cache_hit_length), False
@@ -580,23 +581,36 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        # Only a longer attention prefix can save a transfer. A local
+        # restart always requires a complete snapshot.
+        local = None
+        if self.snapshot_cache is not None:
+            local = self.get_computed_blocks(request, max_cache_hit_length)
+            if not local[2] or not request.kv_transfer_params:
+                return *local, False
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits) or any(
-            hit < per_group_hits[fa_group_id]
-            for hit, group in zip(
-                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
-            )
-            if group.prefix_cacheable
-            and not issubclass(group.manager_cls, MambaManager)
-        ):
-            # Attention KV must cover the local boundary; only a shorter Mamba
-            # state can be supplied by the connector.
+        num_local = per_group_hits[fa_group_id]
+        if local is not None:
+            hit, num_tokens, _ = local
+            # Transfers replace the recurrent state. Every other cacheable
+            # group must already cover the proposed attention prefix.
+            if num_local <= num_tokens or any(
+                length > num_local
+                or (length < num_local and manager.snapshot_storage != "checkpoint")
+                for manager, length in zip(
+                    coordinator.single_type_managers, per_group_hits
+                )
+            ):
+                return *local, False
+            parent = hit.snapshot if isinstance(hit, SnapshotHit) else None
+            return SnapshotHit(computed, parent, num_local), num_local, 0, True
+        if any(hit > num_local for hit in per_group_hits):
+            # A state beyond the attention prefix cannot be reused here.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
