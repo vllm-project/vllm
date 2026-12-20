@@ -75,7 +75,6 @@ def test_flashinfer_autotune_vision_gemms(
                     profiles[key] = tactic
         return profiles
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
     embeddings = []
     for skip_mm_profiling in (True, False):
@@ -165,7 +164,6 @@ def test_flashinfer_autotune_data_parallel_encoder_cache(
             qkv.output_size_per_partition,
         )
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
     previous_snapshot = None
     outputs = []

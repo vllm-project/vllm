@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The shared expert of a few decode tokens beside the mega MoE kernel.
 
-The mega kernel's 16-CTA clusters take most of every GPC's SMs, and DeepGEMM's
+The mega kernel's clusters take most of every GPC's SMs, and DeepGEMM's
 large-shared-memory CTAs cannot share an SM with them, so the two slow each
 other down. These two GEMVs use a few KB of shared memory, at most 128 registers
 per thread and the largest carveout, so they run on SMs the clusters already
@@ -11,8 +11,8 @@ and follow the stock rounding: FP8 activations per 128 with the stock scale rule
 FP32 sums, BF16 gate/up and SwiGLU outputs.
 
 Each warp loads its weight rows into registers before the PDL wait. After it, each
-CTA quantizes the activations once into shared memory, and lane l takes 16-byte
-chunk l of every 512 bytes of a row. Products run as mixed-precision FMAs: FP8
+CTA quantizes the activations once into shared memory, and each warp splits
+its rows evenly across lanes. Products run as mixed-precision FMAs: FP8
 weights and activations widen exactly to F16 pairs, which `fma.rn.f32.f16`
 multiplies exactly and adds in FP32, one instruction per product.
 """
@@ -121,6 +121,7 @@ def _reduce_rows(values, lane):
     returns the sum of value `(lane >> shift) % len(values)` and `shift`.
     Each halving step trades half the values with the partner lane."""
     count = len(values)
+    assert count in (1, 2, 4, 8, 16, 32)
     offset = 16
     while count > 1:
         half = count // 2
@@ -261,16 +262,17 @@ def _store_rows(values, lane, out, first, n, rows):
 
 class _DownKernel:
     """BF16 [tokens, n] = clamped SwiGLU of the BF16 gate/up rows, FP8-quantized,
-    times the FP8 [n, 512] down weight."""
+    times the FP8 [n, inter] down weight."""
 
     def __init__(
         self, n: int, inter: int, tokens: int, rows: int, limit: float, ue8m0: bool
     ):
-        assert inter == 512 and n % (WARPS * rows) == 0
-        assert GROUP % (WARPS * rows) == 0 and inter // THREADS * 32 == GROUP
+        assert inter in (256, 512)
+        self.warps = inter // GROUP  # one warp quantizes each 128-value group
+        assert n % (self.warps * rows) == 0 and GROUP % (self.warps * rows) == 0
         self.n, self.inter, self.tokens, self.rows = n, inter, tokens, rows
         self.limit, self.ue8m0 = limit, ue8m0
-        self.ctas = n // (WARPS * rows)
+        self.ctas = n // (self.warps * rows)
         self.smem = tokens * (inter + inter // GROUP * 4)
 
     @cute.jit
@@ -279,7 +281,7 @@ class _DownKernel:
         st: cuda.CUstream,
     ):  # fmt: skip
         self.kernel(w, s, gate_up, out).launch(
-            grid=(self.ctas, 1, 1), block=(THREADS, 1, 1), smem=self.smem,
+            grid=(self.ctas, 1, 1), block=(32 * self.warps, 1, 1), smem=self.smem,
             min_blocks_per_mp=CTAS_PER_SM, stream=st, use_pdl=True,
         )  # fmt: skip
 
@@ -297,15 +299,16 @@ class _DownKernel:
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
         cta, _, _ = cute.arch.block_idx()
-        first = (cta * WARPS + warp) * rows
-        words = cute.make_rmem_tensor(cute.make_layout((rows, 4)), Uint32)
+        first = (cta * self.warps + warp) * rows
+        per = inter // 32  # FP8 values per lane of a down-projection row
+        group = lane * per // GROUP
+        words = cute.make_rmem_tensor(cute.make_layout((rows, per // 4)), Uint32)
         for r in cutlass.range_constexpr(rows):
-            got = load_vector(
-                w.iterator + Int64(first + r) * inter + lane * 16, cache="weight"
-            )
-            for i in cutlass.range_constexpr(4):
+            src = w.iterator + Int64(first + r) * inter + lane * per
+            got = load_words(src, count=per // 4, evict_first=True, mutable=True)
+            for i in cutlass.range_constexpr(per // 4):
                 words[r, i] = got[i]
-        w_scale = s[first // GROUP, lane // 8]
+        w_scale = s[first // GROUP, group]
 
         cute.arch.griddepcontrol_wait()
         cute.arch.griddepcontrol_launch_dependents()
@@ -344,14 +347,14 @@ class _DownKernel:
         activations, combined = [], []
         for t in cutlass.range_constexpr(tokens):
             got = load_words(
-                quantized + t * inter // 4 + lane * 4, count=4, shared=True
+                quantized + (t * inter + lane * per) // 4, count=per // 4, shared=True
             )
             activations.append([h for word in got for h in _f16x4(word)])
-            index = t * (inter // GROUP) + lane // 8
+            index = t * (inter // GROUP) + group
             combined.append(_load_scale(h_scales, index) * w_scale)
         partials = [[None] * rows for _ in range(tokens)]
         for r in cutlass.range_constexpr(rows):
-            weights = [h for i in range(4) for h in _f16x4(words[r, i])]
+            weights = [h for i in range(per // 4) for h in _f16x4(words[r, i])]
             for t in cutlass.range_constexpr(tokens):
                 part = _dot(weights, activations[t], Float32(0.0))
                 partials[t][r] = part * combined[t]
@@ -362,7 +365,7 @@ class _DownKernel:
 
 def block_scales(packed: torch.Tensor, n: int, k: int) -> torch.Tensor:
     """FP32 [n / 128, k / 128] block scales from DeepGEMM's packed UE8M0 layout
-    (int32 [n, k / 512], byte g % 4 of column g // 4 holds K group g)."""
+    (int32 [n, ceil(k / 512)], byte g % 4 of column g // 4 holds K group g)."""
     groups = k // GROUP
     index = torch.arange(groups, device=packed.device)
     exponents = (packed[:, index // 4] >> (index % 4 * 8)) & 0xFF
