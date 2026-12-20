@@ -25,10 +25,8 @@ from typing_extensions import override
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
-    Locality,
     LookupResult,
     Medium,
-    OffloadingEvent,
     OffloadKey,
     ReqContext,
 )
@@ -131,20 +129,9 @@ class FileSystemTierManager(SecondaryTierManager):
             tier_type,
             backpressure_detector,
             access_mode=access_mode,
+            enable_kv_events=enable_kv_events,
+            locality=locality,
         )
-        self.locality = Locality(locality) if locality is not None else None
-
-        self.events: list[OffloadingEvent] | None = None
-        if enable_kv_events:
-            if offloading_spec.kv_events_config.enable_kv_cache_events:
-                self.events = []
-            else:
-                logger.warning(
-                    "enable_kv_events is set on secondary tier '%s' but KV "
-                    "cache events are disabled globally; the tier will not "
-                    "emit events.",
-                    tier_type,
-                )
         # Record job execution information.
         self._job_records: dict[JobId, _JobRecord] = {}
         # Fatal errors recorded by FS worker threads.
@@ -297,18 +284,9 @@ class FileSystemTierManager(SecondaryTierManager):
                 # Successful store makes previously absent keys known-present.
                 store_keys = record.job.keys
                 self._lookup_manager.mark_present(store_keys)
-                if self.events is not None and store_keys:
-                    req_ctx = record.job.req_context
-                    self.events.append(
-                        OffloadingEvent(
-                            keys=list(store_keys),
-                            medium=self.medium,
-                            removed=False,
-                            locality=self.locality,
-                            req_id=req_ctx.req_id,
-                            positions=[record.job.positions.get(k) for k in store_keys],
-                        )
-                    )
+                self._add_stored_event(
+                    store_keys, record.job.positions, record.job.req_context
+                )
 
             is_load_materialized = record.job.is_promotion and block_count is not None
             if is_load_materialized and not finished.success:
@@ -344,12 +322,6 @@ class FileSystemTierManager(SecondaryTierManager):
                 )
             )
         return results
-
-    @override
-    def take_events(self) -> Iterable[OffloadingEvent]:
-        if self.events is not None:
-            yield from self.events
-            self.events.clear()
 
     @contextmanager
     def _drain_scope(self):
