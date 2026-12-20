@@ -46,6 +46,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -269,7 +270,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
             pool = kv_cache_manager.block_pool
 
-            def cached_block_ids(block_hash, group_ids):
+            def cached_block_ids(
+                block_hash: BlockHash, group_ids: list[int]
+            ) -> list[int] | None:
                 blocks = pool.get_cached_block(block_hash, group_ids)
                 if not blocks or any(map(pool.is_block_unmaterialized, blocks)):
                     return None
