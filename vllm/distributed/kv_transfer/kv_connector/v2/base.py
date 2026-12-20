@@ -97,7 +97,11 @@ class KVConnectorCapabilities(NamedTuple):
 
 
 class KVStoreConnector(ABC):
-    """Scheduler half of a V2 KV store connector."""
+    """Scheduler half of a V2 KV store connector.
+
+    Experimental interface; methods (in particular `lookup` and `prepare_load`)
+    may change without backward-compatibility guarantees.
+    """
 
     name: str
     supported_group_ids: tuple[int, ...]
