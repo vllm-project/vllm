@@ -73,11 +73,16 @@ class TransferOutcomes(NamedTuple):
 
 
 class LookupOutcome(NamedTuple):
-    """External prefix-cache hit offered by a store connector."""
+    """External prefix-cache lookup result offered by a store connector.
 
-    num_matched_tokens: int
-    load_async: bool
-    loaded_group_ids: tuple[int, ...]
+    `num_matched_tokens=None` defers scheduling the request so it can retry
+    lookup later (for example, while another request is already loading the
+    same prefix into the GPU prefix cache).
+    """
+
+    num_matched_tokens: int | None
+    load_async: bool = False
+    loaded_group_ids: tuple[int, ...] = ()
     hit_sources: dict["CacheHitSource", int] | None = None
 
 

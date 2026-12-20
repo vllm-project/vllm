@@ -117,7 +117,11 @@ class KVConnectorV2:
             outcome = store.lookup(
                 info, request.block_hashes, local_hit_tokens, max_hit_tokens
             )
-            if outcome is not None and outcome.num_matched_tokens > 0:
+            if outcome is None:
+                continue
+            if outcome.num_matched_tokens is None:
+                return outcome
+            if outcome.num_matched_tokens > 0:
                 self._load_store[req_id] = name
                 self._loaded_groups[req_id] = outcome.loaded_group_ids
                 if outcome.hit_sources is not None:

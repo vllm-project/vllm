@@ -13,6 +13,7 @@ while startup validation currently restricts this connector to single-group
 full-attention CPU offloading.
 """
 
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from math import lcm
@@ -22,7 +23,10 @@ import msgspec
 import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    get_max_load_tokens,
+    get_max_offload_tokens,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_offloading_group_ids,
@@ -255,6 +259,12 @@ class OffloadingStoreConnector(KVStoreConnector):
         self._next_op_id = 0
         self._in_flight: dict[int, _PendingOp] = {}
         self._pending_loads: dict[str, _LoadPlan] = {}
+        # When GPU prefix caching is enabled, count in-flight CPU->GPU loads
+        # per chunk key so concurrent requests sharing a prefix wait and reuse
+        # the loaded GPU blocks instead of duplicating the copy and memory.
+        self._chunks_being_loaded: Counter[OffloadKey] | None = (
+            Counter() if vllm_config.cache_config.enable_prefix_caching else None
+        )
         # req_id -> next chunk index to offer per group.
         self._next_chunk_idx: dict[str, list[int]] = {}
         # Finished requests held due to declined drains while transfers run.
@@ -286,6 +296,9 @@ class OffloadingStoreConnector(KVStoreConnector):
         if not self._access_mode.can_read:
             return None
         usable_tokens = min(max_hit_tokens, len(block_hashes) * self._tokens_per_hash)
+        max_load_tokens = get_max_load_tokens(request.kv_transfer_params)
+        if max_load_tokens is not None:
+            usable_tokens = min(usable_tokens, local_hit_tokens + max_load_tokens)
         max_aligned = (usable_tokens // self._hit_alignment) * self._hit_alignment
         if max_aligned <= local_hit_tokens:
             return None
@@ -309,6 +322,17 @@ class OffloadingStoreConnector(KVStoreConnector):
                 )
                 if full_limit <= local_hit_tokens:
                     return None
+
+            if self._chunks_being_loaded:
+                for g in self._groups:
+                    start_chunk = local_hit_tokens // g.tokens_per_chunk
+                    end_chunk = full_limit // g.tokens_per_chunk
+                    for chunk_idx in range(start_chunk, end_chunk):
+                        if (
+                            _chunk_key(g, block_hashes, chunk_idx)
+                            in self._chunks_being_loaded
+                        ):
+                            return LookupOutcome(num_matched_tokens=None)
 
             chosen_end = 0
             chosen_keys: list[OffloadKey] = []
@@ -410,6 +434,8 @@ class OffloadingStoreConnector(KVStoreConnector):
         self._in_flight[op_id] = _PendingOp(
             keys=tuple(keys), ctx=plan.ctx, trigger=None
         )
+        if self._chunks_being_loaded is not None:
+            self._chunks_being_loaded.update(keys)
         return [
             JobSpec(
                 connector=self.name,
@@ -674,6 +700,13 @@ class OffloadingStoreConnector(KVStoreConnector):
             op = self._in_flight.pop(end.op_id, None)
             if op is None:
                 continue
+            if op.trigger is None and self._chunks_being_loaded is not None:
+                for key in op.keys:
+                    count = self._chunks_being_loaded.get(key, 0)
+                    if count <= 1:
+                        self._chunks_being_loaded.pop(key, None)
+                    else:
+                        self._chunks_being_loaded[key] = count - 1
             transfers.append(
                 CompletedTransfer(
                     keys=op.keys,
@@ -711,6 +744,8 @@ class OffloadingStoreConnector(KVStoreConnector):
         with self._manager.lock:
             self._manager.reset_cache()
         self._pending_loads.clear()
+        if self._chunks_being_loaded is not None:
+            self._chunks_being_loaded.clear()
         self._next_chunk_idx.clear()
         self._drain_declines.clear()
         self._released.clear()

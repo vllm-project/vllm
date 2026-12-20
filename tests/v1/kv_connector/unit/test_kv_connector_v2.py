@@ -1148,3 +1148,263 @@ def test_reset_preflight_preserves_running_and_channel_disconnect_wakes(tmp_path
             channel.take()
     finally:
         channel.close()
+
+
+def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
+    """With GPU prefix caching enabled, two concurrent requests sharing an
+    offloaded prefix trigger only one CPU->GPU load and share the loaded GPU
+    prefix blocks once the first request completes."""
+    from tests.v1.core.utils import create_requests
+    from vllm.v1.kv_cache_interface import KVCacheStage
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        block_size=16,
+        async_scheduling=False,
+    )
+    grp = scheduler.kv_cache_config.kv_cache_groups[0]
+    scheduler.kv_cache_config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=grp.page_size_bytes,
+            layers=frozenset(grp.layer_names),
+        ),
+    )
+    scheduler.vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_api_version=2,
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+    )
+
+    store = OffloadingStoreConnector(
+        "OffloadingConnector", scheduler.vllm_config, scheduler.kv_cache_config
+    )
+    channel, (worker,) = _open_channel(1)
+    kv_v2 = KVConnectorV2(
+        scheduler.vllm_config,
+        scheduler.kv_cache_config,
+        scheduler.kv_cache_manager,
+        {"OffloadingConnector": store},
+    )
+    kv_v2.jobs.bind(channel)
+    scheduler.kv_v2 = kv_v2
+
+    try:
+        [seed, req_a, req_b] = create_requests(
+            num_requests=3,
+            num_tokens=65,
+            same_prompt=True,
+            block_size=16,
+            req_ids=["seed", "req_a", "req_b"],
+        )
+        # Seed CPU store with the 4-block (64-token) prefix, then drop GPU cache.
+        scheduler.add_request(seed)
+        scheduler.schedule()
+        [save_job] = _recv(worker).jobs
+        assert not save_job.is_load
+        worker.send(JobResults([JobResult(save_job.job_id, True)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        scheduler.apply_kv_transfer_reports()
+        scheduler.finish_requests([seed.request_id], RequestStatus.FINISHED_STOPPED)
+        assert scheduler.reset_prefix_cache(reset_connector=False)
+
+        # Enqueue req_a and req_b together: only req_a starts a CPU->GPU load;
+        # req_b is deferred with zero GPU blocks allocated.
+        scheduler.add_request(req_a)
+        scheduler.add_request(req_b)
+        out1 = scheduler.schedule()
+        assert out1.total_num_scheduled_tokens == 0
+        load_jobs = _recv(worker).jobs
+        assert len(load_jobs) == 1
+        assert load_jobs[0].is_load
+        assert load_jobs[0].request_id == "req_a"
+        assert req_a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert req_b.status == RequestStatus.WAITING
+        assert scheduler.kv_cache_manager.get_block_ids("req_b") == ([],)
+
+        # Complete req_a's load: next schedule promotes req_a (publishing the 4
+        # GPU prefix blocks), req_b hits them locally with no second CPU load,
+        # and both requests share the exact same 4 prefix GPU block IDs.
+        worker.send(JobResults([JobResult(load_jobs[0].job_id, True)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        scheduler.apply_kv_transfer_reports()
+        out2 = scheduler.schedule()
+        assert out2.num_scheduled_tokens == {"req_a": 1, "req_b": 1}
+        assert not kv_v2.jobs.has_jobs()
+        blocks_a = scheduler.kv_cache_manager.get_block_ids("req_a")[0]
+        blocks_b = scheduler.kv_cache_manager.get_block_ids("req_b")[0]
+        assert len(blocks_a) == 5 and len(blocks_b) == 5
+        assert blocks_a[:4] == blocks_b[:4]
+    finally:
+        store.shutdown()
+        worker.close()
+        channel.close()
+
+
+def test_v2_offloading_respects_max_load_tokens(tmp_path):
+    """V2 OffloadingStoreConnector honors request-level `max_load_tokens`."""
+    from vllm.v1.kv_cache_interface import KVCacheStage
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        block_size=16,
+    )
+    grp = scheduler.kv_cache_config.kv_cache_groups[0]
+    scheduler.kv_cache_config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=grp.page_size_bytes,
+            layers=frozenset(grp.layer_names),
+        ),
+    )
+    scheduler.vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_api_version=2,
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
+    )
+
+    store = OffloadingStoreConnector(
+        "OffloadingConnector", scheduler.vllm_config, scheduler.kv_cache_config
+    )
+    try:
+        hashes = [BlockHash(f"ml{i}".encode()) for i in range(4)]
+        seed = RequestInfo(
+            request_id="seed",
+            num_prompt_tokens=64,
+            num_tokens=64,
+            num_computed_tokens=64,
+        )
+        store.on_new_request(seed)
+        [spec] = store.prepare_save(
+            seed,
+            hashes,
+            lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])]),
+            64,
+        )
+        job = TransferJob(1, spec.connector, spec.request_id, spec.src, spec.dst, 1)
+        store.on_transfers_done([FinishedJob(job, True)])
+
+        r0 = RequestInfo(
+            request_id="r0",
+            num_prompt_tokens=64,
+            num_tokens=64,
+            kv_transfer_params={"max_load_tokens": 0},
+        )
+        store.on_new_request(r0)
+        assert store.lookup(r0, hashes, local_hit_tokens=0, max_hit_tokens=64) is None
+
+        r32 = RequestInfo(
+            request_id="r32",
+            num_prompt_tokens=64,
+            num_tokens=64,
+            kv_transfer_params={"max_load_tokens": 32},
+        )
+        store.on_new_request(r32)
+        out = store.lookup(r32, hashes, local_hit_tokens=0, max_hit_tokens=64)
+        assert out is not None and out.num_matched_tokens == 32
+        store.cancel_load_plan("r32")
+
+        # Cap applies to externally loaded tokens beyond local_hit_tokens.
+        out2 = store.lookup(r32, hashes, local_hit_tokens=16, max_hit_tokens=64)
+        assert out2 is not None and out2.num_matched_tokens == 32
+        store.cancel_load_plan("r32")
+    finally:
+        store.shutdown()
+
+
+def test_inproc_reset_preserves_failed_v2_load_output(tmp_path):
+    """In-process EngineCore.reset_prefix_cache() drains queued V2 reports
+    without discarding terminal load-failure outputs; the next step() delivers
+    them both on a 0-token cleanup step and on the idle fast path."""
+    import queue
+    from concurrent.futures import Future
+
+    from tests.v1.core.utils import create_requests
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        async_scheduling=False,
+    )
+    scheduler.recompute_kv_load_failures = False
+    channel, (worker,) = _open_channel(1)
+    store = _Store()
+    kv_v2 = KVConnectorV2(
+        scheduler.vllm_config,
+        scheduler.kv_cache_config,
+        scheduler.kv_cache_manager,
+        {"test": store},
+    )
+    kv_v2.jobs.bind(channel)
+    scheduler.kv_v2 = kv_v2
+    pool = scheduler.kv_cache_manager.block_pool
+
+    done_future: Future = Future()
+    done_future.set_result(EMPTY_MODEL_RUNNER_OUTPUT)
+
+    core = EngineCore.__new__(EngineCore)
+    core.scheduler = scheduler
+    core.vllm_config = scheduler.vllm_config
+    core.model_executor = Mock()
+    core.model_executor.execute_model.return_value = done_future
+    core.prefill_schedule_interval = 1
+    core.num_executed_steps = 0
+    core.collect_stats = False
+    core.aborts_queue = queue.Queue()
+    core._weight_version = 0
+    core._pending_kv_transfer_outputs = {}
+
+    def _fail_load_and_reset(req) -> None:
+        scheduler.add_request(req)
+        req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        scheduler._kv_transfer_req_ids.add(req.request_id)
+        [blk] = pool.get_new_blocks(1)
+        kv_v2.jobs.dispatch([_load([blk.block_id], request_id=req.request_id)])
+        [job] = _recv(worker).jobs
+
+        worker.send(JobResults([JobResult(job.job_id, False)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        pool.free_blocks([blk])
+
+        assert core.reset_prefix_cache(reset_connector=False)
+        assert req.request_id not in scheduler.requests
+
+    try:
+        req1, req2 = create_requests(num_requests=2, num_tokens=32, block_size=16)
+
+        # Path 1: finished_req_ids keeps has_requests() True, so step() runs a
+        # 0-token cleanup step and merges the buffered error output.
+        _fail_load_and_reset(req1)
+        assert scheduler.has_requests()
+        outputs, executed = core.step()
+        assert not executed
+        assert any(
+            o.request_id == req1.request_id and o.finished
+            for client_out in outputs.values()
+            for o in client_out.outputs
+        )
+        # Buffered outputs are flushed once.
+        outputs_after, _ = core.step()
+        assert outputs_after == {}
+
+        # Path 2: idle fast path when scheduler.has_requests() is False.
+        _fail_load_and_reset(req2)
+        scheduler.finished_req_ids.clear()
+        assert not scheduler.has_requests()
+        outputs2, executed2 = core.step()
+        assert not executed2
+        assert any(
+            o.request_id == req2.request_id and o.finished
+            for client_out in outputs2.values()
+            for o in client_out.outputs
+        )
+        outputs2_after, _ = core.step()
+        assert outputs2_after == {}
+    finally:
+        worker.close()
+        channel.close()
