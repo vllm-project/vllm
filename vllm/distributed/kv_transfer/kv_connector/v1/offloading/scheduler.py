@@ -207,7 +207,7 @@ class _StoreJobSink:
         return self._scheduler._retry_drains
 
     @property
-    def work_pending(self) -> bool:
+    def may_free_room(self) -> bool:
         return self._scheduler._has_pending_work()
 
     def record_allocation_failure(self) -> None:

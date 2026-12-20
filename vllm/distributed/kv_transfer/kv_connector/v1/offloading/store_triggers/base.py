@@ -57,7 +57,7 @@ class StoreJobSink(Protocol):
         ...
 
     @property
-    def work_pending(self) -> bool:
+    def may_free_room(self) -> bool:
         """Whether a transfer or manager work is pending, so the tier may gain
         room for a declined drain."""
         ...
