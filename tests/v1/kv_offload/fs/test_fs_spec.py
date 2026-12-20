@@ -10,6 +10,7 @@ from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
+    Locality,
     Medium,
     OffloadingEvent,
     ReqContext,
@@ -94,13 +95,18 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     assert output.keys_to_store == [key]
 
 
-def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path):
+@pytest.mark.parametrize("tier_flag", [{"enable_kv_events": True}, {}])
+def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path, tier_flag):
     spec = FSOffloadingSpec(
         dataclasses.replace(
             make_offloading_config(
                 spec_name="FSOffloadingSpec",
                 cpu_bytes_to_use=None,
-                extra_config={"root_dir": str(tmp_path)},
+                extra_config={
+                    "root_dir": str(tmp_path),
+                    "locality": "REMOTE",
+                    **tier_flag,
+                },
             ),
             enable_kv_cache_events=True,
         )
@@ -120,15 +126,15 @@ def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path):
         )
     )
 
-    assert result.events == [
-        OffloadingEvent(
-            keys=[stored],
-            medium=Medium.STORAGE,
-            removed=False,
-            req_id="r1",
-            positions=[16],
-        )
-    ]
+    event = OffloadingEvent(
+        keys=[stored],
+        medium=Medium.STORAGE,
+        removed=False,
+        locality=Locality.REMOTE,
+        req_id="r1",
+        positions=[16],
+    )
+    assert result.events == ([event] if tier_flag else [])
 
 
 @pytest.mark.parametrize(

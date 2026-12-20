@@ -9,6 +9,7 @@ from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
+    Locality,
     LookupResult,
     Medium,
     OffloadingEvent,
@@ -47,10 +48,12 @@ class FSOffloadingManager(OffloadingManager):
         file_mapper: FileMapper,
         index_size: int = DEFAULT_INDEX_SIZE,
         enable_events: bool = False,
+        locality: Locality | None = None,
     ):
         assert index_size > 0
         self.medium = Medium.STORAGE
         self._enable_events = enable_events
+        self.locality = locality
         self._index_size = index_size
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
@@ -159,6 +162,7 @@ class FSOffloadingManager(OffloadingManager):
                             keys=list(transfer.keys),
                             medium=self.medium,
                             removed=False,
+                            locality=self.locality,
                             req_id=transfer.req_context.req_id,
                             positions=[
                                 transfer.req_context.get_offload_key_position(key)
