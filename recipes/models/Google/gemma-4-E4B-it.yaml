@@ -45,7 +45,7 @@ features:
       - "--tool-call-parser"
       - "gemma4"
       - "--chat-template"
-      - "examples/tool_chat_template_gemma4.jinja"
+      - "tool_chat_template_gemma4.jinja"
   reasoning:
     description: "Enable structured thinking/reasoning output"
     args:
@@ -176,7 +176,7 @@ guide: |
     --enable-auto-tool-choice \
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --limit-mm-per-prompt '{"image": 4, "audio": 1}' \
     --async-scheduling \
     --host 0.0.0.0 \
@@ -233,7 +233,7 @@ guide: |
     --tensor-parallel-size 1 \
     --enable-auto-tool-choice \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --reasoning-parser gemma4
   ```
 
@@ -288,7 +288,7 @@ guide: |
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
     --enable-auto-tool-choice \
-    --chat-template examples/tool_chat_template_gemma4.jinja
+    --chat-template tool_chat_template_gemma4.jinja
   ```
   Enable per-request via `extra_body={"chat_template_kwargs": {"enable_thinking": True}}`.
 
@@ -315,7 +315,7 @@ guide: |
   - [Model card](https://huggingface.co/google/gemma-4-E4B-it)
   - [FP8 variant](https://huggingface.co/RedHatAI/gemma-4-E4B-it-FP8-dynamic)
   - [Gemma docs](https://ai.google.dev/gemma/docs)
-  - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
+  - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/vllm/transformers_utils/chat_templates/tool_chat_template_gemma4.jinja)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
   - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)
   - [Xeon 6 recipe: Gemma 4 E4B IT](https://aiswcatalog.intel.com/models/google-gemma-4-e4b-it)

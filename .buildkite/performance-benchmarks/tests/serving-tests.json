@@ -94,7 +94,7 @@
         "model": "google/gemma-4-E4B-it",
 	"enable_auto_tool_choice": "",
 	"tool_call_parser": "gemma4",
-	"chat_template": "examples/tool_chat_template_gemma4.jinja",
+	"chat_template": "tool_chat_template_gemma4.jinja",
 	"reasoning_parser": "gemma4"
       },
       "client_parameters": {

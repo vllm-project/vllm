@@ -41,7 +41,7 @@ features:
       - "--tool-call-parser"
       - "deepseek_v3"
       - "--chat-template"
-      - "examples/tool_chat_template_deepseekv3.jinja"
+      - "tool_chat_template_deepseekv3.jinja"
   reasoning:
     description: "Enable reasoning/thinking mode with the DeepSeek R1 reasoning parser."
     args:

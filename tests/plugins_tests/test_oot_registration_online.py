@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from tests.utils import VLLM_PATH, RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
 
-chatml_jinja_path = VLLM_PATH / "examples/template_chatml.jinja"
+chatml_jinja_path = CHAT_TEMPLATES_DIR / "template_chatml.jinja"
 assert chatml_jinja_path.exists()
 
 

@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn test_length_of_undefined_is_zero() {
-        // The tools guard of `examples/tool_chat_template_hermes.jinja`.
+        // The tools guard of `tool_chat_template_hermes.jinja`.
         let template = compile(
             "{% if tools is iterable and tools | length > 0 %}tools{% else %}none{% endif %} \
              {{ missing | count }} {{ [1, 2] | length }}"

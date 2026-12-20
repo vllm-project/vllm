@@ -5,6 +5,7 @@ import contextlib
 import json
 import math
 import multiprocessing
+import os
 import sys
 import threading
 import time
@@ -348,6 +349,9 @@ def rust_frontend_args(
     arguments and the settings Python resolves for it."""
     from vllm.entrypoints.common.cli_args import resolve_skip_model_name_validation
     from vllm.entrypoints.common.startup import jsonify_non_default_args
+    from vllm.transformers_utils.chat_templates.registry import (
+        get_builtin_chat_template_path,
+    )
 
     args_dict = jsonify_non_default_args(
         args,
@@ -368,6 +372,12 @@ def rust_frontend_args(
     model_tag = getattr(args, "model_tag", None) or getattr(args, "model", None)
     if model_tag is not None:
         args_dict["model_tag"] = model_tag
+
+    # The Rust frontend reads --chat-template only from the given path.
+    if (chat_template := args_dict.get("chat_template")) is not None:
+        builtin = get_builtin_chat_template_path(chat_template)
+        if not os.path.exists(chat_template) and os.path.exists(builtin):
+            args_dict["chat_template"] = str(builtin)
 
     if (strategy := _decisions_read_strategy(model_config)) is not None:
         args_dict["decisions_read_strategy"] = strategy

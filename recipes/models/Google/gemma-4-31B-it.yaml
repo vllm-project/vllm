@@ -43,7 +43,7 @@ features:
       - "--tool-call-parser"
       - "gemma4"
       - "--chat-template"
-      - "examples/tool_chat_template_gemma4.jinja"
+      - "tool_chat_template_gemma4.jinja"
   reasoning:
     description: "Enable structured thinking/reasoning output"
     args:
@@ -247,7 +247,7 @@ guide: |
     --enable-auto-tool-choice \
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --limit-mm-per-prompt '{"image": 4, "audio": 1}' \
     --async-scheduling \
     --host 0.0.0.0 \
@@ -299,7 +299,7 @@ guide: |
     --enable-auto-tool-choice \
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja \
+    --chat-template tool_chat_template_gemma4.jinja \
     --limit-mm-per-prompt '{"image": 4, "audio": 1}' \
     --async-scheduling \
     --gpu-memory-utilization 0.9 \
@@ -371,7 +371,7 @@ guide: |
     --enable-auto-tool-choice \
     --reasoning-parser gemma4 \
     --tool-call-parser gemma4 \
-    --chat-template examples/tool_chat_template_gemma4.jinja
+    --chat-template tool_chat_template_gemma4.jinja
   ```
   Enable thinking per-request via `extra_body={"chat_template_kwargs": {"enable_thinking": True}}`, or default-on with `--default-chat-template-kwargs '{"enable_thinking": true}'`.
 
@@ -416,6 +416,6 @@ guide: |
   - [FP8 variant](https://huggingface.co/RedHatAI/gemma-4-31B-it-FP8-dynamic)
   - [NVFP4 variant](https://huggingface.co/nvidia/gemma-4-31B-it-NVFP4)
   - [Gemma docs](https://ai.google.dev/gemma/docs)
-  - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/examples/tool_chat_template_gemma4.jinja)
+  - [vLLM Gemma 4 tool-call template](https://github.com/vllm-project/vllm/blob/main/vllm/transformers_utils/chat_templates/tool_chat_template_gemma4.jinja)
   - [TPU recipes: Trillium](https://github.com/AI-Hypercomputer/tpu-recipes/tree/main/inference/trillium/vLLM/Gemma4)
   - [TPU recipes: Ironwood](https://github.com/AI-Hypercomputer/tpu-recipes/blob/main/inference/ironwood/vLLM/Gemma4/)

@@ -3,16 +3,12 @@
 
 """Tests for Gemma4 chat template rendering."""
 
-from pathlib import Path
-
 import jinja2.sandbox
 import pytest
 
-TEMPLATE_PATH = (
-    Path(__file__).resolve().parent.parent.parent
-    / "examples"
-    / "tool_chat_template_gemma4.jinja"
-)
+from vllm.transformers_utils.chat_templates.registry import CHAT_TEMPLATES_DIR
+
+TEMPLATE_PATH = CHAT_TEMPLATES_DIR / "tool_chat_template_gemma4.jinja"
 
 
 @pytest.fixture(scope="module")

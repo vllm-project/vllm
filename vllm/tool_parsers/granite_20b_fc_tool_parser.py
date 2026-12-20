@@ -39,7 +39,7 @@ logger = init_logger(__name__)
 
 class Granite20bFCToolParser(ToolParser):
     """Tool call parser for the granite-20b-functioncalling model intended
-    for use with the examples/tool_chat_template_granite20b_fc.jinja
+    for use with the tool_chat_template_granite_20b_fc.jinja
     template.
 
     Used when --enable-auto-tool-choice --tool-call-parser granite-20-fc

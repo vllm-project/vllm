@@ -538,9 +538,9 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
             and self.saved_chat_template is None
         ):
             suggested_template = (
-                "examples/pooling/score/template/qwen3_vl_reranker.jinja"
+                "qwen3_vl_reranker.jinja"
                 if self.model_config.is_multimodal_model
-                else "examples/pooling/score/template/qwen3_reranker.jinja"
+                else "qwen3_reranker.jinja"
             )
             logger.warning(
                 "Serving an original Qwen3 reranker (%s) without a "
