@@ -89,6 +89,64 @@ def test_beam_search_stops_at_context_limit_per_prompt(vllm_runner, model: str) 
                 )
 
 
+def test_beam_search_marks_max_tokens_exhaustion_as_length(monkeypatch) -> None:
+    """Regression test for #72102.
+
+    Beams that exhaust the `max_tokens` generation budget before hitting EOS,
+    a stop token, abort, or `max_model_len` must report `finish_reason='length'`,
+    not `None`.
+    """
+
+    def run_requests(prompts, **kwargs):
+        # Every step: return a single non-EOS token, never finished, so beams
+        # only stop when the outer loop runs out of `max_tokens` iterations.
+        return [
+            RequestOutput(
+                request_id="inner",
+                prompt=None,
+                prompt_token_ids=prompt["prompt_token_ids"],
+                prompt_logprobs=None,
+                finished=True,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="",
+                        token_ids=[11],
+                        cumulative_logprob=None,
+                        logprobs=[{11: Logprob(-0.1), 12: Logprob(-0.2)}],
+                        finish_reason="length",
+                    )
+                ],
+            )
+            for prompt in prompts
+        ]
+
+    llm = LLM.__new__(LLM)
+    llm.llm_engine = Mock()
+    llm.model_config = Mock(max_model_len=128)
+    llm.llm_engine.input_processor.generation_config_fields = {}
+    tokenizer = SimpleNamespace(
+        eos_token_id=0,
+        decode=lambda tokens, skip_special_tokens=False: " ".join(
+            str(token) for token in tokens if not skip_special_tokens or token != 0
+        ),
+    )
+    llm.renderer = Mock(get_tokenizer=Mock(return_value=tokenizer))
+    monkeypatch.setattr(llm, "_preprocess_cmpl", lambda prompts: prompts)
+    monkeypatch.setattr(llm, "_render_and_run_requests", run_requests)
+
+    prompts: list[TokensInput] = [{"type": "token", "prompt_token_ids": [1]}]
+    params = BeamSearchParams(beam_width=2, max_tokens=3, ignore_eos=True)
+    outputs = llm.beam_search(prompts, params)
+
+    assert len(outputs) == 1
+    assert len(outputs[0].sequences) == params.beam_width
+    for beam in outputs[0].sequences:
+        # Budget exhausted (max_tokens=3) but max_model_len=128 not hit.
+        assert len(beam.tokens) == 1 + params.max_tokens
+        assert beam.finish_reason == "length"
+
+
 @pytest.mark.parametrize(("abort_after", "prompt_token"), [(0, 1), (1, 1), (0, 0)])
 @pytest.mark.parametrize("terminal_logprobs", [None, [], [{11: Logprob(-0.1)}]])
 def test_beam_search_abort_returns_partial_outputs_and_continues_other_prompts(
