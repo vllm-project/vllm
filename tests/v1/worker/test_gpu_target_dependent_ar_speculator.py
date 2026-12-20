@@ -647,7 +647,9 @@ def test_fused_full_graph_maps_split_group_block_tables():
     speculator.idx_mapping = torch.arange(2)
     speculator.attn_groups = [[group]]
     speculator.block_tables = SimpleNamespace(
-        input_block_tables=[torch.tensor([[1, 2], [0, 3]], dtype=torch.int32)]
+        input_block_tables=[
+            torch.tensor([[1, 2], [0, 3], [4, 5], [6, 7]], dtype=torch.int32)
+        ]
     )
     replayed_tables = []
     speculator.decode_cudagraph_manager = SimpleNamespace(
@@ -657,7 +659,7 @@ def test_fused_full_graph_maps_split_group_block_tables():
     )
 
     speculator._run_fused_multi_step_decode(
-        num_reqs=2,
+        num_reqs=1,  # The graph also reads a padding row.
         skip_attn=False,
         batch_desc=BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=2
@@ -667,6 +669,7 @@ def test_fused_full_graph_maps_split_group_block_tables():
         num_speculative_steps=4,
     )
 
+    assert not kernel_block_table[0, 2:].any()
     assert replayed_tables == [
         [[4, 5, 6, 7, 8, 9, 10, 11], [0, 1, 2, 3, 12, 13, 14, 15]]
     ]

@@ -823,10 +823,13 @@ class DraftModelSpeculator(BaseSpeculator):
             for group in groups:
                 group.update_draft_decode_metadata(attn_metadata)
 
-    def _map_kernel_block_tables(self) -> None:
+    def _map_kernel_block_tables(self, num_reqs: int | None = None) -> None:
         """Refresh the persistent kernel block tables a FULL graph reads."""
         for groups in self.attn_groups:
             for group in groups:
-                group.map_to_kernel_block_table(
-                    self.block_tables.input_block_tables[group.kv_cache_group_id]
-                )
+                block_table = self.block_tables.input_block_tables[
+                    group.kv_cache_group_id
+                ]
+                if num_reqs is not None and group.kernel_block_size is not None:
+                    block_table = block_table[:num_reqs]
+                group.map_to_kernel_block_table(block_table)
