@@ -514,6 +514,7 @@ def test_shared_host_pool_tracks_successful_registrations(
     cudart.cudaHostUnregister.return_value = 0
     cudart.cudaGetErrorString.return_value = "invalid argument"
     monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
+    monkeypatch.setattr(host_memory.current_platform, "is_xpu", lambda: False)
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),

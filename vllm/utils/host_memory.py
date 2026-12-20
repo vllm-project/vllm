@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Host memory registration for CUDA/HIP DMA transfers, and core dump exclusion."""
+"""Host memory registration for CUDA/HIP/XPU DMA transfers, and core dump exclusion."""
 
 import ctypes
 import functools
@@ -11,6 +11,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
+from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
@@ -71,13 +73,18 @@ def host_error_text(err: int) -> str:
 
 def pin_tensor(tensor: torch.Tensor) -> None:
     """Register one CPU range, bypassing the caching host allocator's rounding."""
-    if (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
+    if current_platform.is_xpu():
+        if not get_device_runtime().register_host(tensor.data_ptr(), tensor.nbytes):
+            raise RuntimeError("XPU host registration failed.")
+    elif (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
         raise RuntimeError(f"cudaHostRegister failed: {host_error_text(err)}.")
 
 
 def unpin_tensor(tensor: torch.Tensor) -> None:
     """Unregister exactly the range passed to pin_tensor."""
-    if (err := unregister_host_range(tensor.data_ptr())) != 0:
+    if current_platform.is_xpu():
+        get_device_runtime().unregister_host(tensor.data_ptr())
+    elif (err := unregister_host_range(tensor.data_ptr())) != 0:
         raise RuntimeError(f"cudaHostUnregister failed: {host_error_text(err)}.")
 
 
