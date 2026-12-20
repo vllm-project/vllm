@@ -17,7 +17,8 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.watermarking import SBWWatermarkDetector, SBWWatermarker
 from vllm.v1.watermarking.factory import create_watermarker
-from vllm.v1.worker.gpu.sample.sampler import Sampler
+from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
+from vllm.v1.worker.gpu.states import RequestState
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -337,152 +338,150 @@ class TestSBWDetector:
 
 
 # ---------------------------------------------------------------------------
-# GPUWatermarkSampler -- SBW bias path
+# GPUWatermarkSampler -- SBW bias through the real sampling pipeline
 # ---------------------------------------------------------------------------
-# These tests verify that GPUWatermarkSampler.sample() applies the SBW bias
-# on raw logits (before apply_sampling_params) and that per-row delta=0.0
-# correctly leaves non-watermarked rows untouched. The samplers are built
-# with their real constructor via the shared conftest fixture.
+# These tests run the production sampler end to end on CUDA: real
+# RequestState, real UVA buffers, real top-k/top-p filtering and the real
+# Gumbel kernel. The bias must land on the raw logits, before top-k/top-p
+# filtering, so a green token just below the cutoff is promoted into the
+# candidate set.
 # ---------------------------------------------------------------------------
 
 
-def _capture_super_sample(monkeypatch):
-    """Intercept the base Sampler.sample; return received logits batches."""
-    received: list[torch.Tensor] = []
+def _make_cuda_watermark_sampler(
+    watermarker: SBWWatermarker, num_reqs: int, vocab_size: int
+) -> tuple[GPUWatermarkSampler, RequestState]:
+    """Build the real sampler on a real RequestState, on CUDA.
 
-    def fake_super_sample(self, logits, *args, **kwargs):
-        received.append(logits.clone())
-        return torch.zeros(logits.shape[0], dtype=torch.int64), logits
-
-    monkeypatch.setattr(Sampler, "sample", fake_super_sample)
-    return received
-
-
-def test_sbw_gpu_sampler_biases_raw_logits_before_super(
-    monkeypatch, make_gpu_watermark_sampler
-):
-    """sample() must pass biased logits to super().sample(), not raw ones.
-
-    We intercept super().sample() and verify that the logits it receives
-    are different from the raw logits passed in (i.e. bias was applied).
+    The Triton top-k/top-p kernel only accepts CUDA tensors, so this is the
+    lightest real path that runs the production filtering after the
+    watermark bias.
     """
-    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
-    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=1, vocab_size=100)
-    sampler.add_request(0, SamplingParams(watermarking=True, temperature=1.0))
-    sampler.apply_staged_writes()
-    received = _capture_super_sample(monkeypatch)
+    device = torch.device("cuda")
+    req_states = RequestState(
+        max_num_reqs=num_reqs,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        num_speculative_steps=0,
+        vocab_size=vocab_size,
+        device=device,
+    )
+    sampler = GPUWatermarkSampler(
+        watermarker,
+        vllm_config=VllmConfig(),
+        max_num_reqs=num_reqs,
+        vocab_size=vocab_size,
+        device=device,
+        req_states=req_states,
+    )
+    return sampler, req_states
 
-    raw_logits = torch.zeros(1, 100)
-    sampler.sample(
+
+def _seed_decode_step(
+    req_states: RequestState, req_idx: int, prompt: list[int], generated: list[int]
+) -> None:
+    """Advance a request to a decode step so its PRF context is fully valid.
+
+    With one committed generated token and context_width 1, the context is
+    that token; a request with no generated tokens yet has an empty context
+    window, which the sampler masks out.
+    """
+    req_states.all_token_ids.stage_write(req_idx, 0, prompt + generated)
+    req_states.total_len.stage_write_elem(req_idx, len(prompt) + len(generated))
+    req_states.prefill_len.np[req_idx] = len(prompt)
+    req_states.prompt_len.np[req_idx] = len(prompt)
+    req_states.apply_staged_writes()
+
+
+def _green_tokens(
+    watermarker: SBWWatermarker, context: torch.Tensor, vocab_size: int
+) -> torch.Tensor:
+    """Boolean mask of the green list for `context`, from the real PRF."""
+    zeros = torch.zeros(1, vocab_size, device=context.device)
+    biased = watermarker.bias(
+        zeros, context, torch.ones(1, dtype=torch.bool, device=context.device)
+    )
+    return biased[0] != 0
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
+def test_sbw_gpu_sampler_promotes_green_token_past_top_k():
+    """A green runner-up just below the top-1 cutoff must be sampled.
+
+    The bias runs on the raw logits, before top-k filtering: +delta promotes
+    the green token to the top of the candidate set. If the bias ran after
+    filtering instead, the token would be filtered out before it could be
+    promoted and the raw argmax would be sampled.
+    """
+    vocab_size = 128
+    watermarker = _make_watermarker(scheme="lefthash", context_width=1, delta=10.0)
+    sampler, req_states = _make_cuda_watermark_sampler(watermarker, 1, vocab_size)
+    _seed_decode_step(req_states, 0, prompt=[1, 2, 3, 4], generated=[9])
+    sampler.add_request(
+        0, SamplingParams(watermarking=True, temperature=1.0, top_k=1, seed=0)
+    )
+    sampler.apply_staged_writes()
+
+    green = _green_tokens(watermarker, torch.tensor([[9]], device="cuda"), vocab_size)
+    loser = int((~green).nonzero()[0])  # non-green raw argmax
+    winner = int(green.nonzero()[0])  # green, below the cutoff
+
+    raw_logits = torch.zeros(1, vocab_size, device="cuda")
+    raw_logits[0, loser] = 5.0
+    raw_logits[0, winner] = 4.0
+
+    sampled, _ = sampler.sample(
         raw_logits,
-        torch.tensor([0]),
-        torch.tensor([0]),
+        torch.tensor([0], device="cuda"),
+        torch.tensor([0], device="cuda"),
         np.array([0]),
-        torch.zeros(1, dtype=torch.int64),
-        torch.zeros(1, dtype=torch.int64),
-        torch.zeros(1, dtype=torch.int64),
+        torch.tensor([5], dtype=torch.int64, device="cuda"),
+        torch.tensor([9], device="cuda"),
+        torch.zeros(1, dtype=torch.int64, device="cuda"),
         np.array([1]),
     )
-
-    assert len(received) == 1
-    # At least some tokens must have been biased
-    assert not torch.equal(received[0], raw_logits), (
-        "super().sample() received unchanged logits -- bias was not applied"
-    )
+    assert sampled.item() == winner
 
 
-def test_sbw_gpu_sampler_does_not_bias_when_no_watermarked_rows(
-    monkeypatch, make_gpu_watermark_sampler
-):
-    """If no rows are watermarked, raw logits must reach super() unchanged."""
-    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
-    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=2, vocab_size=100)
-    sampler.add_request(0, SamplingParams(watermarking=False))
-    sampler.add_request(1, SamplingParams(watermarking=False))
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
+def test_sbw_gpu_sampler_mixed_batch_token_ids():
+    """In a mixed batch, only the watermarked row is promoted past top-k.
+
+    Both rows start with identical logits and context. The same green
+    runner-up would win in either row if both were watermarked.
+    """
+    vocab_size = 128
+    watermarker = _make_watermarker(scheme="lefthash", context_width=1, delta=10.0)
+    sampler, req_states = _make_cuda_watermark_sampler(watermarker, 2, vocab_size)
+    for req_idx in range(2):
+        _seed_decode_step(req_states, req_idx, prompt=[1, 2, 3, 4], generated=[9])
+    for req_idx, watermarking in ((0, True), (1, False)):
+        sampler.add_request(
+            req_idx,
+            SamplingParams(watermarking=watermarking, temperature=1.0, top_k=1, seed=0),
+        )
     sampler.apply_staged_writes()
-    received = _capture_super_sample(monkeypatch)
 
-    raw_logits = torch.zeros(2, 100)
-    sampler.sample(
+    green = _green_tokens(watermarker, torch.tensor([[9]], device="cuda"), vocab_size)
+    loser = int((~green).nonzero()[0])
+    winner = int(green.nonzero()[0])
+
+    raw_logits = torch.zeros(2, vocab_size, device="cuda")
+    raw_logits[:, loser] = 5.0
+    raw_logits[:, winner] = 4.0
+    idx = torch.arange(2, device="cuda")
+
+    sampled, _ = sampler.sample(
         raw_logits,
-        torch.tensor([0, 1]),
-        torch.tensor([0, 1]),
+        idx,
+        idx,
         np.array([0, 1]),
-        torch.zeros(2, dtype=torch.int64),
-        torch.zeros(2, dtype=torch.int64),
-        torch.zeros(2, dtype=torch.int64),
-        np.array([2]),
+        torch.tensor([5, 5], dtype=torch.int64, device="cuda"),
+        torch.tensor([9, 9], device="cuda"),
+        torch.zeros(2, dtype=torch.int64, device="cuda"),
+        np.array([1, 1]),
     )
-
-    assert len(received) == 1
-    assert torch.equal(received[0], raw_logits), (
-        "super().sample() received modified logits despite no watermarked rows"
-    )
-
-
-def test_sbw_gpu_sampler_mixed_batch_non_watermarked_rows_unchanged(
-    monkeypatch, make_gpu_watermark_sampler
-):
-    """Non-watermarked rows must receive delta=0 bias (i.e. unchanged logits)."""
-    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
-    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=4, vocab_size=100)
-    for req_idx in range(4):
-        sampler.add_request(req_idx, SamplingParams(watermarking=(req_idx % 2 == 0)))
-    sampler.apply_staged_writes()
-    received = _capture_super_sample(monkeypatch)
-
-    raw_logits = torch.zeros(4, 100)
-    sampler.sample(
-        raw_logits,
-        torch.tensor([0, 1, 2, 3]),
-        torch.tensor([0, 1, 2, 3]),
-        np.array([0, 1, 2, 3]),
-        torch.zeros(4, dtype=torch.int64),
-        torch.zeros(4, dtype=torch.int64),
-        torch.zeros(4, dtype=torch.int64),
-        np.array([4]),
-    )
-
-    assert len(received) == 1
-    biased = received[0]
-    # Non-watermarked rows (1, 3) must be identical to raw
-    assert torch.equal(biased[1], raw_logits[1]), "row 1 (unwatermarked) was modified"
-    assert torch.equal(biased[3], raw_logits[3]), "row 3 (unwatermarked) was modified"
-    # Watermarked rows (0, 2) must differ
-    assert not torch.equal(biased[0], raw_logits[0]), (
-        "row 0 (watermarked) was not biased"
-    )
-    assert not torch.equal(biased[2], raw_logits[2]), (
-        "row 2 (watermarked) was not biased"
-    )
-
-
-def test_sbw_gpu_sampler_biases_greedy_requests(
-    monkeypatch, make_gpu_watermark_sampler
-):
-    """SBW must bias greedy (temperature=0) requests unlike Gumbel."""
-    watermarker = _make_watermarker(delta=2.0, gamma=0.5)
-    sampler = make_gpu_watermark_sampler(watermarker, max_num_reqs=1, vocab_size=100)
-    sampler.add_request(0, SamplingParams(watermarking=True, temperature=0.0))
-    sampler.apply_staged_writes()
-    received = _capture_super_sample(monkeypatch)
-
-    raw_logits = torch.zeros(1, 100)
-    sampler.sample(
-        raw_logits,
-        torch.tensor([0]),
-        torch.tensor([0]),
-        np.array([0]),
-        torch.zeros(1, dtype=torch.int64),
-        torch.zeros(1, dtype=torch.int64),
-        torch.zeros(1, dtype=torch.int64),
-        np.array([1]),
-    )
-
-    assert len(received) == 1
-    assert not torch.equal(received[0], raw_logits), (
-        "SBW bias was not applied to greedy request"
-    )
+    assert sampled.tolist() == [winner, loser]
 
 
 # ---------------------------------------------------------------------------
