@@ -2192,6 +2192,7 @@ MODELS_NEED_VIDEO_METADATA = [
 
 MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "llama4",
+    "llava",
     "llava-onevision",
     "gemma4",
     "qwen2_vl",

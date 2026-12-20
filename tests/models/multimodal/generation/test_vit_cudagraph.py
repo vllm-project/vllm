@@ -366,6 +366,19 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             ),
         },
     ),
+    "llava": VitCudagraphTestConfig(
+        model="llava-hf/llava-1.5-7b-hf",
+        modalities=["image"],
+        image_prompt="USER: <image>\nWhat is in this image? ASSISTANT:",
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="LlavaForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "llava_onevision": VitCudagraphTestConfig(
         model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
         image_prompt=(
@@ -1030,6 +1043,77 @@ def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
         model.llm.collective_rpc(
             partial(_check_interns1_encoder_outputs, batches=batches)
         )
+
+
+def _check_llava_encoder_outputs(worker, batches):
+    """Compare graph replay with eager on the same random images."""
+    import torch
+
+    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+    runner = worker.model_runner
+    assert isinstance(runner, MMEncoderModelRunner)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    # One 336x336 image = 576 output tokens (ViT-L/14-336, "default"), so
+    # the budgets are whole images.
+    assert manager.path_token_budgets == {"default": [576, 1728]}
+
+    with torch.inference_mode():
+        for num_images, (new_hits, new_misses) in batches:
+            gen = torch.Generator().manual_seed(num_images)
+            # The processor feeds normalized float pixels to input_norm.
+            pixels = torch.rand(
+                (num_images, 3, 336, 336),
+                generator=gen,
+                dtype=torch.float32,
+            ).to(
+                device=runner.device,
+                dtype=next(runner.model.parameters()).dtype,
+            )
+            kwargs = {"pixel_values": pixels}
+            before = manager.get_cumulative_stats()
+            actual = [output.clone() for output in manager.execute(kwargs)]
+            after = manager.get_cumulative_stats()
+            expected = runner.model.embed_multimodal(**kwargs)
+            assert len(actual) == len(expected) == num_images
+            for output, reference in zip(actual, expected):
+                assert output.shape == reference.shape
+                torch.testing.assert_close(output, reference, rtol=0.016, atol=0.016)
+            # Hits and misses count items, not replays.
+            assert after["graph_hits"] - before["graph_hits"] == new_hits
+            assert after["graph_misses"] - before["graph_misses"] == new_misses
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_llava_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
+    """Replay equals eager on whole-image budgets; oversized input runs eager."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["llava"]
+    # (num_images, expected new (hits, misses)) — both count items
+    batches = [
+        (1, (1, 0)),
+        (2, (2, 0)),
+        (2, (2, 0)),  # again within budget 1728
+        (4, (0, 4)),  # exceeds budget 1728 and max items 3 -> eager
+    ]
+    with vllm_runner(
+        config.model,
+        mm_encoder_only=True,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 4},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [576, 1728],
+            "encoder_cudagraph_max_vision_items_per_batch": 3,
+        },
+        **config.vllm_runner_kwargs,
+    ) as model:
+        model.llm.collective_rpc(partial(_check_llava_encoder_outputs, batches=batches))
 
 
 @pytest.mark.parametrize(

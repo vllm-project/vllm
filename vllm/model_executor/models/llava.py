@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, Protocol, TypeAlias, TypeVar
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypeVar
 
 import torch
 import torch.nn as nn
@@ -54,6 +54,7 @@ from .interfaces import (
     MultiModalEmbeddings,
     SupportsEagle,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -63,6 +64,7 @@ from .pixtral import PixtralHFEncoderInfo, PixtralHFVisionModel
 from .siglip import SiglipVisionModel
 from .utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     WeightsMapper,
     get_layer_index,
     init_vllm_registered_model,
@@ -512,6 +514,7 @@ class LlavaForConditionalGeneration(
     SupportsPP,
     SupportsEagle,
     SupportsEagle3,
+    SupportsEncoderCudaGraph,
 ):
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -598,6 +601,25 @@ class LlavaForConditionalGeneration(
             self.language_model.make_empty_intermediate_tensors
         )
 
+        # --- Encoder CUDA graph support (CLIP / Siglip towers only) ---
+        vision_model_type = config.vision_config.model_type
+        if vision_model_type in ("clip_vision_model", "siglip_vision_model"):
+            num_patches = (
+                config.vision_config.image_size // config.vision_config.patch_size
+            ) ** 2
+            if vision_model_type == "clip_vision_model":
+                # "default" drops the CLS token; "cls_patch" keeps it.
+                strategy = config.vision_feature_select_strategy
+                self._encoder_cg_tokens_per_image = num_patches + (
+                    1 if strategy == "cls_patch" else 0
+                )
+            else:
+                # Siglip has no CLS token.
+                self._encoder_cg_tokens_per_image = num_patches
+        else:
+            # Pixtral-HF and other variable-size towers: unsupported.
+            self._encoder_cg_tokens_per_image = 0
+
     def _parse_and_validate_image_input(
         self, **kwargs: object
     ) -> LlavaImageInputs | None:
@@ -678,6 +700,160 @@ class LlavaForConditionalGeneration(
             return []
 
         return self._process_image_input(image_input)
+
+    # ------------------------------------------------------------------
+    # SupportsEncoderCudaGraph protocol methods
+    # ------------------------------------------------------------------
+
+    def _encoder_cg_features(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        """Shared encoder path: norm -> vision tower -> projector.
+
+        Returns a flat [num_images * tokens_per_image, hidden_size] tensor.
+        """
+        pixel_values = self.input_norm(pixel_values, self.vision_tower.dtype)
+        image_features = self._image_pixels_to_features(self.vision_tower, pixel_values)
+        image_embeds = self.multi_modal_projector(image_features)
+        return image_embeds.view(-1, self.config.text_config.hidden_size)
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = self.config.text_config.hidden_size
+        empty = EncoderCudaGraphConfig(
+            modalities=[],
+            buffer_keys=[],
+            out_hidden_size=out_hidden_size,
+        )
+        # Pixtral-HF and other variable-size towers are not supported.
+        if self._encoder_cg_tokens_per_image == 0:
+            return empty
+        # Pipeline-parallel stage slicing removes modules from this rank.
+        if isinstance(self.vision_tower, StageMissingLayer) or isinstance(
+            self.multi_modal_projector, StageMissingLayer
+        ):
+            return empty
+        # Non-UVA CPU offloading leaves offloaded parameters on CPU outside
+        # forward; dynamic-FP8 encoder attention mutates scales inside the
+        # forward, which must not be recorded into a graph.
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in (self.vision_tower, self.multi_modal_projector)
+            for p in module.parameters()
+        )
+        has_dynamic_fp8 = any(
+            bool(getattr(m, "_fp8_dynamic_scale", False))
+            for m in self.vision_tower.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return empty
+        # CLIP/Siglip use standard ViT attention (no rotary embeddings, no
+        # variable-length sequence metadata), so the only graph-recorded
+        # buffer is pixel_values itself.
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: "VllmConfig",
+    ) -> tuple[int, int]:
+        # Min: one image -> tokens_per_image output tokens.
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (self._encoder_cg_tokens_per_image, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        num_images = mm_kwargs["pixel_values"].shape[0]
+        tokens = self._encoder_cg_tokens_per_image
+        # One fixed-size row per image for CLIP/Siglip towers.
+        return [
+            EncoderItemSpec(input_size=1, output_tokens=tokens)
+            for _ in range(num_images)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, list):
+            # CLIP/Siglip images share one (h, w); concat defensively.
+            pixel_values = torch.cat(pixel_values, dim=0)
+        return {"pixel_values": pixel_values[indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        tokens_per_image = self._encoder_cg_tokens_per_image
+        max_images = max(token_budget // tokens_per_image, 1)
+        image_size = self.config.vision_config.image_size
+        dummy_pixel_values = torch.zeros(
+            max_images,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=getattr(self.input_norm, "input_dtype", None) or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values},
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]},
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encoder_cg_features(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, list):
+            pixel_values = torch.cat(pixel_values, dim=0)
+        return self._encoder_cg_features(pixel_values)
 
     def forward(
         self,
