@@ -153,11 +153,14 @@ impl ChatBackend for HfChatBackend {
         request: &mut ChatRequest,
         options: NewChatOutputProcessorOptions,
     ) -> Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
-            &self.output_parsers,
-            options.tool_strict_level,
-        )?))
+        Ok(Box::new(
+            DefaultChatOutputProcessor::new(
+                request,
+                &self.output_parsers,
+                options.tool_strict_level,
+            )?
+            .with_tool_parser_counters(options.tool_parser_counters),
+        ))
     }
 
     fn tool_call_parser_name(&self) -> Option<&str> {
@@ -916,6 +919,7 @@ mod tests {
                 &mut request,
                 NewChatOutputProcessorOptions {
                     tool_strict_level: None,
+                    tool_parser_counters: None,
                 },
             )
             .unwrap();
@@ -1049,6 +1053,7 @@ mod tests {
                     &mut request,
                     NewChatOutputProcessorOptions {
                         tool_strict_level: None,
+                        tool_parser_counters: None,
                     },
                 )
                 .err()

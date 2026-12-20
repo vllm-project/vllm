@@ -21,6 +21,7 @@ use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
     ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
 };
+use vllm_metrics::ToolParserRequestType;
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
@@ -300,6 +301,7 @@ pub(crate) fn prepare_responses_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: output_text_logprobs,
+        tool_parser_request_type: ToolParserRequestType::Responses,
     };
 
     let meta = ResponseMeta {

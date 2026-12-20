@@ -161,6 +161,7 @@ impl TokenizeChatRequest {
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,
+            tool_parser_request_type: Default::default(),
         })
     }
 }

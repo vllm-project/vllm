@@ -279,6 +279,7 @@ fn chat_request(
         lora_request: options.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,
+        tool_parser_request_type: Default::default(),
     }
 }
 

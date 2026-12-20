@@ -18,6 +18,7 @@ mod buckets;
 mod caching;
 mod histogram;
 mod mm_cache;
+mod parser;
 #[cfg(target_os = "linux")]
 mod process;
 mod renderer;
@@ -29,6 +30,7 @@ pub use buckets::{BucketFamily, CustomHistogramBuckets, FamilyHistogram};
 pub use caching::CachingMetrics;
 pub use histogram::Histogram;
 pub use mm_cache::*;
+pub use parser::*;
 pub use renderer::*;
 pub use request::*;
 pub use scheduler::*;
@@ -57,6 +59,7 @@ pub struct Metrics {
     pub api_server: ApiServerMetrics,
     pub renderer: RendererMetrics,
     pub mm_cache: MmCacheMetrics,
+    pub parser: ParserMetrics,
 }
 
 impl Metrics {
@@ -69,6 +72,7 @@ impl Metrics {
         let api_server = ApiServerMetrics::register(&mut registry);
         let renderer = RendererMetrics::register(&mut registry);
         let mm_cache = MmCacheMetrics::register(&mut registry);
+        let parser = ParserMetrics::register(&mut registry);
         #[cfg(target_os = "linux")]
         process::ProcessCollector::register(&mut registry);
 
@@ -80,6 +84,7 @@ impl Metrics {
             api_server,
             renderer,
             mm_cache,
+            parser,
         }
     }
 

@@ -7,6 +7,7 @@ mod parsers;
 mod unified;
 
 use futures::StreamExt as _;
+use vllm_metrics::ToolParserCounters;
 use vllm_parser::output_grammar::{BuiltOutputGrammar, OutputGrammarContext};
 use vllm_parser::unified::{CombinedParser, UnifiedParser};
 use xgrammar_structural_tag::ToolChoice;
@@ -36,6 +37,8 @@ pub struct DefaultChatOutputProcessor {
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
+    runs_tool_parser: bool,
+    tool_parser_counters: Option<ToolParserCounters>,
 }
 
 /// Request-scoped inputs for [`UnifiedParser::build_output_grammar`], captured
@@ -66,6 +69,7 @@ impl DefaultChatOutputProcessor {
         tool_strict_level: Option<ToolStrictLevel>,
     ) -> ChatResult<Self> {
         let parser = parsers.create(request)?;
+        let runs_tool_parser = parsers.runs_tool_parser(request);
 
         if parser.preserve_special_tokens() {
             request.decode_options.skip_special_tokens = Some(false);
@@ -84,7 +88,14 @@ impl DefaultChatOutputProcessor {
                 parallel_tool_calls: request.parallel_tool_calls(),
                 answer: request.sampling_params.structured_outputs.as_ref().and_then(answer_format),
             }),
+            runs_tool_parser,
+            tool_parser_counters: None,
         })
+    }
+
+    pub fn with_tool_parser_counters(mut self, counters: Option<ToolParserCounters>) -> Self {
+        self.tool_parser_counters = counters.filter(|_| self.runs_tool_parser);
+        self
     }
 
     /// Build the plain-text-only default output processor.
@@ -98,6 +109,8 @@ impl DefaultChatOutputProcessor {
             max_tool_calls: None,
             attach_logprobs: false,
             grammar_inputs: None,
+            runs_tool_parser: false,
+            tool_parser_counters: None,
         }
     }
 }
@@ -135,7 +148,12 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
-        let parsed = unified_event_stream(decoded, self.parser, self.attach_logprobs);
+        let parsed = unified_event_stream(
+            decoded,
+            self.parser,
+            self.attach_logprobs,
+            self.tool_parser_counters,
+        );
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 
         Ok(structured.boxed())
@@ -329,6 +347,73 @@ mod tests {
             grammar(vec![ChatMessage::user("hi"), loading], Vec::new()),
             declared
         );
+    }
+
+    #[tokio::test]
+    async fn tool_parser_invocations_count_requests_whose_tool_parser_runs() {
+        let search = ChatTool {
+            name: "search".to_string(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        };
+        let gemma4 = ParserSelection::Explicit("gemma4".to_string());
+        let qwen3_coder = ParserSelection::Explicit("qwen3_coder".to_string());
+        let none = ParserSelection::None;
+        let cases = [
+            ("gemma4 without tools", &gemma4, &gemma4, vec![]),
+            ("qwen3_coder without tools", &qwen3_coder, &none, vec![]),
+            ("qwen3_coder with tools", &qwen3_coder, &none, vec![search]),
+        ];
+        let mut lines = Vec::new();
+        for (name, tool_parser, reasoning_parser, tools) in cases {
+            let metrics = vllm_metrics::Metrics::new();
+            let counters = (metrics.parser.resolve("model"))
+                .counters(false, vllm_metrics::ToolParserRequestType::ChatCompletions);
+            let mut request = ChatRequest {
+                tool_context: ResolvedToolContext::new(&[], tools, None, true).unwrap(),
+                ..ChatRequest::for_test()
+            };
+            let mut processor = new_processor(
+                &mut request,
+                "other-model",
+                tokenizer(),
+                tool_parser,
+                reasoning_parser,
+                None,
+            )
+            .unwrap()
+            .with_tool_parser_counters(Some(counters));
+            processor.initialize(&[]).unwrap();
+            let decoded = stream::iter([Ok(DecodedTextEvent::TextDelta {
+                decoded: DecodedText::unattributed("Sure."),
+                sampled: SampledDelta::default(),
+                finished: Some(Box::new(Finished {
+                    usage: vllm_llm::TokenUsage::default(),
+                    finish_reason: crate::FinishReason::Stop(None),
+                    kv_transfer_params: None,
+                    ec_transfer_params: None,
+                    spec_decode_metrics: None,
+                    weight_versions: None,
+                    routed_experts: None,
+                    aux_objects: None,
+                    timestamps: Default::default(),
+                })),
+            })]);
+            let _ = Box::new(processor).process(decoded.boxed()).unwrap().collect::<Vec<_>>().await;
+            let rendered = metrics.render().unwrap();
+            let invocations = (rendered.lines())
+                .filter(|line| line.starts_with("vllm:tool_call_parser_invocations_total"))
+                .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+                .sum::<u64>();
+            lines.push(format!("{name}: {invocations}"));
+        }
+        expect_test::expect![[r#"
+            gemma4 without tools: 1
+            qwen3_coder without tools: 0
+            qwen3_coder with tools: 1"#]]
+        .assert_eq(&lines.join("\n"));
     }
 
     #[tokio::test]

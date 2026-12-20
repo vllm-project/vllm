@@ -9,6 +9,7 @@ use vllm_chat::{
     ChatMessage as VllmChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice,
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
+use vllm_metrics::ToolParserRequestType;
 use vllm_text::BeamSearchParams;
 
 use super::types::ChatCompletionRequest;
@@ -233,6 +234,7 @@ pub(super) fn prepare_chat_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
         attach_logprobs_to_blocks: false,
+        tool_parser_request_type: ToolParserRequestType::ChatCompletions,
     };
 
     Ok(PreparedRequest {

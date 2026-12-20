@@ -646,11 +646,10 @@ impl ChatBackend for FakeChatBackend {
         request: &mut ChatRequest,
         options: NewChatOutputProcessorOptions,
     ) -> vllm_chat::Result<DynChatOutputProcessor> {
-        Ok(Box::new(DefaultChatOutputProcessor::new(
-            request,
-            &self.parsers,
-            options.tool_strict_level,
-        )?))
+        Ok(Box::new(
+            DefaultChatOutputProcessor::new(request, &self.parsers, options.tool_strict_level)?
+                .with_tool_parser_counters(options.tool_parser_counters),
+        ))
     }
 
     fn tool_call_parser_name(&self) -> Option<&str> {
@@ -14042,6 +14041,151 @@ async fn tool_calls_are_mapped_to_tool_call_sse_chunks() {
         "{text}"
     );
     assert!(text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn routes_count_tool_parser_invocations() {
+    let model = "tool-parser-invocations-model";
+    let parameters = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+    let chat_tools = json!([{
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": parameters},
+    }]);
+    let chat = |stream: bool, tool_choice: Option<serde_json::Value>| {
+        let mut body = json!({
+            "model": model,
+            "stream": stream,
+            "messages": [{"role": "user", "content": "hello"}],
+        });
+        if let Some(tool_choice) = tool_choice {
+            body["tools"] = chat_tools.clone();
+            body["tool_choice"] = tool_choice;
+        }
+        body
+    };
+    let cases = [
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            false,
+            chat(false, Some(json!("auto"))),
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            true,
+            chat(true, Some(json!("auto"))),
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            false,
+            chat(false, Some(json!("required"))),
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            false,
+            chat(
+                false,
+                Some(json!({"type": "function", "function": {"name": "get_weather"}})),
+            ),
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            false,
+            chat(false, Some(json!("none"))),
+        ),
+        (
+            "/v1/chat/completions",
+            "chat_completions",
+            true,
+            chat(true, None),
+        ),
+        (
+            "/v1/responses",
+            "responses",
+            true,
+            json!({
+                "model": model,
+                "stream": true,
+                "input": "hello",
+                "tools": [{"type": "function", "name": "get_weather", "parameters": parameters}],
+            }),
+        ),
+        (
+            "/v1/messages",
+            "chat_completions",
+            false,
+            json!({
+                "model": model,
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hello"}],
+                "tools": [{"name": "get_weather", "input_schema": parameters}],
+            }),
+        ),
+    ];
+    let mut counts = Vec::new();
+    for (uri, request_type, stream, body) in cases {
+        let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+            b"engine-tool-parser-invocations",
+            weather_tool_call_output_specs(),
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        )
+        .await;
+        let chat = chat.with_served_model_name(model).with_tool_parser_metrics(&METRICS.parser);
+        let mut app = build_router(Arc::new(AppState::new(vec![model.to_string()], chat)));
+        let before = METRICS.render().unwrap();
+        let response = app
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        to_bytes(response.into_body(), usize::MAX).await.expect("drain response");
+        engine_task.await.expect("mock engine task");
+        let after = METRICS.render().unwrap();
+
+        let mode = if stream { "streaming" } else { "non_streaming" };
+        let delta = |outcome: &str| {
+            metric_delta(
+                &before,
+                &after,
+                "vllm:tool_call_parser_invocations_total",
+                Some(&format!(
+                    "model_name=\"{model}\",mode=\"{mode}\",outcome=\"{outcome}\",\
+                     request_type=\"{request_type}\""
+                )),
+            )
+        };
+        counts.push(format!(
+            "{uri} {mode} {request_type} tool_choice={}: tool_call={} no_tool_call={}",
+            body.get("tool_choice")
+                .map_or("absent".to_string(), |choice| choice.to_string()),
+            delta("tool_call"),
+            delta("no_tool_call"),
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            "/v1/chat/completions non_streaming chat_completions tool_choice=\"auto\": tool_call=1 no_tool_call=0",
+            "/v1/chat/completions streaming chat_completions tool_choice=\"auto\": tool_call=2 no_tool_call=0",
+            "/v1/chat/completions non_streaming chat_completions tool_choice=\"required\": tool_call=1 no_tool_call=0",
+            "/v1/chat/completions non_streaming chat_completions tool_choice={\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}: tool_call=1 no_tool_call=0",
+            "/v1/chat/completions non_streaming chat_completions tool_choice=\"none\": tool_call=1 no_tool_call=0",
+            "/v1/chat/completions streaming chat_completions tool_choice=absent: tool_call=0 no_tool_call=0",
+            "/v1/responses streaming responses tool_choice=absent: tool_call=2 no_tool_call=0",
+            "/v1/messages non_streaming chat_completions tool_choice=absent: tool_call=1 no_tool_call=0",
+        ]
+    "#]].assert_debug_eq(&counts);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -12,6 +12,7 @@ use asynk_strim_attr::{TryYielder, try_stream};
 use futures::{StreamExt as _, pin_mut};
 use thiserror_ext::AsReport;
 use tracing::warn;
+use vllm_metrics::ToolParserCounters;
 use vllm_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
 use vllm_text::output::{DecodedLogprobs, DecodedText, DecodedTextEvent, SampledDelta};
 
@@ -39,6 +40,7 @@ struct UnifiedParserState {
     /// Rows waiting for the text of their tokens, when the request attaches
     /// logprobs to blocks.
     pending_logprobs: Option<PendingLogprobs>,
+    tool_parser_invocations: Option<ToolParserInvocations>,
 }
 
 impl UnifiedParserState {
@@ -50,6 +52,7 @@ impl UnifiedParserState {
             open_call_index: None,
             reasoning_tokens: 0,
             pending_logprobs: attach_logprobs.then(PendingLogprobs::default),
+            tool_parser_invocations: None,
         }
     }
 
@@ -66,9 +69,12 @@ impl UnifiedParserState {
         if let (Some(pending), Some(logprobs)) = (&mut self.pending_logprobs, logprobs) {
             pending.push(logprobs);
         }
-        let mut events = self.process_delta(decoded)?;
+        let mut events = self.process_delta(decoded, finished)?;
         if finished {
             events.extend(self.finish()?);
+            if let Some(invocations) = &mut self.tool_parser_invocations {
+                invocations.finish();
+            }
         }
         if let Some(pending) = &mut self.pending_logprobs {
             pending.trim();
@@ -77,7 +83,7 @@ impl UnifiedParserState {
     }
 
     /// Convert one decoded text delta into zero or more parsed assistant events.
-    fn process_delta(&mut self, delta: DecodedText) -> Result<Vec<AssistantEvent>> {
+    fn process_delta(&mut self, delta: DecodedText, last: bool) -> Result<Vec<AssistantEvent>> {
         if self.parser_failed {
             self.open_call_index = None;
             let mut events = Vec::new();
@@ -92,7 +98,11 @@ impl UnifiedParserState {
             None => DecodedText::unattributed(delta.text.clone()),
         };
         let mut output = UnifiedParserOutput::default();
-        match self.parser.parse_into(delta, &mut output) {
+        let parsed = self.parser.parse_into(delta, &mut output);
+        if let Some(invocations) = &mut self.tool_parser_invocations {
+            invocations.observe_delta(&output, parsed.is_ok(), last);
+        }
+        match parsed {
             Ok(()) => {
                 let mut events = Vec::new();
                 self.process_parser_output(output, &mut events)?;
@@ -128,7 +138,11 @@ impl UnifiedParserState {
             return Ok(events);
         }
 
-        match self.parser.finish() {
+        let finished = self.parser.finish();
+        if let Some(invocations) = &mut self.tool_parser_invocations {
+            invocations.observe_flush(&finished);
+        }
+        match finished {
             Ok(output) => self.process_parser_output(output, &mut events)?,
             // The output stopped inside a tool call (`max_tokens`, a stop
             // string): drop the unfinished markup like Python's parser engine
@@ -254,17 +268,128 @@ impl UnifiedParserState {
     }
 }
 
+struct ToolParserInvocations {
+    counters: ToolParserCounters,
+    tool_phase: bool,
+    reasoning_seen: bool,
+    undecided_deltas: u64,
+    tool_called: bool,
+    failed: bool,
+    final_delta: Option<bool>,
+}
+
+impl ToolParserInvocations {
+    fn new(counters: ToolParserCounters) -> Self {
+        Self {
+            counters,
+            tool_phase: false,
+            reasoning_seen: false,
+            undecided_deltas: 0,
+            tool_called: false,
+            failed: false,
+            final_delta: None,
+        }
+    }
+
+    fn observe_delta(&mut self, output: &UnifiedParserOutput, parsed: bool, last: bool) {
+        let tool_called = self.observe(output) && parsed;
+        if !parsed {
+            self.failed = true;
+            self.enter_tool_phase();
+        }
+        if !self.counters.streaming() {
+            return;
+        }
+        if last {
+            self.final_delta = Some(tool_called);
+        } else if self.tool_phase {
+            self.counters.record(tool_called, 1);
+        } else if output.events.is_empty() {
+            self.undecided_deltas += 1;
+        }
+    }
+
+    fn observe_flush(&mut self, finished: &vllm_parser::unified::Result<UnifiedParserOutput>) {
+        match finished {
+            Ok(output) => {
+                let tool_called = self.observe(output);
+                if let Some(final_delta) = &mut self.final_delta {
+                    *final_delta |= tool_called;
+                }
+            }
+            Err(error) if error.is_incomplete_tool_call() => self.enter_tool_phase(),
+            Err(_) => {
+                self.failed = true;
+                self.enter_tool_phase();
+                if let Some(final_delta) = &mut self.final_delta {
+                    *final_delta = false;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.counters.streaming() {
+            self.counters.record(self.tool_called && !self.failed, 1);
+            return;
+        }
+        if !self.reasoning_seen {
+            self.enter_tool_phase();
+        }
+        if let Some(tool_called) = self.final_delta.take()
+            && self.tool_phase
+        {
+            self.counters.record(tool_called, 1);
+        }
+    }
+
+    fn observe(&mut self, output: &UnifiedParserOutput) -> bool {
+        let tool_called =
+            (output.events.iter()).any(|event| matches!(event, UnifiedParserEvent::ToolCall(_)));
+        self.tool_called |= tool_called;
+        if !self.tool_phase {
+            if (output.events.iter())
+                .any(|event| !matches!(event, UnifiedParserEvent::Reasoning(_)))
+            {
+                self.enter_tool_phase();
+            } else if !output.events.is_empty() {
+                self.reasoning_seen = true;
+                self.undecided_deltas = 0;
+            }
+        }
+        tool_called
+    }
+
+    fn enter_tool_phase(&mut self) {
+        self.tool_phase = true;
+        let undecided_deltas = std::mem::take(&mut self.undecided_deltas);
+        if undecided_deltas > 0 {
+            self.counters.record(false, undecided_deltas);
+        }
+    }
+}
+
+impl Drop for ToolParserInvocations {
+    fn drop(&mut self) {
+        if self.counters.streaming() && !self.reasoning_seen {
+            self.enter_tool_phase();
+        }
+    }
+}
+
 /// Wrap one decoded-text stream into the internal unified assistant stream.
 #[try_stream]
 pub(crate) async fn unified_event_stream(
     decoded_stream: impl DecodedTextEventStream,
     parser: Box<dyn UnifiedParser>,
     attach_logprobs: bool,
+    tool_parser_counters: Option<ToolParserCounters>,
     mut y: TryYielder<AssistantEvent, Error>,
 ) -> Result<()> {
     pin_mut!(decoded_stream);
 
     let mut state = UnifiedParserState::new(parser, attach_logprobs);
+    state.tool_parser_invocations = tool_parser_counters.map(ToolParserInvocations::new);
     let mut first_content_token_ts = None;
 
     while let Some(event) = decoded_stream.next().await.transpose()? {
@@ -362,6 +487,7 @@ mod tests {
         tool_call_id: Option<String>,
         finish_output: Option<UnifiedParserOutput>,
         finish_error_reset_text: Option<String>,
+        incomplete_call_at_finish: bool,
     }
 
     impl ScriptedParser {
@@ -372,6 +498,7 @@ mod tests {
                 tool_call_id: Some("call_test".to_string()),
                 finish_output: None,
                 finish_error_reset_text: None,
+                incomplete_call_at_finish: false,
             }
         }
 
@@ -417,6 +544,9 @@ mod tests {
         }
 
         fn finish(&mut self) -> vllm_parser::unified::Result<UnifiedParserOutput> {
+            if self.incomplete_call_at_finish {
+                return Err(UnifiedParserError::IncompleteToolCall { parser: "scripted" });
+            }
             if let Some(reset_text) = self.finish_error_reset_text.take() {
                 self.reset_text = reset_text;
                 return Err(UnifiedParserError::Reasoning(
@@ -464,7 +594,7 @@ mod tests {
         events: Vec<vllm_text::output::DecodedTextEvent>,
     ) -> Vec<AssistantEvent> {
         let stream = stream::iter(events.into_iter().map(Ok));
-        unified_event_stream(stream, Box::new(parser), false)
+        unified_event_stream(stream, Box::new(parser), false, None)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -563,7 +693,7 @@ mod tests {
                 vec![finished_delta(&format!("{prefix}{suffix}"))],
             ] {
                 let stream = stream::iter(chunks.into_iter().map(Ok));
-                let parsed = unified_event_stream(stream, Box::new(hermes_parser()), false);
+                let parsed = unified_event_stream(stream, Box::new(hermes_parser()), false, None);
                 let events = structured_chat_event_stream(parsed, None)
                     .collect::<Vec<_>>()
                     .await
@@ -608,7 +738,7 @@ mod tests {
         );
 
         let stream = stream::iter(vec![d1, d2].into_iter().map(Ok));
-        let events = unified_event_stream(stream, Box::new(parser), false)
+        let events = unified_event_stream(stream, Box::new(parser), false, None)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -1078,7 +1208,7 @@ mod tests {
                 finished_delta("world<|\"|>"),
             ];
             let stream = stream::iter(events.into_iter().map(Ok));
-            let events = unified_event_stream(stream, Box::new(parser), false)
+            let events = unified_event_stream(stream, Box::new(parser), false, None)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1132,7 +1262,7 @@ mod tests {
                 .map(|delta| Ok(decoded_delta(delta)))
                 .chain([Ok(finished_delta(last))])
                 .collect();
-            let events = unified_event_stream(stream::iter(events), Box::new(parser), false)
+            let events = unified_event_stream(stream::iter(events), Box::new(parser), false, None)
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
@@ -1152,6 +1282,154 @@ mod tests {
                 .collect();
             assert_eq!(text, "Checking the weather. ", "deltas: {deltas:?}");
         }
+    }
+
+    async fn tool_parser_invocations(
+        streaming: bool,
+        parser: ScriptedParser,
+        finished: bool,
+    ) -> String {
+        let metrics = vllm_metrics::Metrics::new();
+        let counters = (metrics.parser.resolve("model")).counters(
+            streaming,
+            vllm_metrics::ToolParserRequestType::ChatCompletions,
+        );
+        let mut deltas = (1..parser.steps.len()).map(|_| decoded_delta("")).collect::<Vec<_>>();
+        deltas.push(if finished {
+            finished_delta("")
+        } else {
+            decoded_delta("")
+        });
+        let stream = stream::iter(deltas.into_iter().map(Ok));
+        let _ = unified_event_stream(stream, Box::new(parser), false, Some(counters))
+            .collect::<Vec<_>>()
+            .await;
+
+        let rendered = metrics.render().unwrap();
+        let mut counts = (rendered.lines())
+            .filter(|line| line.starts_with("vllm:tool_call_parser_invocations_total"))
+            .filter(|line| !line.ends_with(" 0"))
+            .map(|line| {
+                let outcome = line.split("outcome=\"").nth(1).unwrap().split('"').next().unwrap();
+                let count = line.rsplit(' ').next().unwrap();
+                format!("{outcome}={count}")
+            })
+            .collect::<Vec<_>>();
+        counts.sort_unstable();
+        counts.join(" ")
+    }
+
+    #[tokio::test]
+    async fn unified_stream_counts_tool_parser_invocations_like_python() {
+        let empty = UnifiedParserOutput::default;
+        let call = || tool_call("get_weather", "{}");
+        let outputs = |steps: Vec<UnifiedParserOutput>| {
+            ScriptedParser::new(steps.into_iter().map(ScriptedStep::Output))
+        };
+        let failing_after_name = || {
+            ScriptedParser::new([
+                ScriptedStep::Output(reasoning("r")),
+                ScriptedStep::Output(text("\n")),
+                ScriptedStep::Error {
+                    committed: tool_call("get_weather", ""),
+                    reset_text: String::new(),
+                },
+            ])
+        };
+        let mut truncated_after_reasoning = outputs(vec![reasoning("r"), empty(), empty()]);
+        truncated_after_reasoning.incomplete_call_at_finish = true;
+        let cases = [
+            (
+                "reasoning, closing marker, text, buffered call, call",
+                true,
+                outputs(vec![reasoning("r"), empty(), text("\n"), empty(), call()]),
+            ),
+            (
+                "buffered call without reasoning",
+                true,
+                outputs(vec![empty(), empty(), call()]),
+            ),
+            (
+                "held-back reasoning marker",
+                true,
+                outputs(vec![reasoning("r"), empty(), reasoning("r"), text("a")]),
+            ),
+            (
+                "cut off inside a call without reasoning",
+                true,
+                outputs(vec![empty(), empty()]),
+            ),
+            (
+                "cut off inside a call after reasoning",
+                true,
+                truncated_after_reasoning,
+            ),
+            (
+                "parser failure after the call name",
+                true,
+                failing_after_name(),
+            ),
+            (
+                "parser failure right after reasoning",
+                true,
+                ScriptedParser::new([
+                    ScriptedStep::Output(reasoning("r")),
+                    ScriptedStep::Error {
+                        committed: empty(),
+                        reset_text: String::new(),
+                    },
+                ]),
+            ),
+            (
+                "call completed only at end of stream",
+                true,
+                outputs(vec![empty(), empty()]).with_finish_output(call()),
+            ),
+            (
+                "flush failure after the call name",
+                true,
+                outputs(vec![text("\n"), tool_call("get_weather", "")]).with_finish_error(""),
+            ),
+            (
+                "flush failure of a call buffered after reasoning",
+                true,
+                outputs(vec![reasoning("r"), empty()]).with_finish_error(""),
+            ),
+            (
+                "non-streaming call",
+                false,
+                outputs(vec![reasoning("r"), text("\n"), call()]),
+            ),
+            ("non-streaming text", false, outputs(vec![text("a")])),
+            ("non-streaming parser failure", false, failing_after_name()),
+        ];
+        let mut lines = Vec::new();
+        for (name, streaming, parser) in cases {
+            lines.push(format!(
+                "{name}: {}",
+                tool_parser_invocations(streaming, parser, true).await
+            ));
+        }
+        lines.push(format!(
+            "stream ended before its last update, without reasoning: {}",
+            tool_parser_invocations(true, outputs(vec![empty(), empty()]), false).await
+        ));
+        expect_test::expect![[r#"
+            reasoning, closing marker, text, buffered call, call: no_tool_call=3 tool_call=1
+            buffered call without reasoning: no_tool_call=2 tool_call=1
+            held-back reasoning marker: no_tool_call=1
+            cut off inside a call without reasoning: no_tool_call=2
+            cut off inside a call after reasoning: no_tool_call=2
+            parser failure after the call name: no_tool_call=2
+            parser failure right after reasoning: no_tool_call=1
+            call completed only at end of stream: no_tool_call=1 tool_call=1
+            flush failure after the call name: no_tool_call=2
+            flush failure of a call buffered after reasoning: no_tool_call=1
+            non-streaming call: tool_call=1
+            non-streaming text: no_tool_call=1
+            non-streaming parser failure: no_tool_call=1
+            stream ended before its last update, without reasoning: no_tool_call=2"#]]
+        .assert_eq(&lines.join("\n"));
     }
 
     mod block_logprobs;

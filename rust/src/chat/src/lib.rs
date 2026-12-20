@@ -78,7 +78,7 @@ use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_llm::Llm;
-use vllm_metrics::{METRICS, RenderRequestType};
+use vllm_metrics::{METRICS, ParserMetrics, RenderRequestType, ToolParserHandles};
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
@@ -105,6 +105,7 @@ pub struct ChatRequestProcessor {
     /// One permit per request preparing media, which holds the fetched media
     /// and processed tensors until its features are built.
     media_permits: Semaphore,
+    tool_parser_metrics: Option<ToolParserHandles>,
 }
 
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
@@ -127,6 +128,7 @@ impl ChatRequestProcessor {
             exclude_tools_when_tool_choice_none: false,
             mm_processor_cache: None,
             media_permits: Semaphore::new(Semaphore::MAX_PERMITS),
+            tool_parser_metrics: None,
         }
     }
 
@@ -352,12 +354,16 @@ impl ChatRequestProcessor {
         self.map_reasoning_effort(&mut request);
         request.chat_options.normalize_template_kwargs()?;
 
+        let tool_parser_counters = self.tool_parser_metrics.as_ref().map(|metrics| {
+            metrics.counters(request.intermediate, request.tool_parser_request_type)
+        });
         let mut output_processors = (0..n.get())
             .map(|_| {
                 self.backend.new_chat_output_processor(
                     &mut request,
                     NewChatOutputProcessorOptions {
                         tool_strict_level: self.tool_strict_level,
+                        tool_parser_counters: tool_parser_counters.clone(),
                     },
                 )
             })
@@ -447,6 +453,13 @@ impl ChatLlm {
     /// the tool parser's default level.
     pub fn with_tool_strict_level(mut self, tool_strict_level: Option<ToolStrictLevel>) -> Self {
         self.processor.tool_strict_level = tool_strict_level;
+        self
+    }
+
+    pub fn with_tool_parser_metrics(mut self, metrics: &ParserMetrics) -> Self {
+        if self.tool_call_parser_name().is_some() {
+            self.processor.tool_parser_metrics = Some(metrics.resolve(self.served_model_name()));
+        }
         self
     }
 

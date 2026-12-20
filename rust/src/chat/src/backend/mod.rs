@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use vllm_metrics::ToolParserCounters;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use vllm_text::{DynTextBackend, GenerationConfigMode, TextBackend};
 
@@ -24,6 +25,7 @@ pub struct NewChatOutputProcessorOptions {
     /// Server-side floor for tool-call structural tags, or `None` for the
     /// tool parser's default level.
     pub tool_strict_level: Option<ToolStrictLevel>,
+    pub tool_parser_counters: Option<ToolParserCounters>,
 }
 
 /// Minimal prompt-processing backend needed by `vllm-chat`.

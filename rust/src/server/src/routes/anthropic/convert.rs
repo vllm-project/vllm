@@ -11,6 +11,7 @@ use vllm_chat::{
     GenerationPromptMode, ResolvedToolContext, SamplingParams,
 };
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+use vllm_metrics::ToolParserRequestType;
 
 use super::types::{
     AddedTool, AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage,
@@ -154,6 +155,7 @@ pub(super) fn prepare_chat_request(
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,
+        tool_parser_request_type: ToolParserRequestType::ChatCompletions,
     })
 }
 

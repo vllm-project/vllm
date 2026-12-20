@@ -8,6 +8,7 @@ use llm_multimodal::ImageDetail;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
+use vllm_metrics::ToolParserRequestType;
 pub use vllm_parser::tool::Tool as ChatTool;
 use vllm_text::TextDecodeOptions;
 pub use vllm_text::{PromptTruncation, SamplingParams};
@@ -836,6 +837,8 @@ pub struct ChatRequest {
     /// `LogprobsDelta` still carries all of them.
     #[serde(default)]
     pub attach_logprobs_to_blocks: bool,
+    #[serde(default)]
+    pub tool_parser_request_type: ToolParserRequestType,
 }
 
 impl ChatRequest {
@@ -859,6 +862,7 @@ impl ChatRequest {
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,
+            tool_parser_request_type: ToolParserRequestType::Other,
         }
     }
 
