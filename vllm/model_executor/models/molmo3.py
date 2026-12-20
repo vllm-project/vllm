@@ -653,16 +653,7 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
     ) -> Sequence[PromptUpdate]:
         cfg = self.info.get_hf_config()
         # Transformers lets each run of these tokens attend to itself bidirectionally.
-        emb_ids = [
-            cfg.image_patch_id,
-            cfg.image_col_id,
-            cfg.image_start_token_id,
-            cfg.low_res_image_start_token_id,
-            cfg.frame_start_token_id,
-            cfg.image_end_token_id,
-            cfg.frame_end_token_id,
-            cfg.image_low_res_id,
-        ]
+        emb_ids = cfg.vision_token_ids
         tok = self.info.get_tokenizer()
         vocab = tok.get_vocab()
 
