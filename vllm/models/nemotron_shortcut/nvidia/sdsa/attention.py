@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import cast
 
 import torch
@@ -198,7 +198,7 @@ def nemotron_shortcut_sdsa_indexer(
     # runtime skipping when compile guards are disabled.
     if hidden_states is not None:
         assert layer.indexer_projections is not None
-        q_proj, k_proj = layer.indexer_projections
+        q_proj, k_proj = layer.indexer_projections()
         query, _ = q_proj(hidden_states)
         key, _ = k_proj(hidden_states)
     assert query is not None and key is not None
@@ -315,7 +315,9 @@ class SdsaAttention(nn.Module):
         self.register_buffer("topk_indices", buffers.topk_indices, persistent=False)
         self.register_buffer("prefill_topk_indices", None, persistent=False)
         self.skip_topk = False
-        self.indexer_projections: tuple[nn.Module, nn.Module] | None = None
+        self.indexer_projections: Callable[[], tuple[nn.Module, nn.Module]] | None = (
+            None
+        )
         self.register_buffer(
             "valid_counts",
             torch.empty(max_tokens, dtype=torch.int32),
