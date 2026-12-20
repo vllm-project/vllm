@@ -43,11 +43,12 @@ from .layer import (
     build_mono_k2,
     build_mono_k2k1,
     dense_err_offset,
+    has_err_word,
     peer_alloc_bytes,
     scratch_bytes,
 )
 from .stages.dims import Dims as MoeDims
-from .stages.moe_shape import EXPERTS, TAG_FREE_TPS, TOPK
+from .stages.moe_shape import EXPERTS, TOPK
 from .weights942 import check_fold_bases, folded
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
@@ -512,9 +513,10 @@ class DSV41MonoLayer:
 
     def err_word(self) -> torch.Tensor:
         """This rank's sticky error word ([1] int32 in its peer buffer, TP4 /
-        TP8): set by a tag-free wait (`common.sync.dense_poll`) or K1's index
-        projections' part wait (`stages.ixp`) that gave up."""
-        assert self.tp in TAG_FREE_TPS and self.peer.bytes is not None, self.tp
+        TP8 on gfx950, `layer.has_err_word`): set by a tag-free wait
+        (`common.sync.dense_poll`) or K1's index projections' part wait
+        (`stages.ixp`) that gave up."""
+        assert has_err_word(self.tp) and self.peer.bytes is not None, self.tp
         off = dense_err_offset(self.tp)
         return self.peer.bytes[off : off + 4].view(torch.int32)
 
@@ -522,7 +524,7 @@ class DSV41MonoLayer:
         """Once a step, at this runner's first layer (the DSpark draft's runner
         has its own peer buffer and layer ids): a bounded wait that gave up
         fails the step instead of passing stale words on."""
-        if self.tp not in TAG_FREE_TPS:
+        if not has_err_word(self.tp):
             return
         if self._first_layer is None:
             self._first_layer = w

@@ -460,19 +460,28 @@ def rsag_bytes() -> int:
     return seam.rs_peer_bytes(MAX_TOKENS) + seam.ag_peer_bytes(MAX_TOKENS)
 
 
+def has_err_word(tp: int) -> bool:
+    """A rank's peer buffer has the tag-free waits' sticky error word
+    (`dense_err_offset`): TP4 / TP8 on gfx950. gfx942 runs no tag-free wait
+    (`MonoBuild.tuned` and `dense_seam` are off there) and keeps main's buffer."""
+    return tp in TAG_FREE_TPS and not GFX942
+
+
 def peer_alloc_bytes(tp: int) -> int:
-    """The runner's peer buffer: both parities' tagged halves, then at TP4 / TP8
-    each parity's tag-free ATTN and FFN regions (`dense_shift`), or in gfx942's
-    fast build (`arch.k2_ctas`) each parity's RS and AG regions (`rsag_shift`),
-    then the tag-free waits' sticky error word (`dense_err_offset`)."""
-    return dense_err_offset(tp) + (256 if tp in TAG_FREE_TPS else 0)
+    """The runner's peer buffer: both parities' tagged halves, then at TP4 (and
+    TP8 on gfx950) each parity's tag-free ATTN and FFN regions (`dense_shift`),
+    or in gfx942's fast build (`arch.k2_ctas`) each parity's RS and AG regions
+    (`rsag_shift`), then the tag-free waits' sticky error word
+    (`dense_err_offset`, `has_err_word`)."""
+    return dense_err_offset(tp) + (256 if has_err_word(tp) else 0)
 
 
 def dense_err_offset(tp: int) -> int:
     """Byte offset of the tag-free waits' sticky error word in a rank's
     peer buffer (past the tag-free and the RS / AG regions;
     `common.sync.dense_poll`)."""
-    n = 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if tp in TAG_FREE_TPS else 0)
+    dense = tp == 4 or has_err_word(tp)
+    n = 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if dense else 0)
     return n + (2 * rsag_bytes() if k2_ctas(tp) == FAST_CTAS else 0)
 
 
