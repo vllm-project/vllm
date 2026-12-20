@@ -66,6 +66,9 @@ def test_prefill_block_matches_fp64_reference(tp: int, rows: int, routing: str):
         tp, rows, rows + tp, routing
     )
     got = block(x, topk, tw).clone()
+    # A launcher still holding None recompiles on every eager prefill step.
+    for name in ("sort", "qx", "s1", "qh", "s2", "combine"):
+        assert getattr(block, name)._cf is not None
     want = R.routed_fp64(x, w13, w13_s, w2, w2_s, topk, tw, inter)
     err, row = _rel(got, want), _worst_row(got, want)
     print(f"TP{tp} {rows} {routing}: relative L2 {err:.3e}, worst row {row:.3e}")

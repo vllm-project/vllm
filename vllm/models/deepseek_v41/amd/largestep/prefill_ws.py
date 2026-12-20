@@ -50,6 +50,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     traced,
 )
 from vllm.models.deepseek_v41.amd.mono.stages.dims import MOE_INTER
+from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .moe_small import build_combine
 from .shapes import EXPERTS, HIDDEN, LIMIT, TOPK
@@ -806,9 +807,21 @@ class PrefillWsMoE:
         b = self.scratch
         b.ctr.zero_()
         tab, cnt = b.table.data_ptr(), b.count.data_ptr()
-        self.sort(ids.data_ptr(), p, b.ctr.data_ptr(), b.tbase.data_ptr(), tab, cnt, st)
-        self.qx(x.data_ptr(), b.xb.data_ptr(), b.xs.data_ptr(), s, st)
-        self.s1(
+        # Reuse each launcher's compiled callable via _run_compiled so eager
+        # prefill steps do not recompile on every call.
+        _run_compiled(
+            self.sort,
+            ids.data_ptr(),
+            p,
+            b.ctr.data_ptr(),
+            b.tbase.data_ptr(),
+            tab,
+            cnt,
+            st,
+        )
+        _run_compiled(self.qx, x.data_ptr(), b.xb.data_ptr(), b.xs.data_ptr(), s, st)
+        _run_compiled(
+            self.s1,
             self.w13.data_ptr(),
             self.c13.data_ptr(),
             self.rmin13.data_ptr(),
@@ -819,8 +832,9 @@ class PrefillWsMoE:
             b.h.data_ptr(),
             st,
         )
-        self.qh(b.h.data_ptr(), b.hq.data_ptr(), b.hs.data_ptr(), p, st)
-        self.s2(
+        _run_compiled(self.qh, b.h.data_ptr(), b.hq.data_ptr(), b.hs.data_ptr(), p, st)
+        _run_compiled(
+            self.s2,
             self.w2.data_ptr(),
             self.c2.data_ptr(),
             self.rmin2.data_ptr(),
@@ -834,7 +848,7 @@ class PrefillWsMoE:
         )
         # Padding picks (expert -1) are never written in y, so the combine
         # sums stale finite rows for them; the model discards padding rows.
-        self.combine(b.y.data_ptr(), b.routed.data_ptr(), s, st)
+        _run_compiled(self.combine, b.y.data_ptr(), b.routed.data_ptr(), s, st)
         return b.routed[:s]
 
 
