@@ -153,7 +153,6 @@ def test_nvidia_dspark_context_wkv_proj_respects_ignored_layers(
         enable_confidence_head=False,
     )
     vllm_config = SimpleNamespace(
-        device_config=SimpleNamespace(device="cpu"),
         speculative_config=SimpleNamespace(
             draft_model_config=SimpleNamespace(hf_config=hf_config)
         ),

@@ -148,12 +148,16 @@ def test_stage_entry_injects_engram_before_mhc_pre(monkeypatch):
 
 @pytest.mark.skip_global_cleanup
 def test_deepseek_v41_meta_init_scratch_and_engram(monkeypatch):
-    """Meta-device init places runtime scratch buffers on device_config.device,
-    defers Engram peer exchange until weights load, and rejects symm-mem tables."""
+    """Bare meta init stays zero-alloc; runtime_scratch_device places Engram
+    scratch on the target device, defers peer exchange until weights load, and
+    fails closed on unsupported Engram modes."""
     engram = import_module("vllm.models.deepseek_v41.common.engram")
-    pool_mod = import_module("vllm.models.deepseek_v41.nvidia.ops.engram_pool")
-    markov = import_module("vllm.models.deepseek_v41.nvidia.ops.fused_markov")
     peer = import_module("vllm.models.deepseek_v41.nvidia.ops.engram_peer")
+    protocol = import_module("vllm.preload.protocol")
+    from vllm.model_executor.utils import (
+        runtime_scratch_device,
+        weights_already_processed,
+    )
 
     cfg = DeepseekV41Config(
         hidden_size=16,
@@ -168,16 +172,19 @@ def test_deepseek_v41_meta_init_scratch_and_engram(monkeypatch):
         engram_pad_token_id=0,
         engram_vocab_size=31,
     )
+    dev = torch.device("cpu")
     vcfg = SimpleNamespace(
-        device_config=vllm_cfg.DeviceConfig(device="cpu"),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
-        engram_config=vllm_cfg.EngramConfig(cpu_offload=False),
+        engram_config=vllm_cfg.EngramConfig(cpu_offload=True),
         kernel_config=vllm_cfg.KernelConfig(),
         lora_config=None,
     )
     props = SimpleNamespace(multi_processor_count=1)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(engram, "is_uva_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: SimpleNamespace())
+    monkeypatch.setattr(torch.cuda, "Event", lambda: SimpleNamespace())
     peer_calls: list[int] = []
     monkeypatch.setattr(
         peer.EngramPeerExchange,
@@ -185,43 +192,79 @@ def test_deepseek_v41_meta_init_scratch_and_engram(monkeypatch):
         classmethod(lambda cls, layers, slot: peer_calls.append(slot) or "peer"),
     )
 
-    dev = vcfg.device_config.device
-    pool = SimpleNamespace(host_shards=False)
     with (
         override_parallel_groups(SingleRankGroup()),
         vllm_cfg.set_current_vllm_config(vcfg),
         torch.device("meta"),
     ):
         layout = engram.EngramLayout(cfg)
-        engrams = [engram.Engram(cfg, None, layout, i, False, "") for i in (0, 1)]
-        table = engrams[0].embed_tokens
-        table.cpu_offload = True
-        batch = engram.EngramBatch(engrams, 8)
-        sampler = markov.FusedMarkovSampler(4, 32, 8, torch.bfloat16, device=dev)
-        pool_emb = pool_mod.PoolEngramEmbedding(32, 32, (32,), False, pool, "layer0")
+        meta_engrams = [engram.Engram(cfg, None, layout, i, False, "") for i in (0, 1)]
+        meta_batch = engram.EngramBatch(meta_engrams, 8)
+        with runtime_scratch_device(dev):
+            engrams = [engram.Engram(cfg, None, layout, i, False, "") for i in (0, 1)]
+            batch = engram.EngramBatch(engrams, 8)
 
-    assert table.weight.is_meta
-    for b in (engrams[0].staged_rows, batch.fp8_values, batch.fp8_scales):
-        assert b.device == dev
-    for b in (sampler.markov_embed, sampler.partial_max, sampler.partial_sum):
-        assert b.device == dev
+    assert meta_engrams[0].staged_rows.is_meta and meta_batch.fp8_values.is_meta
+    table = engrams[0].embed_tokens
+    assert table.weight.is_meta and table.weight_scale_inv.is_meta
+    assert all(
+        b.device == dev
+        for b in (
+            engrams[0].staged_rows,
+            batch.packed_rows,
+            batch.fp8_values,
+            batch.fp8_scales,
+        )
+    )
     assert batch.peer_exchange is None and peer_calls == []
-    pool_layer = SimpleNamespace(embed_tokens=pool_emb)
-    assert pool_mod.PoolEngramBatch.create([pool_layer], 8) is None
 
-    # Peer exchange initializes once per batch after weights leave meta.
-    w = torch.empty_like(table.weight, device=dev)
-    table.weight = torch.nn.Parameter(w, requires_grad=False)
-    for _ in range(2):
-        finalize_model_weights(torch.nn.ModuleList(engrams))
+    def _load(t: torch.Tensor) -> torch.nn.Parameter:
+        return torch.nn.Parameter(torch.empty_like(t, device=dev), requires_grad=False)
+
+    # Defers while any layer is still on meta; runs once under pre-processed load.
+    engram_list = torch.nn.ModuleList(engrams)
+    table.weight = _load(table.weight)
+    with weights_already_processed():
+        finalize_model_weights(engram_list)
+    assert batch.peer_exchange is None and peer_calls == []
+
+    for e in engrams:
+        e.embed_tokens.weight = _load(e.embed_tokens.weight)
+        e.embed_tokens.weight_scale_inv = _load(e.embed_tokens.weight_scale_inv)
+    with weights_already_processed():
+        finalize_model_weights(engram_list)
+        finalize_model_weights(engram_list)
+    finalize_model_weights(engram_list)
     assert batch.peer_exchange == "peer" and len(peer_calls) == 1
 
-    # Symmetric-memory Engram tables fail closed under pre-processed loading.
-    table.peer_rows = 4
+    # can_share_engram_tables skips /dev/shm checks on meta when co-located.
+    monkeypatch.setattr(engram, "_shm_shortfall", lambda _: pytest.fail("/dev/shm"))
+    with torch.device("meta"):
+        monkeypatch.setattr(engram, "get_engram_dp_size", lambda: 2)
+        assert engram.can_share_engram_tables(layout) is True
+        monkeypatch.setattr(engram, "get_engram_dp_size", lambda: 1)
+        assert engram.can_share_engram_tables(layout) is False
+
+    # Unsupported Engram modes fail closed.
+    good_weight = table.weight
+    table.weight = _load(torch.empty(1, table.row_bytes, dtype=good_weight.dtype))
+    with pytest.raises(RuntimeError, match="Engram DP sharding"):
+        table.process_weights_after_loading()
+    table.weight, table.peer_rows = good_weight, 4
     with pytest.raises(RuntimeError, match="symmetric-memory Engram peer tables"):
         table.process_weights_after_loading()
-    with pytest.raises(RuntimeError, match="Engram peer group store"):
-        pool_emb.process_weights_after_loading()
+
+    pool_vcfg = SimpleNamespace(
+        parallel_config=vllm_cfg.ParallelConfig(),
+        engram_config=vllm_cfg.EngramConfig(
+            peer_group_size=2, peer_group_store="/tmp/s"
+        ),
+        speculative_config=None,
+    )
+    with pytest.raises(ValueError, match="peer_group_size"):
+        protocol.check_weight_cache_loader_support(
+            pool_vcfg, SimpleNamespace(), is_draft=False
+        )
 
 
 @pytest.mark.skip_global_cleanup

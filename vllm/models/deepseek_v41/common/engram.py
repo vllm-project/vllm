@@ -33,11 +33,7 @@ import torch
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import (
-    VllmConfig,
-    get_current_vllm_config,
-    get_current_vllm_config_or_none,
-)
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -57,7 +53,11 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import (
+    get_runtime_scratch_device,
+    is_weights_pre_processed,
+    set_weight_attrs,
+)
 from vllm.models.deepseek_v41.common.ops.query_quant import (
     can_fuse_query_quant,
     mxfp8_scale_bytes,
@@ -966,6 +966,8 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
             "storing the offloaded tables per rank instead of sharing them."
         )
         return False
+    if torch.get_default_device().type == "meta":
+        return True
     num_bytes = sum(layout.num_embeddings) * (
         layout.row_bytes + layout.head_dim // block_size
     )
@@ -1244,6 +1246,13 @@ class ParallelEngramEmbedding(nn.Module):
     def process_weights_after_loading(self) -> None:
         """Peers read this table's rows directly, so serve only once every GPU
         of the group has finished loading its own."""
+        expected = (self.part_num_embeddings, self.row_bytes)
+        if self.weight.shape != expected:
+            raise RuntimeError(
+                f"Engram weight shape {tuple(self.weight.shape)} does not match "
+                f"local shard {expected}; exporter and consumer disagree on "
+                "Engram DP sharding"
+            )
         if not self.peer_rows:
             return
         if getattr(self, "_symm_handle", None) is None:
@@ -1628,8 +1637,7 @@ class EngramBatch:
         )
         self._max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
         self.peer_exchange = None
-        if table.cpu_offload and not table.weight.is_meta:
-            self.init_peer_exchange()
+        self.init_peer_exchange()
         for layer in layers:
             layer._batch = self
             # The layers read this batch's staging instead of their BF16 rows.
@@ -1639,11 +1647,14 @@ class EngramBatch:
 
     def init_peer_exchange(self) -> None:
         """Create the symmetric-memory peer exchange once weights are loaded."""
-        table = self.layers[0].embed_tokens
         if (
-            not table.cpu_offload
+            not self.layers[0].embed_tokens.cpu_offload
             or self.peer_exchange is not None
-            or table.weight.is_meta
+            or any(
+                layer.embed_tokens.weight.is_meta
+                or layer.embed_tokens.weight_scale_inv.is_meta
+                for layer in self.layers
+            )
         ):
             return
         from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
@@ -1818,26 +1829,28 @@ class Engram(nn.Module):
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
-        vllm_config = get_current_vllm_config_or_none()
-        device_config = getattr(vllm_config, "device_config", None)
-        device = None if device_config is None else device_config.device
         # Persistent storage keeps lookup addresses stable across graph replays.
         self.staged_rows = torch.empty(
             max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols,
             head_dim,
             dtype=torch.bfloat16,
-            device=device,
+            device=get_runtime_scratch_device(),
         )
         if not self.embed_tokens.cpu_offload:
             self._prefetch_stream = None
             return
         if self._prefetch_stream is None:
-            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
+            device = None if self.staged_rows.is_meta else self.staged_rows.device
+            self._prefetch_stream = torch.cuda.Stream(device=device)
         self._prefetch_done = torch.cuda.Event()
 
     def process_weights_after_loading(self) -> None:
-        if self._batch is not None and self is self._batch.layers[0]:
+        if (
+            is_weights_pre_processed()
+            and self._batch is not None
+            and self is self._batch.layers[0]
+        ):
             self._batch.init_peer_exchange()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:

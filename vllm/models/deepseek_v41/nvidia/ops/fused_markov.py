@@ -143,21 +143,14 @@ class FusedMarkovSampler:
     at model init, so CUDA graphs keep the addresses."""
 
     def __init__(
-        self,
-        max_num_reqs: int,
-        vocab_size: int,
-        rank: int,
-        dtype: torch.dtype,
-        device: torch.device | str | None = None,
+        self, max_num_reqs: int, vocab_size: int, rank: int, dtype: torch.dtype
     ):
         assert rank & (rank - 1) == 0, rank
         self.vocab_size, self.rank = vocab_size, rank
         self.num_blocks = triton.cdiv(vocab_size, _BLOCK_SIZE)
         self.block_p = triton.next_power_of_2(self.num_blocks)
-        self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype, device=device)
-        self.partial_max = torch.empty(
-            max_num_reqs, self.block_p, dtype=torch.float32, device=device
-        )
+        self.markov_embed = torch.empty(max_num_reqs, rank, dtype=dtype)
+        self.partial_max = torch.empty(max_num_reqs, self.block_p, dtype=torch.float32)
         self.partial_sum = torch.empty_like(self.partial_max)
 
     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:

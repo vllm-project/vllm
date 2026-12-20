@@ -11,6 +11,7 @@ include the future query tokens in the top-k indices for each query token.
 """
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -45,6 +46,7 @@ from vllm.model_executor.models.qwen3_dspark import (
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -134,7 +136,7 @@ class DSparkDeepseekV4Model(nn.Module):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
-            device=vllm_config.device_config.device,
+            device=get_runtime_scratch_device(),
         )
 
         current_vllm_config = get_current_vllm_config()
@@ -412,13 +414,18 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
         ):
             self.sample_sequential: FusedMarkovSampler | ShardedMarkovSampling
-            self.sample_sequential = FusedMarkovSampler(
-                vllm_config.scheduler_config.max_num_seqs,
-                self.config.vocab_size,
-                self.config.dspark_markov_rank,
-                self.draft_model_config.dtype,
-                device=vllm_config.device_config.device,
-            )
+            scratch_device = get_runtime_scratch_device()
+            with (
+                torch.device(scratch_device)
+                if scratch_device is not None
+                else nullcontext()
+            ):
+                self.sample_sequential = FusedMarkovSampler(
+                    vllm_config.scheduler_config.max_num_seqs,
+                    self.config.vocab_size,
+                    self.config.dspark_markov_rank,
+                    self.draft_model_config.dtype,
+                )
             # The sharded chain's settings, for build_specialized_decode.
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
             self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs

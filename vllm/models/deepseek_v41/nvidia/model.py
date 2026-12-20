@@ -68,6 +68,10 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.model_executor.utils import (
+    get_runtime_scratch_device,
+    is_weights_pre_processed,
+)
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -610,8 +614,9 @@ class DeepseekV4DecoderLayer(nn.Module):
             return
         from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
-        self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
-        self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        if not is_weights_pre_processed():
+            self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+            self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
             warmup_mhc_boundary(
@@ -971,7 +976,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
-            device=vllm_config.device_config.device,
+            device=get_runtime_scratch_device(),
         )
 
         # Two-level candidate filtering: the indexer at
@@ -985,7 +990,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 candidate_topk_blocks,
                 dtype=torch.int32,
-                device=vllm_config.device_config.device,
+                device=get_runtime_scratch_device(),
             )
         else:
             self.candidate_block_buffer = None
@@ -1191,7 +1196,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
                 dtype=vllm_config.model_config.dtype,
-                device=vllm_config.device_config.device,
+                device=get_runtime_scratch_device(),
             )
         else:
             self._mtp_hidden_buffer = None
