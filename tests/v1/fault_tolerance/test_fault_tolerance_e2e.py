@@ -50,6 +50,18 @@ SCALE_DOWN_DEADLINE_S = 20
 # engine core of ``rank`` creates that file when its dummy batch fails, and
 # reports the fault only once a request is queued. Gated on
 # VLLM_FT_TEST_INJECT_FAULT.
+# Async EPLB with a cycle every 16 steps.
+_ASYNC_EPLB_ARGS = [
+    "--enable-eplb",
+    "--eplb-config.use_async",
+    "true",
+    "--eplb-config.step_interval",
+    "16",
+    "--eplb-config.window_size",
+    "16",
+]
+
+
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os
@@ -57,12 +69,6 @@ import sys
 import time
 
 _SPEC = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
-_MODULE = "vllm.v1.worker.gpu.dp_utils"
-_ATTR = "sync_cudagraph_and_dp_padding"
-_WORKER_MODULE = "vllm.v1.worker.gpu_worker"
-_EPLB_MODULE = "vllm.distributed.eplb.async_worker"
-_EPLB_STATE_MODULE = "vllm.distributed.eplb.eplb_state"
-_CORE_MODULE = "vllm.v1.engine.core"
 
 if _SPEC:
     _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
@@ -73,6 +79,12 @@ if _SPEC:
 
     def _arm():
         _ARMED[0] = True
+
+    def _fault(target, rank):
+        # One-shot: disarm before raising so post-retry steps pass.
+        if _TARGET == target and rank == _RANK and _ARMED[0]:
+            _ARMED[0] = False
+            raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
 
     def _patch_core(m):
         _orig_dummy = m.EngineCoreProc.execute_dummy_batch
@@ -97,22 +109,16 @@ if _SPEC:
 
     def _patch(m):
         import inspect
-        _orig = getattr(m, _ATTR)
+        _orig = m.sync_cudagraph_and_dp_padding
         _sig = inspect.signature(_orig)
         def _wrapped(*args, **kwargs):
             result = _orig(*args, **kwargs)
             bound = _sig.bind(*args, **kwargs)
             bound.apply_defaults()
-            dp_rank = bound.arguments.get("dp_rank")
-            if _TARGET == "dp_sync" and dp_rank == _RANK:
-                # One-shot: disarm before raising so post-retry steps pass.
-                if not _ARMED[0]:
-                    return result
-                _ARMED[0] = False
-                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+            _fault("dp_sync", bound.arguments.get("dp_rank"))
             return result
 
-        setattr(m, _ATTR, _wrapped)
+        m.sync_cudagraph_and_dp_padding = _wrapped
 
     def _patch_eplb(m):
         # The runner submits one job per layer. Failing the next job leaves the
@@ -121,10 +127,7 @@ if _SPEC:
         _orig_job = m.transfer_layer_to_buffer
 
         def _faulting_job(*args, **kwargs):
-            rank = m.get_eplb_group().device_group.rank()
-            if _TARGET == "async_eplb" and rank == _RANK and _ARMED[0]:
-                _ARMED[0] = False
-                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+            _fault("async_eplb", m.get_eplb_group().device_group.rank())
             return _orig_job(*args, **kwargs)
 
         m.transfer_layer_to_buffer = _faulting_job
@@ -133,62 +136,36 @@ if _SPEC:
         _orig_apply = m.EplbModelState._move_to_workspace
 
         def _faulting_apply(*args, **kwargs):
-            rank = m.get_ep_group().rank_in_group
-            if _TARGET == "async_eplb_apply" and rank == _RANK and _ARMED[0]:
-                _ARMED[0] = False
-                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+            _fault("async_eplb_apply", m.get_ep_group().rank_in_group)
             return _orig_apply(*args, **kwargs)
 
         m.EplbModelState._move_to_workspace = _faulting_apply
 
+    def _patch_worker(m):
+        # Expose arming to /collective_rpc via a Worker method.
+        m.Worker.arm_ft_fault_injection = lambda self, *a, **k: _arm()
+
+    # A module, an attribute that it defines once vLLM's circular import has
+    # run far enough to patch it, and its patch.
+    _PATCHES = [
+        ("vllm.v1.worker.gpu.dp_utils", "sync_cudagraph_and_dp_padding", _patch),
+        ("vllm.distributed.eplb.async_worker", "transfer_layer_to_buffer",
+         _patch_eplb),
+        ("vllm.distributed.eplb.eplb_state", "EplbModelState", _patch_eplb_apply),
+        ("vllm.v1.worker.gpu_worker", "Worker", _patch_worker),
+    ]
+    if _HOLD:
+        _PATCHES.append(("vllm.v1.engine.core", "EngineCoreProc", _patch_core))
+    _patched = set()
     _real_import = builtins.__import__
 
     def _hook(name, *a, **k):
         module = _real_import(name, *a, **k)
-        m = sys.modules.get(_MODULE)
-        # During vLLM's circular import the module lands in sys.modules before
-        # its functions are defined; hasattr guards against patching too early.
-        if (
-            m is not None
-            and hasattr(m, _ATTR)
-            and not getattr(m, "_ft_patched", False)
-        ):
-            m._ft_patched = True
-            _patch(m)
-        e = sys.modules.get(_EPLB_MODULE)
-        if (
-            e is not None
-            and hasattr(e, "transfer_layer_to_buffer")
-            and not getattr(e, "_ft_patched", False)
-        ):
-            e._ft_patched = True
-            _patch_eplb(e)
-        s = sys.modules.get(_EPLB_STATE_MODULE)
-        if (
-            s is not None
-            and hasattr(s, "EplbModelState")
-            and not getattr(s, "_ft_patched", False)
-        ):
-            s._ft_patched = True
-            _patch_eplb_apply(s)
-        c = sys.modules.get(_CORE_MODULE)
-        if (
-            _HOLD
-            and c is not None
-            and hasattr(c, "EngineCoreProc")
-            and not getattr(c, "_ft_patched", False)
-        ):
-            c._ft_patched = True
-            _patch_core(c)
-        # Expose arming to /collective_rpc via a Worker method.
-        w = sys.modules.get(_WORKER_MODULE)
-        if (
-            w is not None
-            and hasattr(w, "Worker")
-            and not getattr(w, "_ft_arm_patched", False)
-        ):
-            w._ft_arm_patched = True
-            w.Worker.arm_ft_fault_injection = lambda self, *a, **k: _arm()
+        for module_name, attr, patch in _PATCHES:
+            m = sys.modules.get(module_name)
+            if module_name not in _patched and hasattr(m, attr):
+                _patched.add(module_name)
+                patch(m)
         return module
 
     builtins.__import__ = _hook
@@ -568,15 +545,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
         '{"request_failure_policy": "recompute"}',
     ]
     if target == "async_eplb":
-        server_args += [
-            "--enable-eplb",
-            "--eplb-config.use_async",
-            "true",
-            "--eplb-config.step_interval",
-            "16",
-            "--eplb-config.window_size",
-            "16",
-        ]
+        server_args += _ASYNC_EPLB_ARGS
     with _ft_manager(server_args, dp_size=dp_size) as servers:
         assert len(servers) == dp_size
         servers_by_rank = _servers_by_rank(servers, dp_size)
@@ -728,16 +697,7 @@ def test_async_eplb_apply_failure_fails_retry_on_every_engine(monkeypatch, tmp_p
     _install_fault_injection(
         monkeypatch, tmp_path, rank=faulted_rank, target="async_eplb_apply"
     )
-    server_args = [
-        "--enable-eplb",
-        "--eplb-config.use_async",
-        "true",
-        "--eplb-config.step_interval",
-        "16",
-        "--eplb-config.window_size",
-        "16",
-    ]
-    with _ft_manager(server_args) as servers:
+    with _ft_manager(_ASYNC_EPLB_ARGS) as servers:
         servers_by_rank = _servers_by_rank(servers, 2)
         engines = list(servers_by_rank.values())
         _assert_serving_and_healthy(engines)
