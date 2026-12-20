@@ -286,11 +286,13 @@ class LookupRespMsg:
 
 
 class TransferDoneMsg:
-    """Server → Client: all blocks transferred for a request.
+    """Server → Client: result of one fetch round.
 
     Fields:
         KV_REQUEST_ID: The request that completed.
-        SUCCESS: Whether the transfer completed successfully.
+        SUCCESS: True only when all requested blocks were transferred.
+        SUCCESSFUL_PREFIX_LEN: Number of keys transferred before the first
+            miss in fetch order. Omit for full success or full failure.
         ROUND_SEQ: The fetch round that completed. Several loads can be
             in flight per id (the scheduler submits loads incrementally),
             so completions are matched by round.
@@ -299,6 +301,7 @@ class TransferDoneMsg:
     TYPE = "transfer_done"
     KV_REQUEST_ID = "kv_request_id"
     SUCCESS = "success"
+    SUCCESSFUL_PREFIX_LEN = "successful_prefix_len"
     ROUND_SEQ = "round_seq"
 
     @staticmethod
@@ -307,6 +310,10 @@ class TransferDoneMsg:
         _require(msg, TransferDoneMsg.KV_REQUEST_ID, str)
         _require(msg, TransferDoneMsg.SUCCESS, bool)
         _require_non_neg_int(msg, TransferDoneMsg.ROUND_SEQ)
+        if TransferDoneMsg.SUCCESSFUL_PREFIX_LEN in msg:
+            _require_pos_int(msg, TransferDoneMsg.SUCCESSFUL_PREFIX_LEN)
+            if msg[TransferDoneMsg.SUCCESS]:
+                raise ValueError("successful_prefix_len: not allowed with success")
 
 
 class AbortFetchMsg:

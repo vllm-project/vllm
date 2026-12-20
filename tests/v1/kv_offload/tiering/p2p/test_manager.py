@@ -69,6 +69,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     TYPE_KEY,
     ConnectMsg,
     DisconnectMsg,
+    TransferDoneMsg,
 )
 from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
 
@@ -4433,6 +4434,38 @@ class TestFailedRequestIsolation:
         )
         _activate(session, conn, peer_id=peer)
         return session, conn
+
+    def test_partial_fetch_keeps_the_prefix_and_allows_later_probes(self):
+        from tests.v1.kv_offload.tiering.p2p.test_sessions import _answer_lookup
+
+        mgr = _make_manager()
+        _attach_fake_transports(mgr)
+        peer = "10.0.0.1:8000"
+        session, conn = self._ready_session(mgr, peer)
+        mgr._sessions[peer] = session
+        params = _remote_kv_source_kv_params()
+        ctx = _req_context(params)
+        mgr.on_new_request(ctx)
+        keys = [OffloadKey(b"z"), OffloadKey(b"a")]
+        for key in keys:
+            assert mgr.lookup(key, ctx) is LookupResult.RETRY
+        session.flush_pending_lookups()
+        _answer_lookup(session, conn, dict.fromkeys(keys, True))
+        mgr.submit_load(_job_metadata(7, keys, kv_params=params))
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-1",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: False,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: 1,
+            }
+        )
+        assert list(mgr.get_finished_jobs()) == [
+            JobResult(7, False, successful_keys=keys[:1])
+        ]
+        assert mgr.lookup(keys[1], ctx) is LookupResult.MISS
+        assert mgr.lookup(OffloadKey(b"next"), ctx) is LookupResult.RETRY
 
     def test_admission_failure_does_not_revive_or_collide_after_peer_recovery(
         self, monkeypatch

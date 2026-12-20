@@ -51,6 +51,7 @@ class _InboundLoadState:
     """
 
     job_id: int  # opaque ID assigned by the manager to this load request
+    keys: list[OffloadKey]
     submitted_at: float
     # _P2P_LOAD_TIMEOUT_S or _PD_LOAD_TIMEOUT_S, fixed at submit time.
     timeout_s: float
@@ -117,6 +118,7 @@ class LoadResult(NamedTuple):
     # once this is set.
     deferred_release: threading.Event | None = None
     request_finished: bool = False
+    successful_keys: list[OffloadKey] | None = None
 
 
 class ClientCloseResult(NamedTuple):
@@ -329,10 +331,11 @@ class ClientRole:
             st = self._get_or_create_request(kv_request_id)
         round_seq = st.round_seq
         st.round_seq += 1
+        fetch_keys = list(keys)
         fetch = {
             TYPE_KEY: FetchMsg.TYPE,
             FetchMsg.KV_REQUEST_ID: kv_request_id,
-            FetchMsg.KEYS: list(keys),
+            FetchMsg.KEYS: fetch_keys,
             FetchMsg.BLOCK_INDEXES: [int(idx) for idx in block_ids],
             FetchMsg.ROUND_SEQ: round_seq,
         }
@@ -340,6 +343,7 @@ class ClientRole:
             job_id=job_id,
             submitted_at=time.monotonic(),
             timeout_s=_P2P_LOAD_TIMEOUT_S if st.probed else _PD_LOAD_TIMEOUT_S,
+            keys=fetch_keys,
             pending_fetch=fetch,
         )
         self._active_loads.add(kv_request_id)
@@ -435,11 +439,19 @@ class ClientRole:
         self._maybe_prune(kv_request_id)
 
     def on_transfer_done(
-        self, kv_request_id: str, success: bool, round_seq: int
+        self,
+        kv_request_id: str,
+        success: bool,
+        round_seq: int,
+        successful_prefix_len: int,
     ) -> None:
         """Handle a TransferDoneMsg from the peer."""
         st = self._requests.get(kv_request_id)
-        load = st.loads.pop(round_seq, None) if st is not None else None
+        load = st.loads.get(round_seq) if st is not None else None
+        if st is not None and load is not None:
+            if successful_prefix_len and successful_prefix_len >= len(load.keys):
+                raise ValueError("successful_prefix_len does not fit the fetch round")
+            del st.loads[round_seq]
         if st is not None and load is not None and load.release is not None:
             # Already reported failed; the peer's WRITEs are over.
             assert load.aborted_at is not None
@@ -447,12 +459,18 @@ class ClientRole:
             load.release.set()
             self._on_load_terminal(kv_request_id, st)
         elif st is not None and load is not None:
+            successful_keys = None
+            if successful_prefix_len:
+                successful_keys = load.keys[:successful_prefix_len]
+                if st.probed:
+                    st.known_misses.add(load.keys[successful_prefix_len])
             self._completed_loads.append(
                 LoadResult(
                     job_id=load.job_id,
                     kv_request_id=kv_request_id,
                     success=success,
                     request_finished=load.request_finished,
+                    successful_keys=successful_keys,
                 )
             )
             self._on_load_terminal(kv_request_id, st)

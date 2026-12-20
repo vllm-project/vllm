@@ -1339,10 +1339,15 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     JobResult(
                         job_id=lr.job_id,
                         success=lr.success,
+                        successful_keys=lr.successful_keys,
                         deferred_release=lr.deferred_release,
                     )
                 )
-                if not lr.success and not lr.request_finished:
+                if (
+                    not lr.success
+                    and not lr.successful_keys
+                    and not lr.request_finished
+                ):
                     if owner_req_id is not None:
                         if owner_req_id in self._fetching:
                             self._failed_req_ids.add(owner_req_id)

@@ -3673,7 +3673,9 @@ class TestDisconnect:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(7, "req-7", [OffloadKey(b"old")], [0])
-        session._client.on_transfer_done("req-7", success=False, round_seq=0)
+        session._client.on_transfer_done(
+            "req-7", success=False, round_seq=0, successful_prefix_len=0
+        )
         session.finish_request("req-7")
         session.request_blocks(8, "req-7", [OffloadKey(b"new")], [1])
         loads = session.poll().loads
@@ -3962,6 +3964,27 @@ class TestDispatchErrorHandling:
         if already_dead:
             conn.mark_dead()
         conn.enqueue({TYPE_KEY: TransferDoneMsg.TYPE, TransferDoneMsg.SUCCESS: True})
+        assert session.poll().loads == []
+        assert not session.alive
+        assert session.close().failed_jobs == [7]
+
+    @pytest.mark.parametrize(
+        ("success", "length"),
+        [(True, 1), (False, -1), (False, 0), (False, 2), (False, 3)],
+    )
+    def test_invalid_fetch_prefix_fails_the_load(self, success, length):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        session.request_blocks(7, "req-7", [OffloadKey(b"a"), OffloadKey(b"b")], [0, 1])
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-7",
+                TransferDoneMsg.ROUND_SEQ: 0,
+                TransferDoneMsg.SUCCESS: success,
+                TransferDoneMsg.SUCCESSFUL_PREFIX_LEN: length,
+            }
+        )
         assert session.poll().loads == []
         assert not session.alive
         assert session.close().failed_jobs == [7]

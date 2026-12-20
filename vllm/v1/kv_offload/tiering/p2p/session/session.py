@@ -622,6 +622,7 @@ class P2PSession:
                 msg[TransferDoneMsg.KV_REQUEST_ID],
                 msg[TransferDoneMsg.SUCCESS],
                 msg[TransferDoneMsg.ROUND_SEQ],
+                msg.get(TransferDoneMsg.SUCCESSFUL_PREFIX_LEN, 0),
             )
         elif msg_type == AbortAckMsg.TYPE:
             AbortAckMsg.validate(msg)
