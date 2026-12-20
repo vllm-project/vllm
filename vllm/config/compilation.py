@@ -966,7 +966,7 @@ class CompilationConfig:
         "vllm::olmo_hybrid_gdn_full_forward",
         "vllm::nemotron_shortcut_gdp",
         "vllm::nemotron_shortcut_sdsa_indexer",
-        "vllm::mistral_large5_gdp_attention",
+        "vllm::mistral5_gdp_attention",
         "vllm::sparse_attn_indexer",
         "vllm::rocm_aiter_sparse_attn_indexer",
         "vllm::deepseek_v4_attention",
