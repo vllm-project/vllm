@@ -2311,6 +2311,23 @@ def test_unify_kv_cache_spec_page_size_nvfp4_with_larger_fp8_draft_allocator(
     assert target_full.spec.unpadded_page_size_bytes == 18432
     assert draft_swa.spec.page_size_bytes == 131072
 
+    # Both default (0) and dense (None) retention intervals permit scaling.
+    for retention_interval in (0, None):
+        cfg_retention = VllmConfig(
+            cache_config=CacheConfig(
+                block_size=64, prefix_cache_retention_interval=retention_interval
+            )
+        )
+        cfg_retention.cache_config.kv_cache_layout = "LBNHC"
+        retention_groups = get_kv_cache_groups(
+            cfg_retention,
+            {"target.full": target_full, "draft.sw": draft_swa},
+        )
+        retention_full = next(
+            g for g in retention_groups if "target.full" in g.layer_names
+        )
+        assert retention_full.kv_cache_specs["target.full"].block_size == 256
+
     groups = get_kv_cache_groups(
         vllm_config,
         {"target.full": target_full, "draft.sw": draft_swa},
@@ -2433,6 +2450,58 @@ def test_unify_kv_cache_spec_page_size_padded_scaling_guards():
     )
     assert unified_aligned["target.full"].spec.block_size == 64
     assert unified_aligned["target.full"].spec.page_size_padded == 131072
+
+    # 6. Explicit prefix_match_unit preserves block sizes and resolves cleanly.
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    pmu_cfg = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64, enable_prefix_caching=True, prefix_match_unit=64
+        )
+    )
+    pmu_cfg.cache_config.kv_cache_layout = "LBNHC"
+    pmu_groups = get_kv_cache_groups(
+        pmu_cfg, {"target.full": target_full, "draft.sw": draft_swa}
+    )
+    pmu_full = next(g for g in pmu_groups if "target.full" in g.layer_names)
+    assert pmu_full.kv_cache_specs["target.full"].block_size == 64
+    pmu_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        pmu_cfg, pmu_groups, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(pmu_kv_config, pmu_cfg) == (
+        64,
+        64,
+    )
+
+    # 7. Positive prefix_cache_retention_interval preserves block sizes and
+    # allows KVCacheManager initialization without ValueError.
+    ret_cfg = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=64,
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=64,
+        )
+    )
+    ret_cfg.cache_config.kv_cache_layout = "LBNHC"
+    ret_groups = get_kv_cache_groups(
+        ret_cfg, {"target.full": target_full, "draft.sw": draft_swa}
+    )
+    ret_full = next(g for g in ret_groups if "target.full" in g.layer_names)
+    assert ret_full.kv_cache_specs["target.full"].block_size == 64
+    ret_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        ret_cfg, ret_groups, num_blocks=16
+    )
+    assert kv_cache_utils.resolve_kv_cache_block_sizes(ret_kv_config, ret_cfg) == (
+        64,
+        64,
+    )
+    KVCacheManager(
+        ret_kv_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=64,
+        scheduler_block_size=64,
+    )
 
 
 def test_unify_kv_cache_spec_page_size_chunked_local_prefix_lookup():

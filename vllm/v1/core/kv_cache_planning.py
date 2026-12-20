@@ -1034,6 +1034,8 @@ def get_kv_cache_groups(
         and layout.is_block_compact
         and vllm_config.kv_transfer_config is None
         and vllm_config.cache_config.kv_offloading_size is None
+        and vllm_config.cache_config.prefix_match_unit is None
+        and vllm_config.cache_config.prefix_cache_retention_interval in (None, 0)
     )
     try:
         filtered_spec = unify_kv_cache_spec_page_size(
