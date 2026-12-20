@@ -309,9 +309,14 @@ async fn responses_rejects_invalid_controls_before_inference() {
             .unwrap(),
         ),
         ("service_tier", json!("bogus")),
-        ("include", json!(["message.output_text.logprobs"])),
+        ("include", json!(["reasoning.reasoning_text.logprobs"])),
         ("include", json!(["unknown"])),
-        ("top_logprobs", json!(1)),
+        (
+            "include",
+            json!(["message.output_text.logprobs", "file_search_call.results"]),
+        ),
+        ("top_logprobs", json!(-1)),
+        ("top_logprobs", json!(21)),
         ("reasoning", json!({"summary": "unknown"})),
         ("text", json!({"verbosity": "unknown"})),
         ("media_io_kwargs", json!({"image": {}})),
@@ -2101,4 +2106,489 @@ async fn responses_render_writes_tool_search_results_as_the_template_allows() {
         <Search Jira issues with a JQL query.>;
         {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};
         {"name": "jira__search_issues", "parameters": {"type": "object", "properties": {"jql": {"type": "string", "description": "The JQL query."}}, "required": ["jql"], "additionalProperties": false}, "type": "function", "description": "Search Jira issues with a JQL query."};"#]].assert_eq(&results.join("\n"));
+}
+
+/// The sampled logprob of the generated token at `index`, distinct for every
+/// position.
+fn sampled_logprob(index: usize) -> f64 {
+    -1.0 - index as f64 * 0.125
+}
+
+/// Engine outputs that score every generated token: the sampled token ranks
+/// second, after `Z` and before `W`, with a score distinct per position.
+fn scored_outputs(
+    request_id: &str,
+    chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+) -> EngineCoreOutputs {
+    let mut index = 0;
+    let outputs = chunks
+        .into_iter()
+        .map(|(token_ids, finish_reason)| {
+            let positions = token_ids
+                .iter()
+                .map(|&token_id| {
+                    let entry = |token_id, logprob: f64, rank| TokenLogprob {
+                        token_id,
+                        logprob: logprob as f32,
+                        rank,
+                    };
+                    let row = PositionLogprobs {
+                        entries: vec![
+                            entry(token_id, sampled_logprob(index), 2),
+                            entry(u32::from(b'Z'), -0.5, 1),
+                            entry(token_id, sampled_logprob(index), 2),
+                            entry(u32::from(b'W'), -3.0, 3),
+                        ],
+                    };
+                    index += 1;
+                    row
+                })
+                .collect();
+            request_output_with_logprobs(
+                request_id,
+                token_ids,
+                finish_reason,
+                None,
+                Some(Logprobs { positions }),
+                None,
+            )
+        })
+        .collect();
+    RequestBatchOutputs {
+        outputs,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// An app whose engine scores the tokens of `chunks` and checks the
+/// requested candidate count.
+async fn scored_responses_app(
+    chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    engine_logprobs: Option<i32>,
+) -> (axum::Router, MockEngineTask) {
+    scored_responses_app_with(
+        FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B"),
+        ApiServerOptions::default(),
+        chunks,
+        engine_logprobs,
+    )
+    .await
+}
+
+/// [`scored_responses_app`] serving `backend` under `options`.
+async fn scored_responses_app_with(
+    backend: FakeChatBackend,
+    options: ApiServerOptions,
+    chunks: Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>,
+    engine_logprobs: Option<i32>,
+) -> (axum::Router, MockEngineTask) {
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend_inner(
+        b"engine-openai-responses-logprobs",
+        move |request_id| scored_outputs(request_id, chunks),
+        move |request| {
+            assert_eq!(
+                request.sampling_params.as_ref().unwrap().logprobs,
+                engine_logprobs
+            );
+        },
+        Arc::new(backend),
+    )
+    .await;
+    (
+        build_router(Arc::new(
+            AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+                .with_api_server_options(options),
+        )),
+        engine_task,
+    )
+}
+
+/// The expected row of the single-byte token `token` generated at `index`,
+/// with `top_logprobs` candidates.
+fn expected_row(index: usize, token: u8, top_logprobs: usize) -> serde_json::Value {
+    let candidates = [
+        json!({"token": "Z", "bytes": [b'Z'], "logprob": -0.5}),
+        json!({"token": (token as char).to_string(), "bytes": [token], "logprob": sampled_logprob(index)}),
+        json!({"token": "W", "bytes": [b'W'], "logprob": -3.0}),
+    ];
+    json!({
+        "token": (token as char).to_string(),
+        "bytes": [token],
+        "logprob": sampled_logprob(index),
+        "top_logprobs": candidates[..top_logprobs],
+    })
+}
+
+/// `<think>Yes</think>Yes!`: the same text scored differently in reasoning
+/// and in the answer, which holds positions 5 to 7.
+fn yes_tokens() -> Vec<u32> {
+    let mut tokens = token_ids("<think>Yes</think>Yes");
+    tokens.push(u32::from(b'!'));
+    tokens
+}
+
+/// The chunkings of `tokens` to replay: one update per token, one update for
+/// all, and updates that straddle the reasoning boundary.
+fn chunkings(
+    tokens: &[u32],
+    splits: &[usize],
+) -> Vec<Vec<(Vec<u32>, Option<EngineCoreFinishReason>)>> {
+    let finish = |chunks: Vec<Vec<u32>>| {
+        let last = chunks.len() - 1;
+        chunks
+            .into_iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                (
+                    chunk,
+                    (index == last).then_some(EngineCoreFinishReason::Stop),
+                )
+            })
+            .collect()
+    };
+    let mut straddling = Vec::new();
+    let mut start = 0;
+    for &end in splits.iter().chain([&tokens.len()]) {
+        straddling.push(tokens[start..end].to_vec());
+        start = end;
+    }
+    vec![
+        finish(tokens.iter().map(|&token| vec![token]).collect()),
+        finish(vec![tokens.to_vec()]),
+        finish(straddling),
+    ]
+}
+
+/// The payloads of a streamed request, or the buffered response.
+async fn responses_payloads(app: &axum::Router, body: serde_json::Value) -> Vec<serde_json::Value> {
+    let response = responses_call(app, body.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    if body["stream"] == json!(true) {
+        sse_json_payloads(std::str::from_utf8(&bytes).expect("utf8 body"))
+    } else {
+        vec![serde_json::from_slice(&bytes).expect("decode json")]
+    }
+}
+
+/// The `output_text` part of the only message item of a terminal response.
+fn message_part(response: &serde_json::Value) -> &serde_json::Value {
+    let messages: Vec<_> = response["output"]
+        .as_array()
+        .expect("output items")
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .collect();
+    assert_eq!(messages.len(), 1, "{response}");
+    &messages[0]["content"][0]
+}
+
+/// Every surface of a streamed answer part carries its own view of the rows:
+/// the delta rows spell the delta (when the expected rows spell the part),
+/// `output_text.done` and the items carry all rows, and the `content_part.*`
+/// events carry none.
+fn assert_streamed_answer_rows(payloads: &[serde_json::Value], expected: &[serde_json::Value]) {
+    let of_type = |kind: &str| -> Vec<&serde_json::Value> {
+        payloads.iter().filter(|payload| payload["type"] == kind).collect()
+    };
+    let expected_spelling: String =
+        expected.iter().map(|row| row["token"].as_str().unwrap()).collect();
+    let spells_part = of_type("response.output_text.done")
+        .iter()
+        .any(|done| done["text"] == expected_spelling.as_str());
+    let mut delta_rows = Vec::new();
+    for delta in of_type("response.output_text.delta") {
+        let rows = delta["logprobs"].as_array().expect("delta logprobs");
+        if spells_part {
+            let spelled: String = rows.iter().map(|row| row["token"].as_str().unwrap()).collect();
+            assert_eq!(spelled, delta["delta"].as_str().unwrap(), "{delta}");
+        }
+        delta_rows.extend(rows.iter().cloned());
+    }
+    assert_eq!(delta_rows, expected);
+    let [text_done] = of_type("response.output_text.done")[..] else {
+        panic!("one output_text.done");
+    };
+    assert_eq!(text_done["logprobs"].as_array().unwrap(), expected);
+    for kind in ["response.content_part.added", "response.content_part.done"] {
+        for event in of_type(kind) {
+            if event["part"]["type"] == "output_text" {
+                assert_eq!(event["part"]["logprobs"], json!([]), "{event}");
+            }
+        }
+    }
+    let message_done: Vec<_> = of_type("response.output_item.done")
+        .into_iter()
+        .filter(|event| event["item"]["type"] == "message")
+        .collect();
+    assert_eq!(message_done.len(), 1);
+    assert_eq!(
+        message_done[0]["item"]["content"][0]["logprobs"].as_array().unwrap(),
+        expected
+    );
+    let terminal = &payloads.last().expect("terminal event")["response"];
+    assert_eq!(
+        message_part(terminal)["logprobs"].as_array().unwrap(),
+        expected
+    );
+}
+
+/// The answer reports the scores of its own tokens, not those of the same
+/// text in reasoning, in every chunking, in both response modes, and whether
+/// reasoning is shown or not. `top_logprobs` lists the ranked candidates, so
+/// with 1 the sampled token, ranked second, is not among them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprobs_follow_the_answer_tokens() {
+    let tokens = yes_tokens();
+    let expected: Vec<_> = (5..8).map(|index| expected_row(index, b"Yes"[index - 5], 1)).collect();
+    for chunks in chunkings(&tokens, &[2, 6]) {
+        for stream in [true, false] {
+            for include_reasoning in [true, false] {
+                let (app, engine_task) = scored_responses_app(chunks.clone(), Some(1)).await;
+                let payloads = responses_payloads(
+                    &app,
+                    json!({
+                        "input": "hello",
+                        "stream": stream,
+                        "include_reasoning": include_reasoning,
+                        "include": ["message.output_text.logprobs"],
+                        "top_logprobs": 1,
+                    }),
+                )
+                .await;
+                engine_task.await.expect("mock engine task");
+                let case =
+                    format!("{chunks:?} stream={stream} include_reasoning={include_reasoning}");
+                let terminal = if stream {
+                    assert_streamed_answer_rows(&payloads, &expected);
+                    &payloads.last().unwrap()["response"]
+                } else {
+                    &payloads[0]
+                };
+                assert_eq!(terminal["status"], "completed", "{case}");
+                assert_eq!(terminal["top_logprobs"], 1, "{case}");
+                let part = message_part(terminal);
+                assert_eq!(part["text"], "Yes", "{case}");
+                assert_eq!(part["logprobs"].as_array().unwrap(), &expected, "{case}");
+                let reasoning_items = terminal["output"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["type"] == "reasoning")
+                    .count();
+                assert_eq!(reasoning_items, usize::from(include_reasoning), "{case}");
+            }
+        }
+    }
+}
+
+/// The count is echoed, normalized, and limits the candidates; `0` reports
+/// the sampled tokens alone. Without the selector nothing is scored and the
+/// answer surfaces carry empty lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_top_logprobs_count_and_selector() {
+    let tokens = yes_tokens();
+    for (top_logprobs, selected, echoed, engine_logprobs) in [
+        (json!(null), true, 0, Some(0)),
+        (json!(0), true, 0, Some(0)),
+        (json!(3), true, 3, Some(3)),
+        (json!(2), false, 2, None),
+    ] {
+        let (app, engine_task) = scored_responses_app(
+            vec![(tokens.clone(), Some(EngineCoreFinishReason::Stop))],
+            engine_logprobs,
+        )
+        .await;
+        let mut body = json!({"input": "hello", "stream": true, "top_logprobs": top_logprobs});
+        if selected {
+            body["include"] = json!(["message.output_text.logprobs"]);
+        }
+        let payloads = responses_payloads(&app, body).await;
+        engine_task.await.expect("mock engine task");
+        let expected: Vec<_> = if selected {
+            let count = usize::try_from(echoed).unwrap();
+            (5..8).map(|index| expected_row(index, b"Yes"[index - 5], count)).collect()
+        } else {
+            Vec::new()
+        };
+        assert_streamed_answer_rows(&payloads, &expected);
+        assert_eq!(
+            payloads.last().unwrap()["response"]["top_logprobs"],
+            echoed,
+            "{top_logprobs}"
+        );
+    }
+}
+
+/// A length-limited answer keeps the rows of the tokens it shows, and text
+/// around a tool call reports only its own tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprobs_skip_tool_calls_and_survive_truncation() {
+    let mut truncated = token_ids("<think>Yes</think>Ye");
+    let truncated_len = truncated.len();
+    let (app, engine_task) = scored_responses_app(
+        vec![
+            (truncated.drain(..4).collect(), None),
+            (truncated, Some(EngineCoreFinishReason::Length)),
+        ],
+        Some(1),
+    )
+    .await;
+    assert_eq!(truncated_len, 7);
+    let body = json!({
+        "input": "hello", "stream": true,
+        "include": ["message.output_text.logprobs"], "top_logprobs": 1,
+    });
+    let payloads = responses_payloads(&app, body.clone()).await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(payloads.last().unwrap()["type"], "response.incomplete");
+    assert_streamed_answer_rows(
+        &payloads,
+        &[expected_row(5, b'Y', 1), expected_row(6, b'e', 1)],
+    );
+
+    let mut tokens = bytes_to_token_ids(
+        b"Hi<tool_call>\n{\"name\":\"get_weather\", \"arguments\":{}}\n</tool_call>",
+    );
+    tokens.push(u32::from(b'!'));
+    let (app, engine_task) =
+        scored_responses_app(chunkings(&tokens, &[3])[2].clone(), Some(1)).await;
+    let mut body = body;
+    body["tools"] = json!([weather_function_tool()]);
+    let payloads = responses_payloads(&app, body).await;
+    engine_task.await.expect("mock engine task");
+    let terminal = &payloads.last().unwrap()["response"];
+    let types: Vec<_> = terminal["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["type"].clone())
+        .collect();
+    assert_eq!(types, ["message", "function_call"], "{terminal}");
+    assert_streamed_answer_rows(
+        &payloads,
+        &[expected_row(0, b'H', 1), expected_row(1, b'i', 1)],
+    );
+}
+
+/// A token reports its row with its first byte. A token `\n\nA` after
+/// `</think>` starts in the framing the parser drops, so the answer `A` has
+/// no row, and the answer keeps only the row of `B`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprobs_follow_the_first_byte_of_a_split_token() {
+    const SPLIT: u32 = 0xF0F0;
+    let mut tokens = token_ids("<think>x</think>");
+    tokens.extend([SPLIT, u32::from(b'B'), u32::from(b'!')]);
+    for chunks in chunkings(&tokens, &[3, 4]) {
+        for stream in [true, false] {
+            let backend = FakeChatBackend {
+                tokenizer: Some(Arc::new(
+                    fake_chat_tokenizer().with_regular_token("\n\nA", SPLIT),
+                )),
+                ..FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")
+            };
+            let (app, engine_task) =
+                scored_responses_app_with(backend, Default::default(), chunks.clone(), Some(1))
+                    .await;
+            let payloads = responses_payloads(
+                &app,
+                json!({
+                    "input": "hello",
+                    "stream": stream,
+                    "include": ["message.output_text.logprobs"],
+                    "top_logprobs": 1,
+                }),
+            )
+            .await;
+            engine_task.await.expect("mock engine task");
+            let expected = [expected_row(4, b'B', 1)];
+            let terminal = if stream {
+                assert_streamed_answer_rows(&payloads, &expected);
+                &payloads.last().unwrap()["response"]
+            } else {
+                &payloads[0]
+            };
+            let case = format!("{chunks:?} stream={stream}");
+            let part = message_part(terminal);
+            assert_eq!(part["text"], "AB", "{case}");
+            assert_eq!(part["logprobs"].as_array().unwrap(), &expected, "{case}");
+        }
+    }
+}
+
+/// `--return-tokens-as-token-ids` labels the sampled token and every candidate
+/// `token_id:{id}` and leaves their bytes alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprob_tokens_follow_return_tokens_as_token_ids() {
+    let chunks = vec![
+        (vec![u32::from(b'A')], None),
+        (vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop)),
+    ];
+    let options = ApiServerOptions {
+        default_return_tokens_as_token_ids: true,
+        ..Default::default()
+    };
+    let backend = FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B");
+    let (app, engine_task) = scored_responses_app_with(backend, options, chunks, Some(2)).await;
+    let payloads = responses_payloads(
+        &app,
+        json!({
+            "input": "hello",
+            "include": ["message.output_text.logprobs"],
+            "top_logprobs": 2,
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    let part = message_part(&payloads[0]);
+    assert_eq!(part["text"], "A");
+    assert_eq!(
+        part["logprobs"],
+        json!([{
+            "token": "token_id:65",
+            "bytes": [b'A'],
+            "logprob": sampled_logprob(0),
+            "top_logprobs": [
+                {"token": "token_id:90", "bytes": [b'Z'], "logprob": -0.5},
+                {"token": "token_id:65", "bytes": [b'A'], "logprob": sampled_logprob(0)},
+            ],
+        }])
+    );
+}
+
+/// Rows report each token's raw bytes, not the UTF-8 of its label: the three
+/// byte tokens of `你` report one byte each, as sampled token and as candidate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_text_logprob_bytes_are_the_raw_token_bytes() {
+    let chunks = "你"
+        .bytes()
+        .map(|byte| (vec![u32::from(byte)], None))
+        .chain([(vec![u32::from(b'!')], Some(EngineCoreFinishReason::Stop))])
+        .collect();
+    let (app, engine_task) = scored_responses_app(chunks, Some(2)).await;
+    let payloads = responses_payloads(
+        &app,
+        json!({
+            "input": "hello",
+            "include": ["message.output_text.logprobs"],
+            "top_logprobs": 2,
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    let part = message_part(&payloads[0]);
+    assert_eq!(part["text"], "你");
+    let rows = part["logprobs"].as_array().unwrap();
+    let bytes: Vec<_> = rows.iter().map(|row| &row["bytes"]).collect();
+    assert_eq!(bytes, [&json!([0xE4]), &json!([0xBD]), &json!([0xA0])]);
+    for row in rows {
+        assert_eq!(row["top_logprobs"][1]["bytes"], row["bytes"], "{row}");
+    }
 }

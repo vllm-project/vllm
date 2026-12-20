@@ -26,12 +26,12 @@ use vllm_text::{EffectiveSampling, SamplingParams};
 
 use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
 use super::types::{
-    InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
-    ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
-    ResponseMessageContent, ResponseObject, ResponseTextConfig, ResponseTextFormat,
-    ResponseToolChoice, ResponseToolChoiceObject, ResponseTruncation, ResponseUsage,
-    ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool,
-    ServiceTier,
+    AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields,
+    ResponseInclude, ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem,
+    ResponseInputReasoning, ResponseInputRole, ResponseItemStatus, ResponseMessageContent,
+    ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
+    ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
+    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -62,7 +62,7 @@ pub(crate) struct ResponseMeta {
     pub previous_response_id: Option<String>,
     pub reasoning: Option<ResponsesReasoning>,
     pub service_tier: ServiceTier,
-    pub top_logprobs: Option<i32>,
+    pub top_logprobs: i32,
     pub text: Option<ResponseTextConfig>,
     pub truncation: ResponseTruncation,
 }
@@ -75,6 +75,9 @@ pub(crate) struct PreparedResponsesRequest {
     pub meta: ResponseMeta,
     /// Whether reasoning items appear in the output.
     pub include_reasoning: bool,
+    /// The ranked candidates per sampled token of the answer's `output_text`
+    /// parts, when `include` selects their logprobs.
+    pub output_text_top_logprobs: Option<usize>,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
     pub chat_request: ChatRequest,
@@ -117,7 +120,7 @@ pub(crate) fn prepare_responses_request(
         top_logprobs,
         text,
         truncation,
-        include: _,
+        include,
         presence_penalty,
         frequency_penalty,
         repetition_penalty,
@@ -225,6 +228,14 @@ pub(crate) fn prepare_responses_request(
     let truncation = truncation.unwrap_or_default();
     let prompt_truncation = response_prompt_truncation(truncation)?;
 
+    // Validated to 0–20. The engine scores tokens only for a selected part,
+    // which is always visible: `include_reasoning` hides reasoning only.
+    let top_logprobs = top_logprobs.unwrap_or(0);
+    let output_text_logprobs = include
+        .iter()
+        .flatten()
+        .any(|value| *value == ResponseInclude::OutputTextLogprobs);
+
     let chat_request = ChatRequest {
         request_id: request_id.clone(),
         messages,
@@ -237,7 +248,7 @@ pub(crate) fn prepare_responses_request(
             max_tokens: max_output_tokens,
             min_tokens,
             thinking_token_budget,
-            logprobs: None,
+            logprobs: output_text_logprobs.then_some(top_logprobs),
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
             prompt_logprob_start: None,
@@ -288,6 +299,7 @@ pub(crate) fn prepare_responses_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: output_text_logprobs,
     };
 
     let meta = ResponseMeta {
@@ -309,6 +321,7 @@ pub(crate) fn prepare_responses_request(
         request_id,
         meta,
         include_reasoning,
+        output_text_top_logprobs: output_text_logprobs.then_some(top_logprobs as usize),
         tool_names,
         chat_request,
     })
@@ -540,6 +553,11 @@ fn convert_input(
                     assistant.push_reasoning(&mut messages, text);
                 }
             }
+            ResponseInputItem::AgentMessage(message) => {
+                assistant.flush(&mut messages);
+                let content = agent_message_content(message)?;
+                messages.push(ChatMessage::user(convert_content_parts(content)?));
+            }
             ResponseInputItem::AdditionalTools(_) => {
                 unreachable!("additional_tools items are hoisted into the tools before conversion")
             }
@@ -629,6 +647,35 @@ fn convert_content_parts(content: ResponseMessageContent) -> Result<ChatContent,
             Ok(ChatContent::Parts(converted))
         }
     }
+}
+
+/// The user message content of an `agent_message` item, as Python's
+/// `_agent_message_to_user_message`: adjacent text parts are joined, so
+/// renderers that give each part its own turn do not split the message.
+fn agent_message_content(
+    message: ResponseInputAgentMessage,
+) -> Result<ResponseMessageContent, ApiError> {
+    let mut parts = Vec::new();
+    let mut text = None::<String>;
+    for part in message.content {
+        let part_text = match part {
+            AgentMessageContentPart::EncryptedContent { encrypted_content } => encrypted_content,
+            AgentMessageContentPart::Part(ResponseInputContentPart::InputText { text }) => text,
+            AgentMessageContentPart::Part(image @ ResponseInputContentPart::InputImage { .. }) => {
+                parts.extend(text.take().map(|text| ResponseInputContentPart::InputText { text }));
+                parts.push(image);
+                continue;
+            }
+            AgentMessageContentPart::Part(part) => bail_invalid_request!(
+                param = "input",
+                "Unsupported content part '{}' in agent_message input item",
+                part_type_name(&part)
+            ),
+        };
+        text.get_or_insert_default().push_str(&part_text);
+    }
+    parts.extend(text.map(|text| ResponseInputContentPart::InputText { text }));
+    Ok(ResponseMessageContent::Parts(parts))
 }
 
 /// Fills in the `call_id`s that `tool_search_call` and `tool_search_output`
@@ -1219,6 +1266,104 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    fn convert_messages(input: Value) -> Result<Vec<ChatMessage>, ApiError> {
+        let input = serde_json::from_value(input).expect("deserialize Responses input");
+        convert_input(&None, input, &mut ResponsesToolNames::default(), &[])
+            .map(|converted| converted.messages)
+    }
+
+    #[test]
+    fn agent_message_reads_as_one_user_message() {
+        // What Codex sends a subagent when the parent's model is not OpenAI's:
+        // the envelope in `input_text`, the task itself in `encrypted_content`.
+        let agent_message = json!({
+            "type": "agent_message",
+            "id": "amsg_0000",
+            "author": "/root",
+            "recipient": "/root/child",
+            "content": [
+                {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                {"type": "encrypted_content", "encrypted_content": "Reply with: ALPHA"}
+            ],
+            "agent": {"agent_name": "/root/child"}
+        });
+        let user_message = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\nReply with: ALPHA"}
+            ]
+        });
+
+        let messages = convert_messages(
+            json!([{"role": "user", "content": "Relay the task."}, agent_message]),
+        )
+        .expect("convert agent_message input");
+        let expected =
+            convert_messages(json!([{"role": "user", "content": "Relay the task."}, user_message]))
+                .expect("convert user message input");
+        assert_eq!(messages, expected);
+        assert_eq!(
+            messages[1],
+            ChatMessage::user(ChatContent::Parts(vec![ChatContentPart::text(
+                "Message Type: NEW_TASK\nPayload:\nReply with: ALPHA"
+            )]))
+        );
+    }
+
+    #[test]
+    fn agent_message_keeps_images_in_place() {
+        let messages = convert_messages(json!([{
+            "type": "agent_message",
+            "content": [
+                {"type": "input_text", "text": "Compare "},
+                {"type": "input_text", "text": "this:"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "encrypted_content", "encrypted_content": "and say"}
+            ]
+        }]))
+        .expect("convert agent_message input");
+        assert_eq!(
+            messages,
+            [ChatMessage::user(ChatContent::Parts(vec![
+                ChatContentPart::text("Compare this:"),
+                ChatContentPart::ImageUrl {
+                    image_url: "data:image/png;base64,AAAA".to_string(),
+                    detail: None,
+                    uuid: None,
+                },
+                ChatContentPart::text("and say"),
+            ]))]
+        );
+    }
+
+    #[test]
+    fn malformed_agent_message_is_rejected() {
+        for content in [Value::Null, json!([{"type": "encrypted_content"}])] {
+            let item = json!([{"type": "agent_message", "content": content}]);
+            assert!(
+                serde_json::from_value::<ResponsesInput>(item).is_err(),
+                "{content} must be rejected"
+            );
+        }
+
+        let Err(error) = convert_messages(json!([{
+            "type": "agent_message",
+            "content": [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}]
+        }])) else {
+            panic!("input_audio parts are not accepted in agent_message items");
+        };
+        expect![[r#"
+            InvalidRequest {
+                message: "Unsupported content part 'input_audio' in agent_message input item",
+                param: Some(
+                    "input",
+                ),
+            }
+        "#]]
+        .assert_debug_eq(&error);
     }
 
     fn prepare_json(request: Value) -> Result<PreparedResponsesRequest, ApiError> {
