@@ -741,6 +741,7 @@ Supported models:
 * `Amazon-FMR/Ergo-bf16`
 
 The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+At that level every call is `{"name": <declared tool>, "arguments": <JSON object>}` between the `<ctrl3>` and `<ctrl4>` tokens, but argument keys and values are free: a key with a broken closing quote can still be generated, and the grammar rejects it only when the call ends. Use `--tool-strict-level parameter`, or `strict: true` on the tools, to reject it where it breaks.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
