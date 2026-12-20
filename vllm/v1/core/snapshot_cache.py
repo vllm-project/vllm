@@ -49,8 +49,12 @@ class SnapshotNode:
     children: set[BlockHash] = field(default_factory=set)
     completed_prompt: bool = False
 
-    def inherited_range(self, gid: int, size: int, first_block: int) -> tuple[int, int]:
-        """Return the complete blocks a descendant needs, relative to our suffix."""
+    def inherited_range(
+        self, gid: int, size: int | None, first_block: int
+    ) -> tuple[int, int]:
+        """Inherit all optional blocks, or the complete blocks still in context."""
+        if size is None:
+            return 0, len(self.blocks[gid])
         offset = cdiv(self.num_tokens, size) - len(self.blocks[gid])
         start = max(first_block, offset)
         end = self.num_tokens // size
@@ -73,17 +77,13 @@ class SnapshotCache:
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
         self.lru: OrderedDict[BlockHash, None] = OrderedDict()
 
-        self.optional_context_groups: list[PrefixLookupGroup] = []
-        self.fixed_context_groups: list[PrefixLookupGroup] = []
-
-        # Context that prefill can rebuild is optional at snapshot creation.
-        # Check which blocks the next request needs at lookup.
-        for group in groups:
-            if group.manager_cls.can_refill_context:
-                self.optional_context_groups.append(group)
-            else:
-                self.fixed_context_groups.append(group)
-
+        # Prefill can rebuild optional context if the next request needs it.
+        self.optional_context_groups = [
+            g for g in groups if g.manager_cls.can_refill_context
+        ]
+        self.fixed_context_groups = [
+            g for g in groups if not g.manager_cls.can_refill_context
+        ]
         self.has_fixed_window = any(
             not g.manager_cls.requires_full_context for g in self.fixed_context_groups
         )
@@ -124,18 +124,19 @@ class SnapshotCache:
             return 0
         for gid, size in self.block_sizes.items():
             first = node.first_block[gid]
-            count = cdiv(node.num_tokens, size) - first
-            group_blocks = blocks_by_group[gid]
-            group_blocks.extend(reversed(node.blocks[gid]))
+            # Fill the missing prefix backwards, leaving nulls before the window.
+            offset = cdiv(node.num_tokens, size) - len(node.blocks[gid])
+            blocks = [null_block] * offset
+            blocks.extend(node.blocks[gid])
             ancestor = node
-            while len(group_blocks) < count:
+            while offset > first:
                 assert ancestor.parent is not None
                 ancestor = self.nodes[ancestor.parent]
                 start, end = ancestor.inherited_range(gid, size, first)
-                group_blocks.extend(reversed(ancestor.blocks[gid][start:end]))
-            group_blocks.reverse()
-            if first:
-                group_blocks[:0] = [null_block] * first
+                inherited = ancestor.blocks[gid][start:end]
+                blocks[offset - len(inherited) : offset] = inherited
+                offset -= len(inherited)
+            blocks_by_group[gid] = blocks
         return node.num_tokens
 
     def finish_request(self, key: BlockHash) -> None:
@@ -355,26 +356,22 @@ class SnapshotCache:
         only_child = len(node.children) == 1
         for child_hash in node.children:
             child = self.nodes[child_hash]
-            if first_child is None:
-                first_child = child
+            first_child = first_child or child
             child.parent = node.parent
             for gid, blocks in enumerate(node.blocks):
-                size = self.block_sizes.get(gid)
+                start, end = node.inherited_range(
+                    gid, self.block_sizes.get(gid), child.first_block[gid]
+                )
                 # Avoid copying a growing prefix down a chain of evictions.
-                if only_child and (
-                    size is None
-                    or (child.first_block[gid] == 0 and node.num_tokens % size == 0)
-                ):
+                if only_child and end - start == len(blocks):
                     blocks.extend(child.blocks[gid])
                     child.blocks[gid] = blocks
                     node.blocks[gid] = []
                     continue
-                if size is not None:
-                    start, end = node.inherited_range(gid, size, child.first_block[gid])
-                    blocks = blocks[start:end]
-                child.blocks[gid][:0] = blocks
-                if child is not first_child and blocks:
-                    _owner(blocks[0]).retain_for_snapshot(blocks)
+                inherited = blocks[start:end]
+                child.blocks[gid][:0] = inherited
+                if child is not first_child and inherited:
+                    _owner(inherited[0]).retain_for_snapshot(inherited)
 
         for blocks in self._released_groups(node, first_child):
             if blocks:

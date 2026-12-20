@@ -483,19 +483,20 @@ class KVCacheCoordinator(ABC):
                 completed tokens since the last model output.
 
         """
+        if not self.block_pool.enable_caching:
+            return
         boundaries = self.get_replay_boundaries(request)
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         previous = self._snapshot_cursor.get(request.request_id)
         # A resumed request may need to publish its own partial prompt hashes.
         if previous != num_cacheable_tokens or request.status != RequestStatus.RUNNING:
             for manager in self.single_type_managers:
-                if manager.enable_caching:
-                    manager.cache_blocks(
-                        request,
-                        num_cacheable_tokens,
-                        retention_interval=self.retention_interval,
-                        replay_boundaries=boundaries,
-                    )
+                manager.cache_blocks(
+                    request,
+                    num_cacheable_tokens,
+                    retention_interval=self.retention_interval,
+                    replay_boundaries=boundaries,
+                )
 
         cache = self.snapshot_cache
         if cache is None:
@@ -594,10 +595,9 @@ class KVCacheCoordinator(ABC):
                 return
             cache.insert(key, node, request.num_prompt_tokens)
 
-        for group in cache.optional_context_groups:
+        for _, size, gids in cache.optional_context_groups:
             start = cache.nodes[node.parent].num_tokens if node.parent else 0
-            size = group.block_size
-            for gid in group.group_ids:
+            for gid in gids:
                 manager = self.single_type_managers[gid]
                 table = manager.req_to_blocks[request.request_id]
                 cache.add_optional_blocks(node, gid, table[start // size : pos // size])

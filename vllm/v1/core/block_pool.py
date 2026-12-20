@@ -156,6 +156,8 @@ class BlockPool:
         # list of free blocks (including eviction candidates when caching is
         # enabled).
         self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        # Idle snapshot blocks are reclaimable but not on the free queue.
+        self._num_idle_snapshot_blocks = 0
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -266,20 +268,27 @@ class BlockPool:
             request.block_hashes, self.hash_block_size, block_size
         )
 
-        new_block_hashes = block_hashes[num_cached_blocks:]
-        new_hashes: list[ExternalBlockHash] | None = (
-            [] if self.enable_kv_cache_events else None
+        # Block-based APC emits one event. Snapshots report contiguous runs.
+        event_ranges: list[range] | None = (
+            [] if self.enable_kv_cache_events and not self.use_block_based_apc else None
         )
+        start = num_cached_blocks
+        skip_cached = materialized and not self.use_block_based_apc
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
-        for i, blk in enumerate(new_full_blocks):
-            # Some blocks may be null or masked out when enabling sparse attention
-            # like sliding window attention, or Mamba models with prefix caching.
-            # We skip null blocks here.
-            if blk.is_null or (block_mask is not None and not block_mask[i]):
+        for idx, blk in enumerate(new_full_blocks, num_cached_blocks):
+            # A completed window can overlap a previous one or a connector hit.
+            if (
+                blk.is_null
+                or (skip_cached and blk.block_hash is not None)
+                or (block_mask is not None and not block_mask[idx - num_cached_blocks])
+            ):
+                if event_ranges is not None and start < idx:
+                    event_ranges.append(range(start, idx))
+                start = idx + 1
                 continue
-            block_hash = new_block_hashes[i]
-            num_hash_tokens = (num_cached_blocks + i + 1) * block_size
+            block_hash = block_hashes[idx]
+            num_hash_tokens = (idx + 1) * block_size
 
             # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
@@ -299,10 +308,21 @@ class BlockPool:
             )
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
-            if new_hashes is not None:
-                new_hashes.append(maybe_convert_block_hash(block_hash))
 
-        if self.enable_kv_cache_events:
+        if event_ranges is not None:
+            end = num_cached_blocks + len(new_full_blocks)
+            if start < end:
+                event_ranges.append(range(start, end))
+            for block_range in event_ranges:
+                self.emit_cached_block_events(
+                    request,
+                    len(block_range),
+                    block_size,
+                    kv_cache_group_id,
+                    start_block=block_range.start,
+                )
+
+        elif self.enable_kv_cache_events:
             if num_cached_blocks == 0:
                 parent_block_hash: ExternalBlockHash | None = None
             else:
@@ -317,7 +337,7 @@ class BlockPool:
             # Generate extra keys for each block individually.
             # Each block may have different extra_keys (e.g., different MM
             # features, or cache_salt only for the first block).
-            # Skip null/masked-out blocks to match the length of new_hashes.
+            new_hashes: list[ExternalBlockHash] = []
             extra_keys_list: list[tuple[Any, ...] | None] = []
             lookahead_token_ids: list[list[int]] | None = (
                 [] if self.num_hash_lookahead_tokens else None
@@ -328,6 +348,7 @@ class BlockPool:
                     continue
                 if block_mask is not None and not block_mask[i - num_cached_blocks]:
                     continue
+                new_hashes.append(maybe_convert_block_hash(block_hashes[i]))
                 block_start = i * block_size
                 block_end = block_start + block_size
                 extra_keys, curr_mm_idx = self.generate_event_extra_keys(
@@ -744,8 +765,9 @@ class BlockPool:
         if self.enable_caching:
             if self.metrics_collector:
                 for block in ret:
-                    self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
+                    if self.use_block_based_apc or block.block_hash is not None:
+                        self._maybe_evict_cached_block(block)
+                    assert block.ref_cnt == block.cache_ref_cnt == 0
                     block.ref_cnt = 1
                     self.metrics_collector.on_block_allocated(block)
             else:
@@ -753,11 +775,11 @@ class BlockPool:
                     # Most blocks were never cached, so skip the call when possible.
                     if block.block_hash is not None:
                         self._maybe_evict_cached_block(block)
-                    assert block.ref_cnt == 0
+                    assert block.ref_cnt == block.cache_ref_cnt == 0
                     block.ref_cnt = 1
         else:
             for block in ret:
-                assert block.ref_cnt == 0
+                assert block.ref_cnt == block.cache_ref_cnt == 0
                 block.ref_cnt = 1
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
@@ -791,7 +813,10 @@ class BlockPool:
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
-                released.append(block)
+                if block.cache_ref_cnt:
+                    self._num_idle_snapshot_blocks += 1
+                else:
+                    released.append(block)
         self.free_block_queue.append_n(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
@@ -804,7 +829,7 @@ class BlockPool:
         """
         moved: list[KVCacheBlock] = []
         for block in blocks:
-            if block.ref_cnt == 0 and block.prev_free_block is not None:
+            if block.pool is self._weak_self and block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -844,10 +869,11 @@ class BlockPool:
         for block in blocks:
             if block.is_null:
                 continue
-            # ref_cnt=0 means this block is in the free list (i.e. eviction
-            # candidate), so remove it.
             if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
+                if block.cache_ref_cnt:
+                    self._num_idle_snapshot_blocks -= 1
+                else:
+                    self.free_block_queue.remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -865,10 +891,10 @@ class BlockPool:
                 priority.
 
         """
-        # Identify blocks with hash (LRU cache) and without it (never match APC)
-        blocks_to_evict_last = []
-        blocks_to_evict_first = []
+        free = []
+        cached = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
+        snapshots = not self.use_block_based_apc
         for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
@@ -878,18 +904,21 @@ class BlockPool:
                     other_pools.setdefault(pool, []).append(block)
                 continue
             block.ref_cnt -= 1
-            if block.ref_cnt == 0:
-                if block.block_hash is None or not self.enable_caching:
-                    # LIFO reuse of non-cached blocks for better GPU locality.
-                    blocks_to_evict_first.append(block)
-                else:
-                    # FIFO reuse of cached blocks for LRU eviction behavior.
-                    blocks_to_evict_last.append(block)
+            if block.ref_cnt:
+                continue
+            if block.cache_ref_cnt:
+                self._num_idle_snapshot_blocks += 1
+            elif (block.block_hash is not None and self.enable_caching) or (
+                snapshots and block.block_id in self._reuse_watchers
+            ):
+                cached.append(block)
+            else:
+                free.append(block)
+                if self.metrics_collector and self.enable_caching and snapshots:
+                    self.metrics_collector.on_block_evicted(block)
 
-        # Blocks to reuse first are prepended to the front of the free queue.
-        self.free_block_queue.prepend_n(blocks_to_evict_first)
-        # Blocks to reuse last are appended to the end of the free queue.
-        self.free_block_queue.append_n(blocks_to_evict_last)
+        self.free_block_queue.prepend_n(free)
+        self.free_block_queue.append_n(cached)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 
@@ -958,20 +987,16 @@ class BlockPool:
         return True
 
     def get_num_free_blocks(self) -> int:
-        """Get the number of free blocks in the pool.
-
-        Returns:
-            The number of free blocks.
-
-        """
-        return self.free_block_queue.num_free_blocks
+        """Include idle blocks that snapshot eviction can reclaim."""
+        return self.free_block_queue.num_free_blocks + self._num_idle_snapshot_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
         """Count, up to `limit`, the leading uncached free blocks that
         `get_new_blocks` hands out before any cached prefix block."""
         count = 0
-        for block in self.free_block_queue.iter_blocks_after(None):
-            if count >= limit or block.block_hash is not None:
+        watchers = self._reuse_watchers if not self.use_block_based_apc else ()
+        for block in islice(self.free_block_queue, limit):
+            if block.block_hash is not None or block.block_id in watchers:
                 break
             count += 1
         return count

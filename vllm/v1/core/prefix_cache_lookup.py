@@ -72,7 +72,8 @@ def extend_full_context_hit(
     matched = start // size * stride
     matches: list[KVCacheBlock] = []
     for i in range(matched + stride, num_hashes + 1, stride):
-        if not (blocks := pool.get_cached_block(block_hashes[i - 1], group_ids)):
+        blocks = pool.get_cached_block(block_hashes[i - 1], group_ids)
+        if not blocks:
             break
         matches.extend(blocks)
         matched = i
