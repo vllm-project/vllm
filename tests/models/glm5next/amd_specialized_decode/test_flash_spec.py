@@ -194,13 +194,17 @@ def test_dsa_row_table_pads_and_follows_the_step():
     assert w.dsa_rows(step, ("mla", "ic", "tail"))[0, ROW_SLOT] == 70
 
 
-@pytest.mark.parametrize("width", [2, 4])
-def test_dsa_padding_rows_stay_inside_vllms_block_tables(width: int):
+@pytest.mark.parametrize("width, tpr", [(2, 1), (4, 2), (4, 4)])
+def test_dsa_padding_rows_stay_inside_vllms_block_tables(width: int, tpr: int):
     """With max_num_seqs 1, every row reads block-table row 0."""
-    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import ROW_BT
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.layout import (
+        ROW_BT,
+        ROW_IBT,
+    )
 
-    w = layers._Width(None, width, torch.device("cpu"), max_reqs=1)
+    w = layers._Width(None, width, torch.device("cpu"), tpr, max_reqs=1)
     assert w.rows[:, ROW_BT].tolist() == [0] * width
+    assert w.rows[:, ROW_IBT].tolist() == [0] * width
 
 
 @pytest.mark.parametrize("name", ["gfx942", "gfx950"])
@@ -255,10 +259,21 @@ def _mtp_config(tp: int, k: int | None, method: str = "mtp", **sc):
 
 
 @pytest.mark.parametrize(
-    "tp, k, widths",
-    [(8, 5, (6,)), (4, 3, (4, 8)), (4, 1, (2, 4, 8)), (2, 1, (2, 4)), (8, 7, (8,))],
+    "arch, tp, k, widths",
+    [
+        ("gfx950", 8, 5, (6,)),
+        ("gfx950", 4, 3, (4, 8)),
+        ("gfx950", 4, 1, (2, 4, 8)),
+        ("gfx950", 2, 1, (2, 4)),
+        ("gfx950", 8, 7, (8,)),
+        ("gfx942", 4, 3, (4,)),
+        ("gfx942", 4, 1, (2, 4)),
+        ("gfx942", 8, 1, (2, 4)),
+        ("gfx942", 8, 2, (3,)),
+    ],
 )
-def test_mtp_verify_widths(tp, k, widths, monkeypatch):
+def test_mtp_verify_widths(arch, tp, k, widths, monkeypatch):
+    monkeypatch.setattr(spec, "device_arch", lambda: arch)
     monkeypatch.setattr(spec, "refusal_reasons", lambda cfg: [])
     cfg = spec.specialized_decode_config(_mtp_config(tp, k))
     assert cfg is not None
@@ -267,7 +282,8 @@ def test_mtp_verify_widths(tp, k, widths, monkeypatch):
     assert not [r for r in reasons if "drafts" in r], reasons
 
 
-def test_mtp_refusals():
+def test_mtp_refusals(monkeypatch):
+    monkeypatch.setattr(spec, "device_arch", lambda: "gfx950")
     # a TP2 verify step of one request is wider than its 4-row cap
     assert any("drafts" in r for r in spec.speculative_reasons(_mtp_config(2, 5)))
     eagle = spec.features_in_use(_mtp_config(8, 3, "eagle"))
@@ -278,6 +294,9 @@ def test_mtp_refusals():
     adaptive = _mtp_config(8, 3, enable_adaptive_verification=True)
     assert any("adaptive" in r for r in spec.speculative_reasons(adaptive))
     assert spec.mtp_tokens(_mtp_config(8, None)) == 1
+    # gfx942 builds at most 4 rows a launch
+    monkeypatch.setattr(spec, "device_arch", lambda: "gfx942")
+    assert any("drafts" in r for r in spec.speculative_reasons(_mtp_config(4, 4)))
 
 
 @pytest.mark.parametrize("tpr, ring", [(1, 4), (2, 8), (5, 8), (6, 16), (8, 16)])

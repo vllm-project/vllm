@@ -2259,7 +2259,7 @@ def build_flash_ffn_kernel(
         QW8 = INDEX_DIM // 4  # words of one head's FP8 query
         # gfx942: at most one task a row per CTA, so a CTA loads every row's pools
         # before it waits for the queries; the tasks skip the index_q CTAs
-        ISC_ROWS = GFX942 and max_pools <= POOLS_PER_TASK * G
+        ISC_ROWS = GFX942 and dsa and max_pools <= POOLS_PER_TASK * G
         QR = INDEX_HEADS * QW8
         assert not ISC_ROWS or S * (QR + INDEX_HEADS) <= X_WORDS
 
@@ -2279,7 +2279,7 @@ def build_flash_ffn_kernel(
                         n_pools,
                         tile,
                         tile * POOLS_PER_TASK < n_pools,
-                        row_word(s, ROW_BT),
+                        row_word(s, ROW_IBT),
                     )
                 )
             any_live = rows[0][2]

@@ -67,6 +67,14 @@ KDA_STEPS_TOL = {
     for s in ("conv", "recurrent")
     for n in KDA_STEPS
 }
+KDA_ACC_TOL = {
+    **{f"conv state, {a} accepted": Bound(1e-2, 1.1) for a in range(1, 5)},
+    **{
+        f"recurrent state, slot {j}, {a} accepted": Bound(1e-2, 1.1)
+        for j in range(4)
+        for a in range(1, 5)
+    },
+}
 DSA_TOL = {
     "attention input": Bound(1e-2, 1.1),
     "q_a | kv_a": Bound(1e-2),
@@ -200,6 +208,16 @@ def test_kda_state_over_many_steps(monkeypatch: pytest.MonkeyPatch):
     """One request's KDA state error after 64 and 1024 steps, against vLLM's."""
     _ready(4)
     check = _ffn._worker(_kda._check_steps, KDA_STEPS, KDA_STEPS_TOL)
+    multi_process_parallel(monkeypatch, 4, 1, check)
+
+
+@pytest.mark.parametrize("tpr, width", [(2, 4), (4, 4)] + ([] if GFX942 else [(4, 8)]))
+def test_kda_verify_state_by_accepted_count(
+    monkeypatch: pytest.MonkeyPatch, tpr: int, width: int
+):
+    """KDA verify-step state for each accepted count of the previous step."""
+    _ready(4)
+    check = _ffn._worker(_kda._check_accepted, tpr, width, KDA_ACC_TOL)
     multi_process_parallel(monkeypatch, 4, 1, check)
 
 

@@ -232,6 +232,12 @@ class _Caches:
         ).bfloat16()
         perm = torch.randperm(nb - 1, generator=g, device=device) + 1
         self.bt = perm[: R * per].view(R, per).int().contiguous()
+        # ROCm's indexer flattens > 2-token verify steps: a block-table row a token
+        flat_index = tpr > 2
+        self.ibt = self.bt
+        if flat_index:
+            ibt = [self.bt.roll(1, 1), self.bt.repeat_interleave(tpr, 0)]
+            self.ibt = torch.cat(ibt).contiguous()
         lens = list(lens[: R - 1]) + [0] if R > 1 else [lens[0]]
         self.lens = lens
         rows = torch.full((S, ROW_WORDS), -1, dtype=torch.int32, device=device)
@@ -239,7 +245,7 @@ class _Caches:
             for j in range(tpr):
                 r = q * tpr + j
                 rows[r, ROW_BT] = q
-                rows[r, ROW_IBT] = q
+                rows[r, ROW_IBT] = R + r if flat_index else q
                 if n == 0:
                     continue
                 pos = n - tpr + j
@@ -388,6 +394,7 @@ def _check(
                 caches=cache.caches(),
                 rows=rows,
                 block_table=cache.bt,
+                idx_block_table=cache.ibt,
             )
         ]
         torch.accelerator.synchronize()
@@ -614,6 +621,7 @@ def _check(
                 caches=cache.caches(),
                 rows=rows,
                 block_table=cache.bt,
+                idx_block_table=cache.ibt,
             )
         for i in range(REPLAYS):
             graph.replay()

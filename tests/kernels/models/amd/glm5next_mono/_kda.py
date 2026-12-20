@@ -431,3 +431,74 @@ def _check_steps(
     dist.barrier(group)
     rt.close()
     num.check()
+
+
+def _check_accepted(
+    rank: int, tp: int, device, tpr: int, S: int, bounds: dict[str, Bound]
+) -> None:
+    """One verify step per accepted count: each slot's state vs fp64 and vLLM."""
+    import torch.distributed as dist
+
+    from vllm.distributed import get_tp_group
+    from vllm.models.glm5next.amd.specialized_decode.mono.config import (
+        HC_MULT,
+        HIDDEN,
+        FlashShard,
+    )
+    from vllm.models.glm5next.amd.specialized_decode.mono.ffn.op import (
+        FlashFfnOp,
+        FlashFfnRuntime,
+        FlashKdaState,
+    )
+
+    lay, kda = _Layer(rank, tp, device), _Kda(rank, tp, device, tpr)
+    P, n_in, nreq = kda.P, FlashShard(tp).kda_in_rows, S // tpr
+    group = get_tp_group().cpu_group
+    rt = FlashFfnRuntime(
+        S, rank, tp, group, 2048 // tp, 1, POLL_TIMEOUT_US, False, kda=True, tpr=tpr
+    )
+    op = FlashFfnOp(rt, lay.weights(), 0, kda.weights())
+    idx = torch.arange(1, S + 1, dtype=torch.int32, device=device)
+    idx[tpr:] = 0
+    slots = idx[:tpr].tolist()
+    kw = (kda.conv_w, kda.a_log, kda.dt_bias, kda.w_on)
+    g = lay.g
+    x = torch.randn(S, HIDDEN, generator=g, device=device).bfloat16()
+    res = torch.randn(S, HC_MULT, HIDDEN, generator=g, device=device).bfloat16()
+    post = torch.rand(S, HC_MULT, 1, generator=g, device=device) * 2
+    comb = torch.softmax(
+        torch.randn(S, HC_MULT, HC_MULT, generator=g, device=device), -1
+    )
+    title = f"KDA verify step by accepted count, TP{tp}, {tpr} rows a request"
+    num = Numerics(title + f", {nreq - 1} on the null slot", bounds, rank)
+    for a in range(1, tpr + 1):
+        acc = torch.full((nreq,), a, dtype=torch.int32, device=device)
+        state = FlashKdaState(kda.conv0.clone(), kda.rec0.clone())
+        dist.barrier(group)
+        op.launch(x, res, post, comb, state, torch.cat([idx, acc]))
+        torch.accelerator.synchronize()
+        rt.advance_step()
+        proj = _box(rt, "proj", S * n_in).view(S, n_in)
+        gates = _box(rt, "gates", S * 2 * P).view(S, 2 * P)
+        conv64, rec64 = kda.conv0.to(F64), kda.rec0.to(F64)
+        conv_v, rec_v = kda.conv0.clone(), kda.rec0.clone()
+        kda_decode(proj, gates, conv64, rec64, idx, kw, True, tpr, acc)
+        _kda_vllm(
+            kda, proj.bfloat16(), gates.bfloat16(), conv_v, rec_v, idx, True, tpr, acc
+        )
+        c = slots[0]
+        got, want, v = state.conv_state[c], conv64[c], conv_v[c]
+        num.add(f"conv state, {a} accepted", S, got, want, v)
+        for j, sl in enumerate(slots):
+            got, want, v = state.rec_state[sl], rec64[sl], rec_v[sl]
+            num.add(f"recurrent state, slot {j}, {a} accepted", S, got, want, v)
+        for name, got, init in (
+            ("conv", state.conv_state, kda.conv0),
+            ("recurrent", state.rec_state, kda.rec0),
+        ):
+            assert torch.equal(got[0], init[0]), f"{a} accepted: null {name} slot"
+            assert torch.equal(got[tpr + 1 :], init[tpr + 1 :]), f"{a}: {name} slots"
+    assert not rt.words.any(), f"expired waits {rt.words.tolist()}"
+    dist.barrier(group)
+    rt.close()
+    num.check()
