@@ -256,6 +256,22 @@ def test_rdna3_w4a16_matches_reference(dtype, has_zp, M, K, N, G, dist_init):
 
 @gfx1100_only
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("M", [2, 16], ids=["scalar", "wmma"])
+def test_rdna3_w4a16_strided_input(dtype, M, dist_init):
+    K = N = G = 128
+    # The padding must never contribute to the dot product.
+    padded = torch.zeros((M, 2 * K), device=device, dtype=dtype)
+    x = padded[:, :K].fill_(1)
+    q = torch.full((K, N), 9, device=device, dtype=torch.int32)
+    scales = torch.ones((1, N), device=device, dtype=dtype)
+
+    out = _run_kernel(x, q, scales, None, G, None, dtype)
+    ref = _reference(x, q, scales, None, G, None)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@gfx1100_only
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("M", [1, 32], ids=["decode", "prefill"])
 def test_rdna3_w4a16_bias(dtype, M, dist_init):
     """Bias is added on both the scalar (M=1) and WMMA (M=32) paths."""
