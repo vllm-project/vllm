@@ -539,3 +539,116 @@ def test_compute_wait_for_one_job_does_not_wait_for_an_earlier_job(
     finally:
         release.set()
         worker.shutdown()
+
+
+def test_flush_preserves_failed_store_for_completion_poll(worker, fake, kv_caches):
+    """A store flush fences failed I/O without bypassing failure reporting."""
+    tensor = kv_caches.tensors[0].tensor
+    device_ptrs = DevicePointers(
+        ptrs=np.array([tensor.data_ptr()], dtype=np.uint64),
+        sizes=np.array([_PAGE_SIZE], dtype=np.uint64),
+        group_block_counts=(1,),
+        group_data_ref_counts=(1,),
+        block_indices=(0,),
+    )
+    key = make_offload_key(b"failed-store", 0)
+    fake.fail = "Write"
+    assert worker.submit_store(1, device_ptrs, FSLoadStoreSpec([key]))
+    try:
+        worker.make_compute_wait({1})
+        torch.accelerator.synchronize()
+        results = worker.get_finished()
+    finally:
+        # Drain a failed flush so fixture teardown does not raise on the Future.
+        worker.get_finished()
+    assert len(results) == 1
+    assert results[0].job_id == 1
+    assert not results[0].success
+    assert worker.get_finished() == []
+
+    fake.fail = None
+    assert worker.submit_store(2, device_ptrs, FSLoadStoreSpec([key]))
+    worker.make_compute_wait({2})
+    torch.accelerator.synchronize()
+    results = worker.get_finished()
+    assert len(results) == 1
+    assert results[0].job_id == 2
+    assert results[0].success
+
+    # A synchronous load must fail before compute can use the destination.
+    fake.fail = "Read"
+    assert worker.submit_load(3, FSLoadStoreSpec([key]), device_ptrs, expedited=True)
+    try:
+        with pytest.raises(RuntimeError, match="Read failed"):
+            worker.wait({3})
+    finally:
+        worker.get_finished()
+
+
+@pytest.mark.parametrize("separate_job", [False, True])
+def test_failed_store_flush_waits_for_remaining_io(
+    worker, fake, kv_caches, monkeypatch, separate_job
+):
+    """A failed file must not let compute resume while other I/O is pending."""
+    tensor = kv_caches.tensors[0].tensor
+    failed_write_done = threading.Event()
+    pending_started = threading.Event()
+    release_pending = threading.Event()
+    original_write = fake.Write
+
+    def write(fd, dev_ptr, size, file_offset):
+        if dev_ptr == tensor.data_ptr():
+            try:
+                raise OSError(28, "No space left on device")
+            finally:
+                failed_write_done.set()
+        pending_started.set()
+        assert release_pending.wait(timeout=10)
+        return original_write(fd, dev_ptr, size, file_offset)
+
+    monkeypatch.setattr(fake.backend.module, fake.backend.api + "Write", write)
+
+    def pointers(blocks):
+        return DevicePointers(
+            ptrs=np.array(
+                [tensor.data_ptr() + block * _PAGE_SIZE for block in blocks],
+                dtype=np.uint64,
+            ),
+            sizes=np.full(len(blocks), _PAGE_SIZE, dtype=np.uint64),
+            group_block_counts=(len(blocks),),
+            group_data_ref_counts=(1,),
+            block_indices=(0,),
+        )
+
+    keys = [make_offload_key(name, 0) for name in (b"failed", b"pending")]
+    job_ids = {1, 2} if separate_job else {1}
+    try:
+        if separate_job:
+            assert worker.submit_store(1, pointers([0]), FSLoadStoreSpec(keys[:1]))
+            assert worker.submit_store(2, pointers([2]), FSLoadStoreSpec(keys[1:]))
+        else:
+            # With two blocks per file, three blocks create two completions.
+            assert worker.submit_store(1, pointers([0, 1, 2]), FSLoadStoreSpec(keys))
+
+        worker.make_compute_wait(job_ids)
+        done_event = torch.Event()
+        done_event.record()
+        assert failed_write_done.wait(timeout=10)
+        assert pending_started.wait(timeout=10)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            assert not done_event.query()
+        release_pending.set()
+        deadline = time.monotonic() + 10.0
+        while not done_event.query():
+            if time.monotonic() > deadline:
+                pytest.fail("compute stream did not resume after the pending write")
+        torch.accelerator.synchronize()
+        results = worker.get_finished()
+    finally:
+        release_pending.set()
+        worker.get_finished()
+
+    expected = {1: False, 2: True} if separate_job else {1: False}
+    assert {result.job_id: result.success for result in results} == expected
+    assert worker.get_finished() == []

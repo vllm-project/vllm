@@ -75,9 +75,17 @@ class FSOffloadingWorker(OffloadingWorker):
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
 
+    def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
+        for job_id in job_ids:
+            transfer = self._transfers.get(job_id)
+            if transfer is not None:
+                yield from transfer.completions
+
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        self.wait(job_ids)
+        for completion in self._completions(job_ids):
+            with contextlib.suppress(Exception):
+                completion.result()  # get_finished() reports the failure.
 
     @abstractmethod
     def submit_io(
@@ -168,11 +176,8 @@ class FSOffloadingWorker(OffloadingWorker):
         return results
 
     def wait(self, job_ids: set[int]) -> None:
-        for job_id in job_ids:
-            t = self._transfers.get(job_id)
-            if t is not None:
-                for c in t.completions:
-                    c.result()
+        for completion in self._completions(job_ids):
+            completion.result()
 
     def shutdown(self) -> None:
         try:
@@ -324,7 +329,7 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
     def make_compute_wait(self, job_ids: set[int]) -> None:
         device = self._device
         if device is None or device.type != "cuda":
-            self.wait(job_ids)
+            super().make_compute_wait(job_ids)
             return
         self._future_events = {
             future: pending
