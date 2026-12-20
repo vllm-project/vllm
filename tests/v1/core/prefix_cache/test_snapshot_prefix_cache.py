@@ -1033,6 +1033,20 @@ ROUTING = {
 }
 
 
+def test_sparse_prefill_publishes_both_replay_windows_before_free():
+    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=64, max_num_batched_tokens=64)
+    prompt = list(range(192))
+    req = _request(prompt, max_tokens=5)
+    scheduler.add_request(req)
+    for _ in range(2):
+        _step(scheduler)
+        assert not _cache(scheduler).nodes
+    _step(scheduler)
+    assert _hit(scheduler, prompt) == len(prompt) - BS
+    assert _hit(scheduler, prompt + [0]) == len(prompt)
+    _run(scheduler)
+
+
 def test_window_gap_skips_only_unindexed_blocks():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=512)
     cache = _cache(scheduler)

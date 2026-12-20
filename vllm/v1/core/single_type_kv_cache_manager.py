@@ -80,6 +80,7 @@ class SingleTypeKVCacheManager(ABC):
 
     # How snapshot mode stores this group's data; subclasses opt in.
     snapshot_storage: ClassVar[SnapshotStorage | None] = None
+    snapshot_window_reach: int = 0
     on_checkpoint: Callable[[str, int, int, KVCacheBlock], None] | None = None
 
     # Whether the worker computes a per-token slot mapping for the group. Groups
@@ -696,7 +697,7 @@ class SingleTypeKVCacheManager(ABC):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> tuple[int, int] | None:
         """Cache the blocks for the request.
 
         Args:
@@ -711,15 +712,19 @@ class SingleTypeKVCacheManager(ABC):
             replay_boundaries: Positions a later request replaying this prompt
                 can resume at, from `replay_boundaries`.
 
+        Returns:
+            An optional token interval (start, end] where this group did not
+            retain enough new blocks for a complete local window.
+
         """
         if not self.prefix_cacheable(self.manager_config):
-            return
+            return None
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
         num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
         num_full_blocks = min(num_tokens, num_hashed_tokens) // self.block_size
 
         if num_cached_blocks >= num_full_blocks:
-            return
+            return None
 
         # Token boundaries whose reachable tail must be retained under sparse
         # retention: every position a replaying sibling can resume at (see
@@ -738,6 +743,21 @@ class SingleTypeKVCacheManager(ABC):
             reachable_boundaries=reachable_boundaries,
             dcp_world_size=self.dcp_world_size,
         )
+        gap = None
+        if block_mask and not block_mask[0] and self.snapshot_window_reach:
+            start = num_cached_blocks * self.block_size
+            try:
+                skipped = block_mask.index(True)
+            except ValueError:
+                self.num_cached_block[request.request_id] = num_full_blocks
+                return start, num_full_blocks * self.block_size
+            # The first complete window must start after the skipped blocks.
+            num_cached_blocks += skipped
+            block_mask = block_mask[skipped:]
+            gap = (
+                start,
+                num_cached_blocks * self.block_size + self.snapshot_window_reach - 1,
+            )
         self.block_pool.cache_full_blocks(
             request=request,
             blocks=self.req_to_blocks[request.request_id],
@@ -749,6 +769,7 @@ class SingleTypeKVCacheManager(ABC):
         )
 
         self.num_cached_block[request.request_id] = num_full_blocks
+        return gap
 
     @classmethod
     def reachable_block_mask(
@@ -1253,23 +1274,24 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         retention_interval: int | None = None,
         *,
         replay_boundaries: Sequence[int],
-    ) -> None:
+    ) -> tuple[int, int] | None:
         num_cached_before = self.num_cached_block.get(request.request_id, 0)
-        super().cache_blocks(
+        gap = super().cache_blocks(
             request,
             num_tokens,
             retention_interval,
             replay_boundaries=replay_boundaries,
         )
         if self.same_step_hits:
-            return
+            return gap
         num_cached_after = self.num_cached_block.get(request.request_id, 0)
         if num_cached_after <= num_cached_before:
-            return
+            return gap
         blocks = self.req_to_blocks[request.request_id]
         for block in blocks[num_cached_before:num_cached_after]:
             if not block.is_null and block.block_hash is not None:
                 self.cached_block_ids_this_step.add(block.block_id)
+        return gap
 
     def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
         if not self.cached_block_ids_this_step or not new_computed_blocks:

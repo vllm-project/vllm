@@ -101,6 +101,9 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                 if groups[gid].manager_cls is SlidingWindowManager
                 and self.group_block_sizes[gid] == bs
             )
+        if self.layout.composable:
+            for gid, reach in self.layout.window_reach.items():
+                self.single_type_managers[gid].snapshot_window_reach = reach
         self.snapshot_cache = SnapshotCache(self.layout)
         # Previously checked window positions, valid until a sibling adds a window.
         self._checked_windows: dict[str, tuple[int, int]] = {}
@@ -140,6 +143,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         tables: Sequence[list[KVCacheBlock]],
         *,
         final_length: int | None = None,
+        window_gap: tuple[int, int] | None = None,
     ) -> None:
         """Commit complete recovery points from a load, prefill or decode."""
         cache = self.snapshot_cache
@@ -165,6 +169,14 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                             start, round_down(min(previous[1], end), layout.alignment)
                         )
                     self._checked_windows[rid] = (cache.window_version, end)
+                    # Another snapshot can supply missing blocks, but only
+                    # up to the deepest position in the index.
+                    if (
+                        window_gap
+                        and start == window_gap[0]
+                        and cache.max_position <= start
+                    ):
+                        start = round_down(window_gap[1], layout.alignment)
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
         cache_partial_block = (
@@ -237,10 +249,10 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                     if version != cache.window_version:
                         self._checked_windows[rid] = (cache.window_version, end)
                     return
-        super().cache_blocks(request, num_computed_tokens)
+        gap = super().cache_blocks(request, num_computed_tokens)
         if self.layout.pending_group_ids and rid not in self._checkpoints:
             return
-        self._commit_snapshots(request, self.get_blocks(rid))
+        self._commit_snapshots(request, self.get_blocks(rid), window_gap=gap)
 
     def _cache_windows_on_free(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
