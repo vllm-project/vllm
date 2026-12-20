@@ -66,6 +66,8 @@ class FSOffloadingSpec(OffloadingSpec):
         self.index_size = int(
             self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         )
+        locality = self.extra_config.get("locality")
+        self.locality = Locality(locality) if locality is not None else None
         # Same naming as the FS secondary tier, so either can read the other's
         # files.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -90,12 +92,11 @@ class FSOffloadingSpec(OffloadingSpec):
                     "events are disabled globally; it will not emit events."
                 )
                 enable_events = False
-            locality = self.extra_config.get("locality")
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
                 index_size=self.index_size,
                 enable_events=enable_events,
-                locality=Locality(locality) if locality is not None else None,
+                locality=self.locality,
             )
         return self._manager
 

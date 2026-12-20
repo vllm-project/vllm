@@ -79,6 +79,11 @@ def test_invalid_access_mode_raises_at_construction(tmp_path, access_mode):
         _make_spec(tmp_path, access_mode=access_mode)
 
 
+def test_invalid_locality_raises_at_construction(tmp_path):
+    with pytest.raises(ValueError, match="is not a valid Locality"):
+        _make_spec(tmp_path, locality="NEARBY")
+
+
 def test_read_mode_does_not_gate_the_manager(tmp_path):
     """Direction is enforced by the connector scheduler, which issues no store
     job for a manager that cannot write. The manager keeps no direction state
@@ -95,8 +100,17 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     assert output.keys_to_store == [key]
 
 
-@pytest.mark.parametrize("tier_flag", [{"enable_kv_events": True}, {}])
-def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path, tier_flag):
+@pytest.mark.parametrize(
+    "global_events, tier_flag, reported",
+    [
+        (True, {"enable_kv_events": True}, True),
+        (True, {}, False),
+        (False, {"enable_kv_events": True}, False),
+    ],
+)
+def test_store_events_need_the_global_and_tier_flags(
+    tmp_path, global_events, tier_flag, reported
+):
     spec = FSOffloadingSpec(
         dataclasses.replace(
             make_offloading_config(
@@ -108,7 +122,7 @@ def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path, tier_
                     **tier_flag,
                 },
             ),
-            enable_kv_cache_events=True,
+            enable_kv_cache_events=global_events,
         )
     )
     manager = spec.get_manager(None)
@@ -134,7 +148,7 @@ def test_successful_store_is_reported_when_kv_events_are_enabled(tmp_path, tier_
         req_id="r1",
         positions=[16],
     )
-    assert result.events == ([event] if tier_flag else [])
+    assert result.events == ([event] if reported else [])
 
 
 @pytest.mark.parametrize(
