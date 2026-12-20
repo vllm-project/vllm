@@ -196,3 +196,58 @@ def test_registered_type_plugs_in():
             register_question_type(BinaryQuestion)
     finally:
         del QUESTION_TYPES["test_binary"]
+
+
+def test_structured_instructions_and_criteria_serialize_as_json():
+    q_choice = build_question(
+        "action",
+        "choice",
+        {"task": "route", "policy_days": 30},
+        {
+            "refund": {"allowed": True, "tags": ["damaged"]},
+            "deny": ["outside_window"],
+        },
+        128,
+    )
+    assert q_choice.instructions == '{"task": "route", "policy_days": 30}'
+    assert q_choice.options[0].description == '{"allowed": true, "tags": ["damaged"]}'
+    assert q_choice.options[1].description == '["outside_window"]'
+    assert q_choice.raw == (
+        {"task": "route", "policy_days": 30},
+        {
+            "refund": {"allowed": True, "tags": ["damaged"]},
+            "deny": ["outside_window"],
+        },
+    )
+
+    q_noul = build_question(
+        "flag",
+        "noul",
+        ["check", "damaged"],
+        {"true": {"damaged": True}, "false": {"damaged": False}},
+        128,
+    )
+    assert q_noul.instructions == '["check", "damaged"]'
+    assert q_noul.options[0].description == '{"damaged": true}'
+    assert q_noul.options[1].description == '{"damaged": false}'
+
+    q_score = build_question(
+        "severity",
+        "score",
+        "Rate",
+        [{"level": 0, "ok": True}, {"level": 1, "ok": False}, None],
+        128,
+    )
+    assert [o.name for o in q_score.options] == [
+        '{"level": 0, "ok": true}',
+        '{"level": 1, "ok": false}',
+        "null",
+    ]
+    assert q_score.type.answer(q_score, [0.1, 0.8, 0.1], 1.0)["legend"] == {
+        "0": '{"level": 0, "ok": true}',
+        "1": '{"level": 1, "ok": false}',
+        "2": "null",
+    }
+
+    with pytest.raises(StructuredDecisionError, match="cannot serialize"):
+        build_question("bad", "choice", float("nan"), {"a": None}, 128)

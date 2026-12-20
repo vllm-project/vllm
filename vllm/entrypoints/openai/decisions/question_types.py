@@ -7,6 +7,7 @@ for the model with a label per option, and builds the answer from the label
 probabilities.
 """
 
+import json
 import math
 import string
 from abc import ABC, abstractmethod
@@ -17,6 +18,16 @@ from typing import Any, ClassVar
 
 class StructuredDecisionError(ValueError):
     """An invalid request. Returned as a 400."""
+
+
+def _text(value: Any) -> str:
+    """Render a question value as text: strings as is, JSON values as JSON."""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as e:
+        raise StructuredDecisionError(f"cannot serialize value as JSON: {e}") from e
 
 
 #: A choice labels its options A to Z in order. A single capital letter is one
@@ -130,7 +141,7 @@ def build_question(
         )
     raw_instructions = instructions
     if not isinstance(instructions, str):
-        instructions = "" if instructions is None else str(instructions)
+        instructions = "" if instructions is None else _text(instructions)
     return Question(
         id=qid,
         type=qtype,
@@ -167,7 +178,7 @@ class ChoiceQuestion(QuestionType):
                 "a description or null"
             )
         return [
-            Option(str(name), None if desc is None else str(desc))
+            Option(str(name), None if desc is None else _text(desc))
             for name, desc in criteria.items()
         ]
 
@@ -204,8 +215,8 @@ class NoulQuestion(QuestionType):
         true = criteria.get("true")
         false = criteria.get("false")
         return [
-            Option("yes", None if true is None else str(true)),
-            Option("no", None if false is None else str(false)),
+            Option("yes", None if true is None else _text(true)),
+            Option("no", None if false is None else _text(false)),
         ]
 
     def reply_line(self, label: str, option: Option) -> str:
@@ -241,7 +252,7 @@ class ScoreQuestion(QuestionType):
             raise StructuredDecisionError(
                 f"question {qid!r}: score criteria must be an ordered list of levels"
             )
-        return [Option(str(level)) for level in criteria]
+        return [Option(_text(level)) for level in criteria]
 
     def answer(
         self, question: Question, probs: list[float], label_mass: float
