@@ -167,6 +167,10 @@ vllm serve <model> \
 
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
+For direct storage, `llm.reset_prefix_cache(reset_connector=True)` clears the in-memory index and ignores results from file lookups started before the reset, even for requests that continue afterward. Files remain on disk and can be found again.
+
+Use a separate `root_dir` for each weight version or give each version a distinct request `cache_salt`. Changing the salt for new requests does not update requests retained with `mode="keep"`. If you rely on the salt for isolation, finish or abort those requests before switching weights and submit any retries with the new salt.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
