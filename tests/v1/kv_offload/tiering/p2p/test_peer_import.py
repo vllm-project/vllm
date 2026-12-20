@@ -35,18 +35,20 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
 )
 from vllm.v1.kv_offload.tiering.peer_import import PeerImport
 
-_STEP = ScheduleEndContext([], ())
+_STEP = ScheduleEndContext([], (), ())
 
 
-def _tiering(tier, num_chunks=8):
+def _tiering(tier, lock, num_chunks=8):
     region = SharedOffloadRegion(
         engine_id=str(uuid.uuid4()),
         num_chunks=num_chunks,
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     manager = TieringOffloadingManager(
+        lock,
         CPUPrimaryTierOffloadingManager(num_chunks=num_chunks, mmap_region=region),
         [tier],
         tier_poll_interval_s=0,
@@ -95,8 +97,8 @@ def _hits(manager, keys):
 
 
 @pytest.fixture
-def pair(drain_peers):  # noqa: F811
-    built = [_tiering(tier) for tier in drain_peers]
+def pair(drain_peers, manager_lock):  # noqa: F811
+    built = [_tiering(tier, manager_lock) for tier in drain_peers]
     try:
         yield tuple(manager for manager, _ in built)
     finally:
@@ -168,11 +170,11 @@ def test_batch_waits_for_slow_peer_answers(pair):
     assert status["missed"] == 0
 
 
-def test_small_tier_imports_without_losing_keys(drain_peers):  # noqa: F811
+def test_small_tier_imports_without_losing_keys(drain_peers, manager_lock):  # noqa: F811
     """In-flight reservations must fit the tier, or keys are dropped."""
     (consumer, consumer_region), (producer, producer_region) = (
-        _tiering(drain_peers[0], num_chunks=4),
-        _tiering(drain_peers[1], num_chunks=8),
+        _tiering(drain_peers[0], manager_lock, num_chunks=4),
+        _tiering(drain_peers[1], manager_lock, num_chunks=8),
     )
     try:
         _seed(producer, _keys("key", 8))

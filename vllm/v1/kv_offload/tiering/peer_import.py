@@ -236,10 +236,10 @@ class PeerImport:
                         "remote_port": self.port,
                     }
                 },
+                # The lowest position is ranked most recent when the batch
+                # finishes.
+                _offload_key_positions={key: pos for pos, key in enumerate(keys)},
             )
-            # The lowest position is ranked most recent when the batch finishes.
-            for position, key in enumerate(keys):
-                ctx.set_offload_key_position(key, position)
             manager.on_new_request(ctx)
             manager.exclude_from_lookup_metrics(ctx)
             probed = []
@@ -269,9 +269,15 @@ class PeerImport:
                         in_flight.append(key)
                     elif result is LookupResult.HIT:
                         self.present += 1
-                    else:  # Gone from the peer, tier full, or session lost.
+                    else:  # Gone from the peer or session lost.
                         self.missed += 1
+                # lookup() only discovers; commit_hits() queues the promotions,
+                # all or nothing (e.g. None when the tier cannot fit them).
+                if in_flight and manager.commit_hits(in_flight, ctx) is None:
+                    self.missed += len(in_flight)
+                    in_flight = []
                 batch.keys = in_flight
+                batch.done = not in_flight
                 batch.promoted = True  # Submitted at the end of this step.
                 continue
             waiting = []

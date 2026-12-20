@@ -645,9 +645,9 @@ A new instance can copy a running peer's whole CPU-tier cache before it takes tr
 
 Both instances need the P2P tier and compatible KV: same model, `block_size`, KV cache dtype, parallel layout and `PYTHONHASHSEED`. Different vLLM versions work when these match and both include bulk import (an older peer never answers the key listing, and the import fails after 30 s); pin `block_size` if their defaults differ. The old instance must use the default LRU eviction policy, which can list its keys.
 
-The import is driven through the generic connector RPC, `POST /v1/kv_connector/rpc`, with a JSON body. Both calls go to the **new** instance; it pulls from the old one.
+The import is driven through the generic connector RPC, `POST /v1/kv_connector/rpc`, with a JSON body. Both calls go to the **new** instance; it pulls from the old one. The route exists only with `VLLM_SERVER_DEV_MODE=1`. With `MultiConnector` (for example NIXL plus offloading in P/D), add `?connector=OffloadingConnector` to select the offloading child.
 
-1. Start the new instance with the same P2P tier config as the old one.
+1. Start the new instance with the same P2P tier config as the old one, and `VLLM_SERVER_DEV_MODE=1`.
 2. Start the import. `host` is the old instance's IP and `port` its base P2P port (`VLLM_P2P_SIDE_CHANNEL_PORT`, default `5710`), not its HTTP port. The call returns at once; the copy runs in the background.
 
     ```bash
@@ -678,7 +678,7 @@ The import is driven through the generic connector RPC, `POST /v1/kv_connector/r
 
     `done` with `imported` close to `listed` means the warm-up worked. On `failed`, `error` says why; the instance keeps serving with what it has, at worst a cold start, and step 2 can be called again to retry.
 
-With data parallelism, each rank imports from the old instance's rank with the same index (`port + rank`). The RPC reaches one engine per API server, so run each rank behind its own API server (`--data-parallel-multi-port-external-lb`) and call each one.
+With data parallelism, each rank imports from the old instance's rank with the same index (`port + rank`). The RPC reaches one engine per call: when an API server fronts several ranks, call it once per rank with `?dp_rank=N`; with one API server per rank (`--data-parallel-multi-port-external-lb`), call each server.
 
 For a KV-event-aware router to see the imported chunks, set `self_describing_kv_events: true` and make sure the router is subscribed to the new instance's KV events before the import starts (for example, add it to the pool but keep it out of scheduling until the import is done). Events published before the router subscribes are lost.
 
