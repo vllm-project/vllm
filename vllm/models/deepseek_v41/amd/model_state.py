@@ -6,7 +6,7 @@ prefill's replay batch as decode-only steps. Otherwise every override defers to
 the parent.
 """
 
-from collections.abc import Iterator
+from collections.abc import Hashable, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
 from itertools import islice
@@ -16,12 +16,19 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.config import CUDAGraphMode
-from vllm.forward_context import ForwardContext
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.distributed.parallel_state import graph_capture
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.logger import init_logger
 from vllm.models.deepseek_v41.amd.mono import swa_group_meta
 from vllm.models.deepseek_v41.amd.mono.glue import step_glue_on
-from vllm.models.deepseek_v41.decoder_replay_layers import ReplayParts, aligned
+from vllm.models.deepseek_v41.decoder_replay_layers import (
+    ReplayPart,
+    ReplayParts,
+    RunPart,
+    aligned,
+)
 from vllm.models.deepseek_v41.nvidia.model_state import DeepseekV41ModelState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
@@ -56,6 +63,61 @@ def split_replay_rows(
     return parts
 
 
+class ReplayPartGraph:
+    """A FULL CUDA graph of the replay layers on a part that holds rows of one
+    request. A graph reads the addresses it was captured on, so a part's layer
+    inputs and the tensors its metadata is built from are copied into buffers
+    of this object, which the dummy part it is captured on sizes."""
+
+    def __init__(self, run_layers: RunPart, vllm_config: VllmConfig) -> None:
+        self._runner = CUDAGraphWrapper(run_layers, vllm_config, CUDAGraphMode.FULL)
+        self._bufs: dict[Hashable, torch.Tensor] = {}
+        self._inputs: list[torch.Tensor | None] = []
+
+    @property
+    def captured(self) -> bool:
+        """Whether there is a graph to replay: `CUDAGraphWrapper.clear_all_graphs`
+        drops it."""
+        entries = self._runner.concrete_cudagraph_entries.values()
+        return any(entry.cudagraph is not None for entry in entries)
+
+    def buf(self, key: Hashable, value: torch.Tensor) -> torch.Tensor:
+        """`value` in the buffer of `key`."""
+        buf = self._bufs.get(key)
+        if buf is None:
+            buf = self._bufs[key] = value.clone()
+        else:
+            buf.copy_(value)
+        return buf
+
+    def capture(
+        self, forward_context: ForwardContext, inputs: list[torch.Tensor | None]
+    ) -> None:
+        """Capture the graph on a part's layer inputs, under its forward
+        context. A capture launches nothing."""
+        self._inputs = [None if t is None else t.clone() for t in inputs]
+        with override_forward_context(forward_context):
+            self._runner(*self._inputs)
+
+    def run(self, *inputs: torch.Tensor | None) -> tuple[torch.Tensor, ...]:
+        """Replay the graph on a part's layer inputs, under its forward context."""
+        for buf, t in zip(self._inputs, inputs, strict=True):
+            assert (buf is None) == (t is None)
+            if buf is not None and t is not None:
+                buf.copy_(t)
+        outputs = self._runner(*self._inputs)
+        assert outputs is not None
+        return outputs
+
+
+def _handed(
+    graph: ReplayPartGraph | None, key: Hashable, tensor: torch.Tensor
+) -> torch.Tensor:
+    """`tensor` as a part hands it to its metadata builds: in the buffer of the
+    graph that runs the part, or aligned."""
+    return aligned(tensor) if graph is None else graph.buf(key, tensor)
+
+
 class DeepseekV41RocmModelState(DeepseekV41ModelState):
     _mono_head: Any = None
 
@@ -68,6 +130,8 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         self._replay_split_builders: list[Any] = []
         # whether the JIT warmup has compiled the kernels of a replay part
         self._replay_parts_warm = False
+        # the graph that runs a part of one request's rows, once captured
+        self._replay_part_graph: ReplayPartGraph | None = None
 
     def _build_attn_metadata(
         self,
@@ -350,10 +414,11 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         kept_slot_mappings: torch.Tensor,
         kv_cache_config: Any,
         replay_start: torch.Tensor,
-    ) -> Iterator[tuple[int, int, ForwardContext]]:
-        """Each part's rows [lo, hi) of the replay batch and its forward context.
-        A part's metadata is built once the part before it has run: a builder
-        keeps the metadata it built."""
+    ) -> Iterator[ReplayPart]:
+        """Each part's rows [lo, hi) of the replay batch, its forward context
+        and, for a part of one request's rows, the graph that runs it once it
+        is captured. A part's metadata is built once the part before it has
+        run: a builder keeps the metadata it built."""
         num_reqs = kept_batch.num_reqs
         last = num_reqs - 1
         starts, starts_np = kept_batch.query_start_loc, kept_batch.query_start_loc_np
@@ -366,6 +431,10 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             first_req, lo = (0, 0) if p == 0 else (last, whole + lo)
             hi += whole
             reqs = slice(first_req, num_reqs)
+            # A part of the last request's rows alone is built for the graph:
+            # what its metadata is built from sits at the graph's addresses.
+            graph = self._replay_part_graph if first_req == last else None
+            hand = partial(_handed, graph)
             # The last request's rows are the last of a sequence that ends with
             # them: the rows after them are not there yet.
             later = whole + kept_last - hi
@@ -374,6 +443,9 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
             seq_lens_cpu = kept_batch.seq_lens_cpu_upper_bound[reqs].clone()
             seq_lens_cpu[-1] -= later
             prompt_lens = kept_batch.prompt_lens
+            if prompt_lens is not None:
+                prompt_lens = hand("prompt_lens", prompt_lens[reqs])
+            part_starts = (starts[first_req:] - lo).clamp(0, part_rows)
             part_batch = replace(
                 kept_batch,
                 req_ids=kept_batch.req_ids[reqs],
@@ -382,32 +454,37 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
                 idx_mapping_np=kept_batch.idx_mapping_np[reqs],
                 num_tokens=part_rows,
                 num_tokens_after_padding=part_rows,
-                query_start_loc=(starts[first_req:] - lo).clamp(0, part_rows),
+                query_start_loc=hand("query_start_loc", part_starts),
                 query_start_loc_np=(starts_np[first_req:] - lo).clip(0, part_rows),
                 max_query_len=part_rows,
-                seq_lens=seq_lens,
+                seq_lens=hand("seq_lens", seq_lens),
                 seq_lens_cpu_upper_bound=seq_lens_cpu,
                 is_prefilling_np=kept_batch.is_prefilling_np[reqs],
-                positions=aligned(kept_batch.positions[lo:hi]),
-                prompt_lens=None if prompt_lens is None else prompt_lens[reqs],
+                positions=hand("positions", kept_batch.positions[lo:hi]),
+                prompt_lens=prompt_lens,
             )
+            tables = (hand(("table", i), t[reqs]) for i, t in enumerate(block_tables))
             # The part is one decode-only step: its rows count as decodes.
             for b in builders:
                 b.decode_threshold = part_rows
             try:
                 context = self._replay_forward_context(
                     part_batch,
-                    tuple(aligned(table[reqs]) for table in block_tables),
-                    aligned(kept_slot_mappings[:, lo:hi]),
+                    tuple(tables),
+                    hand("slot_mappings", kept_slot_mappings[:, lo:hi]),
                     kv_cache_config,
-                    aligned(self._kept_kv_start[reqs]),
-                    aligned(replay_start[reqs]),
+                    hand("kv_start", self._kept_kv_start[reqs]),
+                    hand("first_kv_start", replay_start[reqs]),
                     self._kept_is_padding[:part_rows],
+                    cudagraph_runtime_mode=(
+                        CUDAGraphMode.NONE if graph is None else CUDAGraphMode.FULL
+                    ),
                 )
             finally:
                 for b, threshold in zip(builders, thresholds):
                     b.decode_threshold = threshold
-            yield lo, hi, context
+            run = graph.run if graph is not None and graph.captured else None
+            yield lo, hi, context, run
 
     def capture_inner_cudagraphs(
         self,
@@ -435,6 +512,7 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         ):
             return
         self._replay_parts_warm = True
+        self._replay_part_graph = None
         num_tokens = layers.window + 1
         self._prepare_replay_batch(
             InputBatch.make_dummy(1, num_tokens, input_buffers, is_prefill=True),
@@ -456,10 +534,20 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         shapes = [(h,), (), (), (hc,), (hc, 1), (hc, hc), (hc, h)]
         dtypes = [act, torch.int64, torch.int32, f32, f32, f32, act]
         num_rows = replay.rows.numel()
-        layers.run_parts(
-            replay.parts(),
-            (
-                torch.zeros(num_rows, *shape, dtype=dtype, device=self.device)
-                for shape, dtype in zip(shapes, dtypes)
-            ),
+        row_inputs = [
+            torch.zeros(num_rows, *shape, dtype=dtype, device=self.device)
+            for shape, dtype in zip(shapes, dtypes)
+        ]
+        layers.run_parts(replay.parts(), row_inputs)
+        # The dummy's first part again, now built for the graph of a part of
+        # one request's rows, to capture that graph on the model graphs' stream.
+        self._replay_part_graph = graph = ReplayPartGraph(
+            layers.run_layers, self.vllm_config
+        )
+        with graph_capture(self.device, stream):
+            lo, hi, context, _ = next(iter(replay.parts()))
+            graph.capture(context, [t[lo:hi] for t in row_inputs])
+        logger.info_once(
+            "DSv4.1 mono decode: a part of one request's rows replays a CUDA "
+            "graph of the replay layers."
         )

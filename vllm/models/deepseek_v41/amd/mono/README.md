@@ -36,7 +36,10 @@ new, reading vLLM's KV records and weights as loaded.
   has compiled that step width (so not without graphs or without the warmup),
   when the batch has no replay graph, serving is text-only with fixed
   verification, and only its last request keeps more rows than a decode holds
-  (`DeepseekV41RocmModelState._replay_parts`).
+  (`DeepseekV41RocmModelState._replay_parts`). A step of that request's rows
+  alone replays a CUDA graph of the replay layers, which that warmup captures
+  (`ReplayPartGraph`); the step that also holds the other requests' decode
+  rows runs eagerly.
 - Tuned builds (`MonoBuild.tuned`): on gfx950, the target's whole layers at
   TP2 and the target's and DSpark draft's whole layers at TP4 and TP8, of every
   compress ratio, compile paths tuned for those step widths, bit-exact against

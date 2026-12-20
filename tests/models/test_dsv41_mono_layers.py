@@ -188,21 +188,44 @@ def _count_large() -> None:
 
 # The parts that prefills' replay batches ran as, in this worker (gfx942 under
 # --monokernel), the mono launches made in them, and whether the replay layers
-# are on a replay batch right now.
+# are on a replay batch right now. Of those parts, the ones that captured the
+# graph of a part of one request's rows, the ones that replayed it, and the
+# replays that did not give what the layers give eagerly.
 _PARTS = [0]
 _PART_LAUNCHES = [0]
 _REPLAYING = [False]
+_GRAPH_CAPTURES = [0]
+_GRAPH_PARTS = [0]
+_GRAPH_DIFFERS = [0]
 
 
 def _mark_replay_batches() -> None:
     """Wrap the replay layers as the model loads. A replay batch's rows are
     prompt rows, which the probe keeps apart from the decode tokens, and a part
-    of one is a step of the mono path beside the decode steps."""
+    of one is a step of the mono path beside the decode steps. A part that
+    replays the graph runs again eagerly, on the graph's buffers: the layers'
+    forward hooks see that run, and its outputs are compared with the graph's.
+    Captures of that graph are counted."""
+    from vllm.models.deepseek_v41.amd.model_state import ReplayPartGraph
     from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 
     run, run_parts = DecoderReplayLayers._run, DecoderReplayLayers.run_parts
     if run.__name__ == "marked":
         return
+    capture_graph, run_graph = ReplayPartGraph.capture, ReplayPartGraph.run
+
+    def counted_capture(self, *args):
+        _GRAPH_CAPTURES[0] += 1
+        return capture_graph(self, *args)
+
+    def checked(self, *inputs):
+        outputs = tuple(out.clone() for out in run_graph(self, *inputs))
+        eager = self._runner.runnable(*self._inputs)
+        _GRAPH_PARTS[0] += 1
+        with gpu_sync_allowed():
+            if not all(torch.equal(a, b) for a, b in zip(outputs, eager, strict=True)):
+                _GRAPH_DIFFERS[0] += 1
+        return outputs
 
     def marked(self, *args):
         _REPLAYING[0] = self.replay_batch is not None
@@ -234,6 +257,8 @@ def _mark_replay_batches() -> None:
 
     DecoderReplayLayers._run = marked  # type: ignore[method-assign]
     DecoderReplayLayers.run_parts = counted  # type: ignore[method-assign]
+    ReplayPartGraph.capture = counted_capture  # type: ignore[method-assign]
+    ReplayPartGraph.run = checked  # type: ignore[method-assign]
 
 
 @register_model_loader(LOAD_FORMAT)
@@ -473,6 +498,9 @@ class MonoProbe:
             ),
             "parts": _PARTS[0],
             "part_launches": _PART_LAUNCHES[0],
+            "graph_captures": _GRAPH_CAPTURES[0],
+            "graph_parts": _GRAPH_PARTS[0],
+            "graph_differs": _GRAPH_DIFFERS[0],
             "kernels": 0 if runner is None else len(runner._kernels),
             "large_steps": {i: _LARGE_CALLS.get(i) for i in self._decoder_layers()},
             "large_captured": {
@@ -755,7 +783,10 @@ def _decode(
             decodes.append([o.outputs[0] for o in outs])
         probe = runner.llm.collective_rpc("mono_layers")
     for rank, start in zip(probe, at_start):
-        rank["at_start"] = {name: start[name] for name in ("parts", "kernels")}
+        rank["at_start"] = {
+            name: start[name]
+            for name in ("parts", "kernels", "graph_captures", "graph_parts")
+        }
         # a replay batch runs by parts only once the JIT warmup compiled them
         assert jit_warmup or rank["parts"] == 0, rank
     return decodes, probe
@@ -1280,14 +1311,22 @@ def test_mono_replay_batch_runs_by_parts(vllm_runner, monkeypatch, tmp_path, tp)
         )
     finally:
         envs.disable_envs_cache()  # the in-process engine cores turn it on
-    # On every rank the dummy prefill's 4 parts ran each time the graphs were
-    # captured, the prompts' 4 + 5 + 4 parts took both replay layers on the mono
-    # path, and no kernel was built for them.
+    # On every rank, each time the graphs were captured the dummy prefill's 4
+    # parts ran and the graph of a part of one request's rows was captured.
+    # The prompts' 4 + 5 + 4 parts took both replay layers on the mono path,
+    # all but b's first (a's decode row is in it) in that graph, which gave
+    # what the layers give eagerly, and no kernel was built for them.
     for rank in probe_on:
         start = rank["at_start"]
-        assert start["parts"] in (4, 8), rank
+        captures = start["graph_captures"]
+        assert captures in (1, 2) and start["parts"] == 4 * captures, rank
+        assert start["graph_parts"] == 0, rank
         assert rank["parts"] == start["parts"] + 13, rank
-        assert rank["part_launches"] == len(REPLAYED) * rank["parts"], rank
+        assert rank["graph_captures"] == captures, rank
+        assert rank["graph_parts"] == 12 and rank["graph_differs"] == 0, rank
+        # a part in the graph ran again eagerly here
+        launched = rank["parts"] + rank["graph_parts"]
+        assert rank["part_launches"] == len(REPLAYED) * launched, rank
         assert rank["kernels"] == start["kernels"], rank
     assert all(rank["parts"] == 0 for rank in probe_off), probe_off
 

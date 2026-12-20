@@ -28,8 +28,11 @@ from vllm.forward_context import (
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
 
 # A call yields a replay batch's parts in order: the rows [lo, hi) of the batch
-# that a part holds and the forward context it runs under.
-ReplayParts = Callable[[], Iterable[tuple[int, int, ForwardContext]]]
+# that a part holds, the forward context it runs under and what runs the layers
+# on it (None: `run_layers`; a part that runs in a CUDA graph brings its own).
+RunPart = Callable[..., tuple[torch.Tensor, ...]]
+ReplayPart = tuple[int, int, ForwardContext, RunPart | None]
+ReplayParts = Callable[[], Iterable[ReplayPart]]
 
 
 def aligned(t: torch.Tensor) -> torch.Tensor:
@@ -162,7 +165,7 @@ class DecoderReplayLayers:
 
     def run_parts(
         self,
-        parts: Iterable[tuple[int, int, ForwardContext]],
+        parts: Iterable[ReplayPart],
         row_inputs: Iterable[torch.Tensor | None],
     ) -> tuple[torch.Tensor, ...]:
         """Run the layers on `row_inputs`, the replay batch's layer inputs, a
@@ -170,9 +173,9 @@ class DecoderReplayLayers:
         which reads the window KV it wrote."""
         row_inputs = list(row_inputs)
         outputs: tuple[torch.Tensor, ...] | None = None
-        for lo, hi, forward_context in parts:
+        for lo, hi, forward_context, run in parts:
             with override_forward_context(forward_context):
-                part_outputs = self.run_layers(
+                part_outputs = (run or self.run_layers)(
                     *(None if t is None else aligned(t[lo:hi]) for t in row_inputs)
                 )
             if outputs is None:

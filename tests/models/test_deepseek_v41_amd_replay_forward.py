@@ -8,8 +8,9 @@ same boundary as production layer 20, on a 4-layer stand-in. The final
 
 With --monokernel on gfx942 the window rows run as parts, each a decode-only
 step: the second half covers the forward by parts, how
-`DeepseekV41RocmModelState` splits a replay batch and builds each part, and the
-deployments and batches it leaves whole.
+`DeepseekV41RocmModelState` splits a replay batch and builds each part, the
+graph that runs a part of one request's rows, and the deployments and batches
+it leaves whole.
 """
 
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import (
     ForwardContext,
@@ -381,7 +383,9 @@ def test_amd_replay_forward_runs_the_parts_in_order(monkeypatch):
 
     model.mhc_post = recording_mhc_post
     out = _forward(
-        model, insert, lambda: ((lo, hi, c) for (lo, hi), c in zip(spans, contexts))
+        model,
+        insert,
+        lambda: ((lo, hi, c, None) for (lo, hi), c in zip(spans, contexts)),
     )
     insert.assert_matches_forward()
 
@@ -438,7 +442,9 @@ def cold_state(monkeypatch):
     """A DeepseekV41RocmModelState on gfx942 with --monokernel, its replay
     layers (1 and 2 of 3) with mono decode layers, before its start-up run; the
     attention builds are recorded, not run, as are the inputs the replay layers
-    are called with."""
+    are called with. The layers give each of their inputs plus one, so a graph
+    of them is seen to read the part it replays on."""
+    from vllm.models.deepseek_v41.amd import model_state as amd_model_state
     from vllm.models.deepseek_v41.amd import ops
 
     cfg = MagicMock()
@@ -461,13 +467,15 @@ def cold_state(monkeypatch):
     cfg.model_config.hf_config.hc_mult = 4
     cfg.model_config.hf_config.hidden_size = 8
     cfg.model_config.dtype = torch.bfloat16
+    cfg.use_cumem_cudagraph_pool = False
     runs: list = []
+
+    def run_layers(*inputs):
+        runs.append(inputs)
+        return tuple(t + 1 for t in inputs)
+
     replay_layers = DecoderReplayLayers(
-        WINDOW,
-        lambda *inputs: runs.append(inputs) or (),
-        MagicMock(),
-        set(),
-        "swa_first",
+        WINDOW, run_layers, MagicMock(), set(), "swa_first"
     )
     mono = SimpleNamespace(ffn_only=False)
     model = SimpleNamespace(
@@ -491,6 +499,7 @@ def cold_state(monkeypatch):
             block_tables=block_tables,
             slot_mappings=slot_mappings.clone(),
             replay_start=replay_start,
+            handed=[t.data_ptr() for t in handed],
             thresholds=[b.decode_threshold for b in builders],
             # Triton specializes a kernel on its pointers' 16-byte alignment
             aligned=all(t.data_ptr() % 16 == 0 for t in handed),
@@ -504,6 +513,13 @@ def cold_state(monkeypatch):
         self._replay_split_builders = builders
 
     monkeypatch.setattr(ops, "enabled", lambda: True)
+    # no TP group here, whose communicators the capture does not use: only the
+    # stream of vllm's graph_capture, as a graph is not captured on the default
+    monkeypatch.setattr(
+        amd_model_state,
+        "graph_capture",
+        lambda device, stream: torch.cuda.stream(torch.cuda.Stream(device)),
+    )
     monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare_attn)
     monkeypatch.setattr(
         DeepseekV41RocmModelState, "_init_replay_attn_groups", init_groups
@@ -561,7 +577,9 @@ def _prepare_parts(state, query_lens, seq_lens, prefilling, cg_mode=CUDAGraphMod
 
 def test_parts_are_decode_steps_over_the_window(parts_state):
     """A decode (6 rows) and a prefill of 300 rows: the prefill's last 128 rows
-    run as five parts of 32 rows, the decode's rows in the first."""
+    run as five parts of 32 rows, the decode's rows in the first. The parts of
+    the prefill's rows alone run in the graph, which reads what a part's
+    metadata is built from at the same addresses for every part."""
     state, builds, builders = (
         parts_state.state,
         parts_state.builds,
@@ -577,13 +595,23 @@ def test_parts_are_decode_steps_over_the_window(parts_state):
 
     # each part's rows of the replay batch
     spans = [(0, 32), (32, 64), (64, 96), (96, 128), (102, 134)]
-    for p, (lo, hi, context) in enumerate(replay.parts()):
+    graph, handed = state._replay_part_graph, set()
+    for p, (lo, hi, context, run) in enumerate(replay.parts()):
         assert (lo, hi) == spans[p]
         rows = replay.rows[lo:hi]
         build, first = builds[-2:]
         sub = build.batch
         assert first.batch is sub
         assert build.aligned and first.aligned
+        if p == 0:
+            assert run is None
+            assert context.cudagraph_runtime_mode == CUDAGraphMode.NONE
+        else:
+            assert run == graph.run
+            assert context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            assert context.batch_descriptor.num_tokens == PART
+            starts = sub.query_start_loc.data_ptr()
+            handed.add((*build.handed, *first.handed, sub.seq_lens.data_ptr(), starts))
         assert sub.num_tokens == sub.num_tokens_after_padding == PART
         # the rows count as decodes while the part's metadata is built
         assert build.thresholds == first.thresholds == [PART, PART]
@@ -610,31 +638,87 @@ def test_parts_are_decode_steps_over_the_window(parts_state):
             "swa_first": first.attn_metadata,
         }
     assert len(builds) == step_builds + 2 * len(spans)
+    assert len(handed) == 1
+
+
+def _rows(num_rows, base=0):
+    """The seven layer inputs, each telling the rows apart: hidden states,
+    positions, input ids, the three mixes and the residual."""
+    n = torch.arange(base, base + num_rows, device=DEVICE)
+    f32 = n.to(torch.float32)
+    return [
+        n.to(torch.bfloat16)[:, None].expand(num_rows, 8).contiguous(),
+        n + 1000,
+        (n + 2000).to(torch.int32),
+        f32[:, None].expand(num_rows, HC).contiguous(),
+        f32[:, None, None].expand(num_rows, HC, 1).contiguous(),
+        f32[:, None, None].expand(num_rows, HC, HC).contiguous(),
+        n.to(torch.bfloat16)[:, None, None].expand(num_rows, HC, 8).contiguous(),
+    ]
+
+
+def _assert_layers_ran(outputs, inputs):
+    """Every row of every input went through the stand-in layers."""
+    assert len(outputs) == len(inputs)
+    for out, t in zip(outputs, inputs):
+        assert torch.equal(out, t + 1)
 
 
 def test_parts_hand_over_aligned_tensors(parts_state):
-    """A decode of one row before the prefill: the last part starts at an odd
-    row of the replay batch, off a 16-byte boundary in its tensors. What the
-    part hands to the metadata builds and to the layers is aligned, as the
-    tensors of a decode step are, so no kernel compiles a second variant."""
+    """A decode of one row before the prefill: the first part holds both
+    requests and runs eagerly, and the last part starts at an odd row of the
+    replay batch, off a 16-byte boundary in its tensors. What a part hands to
+    the metadata builds and to the layers is aligned, as the tensors of a
+    decode step are, so no kernel compiles a second variant."""
     state, builds, runs = parts_state.state, parts_state.builds, parts_state.runs
     *_, replay = _prepare_parts(state, [1, 300], [500, 400], [False, True])
     before = len(builds)
     rows = replay.rows.numel()
     assert rows == 1 + WINDOW
-    hidden = torch.zeros((rows, 8), dtype=torch.bfloat16, device=DEVICE)
-    positions = torch.arange(rows, device=DEVICE)
-    ids = torch.arange(rows, dtype=torch.int32, device=DEVICE)
+    inputs = _rows(rows)
     layers = state.decoder_replay_layers
-    layers.run_parts(replay.parts(), [hidden, positions, ids, None])
+    outputs = layers.run_parts(replay.parts(), inputs)
     spans = [(0, 32), (32, 64), (64, 96), (96, 128), (97, 129)]
-    assert len(runs) == len(spans) and len(builds) == before + 2 * len(spans)
+    assert len(builds) == before + 2 * len(spans)
     assert all(build.aligned for build in builds[before:])
-    for (lo, hi), inputs in zip(spans, runs):
-        assert inputs[3] is None
-        assert all(t.data_ptr() % 16 == 0 for t in inputs[:3])
-        assert torch.equal(inputs[1], positions[lo:hi])
-        assert torch.equal(inputs[2], ids[lo:hi])
+    # the layers ran on every part's rows; in Python on the first part's only
+    _assert_layers_ran(outputs, inputs)
+    (first,) = runs
+    assert all(t.data_ptr() % 16 == 0 for t in first)
+    for got, t in zip(first, inputs):
+        assert torch.equal(got, t[:32])
+
+
+def test_a_part_of_one_request_runs_in_the_graph(parts_state):
+    """A prefill alone in its step: each of its four parts replays the graph
+    that the start-up run captured, on that part's layer inputs. What a part's
+    metadata is built from sits at the same addresses for every part and step.
+    Once the graph is dropped, the parts run eagerly again."""
+    state, builds, runs = parts_state.state, parts_state.builds, parts_state.runs
+    layers, graph = state.decoder_replay_layers, state._replay_part_graph
+    assert graph.captured
+    addresses = set()
+    for step, new in enumerate((300, 200)):
+        *_, replay = _prepare_parts(state, [new], [400 + new], [True])
+        before = len(builds)
+        inputs = _rows(WINDOW, base=10 * step)
+        _assert_layers_ran(layers.run_parts(replay.parts(), inputs), inputs)
+        assert not runs  # no part ran the layers in Python
+        assert len(builds) == before + 2 * 4
+        # a part's two builds: the replay layers' and the first one's
+        for build, first in zip(builds[before::2], builds[before + 1 :: 2]):
+            assert build.aligned and first.aligned
+            sub = build.batch
+            starts, seq_lens = sub.query_start_loc.data_ptr(), sub.seq_lens.data_ptr()
+            addresses.add((*build.handed, *first.handed, seq_lens, starts))
+    assert len(addresses) == 1
+
+    CUDAGraphWrapper.clear_all_graphs()
+    assert not graph.captured
+    *_, replay = _prepare_parts(state, [300], [700], [True])
+    inputs = _rows(WINDOW)
+    _assert_layers_ran(layers.run_parts(replay.parts(), inputs), inputs)
+    assert len(runs) == 4
 
 
 def test_fixed_verification_keeps_the_parts(cold_state):
@@ -740,15 +824,19 @@ def test_start_up_runs_the_parts_of_a_dummy_prefill(
         b.decode_threshold = threshold
     if not (jit_warmup and dummy_parts):
         assert not runs and (jit_warmup or len(builds) == before)
+        assert state._replay_part_graph is None
         assert _prepare_parts(state, *step)[-1].parts is None
         return
     # the window's 128 rows as four parts, each with its two metadata builds,
-    # and the dummy's replay batch is not left behind
+    # and the dummy's replay batch is not left behind; then the first part
+    # again, built on the buffers of the graph of a part of one request's rows,
+    # which it captures (a capture runs the layers in Python once)
     assert state.decoder_replay_layers.replay_batch is None
-    assert len(runs) == 4 and len(builds) == before + 2 * 4
+    assert len(runs) == 4 + 1 and len(builds) == before + 2 * (4 + 1)
     for hidden_states, positions, *_, residual in runs:
         assert hidden_states.shape == (PART, 8) and positions.shape == (PART,)
         assert residual.shape == (PART, 4, 8) and not residual.any()
-    for build in builds[-8:]:
+    for build in builds[-10:]:
         assert build.batch.num_tokens == PART and (build.slot_mappings == -1).all()
+    assert state._replay_part_graph.captured
     assert _prepare_parts(state, *step)[-1].parts is not None
