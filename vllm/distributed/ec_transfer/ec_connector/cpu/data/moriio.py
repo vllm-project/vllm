@@ -20,6 +20,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
     DataTransport,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+    PeerAddr,
     build_block_descs,
     deserialize_mem_descriptor,
     serialize_mem_descriptor,
@@ -234,6 +235,8 @@ class MoRIIODataTransport(DataTransport):
         remote_indices: list[int],
         notif_msg: bytes,
         deadline: float | None = None,
+        *,
+        peer_addr: PeerAddr | None = None,
     ) -> Any:
         peer = self._peers[agent_name]
         bs = self._block_size

@@ -196,3 +196,15 @@ def test_topk_logprobs_config_validation_and_dense_pp_compatibility():
     pcp_cfg.aux_output_config = cfg
     with pytest.raises(ValueError, match="prefill context parallelism"):
         VllmConfig._verify_aux_output_compatibility(pcp_cfg)
+
+
+def test_aux_output_config_is_disabled_for_draft_runner():
+    # Draft models (including dense MTP/EAGLE heads) derive VllmConfig from the
+    # target via replace(vllm_config, model_config=draft_model_config).
+    cfg = _config(runner_type="draft", is_moe=False)
+    assert cfg.aux_output_config.enabled
+
+    VllmConfig._verify_aux_output_compatibility(cfg)
+
+    assert not cfg.aux_output_config.enabled
+    assert cfg.aux_output_config == AuxOutputConfig()
