@@ -517,7 +517,6 @@ def _test_async_transfer_layer_without_mtp_worker(
     env, world_size: int, eplb_communicator: str
 ) -> None:
     set_env_vars_and_device(env)
-    # The first layer's copy may compile its kernel for longer than the delay.
     num_layers, num_local_experts, num_logical_experts = 3, 2, 3
 
     vllm_config = VllmConfig()

@@ -42,14 +42,6 @@ NUM_REDUNDANT_EXPERTS = 64
 # itself waits engine_recovery_timeout_sec (120s) before giving up.
 SCALE_DOWN_DEADLINE_S = 20
 
-
-# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
-# ``target=async_eplb``, the async EPLB worker between two layer transfers, or
-# with ``target=async_eplb_apply``, the apply of a layer on the main thread) to
-# raise on ``rank`` once armed (via /collective_rpc). With ``hold=<path>``, the
-# engine core of ``rank`` creates that file when its dummy batch fails, and
-# reports the fault only once a request is queued. Gated on
-# VLLM_FT_TEST_INJECT_FAULT.
 # Async EPLB with a cycle every 16 steps.
 _ASYNC_EPLB_ARGS = [
     "--enable-eplb",
@@ -62,6 +54,13 @@ _ASYNC_EPLB_ARGS = [
 ]
 
 
+# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
+# ``target=async_eplb``, the async EPLB worker between two layer transfers, or
+# with ``target=async_eplb_apply``, the apply of a layer on the main thread) to
+# raise on ``rank`` once armed (via /collective_rpc). With ``hold=<path>``, the
+# engine core of ``rank`` creates that file when its dummy batch fails, and
+# reports the fault only once a request is queued. Gated on
+# VLLM_FT_TEST_INJECT_FAULT.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os

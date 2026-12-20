@@ -208,7 +208,7 @@ def test_commit_eplb_maps_for_layer(max_replicas):
     model_state = _make_model_state(
         phy2log=original_phy2log.clone(),
         log2phy=torch.full(
-            (num_layers, num_logical, max_replicas), -1, dtype=torch.long
+            (num_layers, num_logical, max_replicas), 9, dtype=torch.long
         ),
         logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
     )

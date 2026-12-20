@@ -496,10 +496,11 @@ def transfer_layer_to_buffer(
     """
     # The vote has run before this job. If it failed, the main thread raises and
     # never reads this job.
-    if apply_vote is not None and (apply_vote.exception() or apply_vote.result()):
+    if apply_vote is not None and apply_vote.exception():
         return None
+    stopped = apply_vote is not None and apply_vote.result()
     layer_weights: Sequence[torch.Tensor] = ()
-    if error is None:
+    if error is None and not stopped:
         try:
             assert communicator is not None and main_stream_done is not None
             layer_weights = expert_weights[layer_idx]
@@ -520,13 +521,13 @@ def transfer_layer_to_buffer(
 
     # No rank starts a transfer before every rank's worker has a plan and is
     # not stopped, so no peer is left waiting in the transfer.
-    if _any_rank_stopped(stop, ep_cpu_group, error):
+    if stopped or _any_rank_stopped(stop, ep_cpu_group, error):
         logger.info(
             "Async EPLB dropped the transfer of layer %d of %s after a reset or "
             "shutdown (EP rank %d)",
             layer_idx,
             model_name,
-            get_ep_group().rank_in_group,
+            ep_cpu_group.rank(),
         )
         return None
     assert plan is not None and communicator is not None
