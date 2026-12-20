@@ -886,6 +886,55 @@ class CPUWatermarkSampler(CPUSampler):
         ):
             warn_greedy_not_watermarked()
 
+    def _bias_raw_logits(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+    ) -> torch.Tensor:
+        """Bias raw logits for watermarked rows (bias-based watermarkers).
+
+        Runs before temperature, min-p and top-k/top-p so the transforms see
+        the promoted distribution, matching GPUWatermarkSampler.sample.
+        """
+        watermarking = self.watermarking_np[idx_mapping_np]
+        if not np.any(watermarking):
+            return logits
+        contexts = self._get_contexts(expanded_idx_mapping)
+        enabled = self.watermarking[expanded_idx_mapping]
+        return self.watermarker.bias(logits, contexts, enabled)
+
+    def sample(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+        pos: torch.Tensor,
+        input_ids: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+        seq_lens_upper_bound_np: np.ndarray,
+        return_logprobs: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.watermarker.supports_greedy:
+            # Bias-based watermarkers (e.g. SBW): bias raw logits before
+            # temperature, min-p and top-k/top-p, then let the base class run
+            # the rest of the pipeline. Matches the GPU path
+            # (GPUWatermarkSampler.sample): the draw-input gain is delta/T on
+            # both backends and min-p sees the promoted score.
+            logits = self._bias_raw_logits(logits, expanded_idx_mapping, idx_mapping_np)
+        return super().sample(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            return_logprobs,
+        )
+
     def _sample_random(
         self,
         processed_logits: torch.Tensor,
@@ -897,16 +946,10 @@ class CPUWatermarkSampler(CPUSampler):
         use_fused_sampler: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.watermarker.supports_greedy:
-            # Bias-based watermarkers (e.g. SBW): bias raw logits before
-            # top-k/top-p filtering, then let the base class sample. Matches
-            # the GPU path (GPUWatermarkSampler.sample).
-            watermarking = self.watermarking_np[idx_mapping_np]
-            if np.any(watermarking):
-                contexts = self._get_contexts(expanded_idx_mapping)
-                enabled = self.watermarking[expanded_idx_mapping]
-                processed_logits = self.watermarker.bias(
-                    processed_logits, contexts, enabled
-                )
+            # Bias-based watermarkers (e.g. SBW): bias was already applied on
+            # raw logits in sample(), before temperature/min-p. Filtering and
+            # sampling are handled by the base class. Matches the GPU path
+            # (GPUWatermarkSampler._sample_random).
             return super()._sample_random(
                 processed_logits,
                 expanded_idx_mapping,

@@ -378,6 +378,7 @@ steps:
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/warmup/
   - vllm/v1/watermarking/
+  - vllm/v1/worker/cpu/
   - vllm/v1/worker/gpu/
   autorun_on_main: true
   working_dir: "/vllm-workspace/"
@@ -413,6 +414,7 @@ steps:
       - vllm/model_executor/models/qwen3_dflash.py
       - vllm/model_executor/warmup/
       - vllm/v1/watermarking/
+      - vllm/v1/worker/cpu/
       - vllm/v1/worker/gpu/
       - vllm/platforms/rocm.py
       env:
@@ -424,6 +426,7 @@ steps:
         tests/watermarking/test_compatibility.py
         tests/watermarking/test_engine_compatibility.py
         tests/watermarking/test_parallel_compatibility.py
+        tests/watermarking/test_sbw.py
 
 - label: ":nvidia: (B200) [Nightly] LM Eval Spec Decode"
   key: lm-eval-spec-decode-4xb200

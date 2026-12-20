@@ -18,6 +18,8 @@ from vllm.sampling_params import SamplingParams
 from vllm.v1.watermarking import SBWWatermarkDetector, SBWWatermarker
 from vllm.v1.watermarking.factory import create_watermarker
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
+from vllm.v1.worker.cpu.sampler import CPUWatermarkSampler
+from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.gpu.states import RequestState
 
 # ---------------------------------------------------------------------------
@@ -441,6 +443,184 @@ def test_sbw_gpu_sampler_promotes_green_token_past_top_k():
         np.array([1]),
     )
     assert sampled.item() == winner
+
+
+# ---------------------------------------------------------------------------
+# CPU / GPU parity of the processed draw-input scores
+# ---------------------------------------------------------------------------
+
+
+def _make_cpu_watermark_sampler(
+    watermarker: SBWWatermarker, num_reqs: int, vocab_size: int
+) -> tuple[CPUWatermarkSampler, CPURequestState]:
+    """Build the real CPU sampler on a real CPURequestState."""
+    device = torch.device("cpu")
+    req_states = CPURequestState(
+        max_num_reqs=num_reqs,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        vocab_size=vocab_size,
+        device=device,
+    )
+    sampler = CPUWatermarkSampler(
+        watermarker,
+        vllm_config=VllmConfig(),
+        max_num_reqs=num_reqs,
+        vocab_size=vocab_size,
+        device=device,
+        req_states=req_states,
+    )
+    return sampler, req_states
+
+
+def _seed_cpu_decode_step(
+    req_states: CPURequestState, req_idx: int, prompt: list[int], generated: list[int]
+) -> None:
+    """Advance a CPU request to a decode step (mirror of _seed_decode_step)."""
+    req_states.all_token_ids[req_idx, : len(prompt) + len(generated)] = torch.tensor(
+        prompt + generated, dtype=torch.int32
+    )
+    req_states.prefill_len_np[req_idx] = len(prompt)
+    req_states.prompt_len_np[req_idx] = len(prompt)
+    req_states.total_len[req_idx] = len(prompt) + len(generated)
+
+
+def _cpu_draw_input(
+    sampler: CPUWatermarkSampler,
+    raw: torch.Tensor,
+    req_idx: int,
+    input_ids: int,
+    total_len: int,
+) -> torch.Tensor:
+    """Return CPU scores after bias and sampling-parameter processing.
+
+    Stop before the C++ CPU draw, which CUDA wheels do not include.
+    """
+    expanded = torch.tensor([req_idx])
+    biased = sampler._bias_raw_logits(raw, expanded, np.array([req_idx]))
+    processed = sampler.apply_sampling_params(
+        biased,
+        expanded,
+        expanded,
+        np.array([req_idx]),
+        torch.tensor([total_len], dtype=torch.int64),
+        torch.tensor([input_ids]),
+        torch.zeros(1, dtype=torch.int64),
+        np.array([1]),
+        skip_top_k_top_p=True,
+    )
+    return processed
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
+def test_parity_processed_scores_temperature_gain():
+    """With T=0.5 both backends must show a draw-input gain of delta/T.
+
+    Fails on the pre-fix CPU sampler, which biased after temperature: its
+    draw input then gained only delta.
+    """
+    delta, temperature = 2.0, 0.5
+    vocab_size = 128
+    watermarker = _make_watermarker(scheme="lefthash", context_width=1, delta=delta)
+    gpu_sampler, gpu_req_states = _make_cuda_watermark_sampler(
+        watermarker, 1, vocab_size
+    )
+    cpu_sampler, cpu_req_states = _make_cpu_watermark_sampler(
+        watermarker, 1, vocab_size
+    )
+    _seed_decode_step(gpu_req_states, 0, prompt=[1, 2, 3, 4], generated=[9])
+    _seed_cpu_decode_step(cpu_req_states, 0, prompt=[1, 2, 3, 4], generated=[9])
+    params = SamplingParams(watermarking=True, temperature=temperature, seed=0)
+    gpu_sampler.add_request(0, params)
+    gpu_sampler.apply_staged_writes()
+    cpu_sampler.add_request(0, params)
+
+    green = _green_tokens(watermarker, torch.tensor([[9]]), vocab_size)
+    loser = int((~green).nonzero()[0])
+    winner = int(green.nonzero()[0])
+    raw = torch.zeros(1, vocab_size)
+    raw[0, loser] = 1.0
+    raw[0, winner] = 0.5
+
+    expanded = torch.tensor([0])
+    _, gpu_out = gpu_sampler.sample(
+        raw.cuda(),
+        expanded.cuda(),
+        expanded.cuda(),
+        np.array([0]),
+        torch.tensor([5], dtype=torch.int64).cuda(),
+        torch.tensor([9]).cuda(),
+        torch.zeros(1, dtype=torch.int64).cuda(),
+        np.array([1]),
+    )
+    cpu_out = _cpu_draw_input(cpu_sampler, raw, 0, input_ids=9, total_len=5)
+    assert torch.equal(gpu_out.cpu(), cpu_out)
+
+    # The transform itself, exactly: biased raw scores divided by T. Green
+    # tokens read (raw + delta)/T at the draw input on both backends -- the
+    # pre-fix CPU read raw/T + delta, i.e. a gain of delta, not delta/T.
+    expected = torch.where(green, (raw[0] + delta) / temperature, raw[0] / temperature)
+    for out in (gpu_out.cpu(), cpu_out):
+        assert torch.equal(out[0], expected)
+        assert torch.equal(out[0, winner], torch.tensor((0.5 + delta) / temperature))
+        assert torch.equal(out[0, loser], torch.tensor(1.0 / temperature))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
+def test_parity_processed_scores_min_p_promotion():
+    """A green token below the min-p cut must survive on both backends.
+
+    min_p=0.5 prunes logits below max - log(0.5); a green token 1.0 under
+    the max is below the cut on raw scores, so min-p sees it only when the
+    bias ran first. Fails on the pre-fix CPU sampler.
+    """
+    delta = 10.0
+    vocab_size = 128
+    watermarker = _make_watermarker(scheme="lefthash", context_width=1, delta=delta)
+    gpu_sampler, gpu_req_states = _make_cuda_watermark_sampler(
+        watermarker, 1, vocab_size
+    )
+    cpu_sampler, cpu_req_states = _make_cpu_watermark_sampler(
+        watermarker, 1, vocab_size
+    )
+    _seed_decode_step(gpu_req_states, 0, prompt=[1, 2, 3, 4], generated=[9])
+    _seed_cpu_decode_step(cpu_req_states, 0, prompt=[1, 2, 3, 4], generated=[9])
+    params = SamplingParams(watermarking=True, temperature=1.0, min_p=0.5, seed=0)
+    gpu_sampler.add_request(0, params)
+    gpu_sampler.apply_staged_writes()
+    cpu_sampler.add_request(0, params)
+
+    green = _green_tokens(watermarker, torch.tensor([[9]]), vocab_size)
+    loser = int((~green).nonzero()[0])
+    winner = int(green.nonzero()[0])
+    raw = torch.zeros(1, vocab_size)
+    raw[0, loser] = 6.0  # argmax, not green
+    raw[0, winner] = 5.0  # green, 1.0 below the raw min-p cut
+    assert not bool(green[loser])
+    assert bool(green[winner])
+
+    expanded = torch.tensor([0])
+    _, gpu_out = gpu_sampler.sample(
+        raw.cuda(),
+        expanded.cuda(),
+        expanded.cuda(),
+        np.array([0]),
+        torch.tensor([5], dtype=torch.int64).cuda(),
+        torch.tensor([9]).cuda(),
+        torch.zeros(1, dtype=torch.int64).cuda(),
+        np.array([1]),
+    )
+    cpu_out = _cpu_draw_input(cpu_sampler, raw, 0, input_ids=9, total_len=5)
+    assert torch.equal(gpu_out.cpu(), cpu_out)
+
+    # The promotion, exactly: the bias runs before min-p, so the green
+    # candidate at 5.0 + delta becomes the row max, the threshold moves up
+    # with it, and the old argmax is pruned. With bias after min-p (pre-fix
+    # CPU) the green token is already -inf and stays lost.
+    expected = torch.full((vocab_size,), float("-inf"))
+    expected[winner] = 5.0 + delta
+    for out in (gpu_out.cpu(), cpu_out):
+        assert torch.equal(out[0], expected)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="requires CUDA")
