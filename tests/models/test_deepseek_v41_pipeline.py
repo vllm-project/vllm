@@ -6,6 +6,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm import config as vllm_cfg
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.platforms import current_platform
 from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
 
@@ -141,3 +144,116 @@ def test_stage_entry_injects_engram_before_mhc_pre(monkeypatch):
     mhc_residual, mhc_pre_mix = mhc_pre_calls[0]
     torch.testing.assert_close(mhc_residual, hidden + 10)
     assert mhc_pre_mix is pre_mix
+
+
+@pytest.mark.skip_global_cleanup
+def test_deepseek_v41_meta_init_scratch_and_engram(monkeypatch):
+    """Meta-device init places runtime scratch buffers on device_config.device,
+    defers Engram peer exchange until weights load, and rejects symm-mem tables."""
+    engram = import_module("vllm.models.deepseek_v41.common.engram")
+    pool_mod = import_module("vllm.models.deepseek_v41.nvidia.ops.engram_pool")
+    markov = import_module("vllm.models.deepseek_v41.nvidia.ops.fused_markov")
+    peer = import_module("vllm.models.deepseek_v41.nvidia.ops.engram_peer")
+
+    cfg = DeepseekV41Config(
+        hidden_size=16,
+        hc_mult=1,
+        rms_norm_eps=1e-6,
+        engram_layer_ids=[0, 1],
+        engram_num_embeddings=[40, 40],
+        engram_max_ngram_size=2,
+        engram_n_heads=1,
+        engram_head_dim=32,
+        engram_compressed_vocab_size=4,
+        engram_pad_token_id=0,
+        engram_vocab_size=31,
+    )
+    vcfg = SimpleNamespace(
+        device_config=vllm_cfg.DeviceConfig(device="cpu"),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        engram_config=vllm_cfg.EngramConfig(cpu_offload=False),
+        kernel_config=vllm_cfg.KernelConfig(),
+        lora_config=None,
+    )
+    props = SimpleNamespace(multi_processor_count=1)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    peer_calls: list[int] = []
+    monkeypatch.setattr(
+        peer.EngramPeerExchange,
+        "create",
+        classmethod(lambda cls, layers, slot: peer_calls.append(slot) or "peer"),
+    )
+
+    dev = vcfg.device_config.device
+    pool = SimpleNamespace(host_shards=False)
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        vllm_cfg.set_current_vllm_config(vcfg),
+        torch.device("meta"),
+    ):
+        layout = engram.EngramLayout(cfg)
+        engrams = [engram.Engram(cfg, None, layout, i, False, "") for i in (0, 1)]
+        table = engrams[0].embed_tokens
+        table.cpu_offload = True
+        batch = engram.EngramBatch(engrams, 8)
+        sampler = markov.FusedMarkovSampler(4, 32, 8, torch.bfloat16, device=dev)
+        pool_emb = pool_mod.PoolEngramEmbedding(32, 32, (32,), False, pool, "layer0")
+
+    assert table.weight.is_meta
+    for b in (engrams[0].staged_rows, batch.fp8_values, batch.fp8_scales):
+        assert b.device == dev
+    for b in (sampler.markov_embed, sampler.partial_max, sampler.partial_sum):
+        assert b.device == dev
+    assert batch.peer_exchange is None and peer_calls == []
+    pool_layer = SimpleNamespace(embed_tokens=pool_emb)
+    assert pool_mod.PoolEngramBatch.create([pool_layer], 8) is None
+
+    # Peer exchange initializes once per batch after weights leave meta.
+    w = torch.empty_like(table.weight, device=dev)
+    table.weight = torch.nn.Parameter(w, requires_grad=False)
+    for _ in range(2):
+        finalize_model_weights(torch.nn.ModuleList(engrams))
+    assert batch.peer_exchange == "peer" and len(peer_calls) == 1
+
+    # Symmetric-memory Engram tables fail closed under pre-processed loading.
+    table.peer_rows = 4
+    with pytest.raises(RuntimeError, match="symmetric-memory Engram peer tables"):
+        table.process_weights_after_loading()
+    with pytest.raises(RuntimeError, match="Engram peer group store"):
+        pool_emb.process_weights_after_loading()
+
+
+@pytest.mark.skip_global_cleanup
+def test_deepseek_v41_thp_collapse_post_load(monkeypatch):
+    """THP post-load drops cache before collapse only when _packed exists."""
+    model_mod = import_module("vllm.models.deepseek_v41.nvidia.model")
+    events: list[str] = []
+    monkeypatch.setattr(
+        model_mod, "drop_checkpoint_cache", lambda *a, **kw: events.append("drop")
+    )
+    table = SimpleNamespace(
+        _packed=torch.empty(1), collapse_huge_pages=lambda: events.append("collapse")
+    )
+    vcfg = SimpleNamespace(
+        engram_config=vllm_cfg.EngramConfig(cpu_offload=True, use_thp=True),
+        model_config=SimpleNamespace(model="m", model_weights=None, revision=None),
+        load_config=SimpleNamespace(download_dir=None),
+    )
+    layer = SimpleNamespace(engram=SimpleNamespace(embed_tokens=table))
+    lm = SimpleNamespace(
+        model=SimpleNamespace(
+            vllm_config=vcfg,
+            start_layer=0,
+            end_layer=1,
+            layers=[layer],
+            finalize_mhc_broadcast_weights=lambda: None,
+        )
+    )
+    run = model_mod.DeepseekV41LLMForCausalLM.process_weights_after_loading
+    run(lm)
+    assert events == ["drop", "collapse"]
+    events.clear()
+    table._packed = None
+    run(lm)
+    assert events == []

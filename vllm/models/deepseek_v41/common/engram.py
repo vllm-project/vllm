@@ -33,7 +33,11 @@ import torch
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config import (
+    VllmConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -1242,6 +1246,11 @@ class ParallelEngramEmbedding(nn.Module):
         of the group has finished loading its own."""
         if not self.peer_rows:
             return
+        if getattr(self, "_symm_handle", None) is None:
+            raise RuntimeError(
+                "Pre-processed weight loading cannot rebuild DeepSeek-V4.1 "
+                "symmetric-memory Engram peer tables; use disk loading"
+            )
         assert self._peer_group is not None
         torch.accelerator.synchronize()
         self._peer_group.barrier()
@@ -1617,20 +1626,31 @@ class EngramBatch:
             dtype=torch.uint8,
             device=device,
         )
-        max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
+        self._max_peer_slot = min(max_tokens, ENGRAM_A2A_MIN_SLOT - 1)
         self.peer_exchange = None
-        if table.cpu_offload:
-            from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
-                EngramPeerExchange,
-            )
-
-            self.peer_exchange = EngramPeerExchange.create(layers, max_peer_slot)
+        if table.cpu_offload and not table.weight.is_meta:
+            self.init_peer_exchange()
         for layer in layers:
             layer._batch = self
             # The layers read this batch's staging instead of their BF16 rows.
             layer.staged_rows = layer.staged_rows.new_empty(
                 (0, *layer.staged_rows.shape[1:])
             )
+
+    def init_peer_exchange(self) -> None:
+        """Create the symmetric-memory peer exchange once weights are loaded."""
+        table = self.layers[0].embed_tokens
+        if (
+            not table.cpu_offload
+            or self.peer_exchange is not None
+            or table.weight.is_meta
+        ):
+            return
+        from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
+            EngramPeerExchange,
+        )
+
+        self.peer_exchange = EngramPeerExchange.create(self.layers, self._max_peer_slot)
 
     @classmethod
     def create(cls, layers: list["Engram"], max_tokens: int) -> "EngramBatch | None":
@@ -1798,12 +1818,16 @@ class Engram(nn.Module):
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
+        vllm_config = get_current_vllm_config_or_none()
+        device_config = getattr(vllm_config, "device_config", None)
+        device = None if device_config is None else device_config.device
         # Persistent storage keeps lookup addresses stable across graph replays.
         self.staged_rows = torch.empty(
             max_tokens * self.embed_tokens.dp_size,
             self.embed_tokens.part_n_hash_cols,
             head_dim,
             dtype=torch.bfloat16,
+            device=device,
         )
         if not self.embed_tokens.cpu_offload:
             self._prefetch_stream = None
@@ -1811,6 +1835,10 @@ class Engram(nn.Module):
         if self._prefetch_stream is None:
             self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = torch.cuda.Event()
+
+    def process_weights_after_loading(self) -> None:
+        if self._batch is not None and self is self._batch.layers[0]:
+            self._batch.init_peer_exchange()
 
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers

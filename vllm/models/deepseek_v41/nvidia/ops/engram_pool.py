@@ -168,7 +168,11 @@ class PoolEngramEmbedding(ParallelEngramEmbedding):
 
     def process_weights_after_loading(self) -> None:
         """Serve once every GPU of the group has loaded its rows."""
-        assert self.table is not None
+        if self.table is None:
+            raise RuntimeError(
+                "Pre-processed weight loading does not support the Engram "
+                "peer group store; use disk loading"
+            )
         shard = self.table.shard.data_ptr()
         if (self.weight.data_ptr(), self.weight_scale_inv.data_ptr()) != (
             shard,
@@ -258,6 +262,7 @@ class PoolEngramBatch(EngramBatch):
     def create(cls, layers: list[Engram], max_tokens: int) -> "EngramBatch | None":
         if (
             not layers
+            or any(layer.embed_tokens.table is None for layer in layers)
             or any(layer.embed_tokens.packed_fp4 for layer in layers)
             or layers[0].embed_tokens.dim % 128
             or get_current_vllm_config().lora_config is not None

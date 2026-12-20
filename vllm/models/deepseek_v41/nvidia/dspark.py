@@ -134,6 +134,7 @@ class DSparkDeepseekV4Model(nn.Module):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=vllm_config.device_config.device,
         )
 
         current_vllm_config = get_current_vllm_config()
@@ -416,6 +417,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
                 self.config.vocab_size,
                 self.config.dspark_markov_rank,
                 self.draft_model_config.dtype,
+                device=vllm_config.device_config.device,
             )
             # The sharded chain's settings, for build_specialized_decode.
             self.markov_cache_dtype = vllm_config.model_config.head_dtype

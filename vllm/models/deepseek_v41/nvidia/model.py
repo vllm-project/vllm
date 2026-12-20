@@ -971,6 +971,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=vllm_config.device_config.device,
         )
 
         # Two-level candidate filtering: the indexer at
@@ -984,6 +985,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 candidate_topk_blocks,
                 dtype=torch.int32,
+                device=vllm_config.device_config.device,
             )
         else:
             self.candidate_block_buffer = None
@@ -1019,7 +1021,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             engram_config.dp_shared_memory = can_share_engram_tables(self.engram_layout)
 
-        if self.engram_layout is not None and engram_config and engram_config.use_thp:
+        if (
+            self.engram_layout is not None
+            and engram_config
+            and engram_config.use_thp
+            and torch.get_default_device().type != "meta"
+        ):
             # Release old checkpoint cache before allocating the Engram host tables.
             model_config = vllm_config.model_config
             drop_checkpoint_cache(
@@ -1184,6 +1191,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
                 dtype=vllm_config.model_config.dtype,
+                device=vllm_config.device_config.device,
             )
         else:
             self._mtp_hidden_buffer = None
@@ -2051,18 +2059,25 @@ class DeepseekV41LLMForCausalLM(
         self.model.finalize_mhc_broadcast_weights()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
-            # Loading weights refills the file cache; release it before MADV_COLLAPSE.
-            model_config = config.model_config
-            drop_checkpoint_cache(
-                model_config.model_weights or model_config.model,
-                revision=model_config.revision,
-                cache_dir=config.load_config.download_dir,
-            )
-            for layer in islice(
-                self.model.layers, self.model.start_layer, self.model.end_layer
-            ):
-                if layer.engram is not None:
-                    layer.engram.embed_tokens.collapse_huge_pages()
+            engrams = [
+                layer.engram
+                for layer in islice(
+                    self.model.layers, self.model.start_layer, self.model.end_layer
+                )
+                if getattr(layer, "engram", None) is not None
+                and layer.engram.embed_tokens._packed is not None
+            ]
+            if engrams:
+                # Loading weights refills the file cache; release it before
+                # MADV_COLLAPSE.
+                model_config = config.model_config
+                drop_checkpoint_cache(
+                    model_config.model_weights or model_config.model,
+                    revision=model_config.revision,
+                    cache_dir=config.load_config.download_dir,
+                )
+                for engram in engrams:
+                    engram.embed_tokens.collapse_huge_pages()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()
