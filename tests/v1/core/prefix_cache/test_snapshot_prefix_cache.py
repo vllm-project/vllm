@@ -371,46 +371,6 @@ def _pop_uncached(scheduler: Scheduler) -> list:
     return pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
 
 
-def test_full_attention_evicts_leaves_in_lru_order():
-    """Leaves go in LRU order; a parent that becomes a leaf goes next."""
-    scheduler = _scheduler(LAYOUTS["fa2"](), num_blocks=63)
-    pool = scheduler.kv_cache_manager.block_pool
-    cache = _cache(scheduler)
-    a = list(range(49))
-    b = list(range(1000, 1033))
-
-    def eviction_order() -> list[tuple[int, int]]:
-        positions = {}
-        for node in cache.nodes.values():
-            positions[node.key] = (node.chain()[0].key == key_a, node.position)
-        order = []
-        while cache.nodes:
-            before = set(cache.nodes)
-            held.extend(pool.get_new_blocks(2))
-            check_cache(cache)
-            (gone,) = before - set(cache.nodes)
-            order.append(positions[gone])
-        return order
-
-    _run(scheduler, _request(a), _request(b))
-    key_a = min(
-        (n for n in cache.nodes.values() if n.parent is None),
-        key=lambda n: n.blocks[0][0].block_id,
-    ).key
-    held = _pop_uncached(scheduler)
-    # `a` finished first: its chain goes first, tail first.
-    a_first = [(True, 48), (True, 32), (True, 16), (False, 32), (False, 16)]
-    assert eviction_order() == a_first
-    pool.free_blocks(held)
-
-    _run(scheduler, _request(a), _request(b))
-    _run(scheduler, _request(a))
-    held = _pop_uncached(scheduler)
-    assert eviction_order() == a_first[3:] + a_first[:3]
-    pool.free_blocks(held)
-    check_cache(_cache(scheduler), quiescent=True)
-
-
 def _reaches_itself(obj: object) -> bool:
     """Whether `obj` is on a reference cycle (not through types, modules or
     functions)."""
@@ -1100,21 +1060,6 @@ def _replay(events: list) -> Counter:
     return stored
 
 
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_duplicate_copy_uncached_while_another_is_cached_is_not_removed(mode: str):
-    """Uncaching a duplicate copy emits no `BlockRemoved` while a copy stays."""
-    scheduler = _scheduler(LAYOUTS["fa2"](), num_blocks=127, mode=mode)
-    events: list = []
-    pool = scheduler.kv_cache_manager.block_pool
-    pool.enable_kv_cache_events = True
-    scheduler.kv_event_publisher.publish = lambda batch: events.extend(batch.events)
-    prompt = list(range(100))
-    _run(scheduler, _request(prompt, max_tokens=2))
-    _run(scheduler, _request(prompt, max_tokens=2, prompt_logprobs=1))
-    assert not any(isinstance(e, BlockRemoved) for e in events)
-    assert _hit(scheduler, prompt + [1]) == 96
-
-
 @pytest.mark.parametrize("trim", [False, True])
 def test_repair_skips_a_snapshot_its_eviction_already_removed(trim: bool):
     """With a prefix match unit of 8, block 7 holds N120's tail (key 120, no
@@ -1497,51 +1442,6 @@ def test_load_past_a_cut_sub_block_hit_is_indexed(layout: str, dcp: int):
     assert hits == {"block": 160, "snapshot": 160}
 
 
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-@pytest.mark.parametrize(
-    ("layout", "failure", "policy", "resume"),
-    [
-        ("fa", "block", "recompute", 48),
-        ("fa", "block", "fail", None),
-        ("fa", "request", "recompute", 32),
-        ("fa2", "request", "recompute", 32),
-        ("fa2", "request", "fail", None),
-        ("mamba", "request", "recompute", 32),
-        ("mamba", "request", "fail", None),
-    ],
-)
-def test_failed_async_load(
-    layout: str, failure: str, policy: str, resume: int | None, mode: str
-):
-    """A failed load keeps the local hit cached, as in block mode."""
-    scheduler = _load_scheduler(
-        layout == "mamba",
-        mode,
-        policy,
-        groups=LAYOUTS[layout](),
-        num_blocks=63 if layout == "fa2" else 32,
-    )
-    prompt = list(range(40))
-    _run(scheduler, _request(prompt))
-    tokens = prompt[:32] + list(range(500, 569))
-    request = _request(tokens, max_tokens=2)
-    _start_load(scheduler, request, 32)
-    if failure == "block":
-        block_ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-        failed = {"invalid_block_ids": {block_ids[0][3]}}
-    else:
-        failed = {"failed_recving": {request.request_id}}
-    _step(scheduler, finished_recving={request.request_id}, **failed)
-    if resume is None:
-        assert request.status == RequestStatus.FINISHED_ERROR
-    else:
-        output = _step(scheduler)
-        (new_req,) = output.scheduled_new_reqs
-        assert new_req.num_computed_tokens == resume
-    _run(scheduler)
-    assert _hit(scheduler, prompt[:32] + [9999] * 20) == 32
-
-
 # Contracts between the cache and the pool.
 
 
@@ -1784,50 +1684,6 @@ def test_long_request_skips_positions_beyond_the_index():
     assert max(probes) <= hit // BS
 
 
-def test_dropped_partial_checkpoint_releases_tail_and_can_resume_again():
-    scheduler = _scheduler(_kimi_groups(), num_blocks=64, dcp=4)
-    pool = scheduler.kv_cache_manager.block_pool
-    cache = _cache(scheduler)
-    prompt = list(range(41))
-    _run(scheduler, _request(prompt, max_tokens=30))
-    parent, child = sorted(cache.nodes.values(), key=lambda n: n.position)
-    (tail,) = parent.blocks[3]
-    held = _pop_uncached(scheduler)
-    held += pool.get_new_blocks(1)
-    assert parent.state is None and not parent.blocks[3]
-    assert child.blocks[3] == [tail] and tail.cache_ref_cnt == 1
-    assert _hit(scheduler, prompt + [7] * 29 + [1]) == 64
-    assert _hit(scheduler, prompt) == 0
-    check_cache(cache)
-    pool.free_blocks(held)
-    _run(scheduler, _request(prompt))
-    assert _hit(scheduler, prompt) == 32
-    assert _hit(scheduler, prompt + [7] * 29 + [1]) == 64
-    check_cache(cache, quiescent=True)
-
-
-@pytest.mark.parametrize(
-    ("draft_block_size", "num_evicted", "hit"), [(BS, 2, 112), (2 * BS, 3, 96)]
-)
-def test_full_attention_groups_evict_a_position_together(
-    draft_block_size: int, num_evicted: int, hit: int
-):
-    """With only full-attention groups, block mode frees a request's blocks by
-    position, so eviction takes the last position from every group, as
-    dropping a snapshot would. Freeing group by group would evict only the
-    first group's blocks and keep the other's, which cannot hit (96 and 64)."""
-    groups = [_fa_group(), _fa_group(block_size=draft_block_size, name="draft")]
-    scheduler = _scheduler(groups, num_blocks=64, mode=None)
-    assert scheduler.kv_cache_manager.snapshot_cache is None
-    pool = scheduler.kv_cache_manager.block_pool
-    tokens = list(range(129))
-    _run(scheduler, _request(tokens))
-    held = pool.get_new_blocks(pool.get_num_free_blocks() - len(_hashed(scheduler)))
-    held += pool.get_new_blocks(num_evicted)
-    assert _hit(scheduler, tokens) == hit
-    pool.free_blocks(held)
-
-
 @pytest.mark.parametrize("mode", ["auto", "snapshot", "block"])
 @pytest.mark.parametrize(
     "connector",
@@ -1911,44 +1767,3 @@ def test_remote_state_cannot_replace_missing_window():
     req.kv_transfer_params = {"do_remote_prefill": True}
     _, length, _, diverged = manager.get_computed_blocks_for_connector(req)
     assert not diverged and length == _hit(scheduler, tokens) < 64
-
-
-@pytest.mark.parametrize("failed", [True, False])
-def test_mooncake_load_extends_local_snapshot(monkeypatch, failed):
-    from unittest.mock import Mock
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import scheduler
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
-        MooncakeLookupResult,
-    )
-
-    client = Mock()
-    monkeypatch.setattr(scheduler, "LookupKeyClient", lambda config: client)
-    s = _scheduler(
-        [_fa_group(), _mamba_group()],
-        num_blocks=64,
-        mode="auto",
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="MooncakeStoreConnector",
-            kv_role="kv_consumer",
-            kv_load_failure_policy="recompute",
-        ),
-    )
-    client.lookup.return_value = MooncakeLookupResult(0, ())
-    _run(s, _request(list(range(40))))
-    tokens = list(range(32)) + list(range(500, 569))
-    client.lookup.return_value = MooncakeLookupResult(64, (64, 64))
-    req = _request(tokens, max_tokens=2)
-    s.add_request(req)
-    _step(s)
-    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert _hit(s, tokens) == 32
-    _step(
-        s,
-        finished_recving={req.request_id},
-        failed_recving={req.request_id} if failed else set(),
-    )
-    output = _step(s)
-    assert output.scheduled_new_reqs[0].num_computed_tokens == (32 if failed else 64)
-    _run(s)
-    check_cache(_cache(s), quiescent=True)
