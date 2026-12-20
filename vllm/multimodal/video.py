@@ -45,9 +45,9 @@ def _frame_nbytes(frames: DecodedFrames) -> int:
 def _repeat_single_frame(
     frames: DecodedFrames, metadata: dict[str, Any]
 ) -> DecodedFrames:
-    """Repeat a lone frame. GLM video processors reject a single frame; HF's
-    `sample_frames` avoids it by padding to an even count, but the OpenCV
-    decoder drops repeated indices. Longer odd-length videos are padded by the
+    """Repeat a lone frame. GLM video processors reject a single frame, which
+    HF's `sample_frames` avoids by returning it twice; vLLM's samplers and
+    decoders return it once. Longer odd-length videos are padded by the
     processor.
     """
     if len(frames) != 1:
