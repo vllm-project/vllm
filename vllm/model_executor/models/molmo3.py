@@ -65,6 +65,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.molmo3 import Molmo3AdapterConfig, Molmo3Config
 from vllm.transformers_utils.processors.molmo3 import Molmo3Processor, _sample_times
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -650,7 +651,17 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> Sequence[PromptUpdate]:
         cfg = self.info.get_hf_config()
-        emb_ids = [cfg.image_patch_id, cfg.image_low_res_id]
+        # Transformers lets each run of these tokens attend to itself bidirectionally.
+        emb_ids = [
+            cfg.image_patch_id,
+            cfg.image_col_id,
+            cfg.image_start_token_id,
+            cfg.low_res_image_start_token_id,
+            cfg.frame_start_token_id,
+            cfg.image_end_token_id,
+            cfg.frame_end_token_id,
+            cfg.image_low_res_id,
+        ]
         tok = self.info.get_tokenizer()
         vocab = tok.get_vocab()
 
@@ -822,6 +833,7 @@ class Molmo3ForConditionalGeneration(
                     g[:, :2].prod(1) + g[:, 2:].prod(1),
                     inp["pixel_values"],
                 )
+                item_tokens = [_build_image_tokens(x, self.config) for x in g.tolist()]
             elif key == "pixel_values_videos" and (pv := kwargs.get(key)) is not None:
                 inp = Molmo3VideoInputs(
                     pixel_values_videos=pv,
@@ -831,6 +843,13 @@ class Molmo3ForConditionalGeneration(
                     num_crops=kwargs.get("video_num_crops"),
                 )
                 n_pooled, pv_t = inp["num_pooled_patches"], inp["pixel_values_videos"]
+                # Timestamps between frames are text, not vision tokens.
+                item_tokens = [
+                    [self.config.frame_start_token_id]
+                    + [self.config.image_patch_id] * n
+                    + [self.config.frame_end_token_id]
+                    for n in n_pooled.tolist()
+                ]
             else:
                 continue
             n_patches = inp["num_crops"] * pv_t.shape[1]
@@ -838,8 +857,27 @@ class Molmo3ForConditionalGeneration(
             tp = inp["token_pooling"]
             tp = torch.where(tp >= 0, tp + offsets[:, None].to(tp.device), tp)
             feats = self.vision_backbone(pv_t, tp, inp["patch_pos_ids"])
-            embeds.extend(feats.split(n_pooled.tolist(), dim=0))
+            for item_feats, token_ids in zip(
+                feats.split(n_pooled.tolist(), dim=0), item_tokens
+            ):
+                embeds.append(self._embed_vision_tokens(token_ids, item_feats))
         return tuple(embeds) if embeds else None
+
+    def _embed_vision_tokens(
+        self, token_ids: list[int], features: torch.Tensor
+    ) -> torch.Tensor:
+        """Embed an item's vision tokens, replacing its patch tokens with features."""
+        feature_ids = (self.config.image_patch_id, self.config.image_low_res_id)
+        feature_pos = [i for i, t in enumerate(token_ids) if t in feature_ids]
+        device = features.device
+        embeds = self.language_model.embed_input_ids(
+            async_tensor_h2d(token_ids, device, torch.long)
+        )
+        return embeds.index_copy(
+            0,
+            async_tensor_h2d(feature_pos, device, torch.long),
+            features.to(embeds.dtype),
+        )
 
     def embed_input_ids(
         self,
