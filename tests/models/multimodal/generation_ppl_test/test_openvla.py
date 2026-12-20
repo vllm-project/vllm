@@ -15,6 +15,7 @@ MODEL_INFO = GenerateModelInfo(
     architecture="OpenVLAForActionPrediction",
     hf_ppl=334727104.0,
     image_token_id=32000,
+    image_placeholder="",
     max_model_len=2048,
 )
 CHAT_TEMPLATE = get_chat_template_fallback_path("openvla", MODEL_INFO.name).read_text()
