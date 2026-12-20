@@ -1363,9 +1363,7 @@ class Scheduler(SchedulerInterface):
                             # A token count alone cannot restore a hybrid prefix.
                             # Replay-only groups are not part of the cached prefix.
                             required = self.kv_cache_config.prefix_cacheable_group_ids
-                            if loaded_groups == required or all(
-                                gid in loaded_groups for gid in required
-                            ):
+                            if all(gid in loaded_groups for gid in required):
                                 num_external_computed_tokens = ext_tokens
 
                         if not num_external_computed_tokens:
