@@ -1464,6 +1464,44 @@ def test_hisparse_streaming_resume_under_pressure(tmp_path, resume_tokens):
     assert scheduler.schedule().num_scheduled_tokens["B"] == 1
 
 
+def test_hisparse_scheduler_defers_host_synced_device_blocks(tmp_path):
+    """Deferred free keeps host-synced GPU pages pinned until step drain."""
+    scheduler = _hot_transition_scheduler(tmp_path, max_num_batched_tokens=160)
+    scheduler.defer_block_free = True
+    manager = scheduler.kv_cache_manager
+    coordinator = get_hisparse_coordinator(manager)
+    gpu_pool = manager.block_pool
+    host_pool = coordinator.get_host_block_pool()
+    assert host_pool is not None
+    initial_gpu_free = gpu_pool.get_num_free_blocks()
+    initial_host_free = host_pool.get_num_free_blocks()
+
+    req_a = make_request("A", list(range(64)), HISPARSE_BLOCK_SIZE, sha256)
+    scheduler.add_request(req_a)
+    out0 = scheduler.schedule()
+    _finish_hisparse_step(scheduler, out0, {"A": [7]})
+    assert coordinator.request_states["A"].host_synced_pages
+
+    # Step 2 is in flight; aborting req_a leaves 17 GPU blocks free.
+    out1 = scheduler.schedule()
+    assert req_a.last_sched_seq > scheduler.processed_step_seq
+    gpu_free_running = gpu_pool.get_num_free_blocks()
+    scheduler.finish_requests("A", RequestStatus.FINISHED_ABORTED)
+    assert len(scheduler.deferred_frees) == 1
+    assert gpu_pool.get_num_free_blocks() == gpu_free_running
+
+    # req_b needs 24 GPU blocks (> 17 free, <= 29 if unpinned early).
+    req_b = make_request("B", list(range(1000, 1096)), HISPARSE_BLOCK_SIZE, sha256)
+    scheduler.add_request(req_b)
+    assert not scheduler.schedule().num_scheduled_tokens
+
+    _finish_hisparse_step(scheduler, out1, {"A": [8]})
+    assert not scheduler.deferred_frees
+    assert gpu_pool.get_num_free_blocks() == initial_gpu_free
+    assert host_pool.get_num_free_blocks() == initial_host_free
+    assert scheduler.schedule().num_scheduled_tokens == {"B": 96}
+
+
 def test_hisparse_async_admission_fits_beside_inflight_import(tmp_path):
     """The in-flight import's three prompt pages stay reserved, so the waiting
     request's four prompt pages fit in eight host blocks including the null
@@ -2284,6 +2322,40 @@ def test_hisparse_evicted_copy_is_not_revived():
         num_new_tokens=len(tokens) - num_computed,
         num_new_computed_tokens=num_computed,
         new_computed_blocks=computed,
+    )
+    assert _device_block_ids(manager, "resumed")[:3] == [0, 0, 0]
+
+
+def test_hisparse_deferred_free_drops_gpu_copy_index():
+    """Deferred free drops gpu_copies entries because free_blocks() does not
+    arm reuse watchers, so a later host hit cannot revive freed blocks."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert (
+        _allocate_scheduled(manager, original, num_new_tokens=len(tokens)) is not None
+    )
+    _publish_hisparse_pages(manager)
+    assert coordinator.gpu_copies
+
+    deferred = manager.pop_blocks_for_free(original)
+    assert not coordinator.gpu_copies
+    assert not coordinator._gpu_copy_by_block
+    manager.free_blocks(deferred)
+
+    resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    computed, num_computed, _ = manager.get_computed_blocks(resumed)
+    assert num_computed == 3 * HISPARSE_BLOCK_SIZE
+    assert (
+        _allocate_scheduled(
+            manager,
+            resumed,
+            num_new_tokens=len(tokens) - num_computed,
+            num_new_computed_tokens=num_computed,
+            new_computed_blocks=computed,
+        )
+        is not None
     )
     assert _device_block_ids(manager, "resumed")[:3] == [0, 0, 0]
 
