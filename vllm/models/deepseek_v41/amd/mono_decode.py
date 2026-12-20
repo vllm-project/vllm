@@ -230,7 +230,9 @@ def _max_rows() -> int:
     return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
 
 
-def _capture_plain_experts(experts, ffn_only: bool = False, share: bool = False) -> None:
+def _capture_plain_experts(
+    experts, ffn_only: bool = False, share: bool = False
+) -> None:
     """gfx942: vLLM converts the routed experts to its Triton kernels' format
     when the weights are loaded and frees the plain scales. Wrap that step so
     the gfx942 copies (`weights942.moe_copies`) are made from the
@@ -279,8 +281,16 @@ def _share_942_experts(layer) -> None:
         weight_mx_scale,
     )
 
+    # vllm#74922's TP8 MI300X fast build stores a folded w13 copy as a 5-tuple
+    # (w13, w13_s, w2, w2_s, bases); AITER would read it as plain, so refuse it
+    # before touching the layer's weights.
+    w13, w13_s, w2, w2_s, *bases = layer.mono942
+    if bases:
+        raise ValueError(
+            "monokernel_shared_experts cannot use the fold-encoded w13 of vllm#74922 "
+            "(TP8 MI300X fast build); disable monokernel_shared_experts"
+        )
     qm = layer.quant_method
-    w13, w13_s, w2, w2_s = layer.mono942
     weights = {
         "w13": (layer.w13_weight_triton, qm.w13_precision_config, w13, w13_s),
         "w2": (layer.w2_weight_triton, qm.w2_precision_config, w2, w2_s),
