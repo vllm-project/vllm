@@ -145,6 +145,28 @@ def test_modelopt_nvfp4_quantizes_parallel_lm_head(moe_activation):
     assert method.spec.activation is kNvfp4Dynamic
 
 
+@pytest.mark.parametrize(
+    "moe, unquantized",
+    [
+        (None, False),
+        ({}, False),
+        ({"activation": "nvfp4_per_token"}, False),
+        ({"activation": None}, True),
+    ],
+)
+def test_modelopt_nvfp4_moe_activation_null_requests_unquantized(moe, unquantized):
+    """`moe.activation: null` asks the ModelOpt NVFP4 MoE method for unquantized
+    activations (W4A16); an unset activation keeps the checkpoint's."""
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True,
+        kv_cache_quant_algo=None,
+        exclude_modules=[],
+        quantization_args=QuantizationConfigArgs(moe=moe),
+    )
+
+    assert config.moe_activation_unquantized is unquantized
+
+
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_modelopt_mxfp8_preserves_per_row_checkpoint_scales(monkeypatch):
@@ -204,6 +226,49 @@ def test_modelopt_mxfp8_routes_nvfp4_experts_to_compressed_tensors(monkeypatch):
 
     plain = ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})
     assert plain.moe_quant_algo is None
+
+
+_UNSET_ACT = object()
+
+
+@pytest.mark.parametrize(
+    "activation, expected",
+    [
+        (_UNSET_ACT, {"activation_key": kNvfp4DynamicToken}),
+        (None, {"use_a16": True}),
+        (kNvfp4DynamicToken, {"activation_key": kNvfp4DynamicToken}),
+        # any dynamic key goes to the NVFP4 oracle, which picks or rejects it
+        (kNvfp4Dynamic, {"activation_key": kNvfp4Dynamic}),
+        (kNvfp4Static, NotImplementedError),  # static scales: checkpoint only
+    ],
+)
+def test_modelopt_mxfp8_nvfp4_experts_activation_override(
+    monkeypatch, activation, expected
+):
+    """`--quantization-config.moe.activation` selects the NVFP4 experts'
+    activation scheme (`null`: unquantized activations)."""
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
+
+    ct_method = Mock()
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.quantization.compressed_tensors."
+        "compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4."
+        "CompressedTensorsW4A4Nvfp4MoEMethod",
+        ct_method,
+    )
+    config = ModelOptMxFp8Config.from_config(dict(_M31_QUANT_CONFIG))
+    layer = Mock(spec=RoutedExperts)
+    layer.moe_config = Mock()
+    layer.moe_config.qat_activation_key = kNvfp4DynamicToken
+    prefix = "model.layers.3.block_sparse_moe.experts"
+    spec = QuantSpec() if activation is _UNSET_ACT else QuantSpec(activation=activation)
+    with layer_target_spec_scope(spec):
+        if expected is NotImplementedError:
+            with pytest.raises(NotImplementedError):
+                config.get_quant_method(layer, prefix)
+            return
+        config.get_quant_method(layer, prefix)
+    ct_method.assert_called_once_with(layer.moe_config, layer_name=prefix, **expected)
 
 
 def test_per_token_nvfp4_moe_backends_match_the_experts_that_implement_it():
