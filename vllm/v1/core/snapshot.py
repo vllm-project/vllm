@@ -287,6 +287,16 @@ class SnapshotLayout:
         # Window-only layouts: snapshots composed at lookup (`_compose`).
         self.composable = self.hybrid and not self.pending_group_ids
 
+    def can_resume_with_remote_state(
+        self, position: int, group_hits: Sequence[int]
+    ) -> bool:
+        """Only a missing recurrent state can be supplied at this boundary."""
+        return all(
+            group_hits[gid] == position
+            or (group_hits[gid] < position and gid in self.pending_group_ids)
+            for gid in self.cacheable_group_ids
+        )
+
     def key(self, block_hashes: Sequence[BlockHash], position: int) -> BlockHash:
         return block_hashes[position // self.hash_block_size - 1]
 

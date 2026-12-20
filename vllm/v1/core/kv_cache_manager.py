@@ -599,17 +599,10 @@ class KVCacheManager:
         num_local = per_group_hits[fa_group_id]
         if local is not None:
             hit, num_tokens, _ = local
-            # Transfers replace the recurrent state. Every other cacheable
-            # group must already cover the proposed attention prefix.
             assert self.snapshot_cache is not None
             layout = self.snapshot_cache.layout
-            if num_local <= num_tokens or any(
-                per_group_hits[gid] > num_local
-                or (
-                    per_group_hits[gid] < num_local
-                    and gid not in layout.pending_group_ids
-                )
-                for gid in layout.cacheable_group_ids
+            if num_local <= num_tokens or not layout.can_resume_with_remote_state(
+                num_local, per_group_hits
             ):
                 return *local, False
             parent = hit.snapshot if isinstance(hit, SnapshotHit) else None

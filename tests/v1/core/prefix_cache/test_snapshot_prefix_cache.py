@@ -976,6 +976,25 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
 # Duplicates and repair.
 
 
+def test_partial_checkpoint_can_be_rebuilt_without_losing_its_child():
+    scheduler = _scheduler(_kimi_groups(), num_blocks=64, dcp=4)
+    pool = scheduler.kv_cache_manager.block_pool
+    prompt = list(range(41))
+    continuation = prompt + [7] * 29 + [1]
+    _run(scheduler, _request(prompt, max_tokens=30))
+    parent, child = sorted(_cache(scheduler).nodes.values(), key=lambda n: n.position)
+    (tail,) = parent.blocks[3]  # Only the MLA group has a partial block.
+    held = _pop_uncached(scheduler) + pool.get_new_blocks(1)
+    assert child.blocks[3] == [tail]
+    assert tail.cache_ref_cnt == 1
+    assert _hit(scheduler, prompt) == 0
+    assert _hit(scheduler, continuation) == 64
+    pool.free_blocks(held)
+    _run(scheduler, _request(prompt))
+    assert _hit(scheduler, prompt) == 32
+    assert _hit(scheduler, continuation) == 64
+
+
 def test_duplicate_copies_and_repair():
     """A same-step duplicate keeps its own copies; when the pool pops one, the
     node takes the other. KV events pair up per copy."""
@@ -1313,6 +1332,30 @@ def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None
     _step(scheduler)
     assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
     connector.config = pd_utils.MockKVConfig()
+
+
+@pytest.mark.parametrize(
+    ("policy", "failed", "resume"),
+    [("recompute", False, 64), ("recompute", True, 32), ("fail", True, None)],
+)
+def test_async_load_preserves_local_snapshot(
+    policy: str, failed: bool, resume: int | None
+):
+    scheduler = _load_scheduler(True, "snapshot", policy)
+    prompt = list(range(40))
+    _run(scheduler, _request(prompt))
+    tokens = prompt[:32] + list(range(500, 569))
+    request = _request(tokens, max_tokens=2)
+    _start_load(scheduler, request, 32)
+    assert _hit(scheduler, tokens) == 32  # The extension is not yet readable.
+    ids = {request.request_id}
+    _step(scheduler, finished_recving=ids, failed_recving=ids if failed else set())
+    if resume is None:
+        assert request.status == RequestStatus.FINISHED_ERROR
+    else:
+        assert _step(scheduler).scheduled_new_reqs[0].num_computed_tokens == resume
+    _run(scheduler)
+    assert _hit(scheduler, prompt) == 32
 
 
 @pytest.mark.parametrize("abort", [False, True])
