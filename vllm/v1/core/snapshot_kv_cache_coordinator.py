@@ -257,7 +257,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         cache = self.snapshot_cache
         tables = self.get_blocks(request.request_id)
         hit_length = cache.local_hit_length(request.request_id)
-        self._rollback_uncomputed_blocks(request, tables, hit_length)
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
         # Hash lookahead can leave a computed tail without a prefix key.
@@ -289,22 +288,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             request.request_id, end_turn=end_turn, hit=hit, junction=junction
         )
         self.block_pool.release_cache_held(released)
-
-    def _rollback_uncomputed_blocks(
-        self, request: Request, tables: Sequence[list[KVCacheBlock]], hit_length: int
-    ) -> None:
-        # Blocks hashed for a step that never ran hold no KV. A failed async
-        # load frees the request at 0 computed tokens; its hit stays. Earlier
-        # full blocks cannot extend past the computed prefix.
-        start = max(hit_length, request.num_computed_tokens)
-        for gid in self.layout.cacheable_group_ids:
-            for block in tables[gid][start // self.group_block_sizes[gid] :]:
-                if (
-                    block.block_hash is not None
-                    and block.block_hash_num_tokens is not None
-                    and block.block_hash_num_tokens > request.num_computed_tokens
-                ):
-                    self.block_pool.evict_blocks((block.block_id,))
 
     def _discard_unused_hashes(self, tables: Sequence[list[KVCacheBlock]]) -> None:
         cache = self.snapshot_cache
