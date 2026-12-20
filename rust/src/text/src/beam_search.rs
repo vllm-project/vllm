@@ -21,6 +21,7 @@ use futures::future::{self, Either, try_join_all};
 use futures::stream;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 use uuid::Uuid;
 use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
@@ -379,8 +380,9 @@ pub fn validate_beam_search_request(
         max_tokens: _,
         logprobs: _,
         ignore_eos: _,
-        // Like Python, the per-step requests never apply the watermark.
-        watermarking: _,
+        // Beam search cannot apply the watermark yet (the per-step requests
+        // force it off): warn rather than silently drop it.
+        watermarking,
         // Only affects streaming, which beam search does not do.
         stream_interval: _,
         // Forwarded to every per-step request.
@@ -475,10 +477,18 @@ pub fn validate_beam_search_request(
             (decode_options.stop_strings.as_ref()).is_some_and(|stops| !stops.is_empty()),
         ),
     ];
-    match unsupported.into_iter().find(|(_, set)| *set) {
-        Some((param, _)) => Err(Error::UnsupportedWithBeamSearch { param }),
-        None => Ok(()),
+    if let Some((param, _)) = unsupported.into_iter().find(|(_, set)| *set) {
+        return Err(Error::UnsupportedWithBeamSearch { param });
     }
+    if matches!(watermarking, Some(true)) {
+        // The per-step requests force the watermark off, so the search would
+        // silently run without it. Point at the limitation instead.
+        warn!(
+            "beam search does not yet support watermarking on this frontend; \
+             this request runs without the watermark"
+        );
+    }
+    Ok(())
 }
 
 /// Sampling parameters of every per-step request. The neutral values are
@@ -748,6 +758,9 @@ impl TextLlm {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex as StdMutex};
+
     use expect_test::expect;
 
     use super::*;
@@ -1100,5 +1113,59 @@ mod tests {
             validate_beam_search_request(&request.sampling_params, &request.decode_options),
             Err(Error::UnsupportedWithBeamSearch { param: "stop" })
         ));
+    }
+
+    /// Captures formatted log output in memory.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
+
+    impl io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The warning text logged for a watermarked beam search.
+    fn logged_watermark_warning(request: &TextRequest) -> String {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let buffer = buffer.clone();
+                move || buffer.clone()
+            })
+            .with_ansi(false)
+            .without_time()
+            .with_target(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            validate_beam_search_request(&request.sampling_params, &request.decode_options)
+                .expect("neutral values are accepted");
+        });
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn watermarked_beam_search_warns_about_the_missing_support() {
+        let mut request = TextRequest::for_test();
+        request.sampling_params.watermarking = Some(true);
+        let logs = logged_watermark_warning(&request);
+        assert!(
+            logs.contains("beam search does not yet support watermarking"),
+            "{logs}"
+        );
+
+        // No watermark requested (None or false): no warning.
+        let mut request = TextRequest::for_test();
+        request.sampling_params.watermarking = None;
+        assert_eq!(logged_watermark_warning(&request), "");
+
+        let mut request = TextRequest::for_test();
+        request.sampling_params.watermarking = Some(false);
+        assert_eq!(logged_watermark_warning(&request), "");
     }
 }

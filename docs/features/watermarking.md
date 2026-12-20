@@ -134,7 +134,8 @@ generation.
   prompt plus the beam-so-far as its prompt; the watermark sampler marks the
   beam-so-far as generated history, so contexts slide over it exactly as in
   ordinary inference and the winning beam detects with the standard detector
-  on its generated tokens.
+  on its generated tokens. This support covers the Python frontend; the Rust
+  frontend does not yet apply the watermark to beam search (see Limitations).
 - Trace replay replaces the sampled token and therefore cannot apply a
   watermark. The first watermarked trace replay request emits a server-side
   warning and runs without watermarking.
@@ -404,3 +405,7 @@ watermarked output or to modify watermarked text so it is no longer detected.
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
 - Global custom logits processors are not supported.
+- The Rust frontend does not yet apply the watermark to beam search: its
+  per-step requests force the watermark off, so a watermarked beam request
+  emits a server-side warning and runs without the watermark. The Python
+  frontend supports watermarked beam search.
