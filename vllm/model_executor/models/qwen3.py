@@ -38,6 +38,7 @@ from vllm.model_executor.layers.attention.encoder_only_attention import (
     Attention,
     EncoderOnlyAttention,
 )
+from vllm.model_executor.layers.fusion.fused_attn_quant import maybe_fused_attn_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -223,7 +224,7 @@ class Qwen3Attention(nn.Module):
             k_by_head = self.k_norm(k.view(*k.shape[:-1], -1, self.head_dim))
             k = k_by_head.view(k.shape)
         q, k = self.rotary_emb(positions, q, k)
-        attn_output = self.attn(q, k, v)
+        attn_output = maybe_fused_attn_quant(self.attn, q, k, v, self.o_proj)
         output, _ = self.o_proj(attn_output)
         return output
 

@@ -13,6 +13,7 @@ from .common import (
     AttentionBackendCase,
     Matches,
     custom_ops_combos,
+    fp8_per_tensor_kernel_exposes_input_quant_key,
     is_blackwell,
     nvfp4_kernel_exposes_input_quant_key,
 )
@@ -152,6 +153,14 @@ def test_tp2_ar_rms_fp8_fusions(
             "attn_quant_fusion",
             "aiter_ar_rms_fusion",
         ]
+    if (
+        "llama-3" in model_name_lower
+        and fp8_per_tensor_kernel_exposes_input_quant_key()
+    ):
+        # LlamaAttention uses manual maybe_fused_attn_quant when o_proj exposes
+        # kFp8StaticTensorSym, so the boundary is fused before
+        # AttnQuantFusionPass runs.
+        matches = matches._replace(attn_quant_fusion=0)
 
     run_e2e_fusion_test(
         model_name,
@@ -190,13 +199,11 @@ def test_tp2_ar_rms_fp4_fusions(
     inductor_graph_partition: bool,
     run_e2e_fusion_test,
 ):
-    if nvfp4_kernel_exposes_input_quant_key():
-        pytest.skip(
-            "NVFP4 kernel exposes input_quant_key; manual fusion fires "
-            "instead of compiler pass-based fusion"
-        )
-
     matches = matches_fn(n_layers)
+    if "llama-3" in model_name.lower() and nvfp4_kernel_exposes_input_quant_key():
+        # LlamaAttention uses manual maybe_fused_attn_quant when o_proj exposes
+        # kNvfp4Dynamic, so the boundary is fused before AttnQuantFusionPass runs.
+        matches = matches._replace(attn_quant_fusion=0)
 
     # Reduce size of model and skip weight loading time
     model_kwargs["hf_overrides"] = hf_overrides(n_layers)

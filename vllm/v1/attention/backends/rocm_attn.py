@@ -239,8 +239,11 @@ class RocmAttentionBackend(AttentionBackend):
 
 
 class RocmAttentionImpl(AttentionImpl):
-    def fused_output_quant_supported(self, quant_key: QuantKey):
-        return quant_key == kFp8StaticTensorSym
+    def fused_output_quant_supported(self, quant_key: QuantKey) -> bool:
+        return (
+            self.attn_type not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER)
+            and quant_key == kFp8StaticTensorSym
+        )
 
     def __init__(
         self,

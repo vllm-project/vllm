@@ -559,6 +559,8 @@ class Attention(nn.Module, AttentionLayerBase):
         # definition specify the output tensor shape.
         output_shape: torch.Size | None = None,
         output_dtype: torch.dtype | None = None,
+        output_scale: torch.Tensor | None = None,
+        output_block_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The KV cache is stored inside this class and is accessed via
         `self.kv_cache`.
@@ -590,18 +592,24 @@ class Attention(nn.Module, AttentionLayerBase):
                     unquantized_query = query.view(-1, self.num_heads, self.head_size)
                 query, _ = self.query_quant(query, self._q_scale)
 
+        # Packed NVFP4 output stores 2 elements per uint8 byte along head dim.
+        output_head_size = (
+            self.head_size_v // 2
+            if output_dtype == torch.uint8 and output_block_scale is not None
+            else self.head_size_v
+        )
         if output_shape is None:
             # Handle both 2D [num_tokens, hidden] and
             # 3D [num_tokens, heads, head_dim] query
             num_tokens = query.shape[0]
-            output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
+            output_shape = torch.Size((num_tokens, self.num_heads * output_head_size))
         output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
         hidden_size = output_shape[-1]
         # Reshape the query, key, and value tensors.
         # NOTE(woosuk): We do this outside the custom op to minimize the
         # CPU overheads from the non-CUDA-graph regions.
         query = query.view(-1, self.num_heads, self.head_size)
-        output = output.view(-1, self.num_heads, self.head_size_v)
+        output = output.view(-1, self.num_heads, output_head_size)
         if key is not None:
             key = key.view(-1, self.num_kv_heads, self.head_size)
         if value is not None:
@@ -624,6 +632,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 value,
                 output,
                 self.layer_name,
+                output_scale=output_scale,
+                output_block_scale=output_block_scale,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
                 unquantized_query=unquantized_query,
             )
@@ -645,6 +655,8 @@ class Attention(nn.Module, AttentionLayerBase):
                 value,
                 output,
                 encoded,
+                output_scale=output_scale,
+                output_block_scale=output_block_scale,
                 kv_cache_dummy_dep=kv_cache_dummy_dep,
                 unquantized_query=unquantized_query,
             )
