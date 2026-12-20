@@ -3,7 +3,7 @@
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from itertools import islice
+from itertools import compress, islice
 from operator import attrgetter
 from typing import TYPE_CHECKING, Any
 
@@ -300,16 +300,13 @@ class BlockPool:
         stored: list[int] | None = [] if self.enable_kv_cache_events else None
         # Appended per block below: much cheaper than packing the group id each time.
         group_suffix = make_block_hash_with_group_id(BlockHash(b""), kv_cache_group_id)
-        for i, blk in enumerate(new_full_blocks):
-            # Some blocks may be null or masked out when enabling sparse attention
-            # like sliding window attention, or Mamba models with prefix caching.
-            # We skip null blocks here.
-            if blk.is_null or (block_mask is not None and not block_mask[i]):
+        entries = enumerate(new_full_blocks, num_cached_blocks)
+        for i, blk in entries if block_mask is None else compress(entries, block_mask):
+            if blk.is_null:
                 continue
-            block_hash = block_hashes[num_cached_blocks + i]
-            num_hash_tokens = (num_cached_blocks + i + 1) * block_size
+            block_hash = block_hashes[i]
+            num_hash_tokens = (i + 1) * block_size
 
-            # Update and added the full block to the cache.
             block_hash_with_group_id = BlockHashWithGroupId(block_hash + group_suffix)
             if blk.block_hash is not None:
                 # The only valid case where a "new full block" already has a
@@ -320,15 +317,13 @@ class BlockPool:
                 )
                 removed_hashes = self._remove_cached_block_hashes(blk, rekey=True)
                 self._emit_block_removed_events(removed_hashes)
-            self._insert_block_hash(
-                block_hash_with_group_id,
-                blk,
-                num_tokens=num_hash_tokens,
-            )
+            # Both a fresh block and a promoted tail now have no primary key.
+            blk.set_block_hash(block_hash_with_group_id, num_hash_tokens)
+            self.cached_block_hash_to_block.insert(block_hash_with_group_id, blk)
             if not materialized:
                 self._unmaterialized_block_ids.add(blk.block_id)
             if stored is not None:
-                stored.append(num_cached_blocks + i)
+                stored.append(i)
 
         if stored is None:
             return
@@ -844,6 +839,18 @@ class BlockPool:
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
+
+        # With one key and no observers, there is no key list to build.
+        if (
+            not block.cache_ref_cnt
+            and not self.enable_kv_cache_events
+            and not self.cached_block_hashes_by_block
+        ):
+            key = block.block_hash
+            if key is None:
+                return False
+            block.reset_hash()
+            return self.cached_block_hash_to_block.pop(key, block.block_id) is not None
 
         evicted_hashes = self._remove_cached_block_hashes(block, lost=lost)
         if not evicted_hashes:
