@@ -9,11 +9,12 @@ failure contract without a NIC.
 
 import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 import pytest
 
-from vllm.v1.kv_offload.cpu.engines.base import CopyBatch
+from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyShutdownError
 from vllm.v1.kv_offload.cpu.engines.nixl import (
     NixlAgent,
     NixlCopyEngine,
@@ -46,6 +47,8 @@ class FakeAgent:
         self.removed_agents: list[str] = []
         # Keep faulted peers' requests in PROC to exercise unresolved closes.
         self.ignore_faults = False
+        # Runs at the start of each `transfer` call, on the posting thread.
+        self.on_transfer: Callable[[dict], None] | None = None
 
     def register(self, array: np.ndarray) -> None:
         self.buffers.append((array.ctypes.data, array))
@@ -92,6 +95,8 @@ class FakeAgent:
         return handle
 
     def transfer(self, handle):
+        if self.on_transfer is not None:
+            self.on_transfer(handle)
         for (local_addr, local_size, _), (remote_addr, remote_size, _) in zip(
             handle["local"], handle["remote"]
         ):
@@ -632,7 +637,7 @@ def test_state_error_is_retried_then_abandoned() -> None:
     stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
-    with pytest.raises(RuntimeError, match="abandoned"):
+    with pytest.raises(CopyShutdownError, match="abandoned"):
         stream.synchronize()
     assert agent.removed_agents == ["peer"]
 
@@ -915,7 +920,7 @@ def test_close_keeps_descriptors_until_unresolved_handles_settle() -> None:
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
     _wait_until(lambda: len(agent.xfers) == 1)
 
-    with pytest.raises(RuntimeError, match="abandoned"):
+    with pytest.raises(CopyShutdownError, match="abandoned"):
         stream.synchronize()
     with pytest.raises(CopyShutdownError, match="unresolved"):
         engine.close()
@@ -961,6 +966,84 @@ def test_multi_peer_stall_does_not_block_a_healthy_peer() -> None:
     assert second.done()
     assert agent.removed_agents == ["a"]
     assert [x["agent"] for x in agent.xfers] == ["a", "b"]
+
+
+def test_stall_faults_only_the_unresponsive_peer_of_a_job() -> None:
+    agent = FakeAgent()
+    agent.blocked_peers = {"a"}
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+        timeout_s=0.05,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data, device.ctypes.data + 8],
+            [PEER_A_BASE, PEER_B_BASE],
+            [8, 8],
+        ),
+        2,
+    )
+
+    # B reaches DONE before A's deadline; only A's peer is faulted.
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        stream.synchronize()
+
+    assert agent.removed_agents == ["a"]
+    assert agent.released == agent.xfers
+
+
+def test_stop_between_requests_fails_the_job() -> None:
+    agent = FakeAgent()
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+
+    def stop_after_the_first(_handle: dict) -> None:
+        agent.on_transfer = None
+        engine._poster.stop(CopyShutdownError("NIXL engine closed"))
+
+    agent.on_transfer = stop_after_the_first
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data, device.ctypes.data + 8],
+            [PEER_A_BASE, PEER_B_BASE],
+            [8, 8],
+        ),
+        2,
+    )
+
+    # The unposted request must not be reported as a completed transfer.
+    with pytest.raises(RuntimeError, match="NIXL engine closed"):
+        stream.synchronize()
+
+    assert [x["agent"] for x in agent.xfers] == ["a"]
+    assert agent.released == agent.xfers
 
 
 def test_make_compute_wait_does_not_raise_for_a_failed_job() -> None:

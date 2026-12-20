@@ -19,7 +19,14 @@ from vllm.v1.kv_offload.cpu.engines.nixl.types import ComputeFence
 
 TERMINAL_STATES = ("DONE", "ERR")
 
-_Handle = tuple[Any, float, str]
+
+class _Handle(NamedTuple):
+    """One posted NIXL request handle and the peer its request addressed."""
+
+    handle: Any
+    posted_at: float
+    state: str
+    peer: str | None
 
 
 class JobSnapshot(NamedTuple):
@@ -64,15 +71,15 @@ class _Job:
         with self.lock:
             self.posted = True
 
-    def add_handle(self, handle: Any) -> int:
+    def add_handle(self, handle: Any, peer: str | None) -> int:
         with self.lock:
-            self.handles.append((handle, time.monotonic(), "PROC"))
+            self.handles.append(_Handle(handle, time.monotonic(), "PROC", peer))
             return len(self.handles) - 1
 
     def set_handle_state(self, index: int, state: str) -> None:
         with self.lock:
-            handle, posted_at, _ = self.handles[index]
-            self.handles[index] = (handle, posted_at, state)
+            entry = self.handles[index]
+            self.handles[index] = entry._replace(state=state)
 
     def set_post_error(self, error: RuntimeError) -> None:
         with self.lock:

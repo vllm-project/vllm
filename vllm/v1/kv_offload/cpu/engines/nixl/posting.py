@@ -8,9 +8,10 @@ their handles and only then posts the next job. Completion is therefore owned
 here, not by the worker's step thread, so a stream can be synchronized without
 polling its predecessors and a queued job is never posted after it was aborted.
 
-A job that stalls past its deadline faults the peers it addressed, which drives
-their requests terminal; handles that still cannot be released are kept for a
-retryable `close()`.
+A job that stalls past its deadline faults the peers whose requests did not
+reach a terminal state; a job whose handles still cannot be settled is fatal,
+because its copies may still land. Handles that cannot be released yet are
+kept for a retryable `close()`.
 """
 
 from __future__ import annotations
@@ -110,7 +111,7 @@ class Poster:
                     self._complete_job(job)
             except BaseException as e:  # noqa: BLE001 - the thread must not die
                 logger.exception("NIXL posting thread failed")
-                self._abandon(job, RuntimeError(f"NIXL posting failed: {e}"))
+                self._abandon(job, f"NIXL posting failed: {e}")
                 self.stop(e)
 
     def _post_job(self, job: _Job) -> bool:
@@ -136,7 +137,12 @@ class Poster:
         job.mark_started()
         try:
             for request in job.requests:
-                if self._dead is not None or job.aborted():
+                if self._dead is not None:
+                    # A request left unposted makes the job incomplete; reporting
+                    # it as done would hand back blocks that were never copied.
+                    job.set_post_error(RuntimeError("NIXL engine closed"))
+                    break
+                if job.aborted():
                     break
                 outcome = self._post(request, job)
                 if outcome is None:
@@ -162,7 +168,7 @@ class Poster:
             job.set_post_error(RuntimeError(f"NIXL transfer setup failed: {e}"))
             return "ERR"
 
-        index = job.add_handle(handle)
+        index = job.add_handle(handle, request.remote.region.peer)
         try:
             with self._agent.lock:
                 state = self._agent.agent.transfer(handle)
@@ -197,7 +203,7 @@ class Poster:
             pending = False
             stalled = False
             now = time.monotonic()
-            for index, (handle, posted_at, state) in enumerate(handles):
+            for index, (handle, posted_at, state, _) in enumerate(handles):
                 if state in TERMINAL_STATES:
                     failed = failed or state == "ERR"
                     continue
@@ -236,12 +242,13 @@ class Poster:
             return None
 
     def _resolve_stalled(self, job: _Job) -> None:
-        """Fault the peers a stalled job addressed and settle its handles."""
-        peers = {
-            request.remote.region.peer
-            for request in job.requests
-            if request.remote.region.peer is not None
-        }
+        """Fault the peers whose requests stalled and settle the job's handles."""
+        with job.lock:
+            peers = {
+                entry.peer
+                for entry in job.handles
+                if entry.state not in TERMINAL_STATES and entry.peer is not None
+            }
         for peer in peers:
             try:
                 with self._agent.lock:
@@ -256,7 +263,7 @@ class Poster:
                 self._finish(job, RuntimeError("NIXL transfer failed"))
                 return
             if time.monotonic() > deadline:
-                self._abandon(job, RuntimeError("NIXL transfer abandoned"))
+                self._abandon(job, "NIXL transfer abandoned")
                 return
             time.sleep(_COMPLETION_POLL_S)
 
@@ -264,21 +271,26 @@ class Poster:
         with job.lock:
             handles = list(job.handles)
         all_terminal = True
-        for index, (handle, _, state) in enumerate(handles):
-            if state in TERMINAL_STATES:
+        for index, entry in enumerate(handles):
+            if entry.state in TERMINAL_STATES:
                 continue
-            current = self._check_state(handle)
+            current = self._check_state(entry.handle)
             if current in TERMINAL_STATES:
                 job.set_handle_state(index, current)
             else:
                 all_terminal = False
         return all_terminal
 
-    def _abandon(self, job: _Job, error: RuntimeError) -> None:
-        """Finalize a job whose handles may still be live; keep them."""
+    def _abandon(self, job: _Job, reason: str) -> None:
+        """Finalize a job whose handles may still be live; keep them.
+
+        The result is fatal rather than an ordinary failure: the mechanism gave
+        up while a copy may still land, so the caller must keep the memory of
+        everything the job touched until its handles are terminal.
+        """
         with self._cond:
             self._unresolved.append(job)
-        job.finalize("ERR", error)
+        job.fail(CopyShutdownError(reason))
 
     def _finish(self, job: _Job, error: RuntimeError | None) -> None:
         self._release(job)
@@ -286,7 +298,7 @@ class Poster:
 
     def _release(self, job: _Job) -> None:
         with job.lock:
-            handles = [handle for handle, _, _ in job.handles]
+            handles = [entry.handle for entry in job.handles]
         for handle in handles:
             self._release_handle(handle)
 
@@ -295,14 +307,15 @@ class Poster:
         with job.lock:
             handles = list(job.handles)
         kept = []
-        for handle, posted_at, state in handles:
+        for entry in handles:
+            state = entry.state
             if state not in TERMINAL_STATES:
-                current = self._check_state(handle)
+                current = self._check_state(entry.handle)
                 if current in TERMINAL_STATES:
                     state = current
-            if state in TERMINAL_STATES and self._release_handle(handle):
+            if state in TERMINAL_STATES and self._release_handle(entry.handle):
                 continue
-            kept.append((handle, posted_at, state))
+            kept.append(entry._replace(state=state))
         with job.lock:
             job.handles[:] = kept
         return not kept
