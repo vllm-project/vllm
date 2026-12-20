@@ -113,7 +113,8 @@ class CPUOffloadingManager(OffloadingManager):
         self.stores_skipped_in_current_batch: int = 0
         self.allocation_sizes_in_current_batch: list[int] = []
         # Unfinished requests' cache accesses, by req_id. Dropped when the
-        # request finishes or the cache is reset. A req_id is assumed unique
+        # request finishes. A reset keeps only counted_keys and whether the
+        # request has a request-scoped invalidate. A req_id is assumed unique
         # for the lifetime of its request.
         self._request_accesses: dict[str, _RequestCacheAccess] = {}
         # Recently finished req_ids, oldest first.
@@ -720,6 +721,8 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def reset_cache(self) -> None:
+        """Clear all cached chunks. Keep `counts`: it is admission history
+        keyed by content, which a reset does not invalidate."""
         assert not self._quarantined_chunk_ids, (
             "reset_cache with quarantined chunks: a failed write may still touch them"
         )
@@ -729,7 +732,14 @@ class CPUOffloadingManager(OffloadingManager):
         # flushes in-flight load job IDs to the workers before any new stores
         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
         self._policy.clear()
-        self._request_accesses.clear()
+        self._request_accesses = {
+            req_id: _RequestCacheAccess(
+                stored_chunks={} if state.stored_chunks is not None else None,
+                counted_keys=state.counted_keys,
+            )
+            for req_id, state in self._request_accesses.items()
+            if state.counted_keys or state.stored_chunks is not None
+        }
         self._finished_req_ids.clear()
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
