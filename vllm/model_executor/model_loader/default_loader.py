@@ -352,6 +352,7 @@ class DefaultModelLoader(BaseModelLoader):
                 weights_iterator = fastsafetensors_weights_iterator(
                     hf_weights_files,
                     self.load_config.use_tqdm_on_load,
+                    is_unused_weight=source.is_unused_weight,
                 )
             elif self.load_config.load_format == "instanttensor":
                 vllm_config = get_current_vllm_config_or_none()

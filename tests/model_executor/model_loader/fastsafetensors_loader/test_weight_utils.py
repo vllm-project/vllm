@@ -28,8 +28,9 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, tmp_path, early
     configured_timeout = timedelta(seconds=17)
 
     class FakeParallelLoader:
-        def __init__(self, pg, **kwargs):
+        def __init__(self, pg, tensor_filter, **kwargs):
             self.pg = pg
+            self.tensor_filter = tensor_filter
             loaders.append(self)
 
         def iterate_weights(self):
@@ -67,7 +68,9 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, tmp_path, early
 
     path = str(tmp_path / "model.safetensors")
     save_file({"weight": torch.tensor(0)}, path)
-    weights = fastsafetensors_weights_iterator([path], False)
+    weights = fastsafetensors_weights_iterator(
+        [path], False, is_unused_weight=lambda name: True
+    )
     if early_close:
         next(weights)
         weights.close()
@@ -75,7 +78,40 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, tmp_path, early
         list(weights)
 
     assert loaders[0].pg is loader_group
+    # Ranks broadcast what they read, so every rank must read every tensor.
+    assert loaders[0].tensor_filter is None
     assert events == ["create", "close", "destroy"]
+
+
+def test_fastsafetensors_skips_unused_weights_on_single_rank(monkeypatch, tmp_path):
+    filters = []
+
+    class FakeParallelLoader:
+        def __init__(self, tensor_filter, **kwargs):
+            filters.append(tensor_filter)
+
+        def iterate_weights(self):
+            yield "weight", torch.tensor(0)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        "fastsafetensors.parallel_loader.ParallelLoader", FakeParallelLoader
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(current_platform, "current_device", lambda: 0)
+
+    path = str(tmp_path / "model.safetensors")
+    save_file({"weight": torch.tensor(0)}, path)
+    list(
+        fastsafetensors_weights_iterator(
+            [path], False, is_unused_weight=lambda name: name.startswith("mtp.")
+        )
+    )
+
+    assert filters[0]("model.embed_tokens.weight")
+    assert not filters[0]("mtp.fc.weight")
 
 
 @pytest.mark.skipif(
