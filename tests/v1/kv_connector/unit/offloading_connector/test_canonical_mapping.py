@@ -17,15 +17,22 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     _verify_tiling,
     derive_canonical_mappings,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
+    KVCacheLayout,
     KVCacheSpec,
+    KVCacheTensor,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
+from vllm.v1.worker.utils import allocate_kv_cache
 
 NUM_BLOCKS = 3
 
@@ -177,7 +184,6 @@ def test_kernel_blocks_preserve_canonical_bytes(form, tp, total):
 @pytest.mark.parametrize("ratio", [2, 4])
 def test_padded_kernel_pages_preserve_payload(layout_name, tp, ratio):
     from tests.v1.attention.utils import dense_kv_cache_views
-    from vllm.v1.kv_cache_interface import KVCacheLayout
     from vllm.v1.kv_offload.base import CanonicalKVCacheRef
     from vllm.v1.kv_offload.cpu.worker import _build_copy_plan
 
@@ -689,29 +695,58 @@ def _kv_cache_config(groups):
     return config
 
 
-def test_split_hybrid_cache_keeps_opaque_bytes():
-    """Existing topology-specific files must retain their original encoding."""
-    spec = _full_spec()
-    kernel = _packed_hnd_cache(replace(spec, block_size=2))
-    cache = torch.zeros((2 * NUM_BLOCKS, *kernel.shape[1:]), dtype=kernel.dtype)
-    kv_cache_config = _kv_cache_config(
-        [
-            make_kv_cache_group(["attn"], spec),
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
+def test_register_split_kernel_pages(layout, hybrid):
+    """One token and one local head give both layouts identical strides."""
+    spec = _full_spec(num_kv_heads=1)
+    page = spec.page_size_bytes
+    groups = [make_kv_cache_group(["attn"], spec)]
+    if hybrid:
+        groups.append(
             make_kv_cache_group(
                 ["mamba"],
                 MambaSpec(
                     block_size=4,
-                    shapes=((spec.page_size_bytes,),),
+                    shapes=((page,),),
                     dtypes=(torch.int8,),
                 ),
-            ),
+            )
+        )
+    config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_groups=groups,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=page * NUM_BLOCKS,
+                layers=group.layer_names,
+                layer_stride=page * NUM_BLOCKS,
+                block_stride=page,
+            )
+            for group in groups
+        ],
+    )
+    caches = allocate_kv_cache(config, torch.device("cpu"), layout, [1])
+    vllm_config = _vllm_config(tp=2)
+    vllm_config.cache_config.get_resolved_kv_cache_layout.return_value = layout
+    offload = MagicMock()
+    offload.config.canonical_layout = True
+    offload.config.parallel.is_parallelism_agnostic = not hybrid
+    worker = OffloadingConnectorWorker(offload, vllm_config, config)
+    worker.register_kv_caches(caches)
+    refs = offload.get_worker.call_args.args[0].group_data_refs
+    mapping = refs[0][0].mapping
+    if hybrid:
+        assert mapping == refs[1][0].mapping == _opaque_fallback_mapping(page, 2, 0)
+    else:
+        assert mapping.parallelism_agnostic
+        row = page // spec.block_size
+        rows = [
+            (dst + i) // row
+            for _, dst, size in _triples(mapping.runs)
+            for i in range(0, size, row)
         ]
-    )
-    mappings = derive_canonical_mappings(
-        _vllm_config(), kv_cache_config, {"attn": cache}
-    )
-    assert mappings["attn"] == _opaque_fallback_mapping(spec.page_size_bytes, 1, 0)
-    assert mappings["mamba"] == mappings["attn"]
+        assert rows == ([0, 1, 2, 3] if layout == KVCacheLayout.LBHNC else [0, 2, 4, 6])
 
 
 def test_derive_mixed_model_with_dcp():

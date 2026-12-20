@@ -159,6 +159,7 @@ def _packed_kv_regions(
     head_shard: int,
     num_head_shards: int,
     cp_size: int,
+    prefer_hnd: bool,
 ) -> list[ByteRegion] | None:
     """K and V adjacent per (token, head), in NHD or HND stride order."""
     bs, heads = spec.block_size, spec.num_kv_heads
@@ -172,7 +173,11 @@ def _packed_kv_regions(
     head_bytes = head_elems * elem
     token_row_bytes = heads * head_bytes
 
-    if head_stride == head_elems and token_stride == heads * head_elems:  # NHD
+    if (
+        not prefer_hnd
+        and head_stride == head_elems
+        and token_stride == heads * head_elems
+    ):  # NHD
         return [
             ByteRegion(
                 local_offset=0,
@@ -204,6 +209,7 @@ def _split_kv_regions(
     head_shard: int,
     num_head_shards: int,
     cp_size: int,
+    prefer_hnd: bool,
 ) -> list[ByteRegion] | None:
     """K and V in separate page halves, in NHD or HND stride order."""
     bs, heads, head_size = spec.block_size, spec.num_kv_heads, spec.head_size
@@ -217,7 +223,11 @@ def _split_kv_regions(
     token_row_bytes = heads * head_bytes
     canonical_span = bs * cp_size  # canonical tokens per offloaded block
 
-    if token_stride == heads * head_size and head_stride == head_size:  # NHD
+    if (
+        not prefer_hnd
+        and token_stride == heads * head_size
+        and head_stride == head_size
+    ):  # NHD
         canonical_half_bytes = canonical_span * num_head_shards * token_row_bytes
         return [
             ByteRegion(
@@ -255,14 +265,22 @@ def _attention_byte_regions(
     head_shard: int,
     num_head_shards: int,
     cp_size: int,
+    layout: KVCacheLayout | None = None,
 ) -> list[ByteRegion] | None:
     """Byte regions of an attention page, given this rank's head shard.
     None when the physical layout is not recognized (fail closed)."""
     bs, heads, head_size = spec.block_size, spec.num_kv_heads, spec.head_size
+    # A one-token, one-head kernel page has identical NHD and HND strides.
+    # The manager page still needs the configured order across TP shards.
+    prefer_hnd = bs == heads == 1 and layout is not None and layout.is_block_contiguous
     if tuple(kv_cache.shape) == (num_blocks, heads, bs, 2 * head_size):
-        return _packed_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
+        return _packed_kv_regions(
+            kv_cache, spec, head_shard, num_head_shards, cp_size, prefer_hnd
+        )
     if tuple(kv_cache.shape) == (num_blocks, 2, bs, heads, head_size):
-        return _split_kv_regions(kv_cache, spec, head_shard, num_head_shards, cp_size)
+        return _split_kv_regions(
+            kv_cache, spec, head_shard, num_head_shards, cp_size, prefer_hnd
+        )
     return None
 
 
@@ -273,6 +291,7 @@ def _layer_mapping(
     ctx: _RankContext,
     *,
     allow_kernel_block_splitting: bool = True,
+    layout: KVCacheLayout | None = None,
 ) -> CanonicalPageMapping | None:
     """Certified mapping for one layer at one rank, or None (fail closed)."""
     if not isinstance(spec, AttentionSpec):
@@ -336,6 +355,7 @@ def _layer_mapping(
             head_shard,
             num_head_shards,
             ctx.cp_size * kernel_blocks,
+            layout,
         )
         if regions is None:
             return None
@@ -468,6 +488,11 @@ def derive_canonical_mappings(
 
     my_rank = parallel_config.rank
     num_blocks = kv_cache_config.num_blocks
+    layout = (
+        vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if allow_kernel_block_splitting
+        else None
+    )
 
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
@@ -480,6 +505,7 @@ def derive_canonical_mappings(
                     num_blocks,
                     ctx(rank),
                     allow_kernel_block_splitting=allow_kernel_block_splitting,
+                    layout=layout,
                 )
                 if mapping is None:
                     break
