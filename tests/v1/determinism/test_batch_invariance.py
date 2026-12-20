@@ -537,7 +537,8 @@ def test_gdn_mtp_batch_invariance(num_speculative_tokens, cache, monkeypatch):
 @skip_unsupported
 @pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN prefill chunks and state hits")
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["split", "hit"])
-def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
+@pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp3"])
+def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching, mtp):
     """A prompt split one token before its end, or resumed from a cache hit."""
     budget = 512
     llm = LLM_with_max_seqs(
@@ -546,6 +547,9 @@ def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
         gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
         max_model_len=8192,
         max_num_batched_tokens=budget,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3}
+        if mtp
+        else None,
         enable_prefix_caching=enable_prefix_caching,
     )
     sp = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True, logprobs=5)
@@ -1424,6 +1428,7 @@ def LLM_with_max_seqs(
     kernel_config: dict | None = None,
     max_num_batched_tokens: int | None = None,
     enable_prefix_caching: bool = False,
+    speculative_config: dict | None = None,
 ) -> LLM:
     """Helper to construct an LLM with a specific max_num_seqs (batch-size limit)
     using the high-level v1 LLM API, while constraining memory usage.
@@ -1442,6 +1447,7 @@ def LLM_with_max_seqs(
         tensor_parallel_size=int(os.getenv("VLLM_TP_SIZE", "1")),
         enable_prefix_caching=enable_prefix_caching,
         attention_config=attention_config,
+        speculative_config=speculative_config,
         # Enable for MOE models
         # enable_expert_parallel=True,
         **extra_kwargs,
