@@ -2885,20 +2885,14 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        num_table_slots = len(self.req_to_blocks.get(request_id, ()))
         blocks = super().pop_blocks_for_free(request_id)
         if not self.prefix_caching:
             return blocks
         # (token position of the block's state, block). A cached block records
         # its exact position in its hash; an unhashed table block holds the
-        # state at the end of its slot. The base class drops the leading null
-        # slots, so offset the slots back to absolute table positions.
-        num_trimmed = num_table_slots - len(blocks)
+        # state at the end of its slot.
         entries = [
-            (
-                block.block_hash_num_tokens or (num_trimmed + i + 1) * self.block_size,
-                block,
-            )
+            (block.block_hash_num_tokens or (i + 1) * self.block_size, block)
             for i, block in enumerate(blocks)
         ]
         if retained is not None:
@@ -2908,9 +2902,10 @@ class MambaManager(SingleTypeKVCacheManager):
             # inside a block.
             entries.append(retained)
         # Unlike attention blocks, Mamba states are self-contained: a later
-        # state is reusable without the earlier ones. Return them latest first,
-        # so that the caller's reverse-order free evicts earlier states first
-        # and keeps the latest one, which a next turn resumes from, the longest.
+        # state is reusable without the earlier ones. Return them latest first:
+        # the coordinator frees each group's list in reverse order, so earlier
+        # states are evicted first and the latest one, which a next turn
+        # resumes from, stays cached the longest.
         entries.sort(key=lambda entry: entry[0], reverse=True)
         return [block for _, block in entries]
 

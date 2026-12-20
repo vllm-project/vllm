@@ -8727,7 +8727,7 @@ def test_mamba_checkpoint_sharing_preserves_free_blocks(already_retained):
     reclaimed = pool.get_new_blocks(1)
     assert reclaimed == [cached]
     pool.free_blocks(reclaimed)
-    mamba.free(request.request_id)
+    pool.free_blocks(mamba.pop_blocks_for_free(request.request_id))
     _assert_ref_cnts_balanced(manager)
 
 
