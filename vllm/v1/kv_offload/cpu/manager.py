@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from time import monotonic
 
@@ -130,6 +130,11 @@ class CPUOffloadingManager(OffloadingManager):
         self.counts: OrderedDict[OffloadKey, int] | None = (
             OrderedDict() if store_threshold >= 2 else None
         )
+
+    @property
+    def num_chunks(self) -> int:
+        """Chunk slots in this tier."""
+        return self._num_chunks
 
     # --- chunk pool ---
 
@@ -348,6 +353,10 @@ class CPUOffloadingManager(OffloadingManager):
         if not chunk.is_ready:
             return LookupResult.HIT_PENDING
         return LookupResult.HIT
+
+    def key_snapshot(self) -> Callable[[], list[OffloadKey]]:
+        """See CachePolicy.key_order_snapshot. Includes keys being written."""
+        return self._policy.key_order_snapshot()
 
     @override
     def commit_hits(
