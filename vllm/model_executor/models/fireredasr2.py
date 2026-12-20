@@ -52,11 +52,12 @@ from .interfaces import (
     SupportsTranscription,
     _require_is_multimodal,
 )
-from .qwen2 import Qwen2ForCausalLM
+from .qwen3 import Qwen3ForCausalLM
 from .utils import (
     AutoWeightsLoader,
     WeightsMapper,
     _merge_multimodal_embeddings,
+    init_vllm_registered_model,
     maybe_prefix,
 )
 
@@ -66,13 +67,13 @@ logger = init_logger(__name__)
 class FireRedASR2AudioInputs(TensorSchema):
     """Dimensions:
     - b: Batch size
+    - t: Time frames (varies per audio)
     - nmb: Number of mel bins
-    - t: Time frames (M)
     """
 
     input_features: Annotated[
         list[torch.Tensor] | None,
-        TensorShape("b", "nmb", "t"),
+        TensorShape("b", "t", "nmb", dynamic_dims={"t"}),
     ]
     speech_lengths: Annotated[
         list[torch.Tensor] | None,
@@ -144,8 +145,10 @@ class FireRedASR2Model(nn.Module):
             vllm_config.model_config.hf_config.encoder_downsample_rate,
         )
 
-        self.decoder = Qwen2ForCausalLM(
-            vllm_config=vllm_config, prefix=maybe_prefix(prefix, "decoder")
+        self.decoder = init_vllm_registered_model(
+            vllm_config,
+            prefix=maybe_prefix(prefix, "decoder"),
+            architectures=["Qwen2ForCausalLM"],
         )
 
     def forward(
@@ -182,7 +185,7 @@ class FireRedASR2ProcessingInfo(BaseProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object) -> FireRedASR2FeatureExtractor:
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, FireRedASR2FeatureExtractor)
         return feature_extractor
 
@@ -407,7 +410,7 @@ class FireRedASR2ForConditionalGeneration(
 
         with self._mark_composite_model(
             vllm_config,
-            language_targets=Qwen2ForCausalLM,
+            language_targets=Qwen3ForCausalLM,
             tower_targets={"audio": (FireRedASR2Encoder, FireRedASR2Adapter)},
         ):
             self.model = FireRedASR2Model(
@@ -436,6 +439,9 @@ class FireRedASR2ForConditionalGeneration(
         audio_input = self._parse_and_validate_audio_input(**kwargs)
 
         speech = audio_input["input_features"]
+        if isinstance(speech, list):
+            # Audios of different lengths are not stacked by the batched field.
+            speech = nn.utils.rnn.pad_sequence(speech, batch_first=True)
         speech_lengths = audio_input["speech_lengths"].to(torch.int32)
         enc_output = self.model.get_encoder_outputs(
             speech=speech, speech_lengths=speech_lengths
