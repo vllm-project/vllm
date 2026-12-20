@@ -373,6 +373,8 @@ class AiterFlashAttentionPrefillMetadata:
     max_query_len: int
     max_seq_len: int
     query_start_loc: torch.Tensor
+    # Host copies of the rows' (query lengths, sequence lengths).
+    seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
 
 @dataclass(slots=True)
@@ -403,6 +405,8 @@ class AiterFlashAttentionChunkPrefillMetadata:
     max_seq_len: int
     query_start_loc: torch.Tensor
     chunk_context_metadata: AiterChunkContextMetadata
+    # Host copies of the rows' (query lengths, sequence lengths).
+    seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None
 
 
 @dataclass(slots=True)
@@ -935,13 +939,18 @@ class AiterFlashAttentionMetadataBuilder(
         if num_prefills > 0:
             assert seq_lens is not None
             query_lens_for_prefill = query_lens_cpu[num_decodes + num_extends :]
+            seq_lens_for_prefill = seq_lens[num_decodes + num_extends :]
             query_start_loc_device = common_attn_metadata.query_start_loc[
                 num_decodes + num_extends :
             ]
             prefill_metadata = AiterFlashAttentionPrefillMetadata(
                 max_query_len=query_lens_for_prefill.max().item(),
-                max_seq_len=seq_lens[num_decodes + num_extends :].max().item(),
+                max_seq_len=seq_lens_for_prefill.max().item(),
                 query_start_loc=query_start_loc_device - query_start_loc_device[0],
+                seq_lens_host=(
+                    tuple(query_lens_for_prefill.tolist()),
+                    tuple(seq_lens_for_prefill.tolist()),
+                ),
             )
 
         extend_metadata = None
@@ -1065,6 +1074,10 @@ class AiterFlashAttentionMetadataBuilder(
                 max_seq_len=seq_lens[num_extends_slice].max().item(),
                 query_start_loc=query_start_loc_device - query_start_loc_device[0],
                 chunk_context_metadata=chunk_context_metadata,
+                seq_lens_host=(
+                    tuple(query_lens_for_extend.tolist()),
+                    tuple(seq_lens_for_extend.tolist()),
+                ),
             )
 
         attn_metadata = AiterFlashAttentionMetadata(
@@ -1689,6 +1702,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     attn_metadata.prefill_metadata.max_query_len,
                     attn_metadata.prefill_metadata.max_seq_len,
                     output_actual_tokens[num_decode_tokens + num_extend_tokens :],
+                    seq_lens_host=attn_metadata.prefill_metadata.seq_lens_host,
                     new_prompts=True,
                 )
             ):
@@ -1738,6 +1752,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
                     attn_metadata.extend_metadata.max_query_len,
                     attn_metadata.extend_metadata.max_seq_len,
                     extend_outputs,
+                    seq_lens_host=attn_metadata.extend_metadata.seq_lens_host,
                 )
             ):
                 self.extend_forward(

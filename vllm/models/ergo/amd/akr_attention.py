@@ -90,6 +90,7 @@ class ErgoAttentionKernels:
         self.wo = ROUTES.on("attn_wo_skinny")
         self.verify = ROUTES.on("attn_swa_verify" if is_local else "attn_verify_fp8kv")
         self.prefill = not is_local and ROUTES.on("attn_prefill_fp8kv")
+        self.prefill_host_lens = False
         # Packed weights: the parameters themselves unless `dual`.
         self.wqkv_packed: torch.Tensor | None = None
         self.wo_packed: torch.Tensor | None = None
@@ -139,6 +140,10 @@ class ErgoAttentionKernels:
                 )
                 self.prefill = False
             else:
+                # host lengths let the kernel plan its launches per sequence
+                self.prefill_host_lens = (
+                    "seq_lens_host" in inspect.signature(fp8kv_prefill).parameters
+                )
                 fp8kv_prefill_warm_up(layer.wqkv.weight.device)
                 impl.akr_prefill = self.prefill_attention
 
@@ -357,10 +362,12 @@ class ErgoAttentionKernels:
         max_seqlen_q: int,
         max_seqlen_k: int,
         output,
+        seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
         new_prompts: bool = False,
     ) -> bool:
         """Causal attention of new tokens over the paged FP8 cache (prefix)
-        and their own BF16 K/V; False: not served. `new_prompts`: rows
+        and their own BF16 K/V; False: not served. `seq_lens_host`: host copies
+        of the rows' (query lengths, sequence lengths). `new_prompts`: rows
         without a cached prefix. With the OPUS prefill flag, these are served
         up to at least PREFILL_MAX_QUERY_LEN (a lower limit routes extends
         only)."""
@@ -390,6 +397,8 @@ class ErgoAttentionKernels:
         kw = dict(k_new=key, v_new=value)
         if not covered("fp8kv_prefill", fp8kv_prefill_blocker(*args, **kw)):
             return False
+        if seq_lens_host is not None and self.prefill_host_lens:
+            kw["seq_lens_host"] = seq_lens_host
         fp8kv_prefill(*args, **kw)
         return True
 
