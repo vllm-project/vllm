@@ -1644,3 +1644,16 @@ steps:
   - tests/evals/gsm8k/gsm8k_eval.py
   commands:
   - pytest -s -v evals/logprob_drift/test_logprob_drift.py --config-list-file=configs/models-small.txt
+
+- label: ":computer: (CPU) Logprob Drift Eval Unit Tests"
+  key: logprob-drift-eval-cpu
+  depends_on:
+  - image-build-cpu
+  timeout_in_minutes: 10
+  source_file_dependencies:
+  - tests/evals/logprob_drift/
+  - tests/evals/gsm8k/gsm8k_eval.py
+  device: cpu-small
+  commands:
+  # The GPU test skips without CUDA; the other tests use synthetic data.
+  - pytest -v -s evals/logprob_drift/test_logprob_drift.py
