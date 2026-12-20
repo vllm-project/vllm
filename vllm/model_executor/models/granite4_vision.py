@@ -701,7 +701,7 @@ class Granite4VisionForConditionalGeneration(
         """Run vision tower + all deepstack/spatial projectors on stacked tiles.
 
         Returns packed projected tile features of shape
-        ``(num_tiles, tokens_per_tile, lm_hidden_size * num_levels)``.
+        `(num_tiles, tokens_per_tile, lm_hidden_size * num_levels)`.
         """
         select_strategy = self._vision_feature_select_strategy
         all_hidden_states = self._get_vision_hidden_states(pixel_values)
@@ -733,8 +733,8 @@ class Granite4VisionForConditionalGeneration(
     ) -> list[torch.Tensor]:
         """Reshape, unpad, and pack image features.
 
-        Supports both single-level ``(num_tiles, tokens_per_tile, lm_hidden)``
-        and multi-level packed ``(num_tiles, tokens_per_tile, lm_hidden * L)``
+        Supports both single-level `(num_tiles, tokens_per_tile, lm_hidden)`
+        and multi-level packed `(num_tiles, tokens_per_tile, lm_hidden * L)`
         tensors. Matches HF Granite4VisionModel.pack_and_unpad_image_features
         exactly.
         """
@@ -1059,6 +1059,9 @@ class Granite4VisionForConditionalGeneration(
                 )
             },
         )
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
 
     def get_encoder_cudagraph_budget_range(
         self,

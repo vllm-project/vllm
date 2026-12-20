@@ -1631,7 +1631,9 @@ def test_granite4_vision_encoder_cudagraph(dist_init, tmp_path):
     )
     with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
         model = (
-            Granite4VisionForConditionalGeneration(vllm_config=vllm_cfg)
+            Granite4VisionForConditionalGeneration(  # ty: ignore[abstract-class-instantiation]
+                vllm_config=vllm_cfg
+            )
             .to(device)
             .eval()
         )
