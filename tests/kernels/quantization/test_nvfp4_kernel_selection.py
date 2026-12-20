@@ -12,6 +12,7 @@ from vllm.model_executor.kernels.linear import (
     FlashInferB12xNvFp4LinearKernel,
     FlashInferCuteDslNvFp4W4A16LinearKernel,
     FlashInferCutlassNvFp4LinearKernel,
+    HummingNvFp4LinearKernel,
     MarlinNvFp4LinearKernel,
     init_nvfp4_linear_kernel,
 )
@@ -46,8 +47,8 @@ def test_w4a16_kernel_does_not_precede_w4a4_kernels(w4a4_kernel):
         ),
         (
             DeviceCapability(12, 1),
+            HummingNvFp4LinearKernel,
             MarlinNvFp4LinearKernel,
-            FlashInferCuteDslNvFp4W4A16LinearKernel,
         ),
     ],
 )
@@ -76,6 +77,18 @@ def test_w4a16_auto_default_honors_disabled_kernels(
             "is_supported",
             classmethod(lambda cls, compute_capability=None: (True, None)),
         )
+    # Humming is the forced default on SM120/121; make it usable here so only
+    # VLLM_DISABLED_KERNELS can keep it from being picked.
+    monkeypatch.setattr(
+        HummingNvFp4LinearKernel,
+        "is_supported",
+        classmethod(lambda cls, compute_capability=None: (True, None)),
+    )
+    monkeypatch.setattr(
+        HummingNvFp4LinearKernel,
+        "can_implement",
+        classmethod(lambda cls, config: (True, None)),
+    )
 
     kernel = init_nvfp4_linear_kernel(use_a16=True)
 

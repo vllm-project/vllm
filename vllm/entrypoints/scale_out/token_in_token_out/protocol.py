@@ -43,7 +43,7 @@ from vllm.entrypoints.serve.engine.protocol import UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob
-from vllm.multimodal.s3_transport import S3MMReference
+from vllm.multimodal.tensor_transport import ObjectStorageMMReference
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import TokenizeParams
 from vllm.sampling_params import SamplingParams
@@ -54,7 +54,7 @@ logger = init_logger(__name__)
 ####### Tokens IN <> Tokens OUT #######
 
 OutputMode: TypeAlias = Literal["tokens", "text", "derender"]
-MMTensorReference: TypeAlias = S3MMReference
+MMTensorReference: TypeAlias = ObjectStorageMMReference
 
 
 class ParseContext(BaseModel):
@@ -130,14 +130,6 @@ class PlaceholderRangeInfo(BaseModel):
         return self
 
 
-def _has_serialized_mm_items(
-    payload: dict[str, list[str | None]] | None,
-) -> bool:
-    if not payload:
-        return False
-    return any(item is not None for items in payload.values() for item in items)
-
-
 class MultiModalFeatures(BaseModel):
     """Lightweight multimodal metadata produced by the render step.
 
@@ -175,11 +167,27 @@ class MultiModalFeatures(BaseModel):
     Each value is a list parallel to `mm_hashes[modality]`. A `str`
     entry is a base64-encoded `MultiModalKwargsItem` containing only
     placeholder-metadata and `keep_on_cpu` fields. `None` means that
-    the metadata is unavailable for that item. Prefill can use this
-    instead of `kwargs_data` only when `ec_transfer_params` is also
-    set, so embeddings arrive through the EC connector rather than from
-    `pixel_values`.
+    the metadata is unavailable for that item. When neither `kwargs_data`
+    nor `kwargs_refs` supplies tensors, the item needs EC transfer parameters
+    for prefill or remote prefill KV transfer parameters for decode.
     """
+
+    def metadata_only_indices(self) -> dict[str, set[int]]:
+        """Identify layout-only items without inline or referenced tensors."""
+        result: dict[str, set[int]] = {}
+        for modality, items in (self.mm_metadata or {}).items():
+            tensors = (self.kwargs_data or {}).get(modality, [None] * len(items))
+            references = (self.kwargs_refs or {}).get(modality, [None] * len(items))
+            indices = {
+                i
+                for i, (metadata, tensor, reference) in enumerate(
+                    zip(items, tensors, references, strict=True)
+                )
+                if metadata is not None and tensor is None and reference is None
+            }
+            if indices:
+                result[modality] = indices
+        return result
 
     @model_validator(mode="after")
     def _validate_parallel_fields(self) -> "MultiModalFeatures":
@@ -303,32 +311,66 @@ class GenerateRequest(BaseModel):
     placeholders. With `features`, these placeholders must follow the
     last `features` range, which is left as is."""
 
-    _metadata_only_requires_ec: ClassVar[bool] = True
+    mm_processor_kwargs: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Overrides used when processing raw content_parts."""
+
+    media_io_kwargs: dict[str, dict[str, Any]] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    """Per-modality media loading overrides for raw content_parts."""
+
+    _metadata_only_requires_transfer: ClassVar[bool] = True
 
     @model_validator(mode="after")
-    def _require_ec_for_metadata_only(self) -> "GenerateRequest":
+    def _require_transfer_for_metadata_only(self) -> "GenerateRequest":
         features = self.features
-        if features is None or not self._metadata_only_requires_ec:
+        if (
+            not self._metadata_only_requires_transfer
+            or features is None
+            or self.ec_transfer_params
+        ):
             return self
-        if not _has_serialized_mm_items(features.mm_metadata):
+        metadata_only = features.metadata_only_indices()
+        if not metadata_only:
             return self
-        if self.ec_transfer_params:
-            return self
-        kwargs_data = features.kwargs_data or {}
-        kwargs_refs = features.kwargs_refs or {}
-        for modality, metadata_items in (features.mm_metadata or {}).items():
-            n = len(metadata_items)
-            kwargs_items = kwargs_data.get(modality, [None] * n)
-            ref_items = kwargs_refs.get(modality, [None] * n)
-            if any(
-                metadata is not None and kwargs is None and ref is None
-                for metadata, kwargs, ref in zip(
-                    metadata_items, kwargs_items, ref_items, strict=True
-                )
-            ):
-                raise ValueError(
-                    "metadata-only multimodal items require ec_transfer_params"
-                )
+        kv_params = self.kv_transfer_params or {}
+        if kv_params.get("do_remote_prefill") is not True:
+            raise ValueError(
+                "metadata-only multimodal items require ec_transfer_params "
+                "or kv_transfer_params with do_remote_prefill=true"
+            )
+        sampling = self.sampling_params
+        if (
+            sampling.prompt_logprobs is not None
+            or sampling.prompt_logprob_token_ids is not None
+            or sampling.skip_reading_prefix_cache
+        ):
+            raise ValueError(
+                "Metadata-only remote prefill requires reading transferred KV. "
+                "Prompt scoring and skip_reading_prefix_cache require media "
+                "inputs or an EC consumer."
+            )
+        # Decode recomputes at least the last token. Connectors may report
+        # a shorter prefix when the prefiller stops at a state checkpoint.
+        covered_tokens = len(self.token_ids) - 1
+        remote_tokens = kv_params.get("remote_num_tokens")
+        if type(remote_tokens) is int and remote_tokens >= 0:
+            covered_tokens = min(covered_tokens, remote_tokens)
+        for modality, indices in metadata_only.items():
+            for index in indices:
+                span = features.mm_placeholders[modality][index]
+                start = max(0, covered_tokens - span.offset)
+                if start < span.length and (
+                    span.is_embed is None or any(span.is_embed[start:])
+                ):
+                    raise ValueError(
+                        "Metadata-only remote prefill cannot end on a media "
+                        "embedding token or leave other media embedding tokens "
+                        "outside transferred KV coverage. Decode needs media "
+                        "inputs or an EC consumer to recompute those tokens."
+                    )
         return self
 
     sampling_params: SamplingParams
@@ -353,6 +395,19 @@ class GenerateRequest(BaseModel):
             "In streaming mode, this metadata is included only in the first chunk."
         ),
     )
+
+    return_prompt_features: bool = Field(
+        default=False,
+        description=(
+            "For non-streaming raw multimodal requests, return the expanded "
+            "prompt token IDs and metadata-only features for an EC consumer."
+        ),
+    )
+
+    encode_media_fragment: Literal["image", "audio", "video"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """Modality of a marker-only fragment supplied by a fan-out coordinator."""
 
     output_mode: OutputMode = Field(
         default="tokens",
@@ -423,6 +478,7 @@ class GenerateRequest(BaseModel):
         PrivateAttr(default=None)
     )
     _response_mm_hashes: dict[str, list[str]] | None = PrivateAttr(default=None)
+    _response_prompt_features: MultiModalFeatures | None = PrivateAttr(default=None)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -517,12 +573,13 @@ class GenerateRequest(BaseModel):
 class RenderedGenerateRequest(GenerateRequest):
     """A `GenerateRequest` produced by `/render`.
 
-    `ec_transfer_params` come from the encode response, so a render with
-    `mm_payload="metadata"` cannot have them yet. `/inference/v1/generate`
+    Transfer parameters are supplied after rendering by the encode or prefill
+    response, so a render with `mm_payload="metadata"` cannot have them yet.
+    `/inference/v1/generate`
     still validates the request it receives as a `GenerateRequest`.
     """
 
-    _metadata_only_requires_ec: ClassVar[bool] = False
+    _metadata_only_requires_transfer: ClassVar[bool] = False
 
 
 class GenerateLogProb(BaseModel):
@@ -581,6 +638,7 @@ class GenerateChoiceBase(BaseModel):
     sampling_mask: list[list[int]] | None = None
     # Contiguous weight version spans over output-token indexes.
     weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
     @field_validator("token_ids")
     @classmethod
@@ -618,6 +676,7 @@ class GenerateStreamChoiceBase(BaseModel):
     sampling_mask: list[list[int]] | None = None
     # Set on the final chunk only; covers the whole output.
     weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
 
 class GenerateTokensStreamChoice(GenerateStreamChoiceBase):
@@ -708,6 +767,13 @@ class GenerateResponseBase(BaseModel):
     back with `mm_placeholders` as `features` to reuse the items without
     `kwargs_data`."""
     metrics: PerRequestMetrics | None = None
+    features: MultiModalFeatures | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    media_fragment: Literal[True] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    """The worker accepted independent markers; the caller assembles the layout."""
 
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,

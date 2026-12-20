@@ -67,6 +67,8 @@ int launch_prefix_tiles(const int8_t* query, const float* query_scale,
                         const int32_t* starts, const int32_t* lengths,
                         float* partials, float scale, int requests, int heads,
                         int tokens, int splits, int format, hipStream_t stream);
+#ifdef __HIPCC__
+// _Float16 is not a type in host C++ compiled by GCC (torch_bindings.cpp).
 int launch_dense_prefill(float* out, const _Float16* query,
                          const _Float16* keys, const _Float16* residual,
                          const float* errors, const _Float16* values,
@@ -74,6 +76,7 @@ int launch_dense_prefill(float* out, const _Float16* query,
                          int requests, int tokens, int kv_heads, int group,
                          int capacity, float scale, uint8_t* repair,
                          hipStream_t stream);
+#endif
 int launch_chunk_only(float* out, Activation query, Activation keys,
                       Activation values, void* packed_chunk, float* chunk_lse,
                       const int32_t* starts, int requests, int tokens,
