@@ -88,6 +88,11 @@ MoE), gpt-oss, Gemma 4, and MiniMax-M3. DeepSeek-V4 and Kimi-K3 are also
 supported on NVIDIA GPUs. Other targets are rejected at startup with
 `<architecture> does not support <method> with pipeline parallelism`.
 
+Qwen4Exp supports DFlash and DSpark on NVIDIA and AMD with Model Runner V2.
+Set the draft's `aux_hidden_state` to the checkpoint's training representation,
+`hc_mean` or `hc_mix`. For P/D disaggregation with a DFlash-family drafter,
+Prefill still computes the draft Context KV before handing it off to Decode.
+
 For example, to run gpt-oss with an EAGLE3 draft model across two pipeline
 stages:
 

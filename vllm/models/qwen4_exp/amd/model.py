@@ -29,7 +29,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
-    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MambaStateShapes,
@@ -83,6 +82,7 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from ..common.hc_aux import Qwen4ExpAuxHiddenStateMixin
 from ..common.hyperconnection import (
     is_hc_sequence_parallel_enabled,
     resolve_aux_hidden_state_source,
@@ -409,10 +409,8 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
-class Qwen4ExpModel(EagleModelMixin, nn.Module):
+class Qwen4ExpModel(Qwen4ExpAuxHiddenStateMixin, nn.Module):
     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
-    supports_aux_hidden_states_over_pp = False
-    _aux_hidden_state_source: str = "hc_mean"
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -479,6 +477,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
 
         spec_config = vllm_config.speculative_config
         self._aux_hidden_state_source = resolve_aux_hidden_state_source(spec_config)
+        self.supports_aux_hidden_states_over_pp = (
+            spec_config is not None and spec_config.method in ("dflash", "dspark")
+        )
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real
@@ -582,7 +583,11 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         full_num_tokens = positions.shape[-1]
         use_hc_mix = self._aux_hidden_state_source == "hc_mix"
         aux_hidden_states: list[torch.Tensor] = []
-        if not use_hc_mix and 0 in self.aux_hidden_state_layers:
+        if (
+            not use_hc_mix
+            and get_pp_group().is_first_rank
+            and 0 in self.aux_hidden_state_layers
+        ):
             aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
         block_output = None
         injection = None
@@ -642,13 +647,21 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 aux_hidden_states.append(self._reduce_hc_aux_hidden(hidden_states))
 
         if not get_pp_group().is_last_rank:
-            # PP transports one tensor, not the delayed HC tuple. Materialize
-            # with the HC module that produced the pending injection.
+            # Materialize the HC stream before sending it to the next stage.
             if last_layer is not None and block_output is not None:
                 hidden_states = last_layer.mlp_hyper_connection.combine(
                     hidden_states, block_output, injection
                 )
-            return IntermediateTensors({"hidden_states": hidden_states})
+            return IntermediateTensors(
+                {
+                    "hidden_states": hidden_states,
+                    **self._pack_hc_aux_for_pp(
+                        aux_hidden_states,
+                        full_num_tokens,
+                        self.use_hc_sequence_parallel,
+                    ),
+                }
+            )
 
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
