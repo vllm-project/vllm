@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import tempfile
+import threading
 import weakref
+from collections import deque
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 
 import pytest
+import regex as re
 import torch
 from packaging.version import Version
 
@@ -30,7 +35,7 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.forward_context import set_forward_context
+from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
     maybe_make_prepare_finalize,
@@ -93,9 +98,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 from vllm.utils.import_utils import has_nccl_ep
+from vllm.v1.worker.ubatching import (
+    dbo_maybe_run_recv_hook,
+    dbo_register_recv_hook,
+    dbo_yield,
+    make_ubatch_contexts,
+)
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 from .parallel_utils import ProcessGroupInfo, parallel_launch
@@ -1363,6 +1375,385 @@ def _run_weight_reload_handle_reuse(pgi: ProcessGroupInfo):
 def test_nccl_ep_reuses_handles_across_weight_reloads():
     """Repeated adapter rebuilds reuse shared handles per Group and microbatch."""
     parallel_launch(2, _run_weight_reload_handle_reuse)
+
+
+@triton.jit
+def _dbo_u1_pre_dispatch_marker(ptr):
+    tl.store(ptr, 1)
+
+
+@triton.jit
+def _dbo_u0_compute_marker(ptr):
+    tl.store(ptr, 2)
+
+
+@triton.jit
+def _dbo_u1_compute_marker(ptr):
+    tl.store(ptr, 3)
+
+
+@triton.jit
+def _dbo_u0_post_combine_marker(ptr):
+    tl.store(ptr, 4)
+
+
+def _parse_cudagraph_dot(
+    dot: str,
+) -> tuple[dict[str, str], dict[str, set[str]], dict[str, set[str]]]:
+    labels: dict[str, str] = {}
+    fwd: dict[str, set[str]] = {}
+    rev: dict[str, set[str]] = {}
+    for m in re.finditer(
+        r'^\s*"?([A-Za-z0-9_]+)"?\s*\[[^\n]*label="((?:[^"\\]|\\.)*)"',
+        dot,
+        re.MULTILINE,
+    ):
+        labels[m.group(1)] = m.group(2)
+    for m in re.finditer(
+        r'^\s*"?([A-Za-z0-9_]+)"?\s*->\s*"?([A-Za-z0-9_]+)"?',
+        dot,
+        re.MULTILINE,
+    ):
+        src, dst = m.group(1), m.group(2)
+        fwd.setdefault(src, set()).add(dst)
+        rev.setdefault(dst, set()).add(src)
+    return labels, fwd, rev
+
+
+def _reachable(adj: dict[str, set[str]], start: str) -> set[str]:
+    seen: set[str] = set()
+    queue = deque(adj.get(start, ()))
+    while queue:
+        node = queue.popleft()
+        if node not in seen:
+            seen.add(node)
+            queue.extend(adj.get(node, ()))
+    return seen
+
+
+def _run_dbo_stream_mode(
+    pgi: ProcessGroupInfo,
+    algorithm: Algorithm,
+    layout: Layout,
+):
+    num_experts = 8
+    num_local_experts = num_experts // pgi.world_size
+    first_local_expert = pgi.rank * num_local_experts
+    capacity = 16
+    hidden = 1024
+    parallel_config = ParallelConfig(
+        data_parallel_size=pgi.world_size,
+        data_parallel_size_local=pgi.world_size,
+        data_parallel_rank=pgi.rank,
+        enable_expert_parallel=True,
+        enable_dbo=True,
+        all2all_backend="nccl_ep",
+        nccl_ep_config={"algorithm": algorithm, "layout": layout},
+        distributed_executor_backend="mp",
+    )
+    vllm_config = VllmConfig(
+        parallel_config=parallel_config,
+        scheduler_config=SchedulerConfig(
+            max_model_len=capacity,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=capacity,
+            max_num_seqs=capacity,
+        ),
+    )
+    with set_current_vllm_config(vllm_config):
+        init_distributed_environment(world_size=1, rank=0, local_rank=pgi.local_rank)
+        initialize_model_parallel()
+        try:
+            moe_parallel_config = FusedMoEParallelConfig.make(
+                1, 1, pgi.world_size, 1, parallel_config
+            )
+
+            def make_adapter() -> NcclEPPrepareAndFinalize:
+                cfg = make_dummy_moe_config(
+                    num_experts=num_experts,
+                    num_local_experts=num_local_experts,
+                    hidden_dim=hidden,
+                    in_dtype=torch.bfloat16,
+                    experts_per_token=2,
+                    max_num_tokens=capacity,
+                )
+                cfg = replace(cfg, moe_parallel_config=moe_parallel_config)
+                adapter = maybe_make_prepare_finalize(
+                    cfg, FUSED_MOE_UNQUANTIZED_CONFIG, allow_new_interface=True
+                )
+                assert isinstance(adapter, NcclEPPrepareAndFinalize)
+                assert adapter.supports_async()
+                return adapter
+
+            adapters = (make_adapter(), make_adapter())
+            communicator = get_ep_group().device_communicator
+            assert communicator is not None and communicator.all2all_manager is not None
+            expected_sms = 0 if algorithm == "ll" else None
+            assert communicator.all2all_manager.max_sms_used() == expected_sms
+
+            expert_ids = (
+                torch.arange(num_experts, dtype=torch.int32, device=pgi.device)
+                - first_local_expert
+            )
+            expert_map = torch.where(
+                (expert_ids >= 0) & (expert_ids < num_local_experts), expert_ids, -1
+            )
+
+            def make_inputs(routes, offset: int):
+                ids = torch.tensor(routes, device=pgi.device, dtype=torch.int64)
+                ids = ids.reshape(-1, 2)
+                weights = torch.tensor([0.25, 0.75], device=pgi.device)
+                weights = weights.expand_as(ids).contiguous()
+                tokens = (torch.arange(ids.shape[0], device=pgi.device) + offset) % 4
+                tokens = tokens + 1 + 4 * pgi.rank
+                features = torch.arange(hidden, device=pgi.device)
+                acts = (tokens[:, None] + features % 2).to(torch.bfloat16)
+                return acts, weights, ids
+
+            def check(acts, weights, ids, output):
+                scale = ((ids + 1) * weights).sum(dim=1, keepdim=True)
+                expected = (acts * scale).to(acts.dtype)
+                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+            def make_forward_context(num_tokens: int):
+                counts = torch.zeros(pgi.world_size, dtype=torch.int32)
+                counts[pgi.rank] = num_tokens
+                torch.distributed.all_reduce(counts, group=get_dp_group().cpu_group)
+                with set_forward_context(
+                    None,
+                    vllm_config,
+                    num_tokens=num_tokens,
+                    num_tokens_across_dp=counts,
+                ):
+                    return get_forward_context()
+
+            routes_a = (
+                ((((0, 4), (1, 5)), ((7, 3),)), (((3, 6), (5, 2)), ((1, 4),))),
+                ((((2, 7),), ((6, 0), (4, 1))), (((4, 1),), ((0, 5), (7, 2)))),
+            )
+            routes_b = (
+                ((((7, 6), (2, 3)), ((4, 1),)), (((2, 0), (4, 7)), ((6, 5),))),
+                ((((5, 1),), ((3, 6), (2, 0))), (((1, 7),), ((5, 4), (3, 6)))),
+            )
+            ubatch_layers = []
+            for ub in range(2):
+                layers = []
+                for layer_idx in range(2):
+                    acts, weights, ids = make_inputs(
+                        routes_a[ub][layer_idx][pgi.rank], offset=ub * 2 + layer_idx
+                    )
+                    layers.append((acts, weights, ids, torch.empty_like(acts)))
+                ubatch_layers.append(layers)
+
+            forward_contexts = [
+                make_forward_context(ubatch_layers[ub][0][0].size(0)) for ub in range(2)
+            ]
+            marker = torch.zeros(1, dtype=torch.int32, device=pgi.device)
+            compute_stream = torch.cuda.Stream(device=pgi.device)
+            comm_stream = torch.cuda.Stream(device=pgi.device)
+            compute_stream.wait_stream(torch.cuda.current_stream(pgi.device))
+
+            def run_layer(
+                adapter: NcclEPPrepareAndFinalize,
+                acts: torch.Tensor,
+                weights: torch.Tensor,
+                ids: torch.Tensor,
+                output: torch.Tensor,
+                ub: int,
+                layer_idx: int,
+            ) -> None:
+                if layer_idx == 0 and ub == 1:
+                    _dbo_u1_pre_dispatch_marker[(1,)](marker)
+                dbo_maybe_run_recv_hook()
+                prepare_ret = adapter.prepare_async(
+                    acts,
+                    weights,
+                    ids,
+                    num_experts,
+                    expert_map,
+                    False,
+                    FUSED_MOE_UNQUANTIZED_CONFIG,
+                )
+                hook, receiver = (
+                    prepare_ret
+                    if isinstance(prepare_ret, tuple)
+                    else (None, prepare_ret)
+                )
+                if hook is not None:
+                    dbo_register_recv_hook(hook)
+                    dbo_yield()
+                recv, _, _, recv_ids, recv_weights = receiver()
+                if layer_idx == 0:
+                    if ub == 0:
+                        _dbo_u0_compute_marker[(1,)](marker)
+                    else:
+                        _dbo_u1_compute_marker[(1,)](marker)
+                assert recv_ids is not None and recv_weights is not None
+                expert_scale = (recv_ids + 1) * recv_weights
+                weighted = recv[:, None, :] * expert_scale[..., None]
+                expert_output = torch.where(recv_ids[..., None] >= 0, weighted, 0).sum(
+                    1
+                )
+                finalize_ret = adapter.finalize_async(
+                    output,
+                    expert_output.to(recv.dtype),
+                    weights,
+                    ids,
+                    False,
+                    TopKWeightAndReduceNoOP(),
+                )
+                hook, receiver = (
+                    finalize_ret
+                    if isinstance(finalize_ret, tuple)
+                    else (None, finalize_ret)
+                )
+                if hook is not None:
+                    dbo_register_recv_hook(hook)
+                    dbo_yield()
+                receiver()
+                if layer_idx == 0 and ub == 0:
+                    _dbo_u0_post_combine_marker[(1,)](marker)
+
+            def run_step(capture_graph: torch.cuda.CUDAGraph | None = None) -> bool:
+                ready_barrier = threading.Barrier(3)
+                ctxs = make_ubatch_contexts(
+                    num_micro_batches=2,
+                    compute_stream=compute_stream,
+                    comm_stream=comm_stream,
+                    forward_contexts=forward_contexts,
+                    ready_barrier=ready_barrier,
+                    schedule=parallel_config.dbo_schedule,
+                )
+                errors: list[BaseException] = []
+
+                def worker(ctx) -> None:
+                    try:
+                        torch.accelerator.set_device_index(pgi.device.index)
+                        with ctx:
+                            for layer_idx, adapter in enumerate(adapters):
+                                acts, weights, ids, out = ubatch_layers[ctx.id][
+                                    layer_idx
+                                ]
+                                run_layer(
+                                    adapter, acts, weights, ids, out, ctx.id, layer_idx
+                                )
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+                        ctx.cpu_signal_event.set()
+
+                threads = [threading.Thread(target=worker, args=(ctx,)) for ctx in ctxs]
+                for thread in threads:
+                    thread.start()
+                ready_barrier.wait()
+
+                comm_capturing = False
+                if capture_graph is not None:
+                    with torch.cuda.graph(capture_graph, stream=compute_stream):
+                        ctxs[0].cpu_wait_event.set()
+                        for thread in threads:
+                            thread.join()
+                        with torch.cuda.stream(comm_stream):
+                            comm_capturing = torch.cuda.is_current_stream_capturing()
+                else:
+                    ctxs[0].cpu_wait_event.set()
+                    for thread in threads:
+                        thread.join()
+
+                if errors:
+                    raise errors[0]
+                return comm_capturing
+
+            run_step()
+            torch.accelerator.synchronize(pgi.device)
+            for ub in range(2):
+                for acts, weights, ids, out in ubatch_layers[ub]:
+                    check(acts, weights, ids, out)
+                    out.zero_()
+
+            graph = torch.cuda.CUDAGraph()
+            graph.enable_debug_mode()
+            comm_capturing = run_step(capture_graph=graph)
+            assert comm_capturing is (algorithm == "ht")
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                dot_path = Path(tmpdir) / "dbo.dot"
+                graph.debug_dump(str(dot_path))
+                labels, fwd, rev = _parse_cudagraph_dot(dot_path.read_text())
+
+            def find_marker(name: str) -> str:
+                matches = [nid for nid, label in labels.items() if name in label]
+                assert len(matches) == 1, f"Expected 1 {name} node, found {matches}"
+                return matches[0]
+
+            u1_pre = find_marker("_dbo_u1_pre_dispatch_marker")
+            u0_comp = find_marker("_dbo_u0_compute_marker")
+            u1_comp = find_marker("_dbo_u1_compute_marker")
+            u0_post = find_marker("_dbo_u0_post_combine_marker")
+
+            concurrent_u1_dispatch = (
+                (_reachable(fwd, u1_pre) & _reachable(rev, u1_comp))
+                - _reachable(rev, u0_comp)
+                - {u0_comp}
+                - _reachable(fwd, u0_comp)
+            )
+            concurrent_u0_combine = (
+                (_reachable(fwd, u0_comp) & _reachable(rev, u0_post))
+                - _reachable(rev, u1_comp)
+                - {u1_comp}
+                - _reachable(fwd, u1_comp)
+            )
+            if algorithm == "ht":
+                assert concurrent_u1_dispatch, (
+                    "u0 compute must not wait for u1 HT dispatch on comm_stream"
+                )
+                assert concurrent_u0_combine, (
+                    "u1 compute must not wait for u0 HT combine on comm_stream"
+                )
+            else:
+                assert not concurrent_u1_dispatch
+                assert not concurrent_u0_combine
+
+            with torch.cuda.stream(compute_stream):
+                graph.replay()
+                for ub in range(2):
+                    for acts, weights, ids, out in ubatch_layers[ub]:
+                        check(acts, weights, ids, out)
+                for ub in range(2):
+                    for layer_idx, (_, _, ids, out) in enumerate(ubatch_layers[ub]):
+                        ids.copy_(
+                            torch.tensor(
+                                routes_b[ub][layer_idx][pgi.rank],
+                                dtype=ids.dtype,
+                                device=ids.device,
+                            )
+                        )
+                        out.zero_()
+                graph.replay()
+                for ub in range(2):
+                    for acts, weights, ids, out in ubatch_layers[ub]:
+                        check(acts, weights, ids, out)
+
+            torch.accelerator.synchronize(pgi.device)
+            graph.reset()
+        finally:
+            destroy_model_parallel()
+
+
+@multi_gpu_test(num_gpus=2)
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not has_nccl_ep(),
+    reason="Requires NCCL-EP on CUDA",
+)
+@pytest.mark.parametrize(
+    ("algorithm", "layout"),
+    [
+        pytest.param("ll", "rank_major", id="ll-single-stream"),
+        pytest.param("ht", "flat", id="ht-two-stream"),
+    ],
+)
+def test_nccl_ep_dbo_stream_modes(algorithm: Algorithm, layout: Layout):
+    """LL runs DBO on the compute stream; HT overlaps on comm_stream via events."""
+    parallel_launch(2, _run_dbo_stream_mode, algorithm, layout)
 
 
 @multi_gpu_test(num_gpus=2)

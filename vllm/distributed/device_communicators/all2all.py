@@ -1381,6 +1381,10 @@ class NcclEPAll2AllManager(All2AllManagerBase):
                 num_ubatches=kwargs.get("num_ubatches", 1),
             )
 
+    def max_sms_used(self) -> int | None:
+        with self._lock:
+            return self._group_cache.max_sms_used()
+
     def destroy(self) -> None:
         """Tear down the manager once and propagate any cleanup failure."""
         with self._lock:

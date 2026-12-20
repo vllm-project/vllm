@@ -518,7 +518,8 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
                 "CUDA Graph capture" if capturing else "eager",
             )
         overlap = asynchronous and dbo_enabled("dispatch-combine-overlap")
-        if overlap:
+        use_comm_stream = overlap and is_ht
+        if use_comm_stream:
             dbo_switch_to_comm_sync("dispatch-combine-overlap")
         stream = torch.cuda.current_stream(a1.device)
 
@@ -558,14 +559,21 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             capturing=capturing,
         )
         handle_state.invocation = _Invocation(recv_shape, weights, padding)
-        if overlap:
+        op_event = None
+        if stream != compute_stream:
+            op_event = torch.cuda.Event()
+            op_event.record(stream)
+        if use_comm_stream:
             dbo_switch_to_compute()
 
         def receive() -> mk.PrepareResultType:
             handle_state.handle.complete()
             consumer = torch.cuda.current_stream(a1.device)
             if stream != consumer:
-                consumer.wait_stream(stream)
+                if op_event is not None:
+                    consumer.wait_event(op_event)
+                else:
+                    consumer.wait_stream(stream)
 
             expert_scales = (
                 recv_scales[..., :num_scales].contiguous()
@@ -711,11 +719,14 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
 
         compute_stream = torch.cuda.current_stream(output.device)
         capturing = torch.cuda.is_current_stream_capturing()
+        is_ht = group.algorithm == "ht"
         overlap = asynchronous and dbo_enabled("dispatch-combine-overlap")
+        use_comm_stream = overlap and is_ht
         if overlap:
             # Complete the partner's staged receive before reusing the Group.
             dbo_maybe_run_recv_hook()
-            dbo_switch_to_comm_sync("dispatch-combine-overlap")
+            if use_comm_stream:
+                dbo_switch_to_comm_sync("dispatch-combine-overlap")
             stream = torch.cuda.current_stream(output.device)
         else:
             # The modular kernel runs shared experts before joining the combine.
@@ -734,17 +745,26 @@ class NcclEPPrepareAndFinalize(mk.FusedMoEPrepareAndFinalizeModular):
             expert_output,
             output,
             weights=combine_weights,
-            staged=overlap and group.algorithm == "ll",
+            staged=overlap and not is_ht,
             stream=stream,
         )
-        if overlap:
+        op_event = None
+        if stream != compute_stream:
+            op_event = torch.cuda.Event()
+            op_event.record(stream)
+        if use_comm_stream:
             dbo_switch_to_compute()
 
         def receive() -> None:
-            handle_state.handle.complete_combine(stream, capturing=capturing)
+            handle_state.handle.complete_combine(
+                stream, capturing=capturing, done_event=op_event
+            )
             consumer = torch.cuda.current_stream(output.device)
             if stream != consumer:
-                consumer.wait_stream(stream)
+                if op_event is not None:
+                    consumer.wait_event(op_event)
+                else:
+                    consumer.wait_stream(stream)
             if invocation.source_padding is not None:
                 output.masked_fill_(invocation.source_padding[:, None], 0)
             handle_state.invocation = None

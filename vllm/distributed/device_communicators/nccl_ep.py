@@ -210,12 +210,21 @@ class NcclEPHandle:
             self._pending_stream = None
             self._pending_descriptors = ()
 
-    def complete_combine(self, stream: torch.cuda.Stream, *, capturing: bool) -> None:
+    def complete_combine(
+        self,
+        stream: torch.cuda.Stream,
+        *,
+        capturing: bool,
+        done_event: torch.cuda.Event | None = None,
+    ) -> None:
         self.complete()
         if not capturing:
-            if self._done is None:
-                self._done = torch.cuda.Event()
-            self._done.record(stream)
+            if done_event is not None:
+                self._done = done_event
+            else:
+                if self._done is None:
+                    self._done = torch.cuda.Event()
+                self._done.record(stream)
             self._done_stream = stream
         self._in_flight = False
 
@@ -415,6 +424,14 @@ class NcclEPGroupCache:
             cleanup.pop_all()
 
         return NcclEPHandles(prefill=prefill_handles, decode=decode_handles)
+
+    def max_sms_used(self) -> int | None:
+        # LL runs DBO on the compute stream; HT overlaps on the comm stream.
+        if self._groups and all(
+            group.algorithm == "ll" for group in self._groups.values()
+        ):
+            return 0
+        return None
 
     def destroy(self) -> None:
         handles = tuple(self._handles.values())
