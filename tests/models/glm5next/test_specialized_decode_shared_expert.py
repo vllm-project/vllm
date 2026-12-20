@@ -27,6 +27,8 @@ def _quant(x, ue8m0):
     # IEEE division: dividing by a Python scalar multiplies by its reciprocal.
     scale = amax / torch.full_like(amax, 448.0)
     if ue8m0:
+        # Match _group_scale and the native packed CUDA kernel.
+        scale = scale.clamp_min(1e-10)
         scale = torch.exp2(torch.ceil(torch.log2(scale)))
     q = (blocks * (1 / scale[..., None])).clamp(-448, 448).to(FP8)
     return (q.float() * scale[..., None]).flatten(-2)
@@ -76,3 +78,35 @@ def test_shared_expert_matches_reference(tokens, ue8m0, tp):
     act = (F.silu(gate.clamp(max=LIMIT)) * up.clamp(-LIMIT, LIMIT)).bfloat16()
     ref = _quant(act, ue8m0) @ dequant(w2, e2).T
     torch.testing.assert_close(out.float(), ref, atol=5e-3 * ref.abs().max(), rtol=0)
+
+
+def test_shared_expert_ue8m0_scale_floor():
+    """Exercise the scale floor in both GEMVs with unit weights."""
+    from vllm.models.glm5next.nvidia.specialized_decode.shared_expert import (
+        SharedExpert,
+    )
+
+    inter = 512
+
+    def weight(n, k):
+        w = torch.zeros(n, k, device="cuda", dtype=torch.bfloat16)
+        e = torch.full((n // 128, k // 128), 127, device="cuda", dtype=torch.int32)
+        return w, _packed(e, n)
+
+    w13, s13 = weight(2 * inter, HIDDEN)
+    w2, s2 = weight(HIDDEN, inter)
+    w13[:2, 128] = 1  # gate in a separate quantization group
+    w13[inter, 0] = w13[inter + 1, 1] = 1
+    w2[0, 0] = w2[1, 1] = 1
+    shared = SharedExpert(w13.to(FP8), s13, w2.to(FP8), s2, LIMIT, True)
+
+    # Minimum scale 2^-33 times E4M3's smallest value 2^-9 gives 2^-42.
+    # SiLU(2.5) is about 2.31, so the second quantization rounds to two units.
+    x = torch.zeros(1, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    x[0, 0], x[0, 1], x[0, 128] = 2.0**-44, 2.0**-42, 2.5
+    out = shared(x).float()
+    q = _quant(x, True)
+    act = (F.silu(q[:, 128:129]) * q[:, :128]).bfloat16()
+    ref = _quant(act, True)
+    torch.testing.assert_close(out[:, :128], ref, atol=0, rtol=0)
+    assert out[0, 0] == 0 and out[0, 1] == 2.0**-41
