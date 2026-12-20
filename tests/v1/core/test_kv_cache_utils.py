@@ -6,6 +6,7 @@ import json
 import mmap
 from collections.abc import Callable
 from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args, get_type_hints
@@ -105,6 +106,7 @@ from vllm.v1.kv_cache_interface import (
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
+    MultiComponentSpec,
     SparseCacheRole,
     prefix_lookup_groups,
 )
@@ -2502,6 +2504,41 @@ def test_unpadded_page_size_includes_per_token_head_scales():
     scales = 2 * spec.block_size * spec.num_kv_heads * 4
     assert spec.unpadded_page_size_bytes == dense.unpadded_page_size_bytes + scales
     assert spec.page_size_bytes == spec.unpadded_page_size_bytes
+
+
+@pytest.mark.parametrize("tokens_per_state", [1, Fraction(1, 2)])
+def test_split_components_across_layer_views(tokens_per_state):
+    """Identical specs can see different layer offsets, strides and page counts."""
+    part = AttentionSpec(
+        block_size=8,
+        num_kv_heads=2,
+        head_size=2,
+        dtype=torch.uint8,
+        tokens_per_state=tokens_per_state,
+    )
+    spec = MultiComponentSpec(
+        block_size=8,
+        tokens_per_state=tokens_per_state,
+        component_specs=(("k", part), ("v", part)),
+    )
+    # Change the block stride, physical order and page state count one at a time.
+    for n, capacity, nhd in [(8, 8, False), (8, 9, False), (8, 9, True), (4, 9, True)]:
+        size = n * 2 * 4  # two heads, four bytes per head in each component
+        storage = torch.zeros(3, 2, capacity * 2 * 8, dtype=torch.uint8)
+        for layer, count in enumerate((3, 2)):
+            raw = storage[:count, layer, : 2 * size]
+            shape = (n, 2) if nhd else (2, n)
+            page = raw.view(count, *shape, 8)
+            views = spec.split(page.transpose(1, 2) if nhd else page)
+            for i, name in enumerate(("k", "v")):
+                view = views[name]
+                assert view.shape == (count, 2, n, 4)
+                assert view.stride(0) == raw.stride(0)
+                assert view.stride()[1:3] == ((4, 8) if nhd else (n * 4, 4))
+                view.fill_(i + 1)
+                assert (raw[:, i * size : (i + 1) * size] == i + 1).all()
+        assert not storage[:, :, 2 * size :].any()
+        assert not storage[2, 1].any()
 
 
 def test_page_size_padded_wins():
