@@ -2459,6 +2459,12 @@ def _make_nemotron_parse_host(
             self.config = config
             self.vision_config = config.encoder
 
+        def get_max_frames_per_video(self) -> int:
+            raise AssertionError("Nemotron-Parse only supports images")
+
+        def get_mm_lora_token_counts(self, **kwargs: object) -> tuple[int, int | None]:
+            raise AssertionError("Encoder CUDA graph tests do not use MM LoRA")
+
     # Small fixed canvas (64x64, patch_size=16 -> (64/16)*(64/64)+1 = 5 tokens/img).
     # RadioWithNeck uses fixed 1280/3840->1024 neck projections (vit_huge + 3 teachers);
     # keep 2 transformer layers for fast unit tests.
