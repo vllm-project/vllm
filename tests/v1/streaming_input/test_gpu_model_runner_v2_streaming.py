@@ -3,6 +3,8 @@
 
 """Unit tests for MRv2 GPUModelRunner.add_requests streaming input support."""
 
+from array import array
+
 import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
@@ -51,7 +53,7 @@ def test_e2e_streaming_request_update_basic_flow(
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([0],),
+        packed_block_ids=(array("i", [0]),),
         num_computed_tokens=3,
         lora_request=None,
     )
@@ -69,7 +71,7 @@ def test_e2e_streaming_request_update_basic_flow(
         mm_features=[],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([0, 1],),
+        packed_block_ids=(array("i", [0, 1]),),
         num_computed_tokens=4,  # 3 original prompt + 1 intermediate output
         lora_request=None,
     )
@@ -128,7 +130,7 @@ def test_e2e_streaming_with_multimodal_features(
         mm_features=[mm_feature_1],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([0],),
+        packed_block_ids=(array("i", [0]),),
         num_computed_tokens=14,
         lora_request=None,
     )
@@ -153,7 +155,7 @@ def test_e2e_streaming_with_multimodal_features(
         mm_features=[mm_feature_1, mm_feature_2],
         sampling_params=None,
         pooling_params=None,
-        block_ids=([0, 1],),
+        packed_block_ids=(array("i", [0, 1]),),
         num_computed_tokens=14,
         lora_request=None,
     )
