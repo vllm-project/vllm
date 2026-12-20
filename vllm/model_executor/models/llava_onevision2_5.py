@@ -36,6 +36,7 @@ from transformers.dynamic_module_utils import (
 from vllm.config import ModelConfig
 from vllm.config.multimodal import VideoDummyOptions
 from vllm.exceptions import VLLMValidationError
+from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
@@ -89,10 +90,13 @@ from vllm.transformers_utils.repo_utils import (
     get_non_weight_snapshot_path,
 )
 
+logger = init_logger(__name__)
+
 _IMAGE = "<|vision_start|><|image_pad|><|vision_end|>"
 _VIDEO = "<|vision_start|><|video_pad|><|vision_end|>"
 _CODEC_VERSION = "ov25_codec_version"
 _MAX_FRAMES_PER_VIDEO = 384
+_MAX_ASPECT_RATIO = 200
 
 
 def _codec_file_version(path: str) -> str:
@@ -299,9 +303,16 @@ class LlavaOnevision2_5ProcessingInfo(LlavaOnevision2ProcessingInfo):
             while tokens % height:
                 height -= 1
             width = tokens // height
-            if width <= 200 * height:
+            if width <= _MAX_ASPECT_RATIO * height:
                 return ImageSize(width=unit * width, height=unit * height)
         raise ValueError("Pixel budget must fit at least one merged patch")
+
+    @cached_property
+    def max_video_pixels(self) -> int:
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        return kwargs.get(
+            "max_pixels", self.get_hf_processor().video_processor.max_pixels
+        )
 
     @cached_property
     def video_profile(self) -> tuple[ImageSize, int]:
@@ -314,7 +325,7 @@ class LlavaOnevision2_5ProcessingInfo(LlavaOnevision2ProcessingInfo):
 
         factor = 2 * video_processor.patch_size
         min_pixels = kwargs.get("min_pixels", video_processor.min_pixels)
-        max_pixels = kwargs.get("max_pixels", video_processor.max_pixels)
+        max_pixels = self.max_video_pixels
 
         image = processor.image_processor
         unit = image.patch_size * image.merge_size
@@ -323,7 +334,8 @@ class LlavaOnevision2_5ProcessingInfo(LlavaOnevision2ProcessingInfo):
 
         def candidate_widths(height: int):
             start = max(height, math.ceil(min_pixels / (height * factor)) * factor)
-            widths = range(start, min(max_pixels // height, 200 * height) + 1, factor)
+            limit = min(max_pixels // height, _MAX_ASPECT_RATIO * height)
+            widths = range(start, limit + 1, factor)
 
             def rounded_area(width: int) -> int:
                 return round(height / unit) * round(width / unit) * unit**2
@@ -380,11 +392,24 @@ class LlavaOnevision2_5DummyInputsBuilder(
     def _get_dummy_video_items(
         self, *, num_videos: int, num_frames: int, overrides: VideoDummyOptions | None
     ):
-        (width, height), _ = self.info.video_profile
+        profile, _ = self.info.video_profile
+        width, height = profile
         if overrides:
-            # A wide profiling frame can be shorter than the requested video.
             width = overrides.width or width
             height = overrides.height or height
+            short_side, long_side = sorted((width, height))
+            if (
+                width * height > self.info.max_video_pixels
+                or long_side > _MAX_ASPECT_RATIO * short_side
+            ):
+                logger.warning_once(
+                    "Video dimensions %dx%d exceed the profiling limits. "
+                    "Using %dx%d instead.",
+                    width,
+                    height,
+                    *profile,
+                )
+                width, height = profile
             if overrides.num_frames is not None:
                 num_frames = min(num_frames, overrides.num_frames)
         videos = self._get_dummy_videos(
@@ -710,6 +735,8 @@ def get_mrope_positions(
 class LlavaOnevision2_5ForConditionalGeneration(
     LlavaOnevision2ForConditionalGeneration, HasInnerState, IsHybrid, SupportsMRoPE
 ):
+    # The checkpoint processor already normalizes frames and codec canvases.
+    supports_mm_device_do_normalize = False
     language_model_architectures = ["Qwen3_5ForCausalLM"]
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
 
