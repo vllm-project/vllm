@@ -823,18 +823,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
             max_num_new_tokens,
             probe=probe,
         )
-        if probe.scheduling:
-            # The tail search may look past the readable prefix; the junction
-            # may not, since a pending chunk would pin state the recompute
-            # lacks.
-            junction_boundary = probe.readable_full_attention_boundary
-            if junction_boundary is None:
-                junction_boundary = full_attention_hit_boundary
-            req_status.junction_boundary = junction_boundary
-            if num_hit_tokens is not None and junction_boundary is not None:
-                self._maybe_register_shared_prefix_junction(
-                    req_status, junction_boundary, num_hit_tokens
-                )
+        # The tail search may look past the readable prefix; the junction may
+        # not, since a pending chunk would pin state the recompute lacks.
+        junction_boundary = probe.readable_full_attention_boundary
+        if junction_boundary is None:
+            junction_boundary = full_attention_hit_boundary
+        req_status.junction_boundary = junction_boundary
+        if probe.scheduling and num_hit_tokens is not None:
+            self._register_junction(req_status, num_hit_tokens)
         return num_hit_tokens
 
     def _lookup_partial_tail_hit(
@@ -1020,12 +1016,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if boundary > request.shared_prefix_boundary:
             request.shared_prefix_boundary = boundary
 
-    def _pin_junction_for_recompute(self, req_status: RequestOffloadState) -> None:
-        """A refused commit recomputes the hit, so pin the junction the load
-        would have covered."""
+    def _register_junction(
+        self, req_status: RequestOffloadState, num_hit_tokens: int
+    ) -> None:
+        """Register the junction the last walk found; the core resets it from
+        the local hit before every scheduling attempt."""
         if req_status.junction_boundary is not None:
             self._maybe_register_shared_prefix_junction(
-                req_status, req_status.junction_boundary, 0
+                req_status, req_status.junction_boundary, num_hit_tokens
             )
 
     def on_new_request(self, request: Request) -> None:
@@ -1179,7 +1177,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         plan = req_status.committed_plan
         if plan is not None:
             if plan.inputs == inputs:
-                num_hit_tokens = self._recommit_plan(req_status, plan)
+                num_hit_tokens = self._recommit_plan(req_status, plan, probe)
                 if num_hit_tokens != 0:
                     return num_hit_tokens
             else:
@@ -1193,7 +1191,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         return num_hit_tokens
 
     def _recommit_plan(
-        self, req_status: RequestOffloadState, plan: CommittedLoadPlan
+        self,
+        req_status: RequestOffloadState,
+        plan: CommittedLoadPlan,
+        probe: _LookupProbe,
     ) -> int | None:
         """Commit a waiting plan's keys again, without re-walking them.
 
@@ -1211,6 +1212,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.load_sources = {}
             return 0
         req_status.load_sources = dict(committed.sources)
+        if probe.scheduling:
+            self._register_junction(req_status, plan.num_hit_tokens)
         return plan.num_hit_tokens if committed.readable else None
 
     def _commit_load(
@@ -1257,7 +1260,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
             if probe.scheduling:
-                self._pin_junction_for_recompute(req_status)
+                # The recompute covers the hit; pin the junction the load would.
+                self._register_junction(req_status, 0)
             return 0
 
         req_status.load_sources = dict(committed.sources)

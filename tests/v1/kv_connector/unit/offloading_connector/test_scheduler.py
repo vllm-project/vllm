@@ -1738,6 +1738,27 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
     assert manager.lookup(pending[0], producer) is LookupResult.HIT_PENDING
 
 
+def test_recommitted_plan_registers_shared_prefix_junction():
+    """The core resets the junction before every poll, so a plan committed
+    again without a walk still registers the one its walk found."""
+    scheduler, request, manager, _, _ = _make_pending_attention_scheduler()
+    commit_hits = manager.commit_hits
+    readable = False
+
+    def commit(keys, req_context):
+        committed = commit_hits(keys, req_context)
+        return committed and committed._replace(readable=readable)
+
+    manager.commit_hits = commit  # type: ignore[method-assign]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert scheduler._req_status[request.request_id].committed_plan is not None
+
+    request.shared_prefix_boundary = 0
+    readable = True
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
+    assert request.shared_prefix_boundary == 32
+
+
 def test_pending_attention_bounds_the_junction_not_the_tail_search():
     """The split behind the junction: a pending chunk caps the readable prefix
     the junction may use, but not the boundary the partial-tail search reaches."""
