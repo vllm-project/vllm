@@ -727,7 +727,6 @@ class DynamicVideoBackend(VideoBackend):
     """
 
     _sampling_suffix: ClassVar[str] = "_dynamic"
-    _DEFAULT_FPS: ClassVar[float] = 2.0
 
     @classmethod
     def _prepare_source(cls, source: VideoSourceMetadata) -> VideoSourceMetadata:
@@ -770,7 +769,7 @@ class DynamicVideoBackend(VideoBackend):
             )
 
         # Refer to:
-        # https://github.com/huggingface/transformers/blob/v5.17.0/src/transformers/models/glm4v/video_processing_glm4v.py#L121-L169
+        # https://github.com/huggingface/transformers/blob/v4.55.4/src/transformers/models/glm4v/video_processing_glm4v.py#L103-L140
         frame_indices_list: list[int]
         if duration <= max_duration:
             n = int(math.floor(duration * fps))

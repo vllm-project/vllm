@@ -191,8 +191,8 @@ def test_video_loader_consistency(
     prompt = "<|begin_of_video|><|video|><|end_of_video|>"
 
     if short_clip:
-        # 0.4 s, so both loaders sample only the first frame
-        video_bytes = create_long_gop_video(num_frames=12, fps=30)
+        # 0.67 s, so both loaders sample only the first frame
+        video_bytes = create_long_gop_video(num_frames=20, fps=30)
     else:
         video_path = VideoAsset(name="baby_reading", num_frames=-1).video_path
         with open(video_path, "rb") as f:
