@@ -12,27 +12,20 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
     _upcast_e8m0_to_fp32,
 )
 
-E8M0_DTYPES = [
-    pytest.param(torch.uint8, id="uint8"),
-    pytest.param(
-        "float8_e8m0fnu",
-        id="float8_e8m0fnu",
-        marks=pytest.mark.skipif(
-            not hasattr(torch, "float8_e8m0fnu"),
-            reason="torch has no float8_e8m0fnu",
-        ),
-    ),
+pytestmark = pytest.mark.cpu_test
+
+E8M0_DTYPES = [torch.uint8, torch.float8_e8m0fnu]
+TRANSPOSED = [
+    pytest.param(False, id="contiguous"),
+    pytest.param(True, id="transposed"),
 ]
 
 
-def _resolve(dtype) -> torch.dtype:
-    return getattr(torch, dtype) if isinstance(dtype, str) else dtype
-
-
-def _codes_2d(dtype) -> torch.Tensor:
-    """The 256 codes as a [16, 16] grid whose transpose is non-contiguous."""
-    codes = torch.arange(256, dtype=torch.uint8)
-    return codes.view(_resolve(dtype)).reshape(16, 16).t()
+def _codes_2d(dtype: torch.dtype, transposed: bool) -> torch.Tensor:
+    """The 256 codes as a [16, 16] grid, optionally transposed so the input is
+    a strided (non-contiguous) tensor."""
+    codes = torch.arange(256, dtype=torch.uint8).view(dtype).reshape(16, 16)
+    return codes.t() if transposed else codes
 
 
 def _mx_value(code: int) -> float:
@@ -46,8 +39,9 @@ def _mx_value(code: int) -> float:
 
 
 @pytest.mark.parametrize("dtype", E8M0_DTYPES)
-def test_upcast_all_codes(dtype):
-    codes = _codes_2d(dtype)
+@pytest.mark.parametrize("transposed", TRANSPOSED)
+def test_upcast_all_codes(dtype, transposed):
+    codes = _codes_2d(dtype, transposed)
     expected = torch.tensor(
         [[_mx_value(c) for c in row] for row in codes.view(torch.uint8).tolist()],
         dtype=torch.float32,
@@ -61,9 +55,6 @@ def test_upcast_all_codes(dtype):
     torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
 
 
-@pytest.mark.skipif(
-    not hasattr(torch, "float8_e8m0fnu"), reason="torch has no float8_e8m0fnu"
-)
 def test_upcast_matches_e8m0fnu_cast():
     codes = torch.arange(256, dtype=torch.uint8)
     # torch's own E8M0 cast is the reference for the whole code space.
@@ -76,10 +67,11 @@ def test_upcast_matches_e8m0fnu_cast():
         assert torch.isnan(out[255]) and torch.isnan(ref[255])
 
 
-def test_upcast_code_zero_is_smallest_subnormal():
+@pytest.mark.parametrize("dtype", E8M0_DTYPES)
+def test_upcast_endpoints_zero_and_nan(dtype):
     # The bug this guards: `0 << 23` decodes code 0 to 0.0 and code 255 to
     # +inf, whereas the MX spec defines them as 2**-127 and NaN.
-    out = _upcast_e8m0_to_fp32(torch.tensor([0, 255], dtype=torch.uint8))
+    out = _upcast_e8m0_to_fp32(torch.tensor([0, 255], dtype=torch.uint8).view(dtype))
 
     assert out.view(torch.int32).tolist() == [0x00400000, 0x7FC00000]
     assert out[0].item() == _mx_value(0) == 2.0**-127

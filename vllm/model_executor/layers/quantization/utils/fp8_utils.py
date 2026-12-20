@@ -1213,7 +1213,7 @@ def _upcast_e8m0_to_fp32(scale: torch.Tensor) -> torch.Tensor:
     Returns:
         The float32 scales, with the shape and device of `scale`.
     """
-    exp_bits = scale.contiguous().view(torch.uint8).to(torch.int32)
+    exp_bits = scale.view(torch.uint8).to(torch.int32)
     fp32_bits = torch.where(exp_bits == 0, _E8M0_MIN_FP32_BITS, exp_bits << 23)
     fp32_bits = torch.where(exp_bits == 0xFF, _E8M0_NAN_FP32_BITS, fp32_bits)
     return fp32_bits.view(torch.float32)
