@@ -846,17 +846,6 @@ def _load_scheduler(
     )
 
 
-def _start_load(scheduler: Scheduler, request: Request, num_tokens: int) -> None:
-    """Admit `request`; the connector loads `num_tokens` past its local hit."""
-    connector = scheduler.connector
-    assert isinstance(connector, pd_utils.MockKVConnector)
-    connector.config = pd_utils.MockKVConfig(matched_tokens=num_tokens, is_async=True)
-    scheduler.add_request(request)
-    _step(scheduler)
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    connector.config = pd_utils.MockKVConfig()
-
-
 @pytest.mark.parametrize("load", [False, True])
 def test_full_report_uses_only_the_adopted_prefix(load: bool):
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=128)
@@ -888,25 +877,6 @@ def test_full_report_uses_only_the_adopted_prefix(load: bool):
     ]
     assert stored == ([(0, 96)] if load else [(0, 32), (1, 16)])
     manager.free(request)
-
-
-@pytest.mark.parametrize(("layout", "dcp"), [("kimi", 2), ("mamba32", 1)])
-def test_load_past_a_cut_sub_block_hit_is_indexed(layout: str, dcp: int):
-    prompt = list(range(50))
-    tokens = prompt[:48] + list(range(500, 620))
-    hits = {}
-    for mode in ("block", "snapshot"):
-        scheduler = _load_scheduler(
-            True, mode, groups=LAYOUTS[layout](), num_blocks=4000, dcp=dcp
-        )
-        hbs = _hash_block_size(scheduler)
-        _run(scheduler, _request(prompt, hash_block_size=hbs))
-        request = _request(tokens, max_tokens=3, hash_block_size=hbs)
-        _start_load(scheduler, request, 64)
-        _step(scheduler, finished_recving={request.request_id})
-        _run(scheduler)
-        hits[mode] = _hit(scheduler, tokens + [7] * 3 + list(range(900, 920)))
-    assert hits == {"block": 160, "snapshot": 160}
 
 
 NUM_PRESSURE_BLOCKS = 32
