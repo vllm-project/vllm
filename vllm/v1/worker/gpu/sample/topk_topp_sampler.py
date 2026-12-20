@@ -8,13 +8,13 @@ import torch
 from vllm import envs
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.logger import init_logger
-from vllm.platforms import CpuArchEnum, current_platform
+from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 if HAS_TRITON:
-    from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.worker.gpu.sample import topk_topp_triton
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -217,26 +217,23 @@ def apply_top_k_top_p(
     if p is None and k is None:
         return logits
 
+    if current_platform.is_cpu():
+        from vllm.v1.worker.cpu.topk_topp_sampler import (
+            apply_top_k_top_p as apply_top_k_top_p_cpu,
+        )
+
+        return apply_top_k_top_p_cpu(logits, k, p)
+
     if HAS_TRITON and topk_topp_triton.is_supported(logits.shape[-1]):
         return topk_topp_triton.apply_top_k_top_p_triton(logits, k, p)
 
-    if current_platform.is_cpu() and current_platform.get_cpu_architecture() in (
-        CpuArchEnum.X86,
-        CpuArchEnum.ARM,
-        CpuArchEnum.POWERPC,
-        CpuArchEnum.S390X,
-    ):
-        return apply_top_k_top_p_cpu(logits, k, p)
-
-    is_cpu = current_platform.is_cpu()
-    return apply_top_k_top_p_pytorch(logits, k, p, allow_cpu_sync=is_cpu)
+    return apply_top_k_top_p_pytorch(logits, k, p)
 
 
 def apply_top_k_top_p_pytorch(
     logits: torch.Tensor,
     k: torch.Tensor | None,
     p: torch.Tensor | None,
-    allow_cpu_sync: bool = False,
 ) -> torch.Tensor:
     """Apply top-k and top-p masks to the logits.
 
@@ -245,13 +242,8 @@ def apply_top_k_top_p_pytorch(
 
     The logits tensor may be updated in-place.
     """
-    if p is None:
-        if k is None:
-            return logits
-
-        if allow_cpu_sync:
-            # Avoid sorting vocab for top-k only case.
-            return apply_top_k_only(logits, k)
+    if p is None and k is None:
+        return logits
 
     logits_sort, logits_idx = logits.sort(dim=-1, descending=False)
 
@@ -274,79 +266,6 @@ def apply_top_k_top_p_pytorch(
 
     # Re-sort the probabilities.
     return logits.scatter_(dim=-1, index=logits_idx, src=logits_sort)
-
-
-def apply_top_k_only(logits: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
-    """Apply top-k mask to the logits.
-
-    This implementation doesn't involve sorting the entire vocab.
-    Note however that it involves a GPU->CPU sync which can be detrimental for
-    async scheduling performance.
-
-    The logits tensor may be updated in-place.
-    """
-    no_top_k_mask = k == logits.shape[1]
-    # Set non-top-k rows to 1 so that we can gather.
-    k = k.masked_fill(no_top_k_mask, 1)
-    max_top_k = k.max()
-    # topk.values tensor has shape [batch_size, max_top_k].
-    # Convert top k to 0-based index in range [0, max_top_k).
-    k_index = k.sub_(1).unsqueeze(1)
-    top_k_mask = logits.topk(max_top_k, dim=1).values.gather(1, k_index.long())
-    # Handle non-topk rows.
-    top_k_mask.masked_fill_(no_top_k_mask.unsqueeze(1), -float("inf"))
-    return logits.masked_fill_(logits < top_k_mask, -float("inf"))
-
-
-def apply_top_k_top_p_cpu(
-    logits: torch.Tensor,
-    k: torch.Tensor | None,
-    p: torch.Tensor | None,
-) -> torch.Tensor:
-    """CPU-optimized top-k + top-p. Uses the exact C++ kernel on x86 and C++
-    ternary-search kernels elsewhere."""
-    from vllm._cpu_ops import cpu_topk_sampling as _cpu_topk_sampling_op
-    from vllm._cpu_ops import (
-        cpu_topk_topp_exact as _cpu_topk_topp_exact_op,
-    )
-    from vllm._cpu_ops import (
-        cpu_topk_topp_sampling as _cpu_topk_topp_sampling_op,
-    )
-    from vllm._cpu_ops import cpu_topp_sampling as _cpu_topp_sampling_op
-
-    if p is None and k is None:
-        return logits
-
-    if k is not None:
-        # k=0 is not valid; callers use k=vocab_size to disable top-k.
-        assert (k > 0).all(), (
-            "k values must be > 0; use k=vocab_size to disable top-k filtering"
-        )
-        k = k.to(torch.int32).contiguous()
-
-    if p is not None:
-        p = p.float().contiguous()
-
-    if current_platform.get_cpu_architecture() == CpuArchEnum.X86:
-        # Masks FP32 logits in place, rows at any stride.
-        logits = logits.float()
-        _cpu_topk_topp_exact_op(logits, k, p)
-        return logits
-
-    if p is None:
-        logits = logits.contiguous()
-        _cpu_topk_sampling_op(logits, k)
-        return logits
-
-    if k is None:
-        logits = logits.contiguous()
-        _cpu_topp_sampling_op(logits, p)
-        return logits
-
-    # Joint k+p path.
-    logits = logits.contiguous()
-    _cpu_topk_topp_sampling_op(logits, k, p)
-    return logits
 
 
 def flashinfer_sample(
