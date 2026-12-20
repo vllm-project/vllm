@@ -41,6 +41,7 @@ class Snapshot:
         parent: "Snapshot | None",
         position: int,
         blocks: tuple[list[KVCacheBlock], ...],
+        state: list[KVCacheBlock] | None,
     ) -> None:
         self.key = key
         self.parent = parent
@@ -52,7 +53,7 @@ class Snapshot:
             gc_untrack(group)
         self.blocks = gc_untrack(blocks)
         # Hybrid: the window blocks ending at `position`, in group order.
-        self.state: list[KVCacheBlock] | None = None
+        self.state = state
         self.children: list[BlockHash] = untracked_list()
         self.pins = 0
         self.alive = True
@@ -98,9 +99,7 @@ class Snapshot:
                 ):
                     return None
             blocks[gid] = delta
-        snapshot = cls(prefix_hash, parent, position, tuple(blocks))
-        snapshot.state = state_blocks
-        return snapshot
+        return cls(prefix_hash, parent, position, tuple(blocks), state_blocks)
 
     def publish_partial_blocks(
         self, layout: "SnapshotLayout", cache_partial_block: CachePartialBlock | None

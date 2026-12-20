@@ -202,42 +202,40 @@ class SnapshotCache:
         without pinning or refreshing any snapshot."""
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
-        limit = min(
-            max_cache_hit_length, len(block_hashes) * self.layout.hash_block_size
-        )
-        blocks: list[list[KVCacheBlock]] = [[] for _ in self.layout.block_sizes]
         layout = self.layout
+        limit = min(max_cache_hit_length, len(block_hashes) * layout.hash_block_size)
         extra = 0
         composed = None
         while True:
+            blocks: list[list[KVCacheBlock]] = [[] for _ in layout.block_sizes]
             node = self._match_index(block_hashes, limit, num_request_tokens, blocks)
             position = node.position if node is not None else 0
-            if not layout.allow_partial_hash_hits:
-                break
-            end = limit
-            for gid in layout.kv_group_ids:
-                end = layout.extend_hit(block_hashes, gid, position, end)
-                if gid == layout.kv_group_ids[0]:
-                    extra = end - position
-            if (
-                not self._covered
-                or not end
-                or layout.key(block_hashes, end) not in self._covered
+            if not (
+                layout.allow_partial_hash_hits or self.hybrid or layout.tail_groups
             ):
                 break
-            limit = end - 1
-            blocks = [[] for _ in layout.block_sizes]
-        if not layout.allow_partial_hash_hits and (self.hybrid or layout.tail_groups):
             end = layout.extend_hit(
                 block_hashes, layout.kv_group_ids[0], position, limit
             )
-            if layout.composable and end >= position + self.alignment:
-                composed = self._compose(
-                    block_hashes, node, end, num_request_tokens, blocks
-                )
-                if composed is not None:
-                    node, position = composed, composed.position
-            extra = round_down(end, layout.scheduler_block_size) - position
+            if not layout.allow_partial_hash_hits:
+                if layout.composable and end >= position + self.alignment:
+                    composed = self._compose(
+                        block_hashes, node, end, num_request_tokens, blocks
+                    )
+                    if composed is not None:
+                        node, position = composed, composed.position
+                extra = round_down(end, layout.scheduler_block_size) - position
+                break
+
+            extra = end - position
+            # Only the same-step copy-on-write guard needs the common boundary.
+            if not self._covered:
+                break
+            for gid in layout.kv_group_ids[1:]:
+                end = layout.extend_hit(block_hashes, gid, position, end)
+            if not end or layout.key(block_hashes, end) not in self._covered:
+                break
+            limit = end - 1
         if node is not None:
             node.restore(layout, blocks)
         return SnapshotHit(tuple(blocks), node, position, extra, composed is not None)
@@ -316,9 +314,7 @@ class SnapshotCache:
                 continue
             key = self.layout.key(block_hashes, q)
             # Borrow the window. A scheduler probe must not acquire holds.
-            candidate = Snapshot(key, node, q, tuple(delta))
-            candidate.state = window
-            return candidate
+            return Snapshot(key, node, q, tuple(delta), window)
         return None
 
     def acquire(

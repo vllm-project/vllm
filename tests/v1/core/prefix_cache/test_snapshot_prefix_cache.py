@@ -83,13 +83,23 @@ def _mamba_group(
     )
 
 
+def _spec(block_size: int = BS):
+    return new_kv_cache_spec(block_size=block_size, num_kv_heads=1, head_size=1)
+
+
+def _manager_group(manager_cls, *, name=None, **params) -> KVCacheGroup:
+    return new_kv_cache_group(
+        [name or manager_cls.__name__], manager_cls.layer_config(_spec(), **params)
+    )
+
+
 def _swa_group(
     window: int = 40, block_size: int = BS, name: str = "swa", **kwargs
 ) -> KVCacheGroup:
     return new_kv_cache_group(
         [name],
         sliding_window_layer(
-            new_kv_cache_spec(block_size=block_size, num_kv_heads=1, head_size=1),
+            _spec(block_size),
             window,
             **kwargs,
         ),
@@ -99,22 +109,18 @@ def _swa_group(
 def _chunked_group(chunk: int = 64) -> KVCacheGroup:
     return new_kv_cache_group(
         ["chunked"],
-        chunked_local_layer(
-            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1), chunk
-        ),
+        chunked_local_layer(_spec(), chunk),
     )
 
 
 def _dflash_group() -> KVCacheGroup:
     """A DFlash/DSpark drafter: a sliding window over context KV that
     allocations back only near the end of the request."""
-    return new_kv_cache_group(
-        ["drafter"],
-        DFlashSlidingWindowManager.layer_config(
-            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1),
-            sliding_window=40,
-            num_speculative_tokens=3,
-        ),
+    return _manager_group(
+        DFlashSlidingWindowManager,
+        name="drafter",
+        sliding_window=40,
+        num_speculative_tokens=3,
     )
 
 
@@ -1564,16 +1570,6 @@ def test_rejected_commit_adds_no_key():
     check_cache(cache, quiescent=True)
 
 
-def _unsupported_group(manager_cls, **params) -> KVCacheGroup:
-    """A subclass with no declared snapshot support."""
-    return new_kv_cache_group(
-        [manager_cls.__name__],
-        manager_cls.layer_config(
-            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1), **params
-        ),
-    )
-
-
 ROUTING = {
     **{name: (make, 1) for name, make in LAYOUTS.items()},
     "fa+replay": (lambda: [_fa_group(), _swa_group(bounded_replay=True)], 1),
@@ -1582,13 +1578,13 @@ ROUTING = {
     "sparse-swa": (
         lambda: [
             _fa_group(),
-            _unsupported_group(SparseSlidingWindowManager, sliding_window=40),
+            _manager_group(SparseSlidingWindowManager, sliding_window=40),
         ],
         1,
     ),
-    "hisparse": (lambda: [_unsupported_group(HiSparseHostManager)], 1),
+    "hisparse": (lambda: [_manager_group(HiSparseHostManager)], 1),
     "sink": (
-        lambda: [_unsupported_group(SinkFullAttentionManager, sink_len=BS)],
+        lambda: [_manager_group(SinkFullAttentionManager, sink_len=BS)],
         1,
     ),
 }

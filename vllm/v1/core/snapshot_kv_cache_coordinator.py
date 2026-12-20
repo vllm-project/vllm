@@ -219,7 +219,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                 and checked[1] == self.get_num_cacheable_tokens(num_computed_tokens)
             ):
                 return
-        self._cache_group_blocks(request, num_computed_tokens)
+        super().cache_blocks(request, num_computed_tokens)
         if self.layout.pending_group_ids and rid not in self._checkpoints:
             return
         self._commit_snapshots(request, self.get_blocks(rid))
