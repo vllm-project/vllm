@@ -20,7 +20,7 @@ use crate::renderer::test_utils::{
     tool_search_request,
 };
 use crate::request::{
-    ChatContent, ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode,
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode,
     ResolvedToolContext,
 };
 
@@ -145,7 +145,7 @@ fn media_order_follows_reordered_tool_results() {
 }
 
 #[test]
-fn media_order_excludes_dropped_historical_developer_content() {
+fn media_order_includes_historical_developer_content() {
     let renderer = DeepSeekV41ChatRenderer::default();
     let request = ChatRequest {
         messages: vec![
@@ -159,8 +159,99 @@ fn media_order_excludes_dropped_historical_developer_content() {
     let media_order = rendered.media_order.unwrap();
     let prompt = rendered.prompt.into_text().unwrap();
 
-    assert!(!prompt.contains("<｜deepseek_image｜>"));
-    assert!(media_order.is_empty());
+    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜deepseek_image｜><｜User｜>question<｜Assistant｜><think>"]
+        .assert_eq(&prompt);
+    expect![[r#"
+        [
+            MediaPartSource {
+                message_index: 0,
+                content_part_index: 0,
+            },
+        ]
+    "#]]
+    .assert_debug_eq(&media_order);
+}
+
+/// A developer message is a system turn that lists its tools after its
+/// content, as deepseek-recipe renders a system message that loads tools.
+/// With no request tools to introduce them, the first declaration carries the
+/// full tool instructions. One that opens the conversation also takes the
+/// request tools.
+#[test]
+fn developer_tools_follow_content_as_updated_tool_schemas() {
+    let lookup = tool("lookup", "Look up", json!({"type": "object"}), false);
+    let get_time = tool("get_time", "Time", json!({"type": "object"}), false);
+    let messages = vec![
+        ChatMessage::user("question"),
+        ChatMessage::developer("", Some(vec![lookup])),
+    ];
+    let render_with = |request_tools: Vec<ChatTool>| {
+        render(&ChatRequest {
+            tool_context: ResolvedToolContext::new(&messages, request_tools, None, true).unwrap(),
+            messages: messages.clone(),
+            ..ChatRequest::for_test()
+        })
+    };
+
+    let prompt = render_with(vec![get_time.clone()]);
+    assert!(
+        prompt.ends_with(concat!(
+            "<｜User｜>question<｜System｜>\n\n### Updated Tool Schemas\n\n",
+            r#"{"name": "lookup", "description": "Look up", "parameters": {"type": "object"}}"#,
+            "<｜Assistant｜><think>"
+        )),
+        "{prompt}"
+    );
+
+    let prompt = render_with(vec![]);
+    let developer_turn = prompt.split_once("<｜User｜>question").unwrap().1;
+    assert!(
+        developer_turn.starts_with("<｜System｜>\n\n## Tools\n\nYou have access to a set of tools"),
+        "{prompt}"
+    );
+    assert!(
+        developer_turn.contains(
+            r#"{"name": "lookup", "description": "Look up", "parameters": {"type": "object"}}"#
+        ),
+        "{prompt}"
+    );
+
+    // A later declaration is a schema update again.
+    let mut messages = messages.clone();
+    messages.push(ChatMessage::developer("", Some(vec![get_time.clone()])));
+    let prompt = render(&ChatRequest {
+        tool_context: ResolvedToolContext::new(&messages, vec![], None, true).unwrap(),
+        messages,
+        ..ChatRequest::for_test()
+    });
+    assert_eq!(prompt.matches("## Tools").count(), 1, "{prompt}");
+    assert!(
+        prompt.ends_with(concat!(
+            "<｜System｜>\n\n### Updated Tool Schemas\n\n",
+            r#"{"name": "get_time", "description": "Time", "parameters": {"type": "object"}}"#,
+            "<｜Assistant｜><think>"
+        )),
+        "{prompt}"
+    );
+
+    let messages = vec![
+        ChatMessage::developer("policy", None),
+        ChatMessage::user("question"),
+    ];
+    let request = ChatRequest {
+        tool_context: ResolvedToolContext::new(&messages, vec![get_time], None, true).unwrap(),
+        messages,
+        ..ChatRequest::for_test()
+    };
+    let prompt = render(&request);
+    assert!(
+        prompt.starts_with("<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\npolicy\n\n## Tools\n\n"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.ends_with("<｜User｜>question<｜Assistant｜><think>"),
+        "{prompt}"
+    );
 }
 
 #[test]
@@ -573,7 +664,7 @@ fn leading_system_in_chat_mode_uses_system_token() {
 }
 
 #[test]
-fn system_after_dropped_developer_becomes_leading_system() {
+fn leading_developer_is_system_turn() {
     let mut request = ChatRequest {
         messages: vec![
             ChatMessage::developer("old policy", None),
@@ -581,12 +672,107 @@ fn system_after_dropped_developer_becomes_leading_system() {
         ],
         ..ChatRequest::for_test()
     };
-    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys"]
+    expect![[r#"
+        <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+        old policy<｜System｜>sys<｜Assistant｜><think>"#]]
         .assert_eq(&render(&request));
 
     request.messages.push(ChatMessage::user("question"));
-    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys<｜User｜>question<｜Assistant｜><think>"]
+    expect![[r#"
+        <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+        old policy<｜System｜>sys<｜User｜>question<｜Assistant｜><think>"#]]
         .assert_eq(&render(&request));
+}
+
+/// A system or developer turn that opens the conversation is followed by the
+/// assistant opener like any other turn, as deepseek-recipe writes it.
+#[test]
+fn leading_system_turn_opens_the_assistant_turn() {
+    for leading in [
+        ChatMessage::developer("policy", None),
+        ChatMessage::system("policy"),
+    ] {
+        let mut request = ChatRequest {
+            messages: vec![leading],
+            ..ChatRequest::for_test()
+        };
+        expect![[r#"
+            <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+            policy<｜Assistant｜><think>"#]]
+        .assert_eq(&render(&request));
+
+        request.messages.extend([
+            ChatMessage::assistant_text("hello"),
+            ChatMessage::user("question"),
+        ]);
+        expect![[r#"
+            <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+            policy<｜Assistant｜></think>hello<｜end▁of▁sentence｜><｜User｜>question<｜Assistant｜><think>"#]]
+        .assert_eq(&render(&request));
+    }
+}
+
+/// A deferred tool that a developer message declares waits for a tool search
+/// result like a deferred request tool, and is listed once, after the result.
+#[test]
+fn developer_deferred_tools_wait_for_tool_search() {
+    let weather = tool("get_weather", "Weather", json!({"type": "object"}), true);
+    let mut messages = vec![
+        ChatMessage::user("weather in Paris?"),
+        ChatMessage::developer("", Some(vec![weather])),
+    ];
+    let search = tool(
+        "tool_search",
+        "Search tools",
+        json!({"type": "object"}),
+        false,
+    );
+    let request = |messages: &[ChatMessage]| {
+        let mut request = ChatRequest {
+            tool_context: ResolvedToolContext::new(messages, vec![search.clone()], None, true)
+                .unwrap(),
+            messages: messages.to_vec(),
+            ..ChatRequest::for_test()
+        };
+        request
+            .chat_options
+            .template_kwargs
+            .insert("thinking".into(), Value::Bool(false));
+        request
+    };
+
+    let before = render(&request(&messages));
+    assert!(!before.contains("get_weather"), "{before}");
+
+    messages.extend([
+        ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: "call_1".to_string(),
+            name: "tool_search".to_string(),
+            arguments: r#"{"query": "weather"}"#.to_string(),
+        })]),
+        ChatMessage::tool_response(
+            vec![ChatContentPart::tool_reference("get_weather")],
+            "call_1",
+        ),
+    ]);
+    let after = render(&request(&messages));
+    assert_eq!(
+        after.matches(r#""name": "get_weather""#).count(),
+        1,
+        "{after}"
+    );
+    assert!(
+        after.ends_with(concat!(
+            "<tool_result>get_weather</tool_result><｜System｜>\n\n### Updated Tool Schemas\n\n",
+            r#"{"name": "get_weather", "description": "Weather", "parameters": {"type": "object"}}"#,
+            "<｜Assistant｜></think>"
+        )),
+        "{after}"
+    );
 }
 
 #[test]
@@ -608,7 +794,10 @@ fn mid_system_advances_last_user_boundary_and_drops_old_reasoning() {
         .chat_options
         .template_kwargs
         .insert("reasoning_effort".into(), json!(88));
-    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>mid sys<｜Assistant｜><think>"]
+    expect![[r#"
+        <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)
+
+        sys<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>old policy<｜System｜>mid sys<｜Assistant｜><think>"#]]
         .assert_eq(&render(&request));
 }
 
@@ -642,7 +831,10 @@ fn last_mid_system_omits_generation_prompt_when_disabled() {
         .template_kwargs
         .insert("reasoning_effort".into(), json!(88));
 
-    expect!["<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>mid sys"]
+    expect![[r#"
+        <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)
+
+        sys<｜User｜>q1<｜Assistant｜></think>a1<｜end▁of▁sentence｜><｜System｜>old policy<｜System｜>mid sys"#]]
         .assert_eq(&render(&request));
 }
 
