@@ -28,7 +28,11 @@ from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.tokenizers import TokenizerLike
-from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+from vllm.tokenizers.detokenizer_utils import (
+    convert_ids_list_to_tokens,
+    get_leading_space_marker,
+)
+from vllm.tokenizers.hf import batch_decode_singleton_tokens
 from vllm.v1.metrics.stats import RequestStateStats
 
 logger = init_logger(__name__)
@@ -319,13 +323,18 @@ def decode_token_ids(
 
     Uses the engine's per-token detokenization, which restores the
     SentencePiece leading space that `convert_tokens_to_string` drops, so the
-    strings match the coupled endpoints. Ids are decoded in one batch (callers
-    pass a position's sampled id together with its top-k ids). An id with no
-    vocab entry decodes to ("", None).
+    strings match the coupled endpoints. An id with no vocab entry decodes
+    to ("", None).
     """
     pieces = tokenizer.convert_ids_to_tokens(token_ids)
     known = [tid for tid, piece in zip(token_ids, pieces) if piece is not None]
-    decoded = iter(convert_ids_list_to_tokens(tokenizer, known))
+    # Only large batches amortize the tokenizer thread pool overhead.
+    tokens = None
+    if len(known) >= 256 and get_leading_space_marker(tokenizer) is None:
+        tokens = batch_decode_singleton_tokens(tokenizer, known)
+    if tokens is None:
+        tokens = convert_ids_list_to_tokens(tokenizer, known)
+    decoded = iter(tokens)
     out: list[tuple[str, list[int] | None]] = []
     for tid, piece in zip(token_ids, pieces):
         if piece is None:
