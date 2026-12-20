@@ -363,7 +363,10 @@ class CacheConfig:
     backends; Gated DeltaNet supports Triton standard and speculative decode.
     Pipeline parallelism is not supported. Flushes are most efficient when
     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
-    required."""
+    required. A model that manages its own ReplaySSM
+    (`SupportsReplaySSM.manages_replayssm`) may ignore replayssm_buffer_len and
+    the Mamba stochastic-rounding options: Nemotron Shortcut's GDP replay always
+    rounds its checkpoint with a shared seed per step."""
     use_kda_recoverssm: bool = field(default=False, init=False)
     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
 

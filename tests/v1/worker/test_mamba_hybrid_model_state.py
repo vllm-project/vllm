@@ -41,7 +41,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
     MambaHybridModelState,
 )
 from vllm.v1.worker.gpu.model_states.recoverssm import RecoverSSMState
-from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext
+from vllm.v1.worker.mamba_utils import MambaSpecDecodeGPUContext, PrefixCachePublish
 from vllm.v1.worker.replayssm_utils import ReplaySSMModelContext
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -988,6 +988,98 @@ def test_flashinfer_replayssm_prefix_uses_original_accepted_counts() -> None:
     assert accepted_snapshot[2].item() == 3
     assert state.num_accepted_tokens_gpu[2].item() == 1
     assert state._replayssm_query_start_loc is None
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_state_managers_commit_right_after_sampling() -> None:
+    """Model-owned bookkeeping (GDP replay's trackers) commits each sampled
+    step with every batch row; a step that sampled nothing commits nothing."""
+    state = object.__new__(MambaHybridModelState)
+    state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32, device="cuda")
+    state.prefix_caching = False
+    state._use_replayssm_trackers = False
+    state.recoverssm = None
+    state._mamba_ctx = None
+    manager = Mock()
+    state._state_managers = [manager]
+    idx_mapping = torch.tensor([2, 0, 1], dtype=torch.int32, device="cuda")
+    num_sampled = torch.tensor([3, 1, 0], dtype=torch.int32, device="cuda")
+
+    state.postprocess_state(idx_mapping, num_sampled)
+    state.postprocess_state(idx_mapping, 0)
+
+    manager.commit_sampled.assert_called_once_with(num_sampled, 3, publish=None)
+
+
+def test_state_managers_get_the_steps_block_boundaries_with_prefix_caching() -> None:
+    """With prefix caching, the managers' commit after sampling also gets what
+    saving states at the step's block boundaries needs: the post-step token
+    counts, the columns the step ran in and every group's batch-ordered
+    table."""
+    state = object.__new__(MambaHybridModelState)
+    state.prefix_caching = True
+    state._mamba_ctx = Mock(block_size=16)
+    state._mamba_state_idx_gpu = torch.tensor([1, 0, 2], dtype=torch.int32)
+    state._input_block_tables = (torch.zeros(3, 4, dtype=torch.int32),) * 2
+    idx_mapping = torch.tensor([2, 0], dtype=torch.int32)
+    computed = torch.tensor([20, 0, 33], dtype=torch.int32)
+
+    publish = state._prefix_cache_publish(idx_mapping, computed)
+
+    assert isinstance(publish, PrefixCachePublish)
+    assert publish.idx_mapping is idx_mapping
+    assert publish.num_computed_tokens is computed
+    assert publish.live_cols is state._mamba_state_idx_gpu
+    assert publish.block_tables is state._input_block_tables
+    assert publish.block_size == 16
+    # A step without post-step counts, or without prefix caching, saves none.
+    assert state._prefix_cache_publish(idx_mapping, None) is None
+    state.prefix_caching = False
+    assert state._prefix_cache_publish(idx_mapping, computed) is None
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_state_managers_move_their_states_after_the_align_preprocess() -> None:
+    """With prefix caching, a model's state manager moves its layers' states
+    before the forward, from the columns the align preprocess just advanced:
+    each request's last-step column and this step's, with the step's block
+    tables."""
+    state = object.__new__(MambaHybridModelState)
+    state.prefix_caching = True
+    state._mamba_ctx = Mock(block_size=16, replayssm=None)
+    state._mamba_state_idx_gpu = torch.tensor([0, -1, 2], dtype=torch.int32).cuda()
+    state._mamba_src_col_gpu = torch.full((3,), -1, dtype=torch.int32).cuda()
+    state._mamba_src_off_gpu = torch.zeros(3, dtype=torch.int32).cuda()
+    state.num_accepted_tokens_gpu = torch.tensor([3, 1, 2], dtype=torch.int32).cuda()
+    seen: dict[str, object] = {}
+
+    def migrate(idx_mapping, *, src_cols, dst_cols, block_tables, num_rows):
+        seen.update(
+            rows=idx_mapping.tolist(),
+            src=src_cols.tolist(),
+            dst=dst_cols.tolist(),
+            tables=block_tables,
+            num_rows=num_rows,
+        )
+
+    manager = Mock()
+    manager.migrate.side_effect = migrate
+    state._state_managers = [manager]
+    batch = SimpleNamespace(
+        num_reqs=2,
+        idx_mapping=torch.tensor([2, 0], dtype=torch.int32).cuda(),
+        query_start_loc=torch.tensor([0, 8, 16], dtype=torch.int32).cuda(),
+    )
+    tables = (torch.zeros(2, 4, dtype=torch.int32).cuda(),)
+    computed = torch.tensor([14, 0, 40], dtype=torch.int32).cuda()
+
+    state.preprocess_state(batch, tables, Mock(), computed)
+
+    # Request 0's 14 + 8 tokens end in column 1; request 2's 40 + 8 stay in
+    # column 2; request 1 is not in the batch.
+    assert seen.pop("tables") is tables
+    assert seen == dict(rows=[2, 0], src=[0, -1, 2], dst=[1, -1, 2], num_rows=2)
+    state._mamba_ctx.run_fused_precopy.assert_called_once()
 
 
 def test_recoverssm_commits_accepted_window_after_v2_sampling() -> None:

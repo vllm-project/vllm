@@ -145,6 +145,11 @@ class ModelState(ABC):
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
 
+    def block_copy_tensors(self) -> list[torch.Tensor]:
+        """Per-block tensors outside the KV cache that the scheduler's block
+        copies also move."""
+        return []
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,
