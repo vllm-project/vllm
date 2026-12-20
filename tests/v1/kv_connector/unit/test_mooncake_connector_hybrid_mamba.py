@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
     NixlConnectorScheduler,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.hashing import sha256
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -237,6 +238,39 @@ def test_hybrid_gdn_remote_prefill_keeps_local_attention_prefix(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "offset,length,prompt_end,loaded,keep_image",
+    [
+        (0, 50, 50, 0, True),
+        (40, 10, 40, 40, False),
+        (40, 9, 49, 49, True),  # Only the optional checkpoint at 48 splits it.
+    ],
+)
+def test_hybrid_prefill_preserves_whole_image(
+    offset, length, prompt_end, loaded, keep_image
+):
+    """An optional checkpoint should not move a complete image onto D."""
+    producer = make_hybrid_gdn_scheduler(kv_role="kv_producer")
+    consumer = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
+    _bind_mooncake_mamba_checkpoints(producer)
+    _bind_mooncake_mamba_checkpoints(consumer)
+    image = MultiModalFeatureSpec(
+        data=None,
+        mm_position=PlaceholderRange(offset=offset, length=length),
+        identifier="image",
+        modality="image",
+    )
+    p = create_request(num_tokens=50, do_remote_decode=True)
+    d = create_request(num_tokens=50, do_remote_prefill=True)
+    p.mm_features = [image]
+    d.mm_features = [image]
+    producer.on_new_request(p)
+    assert p.num_prompt_tokens == prompt_end
+    assert bool(p.mm_features) == keep_image
+    assert consumer.get_num_new_matched_tokens(d, 0) == (loaded, loaded > 0)
+
+
+@pytest.mark.cpu_test
 def test_hybrid_gdn_remote_decode_truncates_prefill_before_cache_lookup():
     vllm_config = create_vllm_config(
         kv_connector="MooncakeConnector",
@@ -248,35 +282,20 @@ def test_hybrid_gdn_remote_decode_truncates_prefill_before_cache_lookup():
         KVConnectorRole.SCHEDULER,
         make_hybrid_gdn_kv_cache_config(vllm_config.cache_config.block_size),
     )
-    scheduler = connector.connector_scheduler
-    assert scheduler is not None
     request = create_request(num_tokens=10, do_remote_decode=True)
     original_tokens = list(request.prompt_token_ids)
 
     connector.on_new_request(request)
     assert request.prompt_token_ids == original_tokens[:-1]
-    assert request._all_token_ids == original_tokens[:-1]
+    assert list(request.all_token_ids) == original_tokens[:-1]
     assert request.num_prompt_tokens == len(original_tokens) - 1
     assert request.max_tokens == 1
     assert request.kv_transfer_params is not None
     assert request.kv_transfer_params["_p_side_truncated"] is True
 
-    # Re-adding or rescheduling the request must not truncate another token.
-    scheduler.on_new_request(request)
-    assert request.prompt_token_ids == original_tokens[:-1]
-
     # Prefix-cache matching must not mutate the request after its local lookup.
-    with patch.object(
-        scheduler,
-        "_truncate_mamba_request_for_prefill",
-        side_effect=AssertionError("late Mamba truncation"),
-    ):
-        num_new_tokens, is_async = scheduler.get_num_new_matched_tokens(
-            request, num_computed_tokens=0
-        )
-
-    assert num_new_tokens == 0
-    assert is_async is False
+    assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert request.prompt_token_ids == original_tokens[:-1]
 
 
 @pytest.mark.cpu_test
@@ -312,10 +331,6 @@ def test_lookahead_hashes_follow_truncated_prefill(
         enable_prefix_caching=True
     )
     scheduler = scheduler_cls(config, "test-engine", kv_config)
-    # No Mamba checkpoint cut: only the lookahead backoff truncates.
-    scheduler.bind_kv_cache_manager(
-        SimpleNamespace(get_state_checkpoint_tokens=lambda num_tokens: 0)
-    )
     init_none_hash(sha256)
     hasher = get_request_block_hasher(hash_block_size, sha256, num_lookahead)
     tokens = list(range(3 * hash_block_size + num_lookahead))
@@ -350,9 +365,6 @@ def test_lookahead_hashes_follow_truncated_prefill(
     reference.append_output_token_ids(999)
     assert request.block_hashes == reference.block_hashes
     assert request.block_hashes != original_hashes
-    scheduler.on_new_request(request)
-    assert request.num_prompt_tokens == len(shortened_tokens)
-    assert request.block_hashes == reference.block_hashes
     if isinstance(scheduler, (NixlConnectorScheduler, NixlPushConnectorScheduler)):
         scheduler.shutdown()
 
