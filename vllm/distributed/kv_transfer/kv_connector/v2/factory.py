@@ -103,8 +103,16 @@ def create_stores(
     vllm_config: "VllmConfig",
     kv_cache_config: "KVCacheConfig",
 ) -> dict[str, KVStoreConnector]:
-    if vllm_config.parallel_config.data_parallel_size > 1:
+    parallel = vllm_config.parallel_config
+    if parallel.data_parallel_size > 1:
         raise ValueError("KV connector API V2 does not support data parallelism yet")
+    if (
+        parallel.distributed_executor_backend == "external_launcher"
+        and parallel.world_size > 1
+    ):
+        raise ValueError(
+            "KV connector API V2 does not support multi-rank external_launcher yet"
+        )
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     name, entry = _entry(kv_transfer_config)

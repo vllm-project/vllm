@@ -61,12 +61,10 @@ class TransferJob(msgspec.Struct, array_like=True, frozen=True):
 
 class JobResult(msgspec.Struct, array_like=True, frozen=True):
     """A worker's result for a job, sent once the worker's GPU accesses for it
-    have finished. `failed_blocks` names the GPU blocks of a failed load that
-    hold no valid KV (empty: all of them)."""
+    have finished."""
 
     job_id: int
     ok: bool
-    failed_blocks: list[GroupBlocks] = []
 
 
 class SubmitJobs(msgspec.Struct, tag=True, array_like=True):
@@ -75,13 +73,6 @@ class SubmitJobs(msgspec.Struct, tag=True, array_like=True):
 
 class CancelJobs(msgspec.Struct, tag=True, array_like=True):
     job_ids: list[int]
-
-
-class ConnectorMessage(msgspec.Struct, tag=True, array_like=True):
-    """A connector-private message between its scheduler half and a worker."""
-
-    connector: str
-    payload: bytes
 
 
 class JobResults(msgspec.Struct, tag=True, array_like=True):
@@ -93,9 +84,9 @@ class WorkerFailed(msgspec.Struct, tag=True, array_like=True):
 
 
 # Engine core -> worker.
-Command = SubmitJobs | CancelJobs | ConnectorMessage
+Command = SubmitJobs | CancelJobs
 # Worker -> engine core.
-Report = JobResults | ConnectorMessage | WorkerFailed
+Report = JobResults | WorkerFailed
 
 encode = msgspec.msgpack.Encoder().encode
 decode_command = msgspec.msgpack.Decoder(Command).decode

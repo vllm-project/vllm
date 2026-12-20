@@ -34,7 +34,6 @@ from vllm.distributed.kv_transfer.kv_connector.v2.channel import WorkerChannel
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     CancelJobs,
     Command,
-    ConnectorMessage,
     JobResult,
     JobResults,
     Report,
@@ -75,9 +74,11 @@ class EventWaiter(Generic[T]):
     def put(self, event: torch.Event, value: T) -> None:
         self._queue.put((event, value))
 
-    def close(self) -> None:
+    def close(self) -> bool:
+        """Stop the waiter thread. Returns True if it exited before timeout."""
         self._queue.put(None)
         self._thread.join(timeout=5)
+        return not self._thread.is_alive()
 
     def _run(self) -> None:
         try:
@@ -134,7 +135,6 @@ class KVConnectorWorkerRuntime:
                 kv_cache_config,
                 kv_caches,
                 complete=self._complete,
-                send=partial(self._send_message, name),
                 request_poll=partial(self._request_poll, name),
                 on_error=self._on_helper_error,
             )
@@ -152,6 +152,7 @@ class KVConnectorWorkerRuntime:
         # job_id -> connector name for submitted jobs, so cancels route cleanly.
         self._job_owner: dict[int, str] = {}
         self._stopping = False
+        self._closed = False
         self._thread: threading.Thread | None = None
 
     def init_channel(
@@ -199,7 +200,7 @@ class KVConnectorWorkerRuntime:
         self._wake()
 
     def _wake(self) -> None:
-        with contextlib.suppress(BlockingIOError):
+        with contextlib.suppress(OSError):
             os.write(self._wake_w, b"\0")
 
     def _request_poll(self, connector: str) -> None:
@@ -215,9 +216,6 @@ class KVConnectorWorkerRuntime:
                 self._job_owner.pop(r.job_id, None)
             self._post(JobResults(list(results)))
 
-    def _send_message(self, connector: str, payload: bytes) -> None:
-        self._post(ConnectorMessage(connector, payload))
-
     def _post(self, report: Report) -> None:
         self._outbox.append(report)
         # The connector thread sends its outbox before it next waits.
@@ -228,6 +226,7 @@ class KVConnectorWorkerRuntime:
         channel = self._channel
         assert channel is not None
         self._connector_thread_id = threading.get_ident()
+        failed = False
         try:
             torch.accelerator.set_device_index(self._device)
             # Copies a connector orders after the current stream need no ordering
@@ -256,11 +255,12 @@ class KVConnectorWorkerRuntime:
                 while self._outbox:
                     channel.send(self._outbox.popleft())
         except Exception as e:
+            failed = True
             logger.exception("KV connector worker thread failed")
             with contextlib.suppress(Exception):
                 channel.send(WorkerFailed(f"{type(e).__name__}: {e}"))
         finally:
-            channel.close()
+            channel.close(flush_reports=failed)
 
     def _handle(self, command: Command) -> None:
         if isinstance(command, SubmitJobs):
@@ -277,9 +277,6 @@ class KVConnectorWorkerRuntime:
                     by_owner[owner].append(job_id)
             for owner, job_ids in by_owner.items():
                 self.connectors[owner].cancel(job_ids)
-        else:
-            assert isinstance(command, ConnectorMessage)
-            self.connectors[command.connector].on_message(command.payload)
 
     def _submit_ready(self) -> None:
         if not self._waiting:
@@ -299,13 +296,27 @@ class KVConnectorWorkerRuntime:
             self.connectors[owner].submit(owner_jobs)
 
     def shutdown(self) -> None:
+        if self._closed:
+            return
         self._stopping = True
-        if self._step_waiter is not None:
-            self._step_waiter.close()
+        step_waiter_stopped = (
+            self._step_waiter.close() if self._step_waiter is not None else True
+        )
         self._wake()
         if self._thread is not None:
             self._thread.join(timeout=5)
+        if self._thread is not None and self._thread.is_alive():
+            # Do not tear down connector memory or wake pipe while the connector
+            # thread may still be inside submit() / poll() / _wake().
+            raise RuntimeError(
+                "KV connector worker thread did not stop before shutdown"
+            )
         for connector in self.connectors.values():
             connector.shutdown()
+        if not step_waiter_stopped:
+            raise RuntimeError(
+                "KV connector step waiter thread did not stop before shutdown"
+            )
+        self._closed = True
         os.close(self._wake_r)
         os.close(self._wake_w)

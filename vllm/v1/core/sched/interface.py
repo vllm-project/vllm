@@ -220,6 +220,10 @@ class SchedulerInterface(ABC):
         """Whether nothing can progress until a KV transfer job reports."""
         return False
 
+    def apply_kv_transfer_reports(self) -> dict[int, "EngineCoreOutputs"]:
+        """Drain and apply queued V2 KV transfer reports without stepping."""
+        return {}
+
     @property
     @abstractmethod
     def pause_state(self) -> PauseState:

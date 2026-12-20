@@ -16,6 +16,7 @@ data received on a socket it listens on. A sender that finds its peer not yet
 connected waits for the peer's first, empty message.
 """
 
+import contextlib
 import os
 import queue
 import threading
@@ -110,8 +111,14 @@ class WorkerChannel:
         except zmq.Again:
             return None
 
-    def close(self) -> None:
-        close_sockets([self.reports, self.commands])
+    def close(self, *, flush_reports: bool = False) -> None:
+        if flush_reports:
+            # Give a terminal WorkerFailed message a short window to flush while
+            # closing the command socket immediately so new sends fail fast.
+            self.commands.close(linger=0)
+            self.reports.close(linger=1000)
+        else:
+            close_sockets([self.reports, self.commands])
         self._ctx.term()
 
 
@@ -193,13 +200,33 @@ class EngineChannel:
 
     def _receive(self, sockets: list[zmq.Socket]) -> None:
         poller = zmq.Poller()
-        for socket in sockets:
+        rank_of: dict[zmq.Socket, int] = {}
+        monitor_rank: dict[zmq.Socket, int] = {}
+        monitors: list[zmq.Socket] = []
+        for rank, socket in enumerate(sockets):
             poller.register(socket, zmq.POLLIN)
-        rank_of = {socket: rank for rank, socket in enumerate(sockets)}
+            rank_of[socket] = rank
+            monitor = socket.get_monitor_socket(zmq.EVENT_DISCONNECTED)
+            poller.register(monitor, zmq.POLLIN)
+            monitor_rank[monitor] = rank
+            monitors.append(monitor)
         try:
             while True:
-                for socket, _ in poller.poll():
-                    self._incoming.put((rank_of[socket], decode_report(socket.recv())))
+                ready = [socket for socket, _ in poller.poll()]
+                # Drain reports before disconnect monitors so a terminal
+                # WorkerFailed frame is queued ahead of the peer disconnect.
+                for socket in ready:
+                    if (rank := rank_of.get(socket)) is not None:
+                        self._incoming.put((rank, decode_report(socket.recv())))
+                for socket in ready:
+                    if (rank := monitor_rank.get(socket)) is not None:
+                        socket.recv_multipart()
+                        poller.unregister(socket)
+                        self._incoming.put(
+                            RuntimeError(
+                                f"KV connector worker {rank} channel disconnected"
+                            )
+                        )
                 self._call_wake()
         except zmq.ContextTerminated:
             pass
@@ -208,6 +235,10 @@ class EngineChannel:
             self._incoming.put(e)
             self._call_wake()
         finally:
+            for socket in sockets:
+                with contextlib.suppress(Exception):
+                    socket.disable_monitor()
+            close_sockets(monitors)
             close_sockets(sockets)
 
     def take(self) -> list[tuple[int, Report]]:
@@ -219,8 +250,11 @@ class EngineChannel:
             except queue.Empty:
                 return reports
             if isinstance(item, Exception):
-                # The receiver thread has stopped: every later take fails too.
+                # Keep the error for subsequent calls, but deliver any earlier
+                # reports (such as WorkerFailed) before raising the disconnect.
                 self._incoming.put(item)
+                if reports:
+                    return reports
                 raise RuntimeError("The KV connector channel stopped") from item
             reports.append(item)
 

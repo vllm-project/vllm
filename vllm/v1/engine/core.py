@@ -121,7 +121,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
-from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -715,12 +715,7 @@ class EngineCore:
         if not self.scheduler.has_requests():
             return {}, False
         if self.scheduler.waits_only_for_kv_transfers():
-            return (
-                self.scheduler.update_from_output(
-                    SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
-                ),
-                False,
-            )
+            return self.scheduler.apply_kv_transfer_reports(), False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
@@ -846,12 +841,7 @@ class EngineCore:
 
         elif not batch_queue:
             if self.scheduler.waits_only_for_kv_transfers():
-                return (
-                    self.scheduler.update_from_output(
-                        SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
-                    ),
-                    False,
-                )
+                return self.scheduler.apply_kv_transfer_reports(), False
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
@@ -973,9 +963,13 @@ class EngineCore:
 
         self.model_executor.reset_mm_cache()
 
+    def _apply_kv_transfer_reports(self) -> None:
+        self.scheduler.apply_kv_transfer_reports()
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
+        self._apply_kv_transfer_reports()
         return self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
@@ -1100,10 +1094,9 @@ class EngineCore:
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
-        if clear_cache and not reset_connector:
-            # Pending connector stores still read the KV cache that a sleep
-            # discards. Step until they finish, as EngineCoreProc does before
-            # it completes a pause.
+        if clear_cache and (not reset_connector or self.kv_channel is not None):
+            # Pending connector stores still read the KV cache that a sleep or
+            # cache reset discards. Drain them before resetting caches.
             while self.scheduler.has_requests() or self.batch_queue:
                 _, model_executed = self.step_fn()
                 self.post_step(model_executed)
@@ -2025,24 +2018,30 @@ class EngineCoreProc(EngineCore):
         return model_executed
 
     def _apply_kv_transfer_reports(self) -> None:
-        outputs = self.scheduler.update_from_output(
-            SchedulerOutput.make_empty(), EMPTY_MODEL_RUNNER_OUTPUT
-        )
-        for output in outputs.items():
+        for output in self.scheduler.apply_kv_transfer_reports().items():
             self.output_queue.put_nowait(output)
 
     def _wait_for_kv_transfers(self) -> bool:
         """KV connector API V2: when nothing can progress until a transfer job
-        reports, sleep until a report or a client request arrives, then apply
-        the reports."""
+        reports, sleep until a report, a client request, or a shutdown deadline
+        arrives, then apply the reports."""
         if self.kv_channel is None or not self.scheduler.waits_only_for_kv_transfers():
             return False
         wake = partial(
             self.input_queue.put_nowait, (EngineCoreRequestType.WAKEUP, None)
         )
         if self.kv_channel.wake_on_report(wake):
-            with get_watch_dog().disable():
-                request = self.input_queue.get()
+            timeout = (
+                max(0.0, self._shutdown_deadline - time.monotonic())
+                if self.shutdown_state != EngineShutdownState.RUNNING
+                else None
+            )
+            try:
+                with get_watch_dog().disable():
+                    request = self.input_queue.get(timeout=timeout)
+            except queue.Empty:
+                self._apply_kv_transfer_reports()
+                return True
             if request[0] != EngineCoreRequestType.WAKEUP:
                 # Apply any reports that arrived before handling the request
                 # (e.g. a prefix-cache reset or a new request after a store).

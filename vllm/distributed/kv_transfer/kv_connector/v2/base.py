@@ -11,7 +11,6 @@ A worker half (`KVConnectorWorker`) runs on the worker's connector thread,
 never on the model thread.
 """
 
-import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
@@ -21,26 +20,16 @@ from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     ConnectorEnd,
     GPUBlocks,
-    GroupBlocks,
     JobResult,
     TransferJob,
 )
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.distributed.kv_events import KVCacheEvent
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.core.kv_cache_utils import BlockHash
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
     from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-# (group_id, block_id, boundary_tokens) snapshot for recurrent/Mamba state.
-BoundaryStateOffload = tuple[int, int, int]
-
-
-class SaveReason(enum.Enum):
-    COMPUTED = enum.auto()
-    FINISHED = enum.auto()
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,22 +48,19 @@ class RequestInfo:
 
 class JobSpec(NamedTuple):
     """A transfer requested by a scheduler-side connector. Core assigns the job
-    id, pins GPU blocks, and computes `after_step` unless explicitly set."""
+    id, pins GPU blocks, and computes `after_step`."""
 
     connector: str
     request_id: str | None
     src: GPUBlocks | ConnectorEnd
     dst: GPUBlocks | ConnectorEnd
-    after_step: int | None = None
 
 
 class FinishedJob(NamedTuple):
-    """A job every worker has reported. `failed_blocks` lists the GPU blocks
-    a failed load left without valid KV, if the workers named them."""
+    """A job every worker has reported."""
 
     job: TransferJob
     ok: bool
-    failed_blocks: list[GroupBlocks]
 
 
 class TransferOutcomes(NamedTuple):
@@ -101,11 +87,9 @@ class KVConnectorCapabilities(NamedTuple):
     kv_cache_access: KVCacheAccess = KVCacheAccess.IN_PROCESS
     supports_sleep_mode: bool = False
     requires_piecewise_for_cudagraph: bool = False
-    supports_hma: bool = True
+    supports_hma: bool = False
     required_kvcache_layout: str | None = None
     only_restores_canonical_kv: bool = True
-    supports_checkpointing: bool = False
-    requires_block_hashes: bool = True
 
 
 class KVStoreConnector(ABC):
@@ -148,12 +132,12 @@ class KVStoreConnector(ABC):
         self,
         request: RequestInfo,
         block_hashes: Sequence["BlockHash"],
-        gpu_blocks: GPUBlocks,
+        resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-        boundary_states: Sequence[BoundaryStateOffload],
-        reason: SaveReason,
     ) -> list[JobSpec]:
-        """Offer computed GPU KV to the store; return jobs for accepted keys."""
+        """Offer computed GPU KV to the store; return jobs for accepted keys.
+        `resolve_blocks` materializes the request's GPU block table lazily so
+        steps with no eligible chunks avoid copying block IDs."""
 
     @abstractmethod
     def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
@@ -167,10 +151,8 @@ class KVStoreConnector(ABC):
         self,
         request: RequestInfo,
         block_hashes: Sequence["BlockHash"],
-        gpu_blocks: GPUBlocks,
+        resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-        boundary_states: Sequence[BoundaryStateOffload],
-        finished_partial_tails: Sequence[tuple[int, int, int]] = (),
     ) -> tuple[bool, list[JobSpec]]:
         """Handle request completion before its blocks are freed.
 
@@ -188,23 +170,17 @@ class KVStoreConnector(ABC):
     def retry_held_saves(
         self,
         resolve_request: Callable[
-            [str], tuple[RequestInfo, Sequence["BlockHash"], GPUBlocks] | None
+            [str],
+            tuple[RequestInfo, Sequence["BlockHash"], Callable[[], GPUBlocks]] | None,
         ],
     ) -> list[JobSpec]:
         """Offer held finished requests again when capacity may have freed."""
         return []
 
-    def on_message(self, rank: int, payload: bytes) -> None:
-        """A message from the worker half on worker `rank`."""
-        return
-
     def reset_cache(self) -> bool:
         """Synchronously reset the store cache when idle. Returns False if busy
         or unsupported."""
         return False
-
-    def take_events(self) -> Sequence["KVCacheEvent"]:
-        return ()
 
     def get_stats(self) -> "KVConnectorStats | None":
         return None
@@ -217,11 +193,10 @@ class KVConnectorWorker(ABC):
     """Worker half of a V2 connector, one per connector per worker process.
     Called only on the worker's connector thread; methods must return promptly.
 
-    `complete` reports job results, `send` sends a message to the scheduler
-    half, `request_poll` has the connector thread call `poll()`, and `on_error`
-    forwards a terminal error from a helper thread; all four are thread-safe.
-    A job is reported only once the worker's GPU accesses for it have finished,
-    also when it is cancelled.
+    `complete` reports job results, `request_poll` has the connector thread
+    call `poll()`, and `on_error` forwards a terminal error from a helper
+    thread; all three are thread-safe. A job is reported only once the worker's
+    GPU accesses for it have finished, also when it is cancelled.
     """
 
     def __init__(
@@ -232,14 +207,12 @@ class KVConnectorWorker(ABC):
         kv_cache_config: "KVCacheConfig",
         kv_caches: "KVCacheViews",
         complete: Callable[[Sequence[JobResult]], None],
-        send: Callable[[bytes], None],
         request_poll: Callable[[], None],
         on_error: Callable[[Exception], None],
     ):
         self.name = name
         self.rank = rank
         self.complete = complete
-        self.send = send
         self.request_poll = request_poll
         self.on_error = on_error
 
@@ -249,10 +222,6 @@ class KVConnectorWorker(ABC):
 
     def cancel(self, job_ids: Collection[int]) -> None:
         """Stop `job_ids` early if possible. Their results still follow."""
-        return
-
-    def on_message(self, payload: bytes) -> None:
-        """A message from the scheduler half."""
         return
 
     def poll(self) -> None:

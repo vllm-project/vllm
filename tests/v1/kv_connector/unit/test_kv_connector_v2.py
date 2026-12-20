@@ -27,7 +27,6 @@ from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     KVStoreConnector,
     LookupOutcome,
     RequestInfo,
-    SaveReason,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.channel import (
     EngineChannel,
@@ -38,7 +37,6 @@ from vllm.distributed.kv_transfer.kv_connector.v2.jobs import KVTransferJobs
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     CancelJobs,
     ConnectorEnd,
-    ConnectorMessage,
     GPUBlocks,
     GroupBlocks,
     JobResult,
@@ -96,18 +94,13 @@ class _Store(KVStoreConnector):
         self,
         request,
         block_hashes,
-        gpu_blocks,
+        resolve_blocks,
         num_computed_tokens,
-        boundary_states,
-        reason,
     ) -> list[JobSpec]:
         return []
 
     def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
         self.events.append([(done.job.job_id, done.ok) for done in finished])
-
-    def on_message(self, rank: int, payload: bytes) -> None:
-        self.events.append(payload)
 
 
 def _open_channel(
@@ -337,7 +330,7 @@ def test_sending_to_a_stopped_worker_fails_at_once(monkeypatch):
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "60")
     channel, (worker,) = _open_channel(1)
     try:
-        channel.send(ConnectorMessage("test", b"first"))
+        channel.send(CancelJobs([]))
         _recv(worker)
         reported = threading.Event()
         channel.wake_on_report(reported.set)
@@ -349,7 +342,7 @@ def test_sending_to_a_stopped_worker_fails_at_once(monkeypatch):
 
         def send_fails() -> bool:
             try:
-                channel.send(ConnectorMessage("test", b"again"))
+                channel.send(CancelJobs([]))
             except RuntimeError as e:
                 errors.append(e)
             return bool(errors)
@@ -365,7 +358,6 @@ class _Worker(KVConnectorWorker):
     """Records submitted jobs and completes them at once."""
 
     submitted: list[TransferJob] = []
-    messages: list[bytes] = []
 
     def submit(self, jobs: Sequence[TransferJob]) -> None:
         type(self).submitted.extend(jobs)
@@ -373,9 +365,6 @@ class _Worker(KVConnectorWorker):
 
     def cancel(self, job_ids: Collection[int]) -> None:
         pass
-
-    def on_message(self, payload: bytes) -> None:
-        type(self).messages.append(payload)
 
 
 def _runtime(connector_cls: type[KVConnectorWorker]):
@@ -401,7 +390,7 @@ def _job(job_id: int, after_step: int) -> TransferJob:
 def test_worker_starts_a_job_only_after_its_step_completed_on_device():
     """The connector thread holds a job until the model thread's step it
     depends on has completed on the GPU, without the model thread's help."""
-    _Worker.submitted, _Worker.messages = [], []
+    _Worker.submitted = []
     runtime, channel = _runtime(_Worker)
     try:
         # Step 1 is a long GPU kernel; the model thread records it at once.
@@ -411,16 +400,19 @@ def test_worker_starts_a_job_only_after_its_step_completed_on_device():
         step_done.record()
 
         job = _job(1, 1)
+        probe = _job(99, 0)
         channel.send(SubmitJobs([job]))
-        # Commands are handled in order: once the message arrived, so had the job.
-        channel.send(ConnectorMessage("V2TestConnector", b"after"))
-        _wait_for(lambda: _Worker.messages == [b"after"])
-        assert not step_done.query() and not _Worker.submitted
+        # Commands are handled in order: once the step-0 probe completes, job 1
+        # has been received and held waiting on step 1.
+        channel.send(SubmitJobs([probe]))
+        [(_, probe_report)] = _take(channel, 1)
+        assert probe_report == JobResults([JobResult(99, True)])
+        assert not step_done.query() and _Worker.submitted == [probe]
 
         [(_, report)] = _take(channel, 1)
         assert step_done.query()
         assert report == JobResults([JobResult(1, True)])
-        assert _Worker.submitted == [job]
+        assert _Worker.submitted == [probe, job]
     finally:
         torch.accelerator.synchronize()
         runtime.shutdown()
@@ -429,7 +421,7 @@ def test_worker_starts_a_job_only_after_its_step_completed_on_device():
 
 def test_results_that_arrive_together_reach_the_connector_together():
     """Jobs finished by consecutive results are handed over in one batch per
-    connector; a connector message or connector switch keeps ordering."""
+    connector; a connector switch keeps ordering."""
     pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
     channel, (worker,) = _open_channel(1)
     store_a = _Store("a")
@@ -449,10 +441,9 @@ def test_results_that_arrive_together_reach_the_connector_together():
         )
         j1, j2, j3, j4 = (job.job_id for job in _recv(worker).jobs)
         worker.send(JobResults([JobResult(j1, True), JobResult(j2, True)]))
-        worker.send(ConnectorMessage("a", b"between"))
         worker.send(JobResults([JobResult(j3, True), JobResult(j4, False)]))
-        outcomes = jobs.apply(_take(channel, 3))
-        assert store_a.events == [[(j1, True)], b"between", [(j3, True), (j4, False)]]
+        outcomes = jobs.apply(_take(channel, 2))
+        assert store_a.events == [[(j1, True)], [(j3, True), (j4, False)]]
         assert store_b.events == [[(j2, True)]]
         assert outcomes is not None
         assert outcomes.finished_loads == {"r2"}
@@ -466,7 +457,7 @@ def test_results_that_arrive_together_reach_the_connector_together():
 def test_job_starts_whether_its_step_completed_before_or_after_it_arrived():
     """A job whose step already completed starts at once; a job waiting for a
     step starts when that step completes, with no message after it."""
-    _Worker.submitted, _Worker.messages = [], []
+    _Worker.submitted = []
     runtime, channel = _runtime(_Worker)
     try:
         runtime.record_step(1)
@@ -475,9 +466,9 @@ def test_job_starts_whether_its_step_completed_before_or_after_it_arrived():
         assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(1, True)])]
 
         channel.send(SubmitJobs([_job(2, 2)]))
-        channel.send(ConnectorMessage("V2TestConnector", b"after"))
-        _wait_for(lambda: _Worker.messages == [b"after"])
-        assert [j.job_id for j in _Worker.submitted] == [1]
+        channel.send(SubmitJobs([_job(99, 0)]))
+        assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(99, True)])]
+        assert [j.job_id for j in _Worker.submitted] == [1, 99]
         runtime.record_step(2)
         assert [r for _, r in _take(channel, 1)] == [JobResults([JobResult(2, True)])]
     finally:
@@ -722,10 +713,8 @@ def test_v2_offloading_store_chunked_load_and_group_normalization(tmp_path):
         save_specs = store.prepare_save(
             info,
             hashes,
-            GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])]),
+            lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])]),
             num_computed_tokens=64,
-            boundary_states=(),
-            reason=SaveReason.COMPUTED,
         )
         assert len(save_specs) == 1
         # Busy reset must be refused while save is in flight.
@@ -739,7 +728,7 @@ def test_v2_offloading_store_chunked_load_and_group_normalization(tmp_path):
             save_specs[0].dst,
             1,
         )
-        store.on_transfers_done([FinishedJob(save_job, True, [])])
+        store.on_transfers_done([FinishedJob(save_job, True)])
 
         # Full-prompt external lookup hits all 64 tokens (scheduler backs off 1
         # token after caching all full blocks in _update_waiting_for_remote_kv).
@@ -778,7 +767,7 @@ def test_v2_offloading_store_chunked_load_and_group_normalization(tmp_path):
             load_specs[0].dst,
             0,
         )
-        store.on_transfers_done([FinishedJob(load_job, True, [])])
+        store.on_transfers_done([FinishedJob(load_job, True)])
 
         # Idle reset succeeds and clears the CPU store.
         assert store.reset_cache()
@@ -833,3 +822,329 @@ def test_v2_config_and_metrics_bypass_v1_factory(monkeypatch):
     assert not kv_connector_may_load_foreign_kv(vllm_cfg)
     logging_helper = KVConnectorLogging(kv_cfg)
     assert logging_helper.connector_cls is None
+
+
+def test_zeroing_fence_and_aborted_async_load_clears_computed_tokens(tmp_path):
+    """Rolled-back blocks still in `new_block_ids_to_zero` receive the step's
+    `freed_step` fence, and aborting an unfinished V2 async load clears the
+    optimistic `num_computed_tokens` before freeing."""
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        async_scheduling=False,
+    )
+    channel, (worker,) = _open_channel(1)
+    store = _Store()
+    kv_v2 = KVConnectorV2(
+        scheduler.vllm_config,
+        scheduler.kv_cache_config,
+        scheduler.kv_cache_manager,
+        {"test": store},
+    )
+    kv_v2.jobs.bind(channel)
+    scheduler.kv_v2 = kv_v2
+    pool = scheduler.kv_cache_manager.block_pool
+
+    try:
+        # Block freed before step 1 begins (freed_step=0), but still queued
+        # for KV zeroing in step 1: mark_blocks_used_in_step raises it to 1.
+        [zero_block] = pool.get_new_blocks(1)
+        pool.free_blocks([zero_block])
+        assert zero_block.freed_step == 0
+        step = kv_v2.jobs.begin_step()
+        assert step == 1
+        kv_v2.jobs.mark_blocks_used_in_step([zero_block.block_id], step)
+        assert zero_block.freed_step == 1
+        [reallocated] = pool.get_new_blocks(1)
+        assert reallocated.block_id == zero_block.block_id
+        kv_v2.jobs.dispatch([_load([reallocated.block_id], request_id="r_zero")])
+        [zero_load] = _recv(worker).jobs
+        assert zero_load.after_step == 1
+        worker.send(JobResults([JobResult(zero_load.job_id, True)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        kv_v2.take_outcomes()
+        pool.free_blocks([reallocated])
+
+        # Aborting an unfinished WAITING_FOR_REMOTE_KVS request resets the
+        # optimistic num_computed_tokens to 0 before _free_request runs.
+        from tests.v1.core.utils import create_requests
+
+        [req] = create_requests(num_requests=1, num_tokens=32, block_size=16)
+        scheduler.add_request(req)
+        req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+        req.num_computed_tokens = 32
+        scheduler._kv_transfer_req_ids.add(req.request_id)
+        [blk] = pool.get_new_blocks(1)
+        kv_v2.jobs.dispatch([_load([blk.block_id], request_id=req.request_id)])
+        [job] = _recv(worker).jobs
+
+        scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_ABORTED)
+        assert req.num_computed_tokens == 0
+        cancel = _recv(worker)
+        assert cancel == CancelJobs([job.job_id])
+        worker.send(JobResults([JobResult(job.job_id, False)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        assert scheduler.apply_kv_transfer_reports() == {}
+        pool.free_blocks([blk])
+    finally:
+        worker.close()
+        channel.close()
+
+
+def test_v2_offloading_policies_preemption_lazy_blocks_and_oversized_drain(tmp_path):
+    """V2 OffloadingStoreConnector honors `offload_prompt_only` (without
+    resolving block tables on decode), `access_mode`, preemption cursor reset,
+    permanent drain release when prompt exceeds CPU cache, and startup guards."""
+    from vllm.config.kv_events import KVEventsConfig
+    from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
+    from vllm.v1.kv_cache_interface import KVCacheStage
+
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+
+    def _make_sched_and_cfg(extra_config: dict):
+        sched = create_scheduler(
+            model=str(tmp_path),
+            enable_prefix_caching=True,
+            block_size=16,
+        )
+        grp = sched.kv_cache_config.kv_cache_groups[0]
+        sched.kv_cache_config.pipeline_stages = (
+            KVCacheStage(
+                bytes_per_block=grp.page_size_bytes,
+                layers=frozenset(grp.layer_names),
+            ),
+        )
+        sched.vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_api_version=2,
+            kv_connector_extra_config=extra_config,
+        )
+        return sched, grp.page_size_bytes
+
+    # 1. Capabilities advertise supports_sleep_mode=False and supports_hma=False.
+    page_bytes_min = 1 << 20
+    sched, page_bytes = _make_sched_and_cfg({"cpu_bytes_to_use": page_bytes_min})
+    caps = v2_factory.get_capabilities(
+        sched.vllm_config.kv_transfer_config, sched.vllm_config
+    )
+    assert not caps.supports_sleep_mode
+    assert not caps.supports_hma
+
+    # 2. Startup guards: KV events, HMA (>1 group), multi-rank external_launcher.
+    sched.vllm_config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
+    with pytest.raises(ValueError, match="KV cache events"):
+        OffloadingStoreConnector(
+            "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
+        )
+    sched.vllm_config.kv_events_config = None
+
+    sched.kv_cache_config.kv_cache_groups.append(
+        sched.kv_cache_config.kv_cache_groups[0]
+    )
+    with pytest.raises(ValueError, match="HMA"):
+        OffloadingStoreConnector(
+            "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
+        )
+    sched.kv_cache_config.kv_cache_groups.pop()
+
+    sched.vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
+    sched.vllm_config.parallel_config.tensor_parallel_size = 2
+    sched.vllm_config.parallel_config.world_size = 2
+    with pytest.raises(ValueError, match="external_launcher"):
+        v2_factory.create_stores(sched.vllm_config, sched.kv_cache_config)
+
+    # 3. offload_prompt_only=True (default): lazy resolve_blocks skipped on decode,
+    #    and preemption resets save cursors on lookup().
+    sched, page_bytes = _make_sched_and_cfg({"cpu_bytes_to_use": page_bytes_min})
+    store = OffloadingStoreConnector(
+        "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
+    )
+    try:
+        hashes = [BlockHash(f"p{i}".encode()) for i in range(4)]
+        prefill_info = RequestInfo(
+            request_id="r1", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=32
+        )
+        store.on_new_request(prefill_info)
+        resolved_calls = 0
+
+        def resolve_blocks() -> GPUBlocks:
+            nonlocal resolved_calls
+            resolved_calls += 1
+            return GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])])
+
+        specs = store.prepare_save(prefill_info, hashes, resolve_blocks, 32)
+        assert len(specs) == 1
+        assert resolved_calls == 1
+        job = TransferJob(
+            1, specs[0].connector, specs[0].request_id, specs[0].src, specs[0].dst, 1
+        )
+        store.on_transfers_done([FinishedJob(job, True)])
+
+        # Decode adds tokens past num_prompt_tokens=32: skipped without resolving.
+        decode_info = RequestInfo(
+            request_id="r1", num_prompt_tokens=32, num_tokens=64, num_computed_tokens=64
+        )
+        assert store.prepare_save(decode_info, hashes, resolve_blocks, 64) == []
+        assert resolved_calls == 1
+
+        # Evict CPU cache and simulate preemption restart via lookup(): cursor
+        # resets so chunks 0..1 are offered again on recomputation.
+        assert store.reset_cache()
+        assert store.lookup(prefill_info, hashes, 0, 32) is None
+        specs_again = store.prepare_save(prefill_info, hashes, resolve_blocks, 32)
+        assert len(specs_again) == 1
+    finally:
+        store.shutdown()
+
+    # 4. access_mode="read" rejects saves; access_mode="write" skips lookups.
+    sched_r, _ = _make_sched_and_cfg(
+        {"cpu_bytes_to_use": page_bytes_min, "access_mode": "read"}
+    )
+    store_r = OffloadingStoreConnector(
+        "OffloadingConnector", sched_r.vllm_config, sched_r.kv_cache_config
+    )
+    try:
+        info = RequestInfo(request_id="rr", num_prompt_tokens=32, num_tokens=32)
+        store_r.on_new_request(info)
+        assert (
+            store_r.prepare_save(
+                info,
+                [BlockHash(b"a"), BlockHash(b"b")],
+                lambda: (_ for _ in ()).throw(AssertionError("should not resolve")),
+                32,
+            )
+            == []
+        )
+    finally:
+        store_r.shutdown()
+
+    sched_w, _ = _make_sched_and_cfg(
+        {"cpu_bytes_to_use": page_bytes_min, "access_mode": "write"}
+    )
+    store_w = OffloadingStoreConnector(
+        "OffloadingConnector", sched_w.vllm_config, sched_w.kv_cache_config
+    )
+    try:
+        hashes = [BlockHash(b"w0"), BlockHash(b"w1")]
+        info = RequestInfo(request_id="rw", num_prompt_tokens=32, num_tokens=32)
+        store_w.on_new_request(info)
+        specs = store_w.prepare_save(
+            info,
+            hashes,
+            lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2])]),
+            32,
+        )
+        assert len(specs) == 1
+        job = TransferJob(
+            1, specs[0].connector, specs[0].request_id, specs[0].src, specs[0].dst, 1
+        )
+        store_w.on_transfers_done([FinishedJob(job, True)])
+        assert store_w.lookup(info, hashes, 0, 32) is None
+    finally:
+        store_w.shutdown()
+
+    # 5. Finished request larger than CPU cache (2 chunks vs 1-chunk cache):
+    #    must release once the sole in-flight chunk finishes instead of leaking.
+    from vllm.utils.math_utils import round_up
+    from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+
+    one_chunk_bytes = round_up(page_bytes, CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
+    sched_small, _ = _make_sched_and_cfg({"cpu_bytes_to_use": one_chunk_bytes})
+    store_small = OffloadingStoreConnector(
+        "OffloadingConnector", sched_small.vllm_config, sched_small.kv_cache_config
+    )
+    assert store_small._spec.num_chunks == 1
+    try:
+        hashes = [BlockHash(b"s0"), BlockHash(b"s1")]
+        info = RequestInfo(
+            request_id="rbig",
+            num_prompt_tokens=32,
+            num_tokens=32,
+            num_computed_tokens=32,
+        )
+        store_small.on_new_request(info)
+        resolve_big = lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2])])  # noqa: E731
+        # Chunk 0 fits; chunk 1 is retried.
+        specs = store_small.prepare_save(info, hashes, resolve_big, 32)
+        assert len(specs) == 1
+        hold, final_specs = store_small.on_request_finished(
+            info, hashes, resolve_big, 32
+        )
+        assert hold
+        assert final_specs == []
+
+        # Complete chunk 0: retry runs with no remaining in-flight transfer and
+        # releases the request immediately instead of holding GPU blocks forever.
+        job = TransferJob(
+            1, specs[0].connector, specs[0].request_id, specs[0].src, specs[0].dst, 1
+        )
+        store_small.on_transfers_done([FinishedJob(job, True)])
+        assert (
+            store_small.retry_held_saves(
+                lambda rid: (info, hashes, resolve_big) if rid == "rbig" else None
+            )
+            == []
+        )
+        assert not store_small.has_held_requests()
+        assert store_small.take_released_requests() == {"rbig"}
+    finally:
+        store_small.shutdown()
+
+
+def test_reset_preflight_preserves_running_and_channel_disconnect_wakes(tmp_path):
+    """Busy V2 reset_prefix_cache returns False before preempting running
+    requests, and EngineChannel wakes on peer disconnect even without
+    WorkerFailed or a subsequent command send."""
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        enable_prefix_caching=True,
+        async_scheduling=False,
+    )
+    channel, (worker,) = _open_channel(1)
+    store = _Store()
+    kv_v2 = KVConnectorV2(
+        scheduler.vllm_config,
+        scheduler.kv_cache_config,
+        scheduler.kv_cache_manager,
+        {"test": store},
+    )
+    kv_v2.jobs.bind(channel)
+    scheduler.kv_v2 = kv_v2
+    pool = scheduler.kv_cache_manager.block_pool
+
+    try:
+        from tests.v1.core.utils import create_requests
+
+        [req] = create_requests(num_requests=1, num_tokens=16, block_size=16)
+        scheduler.add_request(req)
+        scheduler.schedule()
+        assert len(scheduler.running) == 1
+
+        [blk] = pool.get_new_blocks(1)
+        kv_v2.jobs.dispatch([_save([blk.block_id])])
+        [job] = _recv(worker).jobs
+
+        # Must fail preflight without preempting the running request.
+        assert not scheduler.reset_prefix_cache(
+            reset_running_requests=True, reset_connector=True
+        )
+        assert len(scheduler.running) == 1
+
+        worker.send(JobResults([JobResult(job.job_id, True)]))
+        _wait_for(lambda: not channel._incoming.empty())
+        scheduler.apply_kv_transfer_reports()
+        pool.free_blocks([blk])
+
+        # Closing worker's channel without WorkerFailed still wakes the engine
+        # and raises on take() with no further command sent.
+        woken = threading.Event()
+        assert channel.wake_on_report(woken.set)
+        worker.close()
+        assert woken.wait(timeout=_TIMEOUT_S)
+        with pytest.raises(RuntimeError, match="KV connector channel stopped"):
+            channel.take()
+    finally:
+        channel.close()

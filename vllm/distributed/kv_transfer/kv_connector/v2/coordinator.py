@@ -7,16 +7,14 @@ bookkeeping, completely independent of the V1 `KVConnectorBase_V1` hierarchy,
 `KVConnectorMetadata`, and `KVConnectorOutput`.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
-    BoundaryStateOffload,
     JobSpec,
     KVStoreConnector,
     LookupOutcome,
     RequestInfo,
-    SaveReason,
     TransferOutcomes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.jobs import KVTransferJobs
@@ -28,7 +26,6 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.distributed.kv_events import KVCacheEvent
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.core.kv_cache_manager import (
         KVCacheBlocks,
@@ -60,16 +57,13 @@ def _make_request_info(
     )
 
 
-def _gpu_blocks_from_ids(
-    block_ids_by_group: tuple[list[int], ...],
-    *,
-    first_blocks: tuple[int, ...] | None = None,
-) -> GPUBlocks:
-    groups: list[GroupBlocks] = []
-    for group_id, block_ids in enumerate(block_ids_by_group):
-        first_block = 0 if first_blocks is None else first_blocks[group_id]
-        groups.append(GroupBlocks(group_id, first_block, list(block_ids)))
-    return GPUBlocks(groups)
+def _gpu_blocks_from_ids(block_ids_by_group: tuple[list[int], ...]) -> GPUBlocks:
+    return GPUBlocks(
+        [
+            GroupBlocks(group_id, 0, list(block_ids))
+            for group_id, block_ids in enumerate(block_ids_by_group)
+        ]
+    )
 
 
 class KVConnectorV2:
@@ -82,21 +76,18 @@ class KVConnectorV2:
         kv_cache_manager: "KVCacheManager",
         stores: Mapping[str, KVStoreConnector],
     ):
-        self._vllm_config = vllm_config
-        self._kv_cache_config = kv_cache_config
         self._kv_cache_manager = kv_cache_manager
         self._stores: dict[str, KVStoreConnector] = dict(stores)
         _, self._hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
-        self._group_block_sizes = tuple(
-            group.block_size for group in kv_cache_config.kv_cache_groups
-        )
         block_pools = [
             manager.block_pool
             for manager in kv_cache_manager.coordinator.single_type_managers
         ]
-        self.jobs = KVTransferJobs(self._stores, block_pools)
+        self.jobs = KVTransferJobs(
+            self._stores, block_pools, device_pool=kv_cache_manager.block_pool
+        )
 
         # Per-request active load provider (store name) and its lookup outcome.
         self._load_store: dict[str, str] = {}
@@ -106,10 +97,6 @@ class KVConnectorV2:
         self._pending_load_jobs: list[JobSpec] = []
         # Step number begun for the current schedule() pass, if already started.
         self._step_begun: int | None = None
-
-    @property
-    def stores(self) -> Mapping[str, KVStoreConnector]:
-        return self._stores
 
     def on_new_request(self, request: "Request") -> None:
         info = _make_request_info(request)
@@ -179,50 +166,60 @@ class KVConnectorV2:
         if self._step_begun is None:
             self._step_begun = self.jobs.begin_step()
 
+    def _lazy_gpu_blocks(
+        self, fetch: Callable[[], tuple[list[int], ...]]
+    ) -> Callable[[], GPUBlocks]:
+        cached: GPUBlocks | None = None
+
+        def resolve() -> GPUBlocks:
+            nonlocal cached
+            if cached is None:
+                cached = _gpu_blocks_from_ids(fetch())
+            return cached
+
+        return resolve
+
     def on_schedule(
         self,
         scheduler_output: "SchedulerOutput",
         requests: Mapping[str, "Request"],
-        boundary_state_offloads: Mapping[str, list[BoundaryStateOffload]],
     ) -> None:
-        """Finalize step numbering, offer newly computed KV to stores, retry
-        held finished-request drains, and dispatch all jobs on the channel."""
+        """Finalize step numbering, stamp zeroed blocks, offer newly computed
+        KV to stores, retry held finished-request drains, and dispatch jobs."""
         step = (
             self._step_begun if self._step_begun is not None else self.jobs.begin_step()
         )
         self._step_begun = None
         scheduler_output.kv_step = step
+        if scheduler_output.new_block_ids_to_zero:
+            self.jobs.mark_blocks_used_in_step(
+                scheduler_output.new_block_ids_to_zero, step
+            )
 
         specs: list[JobSpec] = []
         if self._pending_load_jobs:
             specs.extend(self._pending_load_jobs)
             self._pending_load_jobs = []
 
-        # Offer newly computed KV for scheduled requests and boundary states.
-        candidate_req_ids = set(scheduler_output.num_scheduled_tokens)
-        candidate_req_ids.update(
-            req_id for req_id in boundary_state_offloads if req_id in requests
-        )
-        for req_id in candidate_req_ids:
+        # Offer newly computed KV for scheduled requests (lazy block resolution
+        # avoids copying block tables on decode steps with no new chunks).
+        for req_id, scheduled in scheduler_output.num_scheduled_tokens.items():
             request = requests[req_id]
-            scheduled = scheduler_output.num_scheduled_tokens.get(req_id, 0)
             hashed_tokens = len(request.block_hashes) * self._hash_block_size
             num_computed_after = min(
                 request.num_computed_tokens + scheduled, hashed_tokens
             )
-            block_ids_by_group = self._kv_cache_manager.get_block_ids(req_id)
-            gpu_blocks = _gpu_blocks_from_ids(block_ids_by_group)
             info = _make_request_info(request, num_computed_tokens=num_computed_after)
-            req_boundaries = boundary_state_offloads.get(req_id, ())
+            resolve_blocks = self._lazy_gpu_blocks(
+                lambda r=req_id: self._kv_cache_manager.get_block_ids(r)
+            )
             for store in self._stores.values():
                 specs.extend(
                     store.prepare_save(
                         info,
                         request.block_hashes,
-                        gpu_blocks,
+                        resolve_blocks,
                         num_computed_after,
-                        req_boundaries,
-                        SaveReason.COMPUTED,
                     )
                 )
 
@@ -233,13 +230,17 @@ class KVConnectorV2:
                 return None
             hashed = len(req.block_hashes) * self._hash_block_size
             computed = min(req.num_computed_tokens, hashed)
-            block_ids = self._kv_cache_manager.get_block_ids_for_computed_tokens(
-                request_id=req_id, num_computed_tokens=req.num_computed_tokens
+            resolve_blocks = self._lazy_gpu_blocks(
+                lambda r=req_id, n=req.num_computed_tokens: (
+                    self._kv_cache_manager.get_block_ids_for_computed_tokens(
+                        request_id=r, num_computed_tokens=n
+                    )
+                )
             )
             return (
                 _make_request_info(req, num_computed_tokens=computed),
                 req.block_hashes,
-                _gpu_blocks_from_ids(block_ids),
+                resolve_blocks,
             )
 
         for store in self._stores.values():
@@ -253,7 +254,6 @@ class KVConnectorV2:
         self,
         request: "Request",
         block_ids: tuple[list[int], ...],
-        finished_partial_tails: Sequence[tuple[int, int, int]] = (),
     ) -> bool:
         """Offer a finished request's final KV to stores before its blocks are
         freed. Returns True if any store still holds the request for a later
@@ -263,7 +263,7 @@ class KVConnectorV2:
         hashed_tokens = len(request.block_hashes) * self._hash_block_size
         num_computed = min(request.num_computed_tokens, hashed_tokens)
         info = _make_request_info(request, num_computed_tokens=num_computed)
-        gpu_blocks = _gpu_blocks_from_ids(block_ids)
+        resolve_blocks = self._lazy_gpu_blocks(lambda: block_ids)
 
         hold = False
         final_specs: list[JobSpec] = []
@@ -271,10 +271,8 @@ class KVConnectorV2:
             store_hold, store_specs = store.on_request_finished(
                 info,
                 request.block_hashes,
-                gpu_blocks,
+                resolve_blocks,
                 num_computed,
-                (),
-                finished_partial_tails,
             )
             hold |= store_hold
             final_specs.extend(store_specs)
@@ -316,12 +314,6 @@ class KVConnectorV2:
         for store in self._stores.values():
             ok = store.reset_cache() and ok
         return ok
-
-    def take_events(self) -> list["KVCacheEvent"]:
-        events: list[KVCacheEvent] = []
-        for store in self._stores.values():
-            events.extend(store.take_events())
-        return events
 
     def get_stats(self) -> "KVConnectorStats | None":
         combined: KVConnectorStats | None = None

@@ -29,9 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     CancelJobs,
-    ConnectorMessage,
     GPUBlocks,
-    GroupBlocks,
     JobResult,
     JobResults,
     Report,
@@ -61,7 +59,6 @@ class _Job:
     pending_ranks: set[int]
     attempt: _LoadAttempt | None = None
     ok: bool = True
-    failed_blocks: list[GroupBlocks] = field(default_factory=list)
 
 
 class KVTransferJobs:
@@ -69,11 +66,17 @@ class KVTransferJobs:
         self,
         connectors: Mapping[str, KVStoreConnector],
         block_pools: Sequence["BlockPool"],
+        device_pool: "BlockPool | None" = None,
     ):
         self._connectors = dict(connectors)
         # By KV cache group id.
         self._block_pools = block_pools
         self._distinct_pools = list({id(p): p for p in block_pools}.values())
+        self._device_pool = (
+            device_pool
+            if device_pool is not None
+            else (block_pools[0] if block_pools else None)
+        )
         # The number of the last step dispatched to the workers.
         self._step = 0
         self._channel: EngineChannel | None = None
@@ -100,6 +103,21 @@ class KVTransferJobs:
         for pool in self._distinct_pools:
             pool.kv_step = self._step
         return self._step
+
+    def mark_blocks_used_in_step(
+        self, block_ids: Sequence[int], step: int | None = None
+    ) -> None:
+        """Stamp device blocks touched by `step` (such as blocks queued for KV
+        zeroing before a same-pass priority preemption rolled back their
+        allocation), so any later load waits for that step to finish."""
+        if not block_ids or self._device_pool is None:
+            return
+        target_step = self._step if step is None else step
+        blocks = self._device_pool.blocks
+        for block_id in block_ids:
+            block = blocks[block_id]
+            if not block.is_null and block.freed_step < target_step:
+                block.freed_step = target_step
 
     def has_jobs(self) -> bool:
         return bool(self._jobs)
@@ -134,9 +152,7 @@ class KVTransferJobs:
                 if blocks:
                     pool.touch(blocks)
                     pins.append((pool, blocks))
-            if spec.after_step is not None:
-                after_step = spec.after_step
-            elif is_load:
+            if is_load:
                 after_step = max(
                     (b.freed_step for _, bs in pins for b in bs), default=0
                 )
@@ -214,11 +230,8 @@ class KVTransferJobs:
                     finished.append(done)
                 continue
             flush()
-            if isinstance(report, ConnectorMessage):
-                self._connectors[report.connector].on_message(rank, report.payload)
-            else:
-                assert isinstance(report, WorkerFailed)
-                raise RuntimeError(f"KV connector worker {rank} failed: {report.error}")
+            assert isinstance(report, WorkerFailed)
+            raise RuntimeError(f"KV connector worker {rank} failed: {report.error}")
         flush()
 
         for connector in self._connectors.values():
@@ -254,13 +267,12 @@ class KVTransferJobs:
         state.pending_ranks.remove(rank)
         if not result.ok:
             state.ok = False
-            state.failed_blocks.extend(result.failed_blocks)
         if state.pending_ranks:
             return None
         del self._jobs[result.job_id]
         for pool, blocks in state.pins:
             pool.free_blocks(blocks)
-        done = FinishedJob(state.job, state.ok, state.failed_blocks)
+        done = FinishedJob(state.job, state.ok)
         attempt = state.attempt
         if attempt is None or attempt.cancelled:
             return done

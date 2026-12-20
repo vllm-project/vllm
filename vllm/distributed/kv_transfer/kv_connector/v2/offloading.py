@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Native V2 OffloadingConnector (CPU tier, `store_trigger='on_compute'`).
+"""Native V2 OffloadingConnector (CPU tier, full-attention, `on_compute`).
 
 Built directly on the shared `vllm/v1/kv_offload/` infrastructure
 (`CPUOffloadingSpec`, `CPUOffloadingManager`, `OffloadingWorker`,
 `CanonicalKVCaches`) without inheriting from `KVConnectorBase_V1` or wrapping
 the V1 `OffloadingConnector` facade.
+
+The internal layout models groups via `GroupBlocks(group_id, ...)` so hybrid
+KV caches (HMA / SWA / Mamba) can be added later without changing V2 core,
+while startup validation currently restricts this connector to single-group
+full-attention CPU offloading.
 """
 
 from collections.abc import Callable, Sequence
@@ -17,7 +22,6 @@ import msgspec
 import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -29,7 +33,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
     is_direct_store_writer,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
-    BoundaryStateOffload,
     FinishedJob,
     JobSpec,
     KVConnectorCapabilities,
@@ -37,7 +40,6 @@ from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     KVStoreConnector,
     LookupOutcome,
     RequestInfo,
-    SaveReason,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     ConnectorEnd,
@@ -47,11 +49,8 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.worker import EventWaiter
-from vllm.v1.core.kv_cache_utils import (
-    BlockHash,
-    maybe_convert_block_hash,
-    resolve_kv_cache_block_sizes,
-)
+from vllm.v1.core.kv_cache_utils import BlockHash, resolve_kv_cache_block_sizes
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
@@ -61,8 +60,6 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
-    get_offload_block_hash,
-    get_offload_group_idx,
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
@@ -73,7 +70,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
-    from vllm.distributed.kv_events import KVCacheEvent
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 
@@ -99,7 +95,6 @@ class _GroupLayout:
     blocks_per_chunk: int
     tokens_per_chunk: int
     hashes_per_chunk: int
-    sw_chunks: int | None
 
 
 @dataclass(slots=True)
@@ -132,13 +127,11 @@ def offloading_capabilities(  # unref: ignore[unused-function]
         layout = "LBHNC"
     return KVConnectorCapabilities(
         kv_cache_access=KVCacheAccess[spec_cls.kv_cache_access(extra).name],
-        supports_sleep_mode=True,
+        supports_sleep_mode=False,
         requires_piecewise_for_cudagraph=False,
-        supports_hma=True,
+        supports_hma=False,
         required_kvcache_layout=layout,
         only_restores_canonical_kv=True,
-        supports_checkpointing=False,
-        requires_block_hashes=True,
     )
 
 
@@ -155,10 +148,31 @@ def _create_validated_cpu_spec(
         raise ValueError(
             "KV connector API V2 OffloadingConnector rejects sync_load_budget_bytes"
         )
+    if (
+        vllm_config.kv_events_config is not None
+        and vllm_config.kv_events_config.enable_kv_cache_events
+    ) or extra.get("self_describing_kv_events", False):
+        raise ValueError(
+            "KV connector API V2 OffloadingConnector does not support "
+            "KV cache events yet"
+        )
+    if len(kv_cache_config.kv_cache_groups) != 1:
+        raise ValueError(
+            "KV connector API V2 OffloadingConnector does not support "
+            "hybrid KV cache (HMA) yet"
+        )
+    only_group = kv_cache_config.kv_cache_groups[0]
+    if only_group.manager_cls is not FullAttentionManager:
+        raise ValueError(
+            "KV connector API V2 OffloadingConnector supports only "
+            f"FullAttentionManager groups (got {only_group.manager_cls.__name__})"
+        )
+
     offload_config = build_offloading_config(vllm_config, kv_cache_config)
     validate_extra_config(offload_config)
     spec = OffloadingSpecFactory.create_spec(offload_config)
-    if not isinstance(spec, CPUOffloadingSpec):
+    # Exact type check: TieringOffloadingSpec subclasses CPUOffloadingSpec.
+    if type(spec) is not CPUOffloadingSpec:
         raise ValueError(
             "KV connector API V2 OffloadingConnector supports only CPUOffloadingSpec "
             f"(got {type(spec).__name__})"
@@ -169,6 +183,11 @@ def _create_validated_cpu_spec(
         raise ValueError(
             "KV connector API V2 OffloadingConnector supports only "
             "store_trigger='on_compute'"
+        )
+    if any(g.sliding_window_size_in_chunks is not None for g in spec.config.groups):
+        raise ValueError(
+            "KV connector API V2 OffloadingConnector does not support "
+            "sliding-window KV cache groups yet"
         )
     return spec
 
@@ -210,11 +229,11 @@ class OffloadingStoreConnector(KVStoreConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         self.name = name
-        self._vllm_config = vllm_config
-        self._kv_cache_config = kv_cache_config
         self._spec = _create_validated_cpu_spec(vllm_config, kv_cache_config)
         self._manager = self._spec.get_manager(offloading_parent=None)
         self._blocks_per_chunk = self._spec.blocks_per_chunk
+        self._access_mode = self._spec.access_mode
+        self._offload_prompt_only = self._spec.offload_prompt_only
         _, self._tokens_per_hash = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
@@ -227,32 +246,22 @@ class OffloadingStoreConnector(KVStoreConnector):
                 tokens_per_chunk=g.tokens_per_block * self._blocks_per_chunk,
                 hashes_per_chunk=(g.tokens_per_block * self._blocks_per_chunk)
                 // self._tokens_per_hash,
-                sw_chunks=g.sliding_window_size_in_chunks,
             )
             for g in self._spec.config.groups
         )
-        self._group_by_id: dict[int, int] = {
-            g.group_id: idx for idx, g in enumerate(self._groups)
-        }
         self.supported_group_ids = tuple(g.group_id for g in self._groups)
         self._hit_alignment = lcm(*(g.tokens_per_chunk for g in self._groups))
-        self._has_sw_groups = any(g.sw_chunks is not None for g in self._groups)
-        # Non-offloaded prefix-cacheable groups bound external hits to local hit.
-        self._has_unoffloaded_groups = set(
-            kv_cache_config.prefix_cacheable_group_ids
-        ) != set(self.supported_group_ids)
 
         self._next_op_id = 0
         self._in_flight: dict[int, _PendingOp] = {}
         self._pending_loads: dict[str, _LoadPlan] = {}
         # req_id -> next chunk index to offer per group.
         self._next_chunk_idx: dict[str, list[int]] = {}
-        # Finished requests held due to declined drains.
+        # Finished requests held due to declined drains while transfers run.
         self._held: set[str] = set()
         self._released: set[str] = set()
         self._drain_declines: dict[str, int] = {}
         self._retry_drains = False
-        self._events: list[KVCacheEvent] = []
         self._stats: KVConnectorStats | None = None
 
     def _alloc_op_id(self) -> int:
@@ -271,25 +280,20 @@ class OffloadingStoreConnector(KVStoreConnector):
         local_hit_tokens: int,
         max_hit_tokens: int,
     ) -> LookupOutcome | None:
-        if self._has_unoffloaded_groups:
+        # Fresh admission or post-preemption restart: reset save cursors so
+        # recomputed chunks whose CPU copies were evicted can be offered again.
+        self._next_chunk_idx[request.request_id] = [0] * len(self._groups)
+        if not self._access_mode.can_read:
             return None
-        effective_max = max_hit_tokens
-        if self._has_sw_groups and effective_max >= request.num_tokens:
-            # Sliding-window suffix hits must still cover the recomputed last token.
-            effective_max = request.num_tokens - 1
-        usable_tokens = min(effective_max, len(block_hashes) * self._tokens_per_hash)
+        usable_tokens = min(max_hit_tokens, len(block_hashes) * self._tokens_per_hash)
         max_aligned = (usable_tokens // self._hit_alignment) * self._hit_alignment
         if max_aligned <= local_hit_tokens:
             return None
 
         with self._manager.lock:
             ctx = _make_req_context(request)
-            # First bound by full-attention groups (every chunk from local hit
-            # through candidate end must be HIT).
             full_limit = max_aligned
             for g in self._groups:
-                if g.sw_chunks is not None:
-                    continue
                 start_chunk = local_hit_tokens // g.tokens_per_chunk
                 end_chunk = full_limit // g.tokens_per_chunk
                 hit_end_chunk = start_chunk
@@ -306,8 +310,6 @@ class OffloadingStoreConnector(KVStoreConnector):
                 if full_limit <= local_hit_tokens:
                     return None
 
-            # Find highest aligned boundary where every windowed/recurrent
-            # group also has all required tail chunks ready as HIT.
             chosen_end = 0
             chosen_keys: list[OffloadKey] = []
             chosen_positions: dict[OffloadKey, int] = {}
@@ -315,30 +317,16 @@ class OffloadingStoreConnector(KVStoreConnector):
             while candidate > local_hit_tokens:
                 keys: list[OffloadKey] = []
                 positions: dict[OffloadKey, int] = {}
-                ok = True
                 for g in self._groups:
+                    start_chunk = local_hit_tokens // g.tokens_per_chunk
                     end_chunk = candidate // g.tokens_per_chunk
-                    local_chunk = local_hit_tokens // g.tokens_per_chunk
-                    if g.sw_chunks is None:
-                        start_chunk = local_chunk
-                    else:
-                        start_chunk = max(local_chunk, end_chunk - g.sw_chunks)
                     for chunk_idx in range(start_chunk, end_chunk):
                         key = _chunk_key(g, block_hashes, chunk_idx)
-                        if (
-                            g.sw_chunks is not None
-                            and self._manager.lookup(key, ctx) is not LookupResult.HIT
-                        ):
-                            ok = False
-                            break
                         keys.append(key)
                         positions[key] = (chunk_idx + 1) * g.tokens_per_chunk
-                    if not ok:
-                        break
-                if ok and keys:
+                if keys:
                     commit_ctx = _make_req_context(request, positions)
-                    committed = self._manager.commit_hits(keys, commit_ctx)
-                    if committed is not None:
+                    if self._manager.commit_hits(keys, commit_ctx) is not None:
                         chosen_end = candidate
                         chosen_keys = keys
                         chosen_positions = positions
@@ -364,7 +352,10 @@ class OffloadingStoreConnector(KVStoreConnector):
             )
 
     def cancel_load_plan(self, request_id: str) -> None:
-        self._pending_loads.pop(request_id, None)
+        plan = self._pending_loads.pop(request_id, None)
+        if plan is not None:
+            with self._manager.lock:
+                self._manager.commit_hits((), plan.ctx)
 
     def prepare_load(
         self,
@@ -378,8 +369,6 @@ class OffloadingStoreConnector(KVStoreConnector):
             return []
 
         target_end = num_local_tokens + num_external_tokens
-        # If an external cap (e.g. aux_output_connector) shortened the hit,
-        # filter the planned keys to those covering [num_local_tokens, target_end).
         if target_end < plan.end_tokens:
             keys = [
                 k
@@ -403,14 +392,6 @@ class OffloadingStoreConnector(KVStoreConnector):
             full = blocks_by_gid[g.group_id]
             start_block = num_local_tokens // g.tokens_per_block
             end_block = target_end // g.tokens_per_block
-            if g.sw_chunks is not None:
-                # Only copy the loaded window chunks.
-                end_chunk = target_end // g.tokens_per_chunk
-                start_chunk = max(
-                    num_local_tokens // g.tokens_per_chunk,
-                    end_chunk - g.sw_chunks,
-                )
-                start_block = max(start_block, start_chunk * g.blocks_per_chunk)
             rel_start = start_block - full.first_block
             rel_end = end_block - full.first_block
             selected_groups.append(
@@ -442,39 +423,43 @@ class OffloadingStoreConnector(KVStoreConnector):
         self,
         request: RequestInfo,
         block_hashes: Sequence[BlockHash],
-        gpu_blocks: GPUBlocks,
+        resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-        boundary_states: Sequence[BoundaryStateOffload],
         *,
         drain: bool,
     ) -> tuple[list[JobSpec], bool]:
         """Offer computed chunks to `CPUOffloadingManager`. Returns `(jobs,
         needs_retry)` where `needs_retry` is True if a drain had unaccepted
         chunks to retry later."""
+        if not self._access_mode.can_write:
+            return [], False
+
         req_id = request.request_id
-        limit = num_computed_tokens
+        limit = min(
+            num_computed_tokens,
+            request.num_tokens,
+            len(block_hashes) * self._tokens_per_hash,
+        )
+        if self._offload_prompt_only:
+            limit = min(limit, request.num_prompt_tokens)
         max_offload_tokens = get_max_offload_tokens(request.kv_transfer_params)
         if max_offload_tokens is not None:
             limit = min(limit, max_offload_tokens)
-        limit = min(limit, len(block_hashes) * self._tokens_per_hash)
 
         next_idxs = self._next_chunk_idx.setdefault(req_id, [0] * len(self._groups))
-        blocks_by_gid = {g.group_id: g for g in gpu_blocks.groups}
+        # Fast path before resolving block IDs: skip decode steps with no new
+        # eligible chunk without copying the request's block table.
+        if not any(
+            limit // g.tokens_per_chunk > next_idxs[g_pos]
+            for g_pos, g in enumerate(self._groups)
+        ):
+            return [], False
 
-        # Map Mamba boundary state snapshots by (group_id, chunk_idx) -> block_id.
-        boundary_by_chunk: dict[tuple[int, int], int] = {}
-        for group_id, block_id, num_tokens in boundary_states:
-            g_pos = self._group_by_id.get(group_id)
-            if g_pos is None:
-                continue
-            g = self._groups[g_pos]
-            if num_tokens % g.tokens_per_chunk == 0:
-                c_idx = num_tokens // g.tokens_per_chunk - 1
-                boundary_by_chunk[(group_id, c_idx)] = block_id
+        gpu_blocks = resolve_blocks()
+        blocks_by_gid = {g.group_id: g for g in gpu_blocks.groups}
 
         candidates: list[OffloadKey] = []
         key_positions: dict[OffloadKey, int] = {}
-        # key -> (group_pos, chunk_idx, block_ids_for_chunk)
         key_meta: dict[OffloadKey, tuple[int, int, list[int]]] = {}
         offered_ends: list[int] = list(next_idxs)
 
@@ -491,12 +476,7 @@ class OffloadingStoreConnector(KVStoreConnector):
                 b_end = b_start + g.blocks_per_chunk
                 if b_start < 0 or b_end > len(full.block_ids):
                     break
-                if (
-                    snap_bid := boundary_by_chunk.get((g.group_id, chunk_idx))
-                ) is not None:
-                    chunk_bids = [snap_bid]
-                else:
-                    chunk_bids = full.block_ids[b_start:b_end]
+                chunk_bids = full.block_ids[b_start:b_end]
                 key = _chunk_key(g, block_hashes, chunk_idx)
                 candidates.append(key)
                 key_positions[key] = (chunk_idx + 1) * g.tokens_per_chunk
@@ -518,7 +498,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         if out is None:
             return [], True
 
-        # Advance each group's cursor up to the earliest retry chunk (or end).
         retry_min: dict[int, int] = {}
         for retry_key in out.keys_to_retry:
             if (meta := key_meta.get(retry_key)) is not None:
@@ -557,10 +536,8 @@ class OffloadingStoreConnector(KVStoreConnector):
             else:
                 group_runs.append((first_blk, list(bids), [cpu_id]))
 
-        # Usually there is at most one contiguous run per group -> one job.
         max_runs = max((len(r) for r in runs_by_group), default=0)
         specs: list[JobSpec] = []
-        # Pair each run slice into a JobSpec, keeping exact key->chunk order.
         key_idx_by_cpu = {cid: k for k, cid in zip(out.keys_to_store, cpu_chunk_ids)}
         for run_idx in range(max_runs):
             job_groups: list[GroupBlocks] = []
@@ -595,18 +572,15 @@ class OffloadingStoreConnector(KVStoreConnector):
         self,
         request: RequestInfo,
         block_hashes: Sequence[BlockHash],
-        gpu_blocks: GPUBlocks,
+        resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-        boundary_states: Sequence[BoundaryStateOffload],
-        reason: SaveReason,
     ) -> list[JobSpec]:
         specs, _ = self._offer_saves(
             request,
             block_hashes,
-            gpu_blocks,
+            resolve_blocks,
             num_computed_tokens,
-            boundary_states,
-            drain=(reason is SaveReason.FINISHED),
+            drain=False,
         )
         return specs
 
@@ -614,22 +588,21 @@ class OffloadingStoreConnector(KVStoreConnector):
         self,
         request: RequestInfo,
         block_hashes: Sequence[BlockHash],
-        gpu_blocks: GPUBlocks,
+        resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-        boundary_states: Sequence[BoundaryStateOffload],
-        finished_partial_tails: Sequence[tuple[int, int, int]] = (),
     ) -> tuple[bool, list[JobSpec]]:
         req_id = request.request_id
-        self._pending_loads.pop(req_id, None)
+        self.cancel_load_plan(req_id)
         specs, needs_retry = self._offer_saves(
             request,
             block_hashes,
-            gpu_blocks,
+            resolve_blocks,
             num_computed_tokens,
-            boundary_states,
             drain=True,
         )
-        if needs_retry:
+        # Hold only if an in-flight transfer (including any just created) can
+        # still free CPU space for a retry; otherwise release immediately.
+        if needs_retry and (specs or self._in_flight):
             self._held.add(req_id)
             self._drain_declines[req_id] = 0
             return True, specs
@@ -655,7 +628,8 @@ class OffloadingStoreConnector(KVStoreConnector):
     def retry_held_saves(
         self,
         resolve_request: Callable[
-            [str], tuple[RequestInfo, Sequence[BlockHash], GPUBlocks] | None
+            [str],
+            tuple[RequestInfo, Sequence[BlockHash], Callable[[], GPUBlocks]] | None,
         ],
     ) -> list[JobSpec]:
         if not self._held or not self._retry_drains:
@@ -668,13 +642,12 @@ class OffloadingStoreConnector(KVStoreConnector):
                 self._held.discard(req_id)
                 self._drain_declines.pop(req_id, None)
                 continue
-            info, hashes, gpu_blocks = resolved
+            info, hashes, resolve_blocks = resolved
             req_specs, needs_retry = self._offer_saves(
                 info,
                 hashes,
-                gpu_blocks,
+                resolve_blocks,
                 info.num_computed_tokens,
-                (),
                 drain=True,
             )
             specs.extend(req_specs)
@@ -683,7 +656,9 @@ class OffloadingStoreConnector(KVStoreConnector):
                 self._released.add(req_id)
             elif not req_specs:
                 declines = self._drain_declines.get(req_id, 0) + 1
-                if declines >= _MAX_DRAIN_DECLINES:
+                if not self._in_flight or declines >= _MAX_DRAIN_DECLINES:
+                    # Nothing in flight can restore CPU capacity, or the retry
+                    # cap was reached: stop holding this request's GPU blocks.
                     self._finalize_request(info)
                     self._released.add(req_id)
                 else:
@@ -714,40 +689,11 @@ class OffloadingStoreConnector(KVStoreConnector):
             self._retry_drains = True
         with self._manager.lock:
             result = self._manager.on_step_end(StepEndContext(transfers=transfers))
-        self._record_manager_events(result.events)
         if result.stats is not None:
             if self._stats is None:
                 self._stats = result.stats
             else:
                 self._stats.aggregate(result.stats)
-
-    def _record_manager_events(self, events) -> None:
-        for ev in events:
-            if ev.metadata_only:
-                continue
-            hashes = [
-                maybe_convert_block_hash(BlockHash(get_offload_block_hash(k)))
-                for k in ev.keys
-            ]
-            if not hashes:
-                continue
-            medium = MEDIUM_CPU
-            if ev.removed:
-                self._events.append(BlockRemoved(block_hashes=hashes, medium=medium))
-            else:
-                first_gid = get_offload_group_idx(ev.keys[0])
-                g_pos = self._group_by_id.get(first_gid, 0)
-                block_size = self._groups[g_pos].tokens_per_chunk
-                self._events.append(
-                    BlockStored(
-                        block_hashes=hashes,
-                        parent_block_hash=None,
-                        token_ids=[],
-                        block_size=block_size,
-                        lora_id=None,
-                        medium=medium,
-                    )
-                )
 
     def on_schedule_end(self) -> None:
         with self._manager.lock:
@@ -771,10 +717,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         self._retry_drains = False
         return True
 
-    def take_events(self) -> Sequence["KVCacheEvent"]:
-        events, self._events = self._events, []
-        return events
-
     def get_stats(self) -> "KVConnectorStats | None":
         stats, self._stats = self._stats, None
         return stats
@@ -795,7 +737,6 @@ class OffloadingConnectorWorker(KVConnectorWorker):
         kv_cache_config: "KVCacheConfig",
         kv_caches: "KVCacheViews",
         complete: Callable[[Sequence[JobResult]], None],
-        send: Callable[[bytes], None],
         request_poll: Callable[[], None],
         on_error: Callable[[Exception], None],
     ):
@@ -806,7 +747,6 @@ class OffloadingConnectorWorker(KVConnectorWorker):
             kv_cache_config,
             kv_caches,
             complete,
-            send,
             request_poll,
             on_error,
         )
@@ -902,6 +842,9 @@ class OffloadingConnectorWorker(KVConnectorWorker):
             self.complete(results)
 
     def shutdown(self) -> None:
-        for waiter in self._waiters.values():
-            waiter.close()
+        stopped = [waiter.close() for waiter in self._waiters.values()]
+        if not all(stopped):
+            raise RuntimeError(
+                "KV offload completion waiter thread did not stop before shutdown"
+            )
         self._worker.shutdown()
