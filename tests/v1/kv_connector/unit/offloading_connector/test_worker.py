@@ -1064,6 +1064,7 @@ def test_no_flush_submits_the_deferred_stores_without_a_wait():
 def test_a_flushed_load_job_makes_compute_wait():
     """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
     worker, _ = _make_worker(_kv_cache_config(1))
+    worker.start_kv_transfers(_load_metadata(77))
     metadata = _empty_metadata()
     metadata.jobs_to_flush = {77}
 
@@ -1091,11 +1092,11 @@ def test_make_compute_wait_covers_only_the_flush_jobs():
     [
         ({59, 60, 62}, [("wait", {59}), ("submit", 62), ("wait", {60, 62})]),
         ({60, 62}, [("submit", 62), ("wait", {60, 62})]),
-        ({58, 60, 62}, [("submit", 62), ("wait", {58, 60, 62})]),
+        ({58, 60, 62}, [("wait", {58}), ("submit", 62), ("wait", {60, 62})]),
     ],
     ids=["async-load", "stores-only", "sync-load"],
 )
-def test_only_flushed_async_loads_are_fenced_before_current_stores(
+def test_flushed_loads_are_fenced_before_current_stores(
     jobs_to_flush: set[int], expected: list[tuple[str, object]]
 ):
     """Submit flushed stores in order and leave background stores until last."""

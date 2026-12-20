@@ -211,22 +211,14 @@ class OffloadingConnectorWorker:
                 else:
                     unflushed_deferred.append(job)
 
-            if flushed:
-                # After a reset, async loads may still read reused CPU chunks.
-                # Fence them before the new stores call wait_for_compute().
-                # The store handler already preserves submission order.
-                flushed_loads = {
-                    job_id
-                    for job_id in jobs_to_flush
-                    if self._load_jobs.get(job_id) is not None
-                }
-                if flushed_loads:
-                    self.worker.make_compute_wait(flushed_loads)
-                for job in flushed:
-                    self._submit_store(job)
-                self.worker.make_compute_wait(jobs_to_flush - flushed_loads)
-            else:
-                self.worker.make_compute_wait(jobs_to_flush)
+            # Loads may still be reading chunks that stores reuse after a reset.
+            flushed_loads = jobs_to_flush & self._load_jobs.keys()
+            if flushed_loads:
+                self.worker.make_compute_wait(flushed_loads)
+            for job in flushed:
+                self._submit_store(job)
+            if remaining := jobs_to_flush - flushed_loads:
+                self.worker.make_compute_wait(remaining)
 
             for job in unflushed_deferred:
                 self._submit_store(job)
