@@ -916,17 +916,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
             kv_cache_spec.dcp_sharded
         )
-        # The DCP context attention covers the query heads of the DCP group,
-        # which a smaller query projection TP group already holds.
-        qkv_config = self.parallel_config.for_group(
-            self.model_config.qkv_parallel_group
-        )
+        # DCP combines one output shard per rank, even when Q is replicated.
+        output_heads = {layer.num_output_heads for layer in layers.values()}
+        assert len(output_heads) <= 1
         self.dcp_num_heads_q = (
-            self.num_heads_q
-            * self.dcp_world_size
-            * qkv_config.tensor_parallel_size
-            // self.parallel_config.tensor_parallel_size
-        )
+            output_heads.pop() if output_heads else self.num_heads_q
+        ) * self.dcp_world_size
 
         # Fused draft decode reuses the captured metadata object across draft
         # steps. For DCP, build-time host-side decisions such as
@@ -1827,6 +1822,11 @@ class FlashAttentionImpl(AttentionImpl):
             get_dcp_group(),
             return_lse=True,
         )
+        # Reduce-scatter can leave a noncanonical head stride on a single head.
+        if num_heads == 1:
+            context_attn_out_cor = canonicalize_singleton_dim_strides(
+                context_attn_out_cor
+            )
         context_lse_cor = context_lse_cor.transpose(0, 1).contiguous()
 
         # Include sinks only in the new-token partition so the merged

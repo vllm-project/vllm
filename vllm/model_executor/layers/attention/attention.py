@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import (
     CacheConfig,
+    ParallelGroup,
     get_current_vllm_config,
 )
 from vllm.config.vllm import VllmConfig
@@ -288,6 +289,7 @@ class Attention(nn.Module, AttentionLayerBase):
         attn_backend: type[AttentionBackend] | None = None,
         head_size_v: int | None = None,
         query_pre_quantized: bool = False,
+        num_output_heads: int | None = None,
         **extra_impl_args,
     ) -> None:
         """The KV cache is stored inside this class and is accessed via
@@ -377,6 +379,7 @@ class Attention(nn.Module, AttentionLayerBase):
         self.layer_name = prefix
 
         self.num_heads = num_heads
+        self.num_output_heads = num_output_heads or num_heads
         self.head_size = head_size
         self.head_size_v = self.head_size if head_size_v is None else head_size_v
         self.num_kv_heads = num_kv_heads
@@ -387,13 +390,13 @@ class Attention(nn.Module, AttentionLayerBase):
         model_config = vllm_config.model_config
         self.use_mm_prefix = use_mm_prefix
 
-        # The DCP combine leaves each rank its share of a wider TP group's heads.
         parallel_config = vllm_config.parallel_config
-        group = model_config.qkv_parallel_group if model_config else None
-        qkv_tp = parallel_config.for_group(group).tensor_parallel_size
-        self.num_output_heads = (
-            num_heads * qkv_tp // parallel_config.tensor_parallel_size
-        )
+        if (
+            model_config is not None
+            and self.num_output_heads == num_heads
+            and ParallelGroup.Q_PROJ in parallel_config.tensor_parallel_group_sizes
+        ):
+            model_config.verify_dcp(parallel_config)
 
         # During model initialization, the default dtype is set as the model
         # weight and activation dtype.

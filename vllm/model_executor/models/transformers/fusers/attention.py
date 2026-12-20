@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 from torch import fx, nn
 
+from vllm.config import ParallelGroup
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.models.transformers.fusers.base import BaseFuser
 from vllm.model_executor.models.transformers.utils import Style
@@ -30,6 +31,13 @@ VLLM_MLA_ATTN_IMPL = "vllm_mla"
 # Must contain "flash": Transformers picks the `cu_seqlens` branch by that substring
 # TODO: rename once https://github.com/huggingface/transformers/pull/51224 is released
 VLLM_MM_ENCODER_ATTN_IMPL = "vllm_flash_mm_encoder"
+
+
+def qkv_parallel_group(module: nn.Module) -> ParallelGroup | None:
+    config = getattr(module, "config", None)
+    if getattr(config, "_attn_implementation", None) == VLLM_ATTN_IMPL:
+        return ParallelGroup.Q_PROJ
+    return None
 
 
 def _is_interface_lookup(node: ast.expr | None) -> bool:
