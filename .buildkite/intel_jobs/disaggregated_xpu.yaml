@@ -342,8 +342,9 @@ steps:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
   commands:
-    - bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-    - 'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy || true'
+  - >-
+    bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+    'pytest --continue-on-collection-errors -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy || true'
 - label: ':nvidia: (H200) [Nightly] Kimi-Linear-48B-A3B Disaggregated DP EP'
   key: kimi-linear-disaggregated
   device: intel_gpu
