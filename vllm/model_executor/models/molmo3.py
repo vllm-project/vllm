@@ -884,7 +884,7 @@ class Molmo3ForConditionalGeneration(
             else self.language_model.embed_input_ids
         )
         embeds = embed_tokens(async_tensor_h2d(token_ids, device, torch.long))
-        return embeds.index_copy(
+        return embeds.index_copy_(
             0,
             async_tensor_h2d(feature_pos, device, torch.long),
             features.to(embeds.dtype),
