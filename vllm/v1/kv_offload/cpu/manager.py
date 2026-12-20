@@ -62,9 +62,6 @@ class _RequestCacheAccess:
 
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
-    # Keys another request was still writing when this request offered them.
-    # Drains and retains treat them as part of this request's prefix.
-    offered_pending_keys: set[OffloadKey] = field(default_factory=set)
     # End-token positions of the seen keys that came with one.
     positions: dict[OffloadKey, int] = field(default_factory=dict)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
@@ -473,6 +470,7 @@ class CPUOffloadingManager(OffloadingManager):
         # aged out; the threshold applies only to new store candidates.
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
+        pending_existing_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None:
@@ -482,7 +480,7 @@ class CPUOffloadingManager(OffloadingManager):
             elif chunk.is_ready:
                 ready_existing_keys.append(key)
             else:
-                state.offered_pending_keys.add(key)
+                pending_existing_keys.append(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -504,7 +502,7 @@ class CPUOffloadingManager(OffloadingManager):
             state.store_miss_keys.update(new_store_misses)
 
         recorded_keys = set(keys_to_store)
-        recorded_keys.update(ready_existing_keys)
+        recorded_keys.update(ready_existing_keys, pending_existing_keys)
         # Record once before any allocation-related early return. Store
         # candidates are classified as insertions only after allocation succeeds.
         self._record_request_cache_access(
@@ -528,7 +526,7 @@ class CPUOffloadingManager(OffloadingManager):
             # A drain extends the request's prefix: inserted, reused, or pending
             # when offered. Evicting that prefix would make the stored suffix
             # unreachable.
-            protected |= state.seen_keys | state.offered_pending_keys
+            protected |= state.seen_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
@@ -712,9 +710,7 @@ class CPUOffloadingManager(OffloadingManager):
             return
         stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
-        keys = (state.seen_keys | state.offered_pending_keys) - (
-            stored_chunks or {}
-        ).keys()
+        keys = state.seen_keys - (stored_chunks or {}).keys()
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(req_context, keys)
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)

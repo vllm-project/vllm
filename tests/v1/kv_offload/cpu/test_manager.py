@@ -2851,6 +2851,42 @@ def test_unfinished_prefix_survives_pressure_across_store_batches(
 
 
 @pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+@pytest.mark.parametrize("writer_ready_first", [True, False])
+@pytest.mark.parametrize("sharer_finishes", [False, True])
+def test_prefix_offered_while_pending_outlives_new_tail(
+    sharer_finishes, writer_ready_first, cache_policy
+):
+    manager = make_cpu_manager(num_chunks=3, cache_policy=cache_policy)
+    head, middle, tail = to_keys([1, 2, 3])
+    writer = make_req_context("writer")
+    sharer = make_req_context("sharer")
+    prefix, prefix_positions = [head, middle], [16, 32]
+    trigger = StoreTrigger.ON_COMPUTE
+
+    assert (
+        manager.prepare_store(prefix, prefix_positions, writer, trigger=trigger)
+        is not None
+    )
+    if writer_ready_first:
+        manager.complete_store(prefix, prefix_positions, writer, trigger=trigger)
+    offer = manager.prepare_store(prefix, prefix_positions, sharer, trigger=trigger)
+    assert offer is not None and not offer.keys_to_store
+    if not writer_ready_first:
+        manager.complete_store(prefix, prefix_positions, writer, trigger=trigger)
+    manager.on_request_finished(writer)
+    assert manager.prepare_store([tail], [48], sharer, trigger=trigger) is not None
+    manager.complete_store([tail], [48], sharer, trigger=trigger)
+    if sharer_finishes:
+        manager.on_request_finished(sharer)
+
+    output = manager.prepare_store(
+        [to_key(10)], [16], make_req_context("B"), trigger=trigger
+    )
+    assert output is not None
+    assert output.evicted_keys == [tail]
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
 @pytest.mark.parametrize("reuse_method", ["load", "store"])
 def test_unfinished_reused_prefix_outlives_new_tail(reuse_method, cache_policy):
     manager = make_cpu_manager(num_chunks=4, cache_policy=cache_policy)
