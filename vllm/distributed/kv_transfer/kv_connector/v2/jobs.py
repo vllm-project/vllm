@@ -17,15 +17,13 @@ multi-job loads emit exactly one terminal outcome (`finished_loads` or
 later reuse of the same request id.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v2.base import (
     FinishedJob,
     JobSpec,
-    KVStoreConnector,
-    TransferOutcomes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     CancelJobs,
@@ -64,11 +62,11 @@ class _Job:
 class KVTransferJobs:
     def __init__(
         self,
-        connectors: Mapping[str, KVStoreConnector],
+        connector_names: Collection[str],
         block_pools: Sequence["BlockPool"],
         device_pool: "BlockPool | None" = None,
     ):
-        self._connectors = dict(connectors)
+        self._connector_names = frozenset(connector_names)
         # By KV cache group id.
         self._block_pools = block_pools
         self._distinct_pools = list({id(p): p for p in block_pools}.values())
@@ -84,10 +82,9 @@ class KVTransferJobs:
         self._jobs: dict[int, _Job] = {}
         # Active load attempt per request id (at most one active per request).
         self._active_loads: dict[str, _LoadAttempt] = {}
-        # Terminal request-level outcomes not yet consumed by the scheduler.
+        # Terminal request-level load outcomes not yet consumed.
         self._finished_loads: set[str] = set()
         self._failed_loads: set[str] = set()
-        self._released: set[str] = set()
 
     @property
     def last_step(self) -> int:
@@ -134,7 +131,7 @@ class KVTransferJobs:
         all_ranks = range(self._channel.num_workers)
         jobs: list[TransferJob] = []
         for spec in specs:
-            if spec.connector not in self._connectors:
+            if spec.connector not in self._connector_names:
                 raise KeyError(f"Unknown V2 KV connector: {spec.connector!r}")
             is_load = isinstance(spec.dst, GPUBlocks)
             gpu = spec.dst if is_load else spec.src
@@ -197,23 +194,33 @@ class KVTransferJobs:
             assert self._channel is not None
             self._channel.send(CancelJobs(sorted(attempt.job_ids)))
 
-    def take_outcomes(self) -> TransferOutcomes | None:
+    def take_outcomes(
+        self,
+        on_done: Callable[[str, Sequence[FinishedJob]], None] | None = None,
+    ) -> tuple[set[str], set[str]]:
         """Apply all reports queued on the channel and return terminal
-        request-level outcomes, if any."""
+        request-level load outcomes `(finished_loads, failed_loads)`."""
         assert self._channel is not None
-        return self.apply(self._channel.take())
+        return self.apply(self._channel.take(), on_done=on_done)
 
-    def apply(self, reports: Sequence[tuple[int, Report]]) -> TransferOutcomes | None:
-        """Apply workers' reports. Returns terminal request outcomes, if any."""
+    def apply(
+        self,
+        reports: Sequence[tuple[int, Report]],
+        on_done: Callable[[str, Sequence[FinishedJob]], None] | None = None,
+    ) -> tuple[set[str], set[str]]:
+        """Apply workers' reports. Delivers consecutive finished jobs per
+        connector in completion order to `on_done`, then returns
+        `(finished_loads, failed_loads)`."""
         # Consecutive finished jobs for the same connector are delivered in one
-        # batch; a message, connector switch, or failure preserves ordering.
+        # batch; a connector switch or failure flushes to preserve ordering.
         pending_connector: str | None = None
         finished: list[FinishedJob] = []
 
         def flush() -> None:
             nonlocal pending_connector, finished
             if finished and pending_connector is not None:
-                self._connectors[pending_connector].on_transfers_done(finished)
+                if on_done is not None:
+                    on_done(pending_connector, finished)
                 finished = []
                 pending_connector = None
 
@@ -234,22 +241,9 @@ class KVTransferJobs:
             raise RuntimeError(f"KV connector worker {rank} failed: {report.error}")
         flush()
 
-        for connector in self._connectors.values():
-            self._released |= connector.take_released_requests()
-
-        if not (self._finished_loads or self._failed_loads or self._released):
-            return None
-        outcomes = TransferOutcomes(
-            finished_loads=self._finished_loads,
-            failed_loads=self._failed_loads,
-            released_requests=self._released,
-        )
-        self._finished_loads, self._failed_loads, self._released = (
-            set(),
-            set(),
-            set(),
-        )
-        return outcomes
+        finished_loads, failed_loads = self._finished_loads, self._failed_loads
+        self._finished_loads, self._failed_loads = set(), set()
+        return finished_loads, failed_loads
 
     def _apply_result(self, rank: int, result: JobResult) -> FinishedJob | None:
         """Record `rank`'s report for `result.job_id`. Once every worker rank

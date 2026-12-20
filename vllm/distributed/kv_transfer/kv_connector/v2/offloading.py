@@ -370,7 +370,6 @@ class OffloadingStoreConnector(KVStoreConnector):
             )
             return LookupOutcome(
                 num_matched_tokens=matched,
-                load_async=True,
                 loaded_group_ids=self.supported_group_ids,
                 hit_sources=hit_sources,
             )
@@ -761,7 +760,7 @@ class OffloadingStoreConnector(KVStoreConnector):
 
 
 # Loaded by name from the V2 connector registry.
-class OffloadingConnectorWorker(KVConnectorWorker):
+class OffloadingConnectorWorker(KVConnectorWorker):  # unref: ignore[unused-class]
     """Native V2 worker half of OffloadingConnector (CPU tier)."""
 
     def __init__(

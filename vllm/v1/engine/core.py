@@ -225,7 +225,7 @@ class EngineCore:
         self._pending_kv_transfer_outputs: dict[int, EngineCoreOutputs] = {}
         if (kv_v2 := self.scheduler.kv_v2) is not None:
             self.kv_channel = EngineChannel.connect(self.model_executor)
-            kv_v2.jobs.bind(self.kv_channel)
+            kv_v2.bind(self.kv_channel)
         elif (connector := self.scheduler.get_kv_connector()) is not None:
             self.model_executor.init_kv_output_aggregator(connector)
         if self.scheduler.ec_connector is not None:

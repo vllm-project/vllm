@@ -64,7 +64,7 @@ class FinishedJob(NamedTuple):
 
 
 class TransferOutcomes(NamedTuple):
-    """Terminal request-level outcomes delivered from `KVTransferJobs` to the
+    """Terminal request-level outcomes delivered from `KVConnectorV2` to the
     scheduler. `finished_loads` and `failed_loads` are mutually exclusive."""
 
     finished_loads: set[str]
@@ -81,7 +81,6 @@ class LookupOutcome(NamedTuple):
     """
 
     num_matched_tokens: int | None
-    load_async: bool = False
     loaded_group_ids: tuple[int, ...] = ()
     hit_sources: dict["CacheHitSource", int] | None = None
 

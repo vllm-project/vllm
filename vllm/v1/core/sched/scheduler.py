@@ -1343,7 +1343,9 @@ class Scheduler(SchedulerInterface):
                                     ext_tokens, load_kv_async = 0, False
                                 else:
                                     ext_tokens = outcome.num_matched_tokens
-                                    load_kv_async = outcome.load_async
+                                    load_kv_async = (
+                                        ext_tokens is not None and ext_tokens > 0
+                                    )
                         else:
                             assert self.connector is not None
                             ext_tokens, load_kv_async = (
@@ -3929,7 +3931,7 @@ class Scheduler(SchedulerInterface):
     def waits_only_for_kv_transfers(self) -> bool:
         """KV connector API V2: whether nothing can progress until a transfer
         job reports, so the engine can sleep instead of stepping."""
-        if self.kv_v2 is None or not self.kv_v2.jobs.has_jobs():
+        if self.kv_v2 is None or not self.kv_v2.can_wait_for_reports():
             return False
         if (
             self.running
