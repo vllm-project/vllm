@@ -294,11 +294,15 @@ class MoERunner(MoERunnerInterface):
         self._shared_experts: SharedExperts | None = None
         if shared_experts is not None:
             can_overlap = lambda: self._quant_method.mk_can_overlap_shared_experts
+            threshold = lambda: (
+                self._quant_method.mk_shared_experts_stream_token_threshold
+            )
             self._shared_experts = SharedExperts(
                 shared_experts,
                 moe_config=moe_config,
                 enable_dbo=enable_dbo,
                 mk_can_overlap_shared_experts=can_overlap,
+                mk_stream_token_threshold=threshold,
             )
 
         # Needed for string -> MoERunner layer lookup in custom ops.

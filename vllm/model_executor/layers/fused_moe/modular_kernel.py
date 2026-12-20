@@ -980,6 +980,14 @@ class FusedMoEExperts(ABC):
         """
         return False
 
+    @staticmethod
+    def shared_experts_stream_token_threshold() -> int:
+        """Max number of tokens for which the shared experts run on the aux
+        stream next to these experts. An explicitly set
+        VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD takes precedence.
+        """
+        return envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+
 
 class FusedMoEExpertsModular(FusedMoEExperts):
     """An abstract base class for the [Permute-Experts-Unpermute] step described

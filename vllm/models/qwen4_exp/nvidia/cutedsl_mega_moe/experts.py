@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4 MoE megakernel as a modular-kernel experts implementation."""
 
+import sys
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -56,6 +58,11 @@ class Qwen4MegaMoEExperts(SelfDispatchingExperts):
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
         return activation == MoEActivation.SILU
+
+    @staticmethod
+    def shared_experts_stream_token_threshold() -> int:
+        # The shared experts fill SMs these kernels leave idle at every size.
+        return sys.maxsize
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Bind the layer's kernel-format weights to the shared workspace.
