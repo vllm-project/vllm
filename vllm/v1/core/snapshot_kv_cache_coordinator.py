@@ -275,13 +275,14 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         if cache.sub_block:
             self._discard_unused_hashes(tables)
         # Aborts and preemptions release the request without ending a turn.
-        prompt_length = hit = junction = None
+        end_turn = False
+        hit = junction = None
         if self.layout.pending_group_ids and request.status in (
             RequestStatus.FINISHED_STOPPED,
             RequestStatus.FINISHED_LENGTH_CAPPED,
             RequestStatus.FINISHED_REPETITION,
         ):
-            prompt_length = request.num_prompt_tokens
+            end_turn = True
             hashes = request.block_hashes
             if hit_length:
                 hit = self.layout.key(hashes, hit_length)
@@ -289,7 +290,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             if 0 < fork <= len(hashes) * self.layout.hash_block_size:
                 junction = self.layout.key(hashes, fork)
         released = cache.finish_request(
-            request.request_id, prompt_length=prompt_length, hit=hit, junction=junction
+            request.request_id, end_turn=end_turn, hit=hit, junction=junction
         )
         self.block_pool.release_cache_held(released)
 

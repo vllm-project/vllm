@@ -90,7 +90,6 @@ class SnapshotLRU:
         tip: Snapshot | None,
         hit: BlockHash | None,
         junction: BlockHash | None,
-        prompt_length: int,
         nodes: Mapping[BlockHash, Snapshot],
         max_entries: int,
     ) -> None:
@@ -481,7 +480,7 @@ class SnapshotCache:
         self,
         request_id: str,
         *,
-        prompt_length: int | None = None,
+        end_turn: bool = False,
         hit: BlockHash | None = None,
         junction: BlockHash | None = None,
     ) -> Released:
@@ -493,9 +492,9 @@ class SnapshotCache:
         if not self.hybrid and tip is not None and tip.alive:
             self.eviction.refresh_chain(tip)
         self._move_pin(rs, None)
-        if prompt_length is not None:
+        if end_turn:
             self.eviction.finish_turn(
-                tip, hit, junction, prompt_length, self.nodes, self.pool.num_gpu_blocks
+                tip, hit, junction, self.nodes, self.pool.num_gpu_blocks
             )
         return self._take_released()
 
