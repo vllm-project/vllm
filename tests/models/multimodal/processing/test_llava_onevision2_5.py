@@ -17,6 +17,7 @@ from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.llava_onevision2 import prepare_codec_video_input
 from vllm.model_executor.models.llava_onevision2_5 import (
+    LlavaOnevision2_5DummyInputsBuilder,
     LlavaOnevision2_5ProcessingInfo,
     LlavaOnevision2_5VideoBackend,
     get_mrope_positions,
@@ -413,6 +414,22 @@ def test_profiling_respects_media_dimensions():
     placeholders = output["mm_placeholders"]
     assert placeholders["image"][0].get_num_embeds() == 7 * 7
     assert placeholders["video"][0].get_num_embeds() == 8 * 10 * 13
+
+
+def test_video_profiling_caps_oversized_dimensions():
+    model = HF_EXAMPLE_MODELS.get_hf_info("LlavaOnevision2_5ForConditionalGeneration")
+    max_pixels = 96 * 96
+    ctx = build_model_context(
+        model.default,
+        mm_processor_kwargs={"max_pixels": max_pixels},
+        limit_mm_per_prompt={"video": {"count": 1, "width": 640, "height": 480}},
+    )
+    builder = LlavaOnevision2_5DummyInputsBuilder(LlavaOnevision2_5ProcessingInfo(ctx))
+    data = builder.get_dummy_mm_data(
+        2048, {"video": 1}, ctx.model_config.get_multimodal_config().limit_per_prompt
+    )
+    video, _ = data["video"][0]
+    assert video.shape[1] * video.shape[2] <= max_pixels
 
 
 def test_image_profiling_uses_full_pixel_budget():
