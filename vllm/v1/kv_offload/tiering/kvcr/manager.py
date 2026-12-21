@@ -555,7 +555,18 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 JobResult(job_id=job_metadata.job_id, success=True)
             )
             return
-        op_handle = self._kvcr.deposit(blocks)
+        try:
+            op_handle = self._kvcr.deposit(blocks)
+        except Exception as exc:
+            logger.warning(
+                "KVCR deposit submission failed for job %d: %s",
+                job_metadata.job_id,
+                exc,
+            )
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         self._jobs_by_op[op_handle] = (
             job_metadata,
             len(blocks),

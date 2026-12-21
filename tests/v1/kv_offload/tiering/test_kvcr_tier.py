@@ -726,6 +726,20 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
         )
 
 
+def test_kvcr_tier_reports_failed_store_when_deposit_raises(monkeypatch):
+    """A deposit failure is surfaced as a failed JobResult to release pins."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    def deposit_raises(blocks):
+        raise RuntimeError("deposit rejected")
+
+    monkeypatch.setattr(kvcr, "deposit", deposit_raises)
+    tier.submit_store(_store_job(11, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+
 @pytest.mark.parametrize(
     ("successes", "expected"),
     [
