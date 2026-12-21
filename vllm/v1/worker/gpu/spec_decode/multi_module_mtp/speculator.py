@@ -517,12 +517,16 @@ def _prepare_input_buffers_kernel(
     target_seq_lens_ptr,
     query_start_loc_ptr,
     max_num_reqs,
+    num_state_rows,
     num_speculative_steps,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     num_reqs = tl.num_programs(0)
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    if req_state_idx < 0 or req_state_idx >= num_state_rows:
+        # Skip cudagraph padded requests and out-of-range request-state rows.
+        return
 
     query_start = tl.load(query_start_loc_ptr + req_idx)
     query_end = tl.load(query_start_loc_ptr + req_idx + 1)
@@ -657,6 +661,14 @@ def prepare_input_buffers(
     max_num_reqs: int,
     num_speculative_steps: int,
 ) -> None:
+    num_state_rows = min(
+        max_num_reqs,
+        num_cached_tokens.shape[0],
+        last_sampled.shape[0],
+        next_prefill_tokens.shape[-1],
+    )
+    if cached_draft_input_ids is not None:
+        num_state_rows = min(num_state_rows, cached_draft_input_ids.shape[0])
     _prepare_input_buffers_kernel[(num_reqs,)](
         last_token_indices,
         input_buffers.input_ids,
@@ -678,6 +690,7 @@ def prepare_input_buffers(
         input_batch.seq_lens,
         input_buffers.query_start_loc,
         max_num_reqs,
+        num_state_rows,
         num_speculative_steps,
         BLOCK_SIZE=1024,
     )
