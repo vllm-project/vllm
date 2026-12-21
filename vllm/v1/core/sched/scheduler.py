@@ -2752,6 +2752,7 @@ class Scheduler(SchedulerInterface):
         logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
+        enable_prefill_progress = self.scheduler_config.enable_prefill_progress
         pending_progress = self._pending_prefill_progress
         self._pending_prefill_progress = {}
 
@@ -2812,7 +2813,7 @@ class Scheduler(SchedulerInterface):
                     assert request.num_stale_output_tokens >= 0
                 # In-flight is settled, so this step's tokens count as done.
                 if (
-                    self.scheduler_config.enable_prefill_progress
+                    enable_prefill_progress
                     and request.num_output_tokens == 0
                     and not request.is_finished()
                 ):
@@ -3043,7 +3044,10 @@ class Scheduler(SchedulerInterface):
                         (len(client_outputs), req_index, num_logprob_positions)
                     )
                 # Add EngineCoreOutput for this Request.
-                attached = pending_progress.pop(req_id, None)
+                # Skip the lookup when nothing is pending, e.g. when disabled.
+                attached = (
+                    pending_progress.pop(req_id, None) if pending_progress else None
+                )
                 client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
