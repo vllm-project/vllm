@@ -356,7 +356,12 @@ class Qwen3Parser(ParserEngine):
         **kwargs,
     ) -> None:
         chat_kwargs = kwargs.get("chat_template_kwargs", {}) or {}
-        thinking = chat_kwargs.get("enable_thinking", True)
+        # treat enable_thinking=None the same as "not specified" — the chat
+        # template uses None as a "caller did not set it" sentinel, but the
+        # parser must interpret that as the model default (thinking on).
+        thinking = chat_kwargs.get("enable_thinking")
+        if thinking is None:
+            thinking = True
         if "parser_engine_config" not in kwargs:
             kwargs["parser_engine_config"] = qwen3_config(
                 thinking=thinking,

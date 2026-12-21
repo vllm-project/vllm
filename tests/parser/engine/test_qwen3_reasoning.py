@@ -786,3 +786,38 @@ class TestThinkingDisabled:
         reasoning, content = p.extract_reasoning("The answer is 42.", None)
         assert reasoning is None
         assert content == "The answer is 42."
+
+
+def test_enable_thinking_none_treated_as_unset(mock_tokenizer):
+    """enable_thinking=None must be treated as 'not specified', not 'off'.
+
+    Chat templates that use ``enable_thinking | default(none)`` pass None when
+    the caller omits the kwarg. The parser must treat that the same as an
+    absent key (thinking on), not as False (thinking off).
+
+    Regression for: https://github.com/vllm-project/vllm/issues/76210
+    """
+    output = "Let me compute: 17*23=391.\n</think>Answer: 391."
+
+    # None → thinking on (same as omitting the key)
+    p_none = Qwen3Parser(
+        mock_tokenizer,
+        chat_template_kwargs={"enable_thinking": None},
+    )
+    assert p_none.thinking_enabled is True, (
+        "enable_thinking=None must be treated as True (thinking on), not False"
+    )
+
+    # Explicit True — same result
+    p_true = Qwen3Parser(
+        mock_tokenizer,
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    assert p_none.thinking_enabled == p_true.thinking_enabled
+
+    # Explicit False — still disables thinking
+    p_false = Qwen3Parser(
+        mock_tokenizer,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert p_false.thinking_enabled is False
