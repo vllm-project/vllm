@@ -90,11 +90,12 @@ def launch_arch() -> str | None:
     """The architecture GPU 0 runs the launches as: "gfx950", "gfx942" (an MI300X:
     the split plan with bf16 experts, see the README), or None (unsupported)."""
     from vllm.platforms import current_platform
+    from vllm.platforms.rocm import get_cdna_version
 
-    arch = torch.cuda.get_device_properties(0).gcnArchName
-    if "gfx950" in arch:
+    cdna = get_cdna_version()
+    if cdna == 4:
         return "gfx950"
-    if "gfx942" in arch and current_platform.get_device_name(0) == GFX942_DEVICE:
+    if cdna == 3 and current_platform.get_device_name(0) == GFX942_DEVICE:
         return "gfx942"
     return None
 
