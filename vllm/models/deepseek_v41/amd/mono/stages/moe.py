@@ -2012,18 +2012,19 @@ def ug_pass(c, e, part0, first, count, col):
 
 
 @traced
-def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live):
+def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live, ahead=False):
     """MXFP8 rows `token_of(j)`, j < `live` (<= TILE; traced or int), of
     scratch `words_mb` / `codes_mb` into LDS rows j of `xl` / `xsl`:
     the first `live` lanes wait on their token's X8RDY, then plain 16-byte
-    loads (half the bytes of the tagged pairs a poll would read)."""
+    loads (half the bytes of the tagged pairs a poll would read). `ahead`:
+    `load_x8_rows_all` at a traced `live` too."""
     tid = c["tid"]
     if tid < TILE:
         c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
     gpu.barrier()
     tuned = c["rs"].tuned
     batched = tuned or (c["push_bases"] is not None and not GFX942)
-    if const_expr(batched and isinstance(live, int)):
+    if const_expr(ahead or (batched and isinstance(live, int))):
         load_x8_rows_all(c, words_mb, codes_mb, xl, xsl, token_of, live)
         gpu.barrier()
         return
@@ -2050,13 +2051,15 @@ def load_x8_rows(c, words_mb, codes_mb, xl, xsl, token_of, live):
 
 @traced
 def load_x8_rows_all(c, words_mb, codes_mb, xl, xsl, token_of, live):
-    """`load_x8_rows` of every token (`live` a Python int): every load
-    issued before the first store, not one round trip a branch in series."""
+    """`load_x8_rows` of every token: every load issued before the first
+    store, not one round trip a branch in series. At a traced `live` a lane
+    past the live rows loads the last one's last quad, unstored."""
     tid = c["tid"]
+    rows = live if isinstance(live, int) else TILE
     got = []
     for mb, width, dst in ((words_mb, X8_WORDS, xl), (codes_mb, HIDDEN // 32, xsl)):
         quads = width // 4
-        for i in range_constexpr(-(-live * quads // THREADS)):
+        for i in range_constexpr(-(-rows * quads // THREADS)):
             q = fx.min(tid + THREADS * i, live * quads - 1)
             at = token_of(udiv(q, quads)) * width + umod(q, quads) * 4
             v = ld_vec(c[mb].value, at, 4, cm=CM_DEV)
@@ -2070,14 +2073,16 @@ def load_x8_rows_all(c, words_mb, codes_mb, xl, xsl, token_of, live):
 def gather_x8r(c, first, count):
     """The X8R rows and codes of the slot's picks first .. first +
     min(count, TILE) into LDS rows 0 .. (only those rows: an ug pass reads a
-    pick's row, the columns past them repeat the last one's)."""
+    pick's row, the columns past them repeat the last one's). gfx942's fast
+    build issues every load before the first store."""
     tab, topk = c["tab"], c["rs"].topk
 
     def token(j):
         pick = c["rs"].pick_at(tab, first + fx.min(j, count - 1))
         return udiv(pick, topk, c["rs"].tuned)
 
-    load_x8_rows(c, "x8r", "x8rs", c["x8rl"], c["x8rsl"], token, fx.min(count, TILE))
+    live = fx.min(count, TILE)
+    load_x8_rows(c, "x8r", "x8rs", c["x8rl"], c["x8rsl"], token, live, c["rs"].fast)
 
 
 @traced
