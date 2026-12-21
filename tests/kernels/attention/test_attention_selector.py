@@ -874,7 +874,7 @@ def test_rswa_selection_does_not_reuse_causal_result(blackwell_selection):
     ("architecture", "kv_cache_dtype", "expected"),
     [
         ("Gemma4ForConditionalGeneration", "nvfp4", "FLASHINFER"),
-        ("Gemma4ForConditionalGeneration", "nvfp4_4over6", "TRITON_ATTN"),
+        ("Gemma4ForConditionalGeneration", "nvfp4_4over6", "FLASHINFER"),
         ("Gemma4ForConditionalGeneration", "auto", "TRITON_ATTN"),
         ("DiffusionGemmaForBlockDiffusion", "nvfp4", "TRITON_ATTN"),
         ("EmbeddingGemma2Model", "nvfp4", "TRITON_ATTN"),
