@@ -1279,6 +1279,7 @@ class Platform:
             ):
                 # Round down instead if the MLA pages one step lower still hold the
                 # packed planner's Mamba group.
+                cache_config.block_size = kernel_block_alignment_size
                 layers = get_layers_from_vllm_config(
                     vllm_config,
                     AttentionLayerBase,  # type: ignore[type-abstract]
@@ -1304,8 +1305,7 @@ class Platform:
         if cache_config.block_size < attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(
-                "Setting attention block size to %d tokens "
-                "to ensure that attention page size is >= mamba page size.",
+                "Setting attention block size to %d tokens to fit the mamba states.",
                 attn_block_size,
             )
 

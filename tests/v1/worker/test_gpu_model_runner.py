@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 import vllm.model_executor.model_loader.reload.inplace as reload_inplace_module
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.lora.layers import LoRAMappingType
 from vllm.lora.request import LoRARequest
@@ -23,6 +23,7 @@ from vllm.model_executor.model_loader.base_loader import (
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.models import ModelRegistry
+from vllm.models.glm5next.common.attention import Glm5NextTailCache
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -468,10 +469,10 @@ def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
         ([_mock_backend([64])], 0, 1, 1, 3328, True),
         ([_mock_backend([64]), KpoolTailBackend], 0, 1, 1, 3328, True),
         # KPOOL_TAIL supports only BLHNC, which packs Mamba states unpadded.
-        ([_mock_backend([64]), KpoolTailBackend], 1, 1, 1, 4224, False),
+        ([_mock_backend([64]), KpoolTailBackend], 13, 1, 1, 4224, False),
         # 13 rows of 4096 tokens hold 12 of the 34 states, a group of three.
-        ([_mock_backend([64]), KpoolTailBackend], 1, 13, 1, 4096, False),
-        ([_mock_backend([64]), KpoolTailBackend], 1, 13, 2, 4224, False),
+        ([_mock_backend([64]), KpoolTailBackend], 13, 13, 1, 4096, False),
+        ([_mock_backend([64]), KpoolTailBackend], 13, 13, 2, 4224, False),
     ],
 )
 def test_hybrid_mla_block_alignment(
@@ -488,7 +489,9 @@ def test_hybrid_mla_block_alignment(
         ModelRegistry, "resolve_model_cls", lambda *args, **kwargs: (model_cls, None)
     )
     vllm_config = VllmConfig(
-        cache_config=CacheConfig(cache_dtype="fp8_ds_mla", enable_prefix_caching=False)
+        cache_config=CacheConfig(
+            block_size=16, cache_dtype="fp8_ds_mla", enable_prefix_caching=False
+        )
     )
     vllm_config.model_config = SimpleNamespace(
         use_mla=True,
@@ -509,6 +512,15 @@ def test_hybrid_mla_block_alignment(
     layers = vllm_config.compilation_config.static_forward_context
     layers.update({f"mla.{i}": mla_layer for i in range(num_mla)})
     layers.update({f"kda.{i}": Mock(spec=MambaBase) for i in range(34)})
+    # Its ring of 32 slots does not fit the user's block of 16.
+    with set_current_vllm_config(vllm_config):
+        Glm5NextTailCache(
+            head_dim=128,
+            dtype=torch.bfloat16,
+            prefix="tail",
+            cache_config=vllm_config.cache_config,
+            index_kpool=4,
+        )
     # A P/D prefill peer holds no draft-token states, but needs the decode plan.
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=num_spec_tokens, prefill_skip_draft_verification=True
