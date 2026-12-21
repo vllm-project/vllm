@@ -410,7 +410,8 @@ class Qwen4MegaMoEWorkspace:
             direct_write_home_rank=v.direct,
             stream_group=_STREAM_GROUP if v.stream else 0,
             early_groups=_STREAM_EARLY // _STREAM_GROUP if v.stream else 0,
-            early_trigger=v.early_trigger or v.own_tables,
+            early_trigger=v.early_trigger
+            or (v.own_tables and not (routes and v.late_trigger)),
             pair_order=v.pair,
             sort=not v.own_tables,
             lamport_rows=v.lamport_rows,

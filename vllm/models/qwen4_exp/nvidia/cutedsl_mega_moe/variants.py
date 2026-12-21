@@ -25,6 +25,11 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     # slot of TcGemm's own tables goes into the receivers' armed landing rows
     # without exchange signals; TcGemm polls them.
     "LAMPORT_DISPATCH_MAX": {2: 112, 4: 64, 8: 64},
+    # The Lamport dispatch that routes the tokens launches TcGemm after its
+    # tokens instead of at its start, so the shared expert's down projection
+    # gets SMs before TcGemm's persistent CTAs (else it runs next to Combine).
+    "LATE_TRIGGER_MIN": {2: 49, 4: 57, 8: OFF},
+    "LATE_TRIGGER_MAX": {2: 64, 4: 64, 8: 0},
     # DispatchSort / Combine on `small_ctas` CTAs up to these, then one per
     # SM: fewer CTA arrivals to count, more SMs left to the GEMMs.
     "SMALL_DISPATCH": {2: 2048, 4: 1920, 8: 1664},
@@ -99,6 +104,8 @@ class Tuning:
 
     tiny_sort: int
     lamport_dispatch_max: int
+    late_trigger_min: int
+    late_trigger_max: int
     small_dispatch: int
     small_combine: int
     combine_dyn_min: int
@@ -179,6 +186,8 @@ class Variants:
     # > 0: the Lamport dispatch of this many token slots per source (TcGemm's
     # own-table rows); the Lamport combine re-arms its landing rows
     lamport_rows: int
+    # LATE_TRIGGER_*: a Lamport dispatch that routes launches TcGemm late
+    late_trigger: bool
 
 
 def select_variants(tuning: Tuning, hint: int) -> Variants:
@@ -196,6 +205,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
     direct = not tc and hint >= t.direct_min
     lamport = not (dyn or direct) and hint <= t.lamport_max
     own_hint = _own_rows(hint) if own else 0
+    lamport_rows = own_hint if lamport and 0 < hint <= t.lamport_dispatch_max else 0
     return Variants(
         own_tables=own,
         tc_own_hint=own_hint,
@@ -214,7 +224,7 @@ def select_variants(tuning: Tuning, hint: int) -> Variants:
         dyn=dyn,
         reduce_split=not chunked and hint <= t.reduce_split_max,
         lamport=lamport,
-        lamport_rows=(
-            own_hint if lamport and 0 < hint <= t.lamport_dispatch_max else 0
-        ),
+        lamport_rows=lamport_rows,
+        late_trigger=lamport_rows > 0
+        and t.late_trigger_min <= hint <= t.late_trigger_max,
     )

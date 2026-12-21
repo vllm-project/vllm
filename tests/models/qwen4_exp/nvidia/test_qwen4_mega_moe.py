@@ -669,7 +669,8 @@ def test_select_variants_keeps_the_kernel_invariants(ep):
     combine only without the cursor and the direct writes, the Lamport
     dispatch only into TcGemm's own tables, re-armed by the Lamport combine
     and within its landing rows, the early trigger only for FC1 behind the
-    small DispatchSort."""
+    small DispatchSort, the late TcGemm trigger only after the Lamport
+    dispatch."""
     tuning = default_tuning(ep, LAMPORT_ROWS)
     assert select_variants(tuning, 1).lamport_rows
     for hint in range(1, 16385):
@@ -683,6 +684,7 @@ def test_select_variants_keeps_the_kernel_invariants(ep):
             and ep * v.lamport_rows <= LAMPORT_DISPATCH_ROWS
         ), hint
         assert not v.early_trigger or (v.small_dispatch and not v.tc), hint
+        assert not v.late_trigger or v.lamport_rows, hint
         assert not v.chunked or (v.dyn and not v.small_combine), hint
         assert not v.stream or not (v.small_dispatch or v.pair), hint
 

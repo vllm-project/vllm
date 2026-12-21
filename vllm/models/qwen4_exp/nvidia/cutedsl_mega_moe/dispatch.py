@@ -118,7 +118,6 @@ class DispatchSort:
         self.lamport_rows = lamport_rows
         assert not lamport_rows or (
             pdl
-            and early_trigger
             and not (sort or stream_group)
             and geo.num_ranks * lamport_rows <= LAMPORT_DISPATCH_ROWS
         )
@@ -136,7 +135,8 @@ class DispatchSort:
         # odd-expert seams.
         self.pair_order = pair_order
         # With PDL: launch the next kernel right after this kernel's own grid
-        # dependency wait instead of after the exchange.
+        # dependency wait instead of after the exchange (the Lamport dispatch:
+        # after its tokens).
         self.early_trigger = early_trigger
         # Count each row's local pairs in rlocal: FC2 writes the rows with one
         # local expert straight home, Combine skips them and clears rlocal.
@@ -596,7 +596,8 @@ class DispatchSort:
         s_row = s_rows.toint() + warp * SLOT_BYTES
 
         cute.arch.griddepcontrol_wait()
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
         par = ptx.ld_volatile_b32(lws + ll.epoch) & 1
         lset = Int64(par) * sl.lset
         local = ptx.ld_b64(peers + Int64(rank) * 8)
@@ -657,6 +658,8 @@ class DispatchSort:
                             )
                 cute.arch.sync_warp()
             t += self.num_ctas * self.WARPS
+        if cutlass.const_expr(not self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
 
         if bidx == 0:
             for d in cutlass.range_constexpr(nr):
