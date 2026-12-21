@@ -44,7 +44,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingGaugeMetadata,
     OffloadingKVEventsConfig,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
     StepEndContext,
@@ -73,7 +72,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     SecondaryTierManager,
-    SecondaryTierRequestContext,
+    StoreScope,
     TieringOffloadingMetrics,
     TransferJob,
 )
@@ -470,8 +469,8 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
     def drain_jobs(self) -> None:
         return
 
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
-        return SecondaryTierRequestContext()
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
+        return StoreScope.NEW
 
     def get_stats(self) -> OffloadingStats | None:
         stats = self.stats
@@ -1247,7 +1246,7 @@ class TestTieringOffloadingManager:
                 monkeypatch.setattr(
                     tier,
                     "on_new_request",
-                    lambda _: SecondaryTierRequestContext(receives_stores=False),
+                    lambda _: StoreScope.NONE,
                 )
 
         ctx = ReqContext(req_id=f"drain-{cascade_state}")
@@ -2156,7 +2155,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
 
-    def test_on_hit_store_cascades_to_request_level_tiers_only(
+    def test_on_hit_store_cascades_to_request_tiers_only(
         self, manager_setup, monkeypatch
     ):
         """A hit's chunks were computed by an earlier request, so a tier that
@@ -3644,36 +3643,36 @@ class TestTieringOffloadingManager:
         assert ctx.req_id not in self.manager._req_state
 
     def test_on_new_request_lifecycle(self, manager_setup, monkeypatch):
-        """Policy defaults to CHUNK_LEVEL, escalates when a tier requests it,
-        and is cleaned up on on_request_finished."""
-        # Default: all tiers return CHUNK_LEVEL
+        """Each tier's scope is kept, defaults to NEW, and is cleaned up on
+        on_request_finished."""
         ctx = ReqContext(req_id="req_policy_lifecycle")
-        result = self.manager.on_new_request(ctx)
-        assert result.policy == OffloadPolicy.CHUNK_LEVEL
-        assert self.manager._req_state[ctx.req_id].request_level_tiers is None
+        self.manager.on_new_request(ctx)
+        assert self.manager._req_state[ctx.req_id].store_scopes == (
+            StoreScope.NEW,
+            StoreScope.NEW,
+        )
         self.manager.on_request_finished(ctx)
         assert ctx.req_id not in self.manager._req_state
 
-        # Escalate: tier1 requests REQUEST_LEVEL
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
 
         ctx = ReqContext(req_id="req_policy_lifecycle_2")
-        result = self.manager.on_new_request(ctx)
-        assert result.policy == OffloadPolicy.REQUEST_LEVEL
-        assert self.manager._req_state[ctx.req_id].request_level_tiers == {0}
+        self.manager.on_new_request(ctx)
+        assert self.manager._req_state[ctx.req_id].store_scopes == (
+            StoreScope.REQUEST,
+            StoreScope.NEW,
+        )
 
         # Cleanup
         self.manager.on_request_finished(ctx)
         assert ctx.req_id not in self.manager._req_state
 
     @pytest.mark.parametrize("new_ids", [(), (3, 4)], ids=["fully_warm", "mixed"])
-    def test_prepare_store_cascades_existing_chunks_to_request_level_tiers(
+    def test_prepare_store_cascades_existing_chunks_to_request_tiers(
         self, manager_setup, monkeypatch, new_ids
     ):
         """prepare_store cascades hit chunks to request-level tiers only.
@@ -3707,9 +3706,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
 
         ctx = ReqContext(req_id="req_cascade")
@@ -3749,9 +3746,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
         ctx = ReqContext(req_id=req_id)
         self.manager.on_new_request(ctx)
@@ -3798,9 +3793,7 @@ class TestTieringOffloadingManager:
         )
 
         with pytest.raises(AssertionError):
-            self.manager._cascade_existing_chunks_to_request_level_tiers(
-                keys, {}, ctx, {0}
-            )
+            self.manager._cascade_existing_chunks_to_request_tiers(keys, {}, ctx, {0})
 
     def _start_in_flight_primary_write(self, keys: list[OffloadKey]) -> ReqContext:
         """Leave a GPU->primary write for `keys` open, so they look present to
@@ -3974,13 +3967,12 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
         rl_ctx = ReqContext(req_id="rl")
         self.manager.on_new_request(rl_ctx)
-        assert self.manager._req_state[rl_ctx.req_id].request_level_tiers == {0}
+        request_tiers = self.manager._req_state[rl_ctx.req_id].request_tiers
+        assert request_tiers == {0}
 
         # Mark this step as already polled (reset_cache must clear it).
         self.manager._processed_jobs_this_step = True
@@ -4000,6 +3992,7 @@ class TestTieringOffloadingManager:
             rl_ctx.req_id,
             pending_ctx.req_id,
         }
+        assert self.manager._req_state[rl_ctx.req_id].request_tiers is request_tiers
         assert self.manager._processed_jobs_this_step is False
 
         # Primary tier reset to a fresh state.

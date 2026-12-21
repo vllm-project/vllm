@@ -153,9 +153,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingKVEventsConfig,
     OffloadingManager,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -2351,7 +2349,6 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
     req_status = RequestOffloadState(
         config=scheduler.config,
         req=request,
-        offloading_context=RequestOffloadingContext(policy=OffloadPolicy.CHUNK_LEVEL),
     )
     for group_idx, group_state in enumerate(req_status.group_states):
         group_state.offload_keys = [
@@ -2502,7 +2499,6 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
     req_status = RequestOffloadState(
         config=scheduler.config,
         req=request,
-        offloading_context=RequestOffloadingContext(policy=OffloadPolicy.CHUNK_LEVEL),
         num_locally_computed_tokens=local_tokens,
     )
     scheduler._req_status[request.request_id] = req_status
@@ -6043,7 +6039,7 @@ def test_req_context_counts_snapshot_per_call_and_freeze_at_finish(registered):
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
     manager = _as_mock(scheduler.manager)
-    manager.on_new_request.return_value = RequestOffloadingContext()
+    manager.on_new_request.return_value = None
     manager.lookup.side_effect = _lookup_all(LookupResult.MISS)
 
     expected_filter = TierFilter(matchers=(TierMatcher(medium=Medium.CPU),))
@@ -7441,8 +7437,8 @@ def test_sliding_window_demand_is_store_reachable(
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
-def test_request_level_policy_stores_all_blocks(request_runner, async_scheduling: bool):
-    """With REQUEST_LEVEL policy, all blocks are stored — including prefix hits."""
+def test_all_blocks_are_offered_after_a_load(request_runner, async_scheduling: bool):
+    """The manager is offered every block, including the loaded prefix."""
     tokens_per_block = 4
     blocks_per_chunk = 3
     tokens_per_chunk = tokens_per_block * blocks_per_chunk
@@ -7467,11 +7463,6 @@ def test_request_level_policy_stores_all_blocks(request_runner, async_scheduling
 
     # Reset GPU prefix cache so the next request must load from CPU.
     runner.scheduler.reset_prefix_cache()
-
-    # Manager returns REQUEST_LEVEL for the next request.
-    runner.manager.on_new_request.return_value = RequestOffloadingContext(
-        policy=OffloadPolicy.REQUEST_LEVEL
-    )
 
     # New request with 2 offloaded chunks; first matches what's in CPU.
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -9418,10 +9409,10 @@ def _demanded_keys(runner, req_status, num_tokens: int) -> set:
 
 @pytest.mark.parametrize("warmth", ["cold", "gpu_warm", "primary_warm"])
 @pytest.mark.parametrize("with_swa_group", [False, True])
-def test_request_level_supply_covers_consumer_demand(
+def test_supply_covers_consumer_demand(
     request_runner, warmth: str, with_swa_group: bool
 ):
-    """A REQUEST_LEVEL producer must offer every key a consumer will demand.
+    """A producer must offer every key a consumer will demand.
 
     Same relation as `test_sliding_window_demand_is_store_reachable`, but at
     the level where the key set is really built: `build_store_jobs` prunes
@@ -9462,13 +9453,9 @@ def test_request_level_supply_covers_consumer_demand(
             # Warm only in the primary tier, so the producer must load first.
             runner.scheduler.reset_prefix_cache()
 
-    # The producer leg: same prompt, REQUEST_LEVEL, so prefix hits stay in the
-    # store path instead of being skipped.
+    # The producer leg: same prompt, so ON_HIT must offer the prefix hits.
     runner.manager.reset_mock()
     store_everything_offered()
-    runner.manager.on_new_request.return_value = RequestOffloadingContext(
-        policy=OffloadPolicy.REQUEST_LEVEL
-    )
     if warmth == "primary_warm":
         # HIT is final; HIT_PENDING would defer the request on every step.
         runner.manager.lookup.side_effect = _lookup_all(LookupResult.HIT)

@@ -31,7 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_offload.base import OffloadPolicy, StoreTrigger
+from vllm.v1.kv_offload.base import StoreTrigger
 
 logger = init_logger(__name__)
 
@@ -107,9 +107,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     def on_load_failed(self, req_status: RequestOffloadState) -> None:
         # Core has already truncated computed tokens to the surviving prefix.
         # Lower the cursor so the recomputed suffix can be offered again.
-        # Request-level policy still offers every chunk, including hits.
-        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
-            return
         req_id = req_status.req.request_id
         floor = [
             req_status.req.num_computed_tokens // group_config.tokens_per_chunk
@@ -163,8 +160,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             # the prefix into the GPU cache instead of this connector. Lookup
             # starts after any GPU hit, so it cannot certify that local prefix.
             if (
-                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and req_status.num_locally_computed_tokens == 0
+                req_status.num_locally_computed_tokens == 0
                 and req_status.num_offload_hit_tokens > 0
             ):
                 # The hit boundary in chunks for this admission, as recorded by

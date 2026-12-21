@@ -41,10 +41,8 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingParent,
     OffloadKey,
-    OffloadPolicy,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -61,6 +59,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentManager,
     SecondaryTierManager,
+    StoreScope,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
@@ -113,10 +112,11 @@ class RequestState:
     # Context from the request's latest manager call, forwarded on the calls
     # the manager makes for it later (cascades, plan pins, finalization).
     req_context: ReqContext
+    # Which of the request's chunks each secondary tier takes, by tier index.
+    store_scopes: tuple[StoreScope, ...]
+    request_tiers: set[int] = field(init=False)
     pending_primary_store_keys: int = 0
     is_finished: bool = False
-    request_level_tiers: set[int] | None = None
-    skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     pending_cascade_positions: dict[OffloadKey, int] = field(default_factory=dict)
     # Committed plan's key -> source map, populated only by commit_hits().
@@ -128,6 +128,13 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self.request_tiers = {
+            tier_idx
+            for tier_idx, scope in enumerate(self.store_scopes)
+            if scope is StoreScope.REQUEST
+        }
 
 
 PrimaryAllocFn = Callable[
@@ -420,8 +427,8 @@ class _SecondaryTierFacingParent(ParentManager):
         self._m = manager
         self._origin_idx = tier_idx
 
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        return self._m.on_new_request(req_context, exclude_tier_idx=self._origin_idx)
+    def on_new_request(self, req_context: ReqContext) -> None:
+        self._m.on_new_request(req_context, exclude_tier_idx=self._origin_idx)
 
     def lookup(
         self,
@@ -1852,12 +1859,13 @@ class TieringOffloadingManager(OffloadingManager):
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
         if drain:
-            skip_tiers = state.skip_cascade_tiers
             drain = not any(
-                (skip_tiers is None or tier_idx not in skip_tiers)
+                scope is not StoreScope.NONE
                 and tier.access_mode.can_read
                 and tier.access_mode.can_write
-                for tier_idx, tier in enumerate(self.secondary_tiers)
+                for tier, scope in zip(
+                    self.secondary_tiers, state.store_scopes, strict=True
+                )
             )
         primary_result = self.primary_tier.prepare_store(
             keys, positions, req_context, trigger=trigger, drain=drain
@@ -1875,32 +1883,32 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
         # Step 3: For request-level tiers, cascade chunks already in primary
-        request_level_tiers = state.request_level_tiers
-        if request_level_tiers:
+        request_tiers = state.request_tiers
+        if request_tiers:
             # Keys to store cascade once stored, and keys to retry when offered
             # again.
             deferred_keys = set(primary_result.keys_to_store)
             deferred_keys.update(primary_result.keys_to_retry)
             keys_already_in_primary = tuple(k for k in keys if k not in deferred_keys)
             if keys_already_in_primary:
-                self._cascade_existing_chunks_to_request_level_tiers(
+                self._cascade_existing_chunks_to_request_tiers(
                     keys_already_in_primary,
                     key_positions(keys, positions),
                     req_context,
-                    request_level_tiers,
+                    request_tiers,
                 )
 
         return primary_result
 
-    def _cascade_existing_chunks_to_request_level_tiers(
+    def _cascade_existing_chunks_to_request_tiers(
         self,
         keys: Sequence[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
-        request_level_tiers: set[int],
+        request_tiers: set[int],
     ) -> None:
-        """For tiers that requested request-level policy, submit_store() for
-        chunks that are already present in the primary tier.
+        """For tiers with StoreScope.REQUEST, submit_store() for chunks that are
+        already present in the primary tier.
 
         A key whose primary write is still in flight (HIT_PENDING) cannot be
         dropped: prepare_store already excluded it as present, and the
@@ -1928,7 +1936,7 @@ class TieringOffloadingManager(OffloadingManager):
         if not ready_keys:
             return
 
-        for tier_idx in request_level_tiers:
+        for tier_idx in request_tiers:
             tier = self.secondary_tiers[tier_idx]
             if self._should_store_to_tier(tier, len(ready_keys)):
                 self._store_to_tier(tier_idx, ready_keys, positions, req_context)
@@ -1942,14 +1950,14 @@ class TieringOffloadingManager(OffloadingManager):
         for req_id, state in list(self._req_state.items()):
             if not state.pending_cascade_keys:
                 continue
-            assert state.request_level_tiers
+            assert state.request_tiers
             keys, state.pending_cascade_keys = state.pending_cascade_keys, []
             positions, state.pending_cascade_positions = (
                 state.pending_cascade_positions,
                 {},
             )
-            self._cascade_existing_chunks_to_request_level_tiers(
-                keys, positions, state.req_context, state.request_level_tiers
+            self._cascade_existing_chunks_to_request_tiers(
+                keys, positions, state.req_context, state.request_tiers
             )
             self._maybe_finalize_request(req_id)
 
@@ -2008,17 +2016,14 @@ class TieringOffloadingManager(OffloadingManager):
                 for key in completed:
                     state.pending_cascade_positions.pop(key, None)
             # Each participating tier gets its own pin for the async transfer.
-            skip_tiers = state.skip_cascade_tiers
             position_of = None
-            for tier_idx, tier in enumerate(self.secondary_tiers):
-                if skip_tiers is not None and tier_idx in skip_tiers:
+            for tier_idx, (tier, scope) in enumerate(
+                zip(self.secondary_tiers, state.store_scopes, strict=True)
+            ):
+                if scope is StoreScope.NONE:
                     continue
-                # An earlier request computed a hit's chunks, so only a
-                # request-level tier takes them.
-                if trigger is StoreTrigger.ON_HIT and (
-                    state.request_level_tiers is None
-                    or tier_idx not in state.request_level_tiers
-                ):
+                # An earlier request computed a hit's chunks.
+                if scope is StoreScope.NEW and trigger is StoreTrigger.ON_HIT:
                     continue
                 if not self._should_store_to_tier(tier, len(stored)):
                     continue
@@ -2118,35 +2123,19 @@ class TieringOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         exclude_tier_idx: int | None = None,
-    ) -> RequestOffloadingContext:
-        """Query each secondary tier for its offload policy preference.
-
-        Returns REQUEST_LEVEL if ANY secondary tier wants request-level.
-        Record request-level and cascade opt-out decisions separately.
-        """
-        state = RequestState(req_context=req_context)
+    ) -> None:
+        """Ask each secondary tier which of the request's chunks it stores."""
         self._metrics.on_new_request(req_context)
-        for tier_idx, tier in enumerate(self.secondary_tiers):
-            if tier_idx == exclude_tier_idx:
-                continue
-            tier_ctx = tier.on_new_request(req_context)
-            if not tier_ctx.receives_stores:
-                if state.skip_cascade_tiers is None:
-                    state.skip_cascade_tiers = set()
-                state.skip_cascade_tiers.add(tier_idx)
-            if tier_ctx.policy == OffloadPolicy.REQUEST_LEVEL:
-                if state.request_level_tiers is None:
-                    state.request_level_tiers = set()
-                state.request_level_tiers.add(tier_idx)
-        self.primary_tier.on_new_request(req_context)
-        self._req_state[req_context.req_id] = state
-
-        policy = (
-            OffloadPolicy.REQUEST_LEVEL
-            if state.request_level_tiers
-            else OffloadPolicy.CHUNK_LEVEL
+        store_scopes = tuple(
+            StoreScope.NEW
+            if tier_idx == exclude_tier_idx
+            else tier.on_new_request(req_context)
+            for tier_idx, tier in enumerate(self.secondary_tiers)
         )
-        return RequestOffloadingContext(policy=policy)
+        self.primary_tier.on_new_request(req_context)
+        self._req_state[req_context.req_id] = RequestState(
+            req_context=req_context, store_scopes=store_scopes
+        )
 
     @override
     def on_request_keys(

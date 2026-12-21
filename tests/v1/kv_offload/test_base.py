@@ -16,10 +16,8 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
     OffloadingEvent,
-    OffloadPolicy,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -54,7 +52,6 @@ _STATS.observe_histogram("histogram", 0.5)
         CommittedHits(
             sources=dict.fromkeys(_KEYS, CacheHitSource.DISK), readable=False
         ),
-        RequestOffloadingContext(policy=OffloadPolicy.REQUEST_LEVEL),
         ScheduleEndContext(
             new_req_ids=["new"],
             preempted_req_ids=["preempted"],
@@ -117,7 +114,6 @@ def _non_native_types(info: msgspec.inspect.Type) -> Iterator[type]:
     [
         LookupResult,
         CommittedHits,
-        RequestOffloadingContext,
         ScheduleEndContext,
         StepEndContext,
         ReqContext,

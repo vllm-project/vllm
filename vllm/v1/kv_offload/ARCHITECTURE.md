@@ -78,9 +78,10 @@ Native offload core
    reports the keys a request gains through `on_request_keys`, before the
    commit or store that first passes them, and the tiering manager forwards
    them to its tiers.
-   `RequestOffloadingContext` is the manager's `on_new_request` return: the
-   offload policy it applies to that request, not stored state. Managers and
-   tiers key their own per-request state by `req_id`.
+   Managers and tiers key their own per-request state by `req_id`. A secondary
+   tier's `on_new_request` returns its `StoreScope` for the request: no chunks,
+   the ones the request computes, or all of them. The tiering manager keeps and
+   applies it. The connector never sees it.
    Each layer uses the other's public accessors, never its private fields. Hit
    and admission policy live in the manager; per-tier policy is enforced by the
    tiering manager. Splitting one admitted store into independent jobs requires
