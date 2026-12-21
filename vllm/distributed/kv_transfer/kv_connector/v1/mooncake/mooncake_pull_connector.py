@@ -12,17 +12,19 @@ import time
 from collections.abc import Collection, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import TYPE_CHECKING, Final, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, Final, NamedTuple
 
 import msgspec
 import numpy as np
 import zmq
 import zmq.asyncio
 
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    MooncakeConnectorConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     _PULL_HEARTBEAT_IVL_MS,
     _PULL_HEARTBEAT_TIMEOUT_MS,
@@ -257,7 +259,10 @@ class MooncakePullConnector(MooncakeBaseConnector):
         super().__init__(vllm_config, role, kv_cache_config)
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakePullConnectorWorker(
-                vllm_config, self.engine_id, kv_cache_config
+                vllm_config,
+                self.engine_id,
+                kv_cache_config,
+                connector_config=self.connector_config,
             )
 
 
@@ -273,13 +278,19 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
     them on load failure.
     """
 
+    _uses_reader_pool_on_decode: ClassVar[bool] = True
+
     def __init__(
         self,
         vllm_config: VllmConfig,
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
+        *,
+        connector_config: MooncakeConnectorConfig,
     ):
-        super().__init__(vllm_config, engine_id, kv_cache_config)
+        super().__init__(
+            vllm_config, engine_id, kv_cache_config, connector_config=connector_config
+        )
 
         self._pull_message_decoder = msgspec.msgpack.Decoder(PullMessage)
         self._done_ack_decoder = msgspec.msgpack.Decoder(MooncakePullDoneAck)
@@ -300,7 +311,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         # thread must be bound to the correct device, because that binding is
         # thread-local.
         self._reader_executor = ThreadPoolExecutor(
-            max_workers=self.num_sender_workers,
+            max_workers=self.worker_config.num_workers,
             thread_name_prefix="vllm-mooncake-reader",
             initializer=self._bind_sender_thread_device,
         )
@@ -359,7 +370,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         self._leases.forget(transfer_id)
 
     def _read_lease_timeout(self) -> float:
-        return self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        return self.worker_config.kv_retention_timeout
 
     def _send_idle(self, transfer_id: TransferId) -> bool:
         """Whether the blocks of a transfer are free to be released."""
@@ -523,7 +534,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         local_block_ids=[],
                         ready=asyncio.Event(),
                         expire_time=time.perf_counter()
-                        + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                        + self.worker_config.abort_request_timeout,
                     )
                     self.reqs_need_send[transfer_id] = send_meta
                 self._resolve_expected_readers(
@@ -585,7 +596,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
 
                 done, _ = await asyncio.wait(
                     waiters,
-                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    timeout=self.worker_config.abort_request_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not done:
@@ -764,7 +775,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 # If something goes wrong, let the prefiller wait for its own
                 # timeout before we give up on the request.
                 sock.setsockopt(
-                    zmq.RCVTIMEO, (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000
+                    zmq.RCVTIMEO, (self.worker_config.abort_request_timeout + 60) * 1000
                 )
                 await sock.send(self._encoder.encode(request))
                 try:
