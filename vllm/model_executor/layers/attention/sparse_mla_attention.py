@@ -389,10 +389,8 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         workspace_head_size = (
             self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         )
-        attention_layer = vllm_config.compilation_config.static_forward_context[
-            layer_names[0]
-        ]
         layers = vllm_config.compilation_config.static_forward_context
+        attention_layer = layers[layer_names[0]]
         layer_prefill_backend = attention_layer.prefill_backend
         # The layers of a group share each step's prefill route.
         if any(layers[name].prefill_backend is None for name in layer_names):

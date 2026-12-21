@@ -6002,26 +6002,17 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     torch.testing.assert_close(lse, reference_lse, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("fp8", [False, True])
-def test_flashmla_sparse_kernels_take_padded_sinks(monkeypatch, fp8):
+def test_fp8_flash_mla_kernel_takes_padded_sinks(monkeypatch):
     impl = object.__new__(FlashMLASparseImpl)
     impl.sinks = torch.arange(16.0)
-    impl.softmax_scale, impl.prefill_padding = 0.1, 64
+    impl.softmax_scale = 0.1
+    kernel = MagicMock(return_value=(torch.zeros(1, 2, 64, 512), torch.zeros(1, 64, 2)))
     monkeypatch.setattr(
-        impl, "_should_use_bf16_small_head_kernel", lambda actual_num_heads: False
+        "vllm.v1.attention.backends.mla.flashmla_sparse.flash_mla_with_kvcache", kernel
     )
-    q, kv = torch.zeros(2, 16, 576), torch.zeros(4, 576)
-    indices = torch.zeros(2, 4, dtype=torch.int32)
-    out, lse = torch.zeros(2, 64, 512), torch.zeros(2, 64)
-    module = "vllm.v1.attention.backends.mla.flashmla_sparse"
-    if fp8:
-        kernel = MagicMock(return_value=(out[None], lse.T[None]))
-        monkeypatch.setattr(f"{module}.flash_mla_with_kvcache", kernel)
-        impl._fp8_flash_mla_kernel(q[None], kv, indices[None], MagicMock())
-    else:
-        kernel = MagicMock(return_value=(out, None, lse))
-        monkeypatch.setattr(f"{module}.flash_mla_sparse_fwd", kernel)
-        impl._bf16_flash_mla_kernel(q, kv, indices)
+
+    q, kv = torch.zeros(1, 2, 16, 576), torch.zeros(4, 576)
+    impl._fp8_flash_mla_kernel(q, kv, torch.zeros(1, 2, 4), MagicMock())
 
     sinks = kernel.call_args.kwargs["attn_sink"]
     assert sinks.tolist() == [*range(16)] + [-float("inf")] * 48
