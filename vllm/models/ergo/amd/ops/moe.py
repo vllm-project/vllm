@@ -506,6 +506,7 @@ class AkrExperts:
                 raise ValueError(f"Ergo MXFP8 expert call is unsupported: {reason}")
         return relu2_norm_experts(*args, out=out, expert_offset=self.offset)
 
+
 _fused_ep_runtimes: dict[tuple[int, int, int, int, int, int], Any] = {}
 _replicated_shared_warmed: set[tuple[int, tuple[int, int], tuple[int, int]]] = set()
 
