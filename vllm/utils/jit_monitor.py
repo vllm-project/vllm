@@ -53,8 +53,9 @@ def is_active() -> bool:
 def activate(*, mode: JitMonitorMode = "warn", verbose: bool = False) -> None:
     """Enable JIT compilation monitoring after warmup.
 
-    Call once per worker process at the end of
-    `compile_or_warm_up_model`. After activation every monitored kernel
+    Call once per worker process at the end of startup warmup
+    (`compile_or_warm_up_model`, or `extend_kv_cache` when extensible KV
+    cache is enabled). After activation every monitored kernel
     compilation or autotuning benchmark that happens during inference will be
     logged as a warning or raised as an error, depending on `mode`.
 

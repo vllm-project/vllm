@@ -6,7 +6,9 @@ That matters because per-position acceptance decays fast. While the GPU is memor
 
 Adaptive verification decides per step how much of the draft to verify instead. Every (request, position) draft slot is scored by its *survival probability*, the running product of that request's per-position acceptance estimates, and the highest-scoring slots are admitted until a global budget is spent. Slots compete across requests: position 5 of a confident request can outrank position 1 of a doubtful one, so one request keeps its full block while another could be trimmed after a token or two.
 
-The budget itself comes from a cost model profiled at startup. It splits a step's cost into a part that grows with the step's token count and a part that grows with the KV cache the step reads, then picks the token count that maximizes expected accepted tokens per second. A request's KV is read once per step whatever its draft budget, so on long contexts extra drafts cost relatively little.
+The budget itself comes from a 2D cost model profiled at startup and refined online during serving. Startup profiling separates active request count, active tokens within each captured CUDA graph (important for skip-padding MoE), and KV-cache context length (including sliding-window vs. full-attention splits and hybrid state-space models), then picks the token count that maximizes expected accepted tokens per second. Online non-blocking CUDA event timings track live drift between the startup profile and runtime serving.
+
+For drafters whose draft pass can be skipped cleanly (`dflash`, `dspark`) in single-DP deployments (`DP=1`), adaptive verification can also bypass drafting altogether when verification-only decoding beats any positive draft budget, and automatically wakes up as batch composition or acceptance improves.
 
 The practical effect is that one configuration holds up across the whole load range, which removes most of the need to tune `num_speculative_tokens` per deployment.
 
@@ -89,15 +91,16 @@ See [#63030](https://github.com/vllm-project/vllm/pull/63030) for the limitation
 
 - The attention backend must tolerate device-decided query lengths, since the CPU lengths only bound them from above. Backends that plan off the CPU lengths are excluded by the attention selector, and rejected at startup for models that hard-wire their backend.
 - Full cudagraphs are required: step costs are profiled from captured graphs, so `--enforce-eager` is rejected at startup.
-- Not supported with LoRA (the per-token LoRA mapping is built from CPU-side boundaries) or pipeline parallelism (cost curves and confidences exist only on the last rank).
+- Not supported with LoRA (the per-token LoRA mapping is built from CPU-side boundaries), pipeline parallelism (cost curves and confidences exist only on the last rank), prefill context parallelism (PCP), or dual-batch overlap (DBO).
+- Draft bypassing (`skip_drafts`) is only active when `data_parallel_size == 1` and the speculator opts in (`dflash`, `dspark`).
 - Without a confidence head, `use_local_argmax_reduction` is rejected. The estimator needs the full draft logits, which local argmax reduction never materializes.
 
 ## Tuning the cost profile
 
-At startup, each step size is timed on the fewest requests that carry its tokens, at two synthetic KV contexts: `VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (8192 tokens by default) and one eighth of it. The difference between the two gives the cost per KV token read, and each served step is charged for the KV its requests actually read. Deployments serving contexts far beyond the default may want to raise it, so the KV cost is measured on reads of a similar size (this matters less for sparse attention models like DeepSeek-v4, since the cheap indexer is the main cost that scales with context length).
+At startup (after the extensible KV cache finishes committing blocks), vLLM probes decode-reachable batch shapes across short and long synthetic KV contexts so the cost surface can separate per-request KV reads from per-token compute and graph padding. For mixed sliding-window and full-attention models, an intermediate anchor at the sliding-window boundary separates the two attention slopes automatically.
+
+`VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN` (default `8192`) sets the target long-context anchor (clamped to `max_model_len` and available KV capacity). Deployments serving much longer contexts can raise it so KV bandwidth is measured on larger reads:
 
 ```bash
 export VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=131072
 ```
-
-The KV cost is one linear term over all KV tokens, so it is an approximation for models whose KV read stops growing with context, such as sliding-window attention, or that read KV only in some layers, such as hybrid attention/state-space models.
