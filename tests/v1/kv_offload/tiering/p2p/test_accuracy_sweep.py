@@ -25,13 +25,8 @@ import pytest
 from vllm.platforms import current_platform
 
 # The servers run in the script's own processes; this process starts no
-# engine. The suites that collect this directory run on smaller hosts.
-pytestmark = [
-    pytest.mark.skip_global_cleanup,
-    pytest.mark.skipif(
-        current_platform.device_count() < 4, reason="needs a 4-GPU host"
-    ),
-]
+# engine.
+pytestmark = [pytest.mark.skip_global_cleanup]
 
 RUN_ACCURACY_TEST = Path(__file__).parent / "run_accuracy_test.sh"
 
@@ -80,7 +75,9 @@ TP_CONFIGS = [
         id="p2p-p-tp2-d-tp1",
     ),
     # Direct layout with mixed TP must fall back to recompute until that
-    # layout is byte-portable across TP.
+    # layout is byte-portable across TP. EXPECT_TRANSFER=0 only pins "no
+    # unusable bytes reach the decoder": a dead tier moves nothing either, so
+    # this config is not evidence that the tier works. pd-p-tp1-d-tp2 is.
     pytest.param(
         {
             "P2P_MODE": "pd",
@@ -253,6 +250,14 @@ SELECTORS = ("MLA", "DP_EP", "FEATURES")
 
 @pytest.mark.parametrize("config,flags", selected_configs(dict(os.environ)))
 def test_p2p_accuracy(config: dict[str, str], flags: tuple[str, ...]):
+    # The 1-GPU `V1 KV Offload` step ignores this file (misc.yaml), so a P2P
+    # step that gets fewer than the 4 GPUs it was scheduled for must fail
+    # rather than skip: skipping there would report the step green.
+    num_gpus = current_platform.device_count()
+    assert num_gpus >= 4, (
+        f"the P2P sweep needs a 4-GPU host, this one has {num_gpus}; if the "
+        "step is not the P2P one, ignore this file instead of skipping it"
+    )
     env = {k: v for k, v in os.environ.items() if k not in SELECTORS}
     subprocess.run(
         ["bash", str(RUN_ACCURACY_TEST), *flags, *serve_flags(dict(os.environ))],

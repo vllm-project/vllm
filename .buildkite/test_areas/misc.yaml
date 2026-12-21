@@ -151,7 +151,9 @@ steps:
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
     - bash /vllm-workspace/.buildkite/scripts/install-kv-offload.sh
-    - pytest -v -s tests/v1/kv_offload
+    # The P2P accuracy sweep needs 4 GPUs and asserts that it has them; it
+    # runs in the disaggregated P2P steps, not here.
+    - pytest -v -s --ignore=tests/v1/kv_offload/tiering/p2p/test_accuracy_sweep.py tests/v1/kv_offload
     - pytest -v -s tests/v1/simple_kv_offload
   mirror:
     amd:

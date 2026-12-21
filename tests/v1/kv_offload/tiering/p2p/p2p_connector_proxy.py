@@ -40,7 +40,7 @@ async def lifespan(app: FastAPI):
     app.state.prefill_clients = []
     app.state.decode_clients = []
 
-    for i, ((host, port), (pd_host, pd_port)) in enumerate(
+    for i, ((host, port), (p2p_host, p2p_port)) in enumerate(
         zip(global_args.prefiller_instances, global_args.prefiller_pd_addrs)
     ):
         app.state.prefill_clients.append(
@@ -54,8 +54,8 @@ async def lifespan(app: FastAPI):
                 ),
                 "host": host,
                 "port": port,
-                "pd_host": pd_host,
-                "pd_port": pd_port,
+                "p2p_host": p2p_host,
+                "p2p_port": p2p_port,
                 "id": i,
             }
         )
@@ -89,14 +89,14 @@ async def lifespan(app: FastAPI):
     mode = "decoder-first" if global_args.decoder_first else "prefiller-first"
     if global_args.p2p:
         mode += ",p2p"
-    pd_addrs = ", ".join(f"{h}:{p}" for h, p in global_args.prefiller_pd_addrs)
+    p2p_addrs = ", ".join(f"{h}:{p}" for h, p in global_args.prefiller_pd_addrs)
     n_pref = len(app.state.prefill_clients)
     n_dec = len(app.state.decode_clients)
     print(
         f"Proxy ready [{mode}]: "
         f"{n_pref} prefiller(s) x dp={global_args.prefiller_dp_size}, "
         f"{n_dec} decoder(s) x dp={global_args.decoder_dp_size}. "
-        f"P2PConnector base(s) at {pd_addrs}"
+        f"P2PConnector base(s) at {p2p_addrs}"
     )
     yield
 
@@ -134,21 +134,6 @@ def parse_args():
         help="Port of each prefiller's P2PConnector ZMQ socket (one per "
         "prefiller instance, or a single value for all; "
         "default: $VLLM_P2P_SIDE_CHANNEL_PORT or 5710)",
-    )
-    # P2PConnector coordinates of the decoder — injected into prefill requests
-    # so the prefiller's submit_store can resolve the peer to push KV to.
-    p.add_argument(
-        "--decoder-p2p-connector-host",
-        type=str,
-        default="127.0.0.1",
-        help="Host of the decoder's P2PConnector ZMQ socket",
-    )
-    p.add_argument(
-        "--decoder-p2p-connector-port",
-        type=int,
-        default=int(os.getenv("VLLM_P2P_SIDE_CHANNEL_PORT", "5710")) + 1,
-        help="Port of the decoder's P2PConnector ZMQ socket "
-        "(default: $VLLM_P2P_SIDE_CHANNEL_PORT + 1 or 5711)",
     )
     p.add_argument(
         "--decoder-first",
@@ -299,8 +284,8 @@ async def _handle_completions(api: str, request: Request):
         req_data["kv_transfer_params"] = {
             decoder_key: {
                 "kv_request_id": request_id,
-                "remote_host": prefill_client["pd_host"],
-                "remote_port": prefill_client["pd_port"] + prefill_rank,
+                "remote_host": prefill_client["p2p_host"],
+                "remote_port": prefill_client["p2p_port"] + prefill_rank,
             },
         }
 
@@ -358,8 +343,8 @@ async def _handle_completions_decoder_first(api: str, request: Request):
         decode_data["kv_transfer_params"] = {
             decoder_key: {
                 "kv_request_id": request_id,
-                "remote_host": prefill_client["pd_host"],
-                "remote_port": prefill_client["pd_port"] + prefill_rank,
+                "remote_host": prefill_client["p2p_host"],
+                "remote_port": prefill_client["p2p_port"] + prefill_rank,
             },
         }
 

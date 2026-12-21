@@ -12,7 +12,9 @@
 #      the p2p tier (gsm8k alone passes even if the decoder recomputes), and
 #   2. the connector-agnostic test_accuracy.py (gsm8k via lm_eval).
 # Cleanup only stops processes and removes /dev/shm files this run created,
-# and the run fails if another job holds one of its fixed ports.
+# and the run fails if another job already holds one of the HTTP or proxy
+# ports it binds. The p2p control ports and the VLLM_PORT /
+# VLLM_DP_MASTER_PORT windows are not probed.
 #
 # Knobs (env vars unless flagged otherwise):
 #   MODEL_NAMES                 space-separated model list (default: Llama-3.2-1B-Instruct)
@@ -229,7 +231,8 @@ cleanup_instances() {
       $(seq "$DECODE_HTTP_BASE" $((DECODE_HTTP_BASE + NUM_DECODE_INSTANCES - 1))) \
       "$PROXY_PORT"; do
     if ! timeout 60 bash -c "while (echo > /dev/tcp/127.0.0.1/${port}) 2>/dev/null; do sleep 1; done"; then
-      # Another job owns it; starting on top of it would mix servers.
+      # Another job owns it (see the header for what is not probed);
+      # starting on top of it would mix servers.
       echo "Error: port ${port} is in use by a process this run did not start"
       return 1
     fi
@@ -237,10 +240,13 @@ cleanup_instances() {
 }
 
 # Sessions started by this run (see start_in_session) and the prefix of every
-# instance's engine_id.
+# instance's engine_id. $$ repeats across containers, so add a random suffix:
+# two jobs sharing /dev/shm must not map (or clean up) each other's offload
+# .mmap files.
 SESSION_IDS=()
-RUN_ID="p2p_e2e_$$"
-trap 'cleanup_instances || true' SIGINT SIGTERM EXIT
+RUN_ID="p2p_e2e_$$_$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')"
+trap 'cleanup_instances || true' EXIT
+trap 'cleanup_instances || true; exit 130' INT TERM
 
 get_num_gpus() {
   case "$(basename "$SMI_BIN")" in
