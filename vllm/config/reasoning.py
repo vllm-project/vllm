@@ -7,6 +7,7 @@ from vllm.config.model import ModelConfig
 from vllm.config.utils import config
 from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.utils.mistral import is_mistral_tokenizer
 
 
 @config
@@ -101,15 +102,17 @@ class ReasoningConfig:
             # If we don't have valid strings to tokenize,
             # we can't initialize the token IDs.
             return
-        self._reasoning_start_token_ids = tokenizer.encode(
-            reasoning_start_str, add_special_tokens=False
-        )
-        self._reasoning_end_token_ids = tokenizer.encode(
-            reasoning_end_str, add_special_tokens=False
-        )
-        self._natural_reasoning_end_token_ids = tokenizer.encode(
-            natural_reasoning_end_str, add_special_tokens=False
-        )
+
+        def token_ids(text: str) -> list[int]:
+            # MistralTokenizer.encode reads a special token's text as plain
+            # text, which is not the token the model generates.
+            if is_mistral_tokenizer(tokenizer) and text in tokenizer.all_special_tokens:
+                return [tokenizer.convert_tokens_to_ids(text)]
+            return tokenizer.encode(text, add_special_tokens=False)
+
+        self._reasoning_start_token_ids = token_ids(reasoning_start_str)
+        self._reasoning_end_token_ids = token_ids(reasoning_end_str)
+        self._natural_reasoning_end_token_ids = token_ids(natural_reasoning_end_str)
 
         if (
             not self._reasoning_start_token_ids

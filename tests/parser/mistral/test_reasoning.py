@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from types import SimpleNamespace
 
 import pytest
 from mistral_common.protocol.instruct.messages import (
@@ -14,6 +15,7 @@ from mistral_common.protocol.instruct.request import InstructRequest
 from mistral_common.protocol.instruct.tool_calls import FunctionCall, ToolCall
 
 from tests.reasoning.utils import run_reasoning_extraction_mistral
+from vllm.config.reasoning import ReasoningConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParser, ReasoningParserManager
@@ -599,3 +601,22 @@ def test_parse_delta_multi_turn_reason_and_tool(
         )
         if i < len(cities) - 1:
             conversation.append(UserMessage(content=f"And in {cities[i + 1]}?"))
+
+
+def test_thinking_budget_markers_are_special_token_ids(
+    mistral_tokenizer: MistralTokenizer, monkeypatch: pytest.MonkeyPatch
+):
+    """The thinking budget must look for the `[THINK]`/`[/THINK]` special
+    tokens the model generates, not for their text encoded as plain text."""
+    monkeypatch.setattr(
+        "vllm.config.reasoning.cached_tokenizer_from_config",
+        lambda **_: mistral_tokenizer,
+    )
+    config = ReasoningConfig(reasoning_parser=_PARSER_NAME)
+    config.initialize_token_ids(SimpleNamespace())
+
+    begin_think = mistral_tokenizer.instruct.BEGIN_THINK
+    end_think = mistral_tokenizer.instruct.END_THINK
+    assert config.reasoning_start_token_ids == [begin_think]
+    assert config.reasoning_end_token_ids == [end_think]
+    assert config.natural_reasoning_end_token_ids == [end_think]
