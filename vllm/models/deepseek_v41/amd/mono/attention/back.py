@@ -112,6 +112,7 @@ from .plan import (
     on_copy,
     tile_rows,
     token_tiles,
+    wide_tiles,
 )
 
 _STREAM = fx.Stream(None)
@@ -1843,42 +1844,49 @@ def wob_rows_fast(c, t0, n):
     128 w ..): tokens t0 .. t0 + n of YB, vLLM's MXFP8 of each 32 rows (the
     generic wo_a's X8B, bit for bit), into the LDS rows the GEMV reads. Lane
     8 t + q: token t's rows 128 w + 16 q .. + 16; lanes q, q ^ 1 share a
-    32-row group. Only this wave reads these LDS words."""
+    32-row group. A wave takes 8 tokens a pass, every pass's rows loaded
+    before the first is quantized. Only this wave reads these LDS words."""
     lane, wave, d = c["lane"], c["wave"], c["d"]
     o_rows = d.o_rows
     per = ROWS  # rows a lane
     lpt = 128 // per  # lanes a token
     q = lane % lpt
-    tt = fx.min(lane // lpt, n - 1)
-    row0 = wave * 128 + per * q
-    base = (t0 + tt) * (o_rows // 2) + row0 // 2
-    r = rsrc(c["yb"])
-    words = []
-    for h in range_constexpr(per // 8):
-        wv = fx.Vector(bo.buffer_load(r, base + 4 * h, vec_width=4, dtype=T.i32))
-        words += [wv[e] for e in range(4)]
-    y = []
-    for wd in words:
-        y += [bf_lo(wd), bf_hi(wd)]
-    # max |y|: the bf16 halves' bits without their signs, an unsigned 16-bit
-    # max a half (a NaN's bits exceed every number's, so a NaN wins, as in
-    # the NaN-propagating max; mx_code floors the rest at FLT_MIN)
-    mw = words[0] & fx.Int32(0x7FFF7FFF)
-    for wd in words[1:]:
-        mw = _umax_u16x2(mw, wd & fx.Int32(0x7FFF7FFF))
-    am = fx.max(mw & fx.Int32(0xFFFF), mw >> 16) << 16
-    am = fx.max(am, xshfl(am, 1))  # the group's other 16 rows
-    code = mx_code_bits(am)
-    mul = mx_mul(code)
-    # no clamp for a finite max (`mx_code_bits`, `clamp_nonfinite`)
-    qs = clamp_nonfinite(am, [v * mul for v in y])
-    pk = fx.Vector.from_elements(
-        [fp8_pack4(*qs[4 * k : 4 * k + 4]) for k in range(per // 4)], fx.Int32
-    )
-    if lane < lpt * n:
-        fx.ptr_store(pk, c["xl"] + tt * lds_row(o_rows // 4) + row0 // 4)
-        if q % 2 == 0:
-            fx.ptr_store(code, c["xsl"] + tt * lds_row(o_rows // 32) + row0 // 32)
+    passes = []
+    for p0 in range_constexpr(0, n, 64 // lpt):
+        pn = min(64 // lpt, n - p0)
+        tt = plus(p0, fx.min(lane // lpt, pn - 1))
+        row0 = wave * 128 + per * q
+        base = (t0 + tt) * (o_rows // 2) + row0 // 2
+        r = rsrc(c["yb"])
+        words = []
+        for h in range_constexpr(per // 8):
+            wv = fx.Vector(bo.buffer_load(r, base + 4 * h, vec_width=4, dtype=T.i32))
+            words += [wv[e] for e in range(4)]
+        passes.append((pn, tt, row0, words))
+    for i in range_constexpr(len(passes)):
+        pn, tt, row0, words = passes[i]
+        y = []
+        for wd in words:
+            y += [bf_lo(wd), bf_hi(wd)]
+        # max |y|: the bf16 halves' bits without their signs, an unsigned 16-bit
+        # max a half (a NaN's bits exceed every number's, so a NaN wins, as in
+        # the NaN-propagating max; mx_code floors the rest at FLT_MIN)
+        mw = words[0] & fx.Int32(0x7FFF7FFF)
+        for wd in words[1:]:
+            mw = _umax_u16x2(mw, wd & fx.Int32(0x7FFF7FFF))
+        am = fx.max(mw & fx.Int32(0xFFFF), mw >> 16) << 16
+        am = fx.max(am, xshfl(am, 1))  # the group's other 16 rows
+        code = mx_code_bits(am)
+        mul = mx_mul(code)
+        # no clamp for a finite max (`mx_code_bits`, `clamp_nonfinite`)
+        qs = clamp_nonfinite(am, [v * mul for v in y])
+        pk = fx.Vector.from_elements(
+            [fp8_pack4(*qs[4 * k : 4 * k + 4]) for k in range(per // 4)], fx.Int32
+        )
+        if lane < lpt * pn:
+            fx.ptr_store(pk, c["xl"] + tt * lds_row(o_rows // 4) + row0 // 4)
+            if q % 2 == 0:
+                fx.ptr_store(code, c["xsl"] + tt * lds_row(o_rows // 32) + row0 // 32)
 
 
 # ---------------------------------------------------------------- kernel
@@ -2308,6 +2316,12 @@ def run_back_fast(c, key, bid):
     lane, wave = c["lane"], c["wave"]
     swave = uniform(wave)
     tiles = token_tiles(s)
+    # wo_b takes a wide tile: its rows (K a quarter of wo_a's) fit the LDS of
+    # a wo_a tile (`back_lds_members`)
+    wob_tiles = wide_tiles(s)
+    wide, rows = wob_tiles[0][1], tile_rows(s)
+    assert wide * lds_row(o_rows // 4) <= rows * lds_row(group_k // 4)
+    assert wide * lds_row(o_rows // 32) <= rows * lds_row(group_k // 32)
     _, _, _, _, WOA0, WOB0, early_wob = back_plan(key)
     hpc = heads // COMB_HEADS_FAST  # combine units a token
     fast_units(c, key, bid)
@@ -2394,8 +2408,8 @@ def run_back_fast(c, key, bid):
             [(c["ardy"], on_copy(acopy, wave * per_w + fx.min(lane, per_w - 1)), 1)]
         )
     stamp(c, 12)
-    for ti in range_constexpr(len(tiles)):
-        t0, n = tiles[ti]
+    for ti in range_constexpr(len(wob_tiles)):
+        t0, n = wob_tiles[ti]
         wob_rows_fast(c, t0, n)
         if const_expr(ti == 0):
             stamp(c, 14)

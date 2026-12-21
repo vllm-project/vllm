@@ -296,7 +296,9 @@ def _fnuz_rows(x, q_order):
 )
 def test_gemv_matches_float64(stage, fast):
     """`attention_fast`: the options of the gfx942 fast build's attention
-    GEMVs, whose sums are the plain call's bit for bit."""
+    GEMVs, whose sums are the plain call's bit for bit. An attention pass of
+    two token tiles (`plan.wide_tiles`) gives each token the sums of a pass
+    of its own tile, bit for bit."""
     n, k, s = 64, 1280, 6
     torch.manual_seed(0)
     # Weights with a different magnitude a block, and values that quantize
@@ -310,25 +312,31 @@ def test_gemv_matches_float64(stage, fast):
     mul = torch.exp2(code - 127).repeat_interleave(32, 0).repeat_interleave(32, 1)
     w8 = (w / mul).clamp(-448, 448).to(torch.float8_e4m3fn)
     wdeq = w8.double() * mul.double()
-    x = torch.randn(s, k, device="cuda") * 3
+    x = torch.randn(2 * s, k, device="cuda") * 3
     x[:, 5] = 400.0
     x8, xcode, xdeq = _fnuz_rows(x, q_order=False)
     wc, wcc = dense_copy(w8.view(torch.uint8), code.to(torch.uint8))
-    outs = []
-    for variant in sorted({False, fast}):
-        out = torch.zeros(s, n, device="cuda", dtype=torch.float32)
-        _build_gemv(n, k, s, stage, variant)(
+
+    def run(variant, t0, rows):
+        out = torch.zeros(rows, n, device="cuda", dtype=torch.float32)
+        _build_gemv(n, k, rows, stage, variant)(
             wc.data_ptr(),
             wcc.data_ptr(),
-            x8.data_ptr(),
-            xcode.data_ptr(),
+            x8[t0:].data_ptr(),
+            xcode[t0:].data_ptr(),
             out.data_ptr(),
         )
         torch.accelerator.synchronize()
-        outs.append(out)
+        return out
+
+    outs = [run(variant, 0, s) for variant in sorted({False, fast})]
+    out = outs[-1]
     assert not torch.isnan(out).any()
-    assert _rel_err(out, xdeq @ wdeq.t()) < 1e-5
+    assert _rel_err(out, xdeq[:s] @ wdeq.t()) < 1e-5
     assert torch.equal(out, outs[0])
+    if not stage:
+        wide = run(fast, 0, 2 * s)
+        assert torch.equal(wide, torch.cat([out, run(fast, s, s)]))
 
 
 # MoE
