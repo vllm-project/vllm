@@ -134,6 +134,7 @@ class XPUPlatformBase(Platform):
         "auto_gptq",
         "inc",
         "fp8",
+        "fractional_q4",
         "deepseek_v4_fp8",
         "mxfp4",
         "mxfp8",
