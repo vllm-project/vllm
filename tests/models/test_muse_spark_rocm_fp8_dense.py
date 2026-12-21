@@ -14,7 +14,6 @@ import torch.multiprocessing as mp
 
 from vllm.config import (
     DeviceConfig,
-    KernelConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
@@ -97,7 +96,6 @@ def config(checkpoint) -> VllmConfig:
 
 def _config(
     checkpoint=None,
-    monokernel: bool = False,
     lora: bool = False,
     quantization_config: QuantizationConfigArgs | None = None,
 ) -> VllmConfig:
@@ -115,7 +113,6 @@ def _config(
     return VllmConfig(
         device_config=DeviceConfig(device="cpu"),
         parallel_config=ParallelConfig(distributed_executor_backend="mp"),
-        kernel_config=KernelConfig(monokernel=monokernel),
         lora_config=LoRAConfig() if lora else None,
         **model,
     )
@@ -439,7 +436,6 @@ def test_online_fp8_per_channel_loads_the_fused_qkv_gate_layer(
     [
         ({"linear": "fp8_per_block"}, "feed_forward.pooler", None,
          NotImplementedError, "fp8_per_channel"),
-        (FP8_DENSE, "self_attn.qkv_proj", "monokernel", ValueError, "monokernel"),
         (FP8_DENSE, "self_attn.qkv_proj", "lora", ValueError, "LoRA"),
         (FP8_DENSE, "self_attn.qkv_proj", "int4", ValueError, "QUICK_REDUCE"),
     ],
@@ -447,17 +443,14 @@ def test_online_fp8_per_channel_loads_the_fused_qkv_gate_layer(
 def test_unsupported_online_fp8_dense_setups_are_refused(
     dist_init, checkpoint, config, monkeypatch, args, name, setup, error, match
 ) -> None:
-    """Another online scheme, the monokernel (it reads the BF16 weights), LoRA
-    (its wrappers do not take the fused norms' FP8 input) and INT4 quick
-    all-reduce (collapses accuracy on top of FP8)."""
+    """Another online scheme, LoRA (its wrappers do not take the fused norms'
+    FP8 input) and INT4 quick all-reduce (collapses accuracy on top of FP8)."""
     _skip_unless_gfx950()
     if setup == "int4":
         monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "INT4")
     online, (layer,) = _online_linears(config, args, name)
     with (
-        set_current_vllm_config(
-            _config(checkpoint, monokernel=setup == "monokernel", lora=setup == "lora")
-        ),
+        set_current_vllm_config(_config(checkpoint, lora=setup == "lora")),
         pytest.raises(error, match=match),
     ):
         fp8_dense.use_online_fp8(layer, online)

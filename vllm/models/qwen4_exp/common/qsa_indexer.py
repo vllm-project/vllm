@@ -652,6 +652,14 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
 
+    @property
+    def _build_k_work(self) -> bool:
+        return (
+            not self.is_circular_buffer
+            and self.compress_ratio != 1
+            and not current_platform.is_cpu()
+        )
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
@@ -688,7 +696,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         )
         max_requests = vllm_config.scheduler_config.max_num_seqs
         self.request_capacity = max_requests
-        if not self.is_circular_buffer and self.compress_ratio != 1:
+        if self._build_k_work:
             max_k_work = (
                 max_tokens + (self.compress_ratio - 1) * max_requests
             ) // self.compress_ratio
@@ -728,7 +736,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             if nonzero_query_lens.numel() > 0:
                 decode_query_len = int(nonzero_query_lens[0].item())
                 assert torch.all(nonzero_query_lens == decode_query_len)
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        build_k_work = self._build_k_work
         k_work_metadata = self.k_work_metadata_buffer
         request_capacity = None
         if build_k_work:
@@ -779,7 +787,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
         if metadata.num_actual_tokens == 0:
             return
-        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        build_k_work = self._build_k_work
         _launch_qsa_metadata_kernel(
             metadata.query_start_loc,
             metadata.seq_lens,

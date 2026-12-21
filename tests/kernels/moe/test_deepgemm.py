@@ -6,6 +6,7 @@ Compare DeepGEMM path against the Triton fallback inside vLLM's fused_experts.
 
 import importlib
 import math
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -441,6 +442,14 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
     assert diff < 0.001, f"Diff exceeded 1%: {diff}"
 
 
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_triton_fallback_workspace(disable_deepgemm_ue8m0, workspace_init):
+    # The gated w1 width is 1024, but w2's width of 512 selects Triton.
+    # DeepGEMM's FP8 scratch is too small for the BF16 activation.
+    torch.manual_seed(0)
+    run_single_case(1025, 512, 512, 2, 16, BLOCK_SIZE)
+
+
 # Note: N <= 512 will disable the deepgemm path due to performance issues.
 MNKs = [
     (1024, 768, 128),
@@ -692,12 +701,19 @@ def test_deepgemm_fp4_vs_triton(
         )
 
 
-@pytest.mark.skipif(not _fp4_supported(), reason="Requires DeepGEMM FP4 kernels")
-def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
-    """Compressed-tensors MXFP4 weights reach DeepGEMM without Marlin repacking."""
-    from types import SimpleNamespace
-
-    from vllm.config import VllmConfig, set_current_vllm_config
+@pytest.mark.parametrize(
+    "strict,override",
+    [
+        pytest.param(False, False, id="default"),
+        pytest.param(True, False, id="strict_checkpoint_activation"),
+        pytest.param(True, True, id="strict_block_fp8_override"),
+    ],
+)
+def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format(
+    default_vllm_config, monkeypatch, strict, override
+):
+    """An explicit DeepGEMM choice uses block FP8 when strictness allows it."""
+    from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
     from vllm.model_executor.layers.fused_moe.expert_map_manager import (
         ExpertMapManager,
     )
@@ -715,6 +731,14 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
     from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_mxfp4 import (  # noqa: E501
         CompressedTensorsW4A4Mxfp4MoEMethod,
     )
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+
+    reject = strict and not override
+    if not reject and not _fp4_supported():
+        pytest.skip("Requires DeepGEMM FP4 kernels")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
 
     weights = {
         "num_bits": 4,
@@ -744,6 +768,13 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
             },
         }
     )
+    layer_name = "model.layers.0.ffn.experts"
+    if override:
+        quant_config.online_quantization_config = OnlineQuantizationConfig(
+            QuantizationConfigArgs(
+                targets={layer_name: QuantSpec(activation="fp8_per_block_dynamic")}
+            )
+        )
     moe_config = make_dummy_moe_config(
         num_experts=2,
         hidden_dim=128,
@@ -761,19 +792,27 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
         enable_eplb=False,
     )
 
-    vllm_config = VllmConfig()
-    vllm_config.model_config = SimpleNamespace(quantization_config=None)
-    with torch.device("cuda"), set_current_vllm_config(vllm_config):
-        layer = RoutedExperts(
-            "model.layers.0.ffn.experts",
-            torch.bfloat16,
-            moe_config,
-            quant_config,
-            expert_map_manager,
-            ckpt_gate_proj_name="w1",
-            ckpt_down_proj_name="w2",
-            ckpt_up_proj_name="w3",
+    outcome = (
+        pytest.raises(
+            ValueError, match="moe_backend='deep_gemm' does not support activation="
         )
+        if reject
+        else nullcontext()
+    )
+    with torch.device("cpu" if reject else "cuda"):
+        with outcome:
+            layer = RoutedExperts(
+                layer_name,
+                torch.bfloat16,
+                moe_config,
+                quant_config,
+                expert_map_manager,
+                ckpt_gate_proj_name="w1",
+                ckpt_down_proj_name="w2",
+                ckpt_up_proj_name="w3",
+            )
+        if reject:
+            return
         method = layer.quant_method
         assert isinstance(method, CompressedTensorsW4A4Mxfp4MoEMethod)
         assert method.mxfp4_backend is Mxfp4MoeBackend.DEEPGEMM_MXFP4
@@ -786,6 +825,7 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
 
         expected = convert_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=Mxfp4MoeBackend.DEEPGEMM_MXFP4,
+            experts_cls=DeepGemmFP4Experts,
             layer=layer,
             w13_weight=layer.w13_weight_packed,
             w2_weight=layer.w2_weight_packed,
@@ -798,6 +838,9 @@ def test_compressed_tensors_mxfp4_uses_deepgemm_weight_format():
     assert method.moe_kernel is not None and isinstance(
         method.moe_kernel.fused_experts, DeepGemmFP4Experts
     )
+    assert method.moe_quant_config is not None
+    assert method.moe_quant_config.quant_dtype == torch.float8_e4m3fn
+    assert method.moe_quant_config.block_shape == BLOCK_SIZE
     torch.testing.assert_close(layer.w13_weight_scale, expected[2], rtol=0, atol=0)
     torch.testing.assert_close(layer.w2_weight_scale, expected[3], rtol=0, atol=0)
 

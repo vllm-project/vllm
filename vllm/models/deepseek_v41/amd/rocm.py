@@ -524,6 +524,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             kv_connector_may_load_foreign_kv(self.vllm_config)
         )
+        # Set while this step's causal decode SWA metadata is already written.
+        self.decode_meta_prelaunched = False
 
     def build(
         self,
@@ -927,11 +929,21 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        attn_metadata = get_forward_context().attn_metadata
+        pcp_partitioned = (
+            cast(
+                DeepseekSparseSWAMetadata,
+                attn_metadata[self.swa_cache_layer.prefix],
+            ).pcp_partitioned
+            if isinstance(attn_metadata, dict)
+            and self.swa_cache_layer.prefix in attn_metadata
+            else self.use_pcp
+        )
         if (
-            self.use_pcp
+            pcp_partitioned
             or self.indexer is None
             or not current_platform.enable_multi_stream_overlap(
-                self.aux_stream_list, get_forward_context().attn_metadata
+                self.aux_stream_list, attn_metadata
             )
         ):
             # Sequential fallback: no forks outside the capture region, where
@@ -1385,7 +1397,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         )
         assert swa_metadata is not None
 
-        if self.use_pcp:
+        if swa_metadata.pcp_partitioned:
             num_tokens = (
                 swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
             )

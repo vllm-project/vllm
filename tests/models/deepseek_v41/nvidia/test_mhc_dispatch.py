@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which DeepSeek-V4.1 mHC boundaries take the SM80 CuTe DSL kernels: all
-of them on SM80, those of up to `SM90_MHC_MAX_TOKENS` rows on SM90, none
-elsewhere; which deployments fuse the TP all-reduce into the boundaries, and
-up to how many rows on SM90; which SM80 deployments reduce at the boundaries
-with the two-shot kernel, and up to how many rows, with the MoE's top-k
-reduction where the MoE leaves it open."""
+of them on SM80, none elsewhere; which deployments fuse the TP all-reduce
+into the boundaries; which SM80 deployments reduce at the boundaries with the
+two-shot kernel, and up to how many rows, with the MoE's top-k reduction
+where the MoE leaves it open."""
 
 from types import SimpleNamespace
 
@@ -37,7 +36,7 @@ def capability(monkeypatch):
     ("value", "cuda", "expected"),
     [
         (80, True, mhc.AMPERE_MHC_MAX_TOKENS),
-        (90, True, mhc.SM90_MHC_MAX_TOKENS),
+        (90, True, 0),
         (100, True, 0),
         # A ROCm GPU can also report capability 9.x.
         (90, False, 0),
@@ -49,9 +48,8 @@ def test_ampere_mhc_max_tokens(capability, value, cuda, expected):
     assert mhc.use_ampere_mhc() == (expected > 0)
 
 
-@pytest.mark.parametrize("value", [80, 90])
-def test_boundary_rows(capability, value):
-    capability(value)
+def test_boundary_rows(capability):
+    capability(80)
     norm_weight = torch.ones(4096)
 
     def takes(rows: int) -> bool:
@@ -66,10 +64,8 @@ def test_boundary_rows(capability, value):
 @pytest.mark.parametrize(
     ("value", "tp", "multicast", "expected"),
     [
-        # H100 at TP8, with NVLink multicast.
-        (90, 8, 1, True),
-        (90, 4, 1, False),
-        (90, 8, 0, False),
+        # H100 keeps the stock boundaries, even at TP8 with NVLink multicast.
+        (90, 8, 1, False),
         # GB300 keeps its TP4 overlap path.
         (103, 4, 1, True),
         (103, 8, 1, False),
@@ -264,58 +260,3 @@ def test_sm80_boundary_finalize(capability, monkeypatch):
         reduce_results=True,
     )
     assert calls == ["finalize", "coefficients"]
-
-
-@pytest.mark.parametrize("over", [False, True])
-def test_sm90_fused_all_reduce_rows(capability, monkeypatch, over):
-    """SM90 boundaries in FULL graphs fuse the all-reduce up to its one-shot
-    rows; larger boundaries of the SM80 kernels all-reduce first."""
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
-        mhc as ampere_mhc,
-    )
-
-    capability(90)
-    limit = mhc.mhc_all_reduce_max_tokens()
-    assert limit == mhc.SM90_MHC_ALL_REDUCE_MAX_TOKENS < mhc.SM90_MHC_MAX_TOKENS
-    rows = limit + 1 if over else limit
-    residual = torch.zeros(rows, 4, 4096)
-    calls: list[str] = []
-
-    def all_reduce(x):
-        calls.append("all_reduce")
-        return x
-
-    def post_pre(*args, **kwargs):
-        calls.append("post_pre")
-
-    def fused(*args):
-        calls.append("fused")
-        return residual, residual[:, 0]
-
-    monkeypatch.setattr(
-        mhc, "get_tp_group", lambda: SimpleNamespace(all_reduce=all_reduce)
-    )
-    monkeypatch.setattr(ampere_mhc, "mhc_post_pre", post_pre)
-    monkeypatch.setattr(mhc, "_all_reduce_mhc", fused)
-    monkeypatch.setattr(
-        ampere_mhc, "mhc_coefficients", lambda *a, **k: (torch.zeros(rows, 4),) * 3
-    )
-    mhc.mhc_shifted_post_pre(
-        torch.zeros(rows, 4096),
-        residual,
-        torch.zeros(rows, 4, 1),
-        torch.zeros(rows, 4, 4),
-        None,
-        None,
-        None,
-        1e-6,
-        1e-6,
-        1e-6,
-        2.0,
-        20,
-        pre_mix=torch.zeros(rows, 4),
-        norm_weight=torch.ones(4096),
-        stream=SimpleNamespace(),
-        reduce_results=True,
-    )
-    assert calls == (["all_reduce", "post_pre"] if over else ["fused"])
