@@ -315,8 +315,11 @@ class SimpleCPUOffloadScheduler:
     ) -> int:
         """GPU blocks to keep available (free/offloaded) per step in lazy mode:
         what one step allocates for its tokens and for loading one max-length
-        request from CPU, doubled as stores stay in flight for a step."""
+        request from CPU (capped), doubled as stores stay in flight for a step."""
         WATERMARK_RATIO = 1.0  # Reserve larger space to avoid running out of GPU blocks
+        # The walk visits the window every step in Python. A longer load is
+        # still kept safe by the walk at its lookup.
+        MAX_LOAD_BLOCKS = 4096
         target = 0
         for g in kv_cache_config.kv_cache_groups:
             block_size = resolve_dcp_kv_block_size(g, cp_world_size)
@@ -331,7 +334,7 @@ class SimpleCPUOffloadScheduler:
                 target += 2 * (cdiv(p.sliding_window, block_size) + 1)
             else:
                 target += cdiv(max_num_batched_tokens, block_size)
-                target += cdiv(max_model_len, block_size)
+                target += min(cdiv(max_model_len, block_size), MAX_LOAD_BLOCKS)
         return int(target * (1 + WATERMARK_RATIO))
 
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:

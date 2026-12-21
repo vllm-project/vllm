@@ -4167,6 +4167,16 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
     assert target_with == target_without
 
 
+def test_lazy_target_blocks_cap_long_request_load() -> None:
+    """Lazy: with small blocks and long contexts the window stops growing with
+    max_model_len, so the per-step walk stays short."""
+    config = _make_kv_cache_config(num_blocks=16)
+    estimate = SimpleCPUOffloadScheduler._estimate_lazy_target_blocks
+    capped = estimate(config, 64, 4096 * BLOCK_SIZE)
+    assert estimate(config, 64, 1024 * BLOCK_SIZE) < capped
+    assert estimate(config, 64, 8192 * BLOCK_SIZE) == capped
+
+
 @pytest.mark.cpu_test
 def test_cpu_shared_prefix_hit_pins_junction() -> None:
     """A fork sharing a CPU-only prefix past the last Mamba state heals."""
