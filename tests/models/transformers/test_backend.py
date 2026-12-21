@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -41,6 +42,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.quantization.kv_cache import KVCacheScaleParameter
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -60,6 +62,7 @@ from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_I
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
     ShardId,
     StageMissingLayer,
     WeightsMapper,
@@ -983,16 +986,23 @@ def test_attention_dispatch_is_required():
         Base._create_attention_instances(model)
 
 
+class StubAttention(nn.Module):
+    def __init__(self, prefix: str, **kwargs):
+        super().__init__()
+        self.layer_name = prefix
+        self.k_scale = KVCacheScaleParameter()
+
+
 @pytest.mark.skipif(
     not hasattr(PreTrainedConfig, "cache_layer_owners"),
     reason="Looped models need a newer transformers",
 )
 @pytest.mark.parametrize(
-    ("cache_mode", "offsets"), [("per_loop", [0, 3, 4]), ("last_loop", None)]
+    ("cache_mode", "cache_layers"), [("per_loop", [1, 4, 5]), ("last_loop", [1])]
 )
-def test_looped_model_cache_offsets(cache_mode: str, offsets: list[int] | None):
+def test_looped_model_attention(cache_mode: str, cache_layers: list[int]):
     """A looped layer has an `Attention` for each pass, or one if the passes share
-    their KV cache."""
+    their KV cache. Each loads the KV-cache scales stored for the layer."""
     # Layer 1 runs three times, and the extra passes use cache layers 4 and 5
     model = build_model(
         "dory",
@@ -1001,13 +1011,26 @@ def test_looped_model_cache_offsets(cache_mode: str, offsets: list[int] | None):
         n_recurrent_loops=3,
         recurrent_kv_cache_mode=cache_mode,
     )
-    stub = SimpleNamespace(
-        text_config=model.config,
-        check_version=Base.check_version,
-        pp_group=SimpleNamespace(world_size=1),
-    )
     attention = model.layers[1].self_attn
-    assert Base._get_cache_offsets(stub, 1, attention) == offsets
+    fuser = AttentionFuser.match(None, attention)
+    stub = MagicMock(
+        text_config=model.config,
+        attention_fusers={1: ("layers.1.self_attn", fuser)},
+        get_submodule=model.get_submodule,
+        pp_group=SimpleNamespace(world_size=1),
+        _get_attn_cls=lambda: StubAttention,
+        _pp_indices=lambda: (1, 2),
+    )
+    stub._get_cache_offsets = partial(Base._get_cache_offsets, stub)
+    Base._create_attention_instances(stub)
+    AutoWeightsLoader(attention).load_weights([("attn.k_scale", torch.tensor(0.5))])
+
+    scales = {
+        module.layer_name: module.k_scale.item()
+        for module in attention.modules()
+        if isinstance(module, StubAttention)
+    }
+    assert scales == {f"layers.{i}.self_attn.attn": 0.5 for i in cache_layers}
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
