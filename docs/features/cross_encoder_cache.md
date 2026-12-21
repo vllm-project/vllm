@@ -83,9 +83,8 @@ These options belong in the producer's `ec_connector_extra_config`:
 Reads use GET directly: a missing object is reported by GET and falls back to
 encoding. There is no separate existence-prefetch client or TTL. Optional prefetch reads
 the actual payload and joins the same result during formal admission.
-The removed `store_lookup_prefetch` and `store_lookup_prefetch_ttl_s` options
-are rejected at startup rather than silently ignored. Publication still checks
-whether an immutable object already exists to avoid redundant PUTs.
+Publication still checks whether an immutable object already exists to avoid
+redundant PUTs.
 
 Encoders sharing outputs must use the same immutable weights, compatible
 preprocessing and matching multimodal identifiers. Use the same configured model
