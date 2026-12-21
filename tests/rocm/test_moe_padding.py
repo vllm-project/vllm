@@ -26,8 +26,9 @@ This file verifies:
    parameters after `process_weights_after_loading`, the experts still
    match the reference, and a later weight update (RL weight sync) keeps
    both the padded layout and the parameter addresses that CUDA graphs
-   captured. Copying the padded view back into the original storage would
-   silently drop the padding (#46009), so this guards the stride itself.
+   captured, for an in-place (layerwise) and a direct reload alike. Copying
+   the padded view back into the original storage would silently drop the
+   padding (#46009), so this guards the stride itself.
 
 Logical `hidden_dim_unpadded`/`intermediate_size_per_partition_unpadded`
 padding and HIP-graph token-padding are separate mechanisms, covered in
@@ -57,6 +58,10 @@ from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
+)
+from vllm.model_executor.model_loader.reload.direct import (
+    begin_direct_reload,
+    record_checkpoint_layout,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
@@ -682,3 +687,69 @@ def test_triton_moe_padding_survives_weight_update(
 
     x, topk_weights, topk_ids = _make_static_inputs(HIDDEN_SIZE)
     _assert_close_to_reference(layer, 2, x, topk_weights, topk_ids)
+
+
+@torch.inference_mode()
+def test_triton_moe_padding_survives_direct_reload(
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+) -> None:
+    """A direct reload (`VLLM_RELOAD_MODE=direct`) views the padded weights
+    back to their dense checkpoint layout on the same storage. Post-load
+    processing must restore the padded row stride there: a CUDA graph
+    captured at startup replays the kernel with the padded stride, so dense
+    bytes under it decode as the wrong expert rows."""
+    assert default_vllm_config is not None
+    assert workspace_init is None
+    _set_padding_env_with_triton(monkeypatch, True)
+
+    with torch.device(DEVICE):
+        layer = _make_routed_experts(HIDDEN_SIZE, INTERMEDIATE_SIZE)
+        layer.load_weights(_expert_weight_iterator(1, HIDDEN_SIZE, INTERMEDIATE_SIZE))
+        record_checkpoint_layout(layer)  # cold start under direct reload
+        layer.quant_method.process_weights_after_loading(layer)
+    _assert_backend_is_triton(layer)
+    _assert_weight_row_strides(layer, padding=True)
+    pointers = (layer.w13_weight.data_ptr(), layer.w2_weight.data_ptr())
+
+    x, topk_weights, topk_ids = _make_static_inputs(HIDDEN_SIZE)
+    for _ in range(3):  # warm up kernel dispatch before capture
+        _forward(layer, x, topk_weights, topk_ids)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+        graph_output = _forward(layer, x, topk_weights, topk_ids)
+
+    begin_direct_reload(layer)
+    with torch.device(DEVICE):
+        # the reload's load tracker drains the returned generator itself, so
+        # its result is empty here
+        set(
+            layer.load_weights(
+                _expert_weight_iterator(2, HIDDEN_SIZE, INTERMEDIATE_SIZE)
+            )
+        )
+        layer.quant_method.process_weights_after_loading(layer)
+    torch.accelerator.synchronize()
+
+    assert (layer.w13_weight.data_ptr(), layer.w2_weight.data_ptr()) == pointers
+    _assert_weight_row_strides(layer, padding=True)
+
+    graph.replay()
+    torch.accelerator.synchronize()
+    reference = _reference_moe_forward(
+        seed=2,
+        hidden_size=HIDDEN_SIZE,
+        intermediate_size=INTERMEDIATE_SIZE,
+        x=x,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+    )
+    cos_sim = F.cosine_similarity(
+        graph_output.flatten().float(), reference.flatten().float(), dim=0
+    )
+    assert cos_sim > 0.99, (
+        f"graph replay after a direct reload diverged from the reference "
+        f"(cosine similarity {cos_sim:.4f})"
+    )

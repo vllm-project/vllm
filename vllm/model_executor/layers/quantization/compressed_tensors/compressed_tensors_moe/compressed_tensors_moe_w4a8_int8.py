@@ -7,7 +7,6 @@ from compressed_tensors.quantization import (
     QuantizationArgs,
 )
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
@@ -36,8 +35,6 @@ from vllm.model_executor.utils import (
     retire_parameter,
     set_weight_attrs,
 )
-
-logger = init_logger(__name__)
 
 
 class CompressedTensorsW4A8Int8MoEMethod(CompressedTensorsMoEMethod):

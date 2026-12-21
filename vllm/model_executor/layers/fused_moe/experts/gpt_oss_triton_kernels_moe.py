@@ -93,6 +93,47 @@ def _constrain_sm12x_block_m(num_rows: int, num_experts: int) -> None:
     )
 
 
+# gfx942 has no FP4 instructions, so the mxfp4 matmul upcasts inside the kernel and
+# the default tiles are slow. Use a small tile for decode-sized batches and a
+# block_m=64 tile above that. Tiles and the 512-row switch were swept on MI325X
+# with gpt-oss-20b and -120b (M * top_k rows, i.e. 128 tokens at top-4).
+_GFX942_DECODE_MAX_ROWS = 512
+_GFX942_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
+_GFX942_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 128, "num_warps": 8}
+
+
+_GFX950_DECODE_MAX_ROWS_PER_EXPERT = 64
+_GFX950_MAX_BLOCK_M = 128
+
+
+def _cdna4_block_m(num_rows: int, num_experts: int) -> int:
+    """block_m for gfx950: 32 for decode-sized batches, else rows per expert."""
+    per_expert = max(1, num_rows // max(1, num_experts))
+    if per_expert < _GFX950_DECODE_MAX_ROWS_PER_EXPERT:
+        return 32
+    return min(triton.next_power_of_2(per_expert), _GFX950_MAX_BLOCK_M)
+
+
+def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
+    """Pin the matmul tiles for the following calls on CDNA (triton_kernels 3.8).
+
+    Rows and experts are both per rank: expert parallel remaps non-local slots onto
+    local expert 0 (`make_routing_data`), so a rank still carries `num_rows` rows.
+    """
+    from vllm.platforms.rocm import get_cdna_version
+
+    cdna_version = get_cdna_version()
+    if cdna_version == 3:  # gfx942
+        update_opt_flags_constraints(
+            _GFX942_DECODE_TILES
+            if num_rows <= _GFX942_DECODE_MAX_ROWS
+            else _GFX942_BATCH_TILES
+        )
+    elif cdna_version == 4:  # gfx950
+        # block_n/block_k stay pinned: the CDNA4 layouts reject other values.
+        update_opt_flags_constraints({"block_m": _cdna4_block_m(num_rows, num_experts)})
+
+
 def _patch_make_bitmatrix_metadata() -> None:
     """Monkey-patch make_bitmatrix_metadata to support non-power-of-2 top_k.
 
@@ -630,6 +671,7 @@ def triton_kernel_moe_forward(
     unpadded_K_w1=None,
     unpadded_N_w2=None,
     unpadded_K_w2=None,
+    routing_replay_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     sm_first = not renormalize
 
@@ -639,7 +681,12 @@ def triton_kernel_moe_forward(
     # three separate kernels used by the generic path below.
     # Only available in the legacy (v3.5.1) API; the v3.6.0+ path inlines
     # equivalent logic via SparseMatrix in `make_routing_data`.
-    if triton_kernels_version == "3.5.1" and expert_map is None:
+    # The fused routing kernel does not return the selected expert ids.
+    if (
+        triton_kernels_version == "3.5.1"
+        and expert_map is None
+        and routing_replay_out is None
+    ):
         from triton_kernels.routing import routing as fused_routing
 
         routing_data, gather_idx, scatter_idx = fused_routing(
@@ -662,6 +709,9 @@ def triton_kernel_moe_forward(
             topk_ids_raw = topk_result.indx
         else:
             topk_weights, topk_ids_raw, _ = topk_result
+
+        if routing_replay_out is not None:
+            routing_replay_out[: topk_ids_raw.shape[0]].copy_(topk_ids_raw)
 
         if expert_map is not None:
             # topk_ids_raw contains global expert IDs - remap to local.
@@ -745,6 +795,7 @@ def triton_kernel_fused_experts(
         # an external combine.
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
+        _constrain_cdna_tiles(M * topk, w1.shape[0])
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
         gammas = routing_data.gate_scal
@@ -1047,6 +1098,10 @@ class BaseOAITritonExperts(mk.FusedMoEExpertsModular):
         return True
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return _triton_kernel_moe_supports_current_device() and has_triton_kernels()
 
@@ -1122,6 +1177,32 @@ class BaseOAITritonExperts(mk.FusedMoEExpertsModular):
 
 class OAITritonExperts(BaseOAITritonExperts):
     """OAI Triton-based fused MoE expert implementation."""
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            interleave_gate_up=True,
+        )
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -1211,6 +1292,31 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
 
     One use case for it is to inject LoRA modules on the activation and moe_sum.
     """
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+            prepare_triton_mxfp4_weights,
+        )
+
+        return prepare_triton_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -1333,6 +1439,7 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             # no in-kernel scatter+reduce); combine via external index_add.
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
+            _constrain_cdna_tiles(M * topk, w1.shape[0])
             a_ragged = routing_data.ragged
             gather_tok = routing_data.gather_tok
             gammas = routing_data.gate_scal
@@ -1532,6 +1639,8 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
 class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     """Monolithic Triton MXFP4 expert. Wraps triton_kernel_moe_forward()."""
 
+    prepare_mxfp4_weights = staticmethod(OAITritonExperts.prepare_mxfp4_weights)
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -1547,6 +1656,10 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -1598,6 +1711,9 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         return True
 
+    def supports_routing_replay_capture(self) -> bool:
+        return True
+
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
@@ -1631,4 +1747,5 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             expert_map=expert_map,
             quant_config=self.quant_config,
             apply_router_weight_on_input=apply_router_weight_on_input,
+            routing_replay_out=routing_replay_out,
         )
