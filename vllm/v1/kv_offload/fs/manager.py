@@ -9,8 +9,10 @@ from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
+    Locality,
     LookupResult,
     Medium,
+    OffloadingEvent,
     OffloadingManager,
     OffloadKey,
     PrepareStoreOutput,
@@ -45,9 +47,13 @@ class FSOffloadingManager(OffloadingManager):
         self,
         file_mapper: FileMapper,
         index_size: int = DEFAULT_INDEX_SIZE,
+        enable_events: bool = False,
+        locality: Locality | None = None,
     ):
         assert index_size > 0
         self.medium = Medium.STORAGE
+        self._enable_events = enable_events
+        self.locality = locality
         self._index_size = index_size
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
@@ -141,6 +147,7 @@ class FSOffloadingManager(OffloadingManager):
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
+        events: list[OffloadingEvent] = []
         for transfer in context.transfers:
             if transfer.trigger is not None:
                 self.complete_store(
@@ -149,13 +156,27 @@ class FSOffloadingManager(OffloadingManager):
                     trigger=transfer.trigger,
                     success=transfer.success,
                 )
+                if self._enable_events and transfer.success:
+                    events.append(
+                        OffloadingEvent(
+                            keys=list(transfer.keys),
+                            medium=self.medium,
+                            removed=False,
+                            locality=self.locality,
+                            req_id=transfer.req_context.req_id,
+                            positions=[
+                                transfer.req_context.get_offload_key_position(key)
+                                for key in transfer.keys
+                            ],
+                        )
+                    )
             elif not transfer.success:
                 # Forget keys whose files could not be read, so later requests
                 # miss and store them again instead of repeating the load.
                 for key in transfer.keys:
                     self._index.pop(key, None)
                 self._fs_lookup.mark_miss(transfer.keys)
-        return StepResult()
+        return StepResult(events=events)
 
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> bool:
