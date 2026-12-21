@@ -313,11 +313,9 @@ class TestConvertUserMessage:
             ]
         )
         result = _convert(req)
-        content = result.messages[0]["content"]
-        assert isinstance(content, list)
-        part = content[0]
-        assert not isinstance(part, str) and part["type"] == "image_url"
-        assert part["image_url"] == {"url": "https://x/i.png"}
+        assert result.messages[0]["content"] == [
+            {"type": "image_url", "image_url": {"url": "https://x/i.png"}}
+        ]
 
     def test_text_plus_image_keeps_list(self):
         req = _make_request(
@@ -339,7 +337,10 @@ class TestConvertUserMessage:
         assert isinstance(content, list)
         assert len(content) == 2
         assert content[0] == {"type": "text", "text": "describe"}
-        assert content[1]["type"] == "image_url"
+        assert content[1] == {
+            "type": "image_url",
+            "image_url": {"url": "https://x/i.png"},
+        }
 
 
 # ======================================================================
@@ -567,6 +568,7 @@ class TestConvertToolMessage:
         assert tool_msg["content"][0] == {"type": "text", "text": "see attachment"}
         # Second block: document JSON-serialized into a ``text`` part.
         second = tool_msg["content"][1]
+        assert not isinstance(second, str) and "type" in second and "text" in second
         assert second["type"] == "text"
         assert json.loads(second["text"]) == {"data": {"text": "doc text"}, "id": "d1"}
 
@@ -587,6 +589,7 @@ class TestConvertToolMessage:
         tool_msg = result.messages[-1]
         assert isinstance(tool_msg["content"], list)
         (part,) = tool_msg["content"]
+        assert not isinstance(part, str) and "type" in part and "text" in part
         assert part["type"] == "text"
         assert json.loads(part["text"]) == {"data": {"result": "K2 is 8611m."}}
 
@@ -2132,6 +2135,12 @@ class TestBuildUsage:
 # ======================================================================
 
 
+class _Message:
+    """Stands in for a chat message; only `citations` is read."""
+
+    citations: list[Any]
+
+
 class TestExtractCitations:
     """Test the parser-output -> wire-shape citation coercion.
 
@@ -2181,7 +2190,7 @@ class TestExtractCitations:
         # A parser-resolved document source flows through unchanged
         # (aside from removing ``None`` fields).
         serving = _serving()
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [self._make_citation()]
         out = serving._extract_citations_if_any(msg)
         assert out is not None and len(out) == 1
@@ -2199,7 +2208,7 @@ class TestExtractCitations:
         # ``type="tool"`` sources carry ``tool_output``; validated by
         # the SDK's discriminated union.
         serving = _serving()
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [
             self._make_citation(
                 sources=[
@@ -2228,7 +2237,7 @@ class TestExtractCitations:
         # without an ``id`` field, but the payload still rides through
         # so the client can see what was cited.
         serving = _serving()
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [
             self._make_citation(
                 sources=[
@@ -2247,13 +2256,13 @@ class TestExtractCitations:
         # a stray citation with no resolvable positions), the whole
         # citation is dropped so we don't emit unattributed anchors.
         serving = _serving()
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [self._make_citation(sources=[])]
         assert serving._extract_citations_if_any(msg) is None
 
     def test_multiple_sources_survive(self):
         serving = _serving()
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [
             self._make_citation(
                 sources=[
@@ -2274,7 +2283,7 @@ class TestExtractCitations:
         # ``_chat_completion_to_v2``), so citations on it are
         # ``PLAN`` on the wire.
         serving = _serving(is_reasoning_model=False)
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [self._make_citation(type="THINKING_CONTENT")]
         out = serving._extract_citations_if_any(msg)
         assert out is not None
@@ -2282,7 +2291,7 @@ class TestExtractCitations:
 
     def test_thinking_type_preserved_on_reasoning_model(self):
         serving = _serving(is_reasoning_model=True)
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [self._make_citation(type="THINKING_CONTENT")]
         out = serving._extract_citations_if_any(msg)
         assert out is not None
@@ -2294,7 +2303,7 @@ class TestExtractCitations:
         # OpenAI wire protocol). ``_to_wire_citation`` must accept
         # both dict and object shapes -- unary uses objects.
         serving = _serving()
-        msg = type("M", (), {})()
+        msg = _Message()
         msg.citations = [
             {
                 "start": 0,
