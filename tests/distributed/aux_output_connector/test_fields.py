@@ -580,3 +580,108 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     assert torch.equal(got, fp16)
     verify_aux_rows(tids, np.arange(8), got_tids, got_pos)
     writer.close()
+
+
+def test_resolve_topk_head_tied_embed_tokens_and_pp_missing_layer():
+    """Models without `lm_head` (Gemma2/Cohere2/CommandR) fall back to
+    `model.embed_tokens` only when `tie_word_embeddings=True`, and
+    `PPMissingLayer` is rejected on both `lm_head` and `embed_tokens`."""
+    from vllm.distributed.aux_output_connector.fields import _resolve_topk_head
+    from vllm.model_executor.models.utils import PPMissingLayer
+
+    _, lp, head = _make_lm_model(hidden_dim=8, vocab_size=16)
+    lora_embed = SimpleNamespace(base_layer=head)
+    tied = SimpleNamespace(
+        logits_processor=lp,
+        lm_head=None,
+        config=SimpleNamespace(tie_word_embeddings=True),
+        model=SimpleNamespace(embed_tokens=lora_embed),
+    )
+    got_lp, got_head = _resolve_topk_head(tied, 4)  # type: ignore[arg-type]
+    assert got_lp is lp and got_head is head
+
+    untied = SimpleNamespace(
+        logits_processor=lp,
+        lm_head=None,
+        config=SimpleNamespace(tie_word_embeddings=False),
+        model=SimpleNamespace(embed_tokens=head),
+    )
+    with pytest.raises(ValueError, match="lm_head"):
+        _resolve_topk_head(untied, 4)  # type: ignore[arg-type]
+
+    non_last_pp = SimpleNamespace(
+        logits_processor=lp,
+        lm_head=PPMissingLayer(),
+        config=SimpleNamespace(tie_word_embeddings=True),
+        model=SimpleNamespace(embed_tokens=head),
+    )
+    with pytest.raises(ValueError, match="lm_head"):
+        _resolve_topk_head(non_last_pp, 4)  # type: ignore[arg-type]
+
+    tied_missing_embed = SimpleNamespace(
+        logits_processor=lp,
+        lm_head=None,
+        config=SimpleNamespace(tie_word_embeddings=True),
+        model=SimpleNamespace(embed_tokens=PPMissingLayer()),
+    )
+    with pytest.raises(ValueError, match="lm_head"):
+        _resolve_topk_head(tied_missing_embed, 4)  # type: ignore[arg-type]
+
+    def _raise_ni():
+        raise NotImplementedError
+
+    wrapper = SimpleNamespace(
+        logits_processor=None,
+        get_language_model=_raise_ni,
+        language_model=tied,
+    )
+    got_lp2, got_head2 = _resolve_topk_head(wrapper, 4)  # type: ignore[arg-type]
+    assert got_lp2 is lp and got_head2 is head
+
+
+def test_topk_logprobs_caps_chunk_size_for_large_vocab_per_rank():
+    """Large per-rank vocabularies (e.g. 248k vocab) must cap top-k chunk size
+    so per-rank logits + fp32 workspace stays <= 512 MiB."""
+    call_row_counts: list[int] = []
+
+    class _RecordingLP:
+        org_vocab_size = 248_320
+        logits_as_input = False
+
+        def get_top_k_tokens(
+            self,
+            lm_head,
+            hidden_states: torch.Tensor,
+            k: int,
+            embedding_bias=None,
+            *,
+            return_log_probs: bool = False,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            call_row_counts.append(len(hidden_states))
+            return (
+                torch.zeros((len(hidden_states), k), dtype=torch.int64),
+                torch.zeros((len(hidden_states), k), dtype=torch.float32),
+            )
+
+    model = SimpleNamespace(
+        logits_processor=_RecordingLP(),
+        lm_head=SimpleNamespace(
+            bias=None,
+            tp_size=8,
+            num_embeddings_per_partition=248_320,
+        ),
+    )
+    cfg = _make_vllm_config(
+        AuxOutputConfig(
+            return_topk_logprobs=32,
+            object_key_prefix="large-vocab",
+        )
+    )
+    capturer = AuxFieldCapturer(model, cfg)  # type: ignore[arg-type]
+    hs = torch.zeros((1000, 8), dtype=torch.bfloat16)
+    tensors, _ = capturer.snapshot(1000, FieldCaptureContext(hidden_states=hs))
+    expected_cap = (512 * 1024 * 1024) // (248_320 * 6)
+    assert expected_cap == 360
+    assert call_row_counts == [360, 360, 280]
+    assert tensors[TOPK_TOKEN_IDS].shape == (1000, 32)
+    assert tensors[TOPK_LOGPROBS].shape == (1000, 32)

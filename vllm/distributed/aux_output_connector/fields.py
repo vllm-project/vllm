@@ -84,14 +84,26 @@ def _snapshot_hidden_states(
 def _resolve_topk_head(model: torch.nn.Module, k: int) -> tuple[Any, Any]:
     """Locate and validate `(logits_processor, lm_head)` for vocab-parallel top-k."""
     target: Any = model
-    if not hasattr(target, "logits_processor"):
-        target = (
-            target.get_language_model()
-            if hasattr(target, "get_language_model")
-            else getattr(target, "language_model", target)
-        )
+    if getattr(target, "logits_processor", None) is None:
+        get_lm = getattr(target, "get_language_model", None)
+        if callable(get_lm):
+            try:
+                target = get_lm()
+            except NotImplementedError:
+                target = getattr(target, "language_model", target)
+        else:
+            target = getattr(target, "language_model", target)
+    from vllm.model_executor.models.utils import PPMissingLayer
+
     logits_processor = getattr(target, "logits_processor", None)
     lm_head = getattr(target, "lm_head", None)
+    if lm_head is None and getattr(
+        getattr(target, "config", None), "tie_word_embeddings", False
+    ):
+        embed = getattr(getattr(target, "model", None), "embed_tokens", None)
+        lm_head = getattr(embed, "base_layer", embed)
+    if isinstance(lm_head, PPMissingLayer):
+        lm_head = None
     if (
         logits_processor is None
         or lm_head is None
@@ -164,8 +176,22 @@ def _bind_topk_logprobs(
     assert k is not None and k > 0
     logits_processor, lm_head = _resolve_topk_head(model, k)
     tp_size = max(1, int(getattr(lm_head, "tp_size", 1)))
+    vocab_per_rank = getattr(lm_head, "num_embeddings_per_partition", None)
+    if not isinstance(vocab_per_rank, int) or vocab_per_rank <= 0:
+        vocab_per_rank = getattr(logits_processor, "org_vocab_size", 0) or 0
+    # Bound per-rank logits + fp32 workspace (~6 B/elem) to <= 512 MiB.
+    mem_cap = (
+        max(64, (512 * 1024 * 1024) // (vocab_per_rank * 6))
+        if isinstance(vocab_per_rank, int) and vocab_per_rank > 0
+        else PROMPT_LOGPROBS_CHUNK_SIZE * tp_size
+    )
     chunk_size = max(
-        1, min(PROMPT_LOGPROBS_CHUNK_SIZE * tp_size, TOPK_MAX_ELEMENTS // k)
+        1,
+        min(
+            PROMPT_LOGPROBS_CHUNK_SIZE * tp_size,
+            TOPK_MAX_ELEMENTS // (k * tp_size),
+            mem_cap,
+        ),
     )
 
     def _snapshot(
