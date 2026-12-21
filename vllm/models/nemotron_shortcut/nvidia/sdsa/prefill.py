@@ -412,8 +412,9 @@ def _write_index_qk_kernel(
         slot = tl.load(slots + item).to(tl.int64)
         if slot >= 0:
             row = tl.load(key + item.to(tl.int64) * key_stride + columns)
-            if FP8:  # saturated to E4M3's largest value
-                row = tl.clamp(row.to(tl.float32), -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+            if FP8:
+                # Both FP8 casts use satfinite, so overflow clamps automatically.
+                row = row.to(tl.float32).to(tl.float8e4nv)
             offset = (slot // PAGE_SIZE) * page_stride + (
                 slot % PAGE_SIZE
             ) * token_stride
@@ -428,7 +429,7 @@ def _write_index_qk_kernel(
             scale = tl.where(
                 largest < float("inf"), FP8_MAX / tl.maximum(largest, FP8_EPS), 1.0
             )
-            row = tl.clamp(row * scale, -FP8_MAX, FP8_MAX).to(tl.float8e4nv)
+            row = (row * scale).to(tl.float8e4nv)
         tl.store(packed_query + slot * DIM + columns, row)
 
 
