@@ -152,7 +152,7 @@ Append a group name to a parallelism flag to change how specific layers split wo
 | `-tp 4 -pcp.attention 2` | Split sparse MLA prefill tokens across pairs of ranks. Each rank attends to twice as many heads. |
 | `-tp 4 -pcp.q_proj 4` | Split tokens before the query projection, skipping the query all-to-all. The output all-to-all remains. |
 
-The server logs resolved group sizes at startup. Workers warn about unused TP and DCP overrides.
+The server logs resolved group sizes at startup. Workers warn about unused TP and DCP overrides. Draft models keep their own parallelism settings and do not inherit the target model’s group overrides.
 
 #### Cache sharding and query replication
 

@@ -12,10 +12,10 @@ import torch.nn as nn
 
 from vllm.compilation.wrapper import remove_bytecode_hooks
 from vllm.config import VllmConfig, get_layers_from_vllm_config
-from vllm.config import replace as replace_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import _DRAFT_VLLM_CONFIG_OVERRIDES
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.parallel_state import without_parallel_group_overrides
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models import supports_multimodal_embeddings
@@ -170,18 +170,19 @@ class DraftModelSpeculator(BaseSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
-        parallel_config = vllm_config.parallel_config
-        dcp = vllm_config.speculative_config.draft_decode_context_parallel_size
-        if dcp and dcp != parallel_config.decode_context_parallel_size:
-            vllm_config = copy.copy(vllm_config)
-            vllm_config.parallel_config = replace_config(
-                parallel_config, decode_context_parallel_size=dcp
-            )
+        self.speculative_config = vllm_config.speculative_config
+        # The draft shares the target's ranks, but has its own layer layout.
+        vllm_config = copy.copy(vllm_config)
+        parallel_config = copy.copy(vllm_config.parallel_config)
+        parallel_config.tensor_parallel_group_sizes = {}
+        parallel_config.prefill_context_parallel_group_sizes = {}
+        parallel_config.decode_context_parallel_group_sizes = {}
+        if dcp := self.speculative_config.draft_decode_context_parallel_size:
+            parallel_config.decode_context_parallel_size = dcp
+        vllm_config.parallel_config = parallel_config
         self.vllm_config = vllm_config
         self.device = device
 
-        assert vllm_config.speculative_config is not None
-        self.speculative_config = vllm_config.speculative_config
         self.method = self.speculative_config.method
         self.num_speculative_steps = self.speculative_config.num_speculative_tokens
         self.draft_model_config = self.speculative_config.draft_model_config
@@ -308,7 +309,8 @@ class DraftModelSpeculator(BaseSpeculator):
             ).keys()
         )
 
-        self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        with without_parallel_group_overrides():
+            self.model = self.load_draft_model(target_model, target_attn_layer_names)
         self._validate_local_argmax_reduction()
         if self.use_draft_logits:
             self._init_draft_logits(target_model)
@@ -320,6 +322,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_attn_layer_names = set(all_attn_layers) - target_attn_layer_names
         for layer_name in self.draft_attn_layer_names:
             all_attn_layers[layer_name].is_draft_layer = True
+            all_attn_layers[layer_name].parallel_group = None
 
         target_supports_mm = self.vllm_config.model_config.supports_multimodal_inputs
         draft_supports_mm = supports_multimodal_embeddings(self.model)

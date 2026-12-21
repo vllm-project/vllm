@@ -9,7 +9,7 @@ import torch
 
 from tests.v1.core.utils import full_layer
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import EPLBConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import EPLBConfig, ParallelConfig, ParallelGroup, SpeculativeConfig
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.gpu import eplb_utils, model_runner
@@ -144,12 +144,17 @@ def test_dspark_parallel_config_drops_initial_placement_with_draft_eplb(monkeypa
     assert target_config.eplb_config.initial_placement == "p.npz"
 
 
-@pytest.mark.parametrize("pcp_size", [1, 4])
-@pytest.mark.parametrize("dcp_size", [1, 4])
+@pytest.mark.parametrize("pcp_size,dcp_size", [(1, 1), (1, 2), (1, 4), (4, 1), (4, 4)])
 @pytest.mark.parametrize("use_mla", [False, True])
 def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, use_mla):
+    tp_sizes = {ParallelGroup.Q_PROJ: 2} if dcp_size == 2 else {}
+    pcp_sizes = {ParallelGroup.ATTENTION: 4} if pcp_size == dcp_size == 1 else {}
+    dcp_sizes = {ParallelGroup.INDEXER: 1} if dcp_size > 1 else {}
     target_parallel = ParallelConfig(
         tensor_parallel_size=4,
+        tensor_parallel_group_sizes=tp_sizes,
+        prefill_context_parallel_group_sizes=pcp_sizes,
+        decode_context_parallel_group_sizes=dcp_sizes,
         prefill_context_parallel_size=pcp_size,
         decode_context_parallel_size=dcp_size,
         cp_kv_cache_interleave_size=16,
@@ -183,6 +188,12 @@ def test_draft_context_parallelism_without_changing_target(pcp_size, dcp_size, u
         DFlashSpeculator(target_config, device=None)
     draft_parallel = captured.value.args[0].parallel_config
     assert draft_parallel.tensor_parallel_size == 4
+    assert not draft_parallel.tensor_parallel_group_sizes
+    assert not draft_parallel.prefill_context_parallel_group_sizes
+    assert not draft_parallel.decode_context_parallel_group_sizes
+    assert target_parallel.tensor_parallel_group_sizes == tp_sizes
+    assert target_parallel.prefill_context_parallel_group_sizes == pcp_sizes
+    assert target_parallel.decode_context_parallel_group_sizes == dcp_sizes
     assert draft_parallel.prefill_context_parallel_size == pcp_size
     assert draft_parallel.decode_context_parallel_size == (dcp_size if use_mla else 1)
     assert draft_parallel.cp_kv_cache_interleave_size == 16
