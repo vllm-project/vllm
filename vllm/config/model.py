@@ -1683,7 +1683,7 @@ class ModelConfig:
 
     @property
     def mm_prefix_whole_prompt(self) -> bool:
-        return self.is_mm_prefix_lm and self.model_arch_config.mm_prefix_whole_prompt
+        return self.model_arch_config.mm_prefix_whole_prompt
 
     @property
     def rswa_window(self) -> int | None:
