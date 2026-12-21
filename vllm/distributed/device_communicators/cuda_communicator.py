@@ -1015,12 +1015,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
         checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
         if self.pynccl_comm is not None:
             self.pynccl_comm.suspend()
+        if self.hier_ar_comm is not None:
+            self.hier_ar_comm.suspend()
 
     def resume(self) -> None:
         from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
 
         if self.pynccl_comm is not None:
             self.pynccl_comm.resume()
+        if self.hier_ar_comm is not None:
+            self.hier_ar_comm.resume()
         checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
 
     def checkpoint_prepare(self) -> None:

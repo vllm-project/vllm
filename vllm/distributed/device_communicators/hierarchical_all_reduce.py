@@ -67,9 +67,10 @@ def pcie_socket_layout(
     group: ProcessGroup, device: torch.device
 ) -> list[list[int]] | None:
     """The socket layout of `group`'s GPUs when they are gfx950 (MI350P) on one
-    host, not fully xGMI-connected and spread evenly over two or more sockets;
-    else None. Collective over `group` (Gloo) on gfx950."""
-    from vllm.platforms.rocm import on_gfx950
+    host, linked only over PCIe and spread evenly over two or more sockets;
+    else None, also when the link query fails. Collective over `group` (Gloo)
+    on gfx950."""
+    from vllm.platforms.rocm import on_gfx950, pcie_links_only
 
     if not on_gfx950():
         return None
@@ -78,7 +79,7 @@ def pcie_socket_layout(
     infos: list = [None] * dist.get_world_size(group)
     dist.all_gather_object(infos, info, group=group)
     hosts, physical_ids, sockets = zip(*infos)
-    if len(set(hosts)) != 1 or current_platform.is_fully_connected(list(physical_ids)):
+    if len(set(hosts)) != 1 or not pcie_links_only(list(physical_ids)):
         return None
     return socket_groups(list(sockets))
 
@@ -146,6 +147,17 @@ class HierarchicalAllReduce:
         out = torch.empty_like(input_)
         self.socket_comm.all_gather(out.view(-1), shard)
         return out
+
+    def suspend(self) -> None:
+        """Release both communicators' GPU memory (sleep mode); collective."""
+        if not self.disabled:
+            self.socket_comm.suspend()
+            self.cross_comm.suspend()
+
+    def resume(self) -> None:
+        if not self.disabled:
+            self.socket_comm.resume()
+            self.cross_comm.resume()
 
     def destroy(self) -> None:
         if not self.disabled:
