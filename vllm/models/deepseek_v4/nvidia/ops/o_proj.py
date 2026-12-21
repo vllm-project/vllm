@@ -6,7 +6,13 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from vllm.distributed import GroupCoordinator
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.projection_tp import (
+    DPProjection,
+    exchange_projection_input,
+    scatter_projection_output,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
 )
@@ -79,12 +85,25 @@ def deep_gemm_fp8_o_proj(
             tma_aligned_scales=tma_aligned_scales,
             quantize=use_fp8,
         )
+    z = _grouped_wo_a(wo_a, o_proj_input, o_scale, o_lora_rank, einsum_recipe)
+    return wo_b(z.flatten(1))
+
+
+def _grouped_wo_a(
+    wo_a: nn.Module,
+    o_proj_input: torch.Tensor,
+    o_scale: torch.Tensor | None,
+    o_lora_rank: int,
+    einsum_recipe: tuple[int, int, int] | None,
+) -> torch.Tensor:
+    n_groups = o_proj_input.shape[1]
     z = torch.empty(
         (o_proj_input.shape[0], n_groups, o_lora_rank),
         device=o_proj_input.device,
         dtype=torch.bfloat16,
     )
-    if use_fp8:
+    if wo_a.weight.dtype == torch.float8_e4m3fn:
+        assert einsum_recipe is not None and o_scale is not None
         weight_scale = (
             wo_a.weight_scale
             if hasattr(wo_a, "weight_scale")
@@ -104,7 +123,91 @@ def deep_gemm_fp8_o_proj(
             grouped_weight.transpose(1, 2),
             out=z.transpose(0, 1),
         )
-    return wo_b(z.flatten(1))
+    return z
+
+
+def _pack_grouped_fp8(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    # Keep each group's cast and scales together in one all-to-all. The
+    # carrier uses the same dtype as the output of the opaque projection op.
+    packed = torch.cat(
+        (data.view(torch.uint8), scale.contiguous().view(torch.uint8)), dim=-1
+    )
+    return packed.flatten(1).view(torch.bfloat16)
+
+
+def _unpack_grouped_fp8(
+    rows: torch.Tensor, groups: int, width: int, tma_aligned_scales: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    n = rows.shape[0]
+    packed = rows.view(torch.uint8).view(n, groups, -1)
+    data = packed[..., :width].transpose(0, 1).contiguous()
+    dtype = torch.int32 if tma_aligned_scales else torch.float32
+    scales = packed[..., width:].view(dtype)
+    # DeepGEMM takes group-major activations and token-contiguous scales.
+    aligned = get_tma_aligned_size(n, dtype.itemsize)
+    scale = scales.new_empty((groups, scales.shape[-1], aligned))
+    scale[..., :n].copy_(scales.permute(1, 2, 0))
+    return data.transpose(0, 1).view(torch.float8_e4m3fn), scale.permute(2, 0, 1)[:n]
+
+
+class DPGroupedOutputProjection:
+    """Exchange complete WO-A groups, then reduce-scatter WO-B partials."""
+
+    def __init__(
+        self, wo_a: nn.Module, wo_b: nn.Module, group: GroupCoordinator
+    ) -> None:
+        self.wo_a = wo_a
+        self.wo_b = wo_b
+        self.group = group
+        self.project = DPProjection(
+            self, wo_b.prefix, wo_b.output_size, type(self)._project
+        )
+
+    def _project(self, x: torch.Tensor) -> torch.Tensor:
+        full = exchange_projection_input(x, self.group)
+        groups = self.wo_a.n_local_groups
+        recipe = None
+        scale = None
+        if self.wo_a.weight.dtype == torch.float8_e4m3fn:
+            block = (
+                32 if getattr(self.wo_a, "weight_block_size", None) == [1, 32] else 128
+            )
+            recipe, aligned = compute_fp8_einsum_recipe(block)
+            data, scale = _unpack_grouped_fp8(
+                full, groups, self.wo_a.input_size, aligned
+            )
+        else:
+            data = full.view(full.shape[0], groups, -1)
+        rank = self.wo_a.output_size_per_partition // groups
+        z = _grouped_wo_a(self.wo_a, data, scale, rank, recipe)
+        partial = self.wo_b(z.flatten(1))
+        return scatter_projection_output(partial, self.group, x.shape[0])
+
+    def __call__(
+        self,
+        layer: nn.Module,
+        o: torch.Tensor | QuantizedActivation,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        groups = layer.n_local_groups
+        if isinstance(o, QuantizedActivation):
+            data, scale = o.data[:, :groups], o.scale[:, :groups]
+        else:
+            data, scale = fused_inv_rope_fp8_quant(
+                o[:, : layer.n_local_heads],
+                positions,
+                layer.rotary_emb.cos_sin_cache,
+                n_groups=groups,
+                heads_per_group=layer.n_local_heads // groups,
+                nope_dim=layer.nope_head_dim,
+                rope_dim=layer.rope_head_dim,
+                quant_group_size=layer._einsum_recipe[2],
+                tma_aligned_scales=layer._tma_aligned_scales,
+                quantize=self.wo_a.weight.dtype == torch.float8_e4m3fn,
+            )
+        if self.wo_a.weight.dtype == torch.float8_e4m3fn:
+            return self.project(_pack_grouped_fp8(data, scale))
+        return self.project(data.flatten(1))
 
 
 # TRTLLM-gen's DSv4 RopeQuant epilogue (flashinfer-ai/flashinfer#4918) has one

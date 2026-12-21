@@ -19,7 +19,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 if TYPE_CHECKING:
     from torch.distributed import PrefixStore, ProcessGroup
 
-    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config import ParallelConfig, ParallelGroup, VllmConfig
     from vllm.config.compilation import CUDAGraphCaptureDefaults
     from vllm.config.kernel import IrOpPriorityConfig
     from vllm.inputs import EngineInput
@@ -256,6 +256,11 @@ class Platform:
         Platforms that require matching GEMM graphs across TP ranks can opt in.
         """
         return False
+
+    @classmethod
+    def get_native_projection_tp_groups(cls) -> frozenset["ParallelGroup"]:
+        """Projections whose TP layout and validation are owned by this platform."""
+        return frozenset()
 
     @classmethod
     def is_confidential_compute(cls) -> bool:

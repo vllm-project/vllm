@@ -510,6 +510,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return_bias=False,
             prefix=f"{prefix}.wo_b",
         )
+        self.dp_o_proj = None
+        if getattr(self.wo_a, "dp_group", None) is not None:
+            self.dp_o_proj = self.wo_a.bind_dp_projection(self.wo_b)
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
         self.gemm_rs: GemmRsAr | None = None
@@ -805,6 +808,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             positions,
             attn_out,
         )
+        if self.dp_o_proj is not None:
+            return self.dp_o_proj(self, attn_out, positions)
         return self._o_proj(attn_out, positions)
 
     def forward_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:

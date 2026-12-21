@@ -83,14 +83,102 @@ constraints described above.
 
 ### Parallelism Groups
 
-Some layers can use a TP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to `-tp` (`--tensor-parallel-size`): `-tp.<group> N`. Groups are nested, and a group without a size of its own uses its parent's. When a group flag is passed, the server logs each group's resolved sizes at startup, and each worker warns about a group size that no layer of the model uses.
+Use `-tp.<group> N` (or `--tensor-parallel-size.<group> N`) to set the
+**total number of weight shards** for selected layers. These groups reuse
+workers in the existing topology. Unspecified groups inherit the model TP
+size. Check the resolved sizes and any warnings about unused groups in the
+startup log.
+
+#### Vocabulary weights
 
 | Group | Layers | Example |
 | ----- | ------ | ------- |
 | `embed_tokens` | The token embedding. Its TP size can span the PCP ranks and then a divisor of the DP ranks, which exchange their tokens' IDs and partial embeddings. | `-tp 1 -pcp 4 -dp 2 -tp.embed_tokens 8` holds an eighth of the embedding per rank instead of all of it. |
 | `lm_head` | The LM head. Its TP size can span the PCP ranks and then a divisor of the DP ranks. | `-tp 2 -pcp 2 -dp 2 -tp.lm_head 8` holds an eighth of the LM head per rank instead of half. |
 
-`-tp.embed_tokens` and `-tp.lm_head` must equal `tp_size` or `tp_size * pcp_size * d` where `d` divides `dp_size`; with tied word embeddings they must match. Spanning the DP ranks (`d > 1`) requires an MoE model, whose DP ranks step together, without multimodal or prompt-embedding inputs. When `-tp.lm_head` spans DP ranks, prompt logprobs, local argmax/top-k vocabulary reductions, and async-scheduled pipeline parallelism are not supported (`PCP`-only and embedding-only DP sharding keep sampling DP-local and retain support for prompt logprobs and local argmax/top-k reductions). Neither group above `tp_size` supports speculative decoding, LoRA, batch-sharded sampling, microbatching, or elastic EP.
+Both sizes must equal `tp_size` or `tp_size * pcp_size * d`, where `d`
+divides `dp_size`. Tied input and output weights require matching sizes.
+For example, this eight-worker deployment splits both matrices eight ways.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B -tp 2 -pcp 2 -dp 2 \
+    --enable-expert-parallel -tp.embed_tokens 8 -tp.lm_head 8
+```
+
+Embedding gathers token IDs across the participating PCP and DP ranks.
+Its eager padding uses the largest token count in the participating DP
+subgroup. The LM head gathers hidden states across its DP subgroup. It sizes
+the exchange from the largest number of sampling rows in that subgroup,
+including scheduled draft verification rows. The existing DP synchronization
+carries these counts before PCP partitions the requests. Idle replicas
+participate in the same collectives and discard their padding. Graph replay
+uses the agreed capture bucket for operations inside the graph.
+
+For vocabulary groups of 4, 8 or 16 ranks, embedding uses one all-reduce
+for padded inputs up to 32 MiB in eager mode or 2 MiB during graph replay.
+The LM head selects a single all-gather or, in eager mode, a single all-to-all
+based on the group size and the padded output bytes for one DP replica.
+Larger payloads and other group sizes use the two-stage return when both
+stages are needed. The input gather is separate. With one DP rank, the LM
+head only needs a vocabulary all-gather. With TP size one, embedding can
+return rows directly by reduce-scatter.
+
+For large two-stage logits exchanges in eager mode, align each destination
+block of at least 8 MiB to 128 bytes before the DP all-to-all. The second
+collective can keep that alignment on full replicas. Short replicas
+discard unused rows before gathering within PCP × TP.
+
+Greedy and top-k selection account for all vocabulary shards. An LM head
+spanning multiple DP ranks does not support prompt logprobs or the
+combination of pipeline parallelism and asynchronous scheduling. Embedding
+alone can span DP without restricting prompt logprobs. Speculative decoding
+requires matching draft and target TP sizes. Multi-module and Gemma 4 MTP
+are unsupported with sharded vocabulary weights.
+
+#### Decoder projections
+
+The following groups split selected decoder projections across DP ranks.
+Each size must divide DP. They require model TP, PCP, DCP and PP sizes of one.
+Support depends on the model's actual layers and the platform's kernels.
+
+| Group | Sharded weights | Communication |
+| ----- | --------------- | ------------- |
+| `o_proj` | Attention output projection | All-to-all input channels, then reduce-scatter partial outputs. |
+| `mlp` | Dense feed-forward layers in an MoE model | All-gather input rows, then reduce-scatter after the down projection. |
+| `shared_expert` | Shared expert MLP | Same as a dense MLP. Routed experts keep their own layout. |
+| `qkv_iproj` | Kimi or GLM-5-Next linear attention input projections | All-gather rows and return projected head slices by all-to-all. |
+| `g_proj` | Supported Kimi or GLM-5-Next gate projections | Exchange projected channels with the token owner. Compatible packed slices share a collective. |
+
+For example, `-tp 1 -dp 4 --enable-expert-parallel -tp.o_proj 4` splits the
+attention output projection across four ranks. Use `-tp.mlp` only for models
+with dense decoder layers and `-tp.shared_expert` only for models with a
+separate shared MLP. Fused implementations that bypass these layers can
+require a platform-specific implementation. Projections use the current
+DP subgroup's token maximum in eager mode and the graph bucket during
+capture and replay.
+
+For block-quantized packed QKV and gate projections, load each matrix's
+scales separately if a checkpoint boundary falls inside a block. The
+portable implementation can place one partial block last in the local
+GEMM and restore the original output order. Each sharded matrix must
+either split on block boundaries or fit in one shared output block.
+Ambiguous fused scales and multiple partial blocks are rejected.
+
+Groups that span DP require an MoE model whose replicas step together.
+Per-layer sharding is incompatible with LoRA, batch-sharded sampling,
+microbatching, elastic EP and fault tolerance.
+
+Load the original checkpoint when layer groups span PCP or DP.
+The `sharded_state` and `runai_streamer_sharded` formats identify shards
+only by PP and TP rank. Saving sharded state is also unsupported.
+
+ZAYA's `single_forward` and `double_forward` drafting methods add rows
+after DP synchronization. Keep the embedding within a single DP replica
+when using these methods.
+
+When reloading weights with online quantization, reload all members of a
+sharding group together. A scale reduction can block if only a subset of
+the DP replicas enters the reload.
 
 ## Technical Discussions
 

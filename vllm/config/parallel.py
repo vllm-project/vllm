@@ -49,6 +49,15 @@ class ParallelGroup(enum.StrEnum):
 
     EMBED_TOKENS = "embed_tokens"
     LM_HEAD = "lm_head"
+    O_PROJ = "o_proj"
+    MLP = "mlp"
+    SHARED_EXPERT = "shared_expert"
+    QKV_IPROJ = "qkv_iproj"
+    G_PROJ = "g_proj"
+
+    @property
+    def is_vocab(self) -> bool:
+        return self in (ParallelGroup.EMBED_TOKENS, ParallelGroup.LM_HEAD)
 
     @classmethod
     def _missing_(cls, value: object) -> "ParallelGroup | None":
@@ -298,7 +307,8 @@ class ParallelConfig:
     """Number of tensor parallel groups."""
     tensor_parallel_group_sizes: ParallelGroupSizes = Field(default_factory=dict)
     """TP size of a parallelism group's layers (`-tp.<group>`). `embed_tokens`
-    and `lm_head` can span the PCP ranks and then a divisor of the DP ranks."""
+    and `lm_head` can span the PCP ranks and then a divisor of the DP ranks.
+    Projection groups split compatible layers over a divisor of DP at TP=1."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -887,11 +897,56 @@ class ParallelConfig:
         return config
 
     @property
+    def embedding_dp_size(self) -> int:
+        """Number of DP ranks exchanging token IDs for an embedding."""
+        size = self.tensor_parallel_group_sizes.get(ParallelGroup.EMBED_TOKENS, 1)
+        return max(
+            1, size // (self.tensor_parallel_size * self.prefill_context_parallel_size)
+        )
+
+    @property
     def lm_head_dp_size(self) -> int:
         """Number of DP ranks sharing each LM head vocabulary shard block."""
-        lm_head_tp = self.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size
+        lm_head_tp = self.tensor_parallel_group_sizes.get(ParallelGroup.LM_HEAD, 1)
         pcp_tp = self.tensor_parallel_size * self.prefill_context_parallel_size
-        return lm_head_tp // pcp_tp if lm_head_tp > pcp_tp else 1
+        return max(1, lm_head_tp // pcp_tp)
+
+    @property
+    def has_cross_dp_tp(self) -> bool:
+        """Whether the forward or sampling step needs cross-DP coordination."""
+        pcp_tp = self.tensor_parallel_size * self.prefill_context_parallel_size
+        return any(size > pcp_tp for size in self.tensor_parallel_group_sizes.values())
+
+    def validate_tp_group_sizes(self) -> None:
+        """Validate physical groups, including overrides from platform hooks."""
+        tp, pcp, dp = (
+            self.tensor_parallel_size,
+            self.prefill_context_parallel_size,
+            self.data_parallel_size,
+        )
+        for name, size in self.tensor_parallel_group_sizes.items():
+            group = ParallelGroup(name)
+            if group.is_vocab:
+                if size == tp:
+                    continue
+                width, remainder = divmod(size, tp * pcp)
+                if remainder or width < 1 or dp % width:
+                    raise ValueError(
+                        f"tp.{group}={size} must equal TP ({tp}) or "
+                        f"TP × PCP ({tp * pcp}) times a divisor of DP ({dp})."
+                    )
+            elif size != 1 and (
+                tp != 1
+                or pcp != 1
+                or self.decode_context_parallel_size != 1
+                or self.pipeline_parallel_size != 1
+                or size < 1
+                or dp % size
+            ):
+                raise ValueError(
+                    f"tp.{group}={size} requires TP=PCP=DCP=PP=1 "
+                    f"and a divisor of DP ({dp})."
+                )
 
     @property
     def supports_prompt_logprobs(self) -> bool:
@@ -1425,21 +1480,7 @@ class ParallelConfig:
 
         self.data_parallel_index = self.data_parallel_rank
 
-        tp = self.tensor_parallel_size
-        pcp = self.prefill_context_parallel_size
-        dp = self.data_parallel_size
-        vocab_allowed = {
-            tp,
-            *(tp * pcp * d for d in range(1, dp + 1) if dp % d == 0),
-        }
-        allowed_tp_sizes = {
-            ParallelGroup.EMBED_TOKENS: vocab_allowed,
-            ParallelGroup.LM_HEAD: vocab_allowed,
-        }
-        for group, size in self.tensor_parallel_group_sizes.items():
-            allowed = allowed_tp_sizes.get(group, {tp})
-            if size not in allowed:
-                raise ValueError(f"tp.{group}={size} must be one of {sorted(allowed)}.")
+        self.validate_tp_group_sizes()
 
         if self.distributed_executor_backend == "external_launcher":
             os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"

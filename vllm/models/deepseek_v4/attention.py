@@ -292,6 +292,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             return_bias=False,
             prefix=f"{prefix}.wo_b",
         )
+        self.dp_o_proj = None
+        if getattr(self.wo_a, "dp_group", None) is not None:
+            self.dp_o_proj = self.wo_a.bind_dp_projection(self.wo_b)
 
         # Initialize rotary embedding before the indexer/compressor consume it.
         self.rotary_emb = build_deepseek_v4_rope(
@@ -502,6 +505,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         )
         if isinstance(attn_out, torch.Tensor):
             attn_out = attn_out[:, : self.n_local_heads, :]
+        if self.dp_o_proj is not None:
+            return self.dp_o_proj(self, attn_out, positions)
         return self._o_proj(attn_out, positions)
 
     def _alloc_attn_out(

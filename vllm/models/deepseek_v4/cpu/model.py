@@ -34,6 +34,7 @@ from vllm.model_executor.layers.mhc import (
     MHCPostOp,
     MHCPreOp,
 )
+from vllm.model_executor.layers.projection_tp import register_mlp_projection
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -101,8 +102,11 @@ class DeepseekV4MLP(nn.Module):
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
             self.act_fn = SiluAndMul()
+        self.dp_projection = register_mlp_projection(self, prefix)
 
     def forward(self, x):
+        if self.dp_projection is not None:
+            return self.dp_projection(x)
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)

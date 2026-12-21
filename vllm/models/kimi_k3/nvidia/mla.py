@@ -237,8 +237,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 )
                 # Only supports unquantized weights for sliced side-stream path
                 # for now.
-                if aux_stream is not None and isinstance(
-                    self.fused_qkv_a_g_proj.quant_method, UnquantizedLinearMethod
+                if (
+                    self.fused_qkv_a_g_proj.dp_projection is None
+                    and aux_stream is not None
+                    and isinstance(
+                        self.fused_qkv_a_g_proj.quant_method, UnquantizedLinearMethod
+                    )
                 ):
                     self.aux_stream = aux_stream
                     self._gate_events = (torch.cuda.Event(), torch.cuda.Event())

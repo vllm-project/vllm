@@ -80,6 +80,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         vllm_config = copy.copy(vllm_config)
         vllm_config.parallel_config = replace(
             vllm_config.parallel_config,
+            # Draft-local layers do not run on the target's PCP mesh.
+            # Any shared layers retain their original group on the module.
+            tensor_parallel_group_sizes={},
             prefill_context_parallel_size=1,
             decode_context_parallel_size=speculative_config.draft_decode_context_parallel_size,
         )
@@ -575,7 +578,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_speculative_tokens = 0
         num_reqs = input_batch.num_reqs
         if dummy_run and dp_sync_state is not None:
-            num_reqs = min(num_reqs, dp_sync_state.num_reqs)
+            num_reqs = min(num_reqs, dp_sync_state.draft_num_reqs)
         num_target_tokens = input_batch.num_tokens
         num_query_tokens = num_reqs * self.num_query_per_req
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()

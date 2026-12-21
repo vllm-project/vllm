@@ -11,6 +11,8 @@ import torch.nn.functional as F
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.config import ParallelGroup
+from vllm.distributed import peek_tp_group_for_parallel_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.config_utils import (
     is_shared_expert_quant_fse_compatible,
@@ -93,6 +95,9 @@ def resolve_layer_fused_shared_expert(
     # NOTE: is_fusion_moe_shared_experts_enabled is decorated with @if_aiter_supported
     # that returns None if AITER is not available.
     fse_requested = bool(rocm_aiter_ops.is_fusion_moe_shared_experts_enabled())
+    if fse_requested and peek_tp_group_for_parallel_group(ParallelGroup.SHARED_EXPERT):
+        # Fused shared experts cannot independently exchange DP token shards.
+        return False
 
     # TODO: should it be disabled for all models?
     skip_reason: str | None = None

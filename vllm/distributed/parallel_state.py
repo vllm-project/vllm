@@ -1695,7 +1695,7 @@ _TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _TOKEN_GROUP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _DP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _PCP_TP_GROUP: GroupCoordinator | None = None
-_QUERIED_GROUPS: set[GroupCoordinator] = set()
+_QUERIED_GROUPS: set["ParallelGroup | None"] = set()
 
 
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
@@ -1704,7 +1704,7 @@ def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordina
     group = _TP_BY_PARALLEL_GROUP.get(parallel_group)
     if group is None:
         return _TP
-    _QUERIED_GROUPS.add(group)
+    _QUERIED_GROUPS.add(parallel_group)
     return group
 
 
@@ -1737,11 +1737,11 @@ def get_pcp_tp_group() -> GroupCoordinator | None:
 def warn_unqueried_parallel_groups() -> None:
     """Warn about each parallelism group sized unlike the rest of the model
     that no layer of the model has asked for."""
-    for group in set(_TP_BY_PARALLEL_GROUP.values()) - _QUERIED_GROUPS:
+    for group in _TP_BY_PARALLEL_GROUP.keys() - _QUERIED_GROUPS:
         logger.warning(
             "No layer of the model uses the parallelism group %s; its size has "
             "no effect.",
-            group.unique_name.partition(":")[0],
+            f"tp.{group}",
         )
 
 
@@ -2628,74 +2628,46 @@ def initialize_model_parallel(
         # ExternalDP x PP x DP x PCP x TP (strictly ascending global ranks).
         ordered_ranks = all_ranks.transpose(1, 2)
         pcp_tp = prefill_context_model_parallel_size * tensor_model_parallel_size
-        dp_subgroup_cache: dict[int, GroupCoordinator] = {}
+        local_rank = get_world_group().local_rank
+        # For a fixed PP stage, (stride, size) identifies the whole partition.
+        # Do not merge same-sized groups with different TP/PCP columns.
+        groups: dict[tuple[int, int], GroupCoordinator] = {
+            (1, tensor_model_parallel_size): _TP,
+            (tensor_model_parallel_size, prefill_context_model_parallel_size): _PCP,
+            (pcp_tp, data_parallel_size): _DP,
+        }
 
-        for group, size in parallel_config.tensor_parallel_group_sizes.items():
+        def layer_group(stride: int, size: int, name: str) -> GroupCoordinator:
+            key = stride, size
+            if key not in groups:
+                ranks = (
+                    ordered_ranks.reshape(-1, size, stride)
+                    .transpose(1, 2)
+                    .reshape(-1, size)
+                )
+                groups[key] = init_model_parallel_group(
+                    ranks.tolist(), local_rank, backend, group_name=name
+                )
+            return groups[key]
+
+        # Process groups must be created in the same order on all ranks.
+        for group in ParallelGroup:
+            size = parallel_config.tensor_parallel_group_sizes.get(group, 1)
             if size <= tensor_model_parallel_size:
                 continue
-            _TP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
-                ordered_ranks.reshape(-1, size).tolist(),
-                get_world_group().local_rank,
-                backend,
-                group_name=f"tp.{group}",
-            )
+            _TP_BY_PARALLEL_GROUP[group] = layer_group(1, size, f"tp.{group}")
             if group is ParallelGroup.EMBED_TOKENS:
-                token_split = size // tensor_model_parallel_size
-                if token_split == prefill_context_model_parallel_size:
-                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = _PCP
-                elif (
-                    prefill_context_model_parallel_size == 1
-                    and token_split == data_parallel_size
-                ):
-                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = _DP
-                elif (
-                    tensor_model_parallel_size == 1
-                    and token_split
-                    == data_parallel_size * prefill_context_model_parallel_size
-                    and _EP is not None
-                ):
-                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = _EP
-                else:
-                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
-                        ordered_ranks.movedim(-1, 2).reshape(-1, token_split).tolist(),
-                        get_world_group().local_rank,
-                        backend,
-                        group_name=f"token.{group}",
-                    )
-            if size > pcp_tp:
-                sub_dp = size // pcp_tp
-                if sub_dp == data_parallel_size:
-                    dp_pg = _DP
-                elif sub_dp in dp_subgroup_cache:
-                    dp_pg = dp_subgroup_cache[sub_dp]
-                else:
-                    dp_sub_ranks = (
-                        ordered_ranks.reshape(
-                            -1, data_parallel_size // sub_dp, sub_dp, pcp_tp
-                        )
-                        .transpose(2, 3)
-                        .reshape(-1, sub_dp)
-                    )
-                    dp_pg = init_model_parallel_group(
-                        dp_sub_ranks.tolist(),
-                        get_world_group().local_rank,
-                        backend,
-                        group_name=f"dp.{group}",
-                    )
-                    dp_subgroup_cache[sub_dp] = dp_pg
-                _DP_BY_PARALLEL_GROUP[group] = dp_pg
-                if _PCP_TP_GROUP is None and pcp_tp > 1:
-                    if prefill_context_model_parallel_size == 1:
-                        _PCP_TP_GROUP = _TP
-                    elif tensor_model_parallel_size == 1:
-                        _PCP_TP_GROUP = _PCP
-                    else:
-                        _PCP_TP_GROUP = init_model_parallel_group(
-                            ordered_ranks.reshape(-1, pcp_tp).tolist(),
-                            get_world_group().local_rank,
-                            backend,
-                            group_name="pcp_tp",
-                        )
+                _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = layer_group(
+                    tensor_model_parallel_size,
+                    size // tensor_model_parallel_size,
+                    f"token.{group}",
+                )
+            if group.is_vocab and size > pcp_tp:
+                _DP_BY_PARALLEL_GROUP[group] = layer_group(
+                    pcp_tp, size // pcp_tp, f"dp.{group}"
+                )
+                if group is ParallelGroup.LM_HEAD and pcp_tp > 1:
+                    _PCP_TP_GROUP = layer_group(1, pcp_tp, "pcp_tp")
 
     logger.info_once(
         "rank %s in world size %s is assigned as "

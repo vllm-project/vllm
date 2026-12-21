@@ -10,7 +10,11 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import (
+    ParallelGroup,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
     divide,
     get_tensor_model_parallel_rank,
@@ -25,6 +29,14 @@ from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.projection_tp import (
+    DPProjection,
+    PackedProjection,
+    mlp_group,
+    projection_group,
+    register_gate_projection,
+    register_output_projection,
+)
 from vllm.model_executor.layers.quantization import resolve_quant_method
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -269,6 +281,7 @@ class LinearBase(PluggableLayer):
     """
 
     requires_unquantized_input = False
+    dp_projection: DPProjection | None = None
 
     def __init__(
         self,
@@ -493,6 +506,19 @@ class ColumnParallelLinear(LinearBase):
         tp_size: int | None = None,
     ):
         # Divide the weight matrix along the last dimension.
+        gate_group = None
+        if (
+            prefix.endswith((".self_attn.g_proj", ".self_attn.g_b_proj"))
+            and not disable_tp
+        ):
+            gate_group = projection_group(ParallelGroup.G_PROJ, prefix)
+            if gate_group is not None:
+                if gather_output or skip_bias_add:
+                    raise ValueError(
+                        "DP gate projection returns its full local result."
+                    )
+                tp_rank, tp_size = gate_group.rank_in_group, gate_group.world_size
+                self.parallel_group = gate_group
         if disable_tp:
             self.tp_rank, self.tp_size = 0, 1
         else:
@@ -569,6 +595,9 @@ class ColumnParallelLinear(LinearBase):
         else:
             self.register_parameter("bias", None)
         self.update_param_tp_status()
+        if gate_group is not None:
+            self.dp_projection = register_gate_projection(self, gate_group)
+            self.requires_unquantized_input = True
 
     def _maybe_allow_fp8_block_shape_mismatch(self) -> None:
         quant_config = getattr(self, "quant_config", None)
@@ -628,6 +657,9 @@ class ColumnParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if self.dp_projection is not None:
+            output = self.dp_projection(input_)
+            return (output, None) if self.return_bias else output
         bias = self.bias if not self.skip_bias_add else None
 
         # Matrix multiply.
@@ -780,6 +812,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
 
     """
 
+    dp_layout: PackedProjection | None = None
+    output_alignment: int = 1
+
     def __init__(
         self,
         input_size: int,
@@ -795,9 +830,28 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         disable_tp: bool = False,
         padding_size: int = 0,
     ):
+        tp_group = None
+        if prefix.endswith(".gate_up_proj"):
+            tp_group = mlp_group(prefix.rpartition(".")[0])
+        elif not disable_tp:
+            self.dp_layout = PackedProjection.for_layer(
+                prefix, output_sizes, padding_size
+            )
+            if self.dp_layout is not None:
+                tp_group = self.dp_layout.group
+                output_sizes = self.dp_layout.output_sizes
+                padding_size = -sum(self.dp_layout.local) % self.output_alignment
         self.padding_size = padding_size
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        if tp_group is not None:
+            disable_tp = False
+            self.parallel_group = tp_group
+            self.tp_rank, self.tp_size = tp_group.rank_in_group, tp_group.world_size
+            self.requires_unquantized_input = True
+        else:
+            self.tp_size = (
+                get_tensor_model_parallel_world_size() if not disable_tp else 1
+            )
+            self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
         self.output_sizes = output_sizes
         if padding_size:
             self.output_sizes = output_sizes + [padding_size * self.tp_size]
@@ -815,7 +869,14 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
+        if self.dp_layout is not None:
+            for param in self.parameters(recurse=False):
+                if isinstance(param, BlockQuantScaleParameter):
+                    self._configure_dp_block_scales(param)
+            self.dp_projection = self.dp_layout.bind(self)
         if padding_size:
             for param in (self.weight, self.bias):
                 if param is None:
@@ -832,9 +893,79 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         if self.padding_size and (param is self.weight or param is self.bias):
             param.data[-self.padding_size :].zero_()
 
+    def _configure_dp_block_scales(self, scale: BlockQuantScaleParameter) -> None:
+        layout = self.dp_layout
+        assert layout is not None
+        block = getattr(self, "weight_block_size", None)
+        weight = getattr(self, "weight", None)
+        if (
+            not block
+            or len(block) != 2
+            or min(block) <= 0
+            or scale.output_dim != 0
+            or weight is None
+            or getattr(weight, "output_dim", None) != 0
+            or weight.shape != (self.output_size_per_partition, self.input_size)
+        ):
+            raise ValueError("Packed DP projections require row-major block weights.")
+        layout.align_block_scales(block[0])
+        rows = sum((size + block[0] - 1) // block[0] for size in layout.local)
+        if scale.shape != (rows, (self.input_size + block[1] - 1) // block[1]):
+            raise ValueError("Unexpected block scale shape for packed DP projection.")
+
+    def _load_dp_block_shard(
+        self, param: Parameter, weight: torch.Tensor, shard_id: int
+    ) -> None:
+        layout = self.dp_layout
+        assert layout is not None and layout.block_offsets is not None
+        offset = layout.block_offsets[shard_id]
+        size = layout.local[shard_id]
+        width = layout.widths[shard_id]
+        rank = layout.ranks[shard_id]
+        if isinstance(param, BlockQuantScaleParameter):
+            block = self.weight_block_size
+            size, offset = adjust_block_scale_shard(block, size, offset)
+            width, _ = adjust_block_scale_shard(block, width, 0)
+            # Only a single source block is shared by all head ranks. A
+            # smaller nested G group can own several distinct source blocks.
+            if width == 1:
+                rank = 0
+        elif param is not self.weight and param is not self.bias:
+            raise ValueError("Unsupported packed DP block projection parameter.")
+        if not getattr(param, "is_sharded_weight", False):
+            if weight.shape[0] != width:
+                raise ValueError("Unexpected packed DP projection shard width.")
+            weight = weight.narrow(0, rank * size, size)
+        dest = param.data.narrow(0, offset, size)
+        if dest.shape != weight.shape:
+            raise ValueError("Unexpected packed DP projection shard shape.")
+        copy_weight_(dest, weight)
+
     @property
     def _checkpoint_output_sizes(self) -> list[int]:
+        if self.dp_layout is not None:
+            return self.dp_layout.widths
         return self.output_sizes[:-1] if self.padding_size else self.output_sizes
+
+    def _checkpoint_shards(
+        self, shard_ids: tuple[int, ...] | None, param: Parameter
+    ) -> tuple[int, list[int]]:
+        sizes = self._checkpoint_output_sizes
+        # A fused subset can start after Q/K/V. Packed DP layouts have
+        # replicated or differently sharded slices, so their on-disk widths
+        # differ from output_sizes and each original ID selects its own rank.
+        start = shard_ids[0] if shard_ids and self.dp_layout is not None else 0
+        if shard_ids:
+            sizes = [sizes[i] for i in shard_ids]
+        # A checkpoint fused across a partial block could have quantized
+        # both adjacent matrices with one scale. Never guess this layout.
+        if (
+            self.dp_layout is not None
+            and isinstance(param, BlockQuantScaleParameter)
+            and any(size % self.weight_block_size[0] for size in sizes[:-1])
+        ):
+            raise ValueError("Load unaligned packed DP block scales separately.")
+        return start, sizes
 
     def _get_shard_size_mapping(self, loaded_shard_id: int) -> int:
         return self.output_sizes[loaded_shard_id] // self.tp_size
@@ -876,14 +1007,10 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
                 copy_weight_(param_data, loaded_weight)
                 return
 
-            output_sizes = (
-                self.output_sizes[loaded_shard_id[0] : loaded_shard_id[-1] + 1]
-                if loaded_shard_id is not None
-                else self._checkpoint_output_sizes
-            )
+            first_shard, output_sizes = self._checkpoint_shards(loaded_shard_id, param)
             current_shard_offset = 0
             shard_offsets: list[tuple[int, int, int]] = []
-            for i, output_size in enumerate(output_sizes):
+            for i, output_size in enumerate(output_sizes, start=first_shard):
                 shard_offsets.append((i, current_shard_offset, output_size))
                 current_shard_offset += output_size
             packed_dim = getattr(param, "packed_dim", None)
@@ -913,6 +1040,9 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             return
 
         assert loaded_shard_id < len(self.output_sizes)
+        if self.dp_layout is not None and self.dp_layout.block_offsets is not None:
+            self._load_dp_block_shard(param, loaded_weight, loaded_shard_id)
+            return
         if output_dim is not None:
             shard_offset = sum(self.output_sizes[:loaded_shard_id])
             shard_size = self.output_sizes[loaded_shard_id]
@@ -965,6 +1095,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         param: BasevLLMParameter,
         loaded_weight: torch.Tensor,
         output_sizes: list[int] | None = None,
+        first_shard: int = 0,
     ):
         """Handle special case for models where MLP layers are already
         fused on disk. In this case, we have no shard id. This function
@@ -977,7 +1108,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         current_shard_offset = 0
         shard_offsets: list[tuple[int, int, int]] = []
         output_sizes = output_sizes or self._checkpoint_output_sizes
-        for i, output_size in enumerate(output_sizes):
+        for i, output_size in enumerate(output_sizes, start=first_shard):
             shard_offsets.append((i, current_shard_offset, output_size))
             current_shard_offset += output_size
 
@@ -1027,24 +1158,23 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             elif type(param) in (RowvLLMParameter, BasevLLMParameter):
                 param.load_merged_column_weight(loaded_weight=loaded_weight)
                 return
-            output_sizes = (
-                [self.output_sizes[idx] for idx in loaded_shard_id]
-                if loaded_shard_id
-                else None
-            )
+            first_shard, output_sizes = self._checkpoint_shards(loaded_shard_id, param)
             if isinstance(param, BlockQuantScaleParameter):
                 weight_block_size = getattr(self, "weight_block_size", None)
                 output_sizes = [
                     adjust_block_scale_shard(weight_block_size, size, 0)[0]
-                    for size in (output_sizes or self._checkpoint_output_sizes)
+                    for size in output_sizes
                 ]
             # TODO: @dsikka - move to parameter.py
             self._load_fused_module_from_checkpoint(
-                param, loaded_weight, output_sizes=output_sizes
+                param, loaded_weight, output_sizes=output_sizes, first_shard=first_shard
             )
             return
 
         assert loaded_shard_id < len(self.output_sizes)
+        if self.dp_layout is not None and self.dp_layout.block_offsets is not None:
+            self._load_dp_block_shard(param, loaded_weight, loaded_shard_id)
+            return
 
         shard_offset = sum(self.output_sizes[:loaded_shard_id])
         shard_size = self.output_sizes[loaded_shard_id]
@@ -1772,8 +1902,24 @@ class RowParallelLinear(LinearBase):
         disable_tp: bool = False,
     ):
         # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        group = None
+        is_output = prefix.endswith((".self_attn.o_proj", ".linear_attn.out_proj"))
+        if (is_output or prefix.endswith(".wo_b")) and not disable_tp:
+            group = projection_group(ParallelGroup.O_PROJ, prefix)
+        elif prefix.endswith(".down_proj"):
+            group = mlp_group(prefix.rpartition(".")[0])
+        if group is not None:
+            # The MLP or the attention projection owns the final reduce-scatter.
+            disable_tp = False
+            reduce_results = False
+            self.parallel_group = group
+            self.tp_rank, self.tp_size = group.rank_in_group, group.world_size
+            self.requires_unquantized_input = True
+        else:
+            self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+            self.tp_size = (
+                get_tensor_model_parallel_world_size() if not disable_tp else 1
+            )
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1788,6 +1934,8 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
         )
 
         self.input_is_parallel = input_is_parallel
@@ -1816,7 +1964,7 @@ class RowParallelLinear(LinearBase):
             params_dtype=self.params_dtype,
             weight_loader=weight_loader,
         )
-        if not reduce_results and (bias and not skip_bias_add):
+        if not reduce_results and group is None and (bias and not skip_bias_add):
             raise ValueError(
                 "When not reduce the results, adding bias to the "
                 "results can lead to incorrect results"
@@ -1837,6 +1985,8 @@ class RowParallelLinear(LinearBase):
         else:
             self.register_parameter("bias", None)
         self.update_param_tp_status()
+        if is_output and group is not None:
+            self.dp_projection = register_output_projection(self, group)
 
     def weight_loader(self, param: Parameter, loaded_weight: torch.Tensor):
         input_dim = getattr(param, "input_dim", None)
@@ -1869,6 +2019,11 @@ class RowParallelLinear(LinearBase):
         self,
         input_,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
+        if self.dp_projection is not None:
+            output = self.dp_projection(input_)
+            if not self.return_bias:
+                return output
+            return output, self.bias if self.skip_bias_add else None
         if self.input_is_parallel:
             input_parallel = input_
         else:

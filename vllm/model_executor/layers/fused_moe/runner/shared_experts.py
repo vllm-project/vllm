@@ -98,7 +98,9 @@ class SharedExperts(torch.nn.Module):
         #     streams become independent branches under CUDA graph capture,
         #     and replay order is not guaranteed to match across ranks, which
         #     deadlocks NCCL (https://github.com/vllm-project/vllm/issues/60845).
-        if self._lora_fully_sharded:
+        # Different DP token counts may select different streams. A projected
+        # shared expert must issue its AG/RS in the same order on all peers.
+        if self._lora_fully_sharded or getattr(self._layer, "dp_projection", None):
             return True
 
         # Both these comm backends have been shown to be safe for shared expert overlap.

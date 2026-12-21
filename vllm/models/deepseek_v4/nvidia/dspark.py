@@ -58,11 +58,11 @@ from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4MixtureOfExperts,
-    DeepseekV4Model,
     DeepseekV4MoE,
     _use_mega_gate,
     _use_sequence_parallel,
     make_deepseek_v4_expert_params_mapping,
+    pad_shared_expert_weight,
     prepare_mega_gate_routing_metadata,
 )
 
@@ -499,7 +499,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             if ".shared_experts.w2" in name:
                 name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
             if self.pad_shared_expert and ".shared_experts." in name:
-                loaded_weight = DeepseekV4Model._pad_shared_expert_weight(
+                loaded_weight = pad_shared_expert_weight(
                     self.quant_config, name, loaded_weight
                 )
 

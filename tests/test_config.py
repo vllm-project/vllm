@@ -2059,6 +2059,8 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     assert config.for_group(None).tensor_parallel_size == 2
     assert config.tensor_parallel_size == 2
     assert config.lm_head_dp_size == 2
+    assert config.embedding_dp_size == 4
+    assert config.has_cross_dp_tp
     assert not config.supports_prompt_logprobs
 
     pcp_only = _parallel_config(
@@ -2069,6 +2071,83 @@ def test_parallel_group_sizes_override_model_wide_sizes():
     )
     assert pcp_only.lm_head_dp_size == 1
     assert pcp_only.supports_prompt_logprobs
+
+
+def test_parallel_group_sizes_for_projections():
+    sizes = {"o_proj": 2, "mlp": 4, "shared_expert": 2, "qkv_iproj": 2, "g_proj": 4}
+    pc = _parallel_config(data_parallel_size=4, tensor_parallel_group_sizes=sizes)
+    assert pc.has_cross_dp_tp and pc.embedding_dp_size == pc.lm_head_dp_size == 1
+    for group, size in sizes.items():
+        assert pc.for_group(group).tensor_parallel_size == size
+    assert not _parallel_config(
+        prefill_context_parallel_size=2,
+        tensor_parallel_group_sizes={"embed_tokens": 2, "lm_head": 2},
+    ).has_cross_dp_tp
+
+
+@pytest.mark.parametrize("load_format", ["sharded_state", "runai_streamer_sharded"])
+def test_parallel_group_sizes_reject_pre_sharded_weights(load_format):
+    # Both DP ranks have TP rank zero, but hold different projection weights.
+    pc = _parallel_config(
+        data_parallel_size=2, tensor_parallel_group_sizes={"o_proj": 2}
+    )
+    with pytest.raises(ValueError, match="per-layer TP"):
+        VllmConfig(parallel_config=pc, load_config=LoadConfig(load_format=load_format))
+
+
+def test_parallel_group_sizes_validate_platform_overrides():
+    # Platform hooks can add per-layer overrides after ParallelConfig init.
+    pc = _parallel_config(data_parallel_size=4)
+    cfg = SimpleNamespace(
+        parallel_config=pc,
+        load_config=LoadConfig(),
+        model_config=SimpleNamespace(
+            is_moe=True,
+            runner_type="generate",
+            hf_text_config=SimpleNamespace(tie_word_embeddings=True),
+            enable_prompt_embeds=True,
+            supports_multimodal_inputs=True,
+        ),
+        lora_config=None,
+        speculative_config=None,
+    )
+    pc.tensor_parallel_group_sizes = {"lm_head": 3}
+    with pytest.raises(ValueError, match="tp.lm_head=3"):
+        VllmConfig.validate_fine_grained_tp(cfg)
+    pc.tensor_parallel_group_sizes = {"lm_head": 2}
+    with pytest.raises(ValueError, match="Tied word embeddings"):
+        VllmConfig.validate_fine_grained_tp(cfg)
+    pc.tensor_parallel_group_sizes["embed_tokens"] = 2
+    VllmConfig.validate_fine_grained_tp(cfg)
+    cfg.model_config.is_moe = False
+    with pytest.raises(ValueError, match="MoE model"):
+        VllmConfig.validate_fine_grained_tp(cfg)
+    cfg.model_config.is_moe = True
+    cfg.speculative_config = SimpleNamespace(
+        method="eagle",
+        draft_tensor_parallel_size=1,
+        draft_model_config=None,
+        use_multi_module_mtp=lambda: False,
+    )
+    VllmConfig.validate_fine_grained_tp(cfg)
+    cfg.speculative_config.draft_tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="matching draft TP"):
+        VllmConfig.validate_fine_grained_tp(cfg)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"tensor_parallel_size": 2},
+        {"prefill_context_parallel_size": 2},
+        {"pipeline_parallel_size": 2},
+        {"data_parallel_size": 3},
+    ],
+)
+def test_parallel_group_sizes_reject_invalid_projection_layouts(overrides):
+    kwargs = {"data_parallel_size": 4, **overrides}
+    with pytest.raises(ValueError, match=r"tp\.mlp=2"):
+        _parallel_config(tensor_parallel_group_sizes={"mlp": 2}, **kwargs)
 
 
 @pytest.mark.parametrize(

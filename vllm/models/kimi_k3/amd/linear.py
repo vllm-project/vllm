@@ -47,6 +47,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.mla import MLAModules
+from vllm.model_executor.layers.projection_tp import register_mlp_projection
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -146,11 +147,14 @@ class KimiMLP(nn.Module):
                 f"Unsupported activation: {hidden_act}. "
                 "Only silu and situ are supported."
             )
+        self.dp_projection = register_mlp_projection(self, prefix)
 
     def get_input_quant_key(self) -> QuantKey | None:
         return get_input_quant_key(self.gate_up_proj)
 
     def forward(self, x):
+        if self.dp_projection is not None:
+            return self.dp_projection(x)
         if (
             not isinstance(x, torch.Tensor)
             or x.shape[-1] == self.gate_up_proj.input_size

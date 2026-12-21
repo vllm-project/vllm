@@ -79,6 +79,22 @@ class DPMetadata:
 
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
+    _group_tokens: dict[tuple[int, int], tuple[int, int]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def token_counts(self, dp_rank: int, group_size: int) -> tuple[int, int]:
+        """Local and maximum rows in a contiguous group of DP ranks."""
+        if self._group_tokens is None:
+            self._group_tokens = {}
+        key = dp_rank, group_size
+        if key not in self._group_tokens:
+            counts = self.num_tokens_across_dp_cpu
+            assert counts.device.type == "cpu"
+            rank = dp_rank % group_size
+            peers = counts.narrow(0, dp_rank - rank, group_size).tolist()
+            self._group_tokens[key] = peers[rank], max(peers)
+        return self._group_tokens[key]
 
     @staticmethod
     def make(

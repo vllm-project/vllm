@@ -44,7 +44,6 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -80,6 +79,7 @@ from vllm.models.deepseek_v4.nvidia.model import (
     MegaGateRoutingMetadata,
     _use_mega_gate,
     make_deepseek_v4_expert_params_mapping,
+    pad_shared_expert_weight,
     prepare_mega_gate_routing_metadata,
 )
 from vllm.models.deepseek_v4.nvidia.model import (
@@ -1656,14 +1656,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # Pre-compute expert mapping ONCE.
         expert_mapping = self.get_expert_mapping()
 
-        # Block-FP8 shared experts: pad the intermediate up to the TP-uniform
-        # block count so the standard loaders below slice it evenly (trailing
-        # ranks land on the zero pad). SP / unquantized ones need no padding.
-        pad_shared_expert = (
-            getattr(self.quant_config, "weight_block_size", None) is not None
-            and not self.use_sequence_parallel
-        )
-
         for name, loaded_weight in weights:
             if name.startswith(("vision.", "aligner.", "image_")):
                 # Vision weights are loaded by the outer multimodal wrapper.
@@ -1672,16 +1664,22 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if ".shared_experts." in name:
                 if is_pp_missing_parameter(name, self):
                     continue
-                experts = self.layers[extract_layer_index(name)].ffn.experts
+                layer = self.layers[extract_layer_index(name)]
+                ffn = typing.cast(DeepseekV4DecoderLayer, layer).ffn
+                experts = ffn.experts
                 if getattr(experts, "has_fused_shared_experts", False):
                     loaded_params.add(
                         experts.load_shared_expert_weight(name, loaded_weight)
                     )
                     continue
-            if pad_shared_expert and ".shared_experts." in name:
-                loaded_weight = self._pad_shared_expert_weight(
-                    self.quant_config, name, loaded_weight
-                )
+                if not self.use_sequence_parallel:
+                    assert ffn.shared_experts is not None
+                    loaded_weight = pad_shared_expert_weight(
+                        self.quant_config,
+                        name,
+                        loaded_weight,
+                        tp_size=ffn.shared_experts.down_proj.tp_size,
+                    )
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 # Skip non-stacked layers and experts (experts handled below).
                 if ".experts." in name:
@@ -1749,33 +1747,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     continue
 
         return loaded_params
-
-    @staticmethod
-    def _pad_shared_expert_weight(
-        quant_config: QuantizationConfig | None,
-        name: str,
-        loaded_weight: torch.Tensor,
-    ) -> torch.Tensor:
-        """Zero-pad a block-FP8 shared-expert weight/scale on its intermediate
-        axis so the standard TP loaders split it into even, block-aligned shards
-        (trailing ranks get the zero pad). gate (w1)/up (w3) [I, H] pad dim 0;
-        down (w2 -> down_proj) [H, I] pads dim 1.
-        """
-        block_size = getattr(quant_config, "weight_block_size", None)
-        assert block_size is not None
-        # Round the intermediate axis up to a whole number of TP shards. The axis
-        # is in elements for weights (step = block) and in blocks for scales.
-        step = (
-            1 if name.endswith(("weight_scale_inv", "weight_scale")) else block_size[0]
-        )
-        dim = 1 if ".down_proj." in name else 0
-        mult = get_tensor_model_parallel_world_size() * step
-        pad = cdiv(loaded_weight.shape[dim], mult) * mult - loaded_weight.shape[dim]
-        if pad == 0:
-            return loaded_weight
-        pad_shape = list(loaded_weight.shape)
-        pad_shape[dim] = pad
-        return torch.cat([loaded_weight, loaded_weight.new_zeros(pad_shape)], dim=dim)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         first_layer = next(iter(islice(self.layers, self.start_layer, self.end_layer)))

@@ -54,6 +54,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.projection_tp import register_mlp_projection
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -121,11 +122,15 @@ class Qwen3MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        self.dp_projection = register_mlp_projection(self, prefix)
 
     def forward(self, x):
-        gate_up, _ = self.gate_up_proj(x)
-        out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
-        out, _ = self.down_proj(out)
+        if self.dp_projection is not None:
+            out = self.dp_projection(x)
+        else:
+            gate_up, _ = self.gate_up_proj(x)
+            out = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+            out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
             out = F.sigmoid(self.expert_gate(x)[0]) * out

@@ -53,10 +53,10 @@ from vllm.sequence import IntermediateTensors
 
 from .model import (
     DeepseekV4DecoderLayer,
-    DeepseekV4Model,
     _use_mega_gate,
     _use_sequence_parallel,
     make_deepseek_v4_expert_params_mapping,
+    pad_shared_expert_weight,
     prepare_mega_gate_routing_metadata,
 )
 
@@ -432,7 +432,7 @@ class DeepSeekV4MTP(nn.Module):
             if ".shared_experts.w2" in name:
                 name = name.replace(".shared_experts.w2", ".shared_experts.down_proj")
             if self.pad_shared_expert and ".shared_experts." in name:
-                loaded_weight = DeepseekV4Model._pad_shared_expert_weight(
+                loaded_weight = pad_shared_expert_weight(
                     self.quant_config, name, loaded_weight
                 )
             for param_name, weight_name, shard_id in stacked_params_mapping:

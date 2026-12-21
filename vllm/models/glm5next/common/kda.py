@@ -615,7 +615,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 row_strides=(
                     # q|k|v is the leading slice of the fused projection's row;
                     # spec-decode steps gather the non-spec rows densely.
-                    self.in_proj_qkvbfg_a.output_size_per_partition,
+                    self.in_proj_qkvbfg_a.dp_projection.output_size
+                    if self.in_proj_qkvbfg_a.dp_projection is not None
+                    else self.in_proj_qkvbfg_a.output_size_per_partition,
                     3 * self.local_projection_size,
                 ),
                 conv_state_dim_first=self._conv_state_dim_first,

@@ -36,6 +36,12 @@ def should_skip_dp_coordination() -> bool:
     return _skip_dp_coordination.get()
 
 
+def dp_group_capacity(counts: torch.Tensor, dp_rank: int, group_size: int) -> int:
+    """Common stride for one contiguous DP subgroup, including idle replicas."""
+    start = dp_rank // group_size * group_size
+    return max(1, int(counts[start : start + group_size].max()))
+
+
 def _get_device_and_group(parallel_config: ParallelConfig):
     # Use the actual device assigned to the DP group, not just the device type
     device = get_dp_group().device

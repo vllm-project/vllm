@@ -846,7 +846,12 @@ def test_einsum_end_to_end(num_tokens, num_heads, n_groups):
     This catches stride/layout bugs that only manifest when the einsum
     kernel actually consumes the quantized activations.
     """
-    from vllm.models.deepseek_v4.nvidia.ops.o_proj import deep_gemm_fp8_o_proj
+    from vllm.models.deepseek_v4.nvidia.ops.o_proj import (
+        _grouped_wo_a,
+        _pack_grouped_fp8,
+        _unpack_grouped_fp8,
+        deep_gemm_fp8_o_proj,
+    )
     from vllm.utils.deep_gemm import (
         fp8_einsum,
         is_deep_gemm_supported,
@@ -931,6 +936,20 @@ def test_einsum_end_to_end(num_tokens, num_heads, n_groups):
         einsum_recipe=recipe,
         tma_aligned_scales=True,
     ).view_as(z_ref)
+
+    # The DP exchange must restore the exact layout consumed by DeepGEMM.
+    values, scales = fused_inv_rope_fp8_quant(
+        o,
+        positions,
+        cos_sin_cache,
+        n_groups,
+        heads_per_group,
+        tma_aligned_scales=True,
+    )
+    packed = _pack_grouped_fp8(values, scales)
+    values, scales = _unpack_grouped_fp8(packed, n_groups, d, True)
+    restored = _grouped_wo_a(wo_a, values, scales, o_lora_rank, recipe)
+    torch.testing.assert_close(restored, z_fused, rtol=0, atol=0)
 
     # -- Checks --
     # Einsum output: Triton and CUDA both rotate in fp32 now, so diffs

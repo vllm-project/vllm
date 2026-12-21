@@ -743,6 +743,14 @@ def test_parallel_group_sizes_cli():
     assert args.tensor_parallel_group_sizes == {"embed_tokens": 16, "lm_head": 8}
 
 
+def test_parallel_group_sizes_projection_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    sizes = {"o_proj": 2, "mlp": 4, "shared_expert": 2, "qkv_iproj": 2, "g_proj": 4}
+    flags = [f"-tp.{name}={size}" for name, size in sizes.items()]
+    args = parser.parse_args(["-dp", "4", *flags])
+    assert args.tensor_parallel_group_sizes == sizes
+
+
 def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(

@@ -2244,59 +2244,6 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
-        parallel_config = self.parallel_config
-        tp = parallel_config.tensor_parallel_size
-        pcp_tp = tp * parallel_config.prefill_context_parallel_size
-        embed_tp, lm_head_tp = (
-            parallel_config.for_group(group).tensor_parallel_size
-            for group in (ParallelGroup.EMBED_TOKENS, ParallelGroup.LM_HEAD)
-        )
-        if max(embed_tp, lm_head_tp) > tp:
-            if (
-                self.speculative_config is not None
-                or self.lora_config is not None
-                or parallel_config.enable_batch_sharded_sampling
-                or parallel_config.use_ubatching
-                or parallel_config.enable_elastic_ep
-            ):
-                raise ValueError(
-                    "tp.embed_tokens and tp.lm_head above tp_size do not support "
-                    "speculative decoding, LoRA, batch-sharded sampling, "
-                    "microbatching, or elastic EP."
-                )
-            model_config = self.model_config
-            if model_config is not None:
-                if lm_head_tp > tp and model_config.runner_type == "pooling":
-                    raise ValueError(
-                        "tp.lm_head above tp_size is not supported with the "
-                        "pooling runner."
-                    )
-                if (
-                    getattr(model_config.hf_text_config, "tie_word_embeddings", False)
-                    and embed_tp != lm_head_tp
-                ):
-                    raise ValueError(
-                        "Tied word embeddings need tp.embed_tokens == tp.lm_head."
-                    )
-                if max(embed_tp, lm_head_tp) > pcp_tp and (
-                    not model_config.is_moe
-                    or model_config.supports_multimodal_inputs
-                    or model_config.enable_prompt_embeds
-                ):
-                    raise ValueError(
-                        "tp.embed_tokens and tp.lm_head across DP ranks need an "
-                        "MoE model without multimodal or prompt-embedding inputs."
-                    )
-            if (
-                lm_head_tp > pcp_tp
-                and parallel_config.pipeline_parallel_size > 1
-                and self.scheduler_config.async_scheduling
-            ):
-                raise ValueError(
-                    "tp.lm_head across DP ranks is not supported with pipeline "
-                    "parallelism and async scheduling."
-                )
-
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
@@ -2468,6 +2415,7 @@ class VllmConfig:
         self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
+        self.validate_fine_grained_tp()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
         self._validate_kv_checksum()
@@ -3841,6 +3789,81 @@ class VllmConfig:
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
             )
+
+    def validate_fine_grained_tp(self) -> None:
+        """Check per-layer TP after the platform has resolved its overrides."""
+        pc = self.parallel_config
+        sizes = pc.tensor_parallel_group_sizes
+        if not sizes:
+            return
+        pc.validate_tp_group_sizes()
+        tp = pc.tensor_parallel_size
+        embed = sizes.get(ParallelGroup.EMBED_TOKENS, tp)
+        head = sizes.get(ParallelGroup.LM_HEAD, tp)
+        if max(sizes.values()) <= tp:
+            return
+        if self.load_config.load_format in ("sharded_state", "runai_streamer_sharded"):
+            raise ValueError(
+                f"load_format={self.load_config.load_format!r} cannot identify "
+                "per-layer TP shards across PCP or DP ranks. Load the original "
+                "checkpoint instead."
+            )
+        if (
+            self.lora_config is not None
+            or pc.enable_batch_sharded_sampling
+            or pc.use_ubatching
+            or pc.enable_elastic_ep
+            or pc.enable_fault_tolerance
+        ):
+            raise ValueError(
+                "Per-layer TP does not support LoRA, batch-sharded sampling, "
+                "microbatching, elastic EP, or fault tolerance."
+            )
+        model = self.model_config
+        if model is not None:
+            if pc.has_cross_dp_tp and not model.is_moe:
+                raise ValueError("Cross-DP layer sharding requires a MoE model.")
+            if head > tp and model.runner_type == "pooling":
+                raise ValueError("tp.lm_head is not supported with the pooling runner.")
+            if (
+                getattr(model.hf_text_config, "tie_word_embeddings", False)
+                and embed != head
+            ):
+                raise ValueError(
+                    "Tied word embeddings need tp.embed_tokens == tp.lm_head."
+                )
+            if any(not ParallelGroup(g).is_vocab and n > 1 for g, n in sizes.items()):
+                from .projection_tp import validate_projection_tp
+
+                validate_projection_tp(self)
+        if (
+            pc.lm_head_dp_size > 1
+            and pc.pipeline_parallel_size > 1
+            and self.scheduler_config.async_scheduling
+        ):
+            raise ValueError(
+                "tp.lm_head across DP ranks is not supported with pipeline "
+                "parallelism and async scheduling."
+            )
+        spec = self.speculative_config
+        if spec is not None and max(embed, head) > tp:
+            if pc.embedding_dp_size > 1 and spec.method in (
+                "single_forward",
+                "double_forward",
+            ):
+                raise ValueError(
+                    f"{spec.method} adds canvas rows after DP synchronization "
+                    "and cannot use tp.embed_tokens across DP ranks."
+                )
+            if spec.draft_tensor_parallel_size not in (None, tp):
+                raise ValueError("Sharded vocabulary requires matching draft TP.")
+            draft_config = getattr(spec.draft_model_config, "hf_config", None)
+            if spec.use_multi_module_mtp() or (
+                getattr(draft_config, "model_type", None) == "gemma4_mtp"
+            ):
+                raise ValueError(
+                    "Sharded vocabulary does not support multi-module or Gemma4 MTP."
+                )
 
     def _validate_batch_sharded_sampling(self) -> None:
         """Validate `enable_batch_sharded_sampling` against the rest of the config."""
