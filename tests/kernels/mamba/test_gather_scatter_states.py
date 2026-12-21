@@ -7,9 +7,9 @@ import torch
 
 from vllm.platforms import current_platform
 
-if not current_platform.is_cuda():
+if not current_platform.is_cuda_alike():
     pytest.skip(
-        reason="The fused state gather/scatter kernels are Triton/CUDA.",
+        reason="The fused state gather/scatter kernels are Triton on CUDA/ROCm.",
         allow_module_level=True,
     )
 
@@ -57,6 +57,28 @@ def test_gather_correctness(pool_dtype, batch, strided):
     torch.testing.assert_close(got, want, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "padding,storage_offset",
+    [(1, 0), (0, 1)],
+    ids=["unaligned-stride", "unaligned-base"],
+)
+def test_gather_unaligned_rows(padding, storage_offset):
+    row_size = 128
+    storage = torch.arange(
+        4 * (row_size + padding) + storage_offset,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    pool = storage[storage_offset:].view(4, row_size + padding)[:, :row_size]
+    indices = torch.tensor([3, 2, 1], device="cuda", dtype=torch.int32)
+    has = torch.tensor([True, False, True], device="cuda")
+
+    want = pool[indices]
+    want[~has] = 0
+    got = gather_initial_states(pool, indices, has)
+    torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("strided", [False, True])
 @pytest.mark.parametrize("batch", [1, 3, 64, 256])
 @pytest.mark.parametrize(
@@ -77,3 +99,34 @@ def test_scatter_correctness(pool_dtype, src_dtype, batch, strided):
     got = pool.clone()
     scatter_states(got, src, indices)
     torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+
+def test_one_variant_for_every_batch_layout():
+    from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
+        _gather_initial_states_kernel,
+    )
+    from vllm.model_executor.layers.mamba.ops.scatter_states import (
+        _scatter_states_kernel,
+    )
+
+    dev = torch.accelerator.current_device_index()
+    kernels = (_gather_initial_states_kernel, _scatter_states_kernel)
+    small = torch.zeros(4, HEADS, ROWS, COLS, device="cuda")
+    # Serving pools exceed 2 GiB (a separate pointer-range variant on ROCm).
+    big = torch.zeros(2**31 // small[0].nbytes + 1, *small.shape[1:], device="cuda")
+    idx_pool = torch.zeros(8, dtype=torch.int32, device="cuda")
+    has_pool = torch.ones(8, dtype=torch.bool, device="cuda")
+    counts = None
+    # Aligned, unaligned (mixed-batch slices at num_decodes) and strided
+    # (spec-decode block table) inputs, on a small and a serving-size pool.
+    for pool, idx, has in (
+        (small, idx_pool[:2], has_pool[:2]),
+        (small, idx_pool[1:3], has_pool[1:3]),
+        (small, idx_pool[4:5], has_pool[3:4]),
+        (small, idx_pool[::2][:3], has_pool[:3]),
+        (big, idx_pool[1:2], has_pool[:1]),
+    ):
+        scatter_states(pool, gather_initial_states(pool, idx, has), idx)
+        now = [len(k.device_caches[dev][0]) for k in kernels]
+        assert counts is None or now == counts
+        counts = now

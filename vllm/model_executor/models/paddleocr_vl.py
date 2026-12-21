@@ -23,7 +23,14 @@ import numpy as np
 import torch
 import torch.nn as nn
 from einops import rearrange
-from transformers import BaseImageProcessor, BatchFeature, PreTrainedConfig
+from transformers import (
+    AutoModel,
+    BaseImageProcessor,
+    BatchFeature,
+    PaddleOCRTextConfig,
+    PaddleOCRTextModel,
+    PreTrainedConfig,
+)
 from transformers.activations import GELUActivation
 from transformers.image_utils import ChannelDimension
 from transformers.modeling_outputs import (
@@ -31,10 +38,6 @@ from transformers.modeling_outputs import (
 )
 from transformers.utils import torch_int
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import parallel_state
@@ -44,7 +47,9 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
+    ColumnParallelLinear,
     QKVParallelLinear,
     RowParallelLinear,
 )
@@ -56,6 +61,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
+    MultiModalKwargsItem,
     MultiModalKwargsItems,
 )
 from vllm.multimodal.parse import (
@@ -75,13 +81,18 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .ernie45 import Ernie4_5ForCausalLM
-from .interfaces import MultiModalEmbeddings, SupportsMRoPE, SupportsMultiModal
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsLoRA,
+    SupportsMRoPE,
+    SupportsMultiModal,
+)
+from .module_mapping import MultiModelKeys
 from .siglip import SiglipMLP
 from .utils import (
     AutoWeightsLoader,
-    PPMissingLayer,
     WeightsMapper,
+    init_vllm_registered_model,
     maybe_prefix,
 )
 from .vision import get_vit_attn_backend
@@ -319,7 +330,9 @@ class Projector(nn.Module):
         super().__init__()
         self.text_config = text_config
         self.vision_config = vision_config
-        self.merge_kernel_size = (2, 2)
+        # Keep in sync with get_mm_lora_token_counts / processing (not hard-coded 2).
+        merge = int(getattr(vision_config, "spatial_merge_size", 2))
+        self.merge_kernel_size = (merge, merge)
 
         self.hidden_size = (
             self.vision_config.hidden_size
@@ -328,50 +341,54 @@ class Projector(nn.Module):
         )
 
         self.pre_norm = torch.nn.LayerNorm(self.vision_config.hidden_size, eps=1e-05)
-        self.linear_1 = nn.Linear(self.hidden_size, self.hidden_size, bias=True)
         self.act = GELUActivation()
-        self.linear_2 = nn.Linear(
-            self.hidden_size, self.text_config.hidden_size, bias=True
+        # Parallel linears (not nn.Linear) so tower/connector LoRA can attach.
+        # Leave unquantized (quant_config=None) to match the previous nn.Linear
+        # projector; quantized checkpoints that never listed mlp_AR in ignore
+        # lists would otherwise fail or change numerics.
+        self.linear_1 = ColumnParallelLinear(
+            self.hidden_size,
+            self.hidden_size,
+            bias=True,
+            quant_config=None,
+            prefix=maybe_prefix(prefix, "linear_1"),
+        )
+        self.linear_2 = RowParallelLinear(
+            self.hidden_size,
+            self.text_config.hidden_size,
+            bias=True,
+            quant_config=None,
+            prefix=maybe_prefix(prefix, "linear_2"),
         )
 
     def forward(
         self,
-        image_features: torch.Tensor,
+        image_features: tuple[torch.Tensor, ...],
         image_grid_thw: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, ...]:
+        # Callers pass one tensor per image (see _process_image_input).
         m1, m2 = self.merge_kernel_size
-        if isinstance(image_features, (list, tuple)):
-            # Norm and MLP are per-token, so run them once over all images;
-            # only the 2x2 merge depends on each image's grid.
-            sizes = [image_feature.shape[0] for image_feature in image_features]
-            normed_features = self.pre_norm(torch.cat(image_features)).split(sizes)
-            merged_features = [
-                rearrange(
-                    image_feature,
-                    "(t h p1 w p2) d -> (t h w) (p1 p2 d)",
-                    t=t,
-                    h=h // m1,
-                    p1=m1,
-                    w=w // m2,
-                    p2=m2,
-                )
-                for image_feature, (t, h, w) in zip(normed_features, image_grid_thw)
-            ]
-            hidden_states = self.linear_1(torch.cat(merged_features))
-            hidden_states = self.act(hidden_states)
-            hidden_states = self.linear_2(hidden_states)
-
-            return hidden_states.split([f.shape[0] for f in merged_features])
-
-        dims = image_features.shape[:-1]
-        dim = image_features.shape[-1]
-        image_features = image_features.view(np.prod(dims), dim)
-        hidden_states = self.pre_norm(image_features).view(-1, self.hidden_size)
-        hidden_states = self.linear_1(hidden_states)
+        # Norm and MLP are per-token, so run them once over all images;
+        # only the spatial merge depends on each image's grid.
+        sizes = [image_feature.shape[0] for image_feature in image_features]
+        normed_features = self.pre_norm(torch.cat(image_features)).split(sizes)
+        merged_features = [
+            rearrange(
+                image_feature,
+                "(t h p1 w p2) d -> (t h w) (p1 p2 d)",
+                t=t,
+                h=h // m1,
+                p1=m1,
+                w=w // m2,
+                p2=m2,
+            )
+            for image_feature, (t, h, w) in zip(normed_features, image_grid_thw)
+        ]
+        hidden_states, _ = self.linear_1(torch.cat(merged_features))
         hidden_states = self.act(hidden_states)
-        hidden_states = self.linear_2(hidden_states)
+        hidden_states, _ = self.linear_2(hidden_states)
 
-        return hidden_states.view(*dims, -1)
+        return hidden_states.split([f.shape[0] for f in merged_features])
 
 
 class PaddleOCRImagePixelInputs(TensorSchema):
@@ -404,8 +421,6 @@ class SiglipVisionEmbeddings(nn.Module):
 
         self.num_patches = (self.image_size // self.patch_size) ** 2
         self.num_positions = self.num_patches
-        self.cache_position_embedding: dict[tuple[int, int], torch.Tensor] = {}
-        self.cache_position_count: dict[tuple[int, int], int] = {}
         self.position_embedding = nn.Embedding(self.num_positions, self.embed_dim)
 
         self.register_buffer(
@@ -501,25 +516,6 @@ class SiglipVisionEmbeddings(nn.Module):
             )
 
 
-def all_gather_interleave(local_tensor: torch.Tensor, hidden_size: int, tp_size: int):
-    """All-gather the input tensor interleavely across model parallel group."""
-    import torch.distributed as dist
-
-    gathered_tensors = [torch.zeros_like(local_tensor) for _ in range(tp_size)]
-    dist.all_gather(
-        gathered_tensors, local_tensor, group=parallel_state.get_tp_group().device_group
-    )
-
-    gathered_tensors_split = [
-        torch.split(tensor, hidden_size // tp_size, -1) for tensor in gathered_tensors
-    ]
-    ordered_tensors = [
-        tensor for pair in zip(*gathered_tensors_split) for tensor in pair
-    ]
-    result_tensor = torch.cat(ordered_tensors, dim=-1)
-    return result_tensor
-
-
 class SiglipAttention(nn.Module):
     """SigLIP vision attention adapted from Qwen2.5-VisionAttention."""
 
@@ -571,18 +567,8 @@ class SiglipAttention(nn.Module):
 
     def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
         seq_len, bs, _ = qkv.shape
-        if self.tp_size > 1:
-            qkv = all_gather_interleave(qkv, self.qkv_proj.hidden_size, self.tp_size)
 
         q, k, v = qkv.chunk(3, dim=2)
-
-        if self.tp_size > 1:
-            splitter = partial(
-                dist_utils.split_tensor_along_last_dim, num_partitions=self.tp_size
-            )
-            q = splitter(q)[self.tp_rank]
-            k = splitter(k)[self.tp_rank]
-            v = splitter(v)[self.tp_rank]
 
         new_shape = (
             seq_len,
@@ -601,11 +587,12 @@ class SiglipAttention(nn.Module):
         rotary_pos_emb: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
     ) -> torch.Tensor:
-        batch_size, _, _ = hidden_states.shape
-
-        x = rearrange(hidden_states, "b s d -> s b d")
-        x, _ = self.qkv_proj(x)
-        q, k, v = self.split_qkv(x)
+        # Keep (b, s, d) into qkv_proj: dual-stream LoRA treats ndim=3 as
+        # (batch, seq, hidden) and uses size(1) as num_tokens. Feeding
+        # (s, b, d) would allocate a 1-token LoRA buffer when b==1.
+        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = rearrange(qkv, "b s d -> s b d")
+        q, k, v = self.split_qkv(qkv)
         q, k, v = (rearrange(t, "s b h d -> b s h d") for t in (q, k, v))
 
         if rotary_pos_emb is not None:
@@ -653,15 +640,6 @@ class SigLIPRotaryEmbedding(nn.Module):
         return freqs
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "hidden_states": 1,
-        "cu_seqlens": 0,
-        "rotary_pos_emb": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class SiglipEncoderLayer(nn.Module):
     def __init__(
         self,
@@ -671,7 +649,9 @@ class SiglipEncoderLayer(nn.Module):
     ):
         super().__init__()
         self.embed_dim = config.hidden_size
-        self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm1 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.self_attn = SiglipAttention(
             embed_dim=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -679,7 +659,9 @@ class SiglipEncoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )
-        self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm2 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.mlp = SiglipMLP(
             config,
             quant_config=quant_config,
@@ -704,10 +686,7 @@ class SiglipEncoderLayer(nn.Module):
             max_seqlen=max_seqlen,
         )
 
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.layer_norm2(hidden_states)
+        hidden_states, residual = self.layer_norm2(hidden_states, residual=residual)
         hidden_states = self.mlp(hidden_states)
 
         hidden_states = residual + hidden_states
@@ -940,13 +919,31 @@ class SiglipVisionModel(nn.Module):
     info=PaddleOCRVLProcessingInfo,
     dummy_inputs=PaddleOCRVLDummyInputsBuilder,
 )
-class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsMRoPE):
+class PaddleOCRVLForConditionalGeneration(
+    nn.Module, SupportsMultiModal, SupportsMRoPE, SupportsLoRA
+):
+    # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
-            "model.": "language_model.model.",
+            # PEFT adapters trained against the native transformers class
+            # carry `model.language_model.` / `model.visual.` / `model.projector.`
+            # prefixes; prefix rules are applied sequentially, so these must
+            # precede the generic `model.` rule below.
+            "model.language_model.": "language_model.model.",
+            "model.visual.": "visual.",
+            "model.projector.": "mlp_AR.",
+            # mapping for original / HF language checkpoint prefixes
             "lm_head.": "language_model.lm_head.",
+            "model.": "language_model.model.",
         }
     )
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
+    supports_tower_connector_lora = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -958,13 +955,6 @@ class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         config = vllm_config.model_config.hf_config
-        if hasattr(config, "text_config"):
-            text_config = config.text_config.to_dict()
-            unsafe_keys = ["model_type", "architectures", "tie_word_embeddings"]
-            for key in unsafe_keys:
-                text_config.pop(key, None)
-            config.update(text_config)
-
         quant_config = vllm_config.quant_config
 
         self.config = config
@@ -975,17 +965,26 @@ class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
                 quant_config=quant_config,
                 prefix=maybe_prefix(prefix, "visual"),
             )
-            self.mlp_AR = Projector(config, config.vision_config)
-
-        with self._mark_language_model(vllm_config):
-            self.language_model = Ernie4_5ForCausalLM(
-                vllm_config=vllm_config,
-                prefix=maybe_prefix(prefix, "language_model"),
+            self.mlp_AR = Projector(
+                config.text_config,
+                config.vision_config,
+                prefix=maybe_prefix(prefix, "mlp_AR"),
             )
 
-            for layer in self.language_model.model.layers:
-                if not isinstance(layer, PPMissingLayer):
-                    layer.self_attn.rotary_emb.is_neox_style = True
+        with self._mark_language_model(vllm_config):
+            # TODO: Remove this shim when PaddleOCR-VL is migrated after
+            # https://github.com/huggingface/transformers/pull/50671.
+            AutoModel.register(
+                PaddleOCRTextConfig,
+                PaddleOCRTextModel,
+                exist_ok=True,
+            )
+            self.language_model = init_vllm_registered_model(
+                vllm_config=vllm_config,
+                hf_config=config.text_config,
+                architectures=["TransformersForCausalLM"],
+                prefix=maybe_prefix(prefix, "language_model"),
+            )
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -1166,3 +1165,24 @@ class PaddleOCRVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
         loader = AutoWeightsLoader(self)
         autoloaded_weights = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         return autoloaded_weights
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        """Get the module prefix in multimodal models."""
+        return MultiModelKeys.from_string_field(
+            language_model="language_model",
+            connector="mlp_AR.",
+            tower_model="visual.",
+        )
+
+    def get_mm_lora_token_counts(
+        self,
+        *,
+        modality: str,
+        mm_kwargs: MultiModalKwargsItem | None,
+        num_mm_embeds: int,
+    ) -> tuple[int, int | None]:
+        del modality, mm_kwargs
+        # Prefer the Projector's merge kernel so token counts cannot drift from
+        # the connector forward when spatial_merge_size changes.
+        merge_size = self.mlp_AR.merge_kernel_size[0]
+        return num_mm_embeds * merge_size**2, num_mm_embeds

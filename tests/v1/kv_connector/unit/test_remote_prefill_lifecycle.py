@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from dataclasses import replace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    set_mtp_config,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -380,6 +382,50 @@ def test_basic_lifecycle():
     output = outputs[0]
     assert output.finish_reason == FinishReason.STOP
     assert_scheduler_empty(scheduler)
+
+
+def test_pending_kv_transfers_until_load_finishes():
+    """Workers are told to poll only while an async load is in flight."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler_output.has_pending_kv_transfers
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(reqs=[], finished_recving={request.request_id}),
+    )
+    # The loaded request runs, with no transfer left in flight.
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.RUNNING
+    assert not scheduler_output.has_pending_kv_transfers
+
+
+def test_pending_kv_transfers_while_aborted_load_in_flight():
+    """An aborted request's load stays in flight until it reports done."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=block_size, num_tokens=block_size * 2, do_remote_prefill=True
+    )
+    scheduler.add_request(request)
+    scheduler_output = scheduler.schedule()
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert scheduler.schedule().has_pending_kv_transfers
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output(reqs=[], finished_recving={request.request_id}),
+    )
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.schedule().has_pending_kv_transfers
 
 
 def test_interleaved_lifecycle():
@@ -851,7 +897,7 @@ def test_p_side_chunked_prefill_mamba(mock_platform):
         block_size=BLOCK_SIZE,
     )
     vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
-    # mamba_cache_mode "none" only runs without prefix caching.
+    # Mamba keeps a single running state per request without prefix caching.
     vllm_config.cache_config.enable_prefix_caching = False
 
     kv_cache_config = make_kv_cache_config(
@@ -1059,11 +1105,12 @@ def test_async_load_reserves_blocks_for_promotion_margin(
 
 
 @pytest.mark.parametrize(
-    ("mamba_cache_mode", "mamba_block_size", "num_blocks"),
-    [("none", 128, 18), ("align", 16, 18)],
+    ("enable_prefix_caching", "mamba_block_size", "num_blocks"),
+    [(False, 128, 18), (True, 16, 18)],
+    ids=["no_prefix_caching", "prefix_caching"],
 )
 def test_async_load_does_not_double_reserve_mamba_spec_blocks(
-    mamba_cache_mode, mamba_block_size, num_blocks
+    enable_prefix_caching, mamba_block_size, num_blocks
 ):
     """Two hybrid loads fit when Mamba's speculative states are counted once."""
     block_size = 16
@@ -1074,13 +1121,12 @@ def test_async_load_does_not_double_reserve_mamba_spec_blocks(
         num_speculative_tokens=num_spec_tokens,
         disable_hybrid_kv_cache_manager=False,
     )
-    vllm_config.cache_config.mamba_cache_mode = mamba_cache_mode
-    vllm_config.cache_config.enable_prefix_caching = mamba_cache_mode == "align"
+    vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     kv_cache_config = make_kv_cache_config(
         block_size,
         mamba_enabled=True,
-        mamba_cache_mode=mamba_cache_mode,
         num_blocks=num_blocks,
+        enable_prefix_caching=enable_prefix_caching,
     )
     groups = kv_cache_config.kv_cache_groups
     groups[-1] = replace(
@@ -1194,3 +1240,49 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "MooncakeConnector"])
+def test_load_covers_every_allocated_sliding_window_block(kv_connector):
+    """The blocks that multi-module MTP retains below the window must be loaded
+    too: they are allocated, and prefix cached once the load finishes."""
+    vllm_config = create_vllm_config(
+        kv_connector=kv_connector, disable_hybrid_kv_cache_manager=False
+    )
+    set_mtp_config(vllm_config, 4)
+    kv_cache_config = make_kv_cache_config(
+        block_size=16, swa_enabled=True, sw_size=64, num_blocks=1000
+    )
+    swa_group = kv_cache_config.kv_cache_groups[1]
+    swa_group.manager_config = swa_group.manager_config.replace_params(
+        extra_retained_tokens=vllm_config.num_reprefillable_tokens
+    )
+    scheduler = create_scheduler(
+        vllm_config, num_blocks=1000, kv_cache_config=kv_cache_config
+    )
+    # Every alignment of the window with the blocks.
+    requests = [
+        create_request(request_id=i, num_tokens=128 + i, do_remote_prefill=True)
+        for i in range(1, 17)
+    ]
+    for request in requests:
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params |= {
+            "remote_num_tokens": (
+                request.num_prompt_tokens - vllm_config.num_reprefillable_tokens
+            ),
+            "remote_bootstrap_addr": "http://my-host:1234",
+            "transfer_id": request.request_id,
+        }
+        scheduler.add_request(request)
+
+    meta: Any = scheduler.schedule().kv_connector_metadata
+    reqs_to_recv = meta.reqs_to_recv
+    if kv_connector == "MooncakeConnector":
+        reqs_to_recv = reqs_to_recv["my-engine-id"]
+    for request in requests:
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+        assert (
+            list(reqs_to_recv[request.request_id].local_block_ids)
+            == blocks.get_unhashed_block_ids_all_groups()
+        )

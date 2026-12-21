@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     apply_topk_in_fc1,
     flashinfer_moe_ep_unsupported_reasons,
     is_sm107_device,
+    sm90_weight_format,
     supports_current_device,
     validate_flashinfer_moe_ep_layer,
 )
@@ -44,6 +45,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
     pass
 
 
@@ -55,6 +58,57 @@ _supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU
 
 
 class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
+            mxfp4_moe_ep_weights,
+        )
+
+        # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
+        # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
+        weights = mxfp4_moe_ep_weights(
+            layer.moe_config.moe_backend,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+        )
+        return (
+            weights.w13,
+            weights.w2,
+            weights.w13_scale,
+            weights.w2_scale,
+            w13_bias,
+            w2_bias,
+        )
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: RoutedExperts,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
+            sm90_fp8_block_moe_ep_weights,
+        )
+
+        assert hasattr(layer, "weight_block_size")
+        w13, w13_scale = sm90_fp8_block_moe_ep_weights(w13, w13_scale)
+        return w13, w2, w13_scale, w2_scale
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -133,26 +187,24 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Build the megakernel from the layer's canonical weights.
 
-        The oracle has already put the weights in kernel format; the per-expert
-        weight global scales arrive through the quant config and become the
+        The oracle supplies the weights in the backend's input format.
+        Per-expert global scales arrive through the quant config and become
         epilogue alphas. On SM107 the checkpoint's activation input scales also
         set the activation and FC1-output quantization of NVFP4 experts
         (`sm107_nvfp4_epilogue`); MXFP4 experts have no such scales.
         """
         validate_flashinfer_moe_ep_layer(layer)  # type: ignore[arg-type]
-        block_fp8 = (
-            self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
-        )
-        if block_fp8 and layer.apply_router_weight_on_input:
-            # The SM90 FP8 kernel weights the activation before fc2, which is
-            # not equivalent to weighting the expert input.
+        sm90_format = sm90_weight_format(self.quant_config)
+        if sm90_format is not None and layer.apply_router_weight_on_input:
+            # The SM90 kernels weight the activation before fc2, which is not
+            # equivalent to weighting the expert input.
             raise ValueError(
-                f"{self.moe_config.moe_backend} with block-FP8 weights does not "
-                "support apply_router_weight_on_input"
+                f"{self.moe_config.moe_backend} with {sm90_format} weights on "
+                "Hopper does not support apply_router_weight_on_input"
             )
         weight_format: FlashInferMoeEpWeightFormat = (
             "fp8_block"
-            if block_fp8
+            if self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
             else cast(FlashInferMoeEpWeightFormat, self.quant_config.weight_quant_dtype)
         )
         epilogue = epilogue_from_quant_config(self.quant_config)
@@ -170,8 +222,7 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
                     getattr(layer, "w2_input_scale", None),
                 )
             layer._experts_sm107_loaded = True
-        # Layer parameters the megakernel reads. They end up aliasing the
-        # megakernel's own tensors, so EPLB permutes exactly what it uses.
+        # Alias kernel buffers so supported EPLB paths permute the live weights.
         # Block-FP8 layers may name their scales weight_scale_inv.
         scale = (
             "weight_scale_inv"
@@ -196,7 +247,6 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
         )
         adapter.warmup()
         for name, tensor in zip(names, adapter.kernel_weights()):
-            # Rebind, never copy: the params must alias the megakernel buffers (EPLB).
             getattr(layer, name).data = tensor
         self._adapter = adapter
 
@@ -220,9 +270,7 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         if self._adapter is None:
             raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
-        output.copy_(
-            self._adapter(hidden_states, topk_ids.to(torch.int32), topk_weights)
-        )
+        output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
 
 
 def epilogue_from_quant_config(

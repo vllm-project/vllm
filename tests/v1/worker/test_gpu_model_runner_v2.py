@@ -16,6 +16,7 @@ import vllm.v1.worker.gpu.model_runner as model_runner_module
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
+    AuxOutputConfig,
     CacheConfig,
     KernelConfig,
     LoadConfig,
@@ -162,7 +163,10 @@ def test_non_last_pp_rank_uses_global_batch_for_sample_feedback(monkeypatch):
     )
     postprocess_state = Mock()
     runner.model_state = SimpleNamespace(postprocess_state=postprocess_state)
-    runner.kv_connector = SimpleNamespace(post_forward=Mock(return_value=None))
+    runner.kv_connector = SimpleNamespace(
+        post_forward=Mock(return_value=None),
+        add_kv_checksums=lambda output: output,
+    )
     runner.eplb = SimpleNamespace(step=Mock())
     runner.execute_model_state = ExecuteModelState(
         input_batch=local_batch,
@@ -200,7 +204,7 @@ def test_profile_run_creates_aux_output_connector_before_forward(
     capturer = object()
     model = torch.nn.Module()
     vllm_config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enabled=enabled),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=enabled),
         max_concurrent_batches=1,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
@@ -271,6 +275,7 @@ def test_dummy_run_requests_fit_in_budget(
     runner.max_num_tokens = max_num_tokens
     runner.max_num_reqs = max_num_reqs
     runner.max_model_len = max_model_len
+    runner.num_speculative_steps = 0
     runner.speculator = None
     if spec is not None:
         num_query_per_req, draft_slots = spec
@@ -307,7 +312,7 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
     runner.parallel_config = parallel_config
     runner.vllm_config = SimpleNamespace(
         parallel_config=parallel_config,
-        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
     )
     runner.jit_warmup_registry = JitWarmupRegistry(runner.vllm_config)
     runner.model_state = SimpleNamespace(
@@ -376,15 +381,15 @@ def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("mamba_cache_mode", "num_speculative_blocks", "expected"),
+    ("enable_prefix_caching", "num_speculative_blocks", "expected"),
     [
-        pytest.param("align", 0, 65_536, id="align-prefix-cache"),
-        pytest.param("none", 7, 8, id="no-prefix-cache-with-speculation"),
+        pytest.param(True, 0, 65_536, id="prefix-cache"),
+        pytest.param(False, 7, 8, id="no-prefix-cache-with-speculation"),
     ],
 )
 def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     monkeypatch,
-    mamba_cache_mode: str,
+    enable_prefix_caching: bool,
     num_speculative_blocks: int,
     expected: int,
 ):
@@ -405,7 +410,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
         block_size=mamba_block_size,
     )
     mamba_config = MambaManager.config(
-        mamba_cache_mode=mamba_cache_mode,
+        enable_prefix_caching=enable_prefix_caching,
         num_speculative_blocks=num_speculative_blocks,
     )
     kv_cache_config = KVCacheConfig(
@@ -422,7 +427,7 @@ def test_initialize_kv_cache_does_not_dcp_shard_mamba_block_table(
     )
     vllm_config = SimpleNamespace(
         parallel_config=parallel_config,
-        cache_config=SimpleNamespace(mamba_cache_mode=mamba_cache_mode),
+        cache_config=SimpleNamespace(enable_prefix_caching=enable_prefix_caching),
     )
     runner = SimpleNamespace(
         max_model_len=max_model_len,
@@ -514,6 +519,7 @@ def _make_capture_runner(
     runner.input_buffers = object()
     runner.pcp_manager = None
     runner.intermediate_tensors = None
+    runner.pp_handler = None
     runner.block_tables = object()
     runner.attn_groups = object()
     runner.kv_cache_config = object()

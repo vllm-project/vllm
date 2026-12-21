@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import Any, ClassVar, cast
 
 import torch
@@ -8,6 +9,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
@@ -172,7 +174,7 @@ class ModelState(ABC):
         num_computed_tokens: torch.Tensor,
     ) -> None:
         """Hook run on real batches before the forward pass (after block tables
-        are gathered). Used by mamba "align" prefix caching to pre-copy state
+        are gathered). Used by mamba prefix caching to pre-copy state
         across block boundaries. No-op by default."""
         return None
 
@@ -216,8 +218,13 @@ class ModelState(ABC):
             scheduled_encoder_inputs
         )
         if mm_kwargs:
-            with self.encoder_runner.timed_encoder_operation(
-                scheduled_encoder_inputs.keys()
+            with (
+                self.encoder_runner.timed_encoder_operation(
+                    scheduled_encoder_inputs.keys()
+                ),
+                get_ec_transfer().time_encoder_forward()
+                if has_ec_transfer()
+                else nullcontext(),
             ):
                 encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
             self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
@@ -260,6 +267,27 @@ class ModelState(ABC):
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    def full_graph_returns_outputs(self) -> bool:
+        """Whether a FULL CUDA graph of the model returns its own output
+        tensors, rather than copying them into buffers shared by all graphs."""
+        return False
+
+    def update_draft_decode_metadata(
+        self, attn_groups: list[list[AttentionGroup]], attn_metadata: dict[str, Any]
+    ) -> bool:
+        """Refresh the draft's decode attention metadata of all `attn_groups`
+        in place. False, with nothing done, to leave it to the groups' own
+        `update_draft_decode_metadata`."""
+        return False
+
+    def prepare_draft_inputs(
+        self, shared: dict[str, Any], groups: list[dict[str, Any]]
+    ) -> bool:
+        """Run `prepare_dflash_inputs(**shared, **group)` for every group of
+        the DFlash draft's KV cache. False, with nothing done, to leave it to
+        the speculator."""
+        return False
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.
 
@@ -272,6 +300,24 @@ class ModelState(ABC):
     def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project the sampled hidden states to the logits fed to the sampler."""
         return cast(Any, self.model).compute_logits(hidden_states)
+
+    def select_sample_hidden_states(
+        self, hidden_states: torch.Tensor, input_batch: InputBatch
+    ) -> torch.Tensor:
+        """The rows of `hidden_states` that are projected to logits."""
+        return hidden_states[input_batch.logits_indices]
+
+    def take_draft_counts(
+        self, input_batch: InputBatch
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """(drafted, verified) draft tokens per request, when the custom sampler
+        already counted them for this step."""
+        return None
+
+    def post_update_done(self, sampled_tokens: torch.Tensor) -> bool:
+        """Whether the custom sampler already ran the runner's `post_update`
+        for these sampled tokens."""
+        return False
 
     def dummy_sampler_run(self, sampler: Any, hidden_states: torch.Tensor) -> bool:
         """Run a model-specific sampler profiling pass.

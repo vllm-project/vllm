@@ -2,25 +2,36 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 vision encoder against an eager per-image torch reference."""
 
-from types import MethodType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm.models.inkling2.nvidia.ops.vision import gather_patches
-from vllm.models.inkling2.nvidia.vision import (
-    _CLIP_MEAN,
-    _CLIP_STD,
-    _PROCESSOR_CLIP_STD,
-    Inkling2VisionEncoder,
-)
+from vllm.models.inkling2.amd import is_supported_rocm_arch
+from vllm.platforms import current_platform
+
+# The platform's encoder and patch gather: under `amd/` on ROCm.
+_vision: ModuleType
+_vision_ops: ModuleType
+if current_platform.is_rocm():
+    import vllm.models.inkling2.amd.ops.vision as _vision_ops
+    import vllm.models.inkling2.amd.vision as _vision
+else:
+    import vllm.models.inkling2.nvidia.ops.vision as _vision_ops
+    import vllm.models.inkling2.nvidia.vision as _vision
+Inkling2VisionEncoder = _vision.Inkling2VisionEncoder
+gather_patches = _vision_ops.gather_patches
+_CLIP_MEAN = _vision._CLIP_MEAN
+_CLIP_STD = _vision._CLIP_STD
+_PROCESSOR_CLIP_STD = _vision._PROCESSOR_CLIP_STD
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] not in (9, 10),
-    reason="needs a Hopper or Blackwell GPU",
+    or torch.cuda.get_device_capability()[0] not in (9, 10, 12)
+    or (current_platform.is_rocm() and not is_supported_rocm_arch()),
+    reason="needs a Hopper or Blackwell GPU, or gfx942, gfx950 or RDNA4",
 )
 
 CONFIG = {
@@ -150,7 +161,7 @@ def test_gather_patches_matches_cpu_normalization():
 def test_cuda_graph_replay_matches_eager():
     """A graph captured on padded budget buffers (as EncoderCudaGraphManager
     pads them) replays smaller batches bitwise like the eager encoder."""
-    from vllm.models.inkling2.nvidia.model import Inkling2ForConditionalGeneration as M
+    from vllm.models.inkling2 import Inkling2ForConditionalGeneration as M
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
     torch.manual_seed(0)
