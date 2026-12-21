@@ -173,7 +173,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | --- | --- | --- | --- | --- |
 | `spec_name` | no | `CPUOffloadingSpec` | both | Set to `TieringOffloadingSpec` for multi-tier, or `FSOffloadingSpec` for direct storage. |
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
-| `cpu_memory_backend` | no | `default` | both | Host-memory backend for the shared CPU region. `default`/`shm` use ordinary 4 KiB pages; `thp` requests Linux transparent huge pages with `MADV_HUGEPAGE`. See [Transparent huge pages for `OffloadingConnector`](#transparent-huge-pages-for-offloadingconnector). |
+| `cpu_memory_backend` | no | `default` | both | Host-memory backend for the shared CPU region. `default`/`shm` use the host's base pages (typically 4 KiB; 64 KiB on some arm64 kernels); `thp` requests Linux transparent huge pages with `MADV_HUGEPAGE`. See [Transparent huge pages for `OffloadingConnector`](#transparent-huge-pages-for-offloadingconnector). |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
 | `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`: `gds` (NVIDIA cuFile) or `hipfile` (AMD hipFile). |
@@ -740,20 +740,28 @@ transparent huge pages for that mapping:
 }
 ```
 
-The opt-in path calls `madvise(MADV_HUGEPAGE)` on the 2 MiB-aligned interior of
-the mapping and clears an inherited `PR_SET_THP_DISABLE` before pre-faulting.
-It does not reserve a HugeTLB pool. This is Linux-only and works with the
-kernel's shmem THP mode `advise` or `always`; with `never`, the mapping stays on
-ordinary pages. Verify
-the result in `/proc/<pid>/smaps` with a non-zero `ShmemPmdMapped` and
-`THPeligible: 1`.
+The opt-in path aligns the reservation and every segment start to 2 MiB, calls
+`madvise(MADV_HUGEPAGE)` on the aligned interior of the mapping, and clears an
+inherited `PR_SET_THP_DISABLE` before pre-faulting. It does not reserve a HugeTLB
+pool.
+
+This is Linux-only. Because the mapping is backed by `/dev/shm`, the tmpfs mount
+must allow THP with the `huge=advise` or `huge=always` mount option (for
+example, `mount -o remount,huge=advise /dev/shm`). The
+`transparent_hugepage/shmem_enabled` setting controls the internal shmem mount;
+for the separate `/dev/shm` mount, use the `huge=` mount option. With
+`huge=never` or a `never` policy, the mapping stays on base pages. The mapping
+is also 2 MiB-aligned in this path; on hosts with a larger PMD size (for example
+512 MiB on 64 KiB arm64 kernels), the kernel's THP behavior follows that PMD
+size. Verify the result in `/proc/<pid>/smaps` with a non-zero
+`ShmemPmdMapped` and `THPeligible: 1`.
 
 THP changes the host page size, not the KV layout, so no model or connector
 changes are needed. It is opt-in because the benefit depends on the kernel,
 memory fragmentation, and workload: large shared mappings can show faster
 pre-faulting and host-to-device copies, while end-to-end TTFT can be dominated
 by queueing and is not guaranteed to improve. `default` and `shm` keep the
-existing 4 KiB behavior.
+existing base-page behavior.
 
 ## Explicit pool sizing for `SimpleCPUOffloadConnector`
 

@@ -1776,10 +1776,10 @@ def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
     monkeypatch.setattr(
         region_module, "_restore_process_thp_disable", lambda: restored.append(True)
     )
-    mapping = mmap.mmap(-1, 2 << 20)
+    mapping = mmap.mmap(-1, 4 << 20)
     try:
         with pytest.raises(RuntimeError, match="Could not request"):
-            region_module._enable_thp(mapping, 2 << 20)
+            region_module._enable_thp(mapping, len(mapping))
     finally:
         mapping.close()
     assert restored == [True]
@@ -1790,13 +1790,38 @@ def test_region_requests_thp_when_enabled(iid, monkeypatch):
     monkeypatch.setattr(
         region_module,
         "_enable_thp",
-        lambda _mmap_obj, total_size: calls.append(total_size) or (0, total_size),
+        lambda _mmap_obj, total_size, offset=0: calls.append((total_size, offset))
+        or (offset, total_size),
     )
 
     with _region(iid, use_thp=True) as region:
         assert region.use_thp
+        total_size = region.total_size_bytes
+        mmap_offset = region._mmap_offset
 
-    assert calls == [region.total_size_bytes]
+    assert calls == [(total_size, mmap_offset)]
+
+
+def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
+    monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
+    )
+
+    with _region(
+        iid,
+        use_thp=True,
+        num_chunks=4,
+        num_workers=1,
+        cpu_page_size=1 << 20,
+        num_segments=3,
+    ) as region:
+        assert len(region._segments) == 2
+        assert all(offset % (2 << 20) == 0 for _, offset, _ in region._segments)
+        assert region.base_tensor.data_ptr() % (2 << 20) == 0
+        assert region._mmap_offset % PAGE_SIZE == 0
 
 
 def test_region_does_not_request_thp_by_default(iid, monkeypatch):
