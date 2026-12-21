@@ -6,8 +6,10 @@ import pytest
 from PIL import Image
 
 from vllm.config import SchedulerConfig, VllmConfig
+from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.multimodal.processing import BaseMultiModalProcessor
 
 from ...utils import build_model_context
 
@@ -26,6 +28,47 @@ def _video(num_frames: int, height: int, width: int) -> tuple[np.ndarray, dict]:
             "do_sample_frames": False,
         },
     )
+
+
+def _processor_for_video() -> BaseMultiModalProcessor:
+    ctx = build_model_context(
+        MODEL_ID,
+        limit_mm_per_prompt={"image": 0, "video": 1},
+    )
+    return MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+
+
+def test_data_parser_keeps_video_metadata():
+    """The HF processor needs the loader's fps / frame indices for `Time:`
+    labels; the default parser strips them (#76073)."""
+    processor = _processor_for_video()
+
+    assert processor.info.data_parser.video_needs_metadata is True
+
+    frames, meta = _video(num_frames=4, height=64, width=64)
+    parsed = processor.info.parse_mm_data({"video": [(frames, meta)]})
+    assert len(parsed["video"]) == 1
+    # The parser hands the processor a (frames, metadata) tuple.
+    item = parsed["video"][0]
+    assert isinstance(item, tuple) and len(item) == 2
+    assert item[1]["fps"] == meta["fps"]
+    assert item[1]["frames_indices"] == meta["frames_indices"]
+
+
+def test_dummy_videos_carry_metadata():
+    """Warmup / profiling go through the same parser, so dummy videos must
+    satisfy `video_needs_metadata` too."""
+    processor = _processor_for_video()
+    dummy = processor.dummy_inputs.get_dummy_mm_data(
+        4096, {"video": 1}, MultiModalDummyOptions()
+    )
+    item = dummy["video"][0]
+    assert isinstance(item, tuple) and len(item) == 2
+    assert item[1]["fps"] > 0
+    assert item[1]["total_num_frames"] == item[0].shape[0]
+    # And the parser accepts it.
+    parsed = processor.info.parse_mm_data(dummy)
+    assert len(parsed["video"]) == 1
 
 
 def _budget_and_dummy(
