@@ -1001,6 +1001,10 @@ class MoRIIOWrapper:
 
     """
 
+    # prefill_admission="after_decode_alloc": transfers the decode allocated or
+    # released since the worker last reported them. None otherwise.
+    new_allocated_transfer_ids: list[TransferId] | None = None
+
     def __init__(
         self,
         moriio_engine: "IOEngine | None" = None,
@@ -1024,9 +1028,6 @@ class MoRIIOWrapper:
         self.lock = threading.Lock()
         self.done_req_ids: list[MoRIIOTransferAck] = []
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
-        # prefill_admission="after_decode_alloc": transfers the decode allocated
-        # or released since the worker last reported them. None otherwise.
-        self.new_allocated_transfer_ids: list[TransferId] | None = None
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
         # Writers that reported, per transfer whose writers are not all in, and

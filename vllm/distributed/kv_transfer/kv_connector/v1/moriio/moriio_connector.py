@@ -1081,7 +1081,7 @@ class MoRIIOConnectorScheduler:
             # on_new_request, before the scheduler looks the request up in the
             # prefix cache.
             params = request.kv_transfer_params or {}
-            transfer_id = params.get("transfer_id")
+            transfer_id = cast(TransferId, params.get("transfer_id"))
             if (
                 self._wait_for_decode_alloc
                 and params.get("do_remote_decode")
@@ -1089,7 +1089,7 @@ class MoRIIOConnectorScheduler:
             ):
                 now = time.monotonic()
                 deadline = self._admission_deadlines.setdefault(
-                    cast(TransferId, transfer_id), now + self._defer_timeout
+                    transfer_id, now + self._defer_timeout
                 )
                 if now < deadline:
                     return None, False
@@ -1104,8 +1104,8 @@ class MoRIIOConnectorScheduler:
                     self._defer_timeout,
                     request.request_id,
                 )
-            if self._wait_for_decode_alloc:
-                self._admission_deadlines.pop(transfer_id, None)
+                # Stay admitted if this step cannot schedule the request.
+                self._allocated_transfer_ids.add(transfer_id)
             return 0, False
 
         num_prompt_tokens = request.num_prompt_tokens

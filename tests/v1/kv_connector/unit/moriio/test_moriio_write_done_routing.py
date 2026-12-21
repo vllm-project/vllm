@@ -1234,10 +1234,11 @@ def test_held_prefill_is_admitted_after_admission_deadline():
     assert get(scheduler, request, 0) == (None, False)
     assert "tA" in scheduler._admission_deadlines
 
-    # The decode never allocates: once the deadline passes, prefill anyway.
+    # The decode never allocates: once the deadline passes, prefill anyway,
+    # also on a later step if this one cannot schedule the request.
     scheduler._admission_deadlines["tA"] = time.monotonic() - 1.0
     assert get(scheduler, request, 0) == (0, False)
-    assert scheduler._admission_deadlines == {}
+    assert get(scheduler, request, 0) == (0, False)
 
 
 def test_decode_release_admits_held_prefill():
@@ -1265,7 +1266,6 @@ def test_decode_release_admits_held_prefill():
     MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
 
     assert get(scheduler, request, 0) == (0, False)
-    assert scheduler._admission_deadlines == {}
 
 
 @pytest.mark.parametrize(
