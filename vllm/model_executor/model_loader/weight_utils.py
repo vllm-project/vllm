@@ -809,7 +809,8 @@ def _resolve_np_cache_path(np_folder: str, name: str) -> str:
     if (
         not isinstance(name, str)
         or not name
-        or name in (".", "..", "weight_names.json")
+        or name in (".", "..")
+        or name.lower() == "weight_names.json"
         or os.path.isabs(name)
         or ntpath.splitdrive(name)[0]
         or os.path.basename(name) != name
@@ -878,7 +879,7 @@ def np_cache_weights_iterator(
                     with open(param_path, "wb") as f:
                         np.save(f, param.cpu().detach().numpy())
                     weight_names.append(name)
-            with open(weight_names_file, "w") as f:
+            with atomic_writer(weight_names_file) as f:
                 json.dump(weight_names, f)
 
     with open(weight_names_file) as f:

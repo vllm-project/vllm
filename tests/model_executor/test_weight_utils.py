@@ -583,6 +583,8 @@ def test_np_cache_weights_iterator_round_trip(tmp_path):
         "C:escaped_drive.npy",
         "sub/escaped_nested.npy",
         "weight_names.json",
+        "WEIGHT_NAMES.JSON",
+        "Weight_Names.Json",
         ".",
         "..",
         "",
@@ -680,6 +682,33 @@ def test_np_cache_weights_iterator_rejects_symlinks(tmp_path):
             )
         )
     assert list(outside_dir.iterdir()) == []
+
+
+def test_np_cache_weights_iterator_atomic_index_write(tmp_path, monkeypatch):
+    """An interrupted weight_names.json write must not leave a truncated index file."""
+    hf_folder = tmp_path / "model"
+    hf_folder.mkdir()
+    bin_path = hf_folder / "pytorch_model.bin"
+    torch.save({"model.weight": torch.tensor([1.0, 2.0])}, bin_path)
+
+    def broken_dump(obj, fp, *args, **kwargs):
+        fp.write('["model.weight"')
+        raise RuntimeError("simulated crash during index write")
+
+    monkeypatch.setattr(json, "dump", broken_dump)
+
+    with pytest.raises(RuntimeError, match="simulated crash during index write"):
+        list(
+            np_cache_weights_iterator(
+                model_name_or_path="local",
+                cache_dir=str(tmp_path),
+                hf_folder=str(hf_folder),
+                hf_weights_files=[str(bin_path)],
+                use_tqdm_on_load=False,
+            )
+        )
+
+    assert not (hf_folder / "np" / "weight_names.json").exists()
 
 
 if __name__ == "__main__":
