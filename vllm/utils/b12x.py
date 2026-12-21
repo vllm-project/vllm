@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 # Logical elements and encoded bytes per block.
 B12X_BLOCK_CODECS = {"iq2_xs": (256, 74), "iq2_xxs": (256, 66), "q8_0": (32, 34)}
+# PRQ dense recipe -> routed seed codec of `PackedSource(format="prq2")`.
+B12X_PRQ_CODECS = {"prq1": "p1", "prq2": "p2", "prq3": "p3"}
 
 
 @dataclass(frozen=True, slots=True)
