@@ -102,6 +102,8 @@ def _fused_kda_gate_beta(
     assert raw_beta.shape == (B, T, H)
     assert raw_g.stride()[2:] == (D, 1)
     assert raw_beta.stride(2) == 1
+    assert A_log.is_contiguous()
+    assert dt_bias is None or dt_bias.is_contiguous()
     gate = torch.empty((B, T, H, D), dtype=torch.float32, device=raw_g.device)
     beta = torch.empty((B, T, H), dtype=torch.float32, device=raw_beta.device)
 

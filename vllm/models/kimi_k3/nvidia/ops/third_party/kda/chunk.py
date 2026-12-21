@@ -448,6 +448,8 @@ def fused_kda_gate_chunk_cumsum(
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     NT = cdiv(T, chunk_size) if cu_seqlens is None else len(chunk_indices)
 
+    assert A_log.is_contiguous()
+    assert g_bias is None or g_bias.is_contiguous()
     A_log = A_log.reshape(-1)
     if g_bias is not None:
         g_bias = g_bias.reshape(-1)
@@ -816,6 +818,8 @@ def fused_kda_gate(
     H = A.numel()
     assert H * head_k_dim == HD
     assert g.stride() == (HD, 1)
+    assert A.is_contiguous()
+    assert g_bias is None or g_bias.is_contiguous()
 
     y = torch.empty_like(g, dtype=torch.float32)
 
