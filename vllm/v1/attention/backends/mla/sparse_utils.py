@@ -664,6 +664,25 @@ def triton_convert_req_index_to_global_index(
         assert prefill_workspace_request_ids.is_contiguous()
         assert prefill_workspace_starts.is_contiguous()
 
+    # Never launch when an input holds no elements: the grid still covers the
+    # count scalars and the kernel would touch the zero-sized allocations.
+    if (
+        token_indices_c.numel() == 0
+        or block_table_c.numel() == 0
+        or (idx_mapping is not None and idx_mapping.numel() == 0)
+        or (
+            HAS_PREFILL_WORKSPACE
+            and (
+                prefill_workspace_request_ids.numel() == 0
+                or prefill_workspace_starts.numel() == 0
+            )
+        )
+    ):
+        out.fill_(-1)
+        if valid_counts is not None:
+            valid_counts.zero_()
+        return (out, valid_counts) if return_valid_counts else out
+
     _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL(
         req_id_c,
         block_table_c,
@@ -772,6 +791,15 @@ def triton_filter_and_convert_dcp_index(
         # Zero-init only matters for the atomic accumulation path.
         alloc = torch.empty if single_tile else torch.zeros
         valid_counts = alloc(num_tokens, dtype=torch.int32, device=token_indices.device)
+
+    if token_indices_c.numel() == 0 or block_table_c.numel() == 0:
+        out.fill_(-1)
+        if valid_counts is not None:
+            valid_counts.zero_()
+        if return_valid_counts:
+            assert valid_counts is not None
+            return out, valid_counts
+        return out
 
     _CONVERT_REQ_INDEX_TO_GLOBAL_INDEX_KERNEL(
         req_id_c,
