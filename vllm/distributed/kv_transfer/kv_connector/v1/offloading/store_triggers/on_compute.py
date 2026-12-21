@@ -190,12 +190,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             if result.progressed:
                 self._drain_declines.pop(req_id, None)
-            elif sink.transfers_completed:
+            elif sink.transfers_completed or not sink.may_free_room:
                 declines = self._drain_declines.get(req_id, 0) + 1
-                if declines >= _MAX_DRAIN_DECLINES:
+                if declines >= _MAX_DRAIN_DECLINES or not sink.may_free_room:
                     logger.warning(
-                        "Request %s: abandoning its drain after %d passes "
-                        "without a store",
+                        "Request %s: abandoning its drain after %d declined pass(es)",
                         req_id,
                         declines,
                     )
@@ -275,7 +274,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return _OfferResult(True, dropped)
 
         store_output = sink.prepare_store(
-            new_offload_keys, req_status.make_req_context(), drain=drain
+            new_offload_keys,
+            candidates.positions,
+            req_status.make_req_context(),
+            drain=drain,
         )
         if store_output is None:
             if not drain:
@@ -323,6 +325,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._events_tracker,
             req_status,
             new_offload_keys,
+            candidates.positions,
             candidates.key_chunks,
             store_output,
             sink,
