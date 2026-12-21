@@ -179,7 +179,6 @@ def _replayssm_spec_kernel(
     DT_SOFTPLUS: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
     MMA_WIDTH: tl.constexpr,
-    NARROW_LOADS: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
@@ -220,14 +219,10 @@ def _replayssm_spec_kernel(
         and MAX_WINDOW == 16
         and B_cache_ptr.dtype.element_ty == tl.bfloat16
     )
-    # Narrow loads reduce register pressure for serial replay only.
-    state_n = offs_n
-    if NARROW_LOADS and not FOLD_HISTORY:
-        state_n = tl.max_contiguous(offs_n, 4)
     state_ptrs = (
         state_ptr
         + offs_m[:, None] * stride_state_dim
-        + state_n[None, :] * stride_state_dstate
+        + offs_n[None, :] * stride_state_dstate
     )
     state_mask = mask_m[:, None] & mask_n[None, :]
     A = tl.load(A_ptr + pid_h * stride_A_head).to(tl.float32)
@@ -427,11 +422,10 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    mma_width, tile_m, num_warps, narrow_loads = get_replayssm_config(
+    mma_width, tile_m, num_warps = get_replayssm_config(
         "mamba2_verify",
         num_state_heads=batch * nheads,
         query_len=max_seqlen,
-        state_fp32=state.dtype == torch.float32,
         can_mma=(
             torch.version.cuda is not None
             and B.dtype == C.dtype == torch.bfloat16
@@ -488,7 +482,6 @@ def selective_state_update_replayssm_spec(
             BLOCK_SIZE_M=block_size_m,
             BLOCK_SIZE_DSTATE=triton.next_power_of_2(dstate),
             MMA_WIDTH=mma_width,
-            NARROW_LOADS=narrow_loads,
             num_warps=num_warps,
         )
     return out

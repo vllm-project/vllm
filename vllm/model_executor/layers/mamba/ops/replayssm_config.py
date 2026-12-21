@@ -38,11 +38,6 @@ MAMBA2_VERIFY_MMA_MIN_TOKENS = 3
 # Verify the entire window in one power-of-two MMA tile.
 MAMBA2_VERIFY_MMA_MAX_TOKENS = 16
 
-# Short MMA chunks benefit from narrower 16-bit checkpoint loads on
-# larger grids. Count requests x local heads.
-_MAMBA2_SHORT_MMA_WIDTH = 4
-_MAMBA2_WIDE_LOAD_MAX_HEADS = 256
-
 # Keyed by use_mma: (max requests x local heads, (tile_m, num_warps)).
 MAMBA2_VERIFY_TIERS = {
     True: ((128, (16, 2)), (None, (16, 1))),
@@ -50,21 +45,14 @@ MAMBA2_VERIFY_TIERS = {
 }
 
 
-def _mamba2_verify(num_state_heads, query_len, state_fp32, can_mma):
+def _mamba2_verify(num_state_heads, query_len, can_mma):
     use_mma = (
         can_mma
         and MAMBA2_VERIFY_MMA_MIN_TOKENS <= query_len <= MAMBA2_VERIFY_MMA_MAX_TOKENS
     )
     tile_m, num_warps = _tier(MAMBA2_VERIFY_TIERS[use_mma], num_state_heads)
-    if not use_mma:
-        return 0, tile_m, num_warps, False
-    mma_width = triton.next_power_of_2(query_len)
-    narrow_loads = (
-        mma_width == _MAMBA2_SHORT_MMA_WIDTH
-        and not state_fp32
-        and num_state_heads > _MAMBA2_WIDE_LOAD_MAX_HEADS
-    )
-    return mma_width, tile_m, num_warps, narrow_loads
+    mma_width = triton.next_power_of_2(query_len) if use_mma else 0
+    return mma_width, tile_m, num_warps
 
 
 # Longer GDN rings spill registers and replay more than the skipped state
@@ -157,9 +145,8 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     kernel: "mamba2_output_only", "mamba2_verify", "gdn_decode" or "gdn_verify". `shape`
     carries the keying dims (dstate; `L` for the buffer length, default 16; for
     "gdn_decode", `fp32_rings` and `num_state_heads` = decode rows x value
-    heads; for "mamba2_verify", num_state_heads, query_len, state_fp32 and
-    can_mma, returning (MMA width or zero for vector, block_m, num_warps,
-    narrow_loads);
+    heads; for "mamba2_verify", num_state_heads, query_len and can_mma,
+    returning (MMA width or zero for vector, block_m, num_warps);
     for "gdn_verify", `num_state_heads` = verify rows x value heads,
     `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
     returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
@@ -169,7 +156,6 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
         return _mamba2_verify(
             shape["num_state_heads"],
             shape["query_len"],
-            shape["state_fp32"],
             shape["can_mma"],
         )
     bw = _is_blackwell()
