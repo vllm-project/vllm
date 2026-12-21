@@ -10,7 +10,7 @@ stage's slot size. Per step N, in slot `N % num_slots`:
 - sender: pack the outputs into the send slot on the current stream. A
   background thread waits for the pack and for a free receive slot (a credit),
   writes the packed bytes into the next stage's slot with one MoRI-IO write,
-  then sends `(N, slot, rows)` over ZMQ: the XGMI backend has no
+  then sends `(slot, rows)` over ZMQ: the XGMI backend has no
   receiver-side completion, so that message signals it.
 - receiver: wait for the message, copy the slot into the persistent tensors on
   the current stream, and return the slot (credit) once that copy is done.
@@ -70,11 +70,8 @@ def pack_offsets(
 
 
 def check_available() -> None:
-    from vllm.platforms import current_platform
     from vllm.utils.import_utils import has_mori
 
-    if not current_platform.is_rocm():
-        raise RuntimeError("VLLM_PP_TRANSPORT=mori_io needs ROCm")
     if not has_mori():
         raise RuntimeError(
             "VLLM_PP_TRANSPORT=mori_io needs MoRI (https://github.com/ROCm/mori)"
@@ -250,7 +247,7 @@ class MoriIOTransport(PPTransport):
 
         _setup_on_all_ranks(pp_group, connect)
 
-        self.num_sent = self.num_received = 0
+        self.num_sent = 0
         if not first:
             self.ack_thread = _DeviceJobThread("mori-pp-ack", device)
             self.acks: list[Future] = []
@@ -290,7 +287,7 @@ class MoriIOTransport(PPTransport):
                 dst.copy_(t)
         packed = torch.cuda.Event()
         packed.record()
-        meta = json.dumps([self.num_sent, slot, rows]).encode()
+        meta = json.dumps([slot, rows]).encode()
         self.writes[slot] = self.send_thread.submit(
             self._write, packed, base, size, meta
         )
@@ -327,13 +324,7 @@ class MoriIOTransport(PPTransport):
             raise TimeoutError(
                 f"No PP tensors from the previous stage in {_TIMEOUT_S} s"
             )
-        seq, slot, rows = json.loads(self.meta_pull.recv())
-        if seq != self.num_received:
-            raise RuntimeError(f"Got PP step {seq}, expected {self.num_received}")
-        self.num_received += 1
-        for key, n in rows.items():
-            if not 0 <= n <= self.persistent[key].shape[0]:
-                raise RuntimeError(f"PP tensor {key} has invalid row count {n}")
+        slot, rows = json.loads(self.meta_pull.recv())
         offsets, _ = pack_offsets(self.recv_row_bytes, rows)
         base = slot * self.recv_slot_bytes
         out = {k: self.persistent[k][:n] for k, n in rows.items()}
