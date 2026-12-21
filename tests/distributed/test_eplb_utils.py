@@ -16,6 +16,7 @@ import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.parallel import EPLBConfig
+from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
     init_distributed_environment,
@@ -32,7 +33,10 @@ from vllm.distributed.eplb.policy import (
     EplbStats,
     PhasedEplbStats,
 )
-from vllm.distributed.eplb.policy_process import EplbPolicyProcessError
+from vllm.distributed.eplb.policy_process import (
+    EplbPolicyProcess,
+    EplbPolicyProcessError,
+)
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -47,6 +51,7 @@ from .eplb_utils import (
     ASYNC_JOB_TIMEOUT_S,
     ExpertModel,
     assert_placements_match_applied,
+    async_layers_pending,
     finish_async_cycle,
     make_async_eplb_state,
     make_eplb_state,
@@ -159,6 +164,33 @@ def test_commit_eplb_maps_shape_change():
     assert torch.equal(model_state.physical_to_logical_map, new_phy2log_larger)
 
 
+def test_commit_eplb_maps_for_layer_logical_padding():
+    """Test that logical_to_physical_map is padded with -1 to fill the
+    pre-allocated slots when the new map has fewer replicas than the max.
+    """
+    num_layers, num_logical, num_physical = 2, 4, 6
+    max_replicas = 3
+
+    model_state = _make_model_state(
+        phy2log=torch.zeros(num_layers, num_physical, dtype=torch.long),
+        log2phy=torch.full(
+            (num_layers, num_logical, max_replicas), 9, dtype=torch.long
+        ),
+        logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
+    )
+
+    new_phy2log = (
+        (torch.arange(num_physical, dtype=torch.long) % num_logical)
+        .unsqueeze(0)
+        .expand(num_layers, -1)
+        .contiguous()
+    )
+    layer = 0
+    model_state._commit_eplb_maps_for_layer(new_phy2log[layer], layer)
+
+    assert torch.all(model_state.logical_to_physical_map[layer, :, 2] == -1)
+
+
 def test_commit_eplb_maps_for_layer_shape_assert():
     """Test that a mismatched number of physical experts triggers an assertion error."""
     num_layers, num_logical, num_physical = 2, 4, 6
@@ -198,17 +230,15 @@ def test_commit_eplb_maps():
     assert torch.equal(model_state.logical_replica_count, new_logcnt)
 
 
-@pytest.mark.parametrize("max_replicas", [2, 3])
-def test_commit_eplb_maps_for_layer(max_replicas):
-    """Test that only the target layer is updated, and that replica slots the new
-    map does not use are padded with -1."""
-    num_layers, num_logical = 2, 3
+def test_commit_eplb_maps_for_layer():
+    """Test that only the target layer is updated"""
+    num_layers, num_logical, max_replicas = 2, 3, 2
 
     original_phy2log = torch.tensor([[9, 9, 9, 9], [8, 8, 8, 8]], dtype=torch.long)
     model_state = _make_model_state(
         phy2log=original_phy2log.clone(),
         log2phy=torch.full(
-            (num_layers, num_logical, max_replicas), 9, dtype=torch.long
+            (num_layers, num_logical, max_replicas), -1, dtype=torch.long
         ),
         logcnt=torch.zeros(num_layers, num_logical, dtype=torch.long),
     )
@@ -216,9 +246,6 @@ def test_commit_eplb_maps_for_layer(max_replicas):
     new_phy2log = torch.tensor([[0, 1, 2, 0], [1, 2, 0, 1]], dtype=torch.long)
     new_log2phy = torch.tensor(
         [[[0, 3], [1, -1], [2, -1]], [[2, -1], [0, 3], [1, -1]]], dtype=torch.long
-    )
-    new_log2phy = torch.nn.functional.pad(
-        new_log2phy, (0, max_replicas - new_log2phy.shape[-1]), value=-1
     )
     new_logcnt = torch.tensor([[2, 1, 1], [1, 2, 1]], dtype=torch.long)
 
@@ -249,6 +276,55 @@ def _make_eplb_state() -> EplbState:
     return EplbState(parallel_config, torch.device("cpu"))
 
 
+class _EplbTestModel:
+    def __init__(self, num_experts: int, num_redundant: int):
+        self.num_routed_experts = num_experts
+        self.num_logical_experts = num_experts
+        self.num_redundant_experts = num_redundant
+        self.num_physical_experts = num_experts + num_redundant
+        self.num_local_physical_experts = self.num_physical_experts // 2
+        self.num_expert_groups = num_experts
+        self.num_moe_layers = 1
+        self.num_shared_experts = 0
+        self.moe_layers = ()
+        self.expert_weights = [[torch.zeros(self.num_local_physical_experts, 1)]]
+
+    def set_eplb_state(
+        self,
+        expert_load_view: torch.Tensor,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+    ) -> None:
+        pass
+
+
+class _EplbTestModelConfig:
+    def __init__(self, name: str):
+        self.model = name
+
+    def compile_factors(self) -> dict[str, object]:
+        return {"model": self.model}
+
+
+_EPLB_TEST_MODEL_CONFIGS = (
+    _EplbTestModelConfig("target"),
+    _EplbTestModelConfig("draft"),
+)
+
+
+class _TopologyEncodingPolicy(AbstractEplbPolicy):
+    calls: list[tuple[int, int]] = []
+
+    def rebalance_experts(
+        self,
+        stats: EplbStats,
+        old_global_expert_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self.calls.append((stats.num_replicas, stats.num_groups))
+        assert old_global_expert_indices is not None
+        return old_global_expert_indices
+
+
 class _EplbTestGroup:
     def __init__(self):
         self.device_group = self
@@ -258,6 +334,55 @@ class _EplbTestGroup:
 
     def size(self) -> int:
         return 2
+
+
+def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch):
+    """Rearrangement keeps each model's physical expert and group counts."""
+    monkeypatch.setattr(
+        parallel_config_module.current_platform, "supports_eplb", lambda: True
+    )
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            window_size=4,
+            step_interval=8,
+            use_async=False,
+            communicator="torch_gloo",
+        ),
+    )
+    state = EplbState(parallel_config, torch.device("cpu"))
+    group = _EplbTestGroup()
+    monkeypatch.setattr(eplb_state_module, "get_ep_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_eplb_group", lambda: group)
+    monkeypatch.setattr(eplb_state_module, "get_node_count", lambda: 1)
+    monkeypatch.setattr(eplb_state_module, "all_reduce", lambda tensor, group: None)
+    monkeypatch.setattr(
+        eplb_state_module,
+        "create_eplb_communicator",
+        lambda *args, **kwargs: SimpleNamespace(owned_expert_buffer=None),
+    )
+    monkeypatch.setattr(
+        eplb_state_module,
+        "rearrange_expert_weights_inplace",
+        lambda *args, **kwargs: None,
+    )
+    monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
+    model_configs = _EPLB_TEST_MODEL_CONFIGS
+    models = (
+        _EplbTestModel(num_experts=4, num_redundant=2),
+        _EplbTestModel(num_experts=6, num_redundant=2),
+    )
+    for model, model_config in zip(models, model_configs):
+        state.add_model(model, model_config)
+    _TopologyEncodingPolicy.calls.clear()
+    state.policy = _TopologyEncodingPolicy()
+
+    state.rearrange()
+
+    assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
 
 
 def test_allreduce_list_reduces_single_tensor_in_place(monkeypatch):
@@ -525,10 +650,15 @@ def _two_layer_rocm_state(monkeypatch, policy: AbstractEplbPolicy):
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     monkeypatch.setattr(eplb_state_module.current_platform, "is_rocm", lambda: True)
 
-    model = ExpertModel([[torch.zeros(2, 1)] for _ in range(2)], 4, 4)
-    state.add_model(model, moe_model_config(0))
+    model = _EplbTestModel(num_experts=4, num_redundant=0)
+    model.num_moe_layers = 2
+    model.expert_weights = [
+        [torch.zeros(model.num_local_physical_experts, 1)] for _ in range(2)
+    ]
+    model_config = _EplbTestModelConfig("target")
+    state.add_model(model, model_config)
     state.policy = policy
-    (model_state,) = state.model_states.values()
+    model_state = state.model_states[hash_config_cached(model_config)]
     return state, model_state, rearrange_weights
 
 
@@ -580,11 +710,15 @@ def test_rearrange_hands_prefill_load_apart(monkeypatch):
     assert not rearrange_weights.called
 
 
-class _PlannedEplbTestModel(ExpertModel):
+class _PlannedEplbTestModel(_EplbTestModel):
     """Two MoE layers whose weights were loaded in a per-layer placement."""
 
     def __init__(self, initial: torch.Tensor | None):
-        super().__init__([[torch.zeros(3, 1)] for _ in range(2)], 4, 6)
+        super().__init__(num_experts=4, num_redundant=2)
+        self.num_moe_layers = 2
+        self.expert_weights = [
+            [torch.zeros(self.num_local_physical_experts, 1)] for _ in range(2)
+        ]
         self.moe_layers = [
             SimpleNamespace(eplb_state=EplbLayerState()) for _ in range(2)
         ]
@@ -629,8 +763,9 @@ def _add_planned_model(
     monkeypatch.setattr(eplb_state_module, "create_eplb_communicator", create)
     monkeypatch.setattr(eplb_state_module, "PIN_MEMORY", False)
     state = EplbState(parallel_config, torch.device("cpu"))
-    state.add_model(_PlannedEplbTestModel(initial), moe_model_config(0))
-    (model_state,) = state.model_states.values()
+    model_config = _EplbTestModelConfig("planned")
+    state.add_model(_PlannedEplbTestModel(initial), model_config)
+    model_state = state.model_states[hash_config_cached(model_config)]
     assert (model_state.communicator is not None) == rebalance == bool(created)
     return state, model_state
 
@@ -755,30 +890,29 @@ def async_eplb(eplb_group, monkeypatch):
     run.state.stop_async_loop()
 
 
-@pytest.mark.parametrize("use_async", [False, True])
-def test_rearrange_handles_heterogeneous_model_topologies(
-    eplb_group, monkeypatch, use_async
+def test_async_rearrange_handles_heterogeneous_model_topologies(
+    eplb_group, monkeypatch
 ):
-    """Rearrangement plans each model with its own expert and group counts."""
+    """An async cycle plans each model with its own expert and group counts."""
     device = torch.device(current_platform.device_type)
     topologies = [(6, 4), (8, 6)]
     models = [
         ExpertModel([[torch.zeros(physical, 1, device=device)]], logical, physical)
         for physical, logical in topologies
     ]
-    state = make_eplb_state(models, device, use_async=use_async)
-    planner = type(state.policy_process or state.policy)
-    rebalance_experts = planner.rebalance_experts
     plans = []
+    rebalance_experts = EplbPolicyProcess.rebalance_experts
 
-    def recorded_rebalance_experts(self, stats, placement):
+    def recorded_rebalance_experts(process, stats, placement):
         plans.append((stats.num_replicas, stats.num_groups))
-        return rebalance_experts(self, stats, placement)
+        return rebalance_experts(process, stats, placement)
 
-    monkeypatch.setattr(planner, "rebalance_experts", recorded_rebalance_experts)
+    monkeypatch.setattr(
+        EplbPolicyProcess, "rebalance_experts", recorded_rebalance_experts
+    )
+    state = make_eplb_state(models, device)
     start_async_rearrangement(state)
-    if use_async:
-        finish_async_cycle(state)
+    finish_async_cycle(state)
     state.stop_async_loop()
     assert plans == topologies
 
@@ -795,9 +929,9 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(async_eplb)
     assert state.expert_rearrangement_step == 0
 
     state.step()
-    assert not state.async_runner.layers_pending
+    assert not async_layers_pending(state)
     state.step()
-    assert state.async_runner.layers_pending
+    assert async_layers_pending(state)
     state.expert_rearrangement_step_interval = 1000
     finish_async_cycle(state)
 
@@ -821,7 +955,7 @@ def test_reset_drops_the_running_and_the_queued_job(
     reset_eplb_async_state(run.state)
     start_async_rearrangement(run.state)
     reset_eplb_async_state(run.state)
-    assert not run.state.async_runner.layers_pending
+    assert not async_layers_pending(run.state)
     rebuilt = dist.new_group([0], backend="gloo")
     monkeypatch.setattr(async_worker.get_eplb_group(), "cpu_group", rebuilt)
     all_reduce = MagicMock(wraps=dist.all_reduce)
@@ -910,12 +1044,10 @@ def test_reset_keeps_a_failed_policy_process_failing(async_eplb):
         reset_eplb_async_state(state)
 
 
-def test_failed_apply_fails_the_probe_and_every_retry(async_eplb, monkeypatch):
-    """The `/health_generate` probe runs a dummy batch, whose EPLB step can apply
-    a layer. The probe in which that apply fails must fail itself. The ranks can
-    then hold different placements, and nothing restores them, so every retry
-    fails instead of serving wrong outputs. The probe's forward needs a loaded
-    model, so the dummy batch runs only its EPLB step.
+def test_fault_tolerance_retry_fails_after_a_failed_apply(async_eplb):
+    """A layer that failed to apply can leave the ranks with different
+    placements. Nothing restores them, so every retry fails instead of serving
+    wrong outputs.
     """
     run = async_eplb
     config = VllmConfig(
@@ -925,12 +1057,6 @@ def test_failed_apply_fails_the_probe_and_every_retry(async_eplb, monkeypatch):
     worker = Worker(config, 0, 0, "", is_driver_worker=True)
     worker.model_runner = GPUModelRunner(config, run.state.device)
     worker.model_runner.eplb_state = run.state
-    worker.model_runner.decode_query_len = 1  # Set by load_model().
-    monkeypatch.setattr(
-        worker.model_runner,
-        "_dummy_run",
-        lambda *args, **kwargs: run.state.step(is_dummy=True),
-    )
     sentinel = WorkerSentinel(worker)
     store = dist.TCPStore("127.0.0.1", 0, is_master=True)
     request = FaultToleranceRequest(
@@ -946,16 +1072,38 @@ def test_failed_apply_fails_the_probe_and_every_retry(async_eplb, monkeypatch):
     sentinel.retry(request)
 
     run.fail_apply.add((0, 0))
+    with pytest.raises(RuntimeError, match=r"EP ranks \[0\] failed"):
+        start_async_rearrangement(run.state)
+        finish_async_cycle(run.state)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="restart") as exc_info:
+            sentinel.retry(request)
+        assert "injected apply failure" in str(exc_info.value.__cause__)
+
+
+def test_probe_fails_when_its_eplb_step_fails_to_apply(async_eplb, monkeypatch):
+    """The `/health_generate` probe runs a dummy batch, whose EPLB step can apply
+    a layer. The probe in which that apply fails must fail itself. Its forward
+    needs a loaded model, so the dummy batch runs only its EPLB step.
+    """
+    run = async_eplb
+    config = VllmConfig(model_config=moe_model_config(0))
+    worker = Worker(config, 0, 0, "", is_driver_worker=True)
+    worker.model_runner = GPUModelRunner(config, run.state.device)
+    worker.model_runner.eplb_state = run.state
+    worker.model_runner.decode_query_len = 1  # Set by load_model().
+    monkeypatch.setattr(
+        worker.model_runner,
+        "_dummy_run",
+        lambda *args, **kwargs: run.state.step(is_dummy=True),
+    )
+    run.fail_apply.add((0, 0))
     start_async_rearrangement(run.state)
     deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
     while (error := worker.probe_forward()) is None:
         assert run.state.async_runner.apply_error is None, "a failed apply passed"
         assert time.monotonic() < deadline, "async EPLB job hung"
     assert "failed to apply a layer" in error
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="restart") as exc_info:
-            sentinel.retry(request)
-        assert "injected apply failure" in str(exc_info.value.__cause__)
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
@@ -984,7 +1132,7 @@ def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
     start_async_rearrangement(run.state)
 
     run.state.drain_async()
-    assert not run.state.async_runner.layers_pending
+    assert not async_layers_pending(run.state)
     assert run.transfers == [(0, 0)]
     assert run.applied == []
     assert_placements_match_applied(run)
