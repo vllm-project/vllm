@@ -443,6 +443,20 @@ steps:
       depends_on:
       - image-build-amd
 
+- label: ":nvidia: (H200) [Nightly] Kimi K3 Prefix Cache"
+  key: kimi-k3-prefix-cache-h200
+  optional: true
+  timeout_in_minutes: 20
+  device: h200
+  source_file_dependencies:
+  - vllm/models/kimi_k3/
+  - vllm/v1/core/
+  - vllm/model_executor/layers/mamba/
+  - tests/models/kimi_k3/test_prefix_cache.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - pytest -v -s tests/models/kimi_k3/test_prefix_cache.py -k "plain and not dspark"
+
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
