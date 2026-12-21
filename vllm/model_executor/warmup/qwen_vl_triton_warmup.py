@@ -48,22 +48,14 @@ def _warm_vision(model: torch.nn.Module, device: torch.device) -> None:
             visual.fast_pos_embed_interpolate(grid_thw)
             cos, sin = visual.rot_pos_emb(grid_thw)
             seq_len = grid[0] * grid[1] * grid[2]
-            if hasattr(attention, "_apply_qk_rotary_emb"):
-                # Match sequence-major packed QKV layout from
-                # Qwen2_5_VisionAttention.forward: [s, 1, 3*H*D] -> [1, s, 3, H, D].
-                qkv = torch.empty(
-                    (seq_len, 1, 3, num_heads, head_size),
-                    dtype=cos.dtype,
-                    device=cos.device,
-                ).transpose(0, 1)
-                attention._apply_qk_rotary_emb(qkv, cos, sin)
-            else:
-                qk = torch.empty(
-                    (2, seq_len, num_heads, head_size),
-                    dtype=cos.dtype,
-                    device=cos.device,
-                )
-                attention.apply_rotary_emb(qk, cos, sin)
+            # Match sequence-major packed QKV layout from
+            # Qwen2_5_VisionAttention.forward: [s, 1, 3*H*D] -> [1, s, 3, H, D].
+            qkv = torch.empty(
+                (seq_len, 1, 3, num_heads, head_size),
+                dtype=cos.dtype,
+                device=cos.device,
+            ).transpose(0, 1)
+            attention._apply_qk_rotary_emb(qkv, cos, sin)
 
         logger.info(
             "Warmed position embedding and vision rotary kernels on grids=%s.",
