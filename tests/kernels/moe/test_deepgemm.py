@@ -6,6 +6,7 @@ Compare DeepGEMM path against the Triton fallback inside vLLM's fused_experts.
 
 import importlib
 import math
+import os
 from contextlib import nullcontext
 
 import pytest
@@ -97,6 +98,58 @@ def test_ep_gather_uses_64_bit_output_row_offsets():
     )
 
     torch.testing.assert_close(output, torch.ones_like(output), rtol=0, atol=0)
+
+
+def test_ep_gather_masks_out_of_range_input_index():
+    if torch.cuda.is_available():
+        device = "cuda"
+    elif os.environ.get("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    else:
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+
+    hidden_size = 128
+    num_source_rows = 4
+    start = 2
+    # Sentinel rows back the logical view on both sides, so an unchecked
+    # index reads valid memory (and the wrong row) instead of faulting.
+    backing = torch.full(
+        (num_source_rows + 4, hidden_size),
+        1000.0,
+        dtype=torch.float32,
+        device=device,
+    )
+    input_tensor = backing[start : start + num_source_rows]
+    for row in range(num_source_rows):
+        input_tensor[row].fill_(float(row + 1))
+
+    recv_topk_ids = torch.tensor(
+        [[0, 1], [0, 1], [-1, -1]], dtype=torch.int64, device=device
+    )
+    recv_topk_weight = torch.tensor(
+        [[0.5, 0.5], [0.25, 0.25], [1.0, 1.0]],
+        dtype=torch.float32,
+        device=device,
+    )
+    input_index = torch.tensor(
+        [[0, 1], [num_source_rows + 1, -1], [12345, -999]],
+        dtype=torch.int32,
+        device=device,
+    )
+    output = torch.full((3, hidden_size), -7.0, dtype=torch.float32, device=device)
+
+    ep_gather(
+        input_tensor=input_tensor,
+        recv_topk_ids=recv_topk_ids,
+        recv_topk_weight=recv_topk_weight,
+        input_index=input_index,
+        expert_map=None,
+        output_tensor=output,
+    )
+
+    expected = torch.zeros((3, hidden_size), dtype=torch.float32, device=device)
+    expected[0].fill_(0.5 * 1.0 + 0.5 * 2.0)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 def test_grouped_output_uses_64_bit_row_offsets():

@@ -422,6 +422,7 @@ def _fwd_kernel_ep_gather(
     input_tensor,
     input_tensor_stride0,
     input_tensor_stride1,
+    input_tensor_rows,
     recv_topk_ids,
     recv_topk_ids_stride0,
     recv_topk_ids_stride1,
@@ -457,21 +458,28 @@ def _fwd_kernel_ep_gather(
 
             if expert_id >= 0:
                 source_token_index = cur_token
+                source_valid = True
                 if HAS_INPUT_INDEX:
                     source_token_index = tl.load(
                         input_index + cur_token * input_index_stride0 + topk_index
                     )
-                source_token_index_i64 = tl.cast(source_token_index, tl.int64)
-                acc_weight = tl.load(
-                    recv_topk_weight + cur_token * recv_topk_weight_stride0 + topk_index
-                )
-                tmp = tl.load(
-                    input_tensor
-                    + source_token_index_i64 * input_tensor_stride0
-                    + cur_block * BLOCK_D
-                    + off_d
-                )
-                accumulator += tmp.to(tl.float32) * acc_weight
+                    source_valid = (source_token_index >= 0) & (
+                        source_token_index < input_tensor_rows
+                    )
+                if source_valid:
+                    source_token_index_i64 = tl.cast(source_token_index, tl.int64)
+                    acc_weight = tl.load(
+                        recv_topk_weight
+                        + cur_token * recv_topk_weight_stride0
+                        + topk_index
+                    )
+                    tmp = tl.load(
+                        input_tensor
+                        + source_token_index_i64 * input_tensor_stride0
+                        + cur_block * BLOCK_D
+                        + off_d
+                    )
+                    accumulator += tmp.to(tl.float32) * acc_weight
 
         tl.store(
             output_tensor
@@ -506,6 +514,7 @@ def ep_gather(
         input_tensor,
         input_tensor.stride(0),
         input_tensor.stride(1),
+        input_tensor.shape[0],
         recv_topk_ids,
         recv_topk_ids.stride(0),
         recv_topk_ids.stride(1),
