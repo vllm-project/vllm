@@ -18,8 +18,8 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16 import (  # noqa
     WNA16_SUPPORTED_BITS,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    should_ignore_layer,
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    is_equal_or_regex_match,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
@@ -28,6 +28,63 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
+
+
+def _moe_projection_names(
+    layer: torch.nn.Module, layer_name: str, rules: set[str]
+) -> list[str]:
+    """Choose the checkpoint layout before applying module-class defaults."""
+    if not any(rule.startswith(("re:", f"{layer_name}.")) for rule in rules):
+        return [layer_name]
+
+    # The loader lists multiple checkpoint names for a single expert shard.
+    # Resolve exact overrides first, then patterns, then the class default.
+    patterns = [rule for rule in rules if rule.startswith("re:")]
+    matches: dict[str, tuple[str, ...]] = {}
+
+    def priority(name: str) -> tuple[bool, bool]:
+        return name in rules, bool(matches[name])
+
+    indexed: dict[tuple[str, str], str] = {}
+    stacked: dict[tuple[str, str], str] = {}
+    for _, path, _, shard in layer.get_expert_mapping(include_fused=True):
+        suffix = path.removeprefix("experts.").removesuffix(".")
+        name = f"{layer_name}.{suffix}"
+        expert, _, _ = suffix.rpartition(".")
+        layout = indexed if expert else stacked
+        matches[name] = tuple(p for p in patterns if is_equal_or_regex_match(name, p))
+        key = (expert, shard)
+        # The mapping lists a fused alias before its split projections.
+        # Use the split name for a shard covered only by a class default.
+        current = layout.get(key)
+        if (
+            current is None
+            or not any(priority(current))
+            or priority(name) > priority(current)
+        ):
+            layout[key] = name
+
+    # Prefer indexed names on ties. Stacked weights cover every expert.
+    layout = max(
+        (indexed, stacked),
+        key=lambda group: max(map(priority, group.values()), default=()),
+    )
+    named_experts = {
+        expert for (expert, _), name in layout.items() if name in rules or matches[name]
+    }
+    # Validate one representative per set of targets and exclusions.
+    representatives: dict[str | tuple[str, ...], str] = {}
+    for (expert, _), name in layout.items():
+        if (
+            named_experts
+            and expert not in named_experts
+            and "RoutedExperts" not in rules
+        ):
+            continue
+        representatives.setdefault(name if name in rules else matches[name], name)
+    if not representatives:
+        return [layer_name]
+    return list(representatives.values())
 
 
 class CompressedTensorsMoEMethod(FusedMoEMethodBase):
@@ -40,51 +97,22 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         # RoutedExperts was made by combining multiple Linears so need to
         # make sure quantization config for Linear can target it
         quant_config._add_fused_moe_to_target_scheme_map()
-        projection_names = [
-            name
-            for name in (
-                layer.ckpt_gate_proj_name,
-                layer.ckpt_up_proj_name,
-                layer.ckpt_down_proj_name,
-            )
-            if name is not None
-        ]
-        # TODO: refactor this to use expert_mapping and check all layer numbers
-        unfused_names = [f"{layer_name}.0.{name}" for name in projection_names]
-        all_scheme_dicts = [
-            quant_config.get_scheme_dict(layer, name) for name in unfused_names
-        ]
-        if all(scheme is None for scheme in all_scheme_dicts) and not any(
-            should_ignore_layer(
-                name,
-                ignore=quant_config.ignore,
-                fused_mapping=quant_config.packed_modules_mapping,
-            )
-            for name in unfused_names
-        ):
-            # Stacked checkpoints target modules without a per-expert index.
-            gate_up = {
-                ("gate_proj", "up_proj"): "gate_up_proj",
-                ("w1", "w3"): "w13",
-            }.get((layer.ckpt_gate_proj_name, layer.ckpt_up_proj_name))
-            if gate_up is not None:
-                projection_names = [gate_up, layer.ckpt_down_proj_name]
-            all_scheme_dicts = [
-                quant_config.get_scheme_dict(layer, f"{layer_name}.{name}")
-                for name in projection_names
-            ]
+        names = _moe_projection_names(
+            layer,
+            layer_name,
+            quant_config.target_scheme_map.keys() | set(quant_config.ignore),
+        )
 
         # Include ignored/unmatched projections (None) in the uniformity check.
-        scheme_dict = all_scheme_dicts[0]
-        key = quant_config._fused_scheme_key(layer, scheme_dict)
-        if any(
-            quant_config._fused_scheme_key(layer, scheme) != key
-            for scheme in all_scheme_dicts[1:]
-        ):
-            raise ValueError(
-                "All MoE projections need to have same "
-                "quantization scheme but found multiple"
-            )
+        scheme_dict = quant_config.get_scheme_dict(layer, names[0])
+        key = quant_config._fused_scheme_key(scheme_dict)
+        for name in names[1:]:
+            scheme = quant_config.get_scheme_dict(layer, name)
+            if quant_config._fused_scheme_key(scheme) != key:
+                raise ValueError(
+                    "All MoE projections must use the same quantization scheme, "
+                    f"but {names[0]} and {name} differ."
+                )
 
         if scheme_dict is None:  # ignored layer
             return UnquantizedFusedMoEMethod(layer.moe_config)

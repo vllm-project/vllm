@@ -1140,9 +1140,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         logger.debug("Using scheme: %s for %s", scheme.__class__.__name__, layer_name)
         return scheme
 
-    def _fused_scheme_key(
-        self, layer: torch.nn.Module, scheme: dict[str, Any] | None
-    ) -> tuple | None:
+    def _fused_scheme_key(self, scheme: dict[str, Any] | None) -> tuple | None:
         """Compare what the fused layer loads, keeping the original config intact."""
         if scheme is None:
             return None
@@ -1168,19 +1166,21 @@ class CompressedTensorsConfig(QuantizationConfig):
             ):
                 args.group_size = -1
 
-            if name == "weights" and args.scale_dtype is None:
-                # Packed INT scales use the layer's parameter dtype. MXFP8
-                # requires explicit uint8 scales for scheme selection.
-                if (
-                    fmt == CompressionFormat.pack_quantized
-                    and args.type == QuantizationType.INT
-                ):
-                    args.scale_dtype = (
-                        layer.weight.dtype
-                        if isinstance(layer, torch.nn.Linear)
-                        else getattr(layer, "params_dtype", None)
-                    )
-                elif self._is_nvfp4_format(args):
+            if name != "weights":
+                return args
+
+            # The packed INT loader casts ordinary floating-point scales
+            # to the destination dtype. Encoded scales affect kernel selection.
+            if (
+                fmt == CompressionFormat.pack_quantized
+                and args.type == QuantizationType.INT
+                and args.scale_dtype is not None
+                and args.scale_dtype.is_floating_point
+                and args.scale_dtype.itemsize >= 2
+            ):
+                args.scale_dtype = None
+            elif args.scale_dtype is None:
+                if self._is_nvfp4_format(args):
                     args.scale_dtype = torch.float8_e4m3fn
                 elif self._is_mxfp4(args) or self._is_mxfp6(args):
                     args.scale_dtype = torch.uint8
@@ -1220,13 +1220,13 @@ class CompressedTensorsConfig(QuantizationConfig):
                 targets=self.target_scheme_map.keys(),
                 fused_mapping=self.packed_modules_mapping,
                 scheme_key=lambda target: self._fused_scheme_key(
-                    layer, self.target_scheme_map[target]
+                    self.target_scheme_map[target]
                 ),
             )
             if matched_target is not None:
                 scheme_dict = self.target_scheme_map[matched_target]
                 if scheme_dict.get("format") is None:
-                    scheme_dict["format"] = self.quant_format
+                    return {**scheme_dict, "format": self.quant_format}
                 return scheme_dict
 
         return None

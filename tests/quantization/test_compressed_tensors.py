@@ -866,11 +866,61 @@ def test_fused_layer_checks_resolved_shard_schemes(up_bits, observer):
             config.get_scheme_dict(layer, "mlp.gate_up_proj")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("default", ["Linear", r"re:.*\.[qkv]_proj$", r"re:.*_proj$"])
+def test_fused_layer_resolves_overrides_per_shard(default, reverse):
+    weights = {"type": "int", "num_bits": 4, "group_size": 128}
+    groups = {
+        "default": {"targets": [default], "weights": weights},
+        "override": {
+            "targets": ["attn.k_proj"],
+            "weights": {**weights, "num_bits": 8},
+        },
+    }
+    if reverse:
+        groups = dict(reversed(groups.items()))
+    config = CompressedTensorsConfig.from_config(
+        {"format": "pack-quantized", "config_groups": groups}
+    )
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    layer = torch.nn.Linear(128, 3)
+    with pytest.raises(ValueError, match=r"attn\.qkv_proj.*attn\.k_proj"):
+        config.get_scheme_dict(layer, "attn.qkv_proj")
+
+
+@pytest.mark.parametrize("direct", ["mlp.fused", r"re:.*\.fused$"])
+def test_fused_layer_direct_target_takes_precedence(direct):
+    targets = ["Linear", "re:.*", "mlp.left", "mlp.right", direct]
+    assert (
+        find_matched_target(
+            "mlp.fused",
+            torch.nn.Linear(1, 1),
+            iter(targets),
+            {"fused": ["left", "right"]},
+        )
+        == direct
+    )
+
+
+def test_fused_layer_requires_a_scheme_for_each_projection():
+    config = _make_ct_config(target="mlp.left")
+    config.packed_modules_mapping = {"fused": ["left", "right"]}
+    layer = torch.nn.Linear(1, 1)
+    with pytest.raises(ValueError, match=r"mlp\.fused"):
+        config.get_scheme_dict(layer, "mlp.fused")
+    assert config.get_scheme_dict(layer, "other.fused") is None
+
+
 @pytest.mark.parametrize("explicit", ["gate_proj", "up_proj"])
 @pytest.mark.parametrize(
     "extra",
-    [{"group_size": -1}, {"scale_dtype": "bfloat16"}, {"zp_dtype": "uint8"}],
-    ids=["channel", "scale", "symmetric-zp"],
+    [
+        {"group_size": -1},
+        {"scale_dtype": "bfloat16"},
+        {"scale_dtype": "float16"},
+        {"zp_dtype": "uint8"},
+    ],
+    ids=["channel", "scale", "fp16-scale-on-bf16", "symmetric-zp"],
 )
 def test_fused_layer_equivalent_channel_weights(extra, explicit):
     weights = {"num_bits": 4, "type": "int", "strategy": "channel"}
@@ -898,7 +948,7 @@ def test_fused_layer_equivalent_channel_weights(extra, explicit):
     [
         {"weights": {"group_size": 64}},
         {"weights": {"symmetric": False}},
-        {"weights": {"scale_dtype": "float16"}},
+        {"weights": {"scale_dtype": "uint8"}},
         {"input_activations": {"strategy": "token", "dynamic": True}},
         {"output_activations": {"strategy": "tensor"}},
         {"format": "dense"},
@@ -942,10 +992,10 @@ def test_fused_layer_mx_scale_defaults(bits):
         with pytest.raises(ValueError, match="gate_up_proj"):
             config.get_scheme_dict(layer, "gate_up_proj")
     else:
-        assert (
-            config.get_scheme_dict(layer, "gate_up_proj")
-            is config.target_scheme_map["gate_proj"]
-        )
+        scheme = config.get_scheme_dict(layer, "gate_up_proj")
+        assert scheme is not None
+        assert scheme["weights"] is config.target_scheme_map["gate_proj"]["weights"]
+        assert scheme["format"] == fmt
 
 
 def test_fused_layer_matches_only_the_final_module():
@@ -1463,11 +1513,7 @@ def test_compressed_tensors_mxfp4_weight_only_moe_keeps_bf16(vllm_runner):
 
 
 def _mxfp4_moe_layer(monkeypatch, input_activations):
-    from types import SimpleNamespace
-
-    from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
-    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.quantization import mxfp4
 
     # Exercise scheme routing and allocation without selecting a GPU kernel.
@@ -1498,6 +1544,15 @@ def _mxfp4_moe_layer(monkeypatch, input_activations):
             },
         }
     )
+    return _make_routed_experts(quant_config)
+
+
+def _make_routed_experts(quant_config):
+    from types import SimpleNamespace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
     return RoutedExperts(
         "model.layers.0.ffn.experts",
         torch.bfloat16,
@@ -1505,6 +1560,7 @@ def _mxfp4_moe_layer(monkeypatch, input_activations):
         quant_config,
         expert_map_manager=SimpleNamespace(
             local_num_experts=2,
+            num_fused_shared_experts=0,
             placement_strategy="linear",
             expert_map=None,
             expert_mask=None,
@@ -1515,6 +1571,32 @@ def _mxfp4_moe_layer(monkeypatch, input_activations):
         ckpt_down_proj_name="w2",
         ckpt_up_proj_name="w3",
     )
+
+
+@pytest.mark.parametrize(
+    "projection", ["0.w2", "1.w2", "1.w13", "w2", "w13", r"re:.*\.1\.w3$"]
+)
+def test_fused_layer_moe_override_with_class_default(projection):
+    target = (
+        projection
+        if projection.startswith("re:")
+        else f"model.layers.0.ffn.experts.{projection}"
+    )
+    weights = {"type": "int", "num_bits": 4, "group_size": 32}
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "pack-quantized",
+            "config_groups": {
+                "default": {"targets": ["Linear"], "weights": weights},
+                "override": {
+                    "targets": [target],
+                    "weights": {**weights, "num_bits": 8},
+                },
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="All MoE projections"):
+        _make_routed_experts(config)
 
 
 def test_mxfp4_moe_with_fp8_inputs_shares_native_mxfp4_method(monkeypatch):

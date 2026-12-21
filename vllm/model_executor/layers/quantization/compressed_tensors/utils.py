@@ -79,86 +79,57 @@ def find_matched_target(
     *,
     scheme_key: Callable[[str], object] | None = None,
 ) -> str | None:
-    """Helper function to look up which "target" in the compressed-tensors
-    config that a layer corresponds to.
+    """Resolve a compressed-tensors target, checking each fused shard.
 
-    Recall that a compressed-tensors configs has a concept of
-    config_groups, where each layer can be quantized with a different
-    scheme.
-
-    targets in each config_group will be a list of either layer names
-    (or regexes corresponding to layer names) or names of torch Modules.
-
-    Match the layer name first, then all components of a fused layer,
-    then the module class. If provided, `scheme_key` must return the same
-    value for every matched component of a fused layer.
-
-    Args:
-        layer_name: layer name
-        module: torch.nn.Module
-        targets: list of targets to match the layer against
-        fused_mapping: map from fused layer names to its components
-        scheme_key: resolve a target to its runtime quantization settings
-
+    A target specific to the fused layer takes precedence. For each checkpoint
+    projection, exact names take precedence over regexes and module defaults.
+    If provided, `scheme_key` describes the settings the loader uses.
     """
-    if layer_name is None:
-        layer_name = ""
+    layer_name = layer_name or ""
     if isinstance(targets, Iterator):
         targets = tuple(targets)
 
-    matched_target = (
-        _find_first_match(layer_name, targets)
-        or _match_fused_layer(layer_name, targets, fused_mapping, scheme_key)
-        or _find_first_match(module.__class__.__name__, targets, True)
+    if layer_name in targets:
+        return layer_name
+
+    shards = get_fused_shard_names(layer_name, fused_mapping)
+    # compressed-tensors breaks ties between regexes in lexical order.
+    patterns = sorted(target for target in targets if target.startswith("re:"))
+    # A broad regex can also match vLLM's synthetic fused name. Resolve it
+    # per shard so that explicit checkpoint targets still take precedence.
+    for pattern in patterns:
+        if is_equal_or_regex_match(layer_name, pattern) and not any(
+            is_equal_or_regex_match(name, pattern) for name in shards
+        ):
+            return pattern
+
+    default = next(
+        (
+            target
+            for target in targets
+            if is_equal_or_regex_match(
+                module.__class__.__name__, target, check_contains=True
+            )
+        ),
+        None,
     )
+    if not shards:
+        return default
 
-    return matched_target
+    def match_shard(name: str) -> str | None:
+        if name in targets:
+            return name
+        return next((p for p in patterns if is_equal_or_regex_match(name, p)), default)
 
-
-def _find_first_match(
-    value: str, targets: Iterable[str], check_contains: bool = False
-) -> str | None:
-    """Returns first element of target that matches value either
-    exactly or as a regex after 're:'. If check_contains is set to True,
-    additionally checks if the target string is contained within the value.
-
-    Args:
-        value: string to compare the list of targets against
-        targets: list of targets to match the layer against
-        check_contains: whether or not to do a substring match
-
-    """
-    for target in targets:
-        if is_equal_or_regex_match(value, target, check_contains=check_contains):
-            return target
-    return None
-
-
-def _match_fused_layer(
-    layer_name: str,
-    target_layers: Iterable[str],
-    fused_mapping: Mapping[str, list[str]],
-    scheme_key: Callable[[str], object] | None,
-) -> str | None:
-    """Return the first matching target if all components match and agree."""
-    unfused_paths = get_fused_shard_names(layer_name, fused_mapping)
-    if not unfused_paths:
-        return None
-
-    unfused_matches: list[str] = []
-    for unfused in unfused_paths:
-        match = _find_first_match(unfused, target_layers)
-        if match is None:
-            return None
-        unfused_matches.append(match)
-
-    first = unfused_matches[0]
-    if scheme_key is not None and len(set(unfused_matches)) > 1:
-        key = scheme_key(first)
-        if any(scheme_key(target) != key for target in unfused_matches[1:]):
+    matches = [match_shard(name) for name in shards]
+    if scheme_key is not None and len(set(matches)) > 1:
+        keys = [
+            scheme_key(target) if target is not None else None for target in matches
+        ]
+        if any(key != keys[0] for key in keys[1:]):
             raise ValueError(
                 f"Found different quantization schemes for the shards of "
-                f"{layer_name} matching {unfused_matches}. "
+                f"{layer_name} matching {matches}. "
                 "vLLM requires all shards to use the same scheme."
             )
-    return first
+    return matches[0] if all(matches) else None
