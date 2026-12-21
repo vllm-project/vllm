@@ -9,9 +9,10 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from enum import IntEnum
 from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, ClassVar, Final, NamedTuple, cast
 
@@ -22,7 +23,6 @@ import zmq
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
-
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -441,6 +441,18 @@ def plan_transfer_descriptors(
     return (*_concat_descriptors(chunks), err_reqs, err_msg)
 
 
+class _PullIdHeader(msgspec.Struct):
+    """Minimal header used to echo `pull_id` even when full decode fails."""
+
+    pull_id: int = 0
+
+
+class _PullAction(IntEnum):
+    CONTINUE = 0
+    RETRY_LAYOUT = 1
+    DONE = 2
+
+
 def _drain(items: set[ReqId]) -> set[ReqId]:
     """Empty a set that other threads may be adding to."""
     drained: set[ReqId] = set()
@@ -650,6 +662,7 @@ class DecodeBatch:
     pending: dict[str, str]
     layout_id: int
     layout: PeerLayout
+    pull_id: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -740,7 +753,8 @@ class MooncakeLayerwiseRequestHandler:
         if layout is None:
             if not meta.regions:
                 response = MooncakeXferResponse(
-                    status=MooncakeXferResponseStatus.LAYOUT_MISS
+                    status=MooncakeXferResponseStatus.LAYOUT_MISS,
+                    pull_id=meta.pull_id,
                 )
                 await sock.send_multipart(
                     (identity, self._worker._encoder.encode(response))
@@ -777,12 +791,17 @@ class MooncakeLayerwiseRequestHandler:
                 raise ValueError("Duplicate D-ready for this transfer and worker")
             pending[transfer_id] = req_id
         if not pending:
-            response = MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                pull_id=meta.pull_id,
+            )
             await sock.send_multipart(
                 (identity, self._worker._encoder.encode(response))
             )
             return
-        batch = DecodeBatch(identity, sock, pending, meta.layout_id, layout)
+        batch = DecodeBatch(
+            identity, sock, pending, meta.layout_id, layout, pull_id=meta.pull_id
+        )
         for transfer_id, req_id in list(pending.items()):
             blocks = meta.req_blocks[req_id][1]
             required_layers = tuple(
@@ -819,6 +838,7 @@ class MooncakeLayerwiseRequestHandler:
                 err_reqs=[req_id] if error is not None else None,
                 err_msg=error,
                 layout_id=batch.layout_id,
+                pull_id=batch.pull_id,
             )
             await batch.sock.send_multipart(
                 (batch.identity, self._worker._encoder.encode(response))
@@ -1028,7 +1048,6 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """KV loads complete at request granularity."""
-        pass
 
     def save_kv_layer(
         self,
@@ -1787,6 +1806,11 @@ class MooncakeConnectorWorker:
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
         self._acked_layout_peers: set[str] = set()
+        # Decode side: worker addresses that echoed a nonzero pull_id and can
+        # share one persistent multiplexed DEALER channel per peer.
+        self._mux_peers: set[str] = set()
+        self._peer_channels: dict[str, _PeerChannel] = {}
+        self._pull_id_counter = 0
 
         assert (parallel_config := vllm_config.parallel_config)
         dp_rank = parallel_config.data_parallel_index
@@ -1910,6 +1934,7 @@ class MooncakeConnectorWorker:
         self.async_zmq_ctx = _make_async_zmq_ctx()
         self._encoder = msgspec.msgpack.Encoder()
         self._xfer_meta_decoder = msgspec.msgpack.Decoder(MooncakeXferMetadata)
+        self._pull_id_decoder = msgspec.msgpack.Decoder(_PullIdHeader)
         self._xfer_resp_decoder = msgspec.msgpack.Decoder(MooncakeXferResponse)
         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
         if self._layerwise:
@@ -1929,6 +1954,7 @@ class MooncakeConnectorWorker:
         shared_engine = getattr(self, "_shared_engine", None)
         if shared_engine is not None:
             clear_shared_transfer_engine(shared_engine)
+        self._close_peer_channels()
         loops_stopped = True
         if not self.is_kv_consumer:
             loops_stopped = (
@@ -1952,6 +1978,27 @@ class MooncakeConnectorWorker:
             self.async_zmq_ctx.destroy(linger=0)
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
+
+    def _close_peer_channels(self) -> None:
+        channels = list(getattr(self, "_peer_channels", {}).values())
+        if not channels:
+            return
+        if not self.is_kv_producer and self.receiver_loop.is_running():
+            done = threading.Event()
+
+            def _close_on_loop():
+                try:
+                    for ch in list(self._peer_channels.values()):
+                        ch.close()
+                    self._peer_channels.clear()
+                finally:
+                    done.set()
+
+            self.receiver_loop.call_soon_threadsafe(_close_on_loop)
+            done.wait(timeout=5.0)
+        for ch in list(self._peer_channels.values()):
+            ch.close()
+        self._peer_channels.clear()
 
     def _shutdown_executors(self) -> None:
         """Stop the worker pools once the loops that feed them are gone."""
@@ -1999,6 +2046,7 @@ class MooncakeConnectorWorker:
         if getattr(self, "_shutdown", False):
             return
         self._shutdown = True
+        self._close_peer_channels()
         shared_engine = getattr(self, "_shared_engine", None)
         if shared_engine is not None:
             clear_shared_transfer_engine(shared_engine)
@@ -2160,21 +2208,29 @@ class MooncakeConnectorWorker:
         heartbeat = self._decode_heartbeat(metadata_bytes)
         if heartbeat is None:
             return False
-        response = self._renew_kv_leases(heartbeat.lease_transfer_ids)
+        response = self._renew_kv_leases(
+            heartbeat.lease_transfer_ids, pull_id=heartbeat.pull_id
+        )
         await sock.send_multipart((identity, self._encoder.encode(response)))
         return True
 
-    def _renew_kv_leases(self, transfer_ids: list[TransferId]) -> MooncakeXferResponse:
+    def _renew_kv_leases(
+        self, transfer_ids: list[TransferId], *, pull_id: int = 0
+    ) -> MooncakeXferResponse:
         if self._kv_lease_duration is None:
             return MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.ERROR,
                 err_msg="kv_lease_duration is not set on this prefill instance.",
+                pull_id=pull_id,
             )
         if self._layerwise:
             deadline = time.monotonic() + self._kv_lease_duration * 2 / 3
             for transfer_id in transfer_ids:
                 self._lease_renewals.put((transfer_id, deadline))
-            return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+            return MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                pull_id=pull_id,
+            )
         new_expire_time = time.perf_counter() + self._kv_lease_duration * 2 / 3
         for transfer_id in transfer_ids:
             # Skip transfers not prefilled yet or already freed; a renewal
@@ -2182,7 +2238,10 @@ class MooncakeConnectorWorker:
             send_meta = self.reqs_need_send.get(transfer_id)
             if send_meta is not None:
                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
-        return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+        return MooncakeXferResponse(
+            status=MooncakeXferResponseStatus.FINISH,
+            pull_id=pull_id,
+        )
 
     async def _handle_sender_request(
         self,
@@ -2195,9 +2254,14 @@ class MooncakeConnectorWorker:
         except (asyncio.CancelledError, zmq.ContextTerminated):
             return
         except Exception as e:
+            pull_id = 0
+            with contextlib.suppress(Exception):
+                pull_id = self._pull_id_decoder.decode(metadata_bytes).pull_id
             logger.error("Error processing Mooncake xfer request: %s", e)
             error_response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR, err_msg=str(e)
+                status=MooncakeXferResponseStatus.ERROR,
+                err_msg=str(e),
+                pull_id=pull_id,
             )
             try:
                 await sock.send_multipart(
@@ -2219,6 +2283,7 @@ class MooncakeConnectorWorker:
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
+        pull_id = meta.pull_id
         if meta.protocol_version != int(self._layerwise):
             raise ValueError("Mooncake peers must use the same transfer_mode")
         if self._layerwise:
@@ -2243,6 +2308,7 @@ class MooncakeConnectorWorker:
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.ERROR,
                 err_msg=msg,
+                pull_id=pull_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
@@ -2255,6 +2321,7 @@ class MooncakeConnectorWorker:
                         f"Mooncake KV layout {meta.layout_id:#x} from "
                         f"{meta.remote_hostname}:{meta.remote_port} is not cached."
                     ),
+                    pull_id=pull_id,
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
@@ -2266,6 +2333,7 @@ class MooncakeConnectorWorker:
                 response = MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.ERROR,
                     err_msg=str(exc),
+                    pull_id=pull_id,
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
@@ -2297,6 +2365,7 @@ class MooncakeConnectorWorker:
                 err_reqs=expired_reqs,
                 err_msg="KV expired on P side before the pull.",
                 layout_id=meta.layout_id,
+                pull_id=pull_id,
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
@@ -2329,6 +2398,7 @@ class MooncakeConnectorWorker:
                         err_reqs=list(pending_reqs),
                         err_msg="Timeout waiting for P side ready.",
                         layout_id=meta.layout_id,
+                        pull_id=pull_id,
                     )
                     await sock.send_multipart(
                         (identity, self._encoder.encode(response))
@@ -2503,6 +2573,7 @@ class MooncakeConnectorWorker:
                     err_reqs=err_reqs or None,
                     err_msg=err_msg,
                     layout_id=meta.layout_id,
+                    pull_id=pull_id,
                     kv_checksums={
                         d_req_id: send_meta.kv_checksums
                         for d_req_id, send_meta in ok_ready_reqs
@@ -2945,11 +3016,86 @@ class MooncakeConnectorWorker:
             return None
         return self.xfer_stats.clone_and_reset()
 
+    def _next_pull_id(self) -> int:
+        self._pull_id_counter += 1
+        return self._pull_id_counter
+
+    def _evict_lost_peer(self, worker_addr: str) -> None:
+        # Look P up again: it may have restarted elsewhere or on a different
+        # protocol version.
+        self._mux_peers.discard(worker_addr)
+        self._acked_layout_peers.discard(worker_addr)
+        self._forget_peer_agents(worker_addr)
+
     def _forget_peer_agents(self, worker_addr: str) -> None:
         """Drop a lost peer's engine so the next request queries it again."""
         for engine_id, agents in list(self._remote_agents.items()):
             if any(worker_addr in pp_addrs.values() for pp_addrs in agents.values()):
                 del self._remote_agents[engine_id]
+
+    def _on_peer_channel_closed(self, channel: "_PeerChannel", lost: bool) -> None:
+        if self._peer_channels.get(channel.worker_addr) is not channel:
+            return
+        del self._peer_channels[channel.worker_addr]
+        if lost:
+            self._evict_lost_peer(channel.worker_addr)
+
+    def _get_or_create_peer_channel(self, worker_addr: str) -> "_PeerChannel":
+        channel = self._peer_channels.get(worker_addr)
+        if channel is not None and not channel.closed:
+            return channel
+        channel = _PeerChannel(
+            ctx=self.async_zmq_ctx,
+            worker_addr=worker_addr,
+            decoder=self._xfer_resp_decoder,
+            on_closed=self._on_peer_channel_closed,
+        )
+        self._peer_channels[worker_addr] = channel
+        return channel
+
+    def _handle_pull_response(
+        self,
+        worker_addr: str,
+        pull_metas: dict[ReqId, PullReqMeta],
+        req_ids: set[ReqId],
+        response: MooncakeXferResponse,
+        include_layout: bool,
+        pull_id: int,
+    ) -> _PullAction:
+        """Process one response frame and return the next loop action."""
+        status = response.status
+        if status == MooncakeXferResponseStatus.LAYOUT_MISS:
+            self._acked_layout_peers.discard(worker_addr)
+            if not include_layout:
+                logger.info(
+                    "Mooncake prefill %s lost the KV layout; resending it.",
+                    worker_addr,
+                )
+                return _PullAction.RETRY_LAYOUT
+        if status in (
+            MooncakeXferResponseStatus.ERROR,
+            MooncakeXferResponseStatus.LAYOUT_MISS,
+        ):
+            self._handle_failed_recv(
+                pull_metas,
+                req_ids,
+                response.err_msg or "transfer error",
+            )
+            return _PullAction.DONE
+        if pull_id and response.pull_id == pull_id:
+            self._mux_peers.add(worker_addr)
+        if self._kv_layout_id and response.layout_id == self._kv_layout_id:
+            self._acked_layout_peers.add(worker_addr)
+        self.process_pulling_result(response, pull_metas)
+        if status == MooncakeXferResponseStatus.FINISH:
+            # P may omit expired requests from its final response.
+            self._handle_failed_recv(
+                pull_metas,
+                list(pull_metas),
+                "peer finished without reporting a transfer result",
+            )
+            return _PullAction.DONE
+        return _PullAction.CONTINUE
 
     async def receive_kv_from_single_worker(
         self,
@@ -2962,11 +3108,13 @@ class MooncakeConnectorWorker:
         include_layout = (
             not self._kv_layout_id or worker_addr not in self._acked_layout_peers
         )
+        timeout_s = envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60
         # Each pass either returns or breaks out of the recv loop to resend
         # the layout after a LAYOUT_MISS.
         while True:
+            pull_id = self._next_pull_id()
             metadata = self._build_pull_metadata(
-                pull_metas, include_layout=include_layout
+                pull_metas, include_layout=include_layout, pull_id=pull_id
             )
             encoded_data = self._encoder.encode(metadata)
             logger.debug(
@@ -2979,70 +3127,81 @@ class MooncakeConnectorWorker:
                 "Sending kv transfer request for %s on path: %s", req_ids, worker_addr
             )
             try:
-                with (
-                    make_zmq_socket(
-                        self.async_zmq_ctx,
-                        worker_addr,
-                        zmq.DEALER,
-                        bind=False,
-                        linger=0,
-                        heartbeat_ivl_ms=_PULL_HEARTBEAT_IVL_MS,
-                        heartbeat_timeout_ms=_PULL_HEARTBEAT_TIMEOUT_MS,
-                    ) as sock,
-                    _lost_peer_monitor(sock) as monitor,
-                ):
-                    sock.setsockopt(
-                        zmq.RCVTIMEO,
-                        (self.worker_config.abort_request_timeout + 60) * 1000,
-                    )
-                    await sock.send(encoded_data)
-                    while True:
-                        ret_msg = await _recv_unless_lost(sock, monitor)
-                        if ret_msg is None:
-                            # Look P up again: it may have restarted elsewhere.
-                            self._forget_peer_agents(worker_addr)
-                            self._handle_failed_recv(
+                if worker_addr in self._mux_peers:
+                    channel = self._get_or_create_peer_channel(worker_addr)
+                    queue = await channel.start_pull(pull_id, encoded_data)
+                    try:
+                        while True:
+                            item = await asyncio.wait_for(
+                                queue.get(), timeout=timeout_s
+                            )
+                            if item is _CHANNEL_TERMINATED:
+                                logger.debug(
+                                    "ZMQ context terminated, exiting Mooncake "
+                                    "receiver thread."
+                                )
+                                return
+                            if item is None:
+                                self._handle_failed_recv(
+                                    pull_metas,
+                                    req_ids,
+                                    f"lost connection to prefill worker {worker_addr}",
+                                )
+                                return
+                            action = self._handle_pull_response(
+                                worker_addr,
                                 pull_metas,
                                 req_ids,
-                                f"lost connection to prefill worker {worker_addr}",
+                                item,
+                                include_layout,
+                                pull_id,
                             )
-                            return
-                        response = self._xfer_resp_decoder.decode(ret_msg)
-                        status = response.status
-                        if status == MooncakeXferResponseStatus.LAYOUT_MISS:
-                            self._acked_layout_peers.discard(worker_addr)
-                            if not include_layout:
-                                logger.info(
-                                    "Mooncake prefill %s lost the KV layout; "
-                                    "resending it.",
-                                    worker_addr,
-                                )
+                            if action is _PullAction.RETRY_LAYOUT:
                                 include_layout = True
                                 break
-                        if status in (
-                            MooncakeXferResponseStatus.ERROR,
-                            MooncakeXferResponseStatus.LAYOUT_MISS,
-                        ):
-                            self._handle_failed_recv(
+                            if action is _PullAction.DONE:
+                                return
+                    finally:
+                        channel.finish_pull(pull_id)
+                else:
+                    with (
+                        make_zmq_socket(
+                            self.async_zmq_ctx,
+                            worker_addr,
+                            zmq.DEALER,
+                            bind=False,
+                            linger=0,
+                            heartbeat_ivl_ms=_PULL_HEARTBEAT_IVL_MS,
+                            heartbeat_timeout_ms=_PULL_HEARTBEAT_TIMEOUT_MS,
+                        ) as sock,
+                        _lost_peer_monitor(sock) as monitor,
+                    ):
+                        sock.setsockopt(zmq.RCVTIMEO, timeout_s * 1000)
+                        await sock.send(encoded_data)
+                        while True:
+                            ret_msg = await _recv_unless_lost(sock, monitor)
+                            if ret_msg is None:
+                                self._evict_lost_peer(worker_addr)
+                                self._handle_failed_recv(
+                                    pull_metas,
+                                    req_ids,
+                                    f"lost connection to prefill worker {worker_addr}",
+                                )
+                                return
+                            response = self._xfer_resp_decoder.decode(ret_msg)
+                            action = self._handle_pull_response(
+                                worker_addr,
                                 pull_metas,
                                 req_ids,
-                                response.err_msg or "transfer error",
+                                response,
+                                include_layout,
+                                pull_id,
                             )
-                            return
-                        if (
-                            self._kv_layout_id
-                            and response.layout_id == self._kv_layout_id
-                        ):
-                            self._acked_layout_peers.add(worker_addr)
-                        self.process_pulling_result(response, pull_metas)
-                        if status == MooncakeXferResponseStatus.FINISH:
-                            # P may omit expired requests from its final response.
-                            self._handle_failed_recv(
-                                pull_metas,
-                                list(pull_metas),
-                                "peer finished without reporting a transfer result",
-                            )
-                            return
+                            if action is _PullAction.RETRY_LAYOUT:
+                                include_layout = True
+                                break
+                            if action is _PullAction.DONE:
+                                return
             except zmq.ContextTerminated:
                 logger.debug(
                     "ZMQ context terminated, exiting Mooncake receiver thread."
@@ -3167,7 +3326,7 @@ class MooncakeConnectorWorker:
                         await asyncio.sleep(retry_delay)
                 response.raise_for_status()
                 data: dict = response.json()
-                for _, dp_entry in data.items():
+                for dp_entry in data.values():
                     remote_engine_id = dp_entry["engine_id"]
                     self._remote_agents[remote_engine_id] = {
                         int(tp_rank): {
@@ -3273,29 +3432,43 @@ class MooncakeConnectorWorker:
                     heartbeat.remote_bootstrap_addr,
                 )
                 return
-        payload = self._encoder.encode(
-            MooncakeLeaseHeartbeat(lease_transfer_ids=heartbeat.transfer_ids)
-        )
         selected_remote_pp = self._select_remote_workers(remote_engine_id)
         await asyncio.gather(
             *(
-                self._send_heartbeat_to_worker(addr, payload)
+                self._send_heartbeat_to_worker(addr, heartbeat.transfer_ids)
                 for addr in self._remote_worker_addrs(
                     remote_engine_id, selected_remote_pp
                 )
             )
         )
 
-    async def _send_heartbeat_to_worker(self, worker_addr: str, payload: bytes):
+    async def _send_heartbeat_to_worker(
+        self, worker_addr: str, transfer_ids: list[TransferId]
+    ):
         assert self._kv_lease_duration is not None
+        timeout_s = self._kv_lease_duration / 6
+        pull_id = self._next_pull_id()
+        payload = self._encoder.encode(
+            MooncakeLeaseHeartbeat(lease_transfer_ids=transfer_ids, pull_id=pull_id)
+        )
         try:
-            with make_zmq_socket(
-                self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
-            ) as sock:
-                # Wait for the reply: linger=0 drops a message still unsent.
-                sock.setsockopt(zmq.RCVTIMEO, int(self._kv_lease_duration / 6 * 1000))
-                await sock.send(payload)
-                response = self._xfer_resp_decoder.decode(await sock.recv())
+            if worker_addr in self._mux_peers:
+                channel = self._get_or_create_peer_channel(worker_addr)
+                response = await channel.request_single(
+                    pull_id, payload, timeout=timeout_s
+                )
+                if response is None:
+                    return
+            else:
+                with make_zmq_socket(
+                    self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
+                ) as sock:
+                    # Wait for the reply: linger=0 drops a message still unsent.
+                    sock.setsockopt(zmq.RCVTIMEO, int(timeout_s * 1000))
+                    await sock.send(payload)
+                    response = self._xfer_resp_decoder.decode(await sock.recv())
+                if response.pull_id == pull_id:
+                    self._mux_peers.add(worker_addr)
         except zmq.ContextTerminated:
             return
         except Exception as e:
@@ -3592,6 +3765,7 @@ class MooncakeConnectorWorker:
         pull_metas: dict[ReqId, PullReqMeta],
         *,
         include_layout: bool,
+        pull_id: int = 0,
     ) -> MooncakeXferMetadata:
         # Filter the wire request only; all ranks retain their completion state.
         req_blocks = {
@@ -3603,6 +3777,7 @@ class MooncakeConnectorWorker:
         }
         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
         meta.remote_pp_rank = self.pp_rank
+        meta.pull_id = pull_id
         meta.remote_pcp_rank = self.pcp_rank
         meta.remote_pcp_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
@@ -4341,6 +4516,143 @@ def get_mooncake_side_channel_port(vllm_config: VllmConfig) -> int:
         + vllm_config.parallel_config.data_parallel_index
         * vllm_config.parallel_config.tensor_parallel_size
     )
+
+
+_CHANNEL_TERMINATED = object()
+
+
+class _PeerChannel:
+    """One persistent ZMQ DEALER + lost-peer monitor shared across all pulls
+    and lease heartbeats to a single producer worker.
+
+    Lives on a single asyncio event loop (the consumer's `receiver_loop` in
+    production) and serializes sends via `_send_lock` while dispatching replies
+    and peer-loss events on dedicated reader and monitor tasks.
+    """
+
+    def __init__(
+        self,
+        ctx: zmq.asyncio.Context,
+        worker_addr: str,
+        decoder: msgspec.msgpack.Decoder,
+        on_closed: Callable[["_PeerChannel", bool], None],
+    ):
+        self.worker_addr = worker_addr
+        self._decoder = decoder
+        self._on_closed = on_closed
+        self._loop = asyncio.get_running_loop()
+        self._send_lock = asyncio.Lock()
+        self._pending: dict[int, asyncio.Queue[Any]] = {}
+        self.closed = False
+        self._stack = contextlib.ExitStack()
+        try:
+            self._sock: zmq.asyncio.Socket = self._stack.enter_context(
+                make_zmq_socket(
+                    ctx,
+                    worker_addr,
+                    zmq.DEALER,
+                    bind=False,
+                    linger=0,
+                    heartbeat_ivl_ms=_PULL_HEARTBEAT_IVL_MS,
+                    heartbeat_timeout_ms=_PULL_HEARTBEAT_TIMEOUT_MS,
+                )
+            )
+            self._monitor: zmq.asyncio.Socket = self._stack.enter_context(
+                _lost_peer_monitor(self._sock)
+            )
+        except Exception:
+            self._stack.close()
+            self.closed = True
+            raise
+        self._reader_task = asyncio.create_task(self._read_loop())
+        self._monitor_task = asyncio.create_task(self._monitor_loop())
+
+    async def _monitor_loop(self) -> None:
+        try:
+            await self._monitor.recv_multipart()
+            self._fail_all(lost=True)
+        except (zmq.ContextTerminated, asyncio.CancelledError):
+            self._fail_all(lost=False)
+        except Exception as e:
+            logger.warning(
+                "Mooncake peer monitor for %s failed: %s", self.worker_addr, e
+            )
+            self._fail_all(lost=True)
+
+    async def _read_loop(self) -> None:
+        try:
+            while not self.closed:
+                ret_msg = await self._sock.recv()
+                response = self._decoder.decode(ret_msg)
+                pull_id = response.pull_id
+                if not pull_id:
+                    logger.warning(
+                        "Mooncake peer %s returned an uncorrelated response "
+                        "(pull_id=0); resetting multiplexed channel.",
+                        self.worker_addr,
+                    )
+                    self._fail_all(lost=True)
+                    return
+                queue = self._pending.get(pull_id)
+                if queue is not None:
+                    queue.put_nowait(response)
+        except (zmq.ContextTerminated, asyncio.CancelledError):
+            self._fail_all(lost=False)
+        except Exception as e:
+            logger.warning("Mooncake peer channel %s failed: %s", self.worker_addr, e)
+            self._fail_all(lost=True)
+
+    def _fail_all(self, *, lost: bool) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        for task in (self._reader_task, self._monitor_task):
+            if task is not current and not task.done():
+                task.cancel()
+        sentinel = None if lost else _CHANNEL_TERMINATED
+        for waiter_queue in self._pending.values():
+            waiter_queue.put_nowait(sentinel)
+        self._pending.clear()
+        self._stack.close()
+        self._on_closed(self, lost)
+
+    async def start_pull(self, pull_id: int, payload: bytes) -> asyncio.Queue[Any]:
+        if self.closed:
+            raise ConnectionError(f"Mooncake peer channel {self.worker_addr} is closed")
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        self._pending[pull_id] = queue
+        try:
+            async with self._send_lock:
+                if self.closed:
+                    raise ConnectionError(
+                        f"Mooncake peer channel {self.worker_addr} is closed"
+                    )
+                await self._sock.send(payload)
+        except Exception:
+            self._pending.pop(pull_id, None)
+            self._fail_all(lost=True)
+            raise
+        return queue
+
+    def finish_pull(self, pull_id: int) -> None:
+        self._pending.pop(pull_id, None)
+
+    async def request_single(
+        self, pull_id: int, payload: bytes, *, timeout: float
+    ) -> MooncakeXferResponse | None:
+        queue = await self.start_pull(pull_id, payload)
+        try:
+            item = await asyncio.wait_for(queue.get(), timeout=timeout)
+            return item if isinstance(item, MooncakeXferResponse) else None
+        finally:
+            self.finish_pull(pull_id)
+
+    def close(self) -> None:
+        self._fail_all(lost=False)
 
 
 def _make_async_zmq_ctx() -> zmq.asyncio.Context:
