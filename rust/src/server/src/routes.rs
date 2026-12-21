@@ -246,6 +246,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     }
 
     if gates.dev_mode {
+        warn!(
+            "SECURITY WARNING: Development endpoints are enabled! This should NOT be used in \
+             production!"
+        );
         // Development-only
         router = router
             .route("/reset_prefix_cache", post(cache::reset_prefix_cache))

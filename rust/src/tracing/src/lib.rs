@@ -6,6 +6,7 @@
 mod json;
 pub mod timing;
 
+use std::io::IsTerminal as _;
 use std::str::FromStr;
 use std::{env, fmt, process};
 
@@ -168,6 +169,10 @@ where
 
     match formatter {
         LogFormatter::Text => layer
+            .with_ansi(use_color(
+                |name| env::var(name).ok(),
+                std::io::stderr().is_terminal(),
+            ))
             .event_format(VllmEventFormatter::new(process_label))
             .with_filter(filter)
             .boxed(),
@@ -178,6 +183,17 @@ where
             .with_filter(filter)
             .boxed(),
     }
+}
+
+/// Whether text logs are colored, by Python's `_use_color` rules for the
+/// stream they are written to, here always stderr.
+fn use_color(var: impl Fn(&str) -> Option<String>, is_terminal: bool) -> bool {
+    let is_set = |name| var(name).is_some_and(|value| value != "0");
+    let logging_color = var("VLLM_LOGGING_COLOR");
+    if is_set("NO_COLOR") || logging_color.as_deref() == Some("0") {
+        return false;
+    }
+    logging_color.as_deref() == Some("1") || is_set("FORCE_COLOR") || is_terminal
 }
 
 /// Build the CLI log filter by merging the vLLM-style default level with
@@ -436,6 +452,33 @@ mod tests {
         let formatter = VllmEventFormatter::new("Bench");
 
         assert_eq!(formatter.prefix, format!("(Bench pid={})", process::id()));
+    }
+
+    #[test]
+    fn use_color_follows_python_rules() {
+        let use_color_with = |vars: &[(&str, &str)], is_terminal| {
+            use_color(
+                |name| {
+                    vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+                },
+                is_terminal,
+            )
+        };
+
+        assert!(use_color_with(&[], true));
+        assert!(!use_color_with(&[], false));
+        assert!(!use_color_with(&[("NO_COLOR", "1")], true));
+        assert!(use_color_with(&[("NO_COLOR", "0")], true));
+        assert!(!use_color_with(
+            &[("VLLM_LOGGING_COLOR", "0"), ("FORCE_COLOR", "1")],
+            true
+        ));
+        assert!(use_color_with(&[("VLLM_LOGGING_COLOR", "1")], false));
+        assert!(use_color_with(&[("FORCE_COLOR", "1")], false));
+        assert!(!use_color_with(
+            &[("VLLM_LOGGING_COLOR", "1"), ("NO_COLOR", "1")],
+            true
+        ));
     }
 
     #[test]
