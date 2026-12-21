@@ -10,7 +10,7 @@ import threading
 import torch
 
 from vllm.platforms import current_platform
-from vllm.utils.inflight_d2h import register_inflight_d2h
+from vllm.utils.inflight_d2h import begin_inflight_d2h
 from vllm.v1.simple_kv_offload.cuda_mem_ops import (
     CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
     CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
@@ -77,6 +77,11 @@ class DmaCopyBackend:
     ) -> None:
         params = self._store_params if is_store else self._load_params
         assert params is not None and self._queue is not None
+        pending_d2h = (
+            begin_inflight_d2h()
+            if is_store and src_blocks and current_platform.is_cuda()
+            else None
+        )
         self._queue.put(
             (
                 src_blocks,
@@ -86,6 +91,7 @@ class DmaCopyBackend:
                 event_idx,
                 events_list,
                 wait_event,
+                pending_d2h,
             )
         )
 
@@ -118,13 +124,19 @@ class DmaCopyBackend:
                 event_idx,
                 events_list,
                 wait_event,
+                pending_d2h,
             ) = item
             stream = store_stream if is_store else load_stream
-            if wait_event is not None:
-                stream.wait_event(wait_event)
-            copy_blocks(src_blocks, dst_blocks, params)
-            event = torch.Event()
-            event.record(stream)
-            if is_store:
-                register_inflight_d2h(event.query)
-            events_list.append((event_idx, event))
+            try:
+                if wait_event is not None:
+                    stream.wait_event(wait_event)
+                copy_blocks(src_blocks, dst_blocks, params)
+                event = torch.Event()
+                event.record(stream)
+                if pending_d2h is not None:
+                    pending_d2h.set_done_check(event.query)
+                events_list.append((event_idx, event))
+            except BaseException:
+                if pending_d2h is not None:
+                    pending_d2h.mark_done()
+                raise

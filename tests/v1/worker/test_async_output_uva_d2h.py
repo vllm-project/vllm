@@ -5,6 +5,7 @@
 import contextlib
 import dataclasses
 import gc
+import threading
 import time
 
 import numpy as np
@@ -13,17 +14,19 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.utils.inflight_d2h import (
-    _INFLIGHT_D2H_DONE_CHECKS,
+    begin_inflight_d2h,
     has_inflight_d2h,
     register_inflight_d2h,
 )
 from vllm.utils.platform_utils import is_uva_available
+from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.simple_kv_offload import copy_backend as copy_backend_mod
+from vllm.v1.simple_kv_offload.copy_backend import DmaCopyBackend
 from vllm.v1.worker.gpu import async_utils
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     async_copy_to_np,
-    stream,
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
@@ -36,12 +39,11 @@ pytestmark = pytest.mark.skipif(
 @contextlib.contextmanager
 def _active_d2h():
     """Simulate an in-flight bulk D2H offload for the duration of a test."""
-    done = False
-    register_inflight_d2h(lambda: done)
+    handle = begin_inflight_d2h()
     try:
         yield
     finally:
-        done = True
+        handle.mark_done()
         has_inflight_d2h()
 
 
@@ -61,7 +63,8 @@ def _make_sampler_output(
 
 def test_async_copy_to_np_idle_stays_on_standard_path():
     """Without an in-flight D2H offload, async_copy_to_np skips the UVA pool."""
-    _INFLIGHT_D2H_DONE_CHECKS.clear()
+    torch.accelerator.synchronize()
+    assert not has_inflight_d2h()
     dev_idx = torch.accelerator.current_device_index()
     pool = async_utils._UVA_D2H_POOLS.get((dev_idx, async_utils._UVA_D2H_SMALL_BUCKET))
     before_alloc = pool._allocated if pool is not None else 0
@@ -150,24 +153,123 @@ def test_async_copy_to_np_uva_falls_back_when_uva_unavailable(monkeypatch):
     assert got.tolist() == [[10, 20], [30, 40]]
 
 
+def test_inflight_d2h_concurrent_register_and_drain():
+    """Concurrent producer registration and runner draining must never raise."""
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def producer() -> None:
+        try:
+            for _ in range(2000):
+                handle = begin_inflight_d2h()
+                handle.mark_done()
+                register_inflight_d2h(lambda: True)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    t = threading.Thread(target=producer)
+    t.start()
+    try:
+        while not stop.is_set():
+            has_inflight_d2h()
+    finally:
+        t.join(timeout=10.0)
+
+    assert not errors, f"Concurrent inflight_d2h error: {errors!r}"
+    assert not has_inflight_d2h()
+
+
+def test_dma_copy_backend_marks_store_pending_before_copy(monkeypatch):
+    """DmaCopyBackend marks stores pending before `copy_blocks` and switches to
+    `event.query` once the store event is recorded."""
+    gpu = {"k": torch.ones((4, 4096), dtype=torch.int8, device="cuda")}
+    cpu = {"k": torch.zeros((4, 4096), dtype=torch.int8, device="cpu", pin_memory=True)}
+    backend = DmaCopyBackend()
+    backend.init(
+        gpu,
+        cpu,
+        gpu["k"].device,
+        torch.cuda.Stream(),
+        torch.cuda.Stream(),
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_copy_blocks = copy_backend_mod.copy_blocks
+
+    def gated_copy_blocks(src_blocks, dst_blocks, params):
+        entered.set()
+        assert release.wait(timeout=5.0), "Timed out waiting to release copy_blocks"
+        orig_copy_blocks(src_blocks, dst_blocks, params)
+
+    monkeypatch.setattr(copy_backend_mod, "copy_blocks", gated_copy_blocks)
+    events: list[tuple[int, torch.Event]] = []
+    try:
+        torch.accelerator.synchronize()
+        assert not has_inflight_d2h()
+
+        backend.launch_copy(
+            [0, 1], [0, 1], is_store=True, event_idx=0, events_list=events
+        )
+        # Already marked in-flight immediately after launch_copy(), before
+        # copy_blocks completes or records its CUDA event.
+        assert has_inflight_d2h()
+        assert entered.wait(timeout=5.0), (
+            "Background _copy_loop did not enter copy_blocks"
+        )
+        assert not events
+        assert has_inflight_d2h()
+
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while not events and time.monotonic() < deadline:
+            time.sleep(0.0005)
+        assert events, "Store completion event was not published"
+        events[0][1].synchronize()
+        assert not has_inflight_d2h()
+        assert torch.equal(cpu["k"][:2], gpu["k"][:2].cpu())
+    finally:
+        release.set()
+        backend.shutdown()
+
+
 def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
-    """Verify small control-plane D2H overtakes an in-flight bulk D2H DMA."""
+    """Verify small control-plane D2H overtakes an in-flight bulk D2H DMA
+    submitted through `CudaRuntime` D2H copy engine."""
     dev = torch.device("cuda")
     main_stream = torch.accelerator.current_stream()
-    offload_stream = torch.Stream(dev)
     copy_stream = torch.Stream(dev)
 
-    # 256 MiB bulk buffer copied twice (512 MiB D2H DMA on offload_stream).
-    bulk_bytes = 256 * 1024 * 1024
+    # 256 MiB backing buffers copied twice in a single atomic 512 MiB batch
+    # through CudaRuntime D2H copy engine (no manual register_inflight_d2h).
+    page_bytes = 256 * 1024
+    num_pages = 1024
+    bulk_bytes = num_pages * page_bytes
     gpu_bulk = torch.empty(bulk_bytes, dtype=torch.int8, device=dev)
     cpu_bulk = torch.empty(bulk_bytes, dtype=torch.int8, device="cpu", pin_memory=True)
+
+    engine = CudaRuntime().create_copy_engine(
+        device_to_cpu=True,
+        host_memory_is_pinned=True,
+        page_sizes=(page_bytes,),
+    )
+    offload_stream = engine.new_stream()
+
+    n_ops = num_pages * 2
+    batch = engine.new_batch(n_ops)
+    page_offsets = np.tile(np.arange(num_pages, dtype=np.uint64) * page_bytes, 2)
+    batch.src_ptrs[:] = np.uint64(gpu_bulk.data_ptr()) + page_offsets
+    batch.dst_ptrs[:] = np.uint64(cpu_bulk.data_ptr()) + page_offsets
+    batch.sizes[:] = page_bytes
 
     sampled = torch.arange(32, dtype=torch.int64, device=dev).reshape(32, 1)
     num_sampled = torch.ones(32, dtype=torch.int32, device=dev)
 
     # Warm up both paths so driver/pool initialization does not skew ordering.
-    with stream(offload_stream, main_stream):
-        cpu_bulk.copy_(gpu_bulk, non_blocking=True)
+    offload_stream.submit(batch, 1)
+    offload_stream.synchronize()
     with _active_d2h():
         warm = AsyncOutput(
             ModelRunnerOutput(req_ids=[f"r{i}" for i in range(32)]),
@@ -180,22 +282,10 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
         )
         warm.get_output()
     torch.accelerator.synchronize()
+    assert not has_inflight_d2h()
 
-    bulk_start = torch.Event(blocking=False)
-    bulk_end = torch.Event(blocking=False)
-
-    with stream(offload_stream, main_stream):
-        bulk_start.record(offload_stream)
-        cpu_bulk.copy_(gpu_bulk, non_blocking=True)
-        cpu_bulk.copy_(gpu_bulk, non_blocking=True)
-        bulk_end.record(offload_stream)
-    register_inflight_d2h(bulk_end.query)
-
-    # Wait until the bulk D2H work has actually reached the GPU queue.
-    deadline = time.monotonic() + 5.0
-    while not bulk_start.query():
-        assert time.monotonic() < deadline, "Timed out waiting for bulk D2H start"
-
+    # Submit the 512 MiB D2H offload through CudaRuntime -> _swap_blocks_batch_d2h.
+    offload_stream.submit(batch, n_ops)
     out = AsyncOutput(
         ModelRunnerOutput(req_ids=[f"r{i}" for i in range(32)]),
         _make_sampler_output(sampled, num_sampled),
@@ -206,7 +296,7 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
         pending_aux_output=None,
     )
     result = out.get_output()
-    overtook_bulk_d2h = not bulk_end.query()
+    overtook_bulk_d2h = not offload_stream.done()
     offload_stream.synchronize()
 
     # Once the offload completes, the in-flight tracker drains back to idle.

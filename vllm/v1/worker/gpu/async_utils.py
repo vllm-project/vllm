@@ -14,10 +14,7 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
-from vllm.utils.inflight_d2h import (
-    _INFLIGHT_D2H_DONE_CHECKS,
-    has_inflight_d2h,
-)
+from vllm.utils.inflight_d2h import has_inflight_d2h
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 from vllm.v1.outputs import (
@@ -581,11 +578,10 @@ def _try_uva_sm_copy_to_np(
 
 def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
     if (
-        _INFLIGHT_D2H_DONE_CHECKS
+        has_inflight_d2h()
         and x.is_cuda
         and current_platform.is_cuda()
         and is_uva_available()
-        and has_inflight_d2h()
     ):
         np_dtype = _TORCH_TO_NP_DTYPE.get(x.dtype)
         if np_dtype is not None:
