@@ -1064,7 +1064,9 @@ class TestTieringOffloadingManager:
         chunks = to_keys(range(3))
         self._start_request()
         assert (
-            self.manager.prepare_store(chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.manager.prepare_store(
+                chunks, [16, 32, 48], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
         self.manager.on_request_finished(_CTX)
@@ -1078,7 +1080,11 @@ class TestTieringOffloadingManager:
             self.secondary_tier1, "submit_store", submit_store_reporting_failure
         )
         self.manager.complete_store(
-            chunks, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            chunks,
+            [16, 32, 48],
+            _CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
         )
 
         assert _CTX.req_id not in self.manager._req_state
