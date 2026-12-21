@@ -24,9 +24,19 @@ _NGRAM_LAYER_FIELDS = {
     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
     "Qwen4ExpForCausalLM": "ple_layer_ids",
     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
+    "Clef2ForJointSchema": "ple_layer_ids",
+    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
 }
 # Fields of models whose tables an Engram pool can split (`peer_group_size`).
 _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}
+
+
+def is_ple_engram_model(model_config: "ModelConfig | None") -> bool:
+    """Whether the model's n-gram layers are Qwen4 PLE layers."""
+    return (
+        model_config is not None
+        and _NGRAM_LAYER_FIELDS.get(model_config.architecture) == "ple_layer_ids"
+    )
 
 
 def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
@@ -175,8 +185,8 @@ class EngramConfig:
             from vllm.platforms import current_platform
 
             if field == "ple_layer_ids":
-                if not current_platform.is_cuda():
-                    raise ValueError("Qwen4Exp disk_offload requires CUDA")
+                if not (current_platform.is_cuda() or current_platform.is_xpu()):
+                    raise ValueError("Qwen4Exp disk_offload requires CUDA or XPU")
             elif self.embedding_across_dp or self.peer_group_size:
                 # Each DeepSeek V4.1 rank reads only its own TP rows.
                 raise ValueError(
