@@ -39,10 +39,6 @@ from transformers.modeling_outputs import (
 from transformers.utils import torch_int
 
 from vllm import _custom_ops as ops
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import parallel_state
@@ -52,6 +48,7 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -627,7 +624,6 @@ class SiglipAttention(nn.Module):
             and qkv.device == rope_cos_sin.device
             and qkv.dtype in (torch.bfloat16, torch.float16, torch.float32)
         ):
-            # Rotate before the head view so FixFunctionalizationPass elides Q/K copies.
             q, k, v = self.split_qkv(qkv.squeeze(0))
             ops.rotary_embedding(rope_positions, q, k, head_dim, rope_cos_sin, True)
             rotary_pos_emb = None
@@ -682,17 +678,6 @@ class SigLIPRotaryEmbedding(nn.Module):
         return freqs
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "hidden_states": 1,
-        "cu_seqlens": 0,
-        "rotary_pos_emb": 0,
-        "rope_positions": 0,
-        "rope_cos_sin": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class SiglipEncoderLayer(nn.Module):
     def __init__(
         self,
@@ -702,7 +687,9 @@ class SiglipEncoderLayer(nn.Module):
     ):
         super().__init__()
         self.embed_dim = config.hidden_size
-        self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm1 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.self_attn = SiglipAttention(
             embed_dim=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -710,7 +697,9 @@ class SiglipEncoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )
-        self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm2 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.mlp = SiglipMLP(
             config,
             quant_config=quant_config,
@@ -739,10 +728,7 @@ class SiglipEncoderLayer(nn.Module):
             rope_cos_sin=rope_cos_sin,
         )
 
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.layer_norm2(hidden_states)
+        hidden_states, residual = self.layer_norm2(hidden_states, residual=residual)
         hidden_states = self.mlp(hidden_states)
 
         hidden_states = residual + hidden_states
