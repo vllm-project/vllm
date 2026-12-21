@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMixedPrecisionConfig,
     ModelOptMxFp8Config,
     ModelOptNvFp4Config,
+    input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
@@ -613,10 +614,11 @@ def test_modelopt_mixed_precision_resolves_declared_packed_projection():
 
 
 def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
+    prefix = "model.layers.0.linear_attn.in_proj_"
     config = _mixed_precision_config(
         {
-            "model.layers.0.linear_attn.in_proj_qkv": {"quant_algo": "FP8"},
-            "model.layers.0.linear_attn.in_proj_z": {"quant_algo": "FP8"},
+            prefix + "qkv": {"quant_algo": "FP8"},
+            prefix + "z": {"quant_algo": "FP8", "input_quant_algo": "BF16"},
             "model.layers.0.linear_attn.out_proj": {"quant_algo": "FP8"},
         }
     )
@@ -625,14 +627,8 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
         "in_proj_ba": ["in_proj_b", "in_proj_a"],
     }
 
-    assert (
-        config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_qkvz") == "FP8"
-    )
-    assert config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_ba") is None
-
-    config.allow_disaggregated_quantization = True
-    prefix = "model.layers.0.linear_attn.in_proj_"
-    config.quantized_layers[prefix + "z"]["input_quant_algo"] = "BF16"
+    assert config._resolve_quant_algo(prefix + "qkvz") == "FP8"
+    assert config._resolve_quant_algo(prefix + "ba") is None
     assert config.get_linear_format(prefix + "z") == config.get_linear_format(
         prefix + "qkv"
     )
@@ -2444,6 +2440,10 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         assert layer.weight_scale.item() == 2.0
 
 
+def test_modelopt_bf16_activation_alias():
+    assert input_quant_key("BF16") is input_quant_key("A16") is None
+
+
 @pytest.mark.parametrize(
     "backend,hint",
     [
@@ -2451,7 +2451,6 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         ("marlin", "NVFP4"),
         (None, "NVFP4"),
         (None, "fp8_per_tensor_dynamic"),
-        (None, "BF16"),
         (None, "A16"),
     ],
 )
@@ -2469,7 +2468,7 @@ def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace
     ):
         pytest.skip("Requires a Blackwell NVFP4 kernel")
 
-    default = "NVFP4" if hint in ("BF16", "A16") else "W4A16_NVFP4"
+    default = "NVFP4" if hint == "A16" else "W4A16_NVFP4"
     recipe = {"quant_algo": default, "group_size": 16, "input_quant_algo": hint}
     quant = (
         ModelOptNvFp4Config.from_config({"quant_method": "modelopt", **recipe})

@@ -22,7 +22,6 @@ from vllm.model_executor.kernels.linear import (
     init_nvfp4_linear_kernel,
     init_wfp8_a16_linear_kernel,
 )
-from vllm.model_executor.kernels.linear.base import LinearKernel
 from vllm.model_executor.kernels.linear.fp8 import (
     CutlassFp8LinearKernel,
 )
@@ -2364,6 +2363,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             v = info.get(field)
             return v.upper() if isinstance(v, str) else v
 
+        def fused_value(values: set[Any]) -> Any:
+            if len(values) == 1:
+                return values.pop()
+            if field == "input_quant_algo":
+                return None
+            raise ValueError(
+                f"Mixed {field} within fused layer {prefix}: "
+                f"{values}. All shards must use the same quantization."
+            )
+
         # 1. Direct lookup
         for candidate in self._quantized_layer_prefix_candidates(prefix):
             if candidate in self.quantized_layers:
@@ -2379,15 +2388,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     shard_prefix = f"{base_candidate}.{shard_name}"
                     if shard_prefix in self.quantized_layers:
                         values.add(value(self.quantized_layers[shard_prefix]))
-            if len(values) == 1:
-                return values.pop()
-            if len(values) > 1:
-                if field == "input_quant_algo":
-                    return None
-                raise ValueError(
-                    f"Mixed {field} within fused layer {prefix}: "
-                    f"{values}. All shards must use the same quantization."
-                )
+            if values:
+                return fused_value(values)
 
         # 3. Prefix-based lookup (for RoutedExperts / parent modules)
         for candidate in self._quantized_layer_prefix_candidates(prefix):
@@ -2419,15 +2421,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                     shard_prefix = f"{parent_dot}{shard_name}"
                     if shard_prefix in self.quantized_layers:
                         shard_values.add(value(self.quantized_layers[shard_prefix]))
-                if len(shard_values) == 1:
-                    return shard_values.pop()
-                if len(shard_values) > 1:
-                    if field == "input_quant_algo":
-                        return None
-                    raise ValueError(
-                        f"Mixed {field} within fused layer {prefix}: "
-                        f"{shard_values}. All shards must use the same quantization."
-                    )
+                if shard_values:
+                    return fused_value(shard_values)
 
         return None
 
@@ -3393,7 +3388,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.ctx = ctx
         self.fmt = format_scheme or FormatScheme()
         self.wkey = SCHEME_FOR[spec.weight]
-        self.akeys = [] if spec.activation is None else [SCHEME_FOR[spec.activation]]
+        self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
         # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
         # real serving model_config is always set; fall back defensively when
         # there is no config context (bare unit-test dispatch).
@@ -3474,7 +3469,7 @@ class ModelOptLinearMethod(LinearMethodBase):
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
         alternate = None
-        if self.input_algo is not None and isinstance(self.kernel, LinearKernel):
+        if self.input_algo is not None:
             prefill = input_quant_key(self.input_algo)
             alternate = self.kernel.with_prefill_activation(
                 prefill, self.spec.activation, params_dtype, self.ctx.group_size
@@ -3482,7 +3477,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         if alternate is not None:
             self.kernel = alternate
             if prefill is not None:
-                self.akeys.append(SCHEME_FOR[prefill])
+                self.akey = SCHEME_FOR[prefill]
             if self.fmt is _DROP_INPUT_SCALE:
                 self.fmt = FormatScheme()
             layer.requires_unquantized_input = True
@@ -3493,8 +3488,8 @@ class ModelOptLinearMethod(LinearMethodBase):
             _log_activation_choice(
                 type(self.kernel).__name__, self.input_algo, alternate is not None
             )
-        for scheme in self.akeys:
-            scheme.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
+        if self.akey:
+            self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
@@ -3531,8 +3526,8 @@ class ModelOptLinearMethod(LinearMethodBase):
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)
-        for scheme in self.akeys:
-            scheme.process(layer, ACT)
+        if self.akey:
+            self.akey.process(layer, ACT)
         maybe_fuse_global_scales(layer)
         self.fmt.post_process(layer)
         layer.is_w4a16_nvfp4 = (
