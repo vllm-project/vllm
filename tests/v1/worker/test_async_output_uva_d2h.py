@@ -348,7 +348,26 @@ def test_async_output_uva_multi_step_stress():
 def test_async_copy_to_np_uva_pool_cap_waits_on_stream_without_host_sync(monkeypatch):
     """At pool cap, reusing an unretired freed slot orders via stream
     `wait_event` instead of blocking the host with `ready_event.synchronize()`."""
+
+    class _PendingEvent(torch.Event):
+        def __new__(cls):
+            return super().__new__(cls, blocking=False)
+
+        def __init__(self) -> None:
+            self.force_pending = False
+            self.query_calls = 0
+
+        def query(self) -> bool:
+            self.query_calls += 1
+            if self.force_pending:
+                return False
+            return super().query()
+
+        def synchronize(self) -> None:
+            raise AssertionError("ready_event.synchronize() must not be called")
+
     dev = torch.device("cuda")
+    dev_idx = torch.accelerator.current_device_index()
     main_stream = torch.accelerator.current_stream()
     slow_stream = torch.Stream(dev)
     fast_stream = torch.Stream(dev)
@@ -363,37 +382,62 @@ def test_async_copy_to_np_uva_pool_cap_waits_on_stream_without_host_sync(monkeyp
     t0 = torch.full((8,), 10, dtype=torch.int64, device=dev)
     t1 = torch.full((8,), 111, dtype=torch.int64, device=dev)
     t2 = torch.full((8,), 222, dtype=torch.int64, device=dev)
-    # Warm up matmul so launch latency does not mask stream overlap.
-    _ = mat @ mat
     torch.accelerator.synchronize()
 
     with _active_d2h():
         # Slot 0 stays leased for the duration of the test.
         arr0 = async_copy_to_np(t0)
 
-        # Slot 1 is queued behind heavy GPU work on `slow_stream`, then released
-        # immediately while its write has not retired yet.
-        slow_done = torch.Event(blocking=False)
+        # Slot 1 is written on `slow_stream`, then released immediately.
+        pending_event = _PendingEvent()
         with stream(slow_stream, main_stream):
             y = mat
-            for _ in range(16):
+            for _ in range(4):
                 y = y @ mat
             arr1 = async_copy_to_np(t1)
-            slow_done.record(slow_stream)
+            pending_event.record(slow_stream)
         arr1_addr = arr1.ctypes.data
         del arr1
 
-        # Pool is now at cap (2) with slot 0 leased and slot 1 pending.
-        # Acquiring on `fast_stream` must not synchronize on the host, yet must
-        # order slot 1 write of `t2` after `slow_stream` write of `t1`.
-        with stream(fast_stream, main_stream):
+        # Deterministically force slot 1 to appear unretired regardless of host
+        # scheduling, and spy on `wait_event` on the current stream.
+        pool = async_utils._get_uva_d2h_pool(dev_idx, t1.nbytes)
+        assert len(pool._free) == 1
+        slot1 = pool._free[0]
+        assert slot1.data_ptr == arr1_addr
+        pending_event.force_pending = True
+        slot1.ready_event = pending_event
+
+        waited_events: list[tuple[torch.Stream, torch.Event]] = []
+        orig_current_stream = torch.accelerator.current_stream
+
+        class _StreamSpy:
+            def __init__(self, inner: torch.Stream) -> None:
+                self._inner = inner
+
+            def wait_event(self, event: torch.Event) -> None:
+                waited_events.append((self._inner, event))
+                self._inner.wait_event(event)
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        # Pool is now at cap (2) with slot 0 leased and slot 1 forced pending.
+        # Acquiring on `fast_stream` must not call `synchronize()`, must call
+        # `fast_stream.wait_event(slot1.ready_event)`, and must reuse slot 1.
+        with stream(fast_stream, main_stream), monkeypatch.context() as mp:
+            mp.setattr(
+                torch.accelerator,
+                "current_stream",
+                lambda device=None: _StreamSpy(orig_current_stream(device)),
+            )
             arr2 = async_copy_to_np(t2)
-        did_not_block_host = not slow_done.query()
 
         torch.accelerator.synchronize()
-        assert did_not_block_host, (
-            "Pool-cap slot reuse synchronized on the host instead of waiting on stream"
-        )
+        assert pending_event.query_calls >= 1
+        assert len(waited_events) == 1
+        assert waited_events[0][0] == fast_stream
+        assert waited_events[0][1] is pending_event
         assert arr2.ctypes.data == arr1_addr, (
             "Expected pool-cap reuse of slot 1 rather than DMA fallback"
         )
@@ -453,4 +497,66 @@ def test_dma_copy_backend_releases_queued_store_handles_on_error(monkeypatch):
         assert not has_inflight_d2h()
     finally:
         release_load.set()
+        backend.shutdown()
+
+
+def test_dma_copy_backend_releases_queued_store_handles_on_set_device_error(
+    monkeypatch,
+):
+    """If `set_device()` fails on the worker thread after a store is queued,
+    `_copy_loop` closes the queue and drains the pending handle on exit."""
+    gpu = {"k": torch.ones((4, 4096), dtype=torch.int8, device="cuda")}
+    cpu = {"k": torch.zeros((4, 4096), dtype=torch.int8, device="cpu", pin_memory=True)}
+    backend = DmaCopyBackend()
+
+    main_tid = threading.get_ident()
+    entered_set_device = threading.Event()
+    release_set_device = threading.Event()
+    orig_set_device = copy_backend_mod.current_platform.set_device
+
+    def failing_set_device(device):
+        if threading.get_ident() == main_tid:
+            return orig_set_device(device)
+        entered_set_device.set()
+        assert release_set_device.wait(timeout=5.0)
+        raise RuntimeError("simulated set_device failure")
+
+    thread_errors: list[BaseException | None] = []
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: thread_errors.append(args.exc_value)
+    )
+    monkeypatch.setattr(
+        copy_backend_mod.current_platform, "set_device", failing_set_device
+    )
+
+    events: list[tuple[int, torch.Event]] = []
+    try:
+        torch.accelerator.synchronize()
+        assert not has_inflight_d2h()
+
+        backend.init(
+            gpu,
+            cpu,
+            gpu["k"].device,
+            torch.cuda.Stream(),
+            torch.cuda.Stream(),
+        )
+        assert entered_set_device.wait(timeout=5.0)
+
+        # Queue a store while worker thread is blocked in set_device().
+        backend.launch_copy([0], [0], is_store=True, event_idx=0, events_list=events)
+        assert has_inflight_d2h()
+
+        release_set_device.set()
+        assert backend._thread is not None
+        backend._thread.join(timeout=5.0)
+        assert not backend._thread.is_alive()
+        assert len(thread_errors) == 1 and isinstance(thread_errors[0], RuntimeError)
+        assert not has_inflight_d2h()
+
+        # Queue is now closed; subsequent stores must not leave a stuck handle.
+        backend.launch_copy([1], [1], is_store=True, event_idx=1, events_list=events)
+        assert not has_inflight_d2h()
+    finally:
+        release_set_device.set()
         backend.shutdown()

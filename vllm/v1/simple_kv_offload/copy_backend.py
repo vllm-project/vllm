@@ -138,8 +138,8 @@ class DmaCopyBackend:
         load_stream: torch.cuda.Stream,
         store_stream: torch.cuda.Stream,
     ) -> None:
-        current_platform.set_device(device)
         try:
+            current_platform.set_device(device)
             while True:
                 item = q.get()
                 if item is None:
