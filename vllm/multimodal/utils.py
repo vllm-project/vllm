@@ -143,13 +143,16 @@ def get_mm_features_in_window(
     """Return (lo, hi) indices for features overlapping [start, end).
 
     Assumes mm_features are sorted by offset and non-overlapping, so
-    offset + length is also sorted.
+    offset + length is also sorted. Returns an empty slice (lo == hi)
+    when start >= end.
     """
     lo = bisect.bisect_left(
         mm_features,
         start + 1,
         key=lambda f: f.mm_position.offset + f.mm_position.length,
     )
+    if start >= end:
+        return lo, lo
     hi = bisect.bisect_left(
         mm_features,
         end,

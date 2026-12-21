@@ -6,6 +6,7 @@ from PIL import Image
 
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
+    MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalFlatField,
     MultiModalKwargsItem,
@@ -15,6 +16,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.utils import (
     argsort_mm_positions,
     encode_image_url,
+    get_mm_features_in_window,
     group_and_batch_mm_items,
 )
 
@@ -309,3 +311,38 @@ def test_group_and_batch_mm_items_split_by_shared_data():
 
     res = group_and_batch_mm_items([item1, item2, item3, item4, item5])
     assert [num_items for num_items, _ in res] == [2, 1, 1, 1]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("start", "end", "expected"),
+    [
+        # Normal windows
+        (0, 5, (0, 0)),
+        (5, 15, (0, 1)),
+        (10, 25, (0, 2)),
+        (30, 40, (2, 2)),
+        # Empty windows [start, end) with start == end
+        (0, 0, (0, 0)),
+        (10, 10, (0, 0)),  # strictly inside [5, 15)
+        (15, 15, (1, 1)),  # right boundary of [5, 15)
+        (17, 17, (1, 1)),  # gap between [5, 15) and [20, 30)
+        (25, 25, (1, 1)),  # strictly inside [20, 30)
+        (30, 30, (2, 2)),
+        # Inverted windows (start > end)
+        (12, 8, (0, 0)),
+        (28, 22, (1, 1)),
+    ],
+)
+def test_get_mm_features_in_window(start: int, end: int, expected: tuple[int, int]):
+    features = [
+        MultiModalFeatureSpec(
+            data=MultiModalKwargsItem({}),
+            modality="image",
+            identifier=f"img-{i}",
+            mm_position=PlaceholderRange(offset=offset, length=10),
+        )
+        for i, offset in enumerate((5, 20))
+    ]
+    assert get_mm_features_in_window(features, start, end) == expected
+    assert get_mm_features_in_window([], start, end) == (0, 0)
