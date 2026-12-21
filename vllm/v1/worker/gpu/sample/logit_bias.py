@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -22,9 +23,21 @@ MAX_NUM_LOGIT_BIAS_TOKENS = 1024
 MAX_NUM_STOP_TOKEN_IDS = 128
 
 
+def _validate_token_ids(
+    token_ids: Iterable[int], vocab_size: int, field_name: str
+) -> None:
+    for token_id in token_ids:
+        if not 0 <= token_id < vocab_size:
+            raise ValueError(
+                f"{field_name} contains token id {token_id} outside "
+                f"[0, {vocab_size})."
+            )
+
+
 class LogitBiasState(LogitsProcessor):
     def __init__(self, vllm_config: "VllmConfig", req_states: LogitsProcRequestState):
         self.prompt_len_np = req_states.prompt_len.np
+        self.vocab_size = req_states.vocab_size
         max_num_reqs = req_states.max_num_reqs
         device = req_states.device
 
@@ -68,6 +81,9 @@ class LogitBiasState(LogitsProcessor):
                     f"Too many allowed token IDs: {num_allowed_token_ids}. "
                     f"The max size is {MAX_NUM_ALLOWED_TOKEN_IDS}."
                 )
+            _validate_token_ids(
+                allowed_token_ids, self.vocab_size, "allowed_token_ids"
+            )
             self.num_allowed_token_ids.np[req_idx] = num_allowed_token_ids
             self.allowed_token_ids.stage_write(req_idx, 0, allowed_token_ids)
             use_logit_bias = True
@@ -83,6 +99,7 @@ class LogitBiasState(LogitsProcessor):
                     f"Too many logit bias tokens: {num_logit_bias}. "
                     f"The max size is {MAX_NUM_LOGIT_BIAS_TOKENS}."
                 )
+            _validate_token_ids(logit_bias, self.vocab_size, "logit_bias")
             self.num_logit_bias.np[req_idx] = num_logit_bias
             self.logit_bias_token_ids.stage_write(req_idx, 0, logit_bias.keys())
             self.logit_bias.stage_write(req_idx, 0, logit_bias.values())
@@ -102,6 +119,7 @@ class LogitBiasState(LogitsProcessor):
                     f"Too many stop tokens: {num_stop_token_ids}. "
                     f"The max size is {MAX_NUM_STOP_TOKEN_IDS}."
                 )
+            _validate_token_ids(stop_token_ids, self.vocab_size, "stop_token_ids")
             self.num_stop_token_ids.np[req_idx] = num_stop_token_ids
             self.stop_token_ids.stage_write(req_idx, 0, stop_token_ids)
             self.restore_when_all_masked.np[req_idx] = int(
@@ -198,6 +216,7 @@ def _bias_kernel(
             allowed_token_ids_ptr + req_state_idx * allowed_token_ids_stride + block,
             mask=mask,
         )
+        mask = mask & (allowed_token_ids >= 0) & (allowed_token_ids < vocab_size)
         logits = tl.load(
             logits_ptr + token_idx * logits_stride + allowed_token_ids, mask=mask
         )
@@ -230,6 +249,7 @@ def _bias_kernel(
             bias_token_ids_ptr + req_state_idx * bias_token_ids_stride + block,
             mask=mask,
         )
+        mask = mask & (token_ids >= 0) & (token_ids < vocab_size)
         bias = tl.load(bias_ptr + req_state_idx * bias_stride + block, mask=mask)
         logits = tl.load(logits_ptr + token_idx * logits_stride + token_ids, mask=mask)
         logits += bias
@@ -245,6 +265,7 @@ def _bias_kernel(
             stop_token_ids_ptr + req_state_idx * stop_token_ids_stride + block,
             mask=mask,
         )
+        mask = mask & (stop_token_ids >= 0) & (stop_token_ids < vocab_size)
         if CHECK_ALL_MASKED_ROWS:
             should_restore_stop_logits = tl.load(
                 restore_when_all_masked_ptr + req_state_idx
