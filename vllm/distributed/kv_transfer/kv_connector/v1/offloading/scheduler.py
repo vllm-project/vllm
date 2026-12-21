@@ -1189,9 +1189,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
         if plan is not None:
-            if plan.inputs == inputs and self._recommit_pending_plan(req_status, plan):
+            if plan.inputs != inputs:
+                # The local prefix grew, a cap moved, or the request changed.
+                self._release_plan(req_status)
+            elif self._recommit_pending_plan(req_status, plan):
                 return None
-            self._release_plan(req_status)
         num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
         if num_hit_tokens:
             num_hit_tokens = self._commit_load(
@@ -1211,6 +1213,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return True
         committed = self.manager.commit_hits(plan.keys, req_status.make_req_context())
         if committed is None:
+            req_status.committed_plan = None
             req_status.load_sources = {}
             return False
         req_status.load_sources = dict(committed.sources)
