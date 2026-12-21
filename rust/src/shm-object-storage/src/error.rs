@@ -9,10 +9,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Public error type for the shm object storage.
 #[derive(Debug, Error, Macro)]
 pub enum Error {
-    #[cfg(feature = "openssl-auth")]
     #[error("OpenSSL shm authentication error")]
     Authentication(#[from] openssl::error::ErrorStack),
-    #[cfg(feature = "openssl-auth")]
     #[error("unexpected HMAC-SHA256 length")]
     InvalidSignatureLength,
     #[error("failed to create shm object storage {name:?}: {message}")]
