@@ -31,7 +31,7 @@ from vllm import envs
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import inplace_gatherv
 from vllm.triton_utils import tl, triton
@@ -51,6 +51,11 @@ SAMPLES, PAGES = 3, 2
 INDEXER_FORMATS = {
     "nvfp4": (torch.uint8, 64, 8),
     "bf16": (torch.bfloat16, 256, 0),
+}
+KV_CACHE_TO_INDEXER_DTYPE: dict[str, Literal["nvfp4", "bf16"]] = {
+    "auto": "bf16",
+    "bfloat16": "bf16",
+    "nvfp4": "nvfp4",
 }
 # Rows per stock top_k_per_row_prefill call. The stock kernel sorts its first
 # 12288 rows with insertion sort and the rest with radix sort (sampler.cu,
@@ -141,33 +146,53 @@ class SdsaConfig:
         return phase == "prefill" if rule == "auto" else rule
 
 
-def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
+def get_indexer_cache_dtype(
+    dtype: Literal["auto", "nvfp4", "bf16"], kv_cache_dtype: str
+) -> Literal["nvfp4", "bf16"]:
+    if dtype != "auto":
+        return dtype
+    # Remove once the indexer has FP8 keys (vllm-project/vllm#74891).
+    if kv_cache_dtype.startswith("fp8"):
+        raise ValueError(
+            "SDSA's indexer has no FP8 keys yet: set sdsa_indexer_dtype "
+            '(or sdsa_mtp_indexer_dtype) to "nvfp4" or "bf16"'
+        )
+    if kv_cache_dtype not in KV_CACHE_TO_INDEXER_DTYPE:
+        raise ValueError(f"SDSA does not support KV cache dtype {kv_cache_dtype!r}")
+    return KV_CACHE_TO_INDEXER_DTYPE[kv_cache_dtype]
+
+
+def get_mtp_indexer_cache_dtype(text_config: Any) -> Literal["auto", "nvfp4", "bf16"]:
+    return getattr(
+        text_config,
+        "sdsa_mtp_indexer_dtype",
+        getattr(text_config, "sdsa_indexer_dtype", "auto"),
+    )
+
+
+def get_sdsa_config(
+    text_config: Any, kv_cache_dtype: str, k_proj: LinearBase
+) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
     "auto" when the checkpoint's config does not have it.
     `--hf-overrides` sets any of them, for example
     `--hf-overrides '{"text_config": {"sdsa_prefill_core": "token"}}'`.
-    `sdsa_indexer_dtype` "auto" gives NVFP4 if the checkpoint quantizes the
-    indexer's key projection `k_proj`, and BF16 if not. The config is frozen."""
+    `sdsa_indexer_dtype` "auto" follows the layer's KV cache dtype, and
+    `sdsa_mtp_indexer_dtype` sets the MTP head's alone.
+    The config is frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
             f"got {text_config.index_topk}"
         )
-    indexer_dtype: Literal["auto", "nvfp4", "bf16"] = getattr(
-        text_config, "sdsa_indexer_dtype", "auto"
+    indexer_dtype = get_indexer_cache_dtype(
+        getattr(text_config, "sdsa_indexer_dtype", "auto"), kv_cache_dtype
     )
-    source = "config"
-    if indexer_dtype == "auto" and isinstance(
-        k_proj.quant_method, UnquantizedLinearMethod
-    ):
-        if k_proj.params_dtype != torch.bfloat16:
-            raise ValueError(
-                f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
-            )
-        indexer_dtype, source = "bf16", "model dtype"
-    elif indexer_dtype == "auto":
-        indexer_dtype, source = "nvfp4", "quantized k_proj"
+    if indexer_dtype == "bf16" and k_proj.params_dtype != torch.bfloat16:
+        raise ValueError(
+            f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
+        )
     sdsa_config = SdsaConfig(
         top_k=text_config.index_topk,
         indexer_dtype=indexer_dtype,
@@ -181,12 +206,7 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
             SdsaConfig.mtp_include_draft_tokens,
         ),
     )
-    logger.info_once(
-        "SDSA: %s; k cache + indexer dot product dtype from %s",
-        sdsa_config,
-        source,
-        scope="global",
-    )
+    logger.info_once("SDSA: %s", sdsa_config, scope="global")
     return sdsa_config
 
 
