@@ -22,17 +22,18 @@
 # limitations under the License.
 """Inference-only Qwen2.5-Omni model (thinker part)."""
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Annotated, Any, Literal
 
 import numpy as np
 import torch
 import torch.nn as nn
+import transformers
+from packaging.version import Version
 from transformers import PreTrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
-    Qwen2_5OmniConfig,
     Qwen2_5OmniThinkerConfig,
 )
 from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
@@ -100,6 +101,7 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     PromptUpdateDetails,
 )
+from vllm.multimodal.utils import get_mm_embedding_modality_masks
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
@@ -151,6 +153,45 @@ def unpad_and_flat_audio_features(
         for audio_feature, length in zip(input_audio_features, audio_feature_lengths)
     ]
     return torch.cat(unpadded_features, dim=-1)
+
+
+def may_interleave_audio_video(multimodal_embeddings: Sequence[torch.Tensor]) -> bool:
+    """Whether the batch may hold interleaved audio-in-video tokens.
+
+    Judged from the modality the encoder gather sets on each embedding, so it
+    needs no host read of `input_ids`. Untagged embeddings count as possibly
+    interleaved.
+    """
+    modalities = {getattr(embed, "modality", None) for embed in multimodal_embeddings}
+    return None in modalities or {"audio", "video"} <= modalities
+
+
+def get_omni_modality_masks(
+    input_ids: torch.Tensor,
+    multimodal_embeddings: Sequence[torch.Tensor],
+    is_multimodal: torch.Tensor,
+    token_ids: Mapping[str, int],
+) -> dict[str, torch.Tensor]:
+    """Position mask per modality in `token_ids`, restricted to `is_multimodal`.
+
+    Built from the batch placement the encoder gather attaches to each
+    embedding. Without it, falls back to reading `input_ids` on the host; that
+    read is deliberately not allow-listed so VLLM_GPU_SYNC_CHECK flags a lost
+    placement.
+    """
+    masks = get_mm_embedding_modality_masks(multimodal_embeddings, is_multimodal)
+    if masks is not None:
+        return {
+            modality: masks[modality]
+            if modality in masks
+            else torch.zeros_like(is_multimodal)
+            for modality in token_ids
+        }
+    input_ids_cpu = input_ids.cpu()
+    return {
+        modality: is_multimodal & (input_ids_cpu == token_id)
+        for modality, token_id in token_ids.items()
+    }
 
 
 def check_interleaved_audio_video(
@@ -419,7 +460,7 @@ class Qwen2_5OmniThinkerProcessingInfo(
     processor_kwargs_cls: type = Qwen2_5OmniProcessorKwargs
 
     def get_hf_config(self):
-        return self.ctx.get_hf_config(Qwen2_5OmniConfig).thinker_config
+        return self.ctx.get_hf_config(Qwen2_5OmniThinkerConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Qwen2_5OmniProcessor:
         return self.ctx.get_hf_processor(
@@ -429,7 +470,7 @@ class Qwen2_5OmniThinkerProcessingInfo(
 
     def get_feature_extractor(self, **kwargs: object):
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 
@@ -450,6 +491,14 @@ class Qwen2_5OmniThinkerProcessingInfo(
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None, "image": None, "video": None}
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        extra = super().get_extra_profiled_modalities(modalities)
+        if self._get_videos_kwargs().get("use_audio_in_video"):
+            return [modality for modality in extra if modality != "video"]
+        return extra
 
     def _get_videos_kwargs(self) -> dict[str, Any]:
         processor = self.get_hf_processor()
@@ -596,6 +645,9 @@ class Qwen2_5OmniThinkerDummyInputsBuilder(BaseDummyInputsBuilder[_VI]):
 
         target_width, target_height = self.info.get_image_size_with_most_features()
         video_size = self.info.get_video_size_with_most_features()
+        num_frames = self.info.get_num_frames_with_most_features(
+            seq_len, mm_counts.get("video", 0)
+        )
         video_overrides = mm_options.get("video")
         if video_overrides and (video_overrides.width or video_overrides.height):
             video_size = self.info.get_video_frame_size(
@@ -604,6 +656,21 @@ class Qwen2_5OmniThinkerDummyInputsBuilder(BaseDummyInputsBuilder[_VI]):
             )
             video_overrides = VideoDummyOptions(
                 count=video_overrides.count, num_frames=video_overrides.num_frames
+            )
+        elif (
+            self.info.get_num_video_tokens(
+                image_width=video_size.width,
+                image_height=video_size.height,
+                num_frames=num_frames,
+                image_processor=self.info.get_hf_processor().video_processor,
+                mm_kwargs={},
+            )
+            > seq_len
+        ):
+            video_size, num_frames = (
+                self.info.get_video_size_and_frames_with_most_features(
+                    seq_len, mm_counts
+                )
             )
 
         mm_data = {
@@ -621,15 +688,19 @@ class Qwen2_5OmniThinkerDummyInputsBuilder(BaseDummyInputsBuilder[_VI]):
             "video": self._get_dummy_videos(
                 width=video_size.width,
                 height=video_size.height,
-                num_frames=self.info.get_num_frames_with_most_features(
-                    seq_len, mm_counts.get("video", 0)
-                ),
+                num_frames=num_frames,
                 num_videos=mm_counts.get("video", 0),
                 overrides=video_overrides,
             ),
         }
 
         return mm_data
+
+
+# Transformers 5.23 validates audio counts unless video audio slots are marked.
+_PASS_AUDIO_FROM_VIDEO_INDICES = Version(transformers.__version__) >= Version(
+    "5.23.0.dev0"
+)
 
 
 class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
@@ -655,6 +726,12 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
                 standalone_mm_counts = dict(mm_counts)
                 standalone_mm_counts["audio"] -= num_videos
                 hf_inputs.hf_data["text"] = self._get_hf_mm_text(standalone_mm_counts)
+                if _PASS_AUDIO_FROM_VIDEO_INDICES:
+                    num_standalone = standalone_mm_counts["audio"]
+                    hf_inputs.hf_data["audio_from_video_indices"] = [
+                        *range(num_videos),
+                        *[None] * num_standalone,
+                    ]
 
         hf_data = hf_inputs.hf_data
         normalized_kwargs = hf_inputs.hf_kwargs
@@ -992,8 +1069,8 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
 
     def _postprocess_hf_mm_data(
         self,
-        hf_data: Mapping[str, object],
-        hf_kwargs: Mapping[str, object],
+        mm_data: Mapping[str, object],
+        hf_processor_mm_kwargs: Mapping[str, object],
         processed_data: BatchFeature,
     ) -> BatchFeature:
         input_features = processed_data.pop("input_features", None)
@@ -1014,7 +1091,7 @@ class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
         if video_second_per_grid is not None:
             processed_data["second_per_grid_ts"] = video_second_per_grid
 
-        use_audio_in_video = hf_kwargs.get("use_audio_in_video", False)
+        use_audio_in_video = hf_processor_mm_kwargs.get("use_audio_in_video", False)
         processed_data["use_audio_in_video"] = torch.tensor(use_audio_in_video)
         processed_data.pop("input_ids", None)
 
@@ -1115,24 +1192,26 @@ class Qwen2_5OmniConditionalGenerationMixin:
         audio_input: Qwen2_5OmniAudioFeatureInputs,
     ) -> torch.Tensor:
         input_features = audio_input["input_features"]
-        # audio_feature_lengths is keep_on_cpu; the audio tower derives
-        # device placement from feature_lens, so move it explicitly.
-        audio_feature_lengths = async_tensor_h2d(
-            audio_input["audio_feature_lengths"], input_features.device
-        )
-
+        # audio_feature_lengths is keep_on_cpu: take the split sizes from the
+        # host copy, and move it for the audio tower, which derives device
+        # placement from feature_lens.
+        audio_feature_lengths_cpu = audio_input["audio_feature_lengths"]
         audio_feat_lengths, audio_output_lengths = (
-            self.audio_tower._get_feat_extract_output_lengths(audio_feature_lengths)
+            self.audio_tower._get_feat_extract_output_lengths(audio_feature_lengths_cpu)
         )
+        audio_feature_lengths = async_tensor_h2d(
+            audio_feature_lengths_cpu, input_features.device
+        )
+        audio_feat_lengths = async_tensor_h2d(audio_feat_lengths, input_features.device)
 
+        # The transformers audio encoder reads its lengths back internally.
         with gpu_sync_allowed():
             audio_outputs = self.audio_tower(
                 input_features.to(self.audio_tower.dtype),
                 feature_lens=audio_feature_lengths,
                 aftercnn_lens=audio_feat_lengths,
             )
-            split_sizes = audio_output_lengths.tolist()
-        return audio_outputs.last_hidden_state.split(split_sizes)
+        return audio_outputs.last_hidden_state.split(audio_output_lengths.tolist())
 
     def _process_image_input(
         self, image_input: Qwen2_5_VLImageInputs
@@ -1227,9 +1306,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.vllm_config = vllm_config
-        thinker_config: Qwen2_5OmniThinkerConfig = (
-            vllm_config.model_config.hf_config.thinker_config
-        )
+        thinker_config: Qwen2_5OmniThinkerConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         multimodal_config = vllm_config.model_config.multimodal_config
         self.config = thinker_config
@@ -1629,13 +1706,22 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         video_token_id = self.config.video_token_index
         audio_token_id = self.config.audio_token_index
 
-        with gpu_sync_allowed():
-            input_ids_cpu = input_ids.cpu()
-            is_video = is_multimodal & (input_ids_cpu == video_token_id)
-            is_audio = is_multimodal & (input_ids_cpu == audio_token_id)
+        if not may_interleave_audio_video(multimodal_embeddings):
+            return super().embed_input_ids(
+                input_ids,
+                multimodal_embeddings=multimodal_embeddings,
+                is_multimodal=is_multimodal,
+            )
 
-            num_video = is_video.sum().item()
-            num_audio = is_audio.sum().item()
+        masks = get_omni_modality_masks(
+            input_ids,
+            multimodal_embeddings,
+            is_multimodal,
+            {"video": video_token_id, "audio": audio_token_id},
+        )
+        is_video, is_audio = masks["video"], masks["audio"]
+        num_video = is_video.sum().item()
+        num_audio = is_audio.sum().item()
 
         if check_interleaved_audio_video(is_video, is_audio, num_video, num_audio):
             inputs_embeds = self._embed_text_input_ids(

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from contextlib import nullcontext
 from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,22 +11,25 @@ import pytest
 import torch
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
-from vllm.config import CacheConfig, ParallelConfig
+from vllm.config import CacheConfig, ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
     should_ignore_layer,
 )
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen4ExpForConditionalGenerationConfig,
 )
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
 )
+from vllm.models.qwen4_exp.common.hyperconnection import resolve_aux_hidden_state_source
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
     Qwen4ExpForConditionalGeneration,
 )
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from ...utils import spawn_new_process_for_each_test
@@ -56,6 +61,64 @@ def _text_config(**kwargs) -> Qwen4ExpTextConfig:
     }
     values.update(kwargs)
     return Qwen4ExpTextConfig(**values)
+
+
+@pytest.fixture
+def qwen4_model_config(tmp_path) -> ModelConfig:
+    text_config = _text_config(ple_layer_ids=[]).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    return ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+
+def test_qwen4_moe_checkpoint_config_loads(qwen4_model_config: ModelConfig) -> None:
+    """Resolve the nested text and vision configs to the Qwen4 MoE implementation."""
+    model_config = qwen4_model_config
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    assert model_config.tokenizer_mode == "qwen4"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
+
+
+@pytest.mark.parametrize("source", ["hc_mean", "hc_mix", None, "invalid"])
+def test_qwen4_training_extraction_source(
+    qwen4_model_config: ModelConfig, source: str | None
+) -> None:
+    """Training must collect the same representation that the draft will use."""
+    hf_config: dict = {"eagle_aux_hidden_state_layer_ids": [0, 1]}
+    if source is not None:
+        hf_config["aux_hidden_state"] = source
+    config = VllmConfig()
+    config.model_config = qwen4_model_config
+    spec = SpeculativeConfig(
+        method="extract_hidden_states",
+        num_speculative_tokens=1,
+        target_model_config=qwen4_model_config,
+        target_parallel_config=config.parallel_config,
+        draft_model_config={"hf_config": hf_config},
+    )
+    config.speculative_config = spec
+    verify = Qwen4ExpForConditionalGenerationConfig.verify_and_update_config
+    if current_platform.is_cuda_alike() or current_platform.is_out_of_tree():
+        verify(config)
+    else:
+        with pytest.raises(NotImplementedError, match="speculative decoding methods"):
+            verify(config)
+    if source in ("hc_mean", "hc_mix"):
+        assert resolve_aux_hidden_state_source(spec) == source
+    else:
+        with pytest.raises(ValueError, match="aux_hidden_state"):
+            resolve_aux_hidden_state_source(spec)
 
 
 def test_moe_sp_rejects_pipeline_parallel() -> None:
@@ -95,8 +158,20 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     model.hc_count = 2
     model.hidden_size = 4
     model.num_mtp_layers = 1
-    model.pre_fc_norm_embedding = torch.nn.Identity()
-    model.pre_fc_norm_hidden = torch.nn.Identity()
+    if backend == "nvidia":
+        # The nvidia forward passes the norm weights to the fused Triton
+        # kernel (bypassed below): the norms only carry weights here.
+        class NormStub(torch.nn.Module):
+            def __init__(self, width: int) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(width))
+                self.variance_epsilon = 1e-6
+
+        model.pre_fc_norm_embedding = NormStub(model.hidden_size)
+        model.pre_fc_norm_hidden = NormStub(model.hc_count * model.hidden_size)
+    else:
+        model.pre_fc_norm_embedding = torch.nn.Identity()
+        model.pre_fc_norm_hidden = torch.nn.Identity()
     model.fc_embedding = torch.nn.Identity()
     model.fc_hidden = torch.nn.Identity()
 
@@ -128,6 +203,15 @@ def test_qwen4_exp_mtp_returns_sample_and_multi_streams(
     with (
         patch(f"{mtp_module}.sp_shard", side_effect=lambda x: x[:2]),
         patch(f"{mtp_module}.sp_all_gather", side_effect=gather),
+        # The fused norm kernel is CUDA-only; it has dedicated kernel tests.
+        (
+            patch(
+                f"{mtp_module}.fused_pre_fc_norms_split",
+                side_effect=lambda embeds, hidden, *args: (embeds, hidden),
+            )
+            if backend == "nvidia"
+            else nullcontext()
+        ),
     ):
         sample_hidden, returned_multi_hidden = model.forward(
             input_ids=None,
@@ -248,7 +332,7 @@ def test_qwen4_exp_model_state_prepares_ngram_context() -> None:
     model_state.ngram_context = torch.empty((8, 3), dtype=torch.int32)
     model_state.ngram_context_offsets = torch.arange(-3, 0, dtype=torch.int64)
     model_state.ple_query_start_loc = torch.empty(9, dtype=torch.int32)
-    model_state.disk_offload_modules = []
+    model_state.host_staged_modules = []
 
     input_batch = SimpleNamespace(
         num_reqs=2,
@@ -359,7 +443,7 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
     model_state.ngram_context_offsets = torch.arange(-2, 0, dtype=torch.int64)
     model_state.ple_query_start_loc = torch.zeros(9, dtype=torch.int32)
     # Empty: the disk-offload staging path is covered by test_ple.py.
-    model_state.disk_offload_modules = []
+    model_state.host_staged_modules = []
     req_states = SimpleNamespace(
         # Rows 0 and 1 have prior context, so the context rows are not all sentinel.
         num_computed_tokens=SimpleNamespace(

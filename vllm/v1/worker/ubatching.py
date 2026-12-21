@@ -6,14 +6,12 @@ import torch
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
-from vllm.logger import init_logger
 from vllm.utils.torch_utils import current_stream
-
-logger = init_logger(__name__)
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
 _NUM_UBATCHES: int = 2
+_SCHEDULE: str | None = None
 _CURRENT_CONTEXTS: list["UBatchContext | None"] = []
 
 
@@ -31,8 +29,9 @@ class UBatchContext:
         cpu_signal_event: threading.Event,
         gpu_comm_done_event: torch.Event,
         gpu_compute_done_event: torch.Event,
-        schedule: str = "default",
+        schedule: str | None = "default",
         token_offset: int = 0,
+        request_offset: int = 0,
     ):
         self.id = id
         self.comm_stream = comm_stream
@@ -46,6 +45,7 @@ class UBatchContext:
         self.gpu_compute_done_event = gpu_compute_done_event
         self.schedule = schedule
         self.token_offset = token_offset
+        self.request_offset = request_offset
         self.recv_hook = None
 
     def __enter__(self):
@@ -110,7 +110,10 @@ class UBatchContext:
     def switch_to_compute(self):
         self.update_stream(self.compute_stream)
 
-    def switch_to_comm_sync(self):
+    def switch_to_comm_sync(self, schedule: str | None = None):
+        """With `schedule`, a no-op unless that schedule is running."""
+        if schedule is not None and schedule != self.schedule:
+            return
         self._signal_compute_done()
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
@@ -138,7 +141,10 @@ class UBatchContext:
         self.update_stream(self.comm_stream)
         self._wait_compute_done()
 
-    def yield_and_switch_from_comm_to_compute(self):
+    def yield_and_switch_from_comm_to_compute(self, schedule: str | None = None):
+        """With `schedule`, a no-op unless that schedule is running."""
+        if schedule is not None and schedule != self.schedule:
+            return
         assert current_stream() == self.comm_stream
         self._signal_comm_done()
         self._cpu_yield()
@@ -147,8 +153,9 @@ class UBatchContext:
         self._wait_comm_done()
 
 
-def dbo_enabled() -> bool:
-    return len(_THREAD_ID_TO_CONTEXT) > 0
+def dbo_enabled(schedule: str | None = None) -> bool:
+    """With `schedule`, whether that schedule is running."""
+    return len(_THREAD_ID_TO_CONTEXT) > 0 and schedule in (None, _SCHEDULE)
 
 
 def dbo_current_ubatch_id() -> int:
@@ -166,6 +173,12 @@ def dbo_current_ubatch_token_offset() -> int:
         return 0
     ctx = _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
     return ctx.token_offset
+
+
+def dbo_current_ubatch_context() -> UBatchContext | None:
+    """The calling thread's microbatch, or None on any other thread."""
+    ctx_idx = _THREAD_ID_TO_CONTEXT.get(threading.get_ident())
+    return None if ctx_idx is None else _CURRENT_CONTEXTS[ctx_idx]
 
 
 def _register_ubatch_function(func):
@@ -216,13 +229,15 @@ def make_ubatch_contexts(
     comm_stream: torch.cuda.Stream,
     forward_contexts: list[ForwardContext],
     ready_barrier: threading.Barrier,
-    schedule: str = "default",
+    schedule: str | None = "default",
     token_offsets: list[int] | None = None,
+    request_offsets: list[int] | None = None,
 ) -> list[UBatchContext]:
-    global _NUM_UBATCHES, _CURRENT_CONTEXTS
+    global _NUM_UBATCHES, _CURRENT_CONTEXTS, _SCHEDULE
     assert num_micro_batches > 1, "num_micro_batches must be greater than 1"
 
     _NUM_UBATCHES = num_micro_batches
+    _SCHEDULE = schedule
     # Ensure the global context list is large enough
     if len(_CURRENT_CONTEXTS) < num_micro_batches:
         _CURRENT_CONTEXTS.extend([None] * (num_micro_batches - len(_CURRENT_CONTEXTS)))
@@ -248,7 +263,16 @@ def make_ubatch_contexts(
             gpu_compute_done_event=gpu_compute_done_events[i],
             schedule=schedule,
             token_offset=token_offsets[i] if token_offsets else 0,
+            request_offset=request_offsets[i] if request_offsets else 0,
         )
         ctxs.append(ctx)
 
     return ctxs
+
+
+def dbo_comm_stream_priority() -> int:
+    """High on ROCm: at the default priority comm and compute can share one
+    hardware queue and serialize."""
+    from vllm.platforms import current_platform
+
+    return -1 if current_platform.is_rocm() else 0
