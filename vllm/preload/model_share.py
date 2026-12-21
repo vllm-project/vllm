@@ -13,7 +13,6 @@ from vllm.distributed.parallel_state import (
     get_dp_group,
     get_pp_group,
     get_tp_group,
-    get_world_group,
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -26,10 +25,7 @@ from vllm.preload.utils import (
     export_model_attrs,
 )
 from vllm.preload.warmup_cache.base import WarmupCache
-from vllm.preload.warmup_cache.compiled import (
-    CompileArtifactWarmupCache,
-    _engine_cache_roots,
-)
+from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
 from vllm.preload.weight_seed.seed import WeightShardSeed
@@ -135,10 +131,6 @@ class ModelShareEngine:
                 vllm_config=vllm_config,
                 global_rank=rank,
                 device_index=device_index,
-                roots=_engine_cache_roots(),
-                overwrite=False,
-                match_key=True,
-                is_node_leader=get_world_group().local_rank == 0,
                 adopt_timeout_s=0.0,
             ),
         ]

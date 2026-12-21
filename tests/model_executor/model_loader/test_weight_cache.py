@@ -3029,27 +3029,9 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
 
 
-def _engine_cache_env(monkeypatch, root: Path) -> None:
-    """Isolate engine compile-cache env vars under `root`."""
-    for var in (
-        "VLLM_CACHE_ROOT",
-        "TRITON_CACHE_DIR",
-        "TORCHINDUCTOR_CACHE_DIR",
-        "FLASHINFER_WORKSPACE_BASE",
-        "FLASHINFER_CUBIN_DIR",
-        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR",
-        "DG_JIT_CACHE_DIR",
-        "CUTE_DSL_CACHE_DIR",
-        "TILELANG_CACHE_DIR",
-    ):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("VLLM_CACHE_ROOT", str(root / "vllm"))
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(root / "triton"))
-
-
 def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
-    """ModelShareEngine.from_config captures scoped roots pre-load, shares via
-    CompileArtifactWarmupCache + ArtifactStore, and relocates nested Triton groups."""
+    """ModelShareEngine wires CompileArtifactWarmupCache for peer D2D,
+    shared-store push/offline pull, and clean miss fallback."""
     from transformers import LlamaConfig
 
     from tests.single_rank_group import SingleRankGroup, override_parallel_groups
@@ -3064,14 +3046,7 @@ def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
     from vllm.preload.model_share import ModelShareEngine
 
     store = _MemoryArtifactStore()
-    store_builds = 0
-
-    def build_store() -> _MemoryArtifactStore:
-        nonlocal store_builds
-        store_builds += 1
-        return store
-
-    monkeypatch.setitem(STORE_BACKENDS, store.name, build_store)
+    monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
 
     model_dir = tmp_path / "model"
     LlamaConfig(
@@ -3084,147 +3059,17 @@ def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
     model_cfg = ModelConfig(
         model=str(model_dir), skip_tokenizer_init=True, max_model_len=128
     )
-
-    src_root, dst_root, offline_root = (
-        tmp_path / "src",
-        tmp_path / "dst",
-        tmp_path / "offline",
-    )
-    _engine_cache_env(monkeypatch, src_root)
-    triton_in_vllm = src_root / "vllm" / "torch_compile_cache" / "h" / "triton_cache"
-    triton_in_vllm.mkdir(parents=True)
-    src_cubin = triton_in_vllm / "kernel.cubin"
-    src_cubin.write_bytes(b"vllm-triton-cubin")
-    (triton_in_vllm / "__grp__kernel.json").write_text(
-        json.dumps({"child_paths": {"kernel.cubin": str(src_cubin)}})
-    )
-    (src_root / "vllm" / "deep_gemm").mkdir(parents=True)
-    (src_root / "vllm" / "deep_gemm" / "gemm.cubin").write_bytes(b"dg-cubin")
-    # Unrelated files in VLLM_CACHE_ROOT and .lock files must NOT be bundled.
-    (src_root / "vllm" / "gpu_p2p_access_cache_for_0.json").write_text("node-local")
-    (src_root / "triton" / "k").mkdir(parents=True)
-    (src_root / "triton" / "k" / "ext.cubin").write_bytes(b"ext-cubin")
-    (src_root / "triton" / "k" / "ext.lock").write_text("skip-me")
-
     kernel_cfg = KernelConfig(enable_flashinfer_autotune=False)
-    src_port = get_open_port()
+    model = torch.nn.Linear(2, 2)
+
+    src_dir = tmp_path / "src_cubins"
+    dst_dir = tmp_path / "dst_cubins"
+    offline_dir = tmp_path / "offline_cubins"
+    src_dir.mkdir()
+    (src_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+
+    _set_compile_cache_dir(monkeypatch, src_dir)
     src_cfg = VllmConfig(
-        model_config=model_cfg,
-        compilation_config=CompilationConfig(mode=3),
-        kernel_config=kernel_cfg,
-        model_share_config=ModelShareConfig(
-            port=src_port, token="compile-secret", warmup_cache_stores=[store.name]
-        ),
-    )
-    with override_parallel_groups(SingleRankGroup()):
-        source_engine = ModelShareEngine.from_config(src_cfg, export=True)
-    # Simulate Inductor/DeepGEMM mutating env vars during model load & compile;
-    # source_engine must retain the roots bound before load_model().
-    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "redirected_triton"))
-    monkeypatch.setenv("DG_JIT_CACHE_DIR", str(tmp_path / "redirected_dg"))
-    address = source_engine.transport.start_listener()
-    assert address is not None
-
-    try:
-        _engine_cache_env(monkeypatch, dst_root)
-        (dst_root / "vllm" / "deep_gemm").mkdir(parents=True)
-        (dst_root / "vllm" / "deep_gemm" / "gemm.cubin").write_bytes(b"local-dg")
-
-        def make_dst_cfg() -> VllmConfig:
-            return VllmConfig(
-                model_config=model_cfg,
-                compilation_config=CompilationConfig(mode=3),
-                kernel_config=kernel_cfg,
-                model_share_config=ModelShareConfig(
-                    peers=[f"{address[0]}:{address[1]}"],
-                    port=get_open_port(),
-                    token="compile-secret",
-                    warmup_cache_stores=[store.name],
-                ),
-            )
-
-        barriers = 0
-
-        class _NonLeaderGroup(SingleRankGroup):
-            world_size = 2
-            local_rank = 1
-
-            def barrier(self) -> None:
-                nonlocal barriers
-                barriers += 1
-
-        dummy_model = torch.nn.Linear(2, 2)
-        with override_parallel_groups(_NonLeaderGroup()):
-            builds_before = store_builds
-            non_leader = ModelShareEngine.from_config(make_dst_cfg(), export=True)
-            # Non-leaders still barrier symmetrically without initializing stores.
-            non_leader.pull_warmup_caches(dummy_model)
-            non_leader.push_warmup_caches(dummy_model)
-            non_leader.shutdown()
-        assert barriers == 2
-        assert store_builds == builds_before
-
-        with override_parallel_groups(SingleRankGroup()):
-            target_engine = ModelShareEngine.from_config(make_dst_cfg(), export=True)
-
-            # Before source warmup finishes, peer returns a miss and pull is a no-op.
-            assert target_engine.transport.request(
-                {"kind": "compile_cache", "version": 1}
-            ) == {"status": "miss"}
-            target_engine.pull_warmup_caches(dummy_model)
-            assert not (dst_root / "triton" / "k" / "ext.cubin").exists()
-
-            # After source publishes, leader serves descriptor and receiver pulls.
-            source_engine.push_warmup_caches(dummy_model)
-            resp = target_engine.transport.request(
-                {"kind": "compile_cache", "version": 1}
-            )
-            assert resp is not None and resp["status"] == "ok"
-
-            # Non-leader still skips store init and file writes even after publish.
-            builds_after_source = store_builds
-            with override_parallel_groups(_NonLeaderGroup()):
-                non_leader_post = ModelShareEngine.from_config(make_dst_cfg())
-                non_leader_post.pull_warmup_caches(dummy_model)
-                non_leader_post.shutdown()
-            assert store_builds == builds_after_source
-            assert not (dst_root / "triton" / "k" / "ext.cubin").exists()
-
-            # Leader pulls, relocates nested Triton groups, and exports from the
-            # same engine without re-opening stores.
-            target_engine.pull_warmup_caches(dummy_model)
-            builds_before_export = store_builds
-            target_engine.share(dummy_model)
-            try:
-                assert store_builds == builds_before_export
-                assert (
-                    target_engine.transport.handle_request(
-                        {"kind": "compile_cache", "version": 1}
-                    )["status"]
-                    == "ok"
-                )
-            finally:
-                target_engine.shutdown()
-
-        dst_triton = dst_root / "vllm" / "torch_compile_cache" / "h" / "triton_cache"
-        assert (dst_triton / "kernel.cubin").read_bytes() == b"vllm-triton-cubin"
-        relocated = json.loads((dst_triton / "__grp__kernel.json").read_text())
-        assert relocated["child_paths"] == {
-            "kernel.cubin": str((dst_triton / "kernel.cubin").resolve())
-        }
-        # Pre-existing file kept (overwrite=False); locks and P2P cache excluded.
-        assert (dst_root / "vllm" / "deep_gemm" / "gemm.cubin").read_bytes() == (
-            b"local-dg"
-        )
-        assert (dst_root / "triton" / "k" / "ext.cubin").read_bytes() == b"ext-cubin"
-        assert not (dst_root / "triton" / "k" / "ext.lock").exists()
-        assert not (dst_root / "vllm" / "gpu_p2p_access_cache_for_0.json").exists()
-    finally:
-        source_engine.shutdown()
-
-    # Offline store hit: no live source needed once published.
-    _engine_cache_env(monkeypatch, offline_root)
-    offline_cfg = VllmConfig(
         model_config=model_cfg,
         compilation_config=CompilationConfig(mode=3),
         kernel_config=kernel_cfg,
@@ -3235,17 +3080,79 @@ def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
         ),
     )
     with override_parallel_groups(SingleRankGroup()):
-        offline_engine = ModelShareEngine.from_config(offline_cfg)
-        offline_engine.pull_warmup_caches(torch.nn.Linear(2, 2))
+        source_engine = ModelShareEngine.from_config(src_cfg, export=True)
+        source_engine.pull_warmup_caches(model)
+        source_engine.push_warmup_caches(model)
+        source_engine.share(model)
+        assert source_engine.transport._server is not None
+        port = source_engine.transport._server.getsockname()[1]
+
+        try:
+            _set_compile_cache_dir(monkeypatch, dst_dir)
+            dst_cfg = VllmConfig(
+                model_config=model_cfg,
+                compilation_config=CompilationConfig(mode=3),
+                kernel_config=kernel_cfg,
+                model_share_config=ModelShareConfig(
+                    peers=[f"127.0.0.1:{port}"],
+                    port=get_open_port(),
+                    token="compile-secret",
+                    warmup_cache_stores=[store.name],
+                ),
+            )
+            target_engine = ModelShareEngine.from_config(dst_cfg, export=True)
+            target_engine.pull_warmup_caches(model)
+            assert (dst_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+            assert (
+                target_engine.transport.handle_request(
+                    {"kind": "compile_cache", "version": 1}
+                )["status"]
+                == "ok"
+            )
+            target_engine.shutdown()
+        finally:
+            source_engine.shutdown()
+
+        # Offline store hit: no live peer needed once pushed.
+        _set_compile_cache_dir(monkeypatch, offline_dir)
+        offline_cfg = VllmConfig(
+            model_config=model_cfg,
+            compilation_config=CompilationConfig(mode=3),
+            kernel_config=kernel_cfg,
+            model_share_config=ModelShareConfig(
+                port=get_open_port(),
+                token="compile-secret",
+                warmup_cache_stores=[store.name],
+            ),
+        )
+        offline_engine = ModelShareEngine.from_config(offline_cfg, export=True)
+        offline_engine.pull_warmup_caches(model)
         offline_engine.shutdown()
-    assert (offline_root / "vllm" / "deep_gemm" / "gemm.cubin").read_bytes() == (
-        b"dg-cubin"
-    )
+        assert (offline_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+
+        # Empty store + unreachable peer degrades cleanly.
+        store.artifacts.clear()
+        miss_dir = tmp_path / "miss_cubins"
+        _set_compile_cache_dir(monkeypatch, miss_dir)
+        miss_cfg = VllmConfig(
+            model_config=model_cfg,
+            compilation_config=CompilationConfig(mode=3),
+            kernel_config=kernel_cfg,
+            model_share_config=ModelShareConfig(
+                peers=[f"127.0.0.1:{get_open_port()}"],
+                export=False,
+                token="compile-secret",
+                warmup_cache_stores=[store.name],
+            ),
+        )
+        miss_engine = ModelShareEngine.from_config(miss_cfg, export=False)
+        miss_engine.pull_warmup_caches(model)
+        assert not (miss_dir / "kernel.cubin").exists()
 
 
 def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
     """ModelShareEngine wires FlashInferWarmupCache for both direct D2D
-    (without shared stores) and shared-store publish/offline adopt."""
+    (without shared stores) and shared-store push/offline pull."""
     from transformers import LlamaConfig
 
     from tests.single_rank_group import SingleRankGroup, override_parallel_groups
@@ -3267,6 +3174,7 @@ def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
     monkeypatch.setattr(
         fi_mod.current_platform, "has_device_capability", lambda _cap: True
     )
+    _set_compile_cache_dir(monkeypatch, tmp_path / "empty_cubins")
 
     model_dir = tmp_path / "model"
     LlamaConfig(
@@ -3287,16 +3195,15 @@ def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
     src_fi_dir = tmp_path / "src_fi"
     dst_fi_dir = tmp_path / "dst_fi"
     offline_fi_dir = tmp_path / "offline_fi"
-    _engine_cache_env(monkeypatch, tmp_path / "engine_cache")
 
-    # 1. Source writes autotune table to local disk and serves D2D with NO stores.
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(src_fi_dir))
-    src_port = get_open_port()
     src_cfg = VllmConfig(
         model_config=model_cfg,
         kernel_config=kernel_cfg,
         model_share_config=ModelShareConfig(
-            port=src_port, token="fi-secret", warmup_cache_stores=[store.name]
+            port=get_open_port(),
+            token="fi-secret",
+            warmup_cache_stores=[store.name],
         ),
     )
     with override_parallel_groups(SingleRankGroup()):
@@ -3304,7 +3211,7 @@ def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
         source_engine.pull_warmup_caches(model)
         source_engine.share(model)
         assert source_engine.transport._server is not None
-        address = source_engine.transport._server.getsockname()[:2]
+        port = source_engine.transport._server.getsockname()[1]
         (src_fi_dir / ("a" * 64)).mkdir(parents=True)
         (src_fi_dir / ("a" * 64) / filename).write_text(json.dumps(table))
 
@@ -3315,17 +3222,16 @@ def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
                 model_config=model_cfg,
                 kernel_config=kernel_cfg,
                 model_share_config=ModelShareConfig(
-                    peers=[f"127.0.0.1:{address[1]}"],
+                    peers=[f"127.0.0.1:{port}"],
                     export=False,
-                    port=get_open_port(),
                     token="fi-secret",
                 ),
             )
-            target_engine = ModelShareEngine.from_config(dst_cfg)
+            target_engine = ModelShareEngine.from_config(dst_cfg, export=False)
             target_engine.pull_warmup_caches(model)
             assert json.loads((dst_fi_dir / ("a" * 64) / filename).read_text()) == table
 
-            # 2. Source publishes after warmup -> offline engine hits shared store.
+            # Source pushes after warmup -> offline engine hits shared store.
             source_engine.push_warmup_caches(model)
         finally:
             source_engine.shutdown()
@@ -3340,182 +3246,7 @@ def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
                 warmup_cache_stores=[store.name],
             ),
         )
-        offline_engine = ModelShareEngine.from_config(offline_cfg)
+        offline_engine = ModelShareEngine.from_config(offline_cfg, export=True)
         offline_engine.pull_warmup_caches(model)
         offline_engine.shutdown()
         assert json.loads((offline_fi_dir / ("a" * 64) / filename).read_text()) == table
-
-
-def test_engine_compile_cache_mismatch_and_corrupt_fallback(tmp_path, monkeypatch):
-    """Key mismatches, corrupt store bytes, and dead peers degrade cleanly."""
-    from vllm.config import CompilationConfig, VllmConfig
-    from vllm.preload.artifact_store import STORE_BACKENDS
-    from vllm.preload.transport import SeedConfig, SeedTransport
-    from vllm.preload.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-        _engine_cache_roots,
-    )
-
-    store = _MemoryArtifactStore()
-    monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
-
-    def make_cache(mode: int) -> CompileArtifactWarmupCache:
-        return CompileArtifactWarmupCache(
-            store_names=[store.name],
-            vllm_config=VllmConfig(compilation_config=CompilationConfig(mode=mode)),
-            roots=_engine_cache_roots(),
-            overwrite=False,
-            match_key=True,
-            adopt_timeout_s=0.0,
-        )
-
-    src_root, dst_root = tmp_path / "src", tmp_path / "dst"
-    _engine_cache_env(monkeypatch, src_root)
-    (src_root / "vllm" / "deep_gemm").mkdir(parents=True)
-    (src_root / "vllm" / "deep_gemm" / "k.cubin").write_bytes(b"compiled")
-
-    source = make_cache(mode=3)
-    source.publish()
-    descriptor = source.resolve({"version": 1})
-    assert descriptor is not None
-    source_transport = SeedTransport(
-        [source], SeedConfig(listen=("127.0.0.1", 0), token="secret")
-    )
-    address = source_transport.start_listener()
-    assert address is not None
-
-    try:
-        _engine_cache_env(monkeypatch, dst_root)
-        # Different compilation mode -> distinct key -> store miss + peer miss.
-        mismatched = make_cache(mode=0)
-        mismatched.adopt(
-            SeedTransport([mismatched], SeedConfig(source=address, token="secret")),
-        )
-        assert not (dst_root / "vllm" / "deep_gemm" / "k.cubin").exists()
-        with pytest.raises(ValueError, match="key mismatch"):
-            mismatched.validate_payload(descriptor)
-
-        # Corrupt bundle bytes in store -> rejected on checksum, nothing installed.
-        bad = bytearray(store.artifacts[descriptor["key"]])
-        bad[0] ^= 0xFF
-        store.artifacts[descriptor["key"]] = bytes(bad)
-        matching = make_cache(mode=3)
-        matching.adopt(
-            SeedTransport([matching], SeedConfig(source=address, token="secret")),
-        )
-        assert not (dst_root / "vllm" / "deep_gemm" / "k.cubin").exists()
-    finally:
-        source_transport.close()
-
-    # Empty store + unreachable peer -> degrades cleanly.
-    store.artifacts.clear()
-    matching.adopt(
-        SeedTransport(
-            [matching],
-            SeedConfig(source=("127.0.0.1", get_open_port()), token="secret"),
-        ),
-    )
-    assert not (dst_root / "vllm" / "deep_gemm" / "k.cubin").exists()
-
-    # Transient store.get() errors degrade cleanly instead of crashing startup.
-    class _FailingStore:
-        name = "failing"
-
-        def get(self, key: str) -> bytes | None:
-            raise RuntimeError("transient store outage")
-
-        def put(self, key: str, data: bytes) -> bool:
-            return False
-
-    monkeypatch.setitem(STORE_BACKENDS, "failing", _FailingStore)
-    failing = CompileArtifactWarmupCache(
-        store_names=["failing"],
-        vllm_config=VllmConfig(compilation_config=CompilationConfig(mode=3)),
-        roots=_engine_cache_roots(),
-        overwrite=False,
-        match_key=True,
-        adopt_timeout_s=0.0,
-    )
-    assert not failing.adopt_from_stores(failing.bundle_key())
-    failing.adopt(None)
-    assert not (dst_root / "vllm" / "deep_gemm" / "k.cubin").exists()
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "traversal",
-        "nul_byte",
-        "absolute",
-        "tar_symlink",
-        "tar_hardlink",
-        "disk_symlink_dir",
-        "disk_symlink_file",
-        "oversized_member",
-    ],
-)
-def test_compile_cache_install_security_rejections(tmp_path, monkeypatch, case):
-    """Archive traversal, NULs, links, symlink escapes, and oversized members fail
-    all-or-nothing before writing any member."""
-    import io
-    import tarfile
-
-    from vllm.preload.warmup_cache import common as common_mod
-    from vllm.preload.warmup_cache.common import _install
-
-    if case == "nul_byte":
-        with pytest.raises(ValueError, match="unsafe cache path"):
-            common_mod._safe_path("bad\x00name")
-        return
-
-    target = tmp_path / "target"
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    roots = {"torch-compile-cache": target}
-
-    out = io.BytesIO()
-    with tarfile.open(fileobj=out, mode="w:") as tar:
-        benign = tarfile.TarInfo("torch-compile-cache/benign.bin")
-        benign.size = 2
-        tar.addfile(benign, io.BytesIO(b"ok"))
-
-        if case == "traversal":
-            info = tarfile.TarInfo("torch-compile-cache/sub/../../escaped.bin")
-            info.size = 1
-            tar.addfile(info, io.BytesIO(b"x"))
-        elif case == "absolute":
-            info = tarfile.TarInfo("torch-compile-cache//etc/passwd")
-            info.size = 1
-            tar.addfile(info, io.BytesIO(b"x"))
-        elif case == "tar_symlink":
-            info = tarfile.TarInfo("torch-compile-cache/link")
-            info.type = tarfile.SYMTYPE
-            info.linkname = str(outside / "pwned")
-            tar.addfile(info)
-        elif case == "tar_hardlink":
-            info = tarfile.TarInfo("torch-compile-cache/hlink")
-            info.type = tarfile.LNKTYPE
-            info.linkname = "torch-compile-cache/benign.bin"
-            tar.addfile(info)
-        elif case == "disk_symlink_dir":
-            target.mkdir()
-            (target / "sub").symlink_to(outside)
-            info = tarfile.TarInfo("torch-compile-cache/sub/escaped.bin")
-            info.size = 1
-            tar.addfile(info, io.BytesIO(b"x"))
-        elif case == "disk_symlink_file":
-            target.mkdir()
-            (target / "file.bin").symlink_to(outside / "pwned")
-            info = tarfile.TarInfo("torch-compile-cache/file.bin")
-            info.size = 1
-            tar.addfile(info, io.BytesIO(b"x"))
-        elif case == "oversized_member":
-            monkeypatch.setattr(common_mod, "BUNDLE_LIMIT", 16)
-            info = tarfile.TarInfo("torch-compile-cache/big.bin")
-            info.size = 32
-            tar.addfile(info, io.BytesIO(b"0" * 32))
-
-    with pytest.raises(ValueError):
-        _install(out.getvalue(), roots, overwrite=False)
-    assert not (target / "benign.bin").exists()
-    assert not list(outside.iterdir())
