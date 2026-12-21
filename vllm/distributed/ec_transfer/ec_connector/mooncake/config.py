@@ -71,6 +71,7 @@ class MooncakeECConfig:
     pool_size: int
     cross_encoder_cache: bool = False
     store_max_pending_bytes: int = 2 * 1024**3
+    store_put_workers: int = 1
     store_read_buffer_bytes: int = 128 * 1024**2
     store_prefetch: bool = False
     """Read embeddings ahead into a temporary local CPU buffer."""
@@ -187,6 +188,9 @@ class MooncakeECConfig:
             cross_encoder_cache=shared_reuse,
             store_max_pending_bytes=_positive_int(
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
+            ),
+            store_put_workers=_positive_int(
+                "store_put_workers", get("store_put_workers", 1)
             ),
             store_prefetch_workers=_positive_int(
                 "store_prefetch_workers", get("store_prefetch_workers", 4)
