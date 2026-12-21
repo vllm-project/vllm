@@ -25,7 +25,7 @@ from typing import Any
 
 import torch
 
-from vllm.model_executor.warmup.jit_warmup import kernel_launcher
+from vllm.model_executor.warmup.jit_warmup import WarmupChoices, kernel_launcher
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     LaunchSpec,
     TritonWarmupTensor,
@@ -962,6 +962,10 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
     new_odd = odd * cos_v + even * sin_v
     result = tl.interleave(new_even, new_odd)  # fp32
 
+    if k_cache_ptr.dtype.element_ty == tl.bfloat16:
+        tl.store(fp8_ptr + block, result.to(tl.bfloat16), mask=mask)
+        return
+
     # ── FP8 UE8M0 quant: single block, flat reduction ────────────────
     tl.static_assert(
         TRITON_BLOCK_SIZE == QUANT_BLOCK,
@@ -1200,6 +1204,7 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
     class CompileKey:
         dtype: torch.dtype
         use_fp4_cache: bool
+        plain_bf16: bool
         head_size: int
         triton_block_size: int
         state_width: int
@@ -1229,6 +1234,8 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
         compress_ratio: int,
         cache_block_size: int,
         cache_alignment: int,
+        plain_bf16: bool = False,
+        runtime_state_block_size: int | None = None,
         runtime_state_width: int | None = None,
         runtime_quant_block: int | None = None,
         runtime_token_stride: int | None = None,
@@ -1248,7 +1255,9 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
             if runtime_token_stride is not None
             else default_token_stride
         )
-        default_scale_dim = head_dim // quant_block if use_fp4_cache else 4
+        default_scale_dim = (
+            0 if plain_bf16 else head_dim // quant_block if use_fp4_cache else 4
+        )
         scale_dim = (
             runtime_scale_dim if runtime_scale_dim is not None else default_scale_dim
         )
@@ -1265,7 +1274,7 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
         )
         default_kv_block_stride = round_up(
             kv_cache_block_size * (token_stride + scale_dim),
-            cache_alignment,
+            cache_alignment // 2 if plain_bf16 else cache_alignment,
         )
         kv_block_stride = (
             runtime_kv_block_stride
@@ -1279,6 +1288,7 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
         )
         return self.CompileKey(
             dtype=dtype,
+            plain_bf16=plain_bf16,
             use_fp4_cache=use_fp4_cache,
             head_size=head_dim,
             triton_block_size=triton.next_power_of_2(head_dim),
@@ -1290,13 +1300,15 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
             quant_block=quant_block,
             token_stride=token_stride,
             scale_dim=scale_dim,
-            block_size=state_block_size,
+            block_size=runtime_state_block_size or state_block_size,
             kv_cache_block_size=kv_cache_block_size,
             kv_block_stride=kv_block_stride,
             mx_scale=not use_fp4_cache and mqa_logits_use_mx_scales(),
         )
 
-    def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
+    def get_warmup_keys(
+        self, vllm_config: Any, *, plain_bf16: bool = False
+    ) -> list[CompileKey]:
         hf_config = vllm_config.model_config.hf_config
         if hf_config is None:
             return []
@@ -1306,7 +1318,7 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
             dsa_indexer_uses_fp4,
         )
 
-        use_fp4_cache = dsa_indexer_uses_fp4(vllm_config)
+        use_fp4_cache = not plain_bf16 and dsa_indexer_uses_fp4(vllm_config)
         # The MXFP4 variant packs FP4 with CUDA PTX; ROCm writes the MXFP4
         # indexer cache with aiter's op instead.
         if use_fp4_cache and current_platform.is_rocm():
@@ -1326,6 +1338,8 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
             compress_ratio=4,
             cache_block_size=cache_block_size,
             cache_alignment=cache_alignment,
+            plain_bf16=plain_bf16,
+            runtime_state_block_size=WarmupChoices(4, 16) if plain_bf16 else None,
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
@@ -1335,9 +1349,13 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
         # kv_cache supplies kv_cache_block_size (shape[1]) and KV_BLOCK_STRIDE
         # (stride(0)); reproduce both so warmup and launch specialize identically.
         kv_cache = TritonWarmupTensor(
-            torch.uint8,
+            torch.bfloat16 if compile_key.plain_bf16 else torch.uint8,
             shape=(1, compile_key.kv_cache_block_size, 1),
-            strides=(compile_key.kv_block_stride, 1, 1),
+            strides=(
+                compile_key.kv_block_stride,
+                compile_key.token_stride if compile_key.plain_bf16 else 1,
+                1,
+            ),
         )
         return dict(
             state_cache=fp32_ptr,
@@ -1415,7 +1433,9 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
             ROPE_HEAD_DIM=rope_head_dim,
             FP8_MAX=448.0,
             QUANT_BLOCK=quant_block,
-            TOKEN_STRIDE=token_stride,
+            TOKEN_STRIDE=kv_cache.stride(1)
+            if kv_cache.dtype == torch.bfloat16
+            else token_stride,
             SCALE_DIM=scale_dim,
             KV_BLOCK_STRIDE=kv_cache.stride(0),
             MX_SCALE=not use_fp4_cache and mqa_logits_use_mx_scales(),

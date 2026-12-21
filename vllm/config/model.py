@@ -847,6 +847,7 @@ class ModelConfig:
             elif arch in (
                 "DeepseekV4ForCausalLM",
                 "DeepseekV4ForConditionalGeneration",
+                "NexN3ForCausalLM",
             ):
                 self.tokenizer_mode = "deepseek_v4"
             elif arch == "DeepseekV41ForCausalLM":

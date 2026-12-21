@@ -201,6 +201,7 @@ _TEXT_GENERATION_MODELS = {
         "nemotron_dllm",
         "NemotronLabsDiffusionForBlockDiffusion",
     ),
+    "NexN3ForCausalLM": ("vllm.models.nex_n3", "NexN3ForCausalLM"),
     "MuseGlimmerForCausalLM": ("muse_glimmer", "MuseGlimmerForCausalLM"),
     "OlmoHybridForCausalLM": ("olmo_hybrid", "OlmoHybridForCausalLM"),
     "OPTForCausalLM": ("opt", "OPTForCausalLM"),

@@ -1094,13 +1094,13 @@ class SparseAttnCompressC128Block8Kernel(
     final_reduce_initial_offset = 4
     tb_size = num_warps * 32
     compress_ratio = 128
-    state_block_size = 8
     rcp_ln2 = 1.4426950408889634
 
     @dataclass(frozen=True, slots=True)
     class CompileKey:
         head_size: int
         state_width: int
+        state_block_size: int = 8
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -1116,7 +1116,7 @@ class SparseAttnCompressC128Block8Kernel(
         )
         tb_size = SparseAttnCompressC128Block8Kernel.tb_size
         compress_ratio = SparseAttnCompressC128Block8Kernel.compress_ratio
-        state_block_size = SparseAttnCompressC128Block8Kernel.state_block_size
+        state_block_size = compile_key.state_block_size
         rcp_ln2 = SparseAttnCompressC128Block8Kernel.rcp_ln2
         head_dim = compile_key.head_size
         num_splits = head_dim // head_tile
@@ -1227,15 +1227,23 @@ class SparseAttnCompressC128Block8Kernel(
                     local_sum[e] = Float32(0.0)
                     local_product[e] = Float32(0.0)
 
-                first_block_index = start // Int64(state_block_size)
-                warp_block_index = first_block_index + (warp_id * 2).to(Int64)
+                if const_expr(state_block_size == 8):
+                    first_block_index = start // Int64(state_block_size)
+                    warp_block_index = first_block_index + (warp_id * 2).to(Int64)
+                    warp_offset = Int64(0)
+                else:
+                    warp_start = start + (warp_id * rows_per_warp).to(Int64)
+                    warp_block_index = warp_start // Int64(state_block_size)
+                    warp_offset = warp_start % Int64(state_block_size)
                 block0_i32 = Int32(0)
                 block1_i32 = Int32(0)
                 if lane_id == 0:
                     block0_i32 = block_table[req_idx, warp_block_index]
-                    block1_i32 = block_table[req_idx, warp_block_index + Int64(1)]
+                    if const_expr(state_block_size == 8):
+                        block1_i32 = block_table[req_idx, warp_block_index + Int64(1)]
                 block0_i32 = cute.arch.shuffle_sync(block0_i32, offset=0)
-                block1_i32 = cute.arch.shuffle_sync(block1_i32, offset=0)
+                if const_expr(state_block_size == 8):
+                    block1_i32 = cute.arch.shuffle_sync(block1_i32, offset=0)
 
                 cp_f32x2 = cute.make_copy_atom(
                     cute.nvgpu.CopyUniversalOp(), Float32, num_bits_per_copy=64
@@ -1248,7 +1256,10 @@ class SparseAttnCompressC128Block8Kernel(
 
                 for i in cutlass.range_constexpr(rows_per_warp):
                     block_number_i32 = block0_i32
-                    block_offset = Int64(i)
+                    if const_expr(state_block_size == 8):
+                        block_offset = Int64(i)
+                    else:
+                        block_offset = warp_offset + Int64(i)
                     if const_expr(i >= state_block_size):
                         block_number_i32 = block1_i32
                         block_offset = Int64(i - state_block_size)
@@ -1356,17 +1367,38 @@ class SparseAttnCompressC128Block8Kernel(
 
         return host_entrypoint
 
-    def dispatch(self, *, head_size: int, state_width: int) -> CompileKey:
-        return self.CompileKey(head_size=head_size, state_width=state_width)
-
-    def get_warmup_keys(self, vllm_config: Any) -> list[CompileKey]:
-        hf_config = vllm_config.model_config.hf_config
-        return self._trace_dispatch(self.dispatch)(
-            head_size=hf_config.head_dim,
-            state_width=hf_config.head_dim,
-            enabled="heavily_compressed_attention" in hf_config.layer_types,
-            _when=lambda *, enabled: enabled,
+    def dispatch(
+        self, *, head_size: int, state_width: int, state_block_size: int = 8
+    ) -> CompileKey:
+        return self.CompileKey(
+            head_size=head_size,
+            state_width=state_width,
+            state_block_size=state_block_size,
         )
+
+    def get_warmup_keys(
+        self, vllm_config: Any, *, state_cache_prefix: str | None = None
+    ) -> list[CompileKey]:
+        hf_config = vllm_config.model_config.hf_config
+        if state_cache_prefix is None:
+            return self._trace_dispatch(self.dispatch)(
+                head_size=hf_config.head_dim,
+                state_width=hf_config.head_dim,
+                enabled="heavily_compressed_attention" in hf_config.layer_types,
+                _when=lambda *, enabled: enabled,
+            )
+        context = vllm_config.compilation_config.static_forward_context
+        state = context[state_cache_prefix]
+        page_size = (
+            state.kv_cache.shape[1] if state.kv_cache.ndim == 3 else state.block_size
+        )
+        return [
+            self.dispatch(
+                head_size=hf_config.head_dim,
+                state_width=hf_config.head_dim,
+                state_block_size=page_size,
+            ),
+        ]
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
         head_size = compile_key.head_size
@@ -1430,7 +1462,11 @@ class SparseAttnCompressC128Block8Kernel(
         head_dim: int,
         compressed_kv: torch.Tensor | None = None,
     ) -> CuTeDSLLaunchSpec[SparseAttnCompressC128Block8Kernel.CompileKey]:
-        compile_key = self.dispatch(head_size=head_dim, state_width=head_dim)
+        compile_key = self.dispatch(
+            head_size=head_dim,
+            state_width=head_dim,
+            state_block_size=state_cache.shape[1],
+        )
         if compressed_kv is None:
             compressed_kv = torch.empty(
                 (num_actual, head_dim),
@@ -2273,12 +2309,13 @@ def split_kv_compress_norm_rope_insert_sparse_attn_cutedsl(
         and state_width == head_size
         and compress_ratio == 128
         and not overlap
-        and block_size == 8
+        and block_size == state_cache.shape[1]
+        and (block_size == 8 or (block_size >= 16 and block_size % 16 == 0))
     ):
         raise ValueError(
             "CuTe DSL split sparse-attn wrapper only supports the real "
             "DeepSeek V4 C128 layout: head_size=512, state_width=512, "
-            "compress_ratio=128, overlap=False, block_size=8."
+            "compress_ratio=128, overlap=False, state page of 8 or a multiple of 16."
         )
     if k_cache.ndim != 3:
         raise ValueError(
@@ -2436,11 +2473,12 @@ class SparseAttnCompressorCuteDSL:
                 "CuTe DSL sparse-attn compressor supports compress_ratio 4 or "
                 f"128, got {compress_ratio}.",
             )
-        if block_size != self.c128_compress.state_block_size:
+        if block_size != state_cache.shape[1] or not (
+            block_size == 8 or (block_size >= 16 and block_size % 16 == 0)
+        ):
             raise ValueError(
-                "CuTe DSL C128 sparse-attn compressor requires state-cache "
-                f"block_size={self.c128_compress.state_block_size}, got "
-                f"{block_size}."
+                f"Unsupported C128 state page size {block_size}. "
+                "Expected 8 or a multiple of 16."
             )
         compressed_kv = self.c128_compress(
             state_cache=state_cache,
