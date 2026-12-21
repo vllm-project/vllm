@@ -627,8 +627,10 @@ steps:
   - csrc/qwen4_exp/
   - vllm/models/qwen4_exp/common/
   - vllm/models/qwen4_exp/nvidia/
+  - vllm/model_executor/layers/fused_moe/all2all_utils.py
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/passthrough.py
   - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/test_hc_ops.py
   - tests/models/qwen4_exp/test_mega_moe.py
@@ -683,6 +685,7 @@ steps:
   num_devices: 2
   source_file_dependencies:
   - vllm/models/qwen4_exp/nvidia/cutedsl_mega_moe/
+  - vllm/models/qwen4_exp/nvidia/model.py
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/nvidia/
@@ -691,11 +694,12 @@ steps:
     - >-
       pytest -v -s
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep[2]"
+      "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_width_sweep_dep2_direct_and_streaming"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_no_compile_after_warmup[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_epoch_wraparound[2]"
       "tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe_kernels.py::test_race_stress[2]"
-    # The selection and config tests and the DEP2 server test (DEP4 cases skip).
-    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py
+    # The DEP2 tests; the 1-GPU and DEP4 steps run the rest of the file.
+    - pytest -v -s tests/models/qwen4_exp/nvidia/test_qwen4_mega_moe.py -k dep2
 
 - label: ":nvidia: (4xB200) Qwen4 Mega MoE DEP4"
   key: qwen4-mega-moe-dep4-4xb200

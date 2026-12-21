@@ -98,6 +98,7 @@ from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 from vllm.model_executor.utils import weights_already_processed
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import (
     qwen4_mega_moe_unsupported_reasons,
+    supports_current_device,
 )
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
     maybe_select_qwen4_mega_moe,
@@ -115,7 +116,6 @@ from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.variants import (
     default_tuning,
     select_variants,
 )
-from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.network_utils import get_open_port, get_open_ports_list
 
@@ -132,8 +132,8 @@ STREAMING_CAPACITY = 8192
 MAX_REL_L2 = 1e-2
 
 requires_sm100 = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
-    reason="The Qwen4 MoE megakernel requires SM100",
+    not supports_current_device(),
+    reason="The Qwen4 MoE megakernel requires SM100 or SM103",
 )
 
 
@@ -493,6 +493,7 @@ _W4A16 = _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4"))
             ("--all2all-timeout-seconds",),
         ),
         ({"capability": DeviceCapability(9, 0)}, ("device capability 9.0",)),
+        ({"capability": DeviceCapability(10, 7)}, ("device capability 10.7",)),
         ({"env": {"VLLM_BATCH_INVARIANT": "1"}}, ("VLLM_BATCH_INVARIANT=1",)),
         (_LOCALITY_DOMAINS, ("VLLM_USE_LOCALITY_DOMAINS=1",)),
         ({**_LOCALITY_DOMAINS, "auto": True}, ("VLLM_USE_LOCALITY_DOMAINS=1",)),

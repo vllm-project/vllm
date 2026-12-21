@@ -5,12 +5,15 @@ the tokens from their router logits.
 
 - `test_width_sweep`: a step at every kernel-variant boundary of the runtime
   (each `warmup_hints()` size and its neighbours, 1, 2, 3 and the capacity),
-  eager through the layer and as a CUDA graph replayed on new inputs, with
-  uniform, skewed and one-rank routing and with idle ranks, against a float64
-  reference and the stock FlashInfer CuTeDSL MoE on vLLM's top-k routing of
-  the same logits, which the kernels must reproduce. The stock MoE must meet
-  the same float64 bound, so against the exact layer the megakernel is not
-  less accurate than the stock MoE beyond twice that bound.
+  eager through the layer, eager on vLLM's top-k as with EPLB and as a CUDA
+  graph replayed on new inputs, with uniform, skewed and one-rank routing and
+  with idle ranks, against a float64 reference and the stock FlashInfer
+  CuTeDSL MoE on vLLM's top-k routing of the same logits, which the kernels
+  must reproduce. The stock MoE must meet the same float64 bound, so against
+  the exact layer the megakernel is not less accurate than the stock MoE
+  beyond twice that bound. `test_width_sweep_dep2_direct_and_streaming` runs
+  it at DEP4's switch points of FC2's direct writes and the streaming
+  dispatch on DEP2, which does not run them otherwise.
 - `test_no_compile_after_warmup`: after the layer's warmup a step at those
   sizes compiles no kernel, and every rank compiled the same kernels.
 - `test_race_stress`: CUDA graphs of back-to-back steps of mixed sizes, one
@@ -29,6 +32,7 @@ import math
 import random
 from collections.abc import Generator
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import cutlass.cute as cute
 import pytest
@@ -51,9 +55,12 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
 from vllm import _custom_ops as ops
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import (
+    supports_current_device,
+)
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.layout import MAX_CHUNKS, MAX_GROUPS
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import get_workspace
-from vllm.platforms import current_platform
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.variants import SWITCH_POINTS
 from vllm.utils.network_utils import get_open_port
 
 CAPACITY = 8192
@@ -82,8 +89,8 @@ DELTA = 2e-5
 SKEW = 19.0
 
 requires_sm100 = pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
-    reason="The Qwen4 MoE megakernel requires SM100",
+    not supports_current_device(),
+    reason="The Qwen4 MoE megakernel requires SM100 or SM103",
 )
 
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -308,8 +315,22 @@ def _sweep_hints(workspace) -> list[int]:
     return sorted(h for h in hints if 1 <= h <= workspace.cap)
 
 
-def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
-    with dep_rank(env, port, CAPACITY) as vllm_config:
+def _width_sweep(
+    env: dict[str, str],
+    world_size: int,
+    port: int | None,
+    switch_points: dict[str, int] | None = None,
+):
+    """`switch_points` replace those of the EP size in `SWITCH_POINTS` and
+    limit the sweep to them and their neighbours."""
+    tuned = {
+        name: {**SWITCH_POINTS[name], world_size: point}
+        for name, point in (switch_points or {}).items()
+    }
+    with (
+        patch.dict(SWITCH_POINTS, tuned),
+        dep_rank(env, port, CAPACITY) as vllm_config,
+    ):
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
         experts = RandomExperts(1000, device)
@@ -324,7 +345,10 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
         idle_hints = {1, tuning.lamport_dispatch_max, tuning.tiny_sort + 1}
         pool = torch.cuda.graph_pool_handle()
         failures: list[str] = []
-        for hint in _sweep_hints(workspace):
+        hints = _sweep_hints(workspace)
+        if switch_points:
+            hints = sorted(p + d for p in switch_points.values() for d in (-1, 0, 1))
+        for hint in hints:
             tokens = _tokens_per_rank(hint, world_size)
             m = tokens[rank]
             seed = 7919 * rank + 31 * hint
@@ -340,6 +364,12 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
                 out = layer(x, logits)
             torch.accelerator.synchronize()
             case = f"rank {rank} hint {hint} eager"
+            failures += _compare(case, out, x, logits, reference, stock)
+
+            # the kernels with EPLB, on vLLM's top-k of the same logits
+            out = mega_moe(x, *route(x, logits), torch.empty_like(x), hint)
+            torch.accelerator.synchronize()
+            case = f"rank {rank} hint {hint} on vLLM's top-k"
             failures += _compare(case, out, x, logits, reference, stock)
 
             # a captured step replayed on new skewed inputs, with tied logits
@@ -447,8 +477,8 @@ def _race_stress(
     one rank runs a chain of 0-16 element-wise kernels (up to ~80 us) before
     one step, on its stream (the rank enters the step late) or on a second
     stream (the rank's kernels of the step slow down at random points). Every
-    row must stay within the run-to-run bound of the same step run alone and
-    synchronized."""
+    row, written into a NaN-filled output, must stay within the run-to-run
+    bound of the same step run alone and synchronized."""
     with dep_rank(env, port, CAPACITY):
         rank = torch.distributed.get_rank()
         device = torch.device("cuda", torch.accelerator.current_device_index())
@@ -492,6 +522,7 @@ def _race_stress(
                             for _ in range(kernels):
                                 busy.add_(1.0)
                     out = steps[hint][-1]
+                    out.fill_(float("nan"))
                     mega_moe.route(*steps[hint], num_tokens_hint=hint)
                     error = (out.float() - expected[hint].float()).norm(dim=1)
                     bad[index] += (~(error <= TAU_PAIR * norms[hint])).sum()
@@ -601,6 +632,13 @@ def test_width_sweep(ep: int):
     """Every kernel variant the runtime can pick, at and around its switch
     points, matches float64 and the stock MoE within the derived bound."""
     _run(_width_sweep, ep)
+
+
+@requires_sm100
+def test_width_sweep_dep2_direct_and_streaming():
+    """FC2's direct writes and the streaming dispatch, which DEP2 (the EP size
+    of the required CI) does not run, at DEP4's switch points on DEP2."""
+    _run(_width_sweep, 2, {"DIRECT_MIN": 513, "STREAM_MIN": 6400})
 
 
 @requires_sm100
