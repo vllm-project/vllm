@@ -7,7 +7,7 @@ import signal
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Generator, Sequence, Sized
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
@@ -61,6 +61,7 @@ from vllm.utils.gc_utils import (
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
+from vllm.utils.wait_slice import DeadlineSlice, slice_seconds
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core import kv_cache_utils
@@ -1383,6 +1384,31 @@ _INPUT_SPIN_DURATION_S = 1.0
 _INPUT_POLL_INTERVAL_S = 0.001
 
 
+def _new_input_queue() -> queue.Queue[tuple[EngineCoreRequestType, Any]]:
+    """The input queue. With the futex MessageQueue backend it rings a doorbell
+    after every put, so the engine thread can park until a step's output OR a
+    new input arrives (MessageQueue.spin_until_readable) instead of spinning,
+    and its empty() and qsize() are lock-free snapshots (SnapshotQueue), so the
+    engine loop's checks never wait for a put or get. With the stock backend it
+    is a plain queue.Queue."""
+    from vllm.distributed.device_communicators.shm_doorbell import (
+        DoorbellQueue,
+        new_doorbell,
+    )
+
+    doorbell = new_doorbell(envs.VLLM_SHM_WAIT_BACKEND, fd=True)
+    if doorbell is None:
+        return queue.Queue()
+    return DoorbellQueue(doorbell)
+
+
+def _wakeup_events_enabled(input_queue: queue.Queue[Any]) -> bool:
+    """Whether an idle engine core sleeps until an input arrives: only the futex
+    wait backend's input queue has a doorbell, and an input queue without one
+    (VLLM_SHM_WAIT_BACKEND=stock) keeps the timed polling."""
+    return getattr(input_queue, "doorbell", None) is not None
+
+
 class EngineCoreProc(EngineCore):
     """ZMQ-wrapper for running EngineCore in background process."""
 
@@ -1390,6 +1416,18 @@ class EngineCoreProc(EngineCore):
     addresses: EngineZmqAddresses
     # Whether _report_idle() last reported the engine as idle.
     _reported_idle = False
+    # Set from the input queue in __init__ (_wakeup_events_enabled).
+    _wakeup_events: bool = False
+    # The step wait's park slice, set in __init__ (off: one park per wait).
+    _step_wait_slice: DeadlineSlice = DeadlineSlice(0.0)
+
+    @staticmethod
+    def _step_wait_slice_for(executor: Any, slice_s: float) -> DeadlineSlice:
+        """The step wait's slice: `slice_s` for a local output reader (a futex
+        park); none when this engine reads step outputs from another node (a
+        socket poll, once per wait)."""
+        remote = bool(getattr(executor, "step_output_reader_is_remote", False))
+        return DeadlineSlice(0.0 if remote else slice_s)
 
     @instrument(span_name="EngineCoreProc init")
     def __init__(
@@ -1404,11 +1442,15 @@ class EngineCoreProc(EngineCore):
         *,
         engine_index: int = 0,
     ):
-        self.input_queue = queue.Queue[tuple[EngineCoreRequestType, Any]]()
+        self.input_queue = _new_input_queue()
         self.output_queue = queue.Queue[tuple[int, EngineCoreOutputs] | bytes]()
         # Inputs taken from input_queue while waiting for a step's output that
         # must not be handled until the step completes (see _wait_for_output).
         self._deferred_inputs = deque[tuple[EngineCoreRequestType, Any]]()
+        # The longest single park in _wait_for_output with a local output reader
+        # (see vllm.utils.wait_slice). Read here, so that a bad value stops
+        # startup; the executor decides whether it applies.
+        step_wait_slice = slice_seconds("VLLM_ENGINE_STEP_WAIT_SLICE")
 
         executor_fail_callback = lambda: self.input_queue.put_nowait(
             (EngineCoreRequestType.EXECUTOR_FAILED, b"")
@@ -1472,6 +1514,17 @@ class EngineCoreProc(EngineCore):
                 executor_fail_callback,
                 internal_dp_balancing,
             )
+            self._step_wait_slice = self._step_wait_slice_for(
+                self.model_executor, step_wait_slice
+            )
+
+            # Wake this engine when a grammar finishes compiling, so it need not
+            # poll for it while idle (see _process_engine_step).
+            self._wakeup_events = _wakeup_events_enabled(self.input_queue)
+            if self._wakeup_events:
+                self.structured_output_manager.grammar_ready_callback = lambda: (
+                    self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
+                )
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (
@@ -1988,9 +2041,36 @@ class EngineCoreProc(EngineCore):
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
         if not model_executed and self.scheduler.has_requests():
-            time.sleep(0.001)
+            if not self._deferred_inputs and self._can_wait_for_wakeup():
+                # Every pending request waits for something posted to the input
+                # queue (a compiled grammar or more streaming input): sleep until
+                # an input arrives instead of polling every millisecond. Not with
+                # an input deferred during the step: that one is handled first.
+                # Nothing to step meanwhile: report idle, as for streaming input
+                # (_process_input_queue reports the resume).
+                self._report_idle(True)
+                with get_watch_dog().disable():
+                    self._deferred_inputs.append(self.input_queue.get())
+            elif not self._deferred_inputs:
+                # Wait at most 1 ms for an input, checked last: one already
+                # queued (or deferred during the step) is handled at once, and
+                # with the input queue's doorbell (the futex backend) one that
+                # arrives during the wait ends it. Transfer completions are
+                # still found only by stepping, hence the cap.
+                wait_for_put = getattr(self.input_queue, "wait_for_put", None)
+                if wait_for_put is not None:
+                    wait_for_put(0.001)
+                elif self.input_queue.empty():
+                    time.sleep(0.001)
 
         return model_executed
+
+    def _can_wait_for_wakeup(self) -> bool:
+        return (
+            self._wakeup_events
+            and self.is_running()
+            and self.scheduler.is_idle_until_wakeup()
+        )
 
     def _notify_idle_state_callbacks(self) -> None:
         while self._idle_state_callbacks:
@@ -2048,12 +2128,16 @@ class EngineCoreProc(EngineCore):
     ) -> bool:
         """Handle new requests and aborts while waiting for a step's output."""
         poll: Callable[[], bool] | None = getattr(future, "poll", None)
-        wait_briefly: Callable[[Sized, float], None] | None = getattr(
-            future, "wait_briefly", None
-        )
+        wait_briefly: Callable[..., None] | None = getattr(future, "wait_briefly", None)
         if poll is not None and wait_briefly is not None:
             pending_inputs = self.input_queue.queue
+            # Rung after every put to input_queue (see _new_input_queue): lets a
+            # futex-mode response queue park until output OR input arrives,
+            # instead of spinning.
+            doorbell = getattr(self.input_queue, "doorbell", None)
             spin_deadline = time.monotonic() + _INPUT_SPIN_DURATION_S
+            step_slice = self._step_wait_slice
+            step_slice.begin()
             while not self._deferred_inputs and not poll():
                 if pending_inputs:
                     req = self.input_queue.get_nowait()
@@ -2066,8 +2150,14 @@ class EngineCoreProc(EngineCore):
                         self._deferred_inputs.append(req)
                 elif time.monotonic() < spin_deadline:
                     # Spin on something cheaper than poll(), to leave the GIL
-                    # free more of the time for the input and output threads.
-                    wait_briefly(pending_inputs, spin_deadline)
+                    # free more of the time for the input and output threads,
+                    # or park until output or input when a doorbell is rung,
+                    # one slice at a time, to keep this CPU out of deep idle
+                    # states (see vllm.utils.wait_slice).
+                    until = spin_deadline
+                    if doorbell is not None:
+                        until = step_slice.park_deadline(spin_deadline)
+                    wait_briefly(pending_inputs, until, doorbell)
                 elif stop_on_add:
                     # A new request could use the free batch slot, so keep
                     # checking, but without holding the GIL.
@@ -3047,6 +3137,30 @@ class DPEngineCoreProc(EngineCoreProc):
 
         raise SystemExit
 
+    def _can_wait_for_wakeup(self) -> bool:
+        # Ranks step in lockstep: an idle rank keeps running dummy batches while
+        # any peer has work, so it must not block on its own input queue.
+        return False
+
+    def _add_is_waiting(self) -> bool:
+        """A new request waits in the deferred inputs or the input queue, and
+        this rank would schedule it: no pause is pending and the scheduler is
+        unpaused. Aborts, utility calls, wave starts and KV cleanup markers
+        (which need no model execution) do not count."""
+        if self.pending_pause or self.scheduler.pause_state != PauseState.UNPAUSED:
+            return False
+
+        def new_work(inputs) -> bool:
+            return any(
+                kind == EngineCoreRequestType.ADD and not request[0].abort_immediately
+                for kind, request in inputs
+            )
+
+        if new_work(self._deferred_inputs):
+            return True
+        with self.input_queue.mutex:
+            return new_work(self.input_queue.queue)
+
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
@@ -3055,6 +3169,12 @@ class DPEngineCoreProc(EngineCoreProc):
             self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
         ):
             return True
+
+        # Check for new requests last, just before the vote: one that arrived
+        # during this step or its dummy batch keeps the wave running, instead of
+        # the wave ending and the next one starting through the coordinator.
+        if not local_unfinished:
+            local_unfinished = self._add_is_waiting()
 
         has_unfinished, pause_consensus, scheduler_states = (
             self.vllm_config.parallel_config.sync_dp_state(
