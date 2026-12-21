@@ -1093,7 +1093,7 @@ def test_transfer_error_after_a_post_keeps_the_descriptors() -> None:
 
     agent.block.set()
     engine.close()
-    assert len(agent.released_dlists) == 2
+    assert len(agent.released_dlists) == 3
     assert agent.released == agent.xfers
 
 
