@@ -461,6 +461,14 @@ const DEFINITIONS: &[Definition] = &[
         labels: &["tier", "resource"],
         kind: Kind::Gauge,
     },
+    // `FileSystemTierManager.build_metric_definitions`, declared only with
+    // `checksum_blocks`, which only then reports it.
+    Definition {
+        name: "vllm:kv_offload_tiering_checksum_failures",
+        help: "Number of blocks that failed checksum verification",
+        labels: &[],
+        kind: Kind::Counter,
+    },
 ];
 
 /// Constructor of histograms with fixed bucket bounds.
@@ -902,5 +910,37 @@ mod tests {
             vllm:kvcr_transfer_blocks_total{model_name="model",engine="0",tier="1:kvcr",operation="remote_deliver"} 2.0
             vllm:kvcr_transfer_bytes_total{model_name="model",engine="0",tier="1:kvcr",operation="remote_deliver"} 8192.0
             vllm:kvcr_unserved_blocks_total{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",reason="not_resident"} 128.0"##]].assert_eq(&kvcr_series());
+    }
+
+    /// Records the checksum-failure counter of the FS secondary tier, which
+    /// arrives in the same `OffloadingConnectorStats` payload once the tier's
+    /// `checksum_blocks` is set.
+    #[test]
+    fn fs_tier_stats_are_recorded_into_fs_tier_metrics() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
+        let checksum_failures_series = || {
+            metrics
+                .render()
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("vllm:kv_offload_tiering_checksum_failures"))
+                .sorted()
+                .join("\n")
+        };
+
+        let stats = OffloadingStats {
+            data: BTreeMap::from([(
+                "vllm:kv_offload_tiering_checksum_failures".to_string(),
+                BTreeMap::from([(Vec::new(), OffloadingSample::Value(1.0))]),
+            )]),
+            info: None,
+        };
+        handles.kv_connector.record(&KvConnectorStats::Offloading(stats));
+
+        expect![[r##"
+            # HELP vllm:kv_offload_tiering_checksum_failures Number of blocks that failed checksum verification.
+            # TYPE vllm:kv_offload_tiering_checksum_failures counter
+            vllm:kv_offload_tiering_checksum_failures_total{model_name="model",engine="0"} 1.0"##]].assert_eq(&checksum_failures_series());
     }
 }

@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "fs_io_checksum.h"
+
 #if defined(O_DIRECT)
 constexpr int kODirectFlag = O_DIRECT;
 #else
@@ -47,7 +49,8 @@ constexpr int kShortWrite = -2;
 // subsequent cleanup call can overwrite it. On failure, the temp file is
 // removed.
 inline int _store_block(const char* tmp_path, const char* dest_path,
-                        const char* src, size_t size, bool use_o_direct) {
+                        const char* src, size_t size, bool use_o_direct,
+                        bool checksum) {
   if (access(dest_path, F_OK) == 0) {
     return kAlreadyPresent;
   }
@@ -67,6 +70,14 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
   if (written < 0 || static_cast<size_t>(written) != size) {
     const int err = written < 0 ? errno : kShortWrite;
     close(fd);  // Best-effort cleanup; the real error is already captured.
+    unlink(tmp_path);
+    return err;
+  }
+
+  // Before the rename, so a published block never lacks it.
+  if (checksum && set_checksum_xattr(fd, crc32c(src, size)) != 0) {
+    const int err = errno;
+    close(fd);
     unlink(tmp_path);
     return err;
   }
@@ -98,8 +109,10 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
 // corruption. Open failures and read errors (bytes_read < 0) are
 // transient/ambiguous and leave the file untouched; a close failure after a
 // full read is harmless and does not fail the load.
+// With `checksum`, a CRC32C mismatch also removes the file and returns
+// kChecksumMismatch.
 inline int _load_block(const char* source_path, char* dst, size_t size,
-                       bool use_o_direct) {
+                       bool use_o_direct, bool checksum) {
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(source_path, O_RDONLY | o_direct_flag, 0);
   if (fd < 0) {
@@ -118,6 +131,17 @@ inline int _load_block(const char* source_path, char* dst, size_t size,
     close(fd);
     unlink(source_path);
     return EIO;
+  }
+
+  if (checksum) {
+    const int err = verify_checksum(fd, dst, size);
+    if (err != 0) {
+      close(fd);
+      if (err == kChecksumMismatch) {
+        unlink(source_path);
+      }
+      return err;
+    }
   }
 
   // A close error after a successful full read is harmless: the data is
@@ -213,6 +237,8 @@ static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
+/// @param checksum     bool – record each block's CRC32C as an extended
+///                     attribute before publishing it (default False).
 /// @return int – number of blocks transferred; blocks already on disk at the
 ///                pre-check are skipped.
 /// @note Releases the GIL for the entire batch. Raises on first error.
@@ -221,10 +247,11 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
   PyObject* dest_paths_obj = nullptr;
   PyObject* buffers_obj = nullptr;
   int use_o_direct = 1;
+  int checksum = 0;
 
-  if (!PyArg_ParseTuple(args, "O!O!O!|p", &PyList_Type, &tmp_paths_obj,
+  if (!PyArg_ParseTuple(args, "O!O!O!|pp", &PyList_Type, &tmp_paths_obj,
                         &PyList_Type, &dest_paths_obj, &PyList_Type,
-                        &buffers_obj, &use_o_direct)) {
+                        &buffers_obj, &use_o_direct, &checksum)) {
     return nullptr;
   }
 
@@ -254,9 +281,9 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
   {
     Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
       const char* buf = static_cast<const char*>(buffers[i].buf);
-      const int err =
-          _store_block(tmp_paths[i], dest_paths[i], buf,
-                       static_cast<size_t>(buffers[i].len), use_o_direct);
+      const int err = _store_block(tmp_paths[i], dest_paths[i], buf,
+                                   static_cast<size_t>(buffers[i].len),
+                                   use_o_direct, checksum);
       if (err == kAlreadyPresent) {
         continue;
       }
@@ -297,14 +324,18 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
+/// @param checksum     bool – verify each block against its recorded CRC32C
+///                     (default False). A mismatch raises EBADMSG with
+///                     `checksum_failed` set.
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   PyObject* source_paths_obj = nullptr;
   PyObject* buffers_obj = nullptr;
   int use_o_direct = 1;
+  int checksum = 0;
 
-  if (!PyArg_ParseTuple(args, "O!O!|p", &PyList_Type, &source_paths_obj,
-                        &PyList_Type, &buffers_obj, &use_o_direct)) {
+  if (!PyArg_ParseTuple(args, "O!O!|pp", &PyList_Type, &source_paths_obj,
+                        &PyList_Type, &buffers_obj, &use_o_direct, &checksum)) {
     return nullptr;
   }
 
@@ -331,7 +362,7 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
       char* buf = static_cast<char*>(buffers[i].buf);
       const int err =
           _load_block(source_paths[i], buf, static_cast<size_t>(buffers[i].len),
-                      use_o_direct);
+                      use_o_direct, checksum);
       if (err != 0) {
         failed_index = i;
         failure_errno = err;
@@ -344,8 +375,9 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   release_buffer_list(buffers);
 
   if (failed_index >= 0) {
+    const bool checksum_failed = failure_errno == kChecksumMismatch;
     // PyErr_SetFromErrnoWithFilename() reads the errno to format exception.
-    errno = failure_errno;
+    errno = checksum_failed ? EBADMSG : failure_errno;
     PyErr_SetFromErrnoWithFilename(PyExc_OSError, source_paths[failed_index]);
     // Attach the number of blocks that loaded before the failure so the tier
     // can keep them (partial success). failed_index == count of blocks read OK.
@@ -357,6 +389,9 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
       if (num != nullptr) {
         PyObject_SetAttrString(evalue, "num_succeeded", num);
         Py_DECREF(num);
+      }
+      if (checksum_failed) {
+        PyObject_SetAttrString(evalue, "checksum_failed", Py_True);
       }
     }
     PyErr_Restore(etype, evalue, etb);
@@ -374,7 +409,8 @@ static PyMethodDef fs_io_C_methods[] = {
     {"batch_store_block", batch_store_block, METH_VARARGS,
      "batch_store_block(tmp_paths: list[str], dest_paths: list[str],\n"
      "                  buffers: list[bytes-like],\n"
-     "                  use_o_direct: bool = True) -> int\n"
+     "                  use_o_direct: bool = True,\n"
+     "                  checksum: bool = False) -> int\n"
      "\n"
      "Store a batch of blocks, each from its own buffer, to disk. Returns the "
      "number transferred; blocks already on disk are skipped. Raises on first "
@@ -382,7 +418,8 @@ static PyMethodDef fs_io_C_methods[] = {
     {"batch_load_block", batch_load_block, METH_VARARGS,
      "batch_load_block(source_paths: list[str],\n"
      "                 buffers: list[writable bytes-like],\n"
-     "                 use_o_direct: bool = True) -> None\n"
+     "                 use_o_direct: bool = True,\n"
+     "                 checksum: bool = False) -> None\n"
      "\n"
      "Load a batch of blocks from disk into corresponding buffers. "
      "Raises on first error."},

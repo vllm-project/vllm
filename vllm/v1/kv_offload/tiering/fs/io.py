@@ -8,6 +8,8 @@ import os
 import threading
 import uuid
 
+from vllm.v1.kv_offload.tiering.fs.checksum import record_checksum, verify_checksum
+
 try:
     from vllm.fs_io_C import (  # pyright: ignore[reportMissingImports]
         batch_load_block as batch_load_block_C,
@@ -93,6 +95,7 @@ def _store_block(
     offset: int,
     block_size: int,
     use_o_direct: bool = True,
+    checksum: bool = False,
 ) -> bool:
     """Write to a temp file then atomically replace the target.
 
@@ -129,6 +132,9 @@ def _store_block(
                     "This could be a hardware error or the filesystem may be "
                     "full (ENOSPC)"
                 )
+            if checksum:
+                # Before the rename, so a published block never lacks it.
+                record_checksum(fd, view_slice)
         finally:
             os.close(fd)
         try:
@@ -155,10 +161,11 @@ def _load_block(
     offset: int,
     block_size: int,
     use_o_direct: bool = True,
+    checksum: bool = False,
 ) -> None:
     """Read one KV block from disk; remove the file only on a provable short
     read (a too-short file is genuine corruption) and leave it untouched on any
-    other error."""
+    other error. With *checksum*, a mismatch also removes the file."""
     fd: int | None = None
     view_slice = view.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
@@ -177,6 +184,8 @@ def _load_block(
                     cleanup_exc,
                 )
             raise OSError(f"Short read: expected {block_size} bytes, read {bytes_read}")
+        if checksum:
+            verify_checksum(fd, source_path, view_slice)
     finally:
         if fd is not None:
             os.close(fd)
@@ -188,6 +197,7 @@ def batch_store_block(
     offsets: list[int],
     block_size: int,
     use_o_direct: bool = True,
+    checksum: bool = False,
 ) -> int:
     """Store a batch of KV blocks from a shared buffer to disk in one call.
 
@@ -206,9 +216,11 @@ def batch_store_block(
         view_B = view.cast("B")
         view_slices = [view_B[x : x + block_size] for x in offsets]
         tmp_paths = [p + _get_tmp_suffix() for p in paths]
-        return batch_store_block_C(tmp_paths, paths, view_slices, use_o_direct)
+        return batch_store_block_C(
+            tmp_paths, paths, view_slices, use_o_direct, checksum
+        )
     return sum(
-        _store_block(path, view, offset, block_size, use_o_direct)
+        _store_block(path, view, offset, block_size, use_o_direct, checksum)
         for path, offset in zip(paths, offsets)
     )
 
@@ -219,6 +231,7 @@ def batch_load_block(
     offsets: list[int],
     block_size: int,
     use_o_direct: bool = True,
+    checksum: bool = False,
 ) -> None:
     """Load a batch of KV blocks from disk into a shared buffer in one call.
 
@@ -226,17 +239,18 @@ def batch_load_block(
     Raises on first error (see _load_block for the delete-on-short-read policy).
     On failure the raised OSError carries `num_succeeded` = the number of
     blocks loaded before the failing one, so the tier can keep them.
+    With *checksum*, a mismatch raises `EBADMSG` with `checksum_failed` set.
     """
     _validate_offsets(view, offsets, block_size)
 
     if _HAS_FSIO_C:
         view_B = view.cast("B")
         view_slices = [view_B[x : x + block_size] for x in offsets]
-        return batch_load_block_C(paths, view_slices, use_o_direct)
+        return batch_load_block_C(paths, view_slices, use_o_direct, checksum)
     else:
         for i, (path, offset) in enumerate(zip(paths, offsets)):
             try:
-                _load_block(path, view, offset, block_size, use_o_direct)
+                _load_block(path, view, offset, block_size, use_o_direct, checksum)
             except OSError as exc:
                 # Blocks 0..i-1 loaded fine; record the count for partial keep.
                 # The C path sets the same attribute via PyObject_SetAttrString.
