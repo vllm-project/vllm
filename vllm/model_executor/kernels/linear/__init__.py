@@ -6,7 +6,7 @@ and their selectors. Import kernels from here rather than from the scheme
 subpackages; add new kernels and selectors here too.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
 import torch
@@ -1514,57 +1514,70 @@ def init_nvfp4_linear_kernel(
     )
 
 
+_KERNEL_REGISTRIES: dict[str, dict[PlatformEnum, list]] = {
+    "mp": _POSSIBLE_KERNELS,
+    "int8": _POSSIBLE_INT8_KERNELS,
+    "fp8": _POSSIBLE_FP8_KERNELS,
+    "fp8_block": _POSSIBLE_FP8_BLOCK_KERNELS,
+    "mxfp8": _POSSIBLE_MXFP8_KERNELS,
+    "nvfp4": _POSSIBLE_NVFP4_KERNELS,
+    "mxfp4": _POSSIBLE_MXFP4_KERNELS,
+    "mxfp6": _POSSIBLE_MXFP6_KERNELS,
+}
+
+
 def register_linear_kernel(
     kernel_class: type,
     platform: PlatformEnum,
     kernel_type: str = "mp",
+    *,
+    prepend: bool = False,
+    backend: str | Sequence[str] | None = None,
 ) -> None:
     """Register a new linear kernel class to be considered in kernel selection.
 
     Args:
-        kernel_class (type): The kernel class to register.
-        platform (PlatformEnum): The platform for which this kernel is applicable.
-        kernel_type (str): The type of the kernel, either "mp", "int8", "fp8",
-            "fp8_block", "mxfp8", "nvfp4", "mxfp4" or "mxfp6". Defaults to "mp".
+        kernel_class: The kernel class to register.
+        platform: The platform for which this kernel is applicable.
+        kernel_type: The type of the kernel, either `"mp"`, `"int8"`, `"fp8"`,
+            `"fp8_block"`, `"mxfp8"`, `"nvfp4"`, `"mxfp4"`, or `"mxfp6"`.
+            Defaults to `"mp"`.
+        prepend: If `True`, insert at index 0 of the platform's candidate list
+            instead of appending. Ignored if `kernel_class` is already
+            registered for `(platform, kernel_type)`. Defaults to `False`.
+        backend: Optional existing `--linear-backend` name(s) (excluding
+            `"auto"`) to associate `kernel_class` with in
+            `_LINEAR_BACKEND_KERNEL_MAP`.
 
     Raises:
-        ValueError: If the kernel_type is not recognized.
+        ValueError: If `kernel_type` or any `backend` name is not recognized.
 
     """
-    if kernel_type == "mp":
-        if platform not in _POSSIBLE_KERNELS:
-            _POSSIBLE_KERNELS[platform] = []
-        _POSSIBLE_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "int8":
-        if platform not in _POSSIBLE_INT8_KERNELS:
-            _POSSIBLE_INT8_KERNELS[platform] = []
-        _POSSIBLE_INT8_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "fp8":
-        if platform not in _POSSIBLE_FP8_KERNELS:
-            _POSSIBLE_FP8_KERNELS[platform] = []
-        _POSSIBLE_FP8_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "fp8_block":
-        if platform not in _POSSIBLE_FP8_BLOCK_KERNELS:
-            _POSSIBLE_FP8_BLOCK_KERNELS[platform] = []
-        _POSSIBLE_FP8_BLOCK_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "mxfp8":
-        if platform not in _POSSIBLE_MXFP8_KERNELS:
-            _POSSIBLE_MXFP8_KERNELS[platform] = []
-        _POSSIBLE_MXFP8_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "nvfp4":
-        if platform not in _POSSIBLE_NVFP4_KERNELS:
-            _POSSIBLE_NVFP4_KERNELS[platform] = []
-        _POSSIBLE_NVFP4_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "mxfp4":
-        if platform not in _POSSIBLE_MXFP4_KERNELS:
-            _POSSIBLE_MXFP4_KERNELS[platform] = []
-        _POSSIBLE_MXFP4_KERNELS[platform].append(kernel_class)
-    elif kernel_type == "mxfp6":
-        if platform not in _POSSIBLE_MXFP6_KERNELS:
-            _POSSIBLE_MXFP6_KERNELS[platform] = []
-        _POSSIBLE_MXFP6_KERNELS[platform].append(kernel_class)
-    else:
+    registry = _KERNEL_REGISTRIES.get(kernel_type)
+    if registry is None:
         raise ValueError(f"Unrecognized kernel type: {kernel_type}")
+
+    backends: tuple[str, ...] = ()
+    if backend is not None:
+        backends = (backend,) if isinstance(backend, str) else tuple(backend)
+        if not backends:
+            raise ValueError("backend sequence must not be empty")
+        invalid = [b for b in backends if b not in _LINEAR_BACKEND_KERNEL_MAP]
+        if invalid:
+            raise ValueError(
+                f"Unrecognized linear backend(s): {invalid}. "
+                f"Expected one of {sorted(_LINEAR_BACKEND_KERNEL_MAP)}."
+            )
+
+    candidates = registry.setdefault(platform, [])
+    if kernel_class not in candidates:
+        if prepend:
+            candidates.insert(0, kernel_class)
+        else:
+            candidates.append(kernel_class)
+
+    for backend_name in backends:
+        _LINEAR_BACKEND_KERNEL_MAP[backend_name].add(kernel_class)
 
 
 __all__ = [
