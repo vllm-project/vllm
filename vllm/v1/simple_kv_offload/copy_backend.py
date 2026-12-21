@@ -20,6 +20,19 @@ from vllm.v1.simple_kv_offload.cuda_mem_ops import (
 )
 
 
+def _drain_pending_d2h(q: queue.SimpleQueue) -> None:
+    """Release any queued store handles left behind if `_copy_loop` exits."""
+    while True:
+        try:
+            item = q.get_nowait()
+        except queue.Empty:
+            return
+        if item is not None:
+            pending_d2h = item[-1]
+            if pending_d2h is not None:
+                pending_d2h.mark_done()
+
+
 class DmaCopyBackend:
     """cuMemcpyBatchAsync copy backend (background thread)."""
 
@@ -103,6 +116,10 @@ class DmaCopyBackend:
             self._queue.put(None)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
+        if self._queue is not None and (
+            self._thread is None or not self._thread.is_alive()
+        ):
+            _drain_pending_d2h(self._queue)
 
     @staticmethod
     def _copy_loop(
@@ -112,31 +129,34 @@ class DmaCopyBackend:
         store_stream: torch.cuda.Stream,
     ) -> None:
         current_platform.set_device(device)
-        while True:
-            item = q.get()
-            if item is None:
-                return
-            (
-                src_blocks,
-                dst_blocks,
-                params,
-                is_store,
-                event_idx,
-                events_list,
-                wait_event,
-                pending_d2h,
-            ) = item
-            stream = store_stream if is_store else load_stream
-            try:
-                if wait_event is not None:
-                    stream.wait_event(wait_event)
-                copy_blocks(src_blocks, dst_blocks, params)
-                event = torch.Event()
-                event.record(stream)
-                if pending_d2h is not None:
-                    pending_d2h.set_done_check(event.query)
-                events_list.append((event_idx, event))
-            except BaseException:
-                if pending_d2h is not None:
-                    pending_d2h.mark_done()
-                raise
+        try:
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                (
+                    src_blocks,
+                    dst_blocks,
+                    params,
+                    is_store,
+                    event_idx,
+                    events_list,
+                    wait_event,
+                    pending_d2h,
+                ) = item
+                stream = store_stream if is_store else load_stream
+                try:
+                    if wait_event is not None:
+                        stream.wait_event(wait_event)
+                    copy_blocks(src_blocks, dst_blocks, params)
+                    event = torch.Event()
+                    event.record(stream)
+                    if pending_d2h is not None:
+                        pending_d2h.set_done_check(event.query)
+                    events_list.append((event_idx, event))
+                except BaseException:
+                    if pending_d2h is not None:
+                        pending_d2h.mark_done()
+                    raise
+        finally:
+            _drain_pending_d2h(q)

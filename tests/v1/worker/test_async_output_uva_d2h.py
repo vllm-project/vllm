@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu import async_utils
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
     async_copy_to_np,
+    stream,
 )
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
@@ -96,6 +97,10 @@ def test_async_copy_to_np_uva_dtypes_shapes_and_fallbacks():
         torch.arange(64, dtype=torch.int64, device=dev).reshape(8, 8).T,  # non-contig
         torch.tensor([1.5, -0.0, float("inf")], dtype=torch.float16, device=dev),
         torch.tensor([0.0, -0.0, float("nan"), 3.25], dtype=torch.float32, device=dev),
+        # Singleton slices with non-unit stride (pass is_contiguous())
+        torch.tensor([[1.25, 2.5]], dtype=torch.float32, device=dev)[:, 0],
+        torch.tensor([[1.25, 2.5]], dtype=torch.float32, device=dev)[:, 1],
+        torch.tensor([[1.5, 2.5], [3.5, 4.5]], dtype=torch.float16, device=dev)[:1, :1],
         torch.tensor([1e-100, -1e100, 42.125], dtype=torch.float64, device=dev),
         torch.empty((0, 4), dtype=torch.int32, device=dev),  # empty
         torch.arange(20_000, dtype=torch.int64, device=dev),  # > 64 KiB DMA fallback
@@ -338,3 +343,105 @@ def test_async_output_uva_multi_step_stress():
             res = oldest.get_output()
             assert res.sampled_token_ids == [[expected]] * 16
     torch.accelerator.synchronize()
+
+
+def test_async_copy_to_np_uva_pool_cap_waits_on_stream_without_host_sync(monkeypatch):
+    """At pool cap, reusing an unretired freed slot orders via stream
+    `wait_event` instead of blocking the host with `ready_event.synchronize()`."""
+    dev = torch.device("cuda")
+    main_stream = torch.accelerator.current_stream()
+    slow_stream = torch.Stream(dev)
+    fast_stream = torch.Stream(dev)
+
+    # Fresh isolated pool capped at 2 slots.
+    monkeypatch.setattr(async_utils, "_UVA_D2H_MAX_SLOTS_PER_BUCKET", 2)
+    monkeypatch.setattr(async_utils, "_UVA_D2H_POOLS", {})
+    monkeypatch.setattr(async_utils, "_DEFAULT_4K_DEV_IDX", None)
+    monkeypatch.setattr(async_utils, "_DEFAULT_4K_POOL", None)
+
+    mat = torch.randn(2048, 2048, dtype=torch.float16, device=dev)
+    t0 = torch.full((8,), 10, dtype=torch.int64, device=dev)
+    t1 = torch.full((8,), 111, dtype=torch.int64, device=dev)
+    t2 = torch.full((8,), 222, dtype=torch.int64, device=dev)
+    # Warm up matmul so launch latency does not mask stream overlap.
+    _ = mat @ mat
+    torch.accelerator.synchronize()
+
+    with _active_d2h():
+        # Slot 0 stays leased for the duration of the test.
+        arr0 = async_copy_to_np(t0)
+
+        # Slot 1 is queued behind heavy GPU work on `slow_stream`, then released
+        # immediately while its write has not retired yet.
+        slow_done = torch.Event(blocking=False)
+        with stream(slow_stream, main_stream):
+            y = mat
+            for _ in range(16):
+                y = y @ mat
+            arr1 = async_copy_to_np(t1)
+            slow_done.record(slow_stream)
+        del arr1
+
+        # Pool is now at cap (2) with slot 0 leased and slot 1 pending.
+        # Acquiring on `fast_stream` must not synchronize on the host, yet must
+        # order slot 1 write of `t2` after `slow_stream` write of `t1`.
+        with stream(fast_stream, main_stream):
+            arr2 = async_copy_to_np(t2)
+        did_not_block_host = not slow_done.query()
+
+        torch.accelerator.synchronize()
+        assert did_not_block_host, (
+            "Pool-cap slot reuse synchronized on the host instead of waiting on stream"
+        )
+        assert arr0.tolist() == [10] * 8
+        assert arr2.tolist() == [222] * 8
+
+
+def test_dma_copy_backend_releases_queued_store_handles_on_error(monkeypatch):
+    """If a load fails with a store queued behind it, `_copy_loop` releases
+    the queued store handle on exit so the global tracker drains cleanly."""
+    gpu = {"k": torch.ones((4, 4096), dtype=torch.int8, device="cuda")}
+    cpu = {"k": torch.zeros((4, 4096), dtype=torch.int8, device="cpu", pin_memory=True)}
+    backend = DmaCopyBackend()
+    backend.init(
+        gpu,
+        cpu,
+        gpu["k"].device,
+        torch.cuda.Stream(),
+        torch.cuda.Stream(),
+    )
+
+    entered_load = threading.Event()
+    release_load = threading.Event()
+
+    def failing_load(src_blocks, dst_blocks, params):
+        entered_load.set()
+        assert release_load.wait(timeout=5.0)
+        raise RuntimeError("simulated load failure")
+
+    thread_errors: list[BaseException | None] = []
+    monkeypatch.setattr(
+        threading, "excepthook", lambda args: thread_errors.append(args.exc_value)
+    )
+    monkeypatch.setattr(copy_backend_mod, "copy_blocks", failing_load)
+    events: list[tuple[int, torch.Event]] = []
+    try:
+        torch.accelerator.synchronize()
+        assert not has_inflight_d2h()
+
+        # Enqueue a failing load, wait until _copy_loop is inside it, then
+        # queue a store behind it before releasing the failure.
+        backend.launch_copy([0], [0], is_store=False, event_idx=0, events_list=events)
+        assert entered_load.wait(timeout=5.0)
+        backend.launch_copy([1], [1], is_store=True, event_idx=1, events_list=events)
+        assert has_inflight_d2h()
+
+        release_load.set()
+        assert backend._thread is not None
+        backend._thread.join(timeout=5.0)
+        assert not backend._thread.is_alive()
+        assert len(thread_errors) == 1 and isinstance(thread_errors[0], RuntimeError)
+        assert not has_inflight_d2h()
+    finally:
+        release_load.set()
+        backend.shutdown()

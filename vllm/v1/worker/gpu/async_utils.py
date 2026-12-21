@@ -459,12 +459,13 @@ class _UvaD2HPool:
             self._allocated += 1
             return slot
 
-        # At pool cap: wait on the oldest freed slot if one is available.
+        # At pool cap: order the current stream after the oldest freed slot
+        # without blocking the host runner thread.
         try:
             slot = self._free.popleft()
         except IndexError:
             return None
-        slot.ready_event.synchronize()
+        torch.accelerator.current_stream().wait_event(slot.ready_event)
         return slot
 
     def release(self, slot: _UvaD2HSlot) -> None:
@@ -533,7 +534,16 @@ def _sm_write_slot(x: torch.Tensor, slot: _UvaD2HSlot, nbytes: int) -> None:
     else:
         src = x.contiguous()
 
-    src_u8 = src.reshape(-1).view(torch.uint8)
+    src_1d = src.reshape(-1)
+    if src_1d.stride(0) != 1:
+        # Singleton slices (e.g., `(1, 2)[:, 0]`) report `is_contiguous() == True`
+        # while retaining a non-unit stride, which `.view(torch.uint8)` rejects.
+        src_1d = (
+            src_1d.as_strided((1,), (1,))
+            if src_1d.numel() == 1
+            else src_1d.contiguous()
+        )
+    src_u8 = src_1d.view(torch.uint8)
     if nbytes % 8 == 0 and (src_u8.data_ptr() & 7) == 0:
         torch.bitwise_or(src_u8.view(torch.int64), 0, out=slot.uva_i64[: nbytes >> 3])
     elif nbytes % 4 == 0 and (src_u8.data_ptr() & 3) == 0:
