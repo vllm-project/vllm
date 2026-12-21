@@ -100,12 +100,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _write_checkpoint(path: Path) -> list[list[int]]:
+def _write_checkpoint(
+    path: Path,
+    config: dict[str, Any] = CONFIG,
+    expert_weights: dict[str, torch.Tensor] | None = None,
+) -> list[list[int]]:
     """A random checkpoint in the released layout; returns the prompts."""
     g = torch.Generator().manual_seed(0)
-    hidden, num_experts = CONFIG["hidden_size"], CONFIG["num_experts"]
-    q = CONFIG["num_attention_heads"] * CONFIG["head_dim"]
-    qkv = q + 2 * CONFIG["num_key_value_heads"] * CONFIG["head_dim"]
+    hidden, num_experts = config["hidden_size"], config["num_experts"]
+    q = config["num_attention_heads"] * config["head_dim"]
+    qkv = q + 2 * config["num_key_value_heads"] * config["head_dim"]
 
     def w(*shape, dtype=torch.bfloat16):
         """`[..., in, out]` with unit-variance outputs."""
@@ -118,48 +122,54 @@ def _write_checkpoint(path: Path) -> list[list[int]]:
         return 1 + 0.1 * torch.randn(*shape, generator=g)
 
     state = {
-        "tok_embeddings.weight": torch.randn(CONFIG["vocab_size"], hidden, generator=g),
+        "tok_embeddings.weight": torch.randn(config["vocab_size"], hidden, generator=g),
         "norm.weight": norm(hidden),
-        "output.weight": linear(hidden, CONFIG["vocab_size"]),
+        "output.weight": linear(hidden, config["vocab_size"]),
     }
-    for layer in range(CONFIG["num_hidden_layers"]):
+    for layer in range(config["num_hidden_layers"]):
         p = f"layers.{layer}."
         state |= {
             p + "attention_norm.weight": norm(hidden),
             p + "attention.wqkv.weight": linear(hidden, qkv),
             p + "attention.wo.weight": linear(q, hidden),
-            p + "attention.q_norm.weight": norm(CONFIG["head_dim"]),
-            p + "attention.k_norm.weight": norm(CONFIG["head_dim"]),
+            p + "attention.q_norm.weight": norm(config["head_dim"]),
+            p + "attention.k_norm.weight": norm(config["head_dim"]),
             p + "post_attention_norm.weight": norm(hidden),
             p + "post_attention_residual.scale": torch.randn(hidden, generator=g),
             p + "ffn_norm.weight": norm(hidden),
             p + "post_ffn_norm.weight": norm(hidden),
             p + "post_ffn_residual.scale": torch.randn(hidden, generator=g) + 1,
         }
-        if layer < CONFIG["num_dense_blocks"]:
-            inner = CONFIG["first_dense_intermediate_size"]
+        if layer < config["num_dense_blocks"]:
+            inner = config["first_dense_intermediate_size"]
             state[p + "feed_forward.up.weight"] = linear(hidden, inner)
             state[p + "feed_forward.down.weight"] = linear(inner, hidden)
             continue
         inner, shared = (
-            CONFIG["moe_intermediate_size"],
-            CONFIG["shared_intermediate_size"],
+            config["moe_intermediate_size"],
+            config["shared_intermediate_size"],
         )
         f = p + "feed_forward."
         state |= {
             f + "gate_kernel": w(hidden, num_experts).float(),
             f + "router_bias": 0.1 * torch.randn(num_experts, generator=g),
-            f + "up_proj": w(num_experts, hidden, inner),
-            f + "down_proj": w(num_experts, inner, hidden),
+            **(
+                {f + key: value for key, value in expert_weights.items()}
+                if expert_weights is not None
+                else {
+                    f + "up_proj": w(num_experts, hidden, inner),
+                    f + "down_proj": w(num_experts, inner, hidden),
+                }
+            ),
             f + "expert_output_norm.scale": norm(num_experts, hidden),
             f + "shared_up_proj": w(hidden, shared),
             f + "shared_down_proj": w(shared, hidden),
             f + "shared_expert_output_norm.scale": norm(hidden),
         }
-    (path / "config.json").write_text(json.dumps(CONFIG))
+    (path / "config.json").write_text(json.dumps(config))
     save_file(state, str(path / "model.safetensors"))
     return [
-        torch.randint(2, CONFIG["vocab_size"], (n,), generator=g).tolist()
+        torch.randint(2, config["vocab_size"], (n,), generator=g).tolist()
         for n in PROMPT_LENS
     ]
 

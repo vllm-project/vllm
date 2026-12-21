@@ -15,6 +15,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from tests.models.ergo.test_mega_moe import (
+    CONFIG,
     ENGINE_ARGS,
     MEAN_GAP,
     SAMPLING_PARAMS,
@@ -585,3 +586,138 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             assert all((n > 0) is fused for n in calls), calls
             outputs[fused] = _prompt_logprobs(outs)
     _assert_close(outputs[False], outputs[True])
+
+
+def _packed_experts() -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(42)
+    weights = {}
+    for name, n, k in (("up_proj", 4096, 8192), ("down_proj", 8192, 4096)):
+        weights[name] = torch.randint(
+            256, (8, n, k // 2), dtype=torch.uint8, generator=g
+        )
+        weights[name + "_scale"] = torch.randint(
+            115, 121, (8, n, k // 32), dtype=torch.uint8, generator=g
+        )
+    return weights
+
+
+def _check_local_experts(model, *, use_mxfp8: bool):
+    from amd_kernels.moe.mxfp4_relu2_norm_h8192_i4096_e32_top8 import reference
+
+    from vllm.distributed import get_ep_group
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    moe = model.model.layers[0].feed_forward
+    layer = moe.experts.routed_experts
+    experts = layer.quant_method.moe_kernel.fused_experts
+    # Cross the rank-local launch limit with an odd number of gathered rows.
+    n = 32769 if use_mxfp8 else 1025
+    g = torch.Generator(device="cuda").manual_seed(0)
+    x = torch.randn(n, 8192, dtype=torch.bfloat16, device="cuda", generator=g)
+    ids = torch.arange(8, device="cuda", dtype=torch.int32).repeat(len(x), 1)
+    weights = (ids.float() + 1) / 32
+    ids[-1] = ids[-1].roll(1)
+
+    def run(scores):
+        out = torch.empty_like(x)
+        empty = x.new_empty(0)
+        experts.apply(
+            out,
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            scores,
+            ids,
+            MoEActivation.RELU2_NO_MUL,
+            8,
+            layer.expert_map,
+            None,
+            None,
+            empty,
+            empty,
+            None,
+            False,
+        )
+        return out
+
+    actual = run(weights)
+    if not use_mxfp8:
+        # Both calls use BF16 activations and exactly representable scores.
+        torch.testing.assert_close(actual, run(weights.bfloat16()), rtol=0, atol=0)
+        return
+
+    with pytest.raises(RuntimeError, match=r"moe\.activation=mxfp8"):
+        moe.validate_weight_reload()
+
+    rank = get_ep_group().rank_in_group
+    local = [w.chunk(2)[rank].cuda() for w in _packed_experts().values()]
+    rows = [0, n // 2, n // 2 + 1, n - 1]
+    expected = reference.experts_reference(
+        *reference.quantize_mxfp8(x[rows]),
+        *local,
+        weights[rows],
+        ids[rows] - 4 * rank,
+        layer.expert_output_norm_scale,
+        moe.eps,
+    )
+    similarity = torch.nn.functional.cosine_similarity(
+        actual[rows].float(), expected.float()
+    )
+    assert similarity.min() >= 0.9999, similarity
+    with pytest.raises(ValueError, match="topk_weights"):
+        run(weights.bfloat16())
+
+
+def _write_rank_local_checkpoint(tmp_path: Path):
+    config = dict(
+        CONFIG,
+        hidden_size=8192,
+        moe_intermediate_size=4096,
+        num_experts_per_tok=8,
+        num_hidden_layers=1,
+        num_dense_blocks=0,
+        global_attention_every_n_layers=1,
+        quantization_config={"quant_method": "mxfp4"},
+    )
+    _write_checkpoint(tmp_path, config, _packed_experts())
+
+
+@_spawned
+def test_rank_local_mxfp8_requires_ep(vllm_runner, tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    _write_rank_local_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="requires expert parallelism"):
+        vllm_runner(
+            str(tmp_path),
+            moe_backend="aiter",
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            enforce_eager=True,
+            quantization_config={"moe": {"activation": "mxfp8"}},
+        )
+
+
+@_spawned_multi_gpu_test(2)
+def test_rank_local_bf16_and_mxfp8(
+    vllm_runner, tmp_path: Path, monkeypatch, enable_pickle
+):
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    _write_rank_local_checkpoint(tmp_path)
+    for activation in (None, "mxfp8"):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            max_model_len=128,
+            max_num_seqs=2,
+            max_num_batched_tokens=128,
+            kv_cache_memory_bytes=64 << 20,
+            enforce_eager=True,
+            moe_backend="aiter",
+            quantization_config={"moe": {"activation": activation}},
+        ) as llm:
+            check = partial(_check_local_experts, use_mxfp8=activation is not None)
+            assert len(llm.llm.apply_model(check)) == 2
