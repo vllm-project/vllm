@@ -67,6 +67,9 @@ class _JobRecord:
     job: TransferJob
     # Blocks actually read or written; reported as transfer_bytes.
     transferred_blocks: int | None = None
+    # Writer TP of each promoted page that was not written at this engine's
+    # own TP (rank-major canonical pages).
+    source_tps: dict[OffloadKey, int] | None = None
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -158,6 +161,7 @@ class FileSystemTierManager(SecondaryTierManager):
             offloading_spec=offloading_spec,
             blocks_per_file=offloading_spec.blocks_per_chunk,
             parallel_agnostic=True,
+            source_tp_namespace=True,
         )
 
         config_path = self.file_mapper.get_config_file_path()
@@ -242,13 +246,14 @@ class FileSystemTierManager(SecondaryTierManager):
 
             record.transferred_blocks = 0
             keys = list(job_metadata.keys)
-            # TODO (varun): Path generation is expensive. Consider doing in
-            # Scheduler thread.
-            paths = [self.file_mapper.get_file_name(k) for k in keys]
             offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
-            assert len(paths) == len(offsets)
+            assert len(keys) == len(offsets)
 
             try:
+                # TODO (varun): Path generation is expensive. Consider doing in
+                # Scheduler thread.
+                paths, source_tps = self._resolve_load_paths(keys)
+                record.source_tps = source_tps or None
                 batch_load_block(
                     paths,
                     self._primary_kv_view,
@@ -275,6 +280,46 @@ class FileSystemTierManager(SecondaryTierManager):
                 raise
 
         self._pool.enqueue_load(job_id, 1, [load_task])
+
+    def _resolve_load_paths(
+        self, keys: list[OffloadKey]
+    ) -> tuple[list[str], dict[OffloadKey, int]]:
+        """Paths to read for a promotion, and the writer TP of each page.
+
+        Rank-major canonical pages are stored in their writer's TP layout, so
+        the writer TP is part of the file name: a block this engine did not
+        write itself is read from the first compatible writer TP that has it.
+        Raises OSError when a key has no readable page; the whole job then
+        fails and the caller recomputes the blocks.
+        """
+        fm = self.file_mapper
+        if fm.source_tp is None:
+            return [fm.get_file_name(k) for k in keys], {}
+        paths: list[str] = []
+        source_tps: dict[OffloadKey, int] = {}
+        for key in keys:
+            for tp in fm.source_tp_candidates:
+                path = fm.get_file_name(key, source_tp=tp)
+                if os.path.exists(path):
+                    paths.append(path)
+                    if tp != fm.source_tp:
+                        source_tps[key] = tp
+                    break
+            else:
+                raise OSError(
+                    f"No canonical page for key {key!r} at writer TP "
+                    f"{fm.source_tp_candidates}"
+                )
+        return paths, source_tps
+
+    def _promoted_source_tps(
+        self, record: _JobRecord, keys: Iterable[OffloadKey]
+    ) -> dict[OffloadKey, int] | None:
+        """Source TP per promoted key that was written at another TP."""
+        if not record.job.is_promotion or not record.source_tps:
+            return None
+        promoted = {key: record.source_tps[key] for key in keys if key in record.source_tps}
+        return promoted or None
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -332,10 +377,16 @@ class FileSystemTierManager(SecondaryTierManager):
                         transfer_time=finished.transfer_time,
                         transfer_bytes=transfer_bytes,
                         finished_at=finished.finished_at,
+                        source_tps=self._promoted_source_tps(record, successful),
                     )
                 )
                 continue
 
+            # A promotion that never materialized (allocation failed) has no
+            # keys to report; record.source_tps is only set after materialize.
+            source_tps = None
+            if finished.success and record.source_tps:
+                source_tps = self._promoted_source_tps(record, record.job.keys)
             results.append(
                 JobResult(
                     job_id=finished.job_id,
@@ -343,6 +394,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     transfer_time=finished.transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
+                    source_tps=source_tps,
                 )
             )
         return results
