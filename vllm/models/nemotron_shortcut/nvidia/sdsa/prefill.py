@@ -54,9 +54,11 @@ INDEXER_FORMATS = {
     "fp8": (torch.float8_e4m3fn, 128, 0),
     "bf16": (torch.bfloat16, 256, 0),
 }
-KV_CACHE_TO_INDEXER_DTYPE: dict[str, Literal["nvfp4", "bf16"]] = {
+KV_CACHE_TO_INDEXER_DTYPE: dict[str, Literal["nvfp4", "fp8", "bf16"]] = {
     "auto": "bf16",
     "bfloat16": "bf16",
+    "fp8": "fp8",
+    "fp8_e4m3": "fp8",
     "nvfp4": "nvfp4",
 }
 # Rows per stock top_k_per_row_prefill call. The stock kernel sorts its first
@@ -156,8 +158,6 @@ def get_indexer_cache_dtype(
 ) -> Literal["nvfp4", "fp8", "bf16"]:
     if dtype != "auto":
         return dtype
-    if kv_cache_dtype.startswith("fp8"):
-        return "fp8"
     if kv_cache_dtype not in KV_CACHE_TO_INDEXER_DTYPE:
         raise ValueError(f"SDSA does not support KV cache dtype {kv_cache_dtype!r}")
     return KV_CACHE_TO_INDEXER_DTYPE[kv_cache_dtype]
