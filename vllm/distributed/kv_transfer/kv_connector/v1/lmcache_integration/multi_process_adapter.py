@@ -78,7 +78,7 @@ def get_lmcache_chunk_size(
     return chunk_size
 
 
-@dataclass
+@dataclass(slots=True)
 class ParallelStrategy:
     use_mla: bool
     """Whether to use the MLA."""
@@ -111,7 +111,7 @@ class ParallelStrategy:
     """The pipeline parallel size."""
 
 
-@dataclass
+@dataclass(slots=True)
 class LoadStoreOp:
     block_ids: list[int]
     """Block ids for the load/store operation"""
@@ -283,13 +283,6 @@ class LMCacheMPSchedulerAdapter:
         num_chunks = result
         return num_chunks * self.chunk_size
 
-    def num_blocks_per_chunk(self) -> int:
-        """Returns:
-        The number of vllm blocks in a LMCache data chunk
-
-        """
-        return self.blocks_in_chunk
-
     def cleanup_lookup_result(self, request_id: str) -> None:
         """Clean up lookup future for a finished request to prevent memory leak.
 
@@ -402,14 +395,6 @@ class LMCacheMPWorkerAdapter:
     def use_mla(self) -> bool:
         """Whether to use MLA."""
         return self.parallel_strategy.use_mla
-
-    @property
-    def is_first_rank_of_pp_group(self) -> bool:
-        """Is the first rank of the pipeline parallel group."""
-        return (
-            self.parallel_strategy.actual_worker_id % self.parallel_strategy.tp_size
-            == 0
-        )
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         """Register the kv caches with LMCache server.
@@ -674,13 +659,6 @@ class LMCacheMPWorkerAdapter:
         ret_stores.update(self._update_and_get_finished_store())
 
         return ret_stores, finished_retrieves
-
-    def num_blocks_per_chunk(self) -> int:
-        """Returns:
-        The number of vllm blocks in a LMCache data chunk
-
-        """
-        return self.blocks_in_chunk
 
     def shutdown(self):
         """Shutdown the LMCache MP worker adapter."""

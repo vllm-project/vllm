@@ -11,8 +11,10 @@ This is a self-contained MLA layer that owns the full attention path:
            prefill: fused key-concat + cache-insert kernel -> run_prefill_new_tokens
                     (+ chunked-context merge, whose per-chunk gather -> kv_b_proj
                     -> fused K/V pack loop this layer owns); dispatched by cache
-                    dtype (bf16 / plain fp8 / fp8_ds_mla)
+                    dtype (bf16 / plain fp8 / fp8_ds_mla / nvfp4; nvfp4 rotates
+                    q/k first, then writes through concat_and_cache_mla)
            decode : W_UK absorb (BMM1) -> fused q-concat + cache-insert kernel
+                    (nvfp4: RoPE + concat_and_cache_mla + torch.cat)
                     -> impl.forward_mqa -> W_UV up-proj (MQA)
       -> optional output gate
       -> o_proj
@@ -46,11 +48,13 @@ from vllm.config import (
 )
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     _init_kv_cache_quant,
     set_default_quant_scales,
     should_load_quant_weights,
+)
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
     _get_kv_b_proj_input_dtype,
@@ -86,6 +90,7 @@ from vllm.models.kimi_k3.nvidia.ops.fused_mla_key_concat_kv_cache import (
     fused_mla_key_concat_ds_mla_insert,
     fused_mla_key_concat_kv_cache_insert,
     fused_mla_kv_concat,
+    fused_mla_kv_concat_quant_fp8,
     fused_mla_kv_pack_quant_fp8,
     fused_mla_qkv_quant_kv_cache_fp8_insert,
 )
@@ -104,8 +109,9 @@ from vllm.v1.attention.backends.mla.prefill import get_mla_prefill_backend
 from vllm.v1.attention.ops.dcp import MLADCPManager
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
 from vllm.v1.attention.selector import get_attn_backend
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    KVCacheSpec,
+    KVCacheLayerConfig,
     MLAAttentionSpec,
     get_kv_quant_mode,
     is_quantized_kv_cache,
@@ -114,7 +120,6 @@ from vllm.v1.kv_cache_interface import (
 if TYPE_CHECKING:
     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 
-logger = init_logger(__name__)
 
 # Below this conservative threshold, overlap the gate projection with attention
 # on the auxiliary stream.
@@ -369,20 +374,32 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             self.impl.dcp_rank = 0
         self.q_pad_num_heads = getattr(self.impl, "q_pad_num_heads", None)
 
+        from vllm.compilation.backends import model_tag
+
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
-        assert parallel_config.prefill_context_parallel_size == 1, (
+        assert parallel_config.prefill_context_parallel_size == 1 or model_tag in (
+            "dflash_head",
+            "dspark_head",
+        ), (
             "Kimi-K3 MultiHeadLatentAttention does not support prefill context "
             "parallelism."
         )
         self.dcp_world_size = parallel_config.decode_context_parallel_size
+        if (
+            parallel_config.prefill_context_parallel_size > 1
+            and self.dcp_world_size > 1
+        ):
+            raise NotImplementedError(
+                "Kimi-K3 MultiHeadLatentAttention does not support PCP+DCP."
+            )
         self.dcp_manager: MLADCPManager | None = None
         self.W_UV_dcp: torch.Tensor | None = None
         if self.dcp_world_size > 1:
             query_dtype = (
                 torch.float8_e4m3fn
                 if is_quantized_kv_cache(self.kv_cache_dtype)
-                and self.kv_cache_dtype != "fp8_ds_mla"
+                and self.kv_cache_dtype not in ("fp8_ds_mla", "nvfp4")
                 else dtype
             )
             self.dcp_manager = MLADCPManager(
@@ -423,12 +440,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         kv_cache_dtype = kv_cache_dtype_str_to_dtype(
             self.kv_cache_dtype, vllm_config.model_config
         )
         # TODO: Remove this mypy workaround once the K3 PR is fully merged.
-        return MLAAttentionSpec(  # type: ignore[call-arg]
+        spec = MLAAttentionSpec(  # type: ignore[call-arg]
             block_size=vllm_config.cache_config.block_size,
             num_kv_heads=1,
             max_tp_shards=1,
@@ -437,9 +454,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             cache_dtype_str=self.kv_cache_dtype,
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
             # fp8_ds_mla: 656-byte custom layout; see flashmla_sparse.py.
+            # NVFP4 is sized by FlashInferMLABackend.customize_spec.
             state_content_bytes=656 if self.kv_cache_dtype == "fp8_ds_mla" else None,
-            non_causal_multi_token_decode=self.non_causal_multi_token_decode,
         )
+        return FullAttentionManager.layer_config(spec)
 
     def process_weights_after_loading(self) -> None:
         """Absorb `kv_b_proj` into decode-time `W_UK_T` / `W_UV` bmm weights.
@@ -504,12 +522,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         the backend reads it as E4M3 rather than fp4/E2M1 -- the latter doubles
         the perceived head dim (`head_size * 2`) and fails the kernel's
         `head_dim_k == head_dim_q` check. Mirrors `MLAAttention.forward`;
-        the fp8_ds_mla layout keeps its native uint8 view.
+        the fp8_ds_mla and nvfp4 layouts keep their native uint8 view.
         """
         cache = self.kv_cache
-        if (
-            is_quantized_kv_cache(self.kv_cache_dtype)
-            and self.kv_cache_dtype != "fp8_ds_mla"
+        if is_quantized_kv_cache(self.kv_cache_dtype) and self.kv_cache_dtype not in (
+            "fp8_ds_mla",
+            "nvfp4",
         ):
             return cache.view(current_platform.fp8_dtype())
         return cache
@@ -543,7 +561,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._attention(positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out)
+        self._attention(
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
+        )
         return attn_out
 
     def _forward_q_lora(
@@ -615,7 +635,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             dtype=hidden_states.dtype,
             device=hidden_states.device,
         )
-        self._attention(positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out)
+        self._attention(
+            positions, q, kv_c_normed, k_pe.unsqueeze(1), attn_out, self.layer_name
+        )
 
         gate = self.g_proj(hidden_states)[0] if self.g_proj is not None else None
         return attn_out, gate
@@ -639,6 +661,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         return self.o_proj(attn_out)[0]
 
     @eager_break_during_capture
+    @maybe_transfer_kv_layer
     def _attention(
         self,
         positions: torch.Tensor,
@@ -646,6 +669,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         attn_out: torch.Tensor,
+        layer_name: str,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_by_layer = forward_context.attn_metadata
@@ -655,6 +679,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         assert isinstance(attn_metadata_by_layer, dict)
         attn_metadata = cast(
             "MLACommonMetadata", attn_metadata_by_layer[self.layer_name]
+        )
+        assert not attn_metadata.pcp_partitioned, (
+            "Kimi-K3 MultiHeadLatentAttention does not support PCP-partitioned "
+            "forwards."
         )
 
         num_actual_toks = attn_metadata.num_actual_tokens
@@ -678,7 +706,7 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
 
         # Decode tokens are laid out first, prefill tokens after. The fused
         # prefill covers every supported config (bf16 / plain-fp8 /
-        # fp8_ds_mla), so there is no dense-MHA (forward_mha) fallback.
+        # fp8_ds_mla / nvfp4), so there is no dense-MHA (forward_mha) fallback.
         num_mqa_tokens = attn_metadata.num_decode_tokens
         num_mha_tokens = q.size(0) - num_mqa_tokens
 
@@ -705,8 +733,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             )
             # BMM1: absorb q_nope into latent space. (N,B,P) x (N,P,L) -> (B,N,L)
             ql_nope = torch.bmm(mqa_q_nope.transpose(0, 1), self.W_UK_T).transpose(0, 1)
-            # Fused: concat mqa_q = [ql_nope | q_pe] and insert the decode-token
-            # latent into the paged cache (one launch, right before forward_mqa).
+            # Concat mqa_q = [ql_nope | q_pe] and insert the decode-token latent
+            # into the paged cache, right before forward_mqa.
             mqa_q = self._decode_concat_cache(
                 ql_nope,
                 mqa_q_pe,
@@ -760,8 +788,11 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         cos_sin_cache: torch.Tensor | None,
         slot_mapping: torch.Tensor,
     ) -> torch.Tensor:
-        """Fused decode query-concat + latent cache insert, dispatched by cache
-        dtype (same policy as prefill: fp8 cache -> fp8 query)."""
+        """Decode query-concat + latent cache insert, dispatched by cache dtype.
+
+        bf16 / plain fp8 / fp8_ds_mla use the fused kernel (fp8 cache -> fp8
+        query, as in prefill); nvfp4 goes through _insert_nvfp4_latent and
+        keeps the bf16 query, which the NVFP4 decode quantizes per row."""
         if self.kv_cache_dtype == "fp8_ds_mla":
             cache = self.kv_cache
             if cache.dtype != torch.uint8:
@@ -777,6 +808,11 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 positions=positions,
                 cos_sin_cache=cos_sin_cache,
             )
+        if self.kv_cache_dtype == "nvfp4":
+            self._insert_nvfp4_latent(
+                q_pe, kv_c_normed, k_pe, positions, cos_sin_cache, slot_mapping
+            )
+            return torch.cat([ql_nope, q_pe], dim=-1)
         if is_quantized_kv_cache(self.kv_cache_dtype):
             cache = self.kv_cache
             if cache.dtype != torch.float8_e4m3fn:
@@ -808,6 +844,39 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             slot_mapping,
             positions=positions,
             cos_sin_cache=cos_sin_cache,
+        )
+
+    def _insert_nvfp4_latent(
+        self,
+        q_pe: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        positions: torch.Tensor | None,
+        cos_sin_cache: torch.Tensor | None,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Insert the latent into the NVFP4 cache, first rotating `q_pe` and
+        `k_pe` in place on RoPE layers (the DSpark draft's).
+
+        The fused epilogues rotate as they write, but cannot write this layout,
+        so the same GPT-J rotation runs here on the fp32 cos/sin table."""
+        if positions is not None:
+            assert cos_sin_cache is not None and self.rotary_emb is not None
+            ops.rotary_embedding(
+                positions,
+                q_pe,
+                k_pe,
+                self.qk_rope_head_dim,
+                cos_sin_cache,
+                self.rotary_emb.is_neox_style,
+            )
+        ops.concat_and_cache_mla(
+            kv_c_normed,
+            k_pe.reshape(k_pe.shape[0], -1),
+            self.kv_cache,
+            slot_mapping,
+            "nvfp4",
+            self._k_scale,
         )
 
     def _fused_mla_kv_concat(
@@ -978,6 +1047,19 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 batch_size=chunk.num_requests,
                 seq_starts=chunk.starts,
             )
+        elif self.kv_cache_dtype == "nvfp4":
+            # Checked before the fp8_prefill split: NVFP4 always dequantizes
+            # into the model-dtype workspace.
+            ops.cp_gather_and_upconvert_nvfp4_kv_cache(
+                src_cache=kv_cache,
+                dst=workspace[:toks],
+                block_table=block_table,
+                workspace_starts=chunk.cu_seq_lens,
+                batch_size=chunk.num_requests,
+                seq_starts=chunk.starts,
+                kv_cache_dtype="nvfp4",
+                scale=self._k_scale,
+            )
         elif not fp8_prefill:
             ops.gather_and_maybe_dequant_cache(
                 src_cache=kv_cache,
@@ -1022,6 +1104,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
           - bf16 cache        -> bf16 prefill query
           - plain fp8 cache   -> fp8 prefill query (unscaled q/k/v; cache _k_scale)
           - fp8_ds_mla cache  -> bf16 prefill query (656B per-tile self-scaled)
+          - nvfp4 cache       -> RoPE + concat_and_cache_mla, then an fp8 (unscaled
+                                 q/k/v) or bf16 prefill query
         """
         prefill = attn_metadata.prefill
         has_context = prefill.chunked_context is not None
@@ -1051,6 +1135,22 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 positions,
                 cos_sin_cache,
             )
+        elif self.kv_cache_dtype == "nvfp4":
+            self._insert_nvfp4_latent(
+                q[..., self.qk_nope_head_dim :],
+                kv_c_normed,
+                k_pe,
+                positions,
+                cos_sin_cache,
+                slot_mapping,
+            )
+            if fp8_prefill:
+                # Unscaled fp8 q/k/v as in the plain fp8 arm; the context gather
+                # dequantizes with k_scale, so both merge halves are in real units.
+                q = q.to(prefill.q_data_type)
+                k, v = fused_mla_kv_concat_quant_fp8(k_nope, k_pe, v)
+            else:
+                k = fused_mla_kv_concat(k_nope, k_pe)
         elif is_quantized_kv_cache(self.kv_cache_dtype):
             assert fp8_prefill, (
                 "Kimi-K3 fp8 KV cache requires an fp8 prefill query; enable "

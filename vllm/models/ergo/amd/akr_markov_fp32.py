@@ -1,0 +1,437 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Route `ergo_draft_markov_sharded` for an FP32 draft head: the DSpark Markov
+steps on this rank's vocabulary shard, in Triton.
+
+Each rank keeps its shard of the base draft logits (no gather) and of
+`markov_w2` (a row view of the replicated weight), adds the bias, stores the
+biased logits into a local cache shard and takes the Gumbel-max of each block,
+with the noise keyed by the global token id as the stock loop does. A combine
+kernel reduces the rank's blocks to one 64-bit word (order-preserving score |
+tag | complement of the token id), puts it into every rank's mailbox (an
+amd-kernels `Rank8Comm` block, mapped on every peer) and polls its own mailbox
+for the other ranks' words; the maximum word is the step's token on every rank.
+After the last step the shards are all-gathered once into the replicated
+draft-logits cache, so every verify sampler reads it unchanged.
+
+A combine that waits too long for a peer rank sets a health word; the model
+state checks it every step (asynchronous copy) and raises (fail-stop).
+"""
+
+import torch
+
+from vllm.distributed import tensor_model_parallel_all_gather
+from vllm.distributed.parallel_state import get_tp_group
+from vllm.models.ergo.amd.akr_spec import (
+    markov_static_reason,
+    serves_speculator,
+    sharded_reason,
+)
+from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
+from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
+
+BLOCK = 1024
+# A mailbox word holds the token id in 18 bits: vocabularies up to 2**18.
+# Mailbox polls before a combine gives up on a peer rank and sets the health word.
+POLL_LIMIT = tl.constexpr(1 << 26)
+TAG_MOD = tl.constexpr((1 << 14) - 1)
+
+
+@triton.jit
+def _round_kernel(
+    base_ptr,
+    base_stride,
+    bias_ptr,
+    bias_stride,
+    cache_ptr,
+    cache_stride,
+    pv_ptr,
+    pi_ptr,
+    p_stride,
+    idx_map_ptr,
+    idx_stride,
+    pos_ptr,
+    pos_stride,
+    temp_ptr,
+    seeds_ptr,
+    epoch_ptr,
+    step,
+    vocab_start,
+    vocab_local,
+    BLOCK_SIZE: tl.constexpr,
+    USE_FP64: tl.constexpr,
+    BUMP_EPOCH: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    b = tl.program_id(1)
+    blk = b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = blk < vocab_local
+    logits = tl.load(base_ptr + r * base_stride + blk, mask=mask, other=float("-inf"))
+    bias = tl.load(bias_ptr + r * bias_stride + blk, mask=mask, other=0.0)
+    logits = logits + bias
+    tl.store(cache_ptr + r * cache_stride + blk, logits, mask=mask)
+    logits = logits.to(tl.float32)
+
+    req = tl.load(idx_map_ptr + r * idx_stride + step).to(tl.int64)
+    valid = req >= 0
+    temp = tl.load(temp_ptr + req, mask=valid, other=0.0).to(tl.float32)
+    seed = tl.load(seeds_ptr + req, mask=valid, other=0)
+    seed = spec_step_seed(seed, step)
+    # sample_pos is the predicted token's position P; a draw is keyed by P - 1.
+    pos = tl.load(pos_ptr + r * pos_stride + step) - 1
+    value, idx = gumbel_noised_argmax(
+        logits,
+        vocab_start + blk,
+        mask,
+        seed,
+        pos,
+        temp,
+        IS_DRAFTING=True,
+        USE_FP64=USE_FP64,
+        APPLY_TEMPERATURE=True,
+    )
+    tl.store(pv_ptr + r * p_stride + b, value)
+    tl.store(pi_ptr + r * p_stride + b, vocab_start + b * BLOCK_SIZE + idx)
+    if BUMP_EPOCH:
+        # One epoch per row: a row's mailbox slots are written once per epoch of
+        # that row, so a slot never holds a word of the current tag from an
+        # earlier use of the row, however long the row was idle.
+        tl.atomic_add(epoch_ptr + r, 1, sem="relaxed", mask=b == 0)
+
+
+@triton.jit
+def _combine_kernel(
+    pv_ptr,
+    pi_ptr,
+    p_stride,
+    num_blocks,
+    epoch_ptr,
+    peers_ptr,
+    health_ptr,
+    rank,
+    max_rows,
+    out_ptr,
+    out_stride,
+    w1_ptr,
+    w1_stride,
+    emb_ptr,
+    emb_stride,
+    step,
+    NSPEC: tl.constexpr,
+    WORLD: tl.constexpr,
+    NB_P2: tl.constexpr,
+    RANK_DIM: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    nb = tl.arange(0, NB_P2)
+    m = nb < num_blocks
+    v = tl.load(pv_ptr + r * p_stride + nb, mask=m, other=float("-inf"))
+    ids = tl.load(pi_ptr + r * p_stride + nb, mask=m, other=0)
+    # As the stock combine: a NaN score wins (canonical +NaN orders above every
+    # value), and -0.0 ties with 0.0.
+    v = tl.where(v != v, float("nan"), v + 0.0)
+    bits = v.to(tl.int32, bitcast=True)
+    # Signed integers that order as the floats do.
+    order = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF).to(tl.int64)
+    epoch = tl.load(epoch_ptr + r)
+    tag = (1 + (epoch * NSPEC + step) % TAG_MOD).to(tl.int64)
+    word = (order << 32) | (tag << 18) | (0x3FFFF - ids)
+    word = tl.where(m, word, -(1 << 63))
+    best = tl.max(word, axis=0)
+
+    jj = tl.arange(0, WORLD)
+    slot = (step * max_rows + r) * WORLD
+    peer = tl.load(peers_ptr + jj).to(tl.pointer_type(tl.int64))
+    tl.atomic_xchg(
+        peer + slot + rank,
+        best + tl.zeros([WORLD], dtype=tl.int64),
+        sem="relaxed",
+        scope="sys",
+    )
+    mb = tl.load(peers_ptr + rank).to(tl.pointer_type(tl.int64)) + slot + jj
+    zero = tl.zeros([WORLD], dtype=tl.int64)
+    got = tl.atomic_add(mb, zero, sem="relaxed", scope="sys")
+    n = 0
+    while (tl.sum((((got >> 18) & 0x3FFF) == tag).to(tl.int32), axis=0) < WORLD) & (
+        n < POLL_LIMIT
+    ):
+        got = tl.atomic_add(mb, zero, sem="relaxed", scope="sys")
+        n += 1
+    if n >= POLL_LIMIT:
+        # fail-stop: the host raises on the next step's health check
+        tl.atomic_xchg(health_ptr, step + 1, sem="relaxed")
+    win = tl.max(got, axis=0)
+    tok = (0x3FFFF - (win & 0x3FFFF)).to(tl.int64)
+    tl.store(out_ptr + r * out_stride + step, tok)
+    kk = tl.arange(0, RANK_DIM)
+    e = tl.load(w1_ptr + tok * w1_stride + kk)
+    tl.store(emb_ptr + r * emb_stride + kk, e)
+
+
+@triton.jit
+def _cache_copy_kernel(
+    src_ptr,
+    src_stride,
+    cache_ptr,
+    cache_stride_0,
+    cache_stride_1,
+    row_mapping_ptr,
+    idx_map_ptr,
+    idx_stride,
+    vocab,
+    NSPEC: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    rs = tl.program_id(0).to(tl.int64)
+    r = rs // NSPEC
+    s = rs % NSPEC
+    req = tl.load(idx_map_ptr + r * idx_stride + s).to(tl.int64)
+    row = draft_logits_row(req, row_mapping_ptr)
+    if row < 0:
+        return
+    blk = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = blk < vocab
+    x = tl.load(src_ptr + rs * src_stride + blk, mask=mask)
+    tl.store(cache_ptr + row * cache_stride_0 + s * cache_stride_1 + blk, x, mask=mask)
+
+
+class Fp32ShardedMarkov:
+    """The Markov steps of a DSpark speculator with an FP32 draft-logits cache,
+    on this rank's vocabulary shard (TP8)."""
+
+    def __init__(self, model, num_steps: int, max_rows: int, vocab_shard: int) -> None:
+        from amd_kernels.common.rank8_comm import Rank8Comm
+
+        tp = get_tp_group()
+        self.model = model
+        self.serves: bool | None = None
+        self.world = tp.world_size
+        self.rank = tp.rank_in_group
+        head = model.model.markov_head
+        self.w1 = head.markov_w1.weight.data
+        device = self.w1.device
+        self.vocab = model.logits_processor.org_vocab_size
+        self.vocab_local = vocab_shard
+        self.vocab_start = self.rank * vocab_shard
+        self.nspec = num_steps
+        self.max_rows = max_rows
+        w2 = head.markov_w2.weight.data
+        # this rank's rows of the replicated markov_w2 (a view: no copy)
+        self.w2_shard = w2[self.vocab_start : self.vocab_start + vocab_shard]
+        self.rank_dim = self.w1.shape[1]
+        self.cache_local = torch.empty(
+            self.max_rows,
+            self.nspec,
+            vocab_shard,
+            dtype=torch.float32,
+            device=device,
+        )
+        self.num_blocks = triton.cdiv(vocab_shard, BLOCK)
+        self.pv = torch.empty(
+            self.max_rows, self.num_blocks, dtype=torch.float32, device=device
+        )
+        self.pi = torch.empty(
+            self.max_rows, self.num_blocks, dtype=torch.int64, device=device
+        )
+        self.embed = torch.empty(
+            self.max_rows, self.rank_dim, dtype=self.w1.dtype, device=device
+        )
+        self.epoch = torch.zeros(self.max_rows, dtype=torch.int64, device=device)
+        self.comm = Rank8Comm(
+            self.rank,
+            tp.cpu_group,
+            device,
+            self.nspec * self.max_rows * self.world * 8,
+            1,
+        )
+        self.peers = torch.tensor(self.comm.bases, dtype=torch.int64, device=device)
+        self.health = torch.zeros(1, dtype=torch.int32, device=device)
+        self._health_host = torch.zeros(1, dtype=torch.int32).pin_memory()
+        self._health_event = torch.cuda.Event()
+        self._health_pending = False
+
+    def warm_up(self) -> None:
+        """Compile every kernel variant on every rank, then wait for all ranks,
+        so that no combine waits on a peer's compilation (a collective). The
+        stand-ins have the dtypes and strides of the speculator's buffers."""
+        n = self.nspec
+        dev = self.health.device
+        i64 = torch.int64
+        base = torch.empty(1, n, self.vocab_local, dtype=torch.float32, device=dev)
+        bias = torch.empty(1, self.vocab_local, dtype=torch.float32, device=dev)
+        self._steps(
+            1,
+            base,
+            lambda i: bias,
+            torch.full((1, n), -1, dtype=i64, device=dev),
+            torch.zeros(1, n, dtype=i64, device=dev),
+            torch.ones(1, dtype=torch.float32, device=dev),
+            torch.zeros(1, dtype=i64, device=dev),
+            torch.zeros(1, n, dtype=i64, device=dev),
+            torch.empty(1, n, self.vocab, dtype=torch.float32, device=dev),
+            warm=True,
+        )
+        torch.distributed.barrier(group=get_tp_group().cpu_group)
+
+    def poll_health(self) -> None:
+        """Raise if a combine timed out waiting for a peer rank: checks the
+        last asynchronous copy of the health word that has landed, then starts
+        the next one (no host sync)."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        if self._health_pending and self._health_event.query():
+            self._health_pending = False
+            step = int(self._health_host[0])
+            if step:
+                raise RuntimeError(
+                    "amd_kernels ergo_draft_markov_sharded: rank "
+                    f"{self.rank} timed out waiting for a peer rank at draft "
+                    f"step {step - 1}"
+                )
+        if not self._health_pending:
+            self._health_host.copy_(self.health, non_blocking=True)
+            self._health_event.record()
+            self._health_pending = True
+
+    def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+        """The draft model's `sample_sequential`: False, having done nothing,
+        for a speculator the chain cannot serve."""
+        model = self.model
+        if not serves_speculator(
+            self,
+            "ergo_draft_markov_sharded",
+            lambda: (
+                markov_static_reason(spec, model, torch.float32)
+                or sharded_reason(spec, model)
+            ),
+        ):
+            return False
+        n_spec = self.nspec
+        num_sample = num_reqs * n_spec
+        sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+        base = model.compute_draft_logits_local(sample_hidden)
+        base = base.view(num_reqs, n_spec, -1)
+        idx_map = spec.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
+        sample_pos = spec.sample_pos[:num_sample].view(num_reqs, n_spec)
+        prev = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+        embed = self.embed[:num_reqs]
+        torch.index_select(self.w1, 0, prev, out=embed)
+
+        def bias(i: int) -> torch.Tensor:
+            # as the stock loop's bias (`LogitsProcessor`, FP32 head)
+            return torch.mm(embed, self.w2_shard.t(), out_dtype=torch.float32)
+
+        self._steps(
+            num_reqs,
+            base,
+            bias,
+            idx_map,
+            sample_pos,
+            spec.temperature,
+            spec.seeds,
+            spec.draft_tokens,
+            spec.draft_logits.values,
+            warm=False,
+        )
+        return True
+
+    def _steps(
+        self,
+        num_reqs,
+        base,
+        bias_fn,
+        idx_map,
+        sample_pos,
+        temperature,
+        seeds,
+        out,
+        cache_values,
+        warm,
+    ) -> None:
+        """Launch (or with `warm`, only compile) the chain's kernels."""
+
+        def launch(kernel, grid, *args, **kwargs):
+            if warm:
+                kernel.warmup(*args, grid=grid, **kwargs)
+            else:
+                kernel[grid](*args, **kwargs)
+
+        n_spec = self.nspec
+        num_sample = num_reqs * n_spec
+        cache = self.cache_local
+        for i in range(n_spec):
+            bias = bias_fn(i)
+            base_i = base[:, i]
+            launch(
+                _round_kernel,
+                (num_reqs, self.num_blocks),
+                base_i,
+                base_i.stride(0),
+                bias,
+                bias.stride(0),
+                cache[:, i],
+                cache.stride(0),
+                self.pv,
+                self.pi,
+                self.pv.stride(0),
+                idx_map,
+                idx_map.stride(0),
+                sample_pos,
+                sample_pos.stride(0),
+                temperature,
+                seeds,
+                self.epoch,
+                i,
+                self.vocab_start,
+                self.vocab_local,
+                BLOCK_SIZE=BLOCK,
+                USE_FP64=False,
+                BUMP_EPOCH=i == 0,
+            )
+            launch(
+                _combine_kernel,
+                (num_reqs,),
+                self.pv,
+                self.pi,
+                self.pv.stride(0),
+                self.num_blocks,
+                self.epoch,
+                self.peers,
+                self.health,
+                self.rank,
+                self.max_rows,
+                out,
+                out.stride(0),
+                self.w1,
+                self.w1.stride(0),
+                self.embed,
+                self.embed.stride(0),
+                i,
+                NSPEC=n_spec,
+                WORLD=self.world,
+                NB_P2=triton.next_power_of_2(self.num_blocks),
+                RANK_DIM=self.rank_dim,
+            )
+        # The draft distribution the verify sampler reads: every rank's biased
+        # logits, in the replicated cache.
+        local = cache[:num_reqs].view(num_sample, self.vocab_local)
+        if warm:
+            full = local.new_empty(num_sample, self.vocab)
+        else:
+            full = tensor_model_parallel_all_gather(local, dim=-1)
+        launch(
+            _cache_copy_kernel,
+            (num_sample, triton.cdiv(self.vocab, 8192)),
+            full,
+            full.stride(0),
+            cache_values,
+            cache_values.stride(0),
+            cache_values.stride(1),
+            None,  # a replicated cache
+            idx_map,
+            idx_map.stride(0),
+            self.vocab,
+            NSPEC=n_spec,
+            BLOCK_SIZE=8192,
+        )
