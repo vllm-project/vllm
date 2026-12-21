@@ -25,7 +25,7 @@ from vllm.v1.watermarking.prfs.philox import (
 from vllm.v1.watermarking.prfs.philox import (
     _UINT32_MASK as _UINT32_MASK_VALUE,
 )
-from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax
+from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 
 if HAS_TRITON:
     from triton.language import math as tl_math
@@ -41,6 +41,16 @@ _CONTEXT_DOMAIN = (
     tl.constexpr(_CONTEXT_DOMAIN_VALUE) if HAS_TRITON else _CONTEXT_DOMAIN_VALUE
 )
 _TOKEN_DOMAIN = tl.constexpr(_TOKEN_DOMAIN_VALUE) if HAS_TRITON else _TOKEN_DOMAIN_VALUE
+
+
+@triton.jit
+def _unmask_prompt_token(token, all_token_ids_row_ptr, position, prompt_len):
+    """Return the prompt token at `position`, or `token` outside the prompt."""
+    in_prompt = (position >= 0) & (position < prompt_len)
+    prompt_token = tl.load(
+        all_token_ids_row_ptr + tl.maximum(position, 0), mask=in_prompt, other=-1
+    )
+    return tl.where(in_prompt, prompt_token, token)
 
 
 @triton.jit
@@ -155,6 +165,14 @@ def _repeated_context_mask_kernel(
                     mask=in_history,
                     other=-2,
                 )
+                if INCLUDE_PROMPT:
+                    # Contexts hold -1 at prompt positions, the history does not.
+                    prior_token = _unmask_prompt_token(
+                        prior_token,
+                        all_token_ids_ptr + req_idx * all_token_ids_stride,
+                        total_len + local_pos - offset - CONTEXT_WIDTH + context_offset,
+                        prompt_len,
+                    )
                 matches &= context_token == prior_token
             repeated |= matches
 
@@ -184,6 +202,13 @@ def _repeated_context_mask_kernel(
                     + prior_step * prior_contexts_stride_1
                     + context_offset
                 )
+                if INCLUDE_PROMPT:
+                    prior_token = _unmask_prompt_token(
+                        prior_token,
+                        all_token_ids_ptr + req_idx * all_token_ids_stride,
+                        total_len + prior_step - CONTEXT_WIDTH + context_offset,
+                        prompt_len,
+                    )
                 matches &= context_token == prior_token
             repeated |= matches
 
@@ -245,6 +270,26 @@ def _repeated_context_mask_cpu(
     return repeated
 
 
+def _unmask_prompt_tokens_cpu(
+    all_token_ids: torch.Tensor,
+    req_indices: torch.Tensor,
+    prompt_lens: torch.Tensor,
+    total_lens: torch.Tensor,
+    contexts: torch.Tensor,
+    local_positions: torch.Tensor,
+) -> torch.Tensor:
+    """Reference for `_unmask_prompt_token` on contexts at `local_positions`.
+
+    `req_indices` and `local_positions` have the shape of `contexts[..., 0]`.
+    """
+    req_indices = req_indices.long().clamp_min(0).unsqueeze(-1)
+    offsets = torch.arange(-contexts.shape[-1], 0)
+    positions = total_lens[req_indices] + local_positions.unsqueeze(-1) + offsets
+    in_prompt = (positions >= 0) & (positions < prompt_lens[req_indices])
+    prompt_tokens = all_token_ids[req_indices, torch.where(in_prompt, positions, 0)]
+    return torch.where(in_prompt, prompt_tokens, contexts)
+
+
 def repeated_context_mask(
     all_token_ids: torch.Tensor,
     req_indices: torch.Tensor,
@@ -269,7 +314,7 @@ def repeated_context_mask(
         contexts: `[num_rows, context_width]` context per row, padded with -1
             before the start of the scanned history.
         max_history: Number of most recent history positions searched, or
-            ``None`` for all of them. The window compared at each position
+            `None` for all of them. The window compared at each position
             reaches `context_width` tokens further back.
         include_prompt: Search the prompt as well as the generated tokens.
         skip_partial_context: Mark contexts containing start padding so they use
@@ -302,12 +347,22 @@ def repeated_context_mask(
             history_offsets,
         )
         if local_positions is not None:
+            block_contexts = contexts
+            if include_prompt:
+                block_contexts = _unmask_prompt_tokens_cpu(
+                    all_token_ids,
+                    req_indices,
+                    prompt_lens,
+                    total_lens,
+                    contexts,
+                    local_positions,
+                )
             max_offset = num_speculative_steps + 1
             if max_history is not None:
                 max_offset = min(max_offset, max_history + 1)
             for offset in range(1, max_offset):
                 prior_contexts = torch.cat(
-                    (contexts[:offset], contexts[:-offset]), dim=0
+                    (block_contexts[:offset], block_contexts[:-offset]), dim=0
                 )
                 prior_requests = torch.cat(
                     (req_indices[:offset], req_indices[:-offset]), dim=0
@@ -394,9 +449,19 @@ def draft_watermarking_mask(
         in_history = prior_steps < steps.unsqueeze(1)
         if max_history is not None:
             in_history &= prior_steps >= steps.unsqueeze(1) - max_history
+        block_contexts = prior_contexts[: len(contexts)]
+        if include_prompt:
+            block_steps = prior_steps.expand(len(contexts), -1)
+            block_contexts = _unmask_prompt_tokens_cpu(
+                all_token_ids,
+                req_indices.unsqueeze(1).expand_as(block_steps),
+                prompt_lens,
+                total_lens,
+                block_contexts,
+                block_steps,
+            )
         repeated |= (
-            (prior_contexts[: len(contexts)] == contexts.unsqueeze(1)).all(dim=-1)
-            & in_history
+            (block_contexts == contexts.unsqueeze(1)).all(dim=-1) & in_history
         ).any(dim=-1)
         if include_prompt:
             repeated |= (contexts < 0).any(dim=-1)
@@ -530,8 +595,10 @@ def _philox_gumbel_from_logits(logits, word):
 
 
 @triton.jit
-def _gumbel_value(logits_ptr, output, mask):
+def _gumbel_value(logits_ptr, output, mask, temperature):
     logits = tl.load(logits_ptr, mask=mask, other=float("-inf")).to(tl.float32)
+    if temperature is not None:
+        logits = tl_math.div_rn(logits, temperature)
     return _philox_gumbel_from_logits(logits, output)
 
 
@@ -606,6 +673,7 @@ def _philox_gumbel_kernel(
     USE_FP64: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
     PER_TOKEN_COL: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block_index = tl.program_id(1)
@@ -618,6 +686,13 @@ def _philox_gumbel_kernel(
     if expanded_idx_mapping_ptr is not None:
         req_state_idx = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
         valid_req = req_state_idx >= 0
+
+    row_temperature = None
+    if APPLY_TEMPERATURE:
+        row_temperature = tl.load(
+            temp_ptr + req_state_idx, mask=valid_req, other=0.0
+        ).to(tl.float32)
+        row_temperature = tl.where(row_temperature == 0, 1.0, row_temperature)
 
     if logits_cache_ptr is not None:
         if PER_TOKEN_COL:
@@ -644,10 +719,14 @@ def _philox_gumbel_kernel(
             )
             seed = tl.load(seeds_ptr + req_state_idx, mask=valid_req, other=0)
             pos = tl.load(pos_ptr + row)
+            if logits_cache_ptr is not None:
+                seed = spec_step_seed(seed, col)
             logits_row = logits_ptr + row * logits_stride
             logits = tl.load(logits_row + candidate, mask=mask, other=float("-inf")).to(
                 tl.float32
             )
+            if row_temperature is not None:
+                logits = tl_math.div_rn(logits, row_temperature)
             value, index = gumbel_noised_argmax(
                 logits,
                 candidate,
@@ -681,16 +760,16 @@ def _philox_gumbel_kernel(
     candidate_3 = candidate_0 + 3
     logits_row = logits_ptr + row * logits_stride
     value_0 = _gumbel_value(
-        logits_row + candidate_0, output_0, candidate_0 < vocab_size
+        logits_row + candidate_0, output_0, candidate_0 < vocab_size, row_temperature
     )
     value_1 = _gumbel_value(
-        logits_row + candidate_1, output_1, candidate_1 < vocab_size
+        logits_row + candidate_1, output_1, candidate_1 < vocab_size, row_temperature
     )
     value_2 = _gumbel_value(
-        logits_row + candidate_2, output_2, candidate_2 < vocab_size
+        logits_row + candidate_2, output_2, candidate_2 < vocab_size, row_temperature
     )
     value_3 = _gumbel_value(
-        logits_row + candidate_3, output_3, candidate_3 < vocab_size
+        logits_row + candidate_3, output_3, candidate_3 < vocab_size, row_temperature
     )
     best_value = value_0
     best_token = candidate_0
@@ -797,6 +876,517 @@ def philox_gumbel_sample(
         USE_FP64=use_fp64,
         IS_DRAFTING=is_drafting,
         PER_TOKEN_COL=logits_cache_col is not None and logits_cache_col.dim() > 0,
+        APPLY_TEMPERATURE=False,
     )
     max_block_index = local_max.argmax(dim=-1, keepdim=True)
     return local_argmax.gather(dim=-1, index=max_block_index).view(-1)
+
+
+@triton.jit
+def _draft_skip_mask(
+    row,
+    contexts_ptr,
+    context_stride,
+    skip_mask_ptr,
+    req_indices_ptr,
+    steps_ptr,
+    steps_stride,
+    temp_ptr,
+    enabled_ptr,
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    prompt_lens_ptr,
+    total_lens_ptr,
+    prior_contexts_ptr,
+    prior_contexts_stride_0,
+    prior_contexts_stride_1,
+    CONTEXT_WIDTH: tl.constexpr,
+    NUM_SPECULATIVE_STEPS: tl.constexpr,
+    MAX_HISTORY: tl.constexpr,
+    INCLUDE_PROMPT: tl.constexpr,
+    DEDUPLICATE: tl.constexpr,
+    BLOCKS_POW2: tl.constexpr,
+):
+    """Store and return whether draft row `row` skips watermarking at its step."""
+    req_idx = tl.load(req_indices_ptr + row).to(tl.int64)
+    temperature = tl.load(temp_ptr + req_idx, mask=req_idx >= 0, other=0.0)
+    active = tl.load(enabled_ptr + row) & (temperature != 0)
+    context_offsets = tl.arange(0, BLOCKS_POW2)
+    context = tl.load(
+        contexts_ptr + row * context_stride + context_offsets,
+        mask=context_offsets < CONTEXT_WIDTH,
+        other=0,
+    )
+    active &= tl.min(context, axis=0) >= 0
+    if DEDUPLICATE:
+        # The dedup kernel body runs in place on the skip mask buffer.
+        tl.store(skip_mask_ptr + row, active)
+        tl.debug_barrier()
+        _repeated_context_mask_kernel(
+            skip_mask_ptr,
+            all_token_ids_ptr,
+            all_token_ids_stride,
+            req_indices_ptr,
+            prompt_lens_ptr,
+            total_lens_ptr,
+            steps_ptr,
+            steps_stride,
+            contexts_ptr,
+            context_stride,
+            None,
+            prior_contexts_ptr,
+            prior_contexts_stride_0,
+            prior_contexts_stride_1,
+            steps_ptr,
+            steps_stride,
+            skip_mask_ptr,
+            CONTEXT_WIDTH=CONTEXT_WIDTH,
+            NUM_SPECULATIVE_STEPS=NUM_SPECULATIVE_STEPS,
+            MAX_HISTORY=MAX_HISTORY,
+            INCLUDE_PROMPT=INCLUDE_PROMPT,
+            SKIP_PARTIAL_CONTEXT=False,
+            HAS_HISTORY_OFFSETS=True,
+            SPECULATIVE_CONTEXTS=False,
+            DRAFT_CONTEXTS=True,
+            BLOCK=512,
+        )
+        tl.debug_barrier()
+        active = tl.load(skip_mask_ptr + row)
+    skip = active == 0
+    tl.store(skip_mask_ptr + row, skip)
+    return skip
+
+
+@triton.jit(do_not_specialize=["step"])
+def _draft_step_kernel(
+    sampled_ptr,
+    sampled_stride,
+    step,
+    local_argmax_ptr,
+    local_max_ptr,
+    num_blocks,
+    contexts_ptr,
+    context_stride,
+    skip_mask_ptr,
+    next_req_indices_ptr,
+    next_steps_ptr,
+    temp_ptr,
+    enabled_ptr,
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    prompt_lens_ptr,
+    total_lens_ptr,
+    prior_contexts_ptr,
+    prior_contexts_stride_0,
+    prior_contexts_stride_1,
+    CONTEXT_WIDTH: tl.constexpr,
+    NUM_SPECULATIVE_STEPS: tl.constexpr,
+    MAX_HISTORY: tl.constexpr,
+    INCLUDE_PROMPT: tl.constexpr,
+    DEDUPLICATE: tl.constexpr,
+    SAMPLE: tl.constexpr,
+    PREPARE_NEXT: tl.constexpr,
+    BLOCKS_POW2: tl.constexpr,
+):
+    """Finish draft step `step` (if SAMPLE) and build the next step's skip mask."""
+    row = tl.program_id(0).to(tl.int64)
+    contexts_row_ptr = contexts_ptr + row * context_stride
+    if SAMPLE:
+        # Same pick as local_max.argmax(dim=-1): the first NaN, else the first max.
+        blocks = tl.arange(0, BLOCKS_POW2)
+        values = tl.load(
+            local_max_ptr + row * num_blocks + blocks,
+            mask=blocks < num_blocks,
+            other=float("-inf"),
+        )
+        is_nan = values != values
+        best = tl.max(tl.where(is_nan, float("-inf"), values), axis=0)
+        first_nan = tl.min(tl.where(is_nan, blocks, BLOCKS_POW2), axis=0)
+        first_max = tl.min(
+            tl.where((values == best) & (blocks < num_blocks), blocks, BLOCKS_POW2),
+            axis=0,
+        )
+        block = tl.where(first_nan < BLOCKS_POW2, first_nan, first_max)
+        token = tl.load(local_argmax_ptr + row * num_blocks + block)
+        tl.store(sampled_ptr + row * sampled_stride + step, token)
+
+        offsets = tl.arange(0, BLOCKS_POW2)
+        context = tl.load(
+            contexts_row_ptr + offsets + 1,
+            mask=offsets < CONTEXT_WIDTH - 1,
+            other=token,
+        )
+        tl.debug_barrier()
+        tl.store(contexts_row_ptr + offsets, context, mask=offsets < CONTEXT_WIDTH)
+        tl.debug_barrier()
+
+    if PREPARE_NEXT:
+        _draft_skip_mask(
+            row,
+            contexts_ptr,
+            context_stride,
+            skip_mask_ptr,
+            next_req_indices_ptr,
+            next_steps_ptr,
+            1,
+            temp_ptr,
+            enabled_ptr,
+            all_token_ids_ptr,
+            all_token_ids_stride,
+            prompt_lens_ptr,
+            total_lens_ptr,
+            prior_contexts_ptr,
+            prior_contexts_stride_0,
+            prior_contexts_stride_1,
+            CONTEXT_WIDTH=CONTEXT_WIDTH,
+            NUM_SPECULATIVE_STEPS=NUM_SPECULATIVE_STEPS,
+            MAX_HISTORY=MAX_HISTORY,
+            INCLUDE_PROMPT=INCLUDE_PROMPT,
+            DEDUPLICATE=DEDUPLICATE,
+            BLOCKS_POW2=BLOCKS_POW2,
+        )
+
+
+def draft_philox_gumbel_sample(
+    logits: torch.Tensor,
+    contexts: torch.Tensor,
+    key: int,
+    *,
+    num_steps: int,
+    expanded_idx_mapping: torch.Tensor,
+    temperatures: torch.Tensor,
+    seeds: torch.Tensor,
+    positions: torch.Tensor,
+    enabled: torch.Tensor,
+    logits_cache: torch.Tensor,
+    logits_cache_col: torch.Tensor,
+    use_fp64: bool,
+    prior_contexts: torch.Tensor,
+    all_token_ids: torch.Tensor | None,
+    prompt_lens: torch.Tensor,
+    total_lens: torch.Tensor | None,
+    deduplicate: bool,
+    max_history: int | None,
+    include_prompt: bool,
+) -> torch.Tensor:
+    """Sample `num_steps` draft steps flattened as (request, step), in step order.
+
+    Bit-exact with sampling each step by `DraftWatermarker.sample`, but with two
+    kernel launches per step: the Philox block argmax (with the temperature
+    divide and the logits cache write), then a per-row kernel that picks the
+    token, shifts `contexts` and builds the next step's skip mask. Padding rows
+    (index -1) read temperature 0 and are never watermarked, so they may differ.
+    """
+    num_rows, vocab_size = logits.shape
+    num_reqs = num_rows // num_steps
+    assert logits.stride(-1) == 1 and contexts.stride(-1) == 1
+    assert logits.dtype == logits_cache.dtype, (
+        "logits cache source and destination must have the same dtype"
+    )
+    assert logits_cache.size(-1) >= vocab_size, (
+        f"draft logits cache vocab dim ({logits_cache.size(-1)}) is narrower "
+        f"than the sampled logits ({vocab_size}). Cached logits would be truncated."
+    )
+    assert not deduplicate or (all_token_ids is not None and total_lens is not None), (
+        "context deduplication requires all_token_ids and total_lens"
+    )
+    logits = logits.view(num_reqs, num_steps, vocab_size)
+    # Step-major copies, so each step reads contiguous per-request slices.
+    expanded_idx_mapping, positions, logits_cache_col = (
+        tensor.view(num_reqs, num_steps).t().contiguous()
+        for tensor in (expanded_idx_mapping, positions, logits_cache_col)
+    )
+    block_size = 1024
+    num_blocks = triton.cdiv(vocab_size, block_size)
+    local_argmax = logits.new_empty(num_reqs, num_blocks, dtype=torch.int64)
+    local_max = logits.new_empty(
+        num_reqs, num_blocks, dtype=torch.float64 if use_fp64 else torch.float32
+    )
+    skip_mask = torch.empty(num_reqs, dtype=torch.bool, device=logits.device)
+    sampled = logits.new_empty(num_reqs, num_steps, dtype=torch.int64)
+
+    def finish_step(step: int) -> None:
+        next_step = min(step + 1, num_steps - 1)
+        _draft_step_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            step,
+            local_argmax,
+            local_max,
+            num_blocks,
+            contexts,
+            contexts.stride(0),
+            skip_mask,
+            expanded_idx_mapping[next_step],
+            logits_cache_col[next_step],
+            temperatures,
+            enabled,
+            all_token_ids,
+            0 if all_token_ids is None else all_token_ids.stride(0),
+            prompt_lens,
+            total_lens,
+            prior_contexts,
+            prior_contexts.stride(0),
+            prior_contexts.stride(1),
+            CONTEXT_WIDTH=contexts.shape[-1],
+            NUM_SPECULATIVE_STEPS=prior_contexts.shape[1],
+            MAX_HISTORY=0 if max_history is None else max_history,
+            INCLUDE_PROMPT=include_prompt,
+            DEDUPLICATE=deduplicate,
+            SAMPLE=step >= 0,
+            PREPARE_NEXT=step + 1 < num_steps,
+            BLOCKS_POW2=triton.next_power_of_2(max(num_blocks, contexts.shape[-1])),
+        )
+
+    finish_step(-1)
+    for step in range(num_steps):
+        _philox_gumbel_kernel[(num_reqs, num_blocks)](
+            local_argmax,
+            local_argmax.stride(0),
+            local_max,
+            local_max.stride(0),
+            logits[:, step],
+            logits.stride(0),
+            contexts,
+            contexts.stride(0),
+            skip_mask,
+            expanded_idx_mapping[step],
+            seeds,
+            positions[step],
+            temperatures,
+            logits_cache,
+            logits_cache.stride(0),
+            logits_cache.stride(1),
+            logits_cache_col[step],
+            logits[:, step],
+            logits.stride(0),
+            key & _UINT32_MASK_VALUE,
+            key >> 32,
+            vocab_size,
+            CONTEXT_WIDTH=contexts.shape[-1],
+            BLOCK_SIZE=block_size,
+            USE_FP64=use_fp64,
+            IS_DRAFTING=True,
+            PER_TOKEN_COL=True,
+            APPLY_TEMPERATURE=True,
+        )
+        finish_step(step)
+    return sampled.view(-1)
+
+
+@triton.jit(do_not_specialize=["key_0_value", "key_1_value"])
+def _philox_candidate_walk_kernel(
+    scores_ptr,
+    candidate_ptr,
+    positions_ptr,
+    req_indices_ptr,
+    steps_ptr,
+    temp_ptr,
+    seeds_ptr,
+    tokens_ptr,
+    realized_scores_ptr,
+    contexts_ptr,
+    context_stride,
+    skip_mask_ptr,
+    enabled_ptr,
+    all_token_ids_ptr,
+    all_token_ids_stride,
+    prompt_lens_ptr,
+    total_lens_ptr,
+    prior_contexts_ptr,
+    prior_contexts_stride_0,
+    prior_contexts_stride_1,
+    key_0_value,
+    key_1_value,
+    NUM_STEPS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    CONTEXT_WIDTH: tl.constexpr,
+    CONTEXT_BLOCK: tl.constexpr,
+    NUM_SPECULATIVE_STEPS: tl.constexpr,
+    MAX_HISTORY: tl.constexpr,
+    INCLUDE_PROMPT: tl.constexpr,
+    DEDUPLICATE: tl.constexpr,
+    USE_FP64: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    req_idx = tl.load(req_indices_ptr + row).to(tl.int64)
+    if req_idx < 0:
+        return
+    offsets = tl.arange(0, BLOCK_K)
+    mask = offsets < TOP_K
+    temp = tl.load(temp_ptr + req_idx).to(tl.float32)
+    row_temperature = tl.where(temp == 0, 1.0, temp)
+    seed = tl.load(seeds_ptr + req_idx)
+    key_0 = key_0_value.to(tl.uint32)
+    key_1 = key_1_value.to(tl.uint32)
+    contexts_row_ptr = contexts_ptr + row * context_stride
+    context_offsets = tl.arange(0, CONTEXT_BLOCK)
+    previous = 0
+    for step in range(NUM_STEPS):
+        flat = row * NUM_STEPS + step
+        candidate_base = flat * TOP_K
+        raw_scores = tl.load(
+            scores_ptr + (candidate_base + previous) * TOP_K + offsets,
+            mask=mask,
+            other=float("-inf"),
+        ).to(tl.float32)
+        candidates = tl.load(candidate_ptr + candidate_base + offsets, mask=mask)
+        logits = tl_math.div_rn(raw_scores, row_temperature)
+        skip = _draft_skip_mask(
+            row,
+            contexts_ptr,
+            context_stride,
+            skip_mask_ptr,
+            req_indices_ptr,
+            steps_ptr + step,
+            0,
+            temp_ptr,
+            enabled_ptr,
+            all_token_ids_ptr,
+            all_token_ids_stride,
+            prompt_lens_ptr,
+            total_lens_ptr,
+            prior_contexts_ptr,
+            prior_contexts_stride_0,
+            prior_contexts_stride_1,
+            CONTEXT_WIDTH=CONTEXT_WIDTH,
+            NUM_SPECULATIVE_STEPS=NUM_SPECULATIVE_STEPS,
+            MAX_HISTORY=MAX_HISTORY,
+            INCLUDE_PROMPT=INCLUDE_PROMPT,
+            DEDUPLICATE=DEDUPLICATE,
+            BLOCKS_POW2=CONTEXT_BLOCK,
+        )
+        if skip:
+            # As the skipped-row branch of `_philox_gumbel_kernel`.
+            _, index = gumbel_noised_argmax(
+                logits,
+                candidates,
+                mask,
+                spec_step_seed(seed, step),
+                tl.load(positions_ptr + flat),
+                temp,
+                IS_DRAFTING=True,
+                USE_FP64=USE_FP64,
+                APPLY_TEMPERATURE=False,
+            )
+            token = tl.load(candidate_ptr + candidate_base + index)
+        else:
+            state_0, state_1, state_2, state_3 = _philox_context_state(
+                contexts_row_ptr, key_0, key_1, CONTEXT_WIDTH
+            )
+            word_0, word_1, word_2, word_3 = _philox_candidate_words(
+                candidates >> 2, state_0, state_1, state_2, state_3, key_0, key_1
+            )
+            word_index = candidates & 3
+            words = tl.where(
+                word_index == 0,
+                word_0,
+                tl.where(
+                    word_index == 1, word_1, tl.where(word_index == 2, word_2, word_3)
+                ),
+            )
+            values = tl.where(
+                mask, _philox_gumbel_from_logits(logits, words), float("-inf")
+            )
+            best = tl.max(values, axis=0)
+            # The lowest tied token id, as the argmax over the dense vocabulary.
+            token = tl.min(
+                tl.where(mask & (values == best), candidates, 2**62), axis=0
+            ).to(tl.int64)
+            index = tl.min(
+                tl.where(mask & (candidates == token), offsets, BLOCK_K), axis=0
+            )
+
+        tl.store(realized_scores_ptr + candidate_base + offsets, raw_scores, mask=mask)
+        tl.store(tokens_ptr + flat, token)
+        previous = index
+
+        context = tl.load(
+            contexts_row_ptr + context_offsets + 1,
+            mask=context_offsets < CONTEXT_WIDTH - 1,
+            other=token,
+        )
+        tl.debug_barrier()
+        tl.store(
+            contexts_row_ptr + context_offsets,
+            context,
+            mask=context_offsets < CONTEXT_WIDTH,
+        )
+        tl.debug_barrier()
+
+
+def draft_philox_candidate_sample(
+    scores: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    contexts: torch.Tensor,
+    key: int,
+    *,
+    expanded_idx_mapping: torch.Tensor,
+    temperatures: torch.Tensor,
+    seeds: torch.Tensor,
+    positions: torch.Tensor,
+    enabled: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    realized_scores: torch.Tensor,
+    use_fp64: bool,
+    prior_contexts: torch.Tensor,
+    all_token_ids: torch.Tensor | None,
+    prompt_lens: torch.Tensor,
+    total_lens: torch.Tensor | None,
+    deduplicate: bool,
+    max_history: int | None,
+    include_prompt: bool,
+) -> None:
+    """Walk a candidate-head draft block in step order, watermarking each step.
+
+    `scores` `[R, S, K, K]` holds each step's candidate scores given the previous
+    step's pick, `candidate_ids` `[R, S, K]` the candidates. Writes `draft_tokens`
+    (flattened as (request, step)) and the picked score rows to `realized_scores`,
+    and advances `contexts`. Padding rows (index -1) are left untouched.
+    """
+    num_reqs, num_steps, top_k = candidate_ids.shape
+    assert scores.shape == (num_reqs, num_steps, top_k, top_k)
+    assert scores.is_contiguous() and candidate_ids.is_contiguous()
+    assert contexts.stride(-1) == 1
+    assert not deduplicate or (all_token_ids is not None and total_lens is not None), (
+        "context deduplication requires all_token_ids and total_lens"
+    )
+    req_indices = expanded_idx_mapping[: num_reqs * num_steps : num_steps].contiguous()
+    steps = torch.arange(num_steps, dtype=torch.int64, device=scores.device)
+    skip_mask = torch.empty(num_reqs, dtype=torch.bool, device=scores.device)
+    context_width = contexts.shape[-1]
+    _philox_candidate_walk_kernel[(num_reqs,)](
+        scores,
+        candidate_ids,
+        positions,
+        req_indices,
+        steps,
+        temperatures,
+        seeds,
+        draft_tokens,
+        realized_scores,
+        contexts,
+        contexts.stride(0),
+        skip_mask,
+        enabled,
+        all_token_ids,
+        0 if all_token_ids is None else all_token_ids.stride(0),
+        prompt_lens,
+        total_lens,
+        prior_contexts,
+        prior_contexts.stride(0),
+        prior_contexts.stride(1),
+        key & _UINT32_MASK_VALUE,
+        key >> 32,
+        NUM_STEPS=num_steps,
+        TOP_K=top_k,
+        BLOCK_K=triton.next_power_of_2(top_k),
+        CONTEXT_WIDTH=context_width,
+        CONTEXT_BLOCK=triton.next_power_of_2(context_width),
+        NUM_SPECULATIVE_STEPS=prior_contexts.shape[1],
+        MAX_HISTORY=0 if max_history is None else max_history,
+        INCLUDE_PROMPT=include_prompt,
+        DEDUPLICATE=deduplicate,
+        USE_FP64=use_fp64,
+    )

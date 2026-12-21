@@ -10,7 +10,7 @@ from prometheus_client import Counter, Gauge, Histogram
 
 import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphLogging
-from vllm.config import SupportsMetricsInfo, VllmConfig
+from vllm.config import CUDAGraphMode, SupportsMetricsInfo, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.metrics import (
     ECConnectorLogging,
     ECConnectorProm,
@@ -26,22 +26,26 @@ from vllm.v1.metrics.buckets import histogram_buckets
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.perf import PerfMetricsLogging, PerfMetricsProm
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.spec_decode import SpecDecodingLogging, SpecDecodingProm
 from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     CachingMetrics,
     IterationStats,
     MultiModalCacheStats,
     PromptTokenStats,
+    SchedulerIterationDetails,
     SchedulerStats,
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
-from vllm.v1.spec_decode.metrics import SpecDecodingLogging, SpecDecodingProm
 
 logger = init_logger(__name__)
 
 # User-facing reason labels for waiting request breakdown
 WAITING_REASON_CAPACITY = "capacity"
 WAITING_REASON_DEFERRED = "deferred"
+
+# User-facing reason labels for frontend admission rejections.
+ADMISSION_REASONS = ("max_num_queued_reqs", "max_num_queued_tokens")
 
 PerEngineStatLoggerFactory = Callable[[VllmConfig, int], "StatLoggerBase"]
 AggregateStatLoggerFactory = type["AggregateStatLoggerBase"]
@@ -102,6 +106,9 @@ class AggregateStatLoggerBase(StatLoggerBase):
     @abstractmethod
     def __init__(self, vllm_config: VllmConfig, engine_indexes: list[int]): ...
 
+    def record_admission_rejection(self, reason: str) -> None:  # noqa
+        """Record a frontend admission rejection. Optional for custom loggers."""
+
 
 class LoggingStatLogger(StatLoggerBase):
     def __init__(self, vllm_config: VllmConfig, engine_index: int = 0):
@@ -129,8 +136,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.cudagraph_logging = None
         if self.vllm_config.observability_config.cudagraph_metrics:
             self.cudagraph_logging = CUDAGraphLogging(
-                self.vllm_config.compilation_config.cudagraph_mode,
-                self.vllm_config.compilation_config.cudagraph_capture_sizes,
+                self.vllm_config.compilation_config
             )
         self.last_prompt_throughput: float = 0.0
         self.last_generation_throughput: float = 0.0
@@ -148,6 +154,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.num_generation_tokens: int = 0
         self.num_corrupted_reqs: int = 0
         self.num_preemptions: int = 0
+        self.num_finished_reqs: int = 0
 
     def _enable_perf_stats(self) -> bool:
         return self.vllm_config.observability_config.enable_mfu_metrics
@@ -158,7 +165,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.num_prompt_tokens += iteration_stats.prompt_token_stats.computed
         self.num_generation_tokens += iteration_stats.num_generation_tokens
         self.num_corrupted_reqs += iteration_stats.num_corrupted_reqs
-        self.num_preemptions += iteration_stats.num_preempted_reqs
+        self.num_finished_reqs += len(iteration_stats.finished_requests)
 
     def _get_throughput(self, tracked_stats: int, now: float) -> float:
         # Compute summary metrics for tracked stats
@@ -169,31 +176,38 @@ class LoggingStatLogger(StatLoggerBase):
 
     @property
     def log_prefix(self):
-        return "Engine {:03d}: ".format(self.engine_index)
+        return f"Engine {self.engine_index:03d}: "
 
     def _log_prefix_for_engine(self, engine_idx: int) -> str:
         if self.engine_index == engine_idx:
             return self.log_prefix
-        return "Engine {:03d}: ".format(engine_idx)
+        return f"Engine {engine_idx:03d}: "
 
     def _log_iteration_details(
         self, scheduler_stats: SchedulerStats, engine_idx: int
     ) -> None:
-        details = scheduler_stats.iteration_details
-        if details is None:
-            return
+        for record in scheduler_stats.iteration_records:
+            self._log_iteration(record, scheduler_stats, engine_idx)
 
+    def _log_iteration(
+        self,
+        details: SchedulerIterationDetails,
+        scheduler_stats: SchedulerStats,
+        engine_idx: int,
+    ) -> None:
         encoder_msg = ""
         if details.num_encoder_inputs:
             encoder_msg = (
                 f", encoder inputs: {details.num_encoder_inputs}, "
                 f"encoder output embeddings: {details.num_encoder_output_tokens}"
             )
+        elapsed_msg = ""
+        if details.elapsed_ms is not None:
+            elapsed_msg = f", iteration elapsed time: {details.elapsed_ms:.2f} ms"
 
         logger.info(
             "%sIteration(%d): %d context requests, %d context tokens, "
-            "%d generation requests, %d generation tokens, "
-            "iteration elapsed time: %.2f ms%s, "
+            "%d generation requests, %d generation tokens%s%s, "
             "%s KV cache usage: %.1f%%%s",
             self._log_prefix_for_engine(engine_idx),
             details.iteration_index,
@@ -201,7 +215,7 @@ class LoggingStatLogger(StatLoggerBase):
             details.num_ctx_tokens,
             details.num_generation_requests,
             details.num_generation_tokens,
-            details.elapsed_ms,
+            elapsed_msg,
             " (dummy)" if details.is_dummy else "",
             self.kv_cache_device,
             scheduler_stats.kv_cache_usage * 100,
@@ -220,6 +234,7 @@ class LoggingStatLogger(StatLoggerBase):
             self._track_iteration_stats(iteration_stats)
 
         if scheduler_stats is not None:
+            self.num_preemptions += scheduler_stats.num_preempted_reqs
             self._log_iteration_details(scheduler_stats, engine_idx)
             self.prefix_caching_metrics.observe(scheduler_stats.prefix_cache_stats)
 
@@ -246,12 +261,10 @@ class LoggingStatLogger(StatLoggerBase):
         if mm_cache_stats:
             self.mm_caching_metrics.observe(mm_cache_stats)
 
-    def _update_stats(self):
-        now = time.monotonic()
+    def _calc_throughput(self, now: float) -> None:
         prompt_throughput = self._get_throughput(self.num_prompt_tokens, now)
         generation_throughput = self._get_throughput(self.num_generation_tokens, now)
 
-        self._reset(now)
         self.engine_is_idle = not any(
             (
                 prompt_throughput,
@@ -260,15 +273,16 @@ class LoggingStatLogger(StatLoggerBase):
                 self.last_generation_throughput,
             )
         )
-        self.last_generation_throughput = generation_throughput
         self.last_prompt_throughput = prompt_throughput
+        self.last_generation_throughput = generation_throughput
 
     def aggregate_scheduler_stats(self):
         # noop for per engine loggers
         return
 
     def log(self):
-        self._update_stats()
+        now = time.monotonic()
+        self._calc_throughput(now)
         self.aggregate_scheduler_stats()
         # Avoid log noise on an idle production system
         log_fn = logger.debug if self.engine_is_idle else logger.info
@@ -293,6 +307,9 @@ class LoggingStatLogger(StatLoggerBase):
         if self.last_scheduler_stats.num_skipped_waiting_reqs > 0:
             log_parts.append("Deferred: %d reqs")
             log_args.append(self.last_scheduler_stats.num_skipped_waiting_reqs)
+
+        log_parts.append("Finished: %d reqs")
+        log_args.append(self.num_finished_reqs)
 
         kv_fetch = self.last_scheduler_stats.num_kv_fetch_reqs_by_stage
         if any(kv_fetch.values()):
@@ -339,6 +356,8 @@ class LoggingStatLogger(StatLoggerBase):
         if self._enable_perf_stats():
             self.perf_metrics_logging.log(log_fn=log_fn, log_prefix=self.log_prefix)
 
+        self._reset(now)
+
     def log_engine_initialized(self):
         if self.vllm_config.cache_config.num_gpu_blocks:
             logger.debug(
@@ -364,7 +383,7 @@ class AggregatedLoggingStatLogger(LoggingStatLogger, AggregateStatLoggerBase):
 
     @property
     def log_prefix(self):
-        return "{} Engines Aggregated: ".format(len(self.engine_indexes))
+        return f"{len(self.engine_indexes)} Engines Aggregated: "
 
     def _enable_perf_stats(self) -> bool:
         # Adding per_gpu perf stats across engines can lead to misleading numbers.
@@ -633,6 +652,25 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 counter_corrupted_requests, per_engine_labelvalues
             )
 
+        if vllm_config.watermark_config is not None:
+            counter_watermark_requests = self._counter_cls(
+                name="vllm:watermark_requests",
+                documentation=(
+                    "Finished requests by watermark status "
+                    "(only with watermark_config)."
+                ),
+                labelnames=labelnames + ["status"],
+            )
+            self.counter_watermark_requests: dict[str, dict[int, Counter]] = {}
+            for status in ("watermarked", "skipped", "not_watermarked"):
+                per_engine_labelvalues_with_status = {
+                    idx: labelvalues + [status]
+                    for idx, labelvalues in per_engine_labelvalues.items()
+                }
+                self.counter_watermark_requests[status] = create_metric_per_engine(
+                    counter_watermark_requests, per_engine_labelvalues_with_status
+                )
+
         counter_prefix_cache_queries = self._counter_cls(
             name="vllm:prefix_cache_queries",
             documentation=(
@@ -817,6 +855,23 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         )
 
         #
+        # Frontend admission
+        #
+        counter_admission_rejections = self._counter_cls(
+            name="vllm:admission_rejections",
+            documentation=(
+                "Number of admission attempts rejected by a queue limit, by reason."
+            ),
+            labelnames=["model_name", "reason"],
+        )
+        self.admission_rejections = {
+            reason: counter_admission_rejections.labels(
+                model_name=model_name, reason=reason
+            )
+            for reason in ADMISSION_REASONS
+        }
+
+        #
         # Histograms of counts
         #
         histogram_num_prompt_tokens_request = self._histogram_cls(
@@ -851,6 +906,35 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.histogram_iteration_tokens = create_metric_per_engine(
             histogram_iteration_tokens, per_engine_labelvalues
         )
+
+        cudagraph_labelnames = labelnames + ["runtime_mode", "batch"]
+        histogram_cudagraph_step_tokens = self._histogram_cls(
+            name="vllm:cudagraph_step_tokens",
+            documentation=(
+                "Histogram of tokens per target-model forward before padding, "
+                "spec decode tokens included, by CUDA graph runtime mode and "
+                "batch kind (decode or prefill)."
+            ),
+            buckets=iteration_tokens_buckets,
+            labelnames=cudagraph_labelnames,
+        )
+        counter_cudagraph_padding_tokens = self._counter_cls(
+            name="vllm:cudagraph_padding_tokens",
+            documentation=(
+                "Number of padding tokens added to target-model forwards, to fit "
+                "CUDA graph sizes or align DP ranks, by runtime mode and batch kind."
+            ),
+            labelnames=cudagraph_labelnames,
+        )
+        self.cudagraph_step_metrics = {
+            (idx, mode, batch): (
+                histogram_cudagraph_step_tokens.labels(*labelvalues, mode, batch),
+                counter_cudagraph_padding_tokens.labels(*labelvalues, mode, batch),
+            )
+            for idx, labelvalues in per_engine_labelvalues.items()
+            for mode in map(str, CUDAGraphMode.valid_runtime_modes())
+            for batch in ("decode", "prefill")
+        }
 
         histogram_max_num_generation_tokens_request = self._histogram_cls(
             name="vllm:request_max_num_generation_tokens",
@@ -1102,6 +1186,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
     ):
         """Log to prometheus."""
         if scheduler_stats is not None:
+            self.counter_num_preempted_reqs[engine_idx].inc(
+                scheduler_stats.num_preempted_reqs
+            )
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs
             )
@@ -1165,6 +1252,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
 
+            if (cg_stat := scheduler_stats.cudagraph_stats) is not None and (
+                cg_metrics := self.cudagraph_step_metrics.get(
+                    (engine_idx, cg_stat.runtime_mode, cg_stat.batch)
+                )
+            ):
+                cg_metrics[0].observe(cg_stat.num_unpadded_tokens)
+                cg_metrics[1].inc(cg_stat.num_paddings)
+
             if (
                 self.kv_cache_metrics_enabled
                 and scheduler_stats.kv_cache_eviction_events
@@ -1203,9 +1298,17 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.counter_corrupted_requests[engine_idx].inc(
                 iteration_stats.num_corrupted_reqs
             )
-        self.counter_num_preempted_reqs[engine_idx].inc(
-            iteration_stats.num_preempted_reqs
-        )
+        if self.vllm_config.watermark_config is not None:
+            counter_watermark = self.counter_watermark_requests
+            counter_watermark["watermarked"][engine_idx].inc(
+                iteration_stats.num_watermarked_reqs
+            )
+            counter_watermark["skipped"][engine_idx].inc(
+                iteration_stats.num_watermark_skipped_reqs
+            )
+            counter_watermark["not_watermarked"][engine_idx].inc(
+                iteration_stats.num_not_watermarked_reqs
+            )
         self.counter_prompt_tokens[engine_idx].inc(iteration_stats.num_prompt_tokens)
         # Labeled prompt token counters by source
         pts = iteration_stats.prompt_token_stats
@@ -1275,6 +1378,9 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 self.histogram_max_tokens_request[engine_idx].observe(
                     finished_request.max_tokens_param
                 )
+
+    def record_admission_rejection(self, reason: str) -> None:
+        self.admission_rejections[reason].inc()
 
     def record_sleep_state(self, sleep: int = 0, level: int = 0):
         awake = 1
@@ -1382,6 +1488,11 @@ class StatLoggerManager:
     def record_sleep_state(self, sleep: int = 0, level: int = 0):
         for logger in self.stat_loggers:
             logger.record_sleep_state(sleep, level)
+
+    def record_admission_rejection(self, reason: str) -> None:
+        """Record one frontend admission rejection on aggregate loggers."""
+        for stat_logger in self.stat_loggers:
+            stat_logger.record_admission_rejection(reason)
 
     def log(self):
         for logger in self.stat_loggers:

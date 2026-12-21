@@ -8,6 +8,7 @@ import torch
 import torch.nn.functional as F
 from transformers import (
     AutoFeatureExtractor,
+    AutoTokenizer,
     BatchFeature,
 )
 from transformers.feature_extraction_sequence_utils import SequenceFeatureExtractor
@@ -150,7 +151,9 @@ class FireRedASR2FeatureExtractor(SequenceFeatureExtractor):
         pad_to_multiple_of: int | None = None,
         return_tensors: str | TensorType | None = None,
         return_attention_mask: bool | None = None,
-        padding: str | None = "max_length",
+        # The encoder masks padded frames, so padding to a fixed 30 s window
+        # only wastes compute. `max_length` still truncates.
+        padding: str | None = "longest",
         max_length: int | None = None,
         sampling_rate: int | None = None,
         do_normalize: bool | None = None,
@@ -211,7 +214,6 @@ class FireRedASR2FeatureExtractor(SequenceFeatureExtractor):
             fake_token_len = torch.clamp(input_lengths, min=1)
             fake_token_lengths.append(fake_token_len)
 
-        feats = torch.stack(feats, dim=0)
         batched_speech = self.pad(
             BatchFeature({"input_features": feats}),
             padding=padding,
@@ -250,6 +252,19 @@ class FireRedASR2Processor(ProcessorMixin):
 
     feature_extractor_class = "FireRedASR2FeatureExtractor"
     tokenizer_class = ("Qwen2Tokenizer", "Qwen2TokenizerFast")
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+        # Bypass ProcessorMixin's dynamic module lookup, see MiniMaxVLProcessor
+        tokenizer = kwargs.pop("tokenizer", None)
+        if tokenizer is None:
+            tokenizer = AutoTokenizer.from_pretrained(
+                pretrained_model_name_or_path, **kwargs
+            )
+        feature_extractor = FireRedASR2FeatureExtractor.from_pretrained(
+            pretrained_model_name_or_path, **kwargs
+        )
+        return cls(feature_extractor=feature_extractor, tokenizer=tokenizer)
 
     def __init__(
         self,

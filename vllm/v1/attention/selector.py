@@ -2,12 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import cache
-from typing import TYPE_CHECKING, NamedTuple, cast, get_args
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
 import vllm.envs as envs
-from vllm.config.cache import CacheDType
+from vllm.config.cache import (
+    KV_CACHE_DTYPES,
+    CacheDType,
+    is_known_kv_cache_dtype,
+)
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.attention.backend import AttentionBackend, AttentionType
 from vllm.v1.attention.backends.registry import (
@@ -37,6 +41,7 @@ class AttentionSelectorConfig(NamedTuple):
     use_adaptive_verification: bool = False
     use_dcp: bool = False
     use_rswa: bool = False
+    use_hisparse: bool = False
 
     def __repr__(self):
         return (
@@ -57,7 +62,8 @@ class AttentionSelectorConfig(NamedTuple):
             f"use_adaptive_verification={self.use_adaptive_verification}, "
             f"use_pcp={self.use_pcp}, "
             f"use_dcp={self.use_dcp}, "
-            f"use_rswa={self.use_rswa})"
+            f"use_rswa={self.use_rswa}, "
+            f"use_hisparse={self.use_hisparse})"
         )
 
 
@@ -68,23 +74,23 @@ def get_attn_spec_kind(
 ) -> "KVCacheSpecKind":
     """Derive the KV-cache group kind a layer belongs to from its signals.
 
-    Mirrors ``get_kv_cache_spec_kind`` (which derives the kind from the
-    produced ``KVCacheSpec``) so users can target groups by kind when
-    setting ``AttentionConfig.backend_per_kind``.
+    Mirrors `get_kv_cache_kind` (which derives the kind from the layer's
+    KV cache manager config and spec) so users can target groups by kind when
+    setting `AttentionConfig.backend_per_kind`.
 
-    ``SINK_FULL_ATTENTION`` is intentionally not derived here: it is produced
-    only by the ``StaticSinkAttention`` layer, whereas a plain ``Attention``
-    layer with attention sinks (e.g. gpt-oss) still yields a
-    ``FullAttentionSpec``/``SlidingWindowSpec``. Sinks therefore do not change
+    `SINK_FULL_ATTENTION` is intentionally not derived here: it is produced
+    only by the `StaticSinkAttention` layer, whereas a plain `Attention`
+    layer with attention sinks (e.g. gpt-oss) still uses the full-attention or
+    sliding-window manager. Sinks therefore do not change
     the kind.
 
     Args:
         use_mla: Whether the layer uses multi-head latent attention.
         has_sliding_window: Whether the layer applies a sliding window.
-        attn_type: The layer's ``AttentionType``.
+        attn_type: The layer's `AttentionType`.
 
     Returns:
-        The ``KVCacheSpecKind`` the layer maps to.
+        The `KVCacheSpecKind` the layer maps to.
 
     """
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
@@ -117,10 +123,9 @@ def get_attn_backend(
 ) -> type[AttentionBackend]:
     """Selects which attention backend to use and lazily imports it."""
     if kv_cache_dtype is not None:
-        valid_cache_dtypes = get_args(CacheDType)
-        assert kv_cache_dtype in valid_cache_dtypes, (
+        assert is_known_kv_cache_dtype(kv_cache_dtype), (
             f"Invalid kv_cache_dtype: {kv_cache_dtype}. "
-            f"Valid values are: {valid_cache_dtypes}"
+            f"Valid values are: {KV_CACHE_DTYPES}"
         )
 
     from vllm.config import get_current_vllm_config
@@ -139,19 +144,25 @@ def get_attn_backend(
         kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance
     )
 
+    from vllm.compilation.backends import model_tag
+
     speculative_config = vllm_config.speculative_config
     use_adaptive_verification = (
         speculative_config is not None
         and speculative_config.enable_adaptive_verification
     )
     if use_adaptive_verification:
-        from vllm.compilation.backends import model_tag
-
         # The drafter always runs full-length blocks; only the verifier sees
         # the trimmed, device-decided query lengths.
         use_adaptive_verification = model_tag != "dspark_head"
 
     attn_type = attn_type or AttentionType.DECODER
+    # DFlash/DSpark drafts always run rank-local (never PCP-partitioned),
+    # mirroring check_attention_cp_compatibility's target-layer PCP check.
+    use_pcp = (
+        vllm_config.parallel_config.prefill_context_parallel_size > 1
+        and model_tag not in ("dflash_head", "dspark_head")
+    )
     attn_selector_config = AttentionSelectorConfig(
         head_size=head_size,
         dtype=dtype,
@@ -167,12 +178,15 @@ def get_attn_backend(
         use_non_causal=vllm_config.attention_config.use_non_causal,
         use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
         use_kv_connector=use_kv_connector,
-        use_pcp=vllm_config.parallel_config.prefill_context_parallel_size > 1,
+        use_pcp=use_pcp,
         use_adaptive_verification=use_adaptive_verification,
         use_dcp=vllm_config.parallel_config.decode_context_parallel_size > 1,
         use_rswa=(
             vllm_config.model_config is not None
             and vllm_config.model_config.rswa_window is not None
+        ),
+        use_hisparse=(
+            use_sparse and vllm_config.attention_config.hisparse_config is not None
         ),
     )
 
@@ -189,7 +203,7 @@ def get_attn_backend(
         backend = attention_config.backend_per_kind.get(kind.value, backend)
 
     # The KV cache layout is resolved across all of the model's backends at once
-    # in get_kv_cache_spec(); a single selection cannot see its peers.
+    # in the engine core; a single selection cannot see its peers.
     return _cached_get_attn_backend(
         backend=backend,
         attn_selector_config=attn_selector_config,
@@ -236,7 +250,7 @@ def get_mamba_attn_backend(
 def _cached_get_mamba_attn_backend(
     mamba_type: MambaAttentionBackendEnum,
 ) -> type[AttentionBackend]:
-    assert mamba_type and isinstance(mamba_type, MambaAttentionBackendEnum)
+    assert isinstance(mamba_type, MambaAttentionBackendEnum)
 
     mamba_attn_backend = mamba_type.get_class()
     if envs.VLLM_BATCH_INVARIANT and not mamba_attn_backend.supports_batch_invariance():
