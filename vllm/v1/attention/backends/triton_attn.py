@@ -40,6 +40,10 @@ from vllm.v1.attention.ops.triton_reshape_and_cache_flash import (
     triton_reshape_and_cache_flash,
     triton_reshape_and_cache_flash_per_token_head_quant,
 )
+from vllm.v1.attention.ops.triton_tree_attention import (
+    DualPlaneTreeVerifyMixin,
+    tree_3d_token_cap,
+)
 from vllm.v1.attention.ops.triton_unified_attention import (
     MAX_3D_QUERY_LEN,
     unified_attention,
@@ -90,6 +94,7 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
+    spec_tree_ancestor_masks: torch.Tensor | None = None
 
 
 class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
@@ -181,11 +186,26 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
                 2 if speculative_config.speculator_config.parallel_drafting else 1
             )
             max_query_len_3d = min(query_len, MAX_3D_QUERY_LEN)
-        # Scratch is indexed by query token, including verification tokens.
         max_num_seqs_3d = min(
             self.seq_threshold_3D, vllm_config.scheduler_config.max_num_seqs
         )
         max_num_tokens_3d = max_num_seqs_3d * max_query_len_3d
+        if (
+            speculative_config is not None
+            and speculative_config.tree_num_drafts is not None
+            and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
+        ):
+            tree_qlen = 1 + int(speculative_config.tree_num_drafts)
+            cap = tree_3d_token_cap(
+                self.seq_threshold_3D,
+                self.num_heads_kv,
+                self.num_heads_q,
+                headdim_padded,
+            )
+            max_num_tokens_3d = max(
+                max_num_tokens_3d,
+                min(vllm_config.scheduler_config.max_num_seqs * tree_qlen, cap),
+            )
         if self.max_seqs_64_segments > 0:
             self.num_par_softmax_segments = 64
             # build() reuses this scratch at 16 segments with proportionally more rows.
@@ -266,6 +286,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
             softmax_segm_output=self.softmax_segm_output,
             softmax_segm_max=self.softmax_segm_max,
             softmax_segm_expsum=self.softmax_segm_expsum,
+            spec_tree_ancestor_masks=common_attn_metadata.spec_tree_ancestor_masks,
         )
         if self.max_seqs_64_segments > 0 and (
             self.max_seqs_64_segments < seq_lens.shape[0]
@@ -352,6 +373,7 @@ class TritonAttentionBackend(AttentionBackend):
         return block_size % 16 == 0
 
     forward_includes_kv_cache_update: bool = False
+    supports_spec_tree_verify: ClassVar[bool] = True
 
     @classmethod
     def supports_non_causal(cls) -> bool:
@@ -412,10 +434,12 @@ class TritonAttentionBackend(AttentionBackend):
         return True
 
 
-class TritonAttentionImpl(AttentionImpl):
+class TritonAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
     # Per-token-head quant: scale views carved from inline head padding.
     _k_scale_cache: torch.Tensor | None = None
     _v_scale_cache: torch.Tensor | None = None
+    _is_per_token_head_quant: bool = False
+    chunk_lookback: int = -1
 
     def _ensure_scale_caches(self, kv_cache: torch.Tensor) -> None:
         """Extract per-head scale views from the padded content dimension.
@@ -597,6 +621,17 @@ class TritonAttentionImpl(AttentionImpl):
                 )
         self._set_kv_ptr_range = current_platform.is_rocm()
 
+    def _extra_tree_verify_unsupported_reasons(
+        self, layer: torch.nn.Module
+    ) -> tuple[tuple[bool, str], ...]:
+        return (
+            (
+                self._is_per_token_head_quant,
+                f"quantized kv_cache_dtype={self.kv_cache_dtype!r}",
+            ),
+            (self.chunk_lookback >= 0, f"chunk_lookback={self.chunk_lookback}"),
+        )
+
     def forward(
         self,
         layer: torch.nn.Module,
@@ -716,6 +751,18 @@ class TritonAttentionImpl(AttentionImpl):
         mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
         if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
             mm_prefix_range_tensor = None
+
+        if attn_metadata.spec_tree_ancestor_masks is not None:
+            return self._forward_spec_tree_verify(
+                query=query,
+                key=key,
+                value=value,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                output=output,
+                attn_metadata=attn_metadata,
+                output_scale=output_scale,
+            )
 
         unified_attention(
             q=query[:num_actual_tokens],
