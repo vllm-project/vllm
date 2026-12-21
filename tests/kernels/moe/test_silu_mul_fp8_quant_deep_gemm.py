@@ -437,3 +437,61 @@ def test_silu_mul_fp8_quant_deep_gemm(
                     y_s[e, :nt],
                     ref_y_s[e, :nt],
                 )
+
+
+@torch.inference_mode()
+def test_masked_triton_silu_quant_clamps_counts_to_extent():
+    """Counts past T must not index rows beyond the input/output allocations."""
+    E, T, H, group_size = 2, 8, 128, 128
+    excess = 3
+    set_random_seed(42)
+    y = torch.randn(E, T, 2 * H, dtype=torch.bfloat16, device=DEVICE)
+    counts = torch.tensor([T, T + excess], dtype=torch.int32, device=DEVICE)
+    control_counts = torch.tensor([T, T], dtype=torch.int32, device=DEVICE)
+    fp8_min, fp8_max = get_fp8_min_max()
+    shape, strides, _ = scales_shape_stride_dtype(
+        E, T, H // group_size, DeepGemmQuantScaleFMT.FLOAT32
+    )
+
+    def run(counts_t):
+        q_backing = torch.full(
+            (E * T + excess, H), 1.5, dtype=fp8_dtype, device=DEVICE
+        )
+        q_canary = q_backing[E * T :].clone()
+        q = q_backing[: E * T].view(E, T, H)
+        s_backing = torch.full(
+            (E * T + excess,), 3.5, dtype=torch.float32, device=DEVICE
+        )
+        s_canary = s_backing[E * T :].clone()
+        s = torch.as_strided(s_backing, shape, strides)
+        _silu_mul_fp8_quant_deep_gemm[(E * (H // group_size),)](
+            y,
+            q,
+            s,
+            counts_t,
+            H,
+            group_size,
+            *y.stride(),
+            *q.stride(),
+            *strides,
+            counts_t.stride(0),
+            1e-10,
+            fp8_min,
+            fp8_max,
+            False,
+            False,
+            None,
+            BLOCK=group_size,
+            NUM_STAGES=4,
+            num_warps=1,
+        )
+        return q, s, q_backing, s_backing, q_canary, s_canary
+
+    q, s, q_backing, s_backing, q_canary, s_canary = run(counts)
+    q_ctrl, s_ctrl, _, _, _, _ = run(control_counts)
+    assert torch.equal(
+        q_backing[E * T :].view(torch.uint8), q_canary.view(torch.uint8)
+    )
+    assert torch.equal(s_backing[E * T :], s_canary)
+    assert torch.equal(q.view(torch.uint8), q_ctrl.view(torch.uint8))
+    assert torch.equal(s, s_ctrl)

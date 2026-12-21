@@ -309,9 +309,10 @@ __global__ void silu_mul_fp8_quant_deep_gemm_kernel(
   if (!warp_id) {
     for (int i = 0; i < E; i += WARP_SIZE) {
       bool valid = (i + threadIdx.x) < E;
-      int value =
-          (valid ? tokens_per_expert[i + threadIdx.x * stride_counts_e] : 0) +
-          (!lane_id ? running_sum : 0);
+      int count =
+          valid ? tokens_per_expert[i + threadIdx.x * stride_counts_e] : 0;
+      count = max(0, min(count, static_cast<int>(T)));
+      int value = count + (!lane_id ? running_sum : 0);
 
       for (int offset = 1; offset < 32; offset *= 2) {
         int n = __shfl_up_sync(0xFFFFFFFFu, value, offset);

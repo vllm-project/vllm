@@ -107,8 +107,11 @@ def _silu_mul_fp8_quant_deep_gemm(
     e = e.to(tl.int64)
     g = g.to(tl.int64)
 
-    # number of valid tokens for this expert
+    # number of valid tokens for this expert, bounded by the token extent
+    # (y_q is contiguous (E, T, H), so stride_yq_e // stride_yq_t == T)
+    T = stride_yq_e // stride_yq_t
     n_tokens = tl.load(counts_ptr + e * stride_counts_e).to(tl.int64)
+    n_tokens = tl.minimum(tl.maximum(n_tokens, 0), T)
 
     cols = tl.arange(0, BLOCK).to(tl.int64)
     mask = cols < BLOCK
