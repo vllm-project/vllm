@@ -50,6 +50,20 @@ class ThinkingBudgetState:
         if not self.enabled:
             return
 
+        vocab_size = req_states.vocab_size
+        for name, token_ids in (
+            ("reasoning_start_token_ids", start_ids),
+            ("reasoning_end_token_ids", end_ids),
+            ("natural_reasoning_end_token_ids", natural_end_ids),
+        ):
+            if any(
+                token_id < 0 or token_id >= vocab_size for token_id in token_ids
+            ):
+                raise ValueError(
+                    f"{name} contains token ids outside [0, {vocab_size}): "
+                    f"{token_ids}"
+                )
+
         self.thinking_token_budget = UvaBackedTensor(
             self.max_num_reqs, dtype=torch.int32
         )
@@ -254,6 +268,7 @@ def _update_committed_marker_cache_kernel(
 def _thinking_budget_kernel(
     logits_ptr,
     logits_stride,
+    logits_vocab_size,
     expanded_idx_mapping_ptr,
     thinking_token_budget_ptr,
     all_token_ids_ptr,
@@ -362,7 +377,8 @@ def _thinking_budget_kernel(
                 end_prefix_len = prefix_len
 
     force_token_id = tl.load(reasoning_end_token_ids_ptr + end_prefix_len)
-    tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
+    if force_token_id >= 0 and force_token_id < logits_vocab_size:
+        tl.store(logits_ptr + token_idx * logits_stride + force_token_id, 1.0e9)
 
 
 def apply_thinking_budget(
@@ -381,6 +397,21 @@ def apply_thinking_budget(
     natural_reasoning_end_token_ids: torch.Tensor,
     reasoning_end_token_ids: torch.Tensor,
 ) -> None:
+    # The kernels index these per-request and marker tensors flat, so accept
+    # non-contiguous views by normalizing them before launching.
+    req_ids = req_ids.contiguous()
+    expanded_idx_mapping = expanded_idx_mapping.contiguous()
+    thinking_token_budget = thinking_token_budget.contiguous()
+    total_len = total_len.contiguous()
+    input_ids = input_ids.contiguous()
+    expanded_local_pos = expanded_local_pos.contiguous()
+    cached_last_start = cached_last_start.contiguous()
+    cached_last_end = cached_last_end.contiguous()
+    cached_scan_pos = cached_scan_pos.contiguous()
+    reasoning_start_token_ids = reasoning_start_token_ids.contiguous()
+    natural_reasoning_end_token_ids = natural_reasoning_end_token_ids.contiguous()
+    reasoning_end_token_ids = reasoning_end_token_ids.contiguous()
+
     num_tokens = logits.shape[0]
     start_len = reasoning_start_token_ids.shape[0]
     natural_end_len = natural_reasoning_end_token_ids.shape[0]
@@ -406,6 +437,7 @@ def apply_thinking_budget(
     _thinking_budget_kernel[(num_tokens,)](
         logits,
         logits.stride(0),
+        logits.shape[1],
         expanded_idx_mapping,
         thinking_token_budget,
         all_token_ids,

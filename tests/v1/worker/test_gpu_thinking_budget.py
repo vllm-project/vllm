@@ -19,7 +19,10 @@ if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
 from vllm.sampling_params import SamplingParams
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.thinking_budget import ThinkingBudgetState
+from vllm.v1.worker.gpu.sample.thinking_budget import (
+    ThinkingBudgetState,
+    apply_thinking_budget,
+)
 from vllm.v1.worker.gpu.states import RequestState
 
 DEVICE = torch.device(current_platform.device_type)
@@ -313,3 +316,108 @@ def test_v2_thinking_budget_continues_end_prefix_from_prompt():
 
     assert out[0, END_B] == pytest.approx(1.0e9)
     assert out[0, END_A] == 0
+
+
+def _apply_budget_inputs(
+    all_ids: list[list[int]],
+    *,
+    budget: tuple[int, ...] = (1, 1),
+    start_ids: tuple[int, ...] = (START,),
+    end_ids: tuple[int, ...] = (END,),
+) -> dict[str, torch.Tensor]:
+    return {
+        "logits": torch.zeros((2, VOCAB_SIZE), dtype=torch.float32, device=DEVICE),
+        "req_ids": torch.tensor([0, 1], dtype=torch.int32, device=DEVICE),
+        "expanded_idx_mapping": torch.tensor(
+            [0, 1], dtype=torch.int32, device=DEVICE
+        ),
+        "thinking_token_budget": torch.tensor(
+            budget, dtype=torch.int32, device=DEVICE
+        ),
+        "all_token_ids": torch.tensor(all_ids, dtype=torch.int64, device=DEVICE),
+        "total_len": torch.tensor([8, 8], dtype=torch.int32, device=DEVICE),
+        "input_ids": torch.tensor([10, 11], dtype=torch.int64, device=DEVICE),
+        "expanded_local_pos": torch.tensor(
+            [0, 0], dtype=torch.int32, device=DEVICE
+        ),
+        "cached_last_start": torch.full(
+            (2,), -1, dtype=torch.int32, device=DEVICE
+        ),
+        "cached_last_end": torch.full((2,), -1, dtype=torch.int32, device=DEVICE),
+        "cached_scan_pos": torch.zeros(2, dtype=torch.int32, device=DEVICE),
+        "reasoning_start_token_ids": torch.tensor(
+            start_ids, dtype=torch.int64, device=DEVICE
+        ),
+        "natural_reasoning_end_token_ids": torch.tensor(
+            [END], dtype=torch.int64, device=DEVICE
+        ),
+        "reasoning_end_token_ids": torch.tensor(
+            end_ids, dtype=torch.int64, device=DEVICE
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    "field", ["thinking_token_budget", "reasoning_start_token_ids"]
+)
+def test_apply_thinking_budget_normalizes_strided_inputs(field: str):
+    all_ids = [[1] * 16, [1] * 16]
+    for row in all_ids:
+        row[1] = START
+        if field == "reasoning_start_token_ids":
+            row[2] = END_A
+
+    if field == "reasoning_start_token_ids":
+        start_ids = (START, END_A)
+        backing = torch.tensor(
+            [START, -1, END_A, -1], dtype=torch.int64, device=DEVICE
+        )
+    else:
+        start_ids = (START,)
+        backing = torch.tensor([1, -9, 1, -9], dtype=torch.int32, device=DEVICE)
+
+    control = _apply_budget_inputs(all_ids, start_ids=start_ids)
+    apply_thinking_budget(**control)
+    assert torch.all(control["logits"][:, END] == 1.0e9)
+
+    inputs = _apply_budget_inputs(all_ids, start_ids=start_ids)
+    view = backing[::2]
+    assert not view.is_contiguous()
+    inputs[field] = view
+    apply_thinking_budget(**inputs)
+
+    assert torch.equal(inputs["logits"], control["logits"])
+
+
+def test_apply_thinking_budget_skips_out_of_vocab_forced_end():
+    all_ids = [[1] * 16, [1] * 16]
+    for row in all_ids:
+        row[1] = START
+    inputs = _apply_budget_inputs(
+        all_ids, budget=(1, -1), end_ids=(VOCAB_SIZE + 4,)
+    )
+    before = inputs["logits"].clone()
+    apply_thinking_budget(**inputs)
+
+    assert torch.equal(inputs["logits"], before)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "reasoning_start_token_ids",
+        "reasoning_end_token_ids",
+        "natural_reasoning_end_token_ids",
+    ],
+)
+def test_thinking_budget_state_rejects_out_of_vocabulary_markers(field: str):
+    attrs = {
+        "reasoning_start_token_ids": [START],
+        "reasoning_end_token_ids": [END],
+        "natural_reasoning_end_token_ids": [END_A],
+    }
+    attrs[field] = [VOCAB_SIZE]
+    config = type("MockBadReasoningConfig", (), attrs)()
+    req_states = _make_req_states([1, START, 10, 11, 12], prompt_len=1)
+    with pytest.raises(ValueError, match=field):
+        ThinkingBudgetState(req_states, config)
