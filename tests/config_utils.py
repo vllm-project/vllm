@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from transformers import PreTrainedConfig
+from transformers import LlamaConfig, PreTrainedConfig
 
 from vllm.config import ModelConfig, VllmConfig
 
@@ -23,8 +23,6 @@ _CACHED_CONFIG_DIRS: dict[str, Path] = {}
 
 
 def _default_hf_config() -> PreTrainedConfig:
-    from transformers import LlamaConfig
-
     return LlamaConfig(
         architectures=["LlamaForCausalLM"],
         hidden_size=256,

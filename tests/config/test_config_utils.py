@@ -2,11 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import socket
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 
+import huggingface_hub
+import huggingface_hub.constants as hf_constants
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from transformers import LlamaConfig
 
 from tests.config_utils import create_test_model_config, create_test_vllm_config
 from vllm.config import (
@@ -625,12 +630,6 @@ def test_offline_config_factories_work_without_network(monkeypatch):
     real configs across all supported `hf_config` forms without any socket or
     Hugging Face Hub network attempts, both in default mode and with HF offline
     mode active."""
-    import socket
-
-    import huggingface_hub
-    import huggingface_hub.constants as hf_constants
-    from transformers import LlamaConfig
-
     network_calls: list[tuple[str, object]] = []
 
     def _block_connect(sock, address):
@@ -700,8 +699,6 @@ def test_offline_config_factories_isolate_instances_and_recover_cache():
     """Cached `config.json` directories are reused by content digest while
     returned `VllmConfig` / `ModelConfig` / `hf_config` instances stay
     independent and self-heal if the cached file is removed."""
-    from pathlib import Path
-
     first = create_test_vllm_config()
     second = create_test_vllm_config()
 
