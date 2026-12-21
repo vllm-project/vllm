@@ -366,7 +366,10 @@ impl ChatMessage {
     /// Construct one chat message with assistant role and plain string content.
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Self::Assistant {
-            content: vec![AssistantContentBlock::Text { text: text.into() }],
+            content: vec![AssistantContentBlock::Text {
+                text: text.into(),
+                phase: None,
+            }],
         }
     }
 
@@ -836,6 +839,12 @@ pub struct ChatRequest {
     /// `LogprobsDelta` still carries all of them.
     #[serde(default)]
     pub attach_logprobs_to_blocks: bool,
+    /// Whether the route labels commentary apart from the answer, as the
+    /// Responses `phase` does. Visible text of each phase then stays in text
+    /// blocks with that phase; otherwise visible text is joined into one text
+    /// without a phase, as the parser's messages are joined with `\n`.
+    #[serde(default)]
+    pub label_commentary: bool,
 }
 
 impl ChatRequest {
@@ -859,6 +868,7 @@ impl ChatRequest {
             lora_request: None,
             return_prompt_text: false,
             attach_logprobs_to_blocks: false,
+            label_commentary: false,
         }
     }
 
@@ -1100,6 +1110,7 @@ mod tests {
             },
             AssistantContentBlock::Text {
                 text: "outer".to_string(),
+                phase: None,
             },
         ]);
 

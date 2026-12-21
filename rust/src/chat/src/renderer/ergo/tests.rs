@@ -87,6 +87,7 @@ fn reference_conversation_token_sequence() {
             },
             AssistantContentBlock::Text {
                 text: "now".to_string(),
+                phase: None,
             },
             tool_call("a", "f", r#"{"x": 1}"#),
             tool_call("b", "g", "{}"),
@@ -342,9 +343,11 @@ fn text_parts_render_as_plain_strings() {
         ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Text {
                 text: "the quick".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " no".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user(vec![

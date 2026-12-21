@@ -33,6 +33,8 @@ pub struct DefaultChatOutputProcessor {
     max_tool_calls: Option<usize>,
     /// Whether text and reasoning deltas carry the rows of their tokens.
     attach_logprobs: bool,
+    /// Whether visible text keeps its phase, in blocks of its own.
+    label_commentary: bool,
     /// Request facts the initialized parser needs to build its output grammar.
     /// Absent for the plain-text-only processor, which never builds one.
     grammar_inputs: Option<GrammarInputs>,
@@ -77,6 +79,7 @@ impl DefaultChatOutputProcessor {
             parser,
             max_tool_calls: request.max_tool_calls(),
             attach_logprobs: request.attach_logprobs_to_blocks,
+            label_commentary: request.label_commentary,
             grammar_inputs: Some(GrammarInputs {
                 tools: request.callable_tools().to_vec(),
                 tool_choice: request.tool_choice().into(),
@@ -97,6 +100,7 @@ impl DefaultChatOutputProcessor {
             parser: Box::new(CombinedParser::plain_text_only()),
             max_tool_calls: None,
             attach_logprobs: false,
+            label_commentary: false,
             grammar_inputs: None,
         }
     }
@@ -135,7 +139,12 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
     /// 1. [`unified_event_stream`] — reasoning and tool-call parsing
     /// 2. [`structured_chat_event_stream`] — final block assembly
     fn process(self: Box<Self>, decoded: DynDecodedTextEventStream) -> Result<DynChatEventStream> {
-        let parsed = unified_event_stream(decoded, self.parser, self.attach_logprobs);
+        let parsed = unified_event_stream(
+            decoded,
+            self.parser,
+            self.attach_logprobs,
+            self.label_commentary,
+        );
         let structured = structured_chat_event_stream(parsed, self.max_tool_calls);
 
         Ok(structured.boxed())

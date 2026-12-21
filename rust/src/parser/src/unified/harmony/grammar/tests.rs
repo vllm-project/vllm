@@ -372,7 +372,7 @@ fn parser_routes_every_header_the_grammar_admits() {
                 format!("call {}", delta.name.as_deref().unwrap())
             }
             Some(UnifiedParserEvent::Reasoning(_)) => "reasoning".to_string(),
-            Some(UnifiedParserEvent::Text(_)) => "text".to_string(),
+            Some(UnifiedParserEvent::Text { .. }) => "text".to_string(),
             None => "dropped".to_string(),
         };
         assert_eq!(actual, expected, "{begin:?}");

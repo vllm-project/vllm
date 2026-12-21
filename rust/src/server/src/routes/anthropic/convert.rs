@@ -120,7 +120,7 @@ pub(super) fn prepare_chat_request(
     // A final turn that calls tools is closed history: continuing it cuts the
     // prompt after its text and drops the calls.
     let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
-        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty()))
+        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text, .. } if !text.is_empty()))
             && !content.has_tool_calls());
     Ok(ChatRequest {
         request_id: request_context.request_id,
@@ -154,6 +154,7 @@ pub(super) fn prepare_chat_request(
         lora_request: model.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: false,
+        label_commentary: false,
     })
 }
 
@@ -290,7 +291,7 @@ fn append_message(
                     .into_iter()
                     .filter_map(|block| match block {
                         AssistantInputBlock::Text { text } => {
-                            Some(AssistantContentBlock::Text { text })
+                            Some(AssistantContentBlock::Text { text, phase: None })
                         }
                         AssistantInputBlock::Thinking { thinking, .. } => {
                             Some(AssistantContentBlock::Reasoning { text: thinking })

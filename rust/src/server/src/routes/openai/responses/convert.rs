@@ -300,6 +300,7 @@ pub(crate) fn prepare_responses_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: output_text_logprobs,
+        label_commentary: false,
     };
 
     let meta = ResponseMeta {
@@ -824,9 +825,13 @@ fn assistant_text_blocks(
     if texts.is_empty() {
         return Ok(vec![AssistantContentBlock::Text {
             text: String::new(),
+            phase: None,
         }]);
     }
-    Ok(texts.into_iter().map(|text| AssistantContentBlock::Text { text }).collect())
+    Ok(texts
+        .into_iter()
+        .map(|text| AssistantContentBlock::Text { text, phase: None })
+        .collect())
 }
 
 impl ResponseMessageContent {
@@ -1246,10 +1251,12 @@ mod tests {
             [
                 ChatMessage::assistant_blocks(vec![
                     AssistantContentBlock::Text {
-                        text: "Let me check.".to_string()
+                        text: "Let me check.".to_string(),
+                        phase: None,
                     },
                     AssistantContentBlock::Text {
-                        text: "One moment.".to_string()
+                        text: "One moment.".to_string(),
+                        phase: None,
                     },
                     AssistantContentBlock::ToolCall(AssistantToolCall {
                         id: "call_1".to_string(),

@@ -774,7 +774,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
+                    UnifiedParserEvent::Text { text: piece, .. } => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1600,12 +1600,13 @@ mod tests {
                         attributions: [],
                     },
                 ),
-                Text(
-                    DecodedText {
+                Text {
+                    text: DecodedText {
                         text: "Checking. ",
                         attributions: [],
                     },
-                ),
+                    phase: None,
+                },
                 ToolCall(
                     ToolCallDelta {
                         tool_index: 0,
@@ -1621,12 +1622,13 @@ mod tests {
                         attributions: [],
                     },
                 ),
-                Text(
-                    DecodedText {
+                Text {
+                    text: DecodedText {
                         text: "Done.",
                         attributions: [],
                     },
-                ),
+                    phase: None,
+                },
             ]
         "#]]
         .assert_debug_eq(&output.merged_events());

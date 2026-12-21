@@ -365,6 +365,7 @@ fn non_thinking_history_omits_reasoning_channel() {
             },
             AssistantContentBlock::Text {
                 text: "answer".to_string(),
+                phase: None,
             },
         ]),
         ChatMessage::user("follow-up"),

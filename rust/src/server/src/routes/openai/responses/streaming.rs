@@ -267,7 +267,7 @@ impl OutputItemStreamer {
                         events.push(self.reasoning_delta(delta.clone()));
                         events
                     }
-                    AssistantBlockKind::Text => {
+                    AssistantBlockKind::Text { .. } => {
                         let mut events = self.open_message_if_needed();
                         events.push(self.text_delta(delta.clone(), logprobs));
                         events
@@ -279,7 +279,7 @@ impl OutputItemStreamer {
             ChatEvent::BlockEnd { block, .. } => match block.kind() {
                 AssistantBlockKind::Reasoning if !self.include_reasoning => vec![],
                 AssistantBlockKind::Reasoning => self.close_reasoning(block_text(block)),
-                AssistantBlockKind::Text => self.close_message(block_text(block)),
+                AssistantBlockKind::Text { .. } => self.close_message(block_text(block)),
                 // Tool-call blocks flow through the dedicated events.
                 AssistantBlockKind::ToolCall => vec![],
             },
@@ -723,7 +723,7 @@ fn response_logprob(row: &DecodedPositionLogprobs, options: OutputTextLogprobs) 
 /// Extract the text of one text/reasoning block.
 fn block_text(block: &AssistantContentBlock) -> Option<&str> {
     match block {
-        AssistantContentBlock::Reasoning { text } | AssistantContentBlock::Text { text } => {
+        AssistantContentBlock::Reasoning { text } | AssistantContentBlock::Text { text, .. } => {
             Some(text)
         }
         AssistantContentBlock::ToolCall(_) => None,
@@ -784,7 +784,7 @@ mod tests {
                     text: "think".to_string(),
                 },
             },
-            text_delta(1, AssistantBlockKind::Text, "hel"),
+            text_delta(1, AssistantBlockKind::Text { phase: None }, "hel"),
         ];
         // The chat layer closes open blocks before its terminal event.
         let mut reasoning_then_closed_text = reasoning_then_open_text.clone();
@@ -792,6 +792,7 @@ mod tests {
             index: 1,
             block: AssistantContentBlock::Text {
                 text: "hel".to_string(),
+                phase: None,
             },
         });
         let cases = [
@@ -857,11 +858,11 @@ mod tests {
             },
             ChatEvent::BlockStart {
                 index: 1,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
             },
             ChatEvent::BlockDelta {
                 index: 1,
-                kind: AssistantBlockKind::Text,
+                kind: AssistantBlockKind::Text { phase: None },
                 delta: "hi".to_string(),
                 token_count: 0,
                 logprobs: Vec::new(),
@@ -870,6 +871,7 @@ mod tests {
                 index: 1,
                 block: AssistantContentBlock::Text {
                     text: "hi".to_string(),
+                    phase: None,
                 },
             },
         ] {
