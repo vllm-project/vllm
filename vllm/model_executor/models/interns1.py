@@ -6,8 +6,8 @@
 # Copyright (c) 2025 Shanghai AI Lab
 # Licensed under The MIT License [see LICENSE for details]
 # --------------------------------------------------------
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Literal, TypeAlias, TypedDict
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import Annotated, Any, Literal, TypeAlias, TypedDict
 
 import regex as re
 import torch
@@ -24,6 +24,7 @@ from transformers.models.internvl.video_processing_internvl import (
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.interns1_vit import InternS1VisionModel
 from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -53,6 +54,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsPP,
@@ -543,8 +545,14 @@ class InternS1MultiModalProcessor(BaseMultiModalProcessor[InternS1ProcessingInfo
     dummy_inputs=InternS1DummyInputsBuilder,
 )
 class InternS1ForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsLoRA,
+    SupportsEncoderCudaGraph,
 ):
+    supports_mm_device_do_normalize = True
+
     # To ensure correct weight loading and mapping.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -584,6 +592,9 @@ class InternS1ForConditionalGeneration(
         self.downsample_ratio = config.downsample_ratio
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_tower = self._init_vision_model(
                 config,
                 quant_config=quant_config,
@@ -599,7 +610,6 @@ class InternS1ForConditionalGeneration(
             )
 
         self.img_context_token_id: int | None = None
-        self.video_context_token_id: int | None = None
 
         self.visual_token_mask = None
         self.make_empty_intermediate_tensors = (
@@ -640,6 +650,8 @@ class InternS1ForConditionalGeneration(
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vision_tower.embeddings.patch_embeddings.projection.weight.dtype
+        pixel_values = self.input_norm(pixel_values, dtype)
         vit_embeds = self.vision_tower(pixel_values=pixel_values)
         vit_embeds = vit_embeds[:, 1:, :]
 
@@ -709,7 +721,6 @@ class InternS1ForConditionalGeneration(
             video_token_id = video_token_id.flatten().unique().item()
 
         assert isinstance(video_token_id, int)
-        self.video_context_token_id = video_token_id
 
         if pixel_values_flat_video is not None:
             h, w = self.config.vision_config.image_size
@@ -856,3 +867,171 @@ class InternS1ForConditionalGeneration(
             connector="multi_modal_projector",
             tower_model="vision_tower",
         )
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphConfig,
+            EncoderCudaGraphPathConfig,
+        )
+
+        return EncoderCudaGraphConfig(
+            modalities=["image", "video"],
+            # The vision tower runs standard ViT attention on fixed-size tiles
+            # (no rotary embeddings, no variable-length sequence metadata), so
+            # the only graph-recorded buffer is pixel_values itself.
+            buffer_keys=["pixel_values"],
+            out_hidden_size=self.config.text_config.hidden_size,
+            # Every tile (and every video frame) becomes num_image_token
+            # tokens, so budgets in whole tiles fit batches without padding.
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self.num_image_token
+                )
+            },
+        )
+
+    def get_input_modality(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> str:
+        if "pixel_values_videos" in mm_kwargs:
+            return "video"
+        return "image"
+
+    def _get_encoder_cudagraph_keys(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Return the (pixel values, tile counts) keys for the batch modality."""
+        if self.get_input_modality(mm_kwargs) == "image":
+            return "pixel_values", "image_num_patches"
+        return "pixel_values_videos", "video_num_patches"
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: "VllmConfig",
+    ) -> tuple[int, int]:
+        # Min: 1 tile → num_image_token output tokens.
+        min_budget = self.num_image_token
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (min_budget, max_budget)
+
+    def _get_num_patches_list(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[int]:
+        """Return per-item tile counts (frames for videos) as a list of ints."""
+        _, patches_key = self._get_encoder_cudagraph_keys(mm_kwargs)
+        patches = mm_kwargs.get(patches_key, [])
+        if isinstance(patches, torch.Tensor):
+            return patches.tolist()
+        return [int(n) for n in patches]
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        return [
+            EncoderItemSpec(
+                input_size=n,
+                output_tokens=n * self.num_image_token,
+            )
+            for n in self._get_num_patches_list(mm_kwargs)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pv_key, patches_key = self._get_encoder_cudagraph_keys(mm_kwargs)
+        pixel_values = mm_kwargs[pv_key]
+        patches_list = self._get_num_patches_list(mm_kwargs)
+
+        if len(indices) == 0:
+            return {pv_key: pixel_values[:0], patches_key: []}
+
+        # Compute cumulative tile offsets for slicing pixel_values.
+        cum_patches = [0]
+        for n in patches_list:
+            cum_patches.append(cum_patches[-1] + n)
+
+        selected_pv = torch.cat(
+            [pixel_values[cum_patches[i] : cum_patches[i + 1]] for i in indices]
+        )
+        selected_patches = [patches_list[i] for i in indices]
+
+        return {pv_key: selected_pv, patches_key: selected_patches}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        # Size the buffer to hold the maximum possible tiles for this budget.
+        total_tiles = max(token_budget // self.num_image_token, 1)
+        h, w = self.config.vision_config.image_size
+
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            h,
+            w,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values},
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        pv_key, _ = self._get_encoder_cudagraph_keys(mm_kwargs)
+        # Each video frame is one fixed-size tile, so video replay reuses the
+        # pixel_values buffer the graph was captured with.
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs[pv_key]},
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        out = self.extract_feature(values["pixel_values"])  # [N, num_image_token, H]
+        return out.view(-1, self.config.text_config.hidden_size)
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        pv_key, _ = self._get_encoder_cudagraph_keys(mm_kwargs)
+        out = self.extract_feature(mm_kwargs[pv_key])  # [N, num_image_token, H]
+        return out.view(-1, self.config.text_config.hidden_size)

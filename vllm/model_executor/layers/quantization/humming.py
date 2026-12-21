@@ -32,7 +32,6 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.humming import (
     check_and_fallback_input_schema,
     convert_to_humming_moe_kernel_format,
-    get_humming_linear_compute_config,
     get_humming_moe_quant_config,
     humming_update_schema_hadamard_block_size,
     input_schema_to_quant_key,
@@ -42,7 +41,7 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     weight_schema_to_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
-    get_live_param,
+    HummingLinearForward,
     kernel_parameters,
     replace_layer_parameters,
 )
@@ -414,7 +413,7 @@ class HummingLinearMethod(LinearMethodBase):
                     for name, _ in list(layer.named_parameters()):
                         if name != "bias":
                             delattr(layer, name)
-                    self.__class__ = UnquantizedLinearMethod  # type: ignore
+                    self.__class__ = UnquantizedLinearMethod
                     tensor = torch.empty(
                         (
                             layer.output_partition_sizes_sum,
@@ -573,7 +572,7 @@ class HummingLinearMethod(LinearMethodBase):
             allow_fallback=self.quant_config.allow_input_schema_fallback,
         )
         source_tensors = kernel_parameters(layer)
-        self.layer_config, tensors = _hm.prepare_and_transform_humming_tensors(
+        layer_config, tensors = _hm.prepare_and_transform_humming_tensors(
             tensors=source_tensors,
             shape_n=layer.output_partition_sizes_sum,
             shape_k=layer.input_size_per_partition,
@@ -592,9 +591,9 @@ class HummingLinearMethod(LinearMethodBase):
             zero_bias = torch.zeros_like(tensors["bias"])
             layer.register_buffer("zero_bias", zero_bias)
         replace_layer_parameters(layer, tensors, list(layer._parameters))
-
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = _hm.create_humming_locks(layer.weight.device)
+        self.humming = HummingLinearForward.from_layer(
+            layer, layer_config, self.weight_schema.hadamard_block_size
+        )
 
     def apply(
         self,
@@ -602,23 +601,7 @@ class HummingLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        flatten_inputs = x.reshape(-1, x.size(-1))
-        output = _hm.humming_forward(
-            self.layer_config,
-            inputs=flatten_inputs,
-            weight=layer.weight,
-            weight_scale=get_live_param(layer, "weight_scale"),
-            zero_point=get_live_param(layer, "zero_point"),
-            bias=get_live_param(layer, "bias" if bias is not None else "zero_bias"),
-            weight_scale_2=get_live_param(layer, "weight_scale_2"),
-            input_scale=get_live_param(layer, "input_scale"),
-            input_scale_2=get_live_param(layer, "input_scale_2"),
-            hadamard_block_size=self.weight_schema.hadamard_block_size,
-            locks=self.locks,
-            compute_config=self.compute_config,
-        )
-        output = output.view(*x.shape[:-1], output.size(-1))
-        return output
+        return self.humming(x, skip_bias_add=bias is None)
 
 
 class HummingMoEMethod(FusedMoEMethodBase):

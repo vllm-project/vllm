@@ -18,11 +18,14 @@
 
 use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
 
-use llm_multimodal::vision::transforms::{resize, stack_batch, to_tensor_and_normalize};
+use llm_multimodal::vision::transforms::{resize, to_tensor_and_normalize};
 use llm_multimodal::{
     ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, TransformError,
     VisionPreProcessor,
 };
+use ndarray::Axis;
+
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 /// Reference `MAX_IMAGE_SIZE`: longer side is downscaled below this.
 const MAX_IMAGE_SIZE: u32 = 3024;
@@ -285,16 +288,16 @@ impl Step3VLProcessor {
 
 impl VisionPreProcessor for Step3VLProcessor {
     fn default_mean(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
         &self,
-        images: &[DynamicImage],
+        images: &[&DynamicImage],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
         if images.is_empty() {
             return Err(TransformError::EmptyBatch);
@@ -342,7 +345,9 @@ impl VisionPreProcessor for Step3VLProcessor {
             item_sizes.push((image.width(), image.height()));
         }
 
-        let encoder_input = stack_batch(&globals)?;
+        let globals: Vec<_> = globals.iter().map(|global| global.view()).collect();
+        let encoder_input = ndarray::stack(Axis(0), &globals)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let total_patches = patch_data.len() / (3 * patch_size as usize * patch_size as usize);
         let patch_pixel_values = ModelSpecificValue::Tensor {
             data: patch_data,
@@ -355,7 +360,10 @@ impl VisionPreProcessor for Step3VLProcessor {
                 .with_extra("num_patches", ModelSpecificValue::int_1d(num_patches))
                 .with_extra(
                     "patch_newline_mask",
-                    ModelSpecificValue::uint_1d(newline_mask),
+                    ModelSpecificValue::UintTensor {
+                        shape: vec![newline_mask.len()],
+                        data: newline_mask,
+                    },
                 ),
         )
     }
@@ -530,7 +538,7 @@ mod tests {
     fn preprocess_emits_engine_contract() {
         let processor = Step3VLProcessor::new();
         let images = [solid(1008, 1008), solid(400, 300)];
-        let out = processor.preprocess(&images).unwrap();
+        let out = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
 
         // Global views stack to [B, 3, 728, 728].
         assert_eq!(out.encoder_input.shape(), &[2, 3, 728, 728]);
@@ -575,7 +583,7 @@ mod tests {
     fn preprocess_without_patches_emits_empty_patch_tensor() {
         let processor = Step3VLProcessor::new();
         let images = [solid(400, 300)];
-        let out = processor.preprocess(&images).unwrap();
+        let out = processor.preprocess(&images.iter().collect::<Vec<_>>()).unwrap();
 
         assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
         let ModelSpecificValue::Tensor { data, shape } = &out.model_specific["patch_pixel_values"]
@@ -595,7 +603,7 @@ mod tests {
     fn tiny_extreme_aspect_image_is_square_padded_first() {
         let processor = Step3VLProcessor::new();
         // 20x100 pads to 100x100, then ratio 1 -> window size 0.
-        let out = processor.preprocess(std::slice::from_ref(&solid(20, 100))).unwrap();
+        let out = processor.preprocess(&[&solid(20, 100)]).unwrap();
         assert_eq!(out.encoder_input.shape(), &[1, 3, 728, 728]);
         assert_eq!(out.feature_token_counts, vec![169]);
         assert_eq!(out.item_sizes, vec![(20, 100)]);
@@ -618,7 +626,7 @@ mod tests {
         let processor = Step3VLProcessor::from_preprocessor_config(&config);
 
         assert_eq!(processor.calculate_num_tokens(1008, 1008).unwrap(), 146);
-        let out = processor.preprocess(std::slice::from_ref(&solid(1008, 1008))).unwrap();
+        let out = processor.preprocess(&[&solid(1008, 1008)]).unwrap();
         assert_eq!(out.encoder_input.shape(), &[1, 3, 336, 336]);
         assert_eq!(out.feature_token_counts, vec![144]);
     }

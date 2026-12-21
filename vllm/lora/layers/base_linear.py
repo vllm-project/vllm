@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from functools import partial
+
 import torch
 from transformers import PreTrainedConfig
 
-from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.config.lora import LoRAConfig
 from vllm.distributed.utils import divide
@@ -14,12 +15,14 @@ from vllm.forward_context import (
     get_forward_context,
     is_forward_context_available,
 )
+from vllm.lora.ops.triton_ops.utils import LORA_DUAL_STREAM_MAX_TOKENS
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     LinearBase,
     QuantizeMethodBase,
     ReplicatedLinear,
     RowParallelLinear,
+    apply_flattened,
 )
 from vllm.platforms import current_platform
 from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
@@ -28,43 +31,44 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .base import BaseLayerWithLoRA
 from .utils import _get_lora_aux_cuda_stream, _get_lora_device
 
-if envs.VLLM_LORA_ENABLE_DUAL_STREAM:
 
-    def lora_linear_async(
-        layer_name: str,
-        output_size: int,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        forward_context: ForwardContext = get_forward_context()
-        self = forward_context.no_compile_layers[layer_name]
-        return self._apply_async_impl(x, bias)
+def lora_linear_async(
+    layer_name: str,
+    output_size: int,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    forward_context: ForwardContext = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    return self._apply_async_impl(x, bias)
 
-    def lora_linear_async_fake(
-        layer_name: str,
-        output_size: int,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # The real function reshapes output back to the original 3D shape
-        # when the input has an extra batch dimension (transformers backend).
-        if x.ndim == 3:
-            return torch.empty(
-                (x.size(0), x.size(1), output_size),
-                device=x.device,
-                dtype=x.dtype,
-            )
+
+def lora_linear_async_fake(
+    layer_name: str,
+    output_size: int,
+    x: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    # The real function reshapes output back to the original 3D shape
+    # when the input has an extra batch dimension (transformers backend).
+    if x.ndim == 3:
         return torch.empty(
-            (x.size(0), output_size),
+            (x.size(0), x.size(1), output_size),
             device=x.device,
             dtype=x.dtype,
         )
-
-    direct_register_custom_op(
-        op_name="lora_linear_async",
-        op_func=lora_linear_async,
-        fake_impl=lora_linear_async_fake,
+    return torch.empty(
+        (x.size(0), output_size),
+        device=x.device,
+        dtype=x.dtype,
     )
+
+
+direct_register_custom_op(
+    op_name="lora_linear_async",
+    op_func=lora_linear_async,
+    fake_impl=lora_linear_async_fake,
+)
 
 
 class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
@@ -75,7 +79,10 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     def __init__(self, base_layer: LinearBase):
         super().__init__()
 
-        self._enable_aux_cuda_stream = envs.VLLM_LORA_ENABLE_DUAL_STREAM
+        # The aux-stream path looks the layer up by name, so it needs a prefix.
+        self._enable_aux_cuda_stream = current_platform.is_cuda_alike() and bool(
+            base_layer.prefix
+        )
         self.base_layer = base_layer
         self.input_size = self.base_layer.input_size
         # Ensure tp_size and tp_rank consistency with the base_layer.
@@ -92,7 +99,6 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             return
         vllm_config = get_current_vllm_config()
         self._lora_stream = _get_lora_aux_cuda_stream()
-        assert current_platform.is_cuda_alike()
         self._events = [torch.cuda.Event(), torch.cuda.Event()]
         # lora_linear avoids prefix conflicts with the base layer
         self.layer_name = self.base_layer.prefix + ".lora_linear_async"
@@ -208,7 +214,8 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     def _apply_sync(
         self, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
-        output = self._get_quant_method().apply(self.base_layer, x, bias)
+        apply = partial(self._get_quant_method().apply, self.base_layer, bias=bias)
+        output = apply_flattened(apply, x)
         return self._apply_lora_to_output(x, output)
 
     def _apply_base_forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -248,13 +255,16 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
         for overlap, using maybe_execute_in_parallel.
         Base layer runs on default stream; LoRA runs on aux stream.
         """
-        assert envs.VLLM_LORA_ENABLE_DUAL_STREAM
         assert x.ndim in (2, 3)
         num_tokens = x.size(0) if x.ndim == 2 else x.size(1)
+        if num_tokens > LORA_DUAL_STREAM_MAX_TOKENS:
+            return self._apply_sync(x, bias)
         output_size = sum(self.output_slices)
 
         def base_fn() -> torch.Tensor:
-            return self._get_quant_method().apply(self.base_layer, x, bias)
+            quant_method = self._get_quant_method()
+            apply = partial(quant_method.apply, self.base_layer, bias=bias)
+            return apply_flattened(apply, x)
 
         def lora_fn() -> torch.Tensor:
             # Must be zeros, not empty: _lora_expand_kernel exits early (without
@@ -298,6 +308,7 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             x = x.flatten(0, 1)
 
         output.add_(lora_result)
+        lora_result.record_stream(torch.cuda.current_stream())
 
         # Reshape the flattened output back to its original shape,
         # as some MM encoders cannot handle flattened inputs.
