@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import weakref
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -11,6 +12,7 @@ import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, KVTransferConfig
 from vllm.distributed.kv_events import (
@@ -54,6 +56,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 
@@ -453,6 +456,39 @@ def _real_request(
         pooling_params=None,
         block_hashes=block_hashes,
     )
+
+
+def test_direct_fs_releases_event_metadata(tmp_path):
+    spec = FSOffloadingSpec(
+        replace(
+            make_offloading_config(
+                spec_name="FSOffloadingSpec",
+                cpu_bytes_to_use=None,
+                extra_config={
+                    "root_dir": str(tmp_path),
+                    "self_describing_kv_events": True,
+                },
+            ),
+            enable_kv_cache_events=True,
+        )
+    )
+    tracker = OffloadingEventsTracker(spec.kv_events_config)
+    group = _group_config()
+    req = _real_request("req", list(range(12)), [_hash(i) for i in range(3)])
+    tracker.on_new_request(req, (group,))
+    keys = _record_chunks(tracker, req, group, 2)
+    tracker.record_lookup(req, group, 2, make_offload_key(req.block_hashes[2], 0))
+    tracker.on_request_removed(req.request_id)
+    [stored] = tracker.take_events(
+        [_stored_event(keys[:1], Medium.STORAGE, req_id=req.request_id, positions=[4])]
+    )
+    assert stored.token_ids == list(range(4))
+    tracker.prune_retired_requests()
+    assert not tracker._pending_event_metadata
+    [placeholder] = tracker.take_events(
+        [_stored_event(keys[1:], Medium.STORAGE, req_id=req.request_id, positions=[8])]
+    )
+    assert not placeholder.token_ids
 
 
 def test_retired_request_context_survives_until_pruned():
