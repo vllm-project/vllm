@@ -457,6 +457,12 @@ class Qwen4ExpQSAImpl(
         )
         self.index_group = index_group
 
+    @property
+    def use_nvfp4_triton(self) -> bool:
+        return self.is_nvfp4 and (
+            current_platform.has_device_capability(110) or self.index_group is not None
+        )
+
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
         return rows.unflatten(
@@ -522,7 +528,7 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
-            if current_platform.has_device_capability(110):
+            if self.use_nvfp4_triton:
                 qsa_nvfp4_triton(
                     query,
                     key_cache,
@@ -1050,14 +1056,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     ),
                 )
                 width = self.indexer.output_width
-                if self.impl.is_nvfp4:
+                if self.impl.use_nvfp4_triton:
                     max_partial_rows = max_nvfp4_splitk_partial_rows(
                         max_rows, self.num_kv_heads, width
                     )
-                else:
+                elif not self.impl.is_nvfp4:
                     max_partial_rows = max_qsa_splitk_partial_rows(
                         max_rows, self.num_kv_heads, width, self.kv_cache_torch_dtype
                     )
+                else:
+                    max_partial_rows = 0
                 if max_partial_rows > 0:
                     current_workspace_manager().get_simultaneous(
                         (
