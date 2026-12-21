@@ -581,3 +581,80 @@ def test_checkpoint_restore_moves_the_validator_to_the_new_agent(dist_init):
     )
     assert _validate(validator, [20, 21], _HASHES[:2]) == 0
     assert agent.descriptors_posted > 0
+
+
+class BrokenMetaReadNixl(CopyingFakeNixlWrapper):
+    """A fake NIXL whose KV block metadata read fails, at post or at completion.
+
+    The metadata read's local side is a consumer staging area, which the copying
+    fake knows because `register_memory` saw it; the KV data read's local side is
+    a (fake) cache it does not.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fail_at: str | None = None
+        self.meta_read_handles: set[int] = set()
+
+    def make_prepped_xfer(
+        self,
+        xfer_type: str,
+        local_xfer_side_handle: int,
+        local_block_descs_ids: list[int],
+        remote_xfer_side_handle: int,
+        remote_block_descs_ids: list[int],
+        notif_msg: bytes | None = None,
+    ) -> int:
+        meta_read = local_xfer_side_handle in self.copyable_dlists
+        if meta_read and self.fail_at == "post":
+            raise RuntimeError("NIXL cannot post the KV block metadata read")
+        handle = super().make_prepped_xfer(
+            xfer_type,
+            local_xfer_side_handle,
+            local_block_descs_ids,
+            remote_xfer_side_handle,
+            remote_block_descs_ids,
+            notif_msg,
+        )
+        if meta_read:
+            self.meta_read_handles.add(handle)
+        return handle
+
+    def check_xfer_state(self, handle: int) -> str:
+        if self.fail_at == "read" and handle in self.meta_read_handles:
+            return "ERR"
+        return super().check_xfer_state(handle)
+
+
+@pytest.mark.parametrize("mode,failed", [("enforce", True), ("log", False)])
+@pytest.mark.parametrize("fail_at", ["post", "read"])
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    BrokenMetaReadNixl,
+)
+def test_pull_serves_a_failed_metadata_read_by_mode(dist_init, mode, failed, fail_at):
+    """A metadata read that cannot be posted or never completes says nothing about
+    the KV blocks: they landed, so the producer is notified either way. What an
+    unvalidated read means is the mode's call: "log" serves the request, "enforce"
+    fails it (a mode that promises validation cannot serve one), and neither
+    counts a failed KV transfer."""
+    connector, worker, producer = _make_connector(mode)
+    producer.write([20, 21], make_entries(_HASHES[:2]))
+    worker.nixl_wrapper.fail_at = fail_at
+
+    result = _recv(connector)
+
+    assert "req" in result.finished_recving
+    assert ("req" in result.failed_recving) is failed
+    # The blocks were read, so the producer may free them now.
+    assert worker.nixl_wrapper.notifs == [b"prefill-req:1"]
+    stats = worker.xfer_stats.data
+    assert stats["num_failed_transfers"] == []
+    assert stats["num_kv_block_validation_failures"] == []
+    assert worker.xfer_stats.num_successful_transfers == 1
+    # Nothing is left to poll or release for the abandoned read.
+    assert worker._recving_transfers == {}
+    assert worker._kv_meta_handles == set()
+    assert worker._kv_validator is not None
+    assert worker._kv_validator.has_pending("req") is False
+    assert worker._kv_validator.is_posted("req") is False
