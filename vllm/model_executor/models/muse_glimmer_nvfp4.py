@@ -407,6 +407,7 @@ def with_glimmer_nvfp4(config: VllmConfig) -> VllmConfig:
         q.mxfp8_config,
     )
     local.packed_modules_mapping = q.packed_modules_mapping
+    local.online_quantization_config = q.online_quantization_config
     config = copy(config)
     config.quant_config = local
     return config

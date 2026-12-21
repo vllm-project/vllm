@@ -860,6 +860,19 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     On MI355X, leave the linear backend on `auto` to select the native Glimmer
     NVFP4 kernels. The original Glimmer 30B uses `meta-models/Muse-Glimmer-30B-assistant`.
 
+    For higher throughput at large batch sizes on MI355X, you can requantize
+    the target model's MLP weights to MXFP4 at load time. Set
+    `VLLM_ROCM_USE_AITER=1` and append these options to the NVFP4 command above.
+    The assistant stays in NVFP4. Requantization can reduce accuracy.
+
+    ```bash
+    --quantization-config '{"targets":{"model.layers.*.mlp.*":"mxfp4"}}' \
+    --kernel-config '{"linear_backend_per_quant":{"mxfp4":"aiter"}}'
+    ```
+
+    To convert only the fused gate and up projections, use
+    `model.layers.*.mlp.gate_up_proj` as the target pattern.
+
 !!! note
     On ROCm gfx950 (MI355X) with AITER and tensor parallelism,
     `MuseSparkForConditionalGeneration` can run large eager prefill steps with Ulysses

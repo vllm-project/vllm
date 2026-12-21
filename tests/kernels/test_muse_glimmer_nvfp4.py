@@ -18,10 +18,14 @@ pytestmark = pytest.mark.skipif(not on_gfx950(), reason="Requires gfx950")
 
 def test_glimmer_modelopt_dispatch_stays_local():
     from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.linear import LinearBase
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptLinearMethod,
         ModelOptMixedPrecisionConfig,
+    )
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
     )
     from vllm.model_executor.models import muse_glimmer_nvfp4 as glimmer
 
@@ -41,9 +45,14 @@ def test_glimmer_modelopt_dispatch_stays_local():
             }
         }
     )
+    online = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"model.layers.*.mlp.*": "mxfp4"})
+    )
+    quant.online_quantization_config = online
     config = VllmConfig(quant_config=quant)
     local = glimmer.with_glimmer_nvfp4(config)
     assert config.quant_config is quant and local.quant_config is not quant
+    assert local.quant_config.online_quantization_config is online
     layer = LinearBase(32, 32, disable_tp=True)
     for name, kind in recipes.items():
         method = local.quant_config.get_quant_method(layer, prefix + name)
