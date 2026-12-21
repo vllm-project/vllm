@@ -250,6 +250,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
         Ok(Response::new(pb::GenerateResponse {
             prompt_info: Some(prompt_info),
             outputs: Some(outputs),
+            prefill_progress: None,
         }))
     }
 
@@ -337,6 +338,13 @@ async fn generate_stream_responses(
                 ));
                 continue;
             }
+            Ok(DecodedTextEvent::PrefillProgress(progress)) => Ok(pb::GenerateResponse {
+                prompt_info: None,
+                outputs: None,
+                prefill_progress: Some(pb::PrefillProgress {
+                    remaining_prefill_tokens: progress,
+                }),
+            }),
             Ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled:
@@ -359,6 +367,7 @@ async fn generate_stream_responses(
                     y.yield_ok(pb::GenerateResponse {
                         prompt_info: Some(prompt_info),
                         outputs: None,
+                        prefill_progress: None,
                     })
                     .await;
                 }
@@ -376,6 +385,7 @@ async fn generate_stream_responses(
                 .map(|outputs| pb::GenerateResponse {
                     prompt_info: None,
                     outputs: Some(outputs),
+                    prefill_progress: None,
                 })
             }
         };

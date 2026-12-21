@@ -1432,6 +1432,7 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
                 ..Default::default()
             }),
             outputs: None,
+            prefill_progress: None,
         }),
         Ok(pb::GenerateResponse {
             prompt_info: None,
@@ -1440,6 +1441,7 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
                 token_ids: vec![u32::from(b'h')],
                 ..Default::default()
             }),
+            prefill_progress: None,
         }),
     ]
 }
