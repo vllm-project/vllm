@@ -92,12 +92,14 @@ vllm serve <model> \
 ```
 
 For weight-only NVFP4, use `nvfp4_w4a16` as the key. Both paths accept
-BF16 or FP16 and return the input dtype. The W4A4 path first applies the
-checkpoint's FP4 activation quantization and dequantization. The weight-only
-path skips that step.
+BF16 or FP16 and return the input dtype.
 
-FlyDSL repacks weights and group scales once at load time. It dynamically
-quantizes each input row to FP8 E4M3 and decodes NVFP4 weights inside the
-FP8 WMMA kernel. This W4A8 computation adds FP8 rounding and can change
+FlyDSL emulates W4A4 using a W4A8 kernel. It first quantizes and dequantizes
+activations according to the checkpoint's NVFP4 scheme. The weight-only path
+skips this step. Both paths then dynamically quantize each activation row
+to FP8 E4M3 for the matrix multiplication.
+
+FlyDSL repacks weights and group scales once at load time and decodes NVFP4
+weights inside the FP8 WMMA kernel. The additional FP8 rounding can change
 model outputs. Automatic selection stays unchanged.
 `VLLM_STRICT_QUANT_SCHEME=1` rejects the W4A4 to W4A8 fallback.
