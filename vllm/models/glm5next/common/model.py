@@ -303,7 +303,7 @@ class Glm5NextMoE(nn.Module):
         if config.n_shared_experts is not None and not self.use_mega_moe:
             self.is_fused_shared_expert_enabled = resolve_layer_fused_shared_expert(
                 quant_config, prefix
-            ) and _fused_shared_experts_tuned(config, parallel_config)
+            ) and _fused_shared_experts_supported(parallel_config)
         # MegaMoE owns the shared-expert weights itself.
         if (
             config.n_shared_experts is None
@@ -1571,23 +1571,12 @@ def get_spec_layer_idx_from_weight_name(
     return None
 
 
-def _fused_shared_experts_tuned(
-    config: Glm5NextTextConfig, parallel_config: ParallelConfig
-) -> bool:
-    """Whether AITER has tuned configs for the fused shared-expert MoE shape,
-    which assumes every expert on each rank (no DP, PCP or EP)."""
+def _fused_shared_experts_supported(parallel_config: ParallelConfig) -> bool:
+    """The fused shared expert is validated only with the MoE sharded by tensor
+    parallelism alone. Data and prefill context parallelism shard it across
+    more ranks and expert parallelism splits the experts between ranks; fusion
+    is untested in those layouts, so they keep the separate shared-expert MLP."""
     reasons: list[str] = []
-    n_shared = config.n_shared_experts
-    hidden = config.hidden_size
-    inter = config.moe_intermediate_size // parallel_config.tensor_parallel_size
-    experts = config.n_routed_experts + n_shared
-    topk = config.num_experts_per_tok + n_shared
-    if not rocm_aiter_ops.is_fused_moe_shape_tuned(hidden, inter, experts, topk):
-        reasons.append(
-            "AITER has no tuned fused-MoE config on this GPU for hidden size "
-            f"{hidden}, per-rank intermediate size {inter}, {experts} experts "
-            f"and top-{topk}"
-        )
     if parallel_config.data_parallel_size != 1:
         reasons.append(f"data_parallel_size is {parallel_config.data_parallel_size}")
     if parallel_config.prefill_context_parallel_size != 1:
