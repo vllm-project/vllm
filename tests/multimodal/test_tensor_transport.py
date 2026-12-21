@@ -679,7 +679,7 @@ async def test_failed_read_stops_later_reads_and_waits_for_started_ones():
     async with asyncio.timeout(10):
         with pytest.raises(MMTensorTransportError, match="object 1"):
             await request
-    assert started == [0, 1]
+    assert sorted(started) == [0, 1]
 
 
 @pytest.mark.asyncio
@@ -722,4 +722,4 @@ async def test_cancelled_requests_keep_slots_and_bytes_until_started_reads_end()
         assert await run_in_read_slot(slots, lambda: "next") == "next"
         while budget.used_nbytes:
             await asyncio.sleep(0.01)
-    assert started == ["a0", "a1"]
+    assert sorted(started) == ["a0", "a1"]

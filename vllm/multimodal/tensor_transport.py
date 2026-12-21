@@ -401,11 +401,12 @@ async def run_in_read_slots(
     """Run each of one request's `fns` like `run_in_read_slot`, returning
     their results in order.
 
-    The first one waits for a slot like any other read. Later ones start
-    only while a slot is free and no other read is waiting, so a request with
-    many objects never queues ahead of other requests. Once one is seen to
-    fail, no further ones start, and the first failure in order is raised
-    after the started ones finish.
+    The first one waits for a slot like any other read, and so does a later
+    one while none of the request's reads is running. Otherwise a later one
+    starts only while a slot is free and no other read is waiting, so a
+    request with many objects never queues ahead of other requests. Once one
+    is seen to fail, no further ones start, and the first failure in order is
+    raised after the started ones finish.
     """
     reads: list[asyncio.Future[_T]] = []
     for fn in fns:
