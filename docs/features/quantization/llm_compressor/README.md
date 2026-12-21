@@ -28,8 +28,9 @@ Also includes support for QuIP and SpinQuant-style transforms as well as KV cach
 
 ## Mixed precision in fused layers
 
-When configuring `compressed-tensors` groups, use the same quantization scheme for projections that vLLM fuses into one layer.
-For example, if your model fuses `gate_proj` and `up_proj` into `gate_up_proj`, quantize both projections with the same settings.
+Projections that vLLM fuses into one layer must use compatible weight and activation schemes.
+For example, `gate_proj` and `up_proj` in a fused `gate_up_proj` can belong to separate `compressed-tensors` groups, but cannot mix INT4 and INT8 weights or group sizes of 64 and 128.
+For channelwise INT4 weights, omitting `group_size` and setting it to `-1` are equivalent.
 You can still choose a different precision for a separate layer such as `down_proj`.
 
 ## Resources

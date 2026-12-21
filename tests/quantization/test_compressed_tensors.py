@@ -866,6 +866,114 @@ def test_fused_layer_checks_resolved_shard_schemes(up_bits, observer):
             config.get_scheme_dict(layer, "mlp.gate_up_proj")
 
 
+@pytest.mark.parametrize("explicit", ["gate_proj", "up_proj"])
+@pytest.mark.parametrize(
+    "extra",
+    [{"group_size": -1}, {"scale_dtype": "bfloat16"}, {"zp_dtype": "uint8"}],
+    ids=["channel", "scale", "symmetric-zp"],
+)
+def test_fused_layer_equivalent_channel_weights(extra, explicit):
+    weights = {"num_bits": 4, "type": "int", "strategy": "channel"}
+    projs = ["gate_proj", "up_proj"]
+    groups = {
+        name: {"targets": [f"mlp.{name}"], "weights": weights.copy()} for name in projs
+    }
+    groups[explicit]["weights"].update(extra)
+    config = CompressedTensorsConfig.from_config(
+        {"format": "pack-quantized", "config_groups": groups}
+    )
+    config.packed_modules_mapping = {"gate_up_proj": projs}
+    layer = torch.nn.Linear(128, 2, dtype=torch.bfloat16)
+    scheme = config.get_scheme(layer, "mlp.gate_up_proj")
+    assert isinstance(scheme, CompressedTensorsWNA16)
+    assert scheme.group_size == -1
+    assert scheme.num_bits == 4
+    assert config.target_scheme_map["mlp.gate_proj"]["weights"].group_size == (
+        groups["gate_proj"]["weights"].get("group_size")
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"weights": {"group_size": 64}},
+        {"weights": {"symmetric": False}},
+        {"weights": {"scale_dtype": "float16"}},
+        {"input_activations": {"strategy": "token", "dynamic": True}},
+        {"output_activations": {"strategy": "tensor"}},
+        {"format": "dense"},
+    ],
+)
+def test_fused_layer_checks_last_qkv_shard(change):
+    weights = {"num_bits": 4, "type": "int", "group_size": 128}
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "pack-quantized",
+            "config_groups": {
+                "qk": {"targets": [r"re:.*\.[qk]_proj$"], "weights": weights},
+                "v": {
+                    "targets": ["attn.v_proj"],
+                    **change,
+                    "weights": {**weights, **change.get("weights", {})},
+                },
+            },
+        }
+    )
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    layer = torch.nn.Linear(128, 3, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=r"attn\.qkv_proj"):
+        config.get_scheme_dict(layer, "attn.qkv_proj")
+
+
+@pytest.mark.parametrize("bits", [4, 6, 8])
+def test_fused_layer_mx_scale_defaults(bits):
+    weights = {"type": "float", "num_bits": bits, "group_size": 32}
+    groups = {
+        "gate": {"targets": ["gate_proj"], "weights": weights},
+        "up": {"targets": ["up_proj"], "weights": {**weights, "scale_dtype": "uint8"}},
+    }
+    fmt = "mxfp8-quantized" if bits == 8 else f"mxfp{bits}-pack-quantized"
+    config = CompressedTensorsConfig.from_config(
+        {"format": fmt, "config_groups": groups}
+    )
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    layer = torch.nn.Linear(128, 2)
+    if bits == 8:
+        with pytest.raises(ValueError, match="gate_up_proj"):
+            config.get_scheme_dict(layer, "gate_up_proj")
+    else:
+        assert (
+            config.get_scheme_dict(layer, "gate_up_proj")
+            is config.target_scheme_map["gate_proj"]
+        )
+
+
+def test_fused_layer_matches_only_the_final_module():
+    from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear import (  # noqa: E501
+        get_layer_partition_names,
+    )
+
+    mapping = {
+        "kv_proj": ["k_proj", "v_proj"],
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+    }
+    name = "qkv_proj.attn.qkv_proj"
+    targets = ["qkv_proj.attn." + part for part in mapping["qkv_proj"]]
+    layer = torch.nn.Linear(1, 1)
+    assert find_matched_target(name, layer, iter(targets), mapping) == targets[0]
+    assert get_layer_partition_names(name, mapping) == targets
+    assert should_ignore_layer(name, targets, mapping)
+    assert (
+        find_matched_target(
+            "other_qkv_proj",
+            layer,
+            ["other_" + p for p in mapping["qkv_proj"]],
+            mapping,
+        )
+        is None
+    )
+
+
 def test_get_scheme_dict_returns_none_on_no_match():
     config = _make_ct_config(target="matched_layer")
     result = config.get_scheme_dict(

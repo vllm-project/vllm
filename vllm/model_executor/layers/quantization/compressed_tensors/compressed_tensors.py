@@ -1140,20 +1140,58 @@ class CompressedTensorsConfig(QuantizationConfig):
         logger.debug("Using scheme: %s for %s", scheme.__class__.__name__, layer_name)
         return scheme
 
-    def _fused_scheme_key(self, target: str) -> tuple:
-        """Compare the checkpoint layout and runtime quantization settings."""
-        scheme = self.target_scheme_map[target]
+    def _fused_scheme_key(
+        self, layer: torch.nn.Module, scheme: dict[str, Any] | None
+    ) -> tuple | None:
+        """Compare what the fused layer loads, keeping the original config intact."""
+        if scheme is None:
+            return None
         fmt = scheme.get("format")
-        key = [fmt if fmt is not None else self.quant_format]
-        for name in ("weights", "input_activations", "output_activations"):
+        if fmt is None:
+            fmt = self.quant_format
+
+        def runtime_args(name: str):
             args = scheme.get(name)
-            if isinstance(args, QuantizationArgs):
-                # These settings affect calibration only.
-                args = args.model_copy(
-                    update={"observer": None, "observer_kwargs": {}, "actorder": None}
-                )
-            key.append(args)
-        return tuple(key)
+            if not isinstance(args, QuantizationArgs):
+                return args
+
+            # Observers and preordering only affect calibration. Symmetric
+            # checkpoints omit zero points, regardless of their declared dtype.
+            args = args.model_copy(
+                update={"observer": None, "observer_kwargs": {}, "actorder": None}
+            )
+            if args.symmetric:
+                args.zp_dtype = None
+            if (
+                args.strategy == QuantizationStrategy.CHANNEL
+                and args.group_size is None
+            ):
+                args.group_size = -1
+
+            if name == "weights" and args.scale_dtype is None:
+                # Packed INT scales use the layer's parameter dtype. MXFP8
+                # requires explicit uint8 scales for scheme selection.
+                if (
+                    fmt == CompressionFormat.pack_quantized
+                    and args.type == QuantizationType.INT
+                ):
+                    args.scale_dtype = (
+                        layer.weight.dtype
+                        if isinstance(layer, torch.nn.Linear)
+                        else getattr(layer, "params_dtype", None)
+                    )
+                elif self._is_nvfp4_format(args):
+                    args.scale_dtype = torch.float8_e4m3fn
+                elif self._is_mxfp4(args) or self._is_mxfp6(args):
+                    args.scale_dtype = torch.uint8
+            return args
+
+        return (
+            fmt,
+            runtime_args("weights"),
+            runtime_args("input_activations"),
+            runtime_args("output_activations"),
+        )
 
     def get_scheme_dict(
         self, layer: torch.nn.Module, layer_name: str | None = None
@@ -1181,7 +1219,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                 module=layer,
                 targets=self.target_scheme_map.keys(),
                 fused_mapping=self.packed_modules_mapping,
-                scheme_key=self._fused_scheme_key,
+                scheme_key=lambda target: self._fused_scheme_key(
+                    layer, self.target_scheme_map[target]
+                ),
             )
             if matched_target is not None:
                 scheme_dict = self.target_scheme_map[matched_target]

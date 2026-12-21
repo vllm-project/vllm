@@ -76,7 +76,11 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
 
         # Include ignored/unmatched projections (None) in the uniformity check.
         scheme_dict = all_scheme_dicts[0]
-        if any(scheme != scheme_dict for scheme in all_scheme_dicts):
+        key = quant_config._fused_scheme_key(layer, scheme_dict)
+        if any(
+            quant_config._fused_scheme_key(layer, scheme) != key
+            for scheme in all_scheme_dicts[1:]
+        ):
             raise ValueError(
                 "All MoE projections need to have same "
                 "quantization scheme but found multiple"

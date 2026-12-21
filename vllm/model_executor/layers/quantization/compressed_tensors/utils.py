@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import MappingProxyType
 
 from compressed_tensors import CompressionFormat
@@ -10,6 +10,7 @@ from torch.nn import Module
 
 from vllm.model_executor.layers.quantization.utils.config_utils import (
     find_matching_patterns,
+    get_fused_shard_names,
     is_equal_or_regex_match,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -102,6 +103,8 @@ def find_matched_target(
     """
     if layer_name is None:
         layer_name = ""
+    if isinstance(targets, Iterator):
+        targets = tuple(targets)
 
     matched_target = (
         _find_first_match(layer_name, targets)
@@ -138,15 +141,9 @@ def _match_fused_layer(
     scheme_key: Callable[[str], object] | None,
 ) -> str | None:
     """Return the first matching target if all components match and agree."""
-    # find layer_name in mapping
-    fused = next((key for key in fused_mapping if layer_name.endswith(key)), None)
-    if fused is None or not fused_mapping[fused]:
+    unfused_paths = get_fused_shard_names(layer_name, fused_mapping)
+    if not unfused_paths:
         return None
-
-    # expand path of unfused components
-    unfused_paths = [
-        layer_name.replace(fused, unfused) for unfused in fused_mapping[fused]
-    ]
 
     unfused_matches: list[str] = []
     for unfused in unfused_paths:

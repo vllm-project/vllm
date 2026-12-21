@@ -450,6 +450,28 @@ def is_shared_expert_quant_fse_compatible(
     )
 
 
+def get_fused_shard_names(
+    layer_name: str, fused_mapping: Mapping[str, list[str]]
+) -> list[str]:
+    """Expand only the most specific matching module path at the end."""
+    # A mapping may contain both kv_proj and qkv_proj, or a qualified path
+    # such as self_attn.qkv_proj.
+    fused = max(
+        (
+            name
+            for name in fused_mapping
+            if layer_name == name
+            or layer_name.endswith(name if name.startswith(".") else "." + name)
+        ),
+        key=len,
+        default=None,
+    )
+    if not fused:
+        return []
+    prefix = layer_name.removesuffix(fused)
+    return [prefix + part for part in fused_mapping[fused]]
+
+
 def find_matching_patterns(
     layer_name: str,
     patterns: Iterable[str],
@@ -470,14 +492,10 @@ def find_matching_patterns(
     if matches:
         return [set(matches)]
 
-    proj_name = layer_name.split(".")[-1]
-    if proj_name not in fused_mapping:
+    shard_names = get_fused_shard_names(layer_name, fused_mapping)
+    if not shard_names:
         return [set()]
 
-    shard_names = [
-        layer_name.replace(proj_name, shard_proj_name)
-        for shard_proj_name in fused_mapping[proj_name]
-    ]
     per_shard_matches = [
         {
             pattern
