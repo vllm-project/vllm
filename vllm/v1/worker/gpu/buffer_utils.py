@@ -183,6 +183,7 @@ class StagedWriteTensor:
                 f"{list(TORCH_DTYPE_TO_ARRAY_TYPECODE)}"
             )
         self.num_rows = size if isinstance(size, int) else size[0]
+        self.num_cols = 1 if isinstance(size, int) else int(np.prod(size[1:]))
         self.dtype = dtype
         self.device = device
         self.max_concurrency = max_concurrency
@@ -220,15 +221,17 @@ class StagedWriteTensor:
     ) -> None:
         """Stage writing `x` to row `index` from column `start`.
 
+        `index` must be a valid row and the write must fit within the row.
         A 1-D numpy array or an array.array is kept by reference and copied
         only by apply_write, so it must not be modified until then. Its values
         are cast to this tensor's dtype, and out-of-range values wrap silently.
         """
-        assert index >= 0
+        assert 0 <= index < self.num_rows
         assert start >= 0
         n = len(x)
         if not n:
             return
+        assert start + n <= self.num_cols
         contents = self._staged_write_contents
         if isinstance(x, list):
             contents.fromlist(x)  # fromlist sizes the array once.
@@ -246,7 +249,7 @@ class StagedWriteTensor:
         self._staged_write_max_len = max(self._staged_write_max_len, n)
 
     def stage_write_elem(self, index: int, x: int) -> None:
-        assert index >= 0
+        assert 0 <= index < self.num_rows
         self._staged_write_contents.append(x)
         self._staged_write_len += 1
         self._staged_write_indices.append(index)
