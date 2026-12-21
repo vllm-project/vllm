@@ -922,23 +922,33 @@ def _prepare_dflash_inputs_kernel(
             )
         return
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
+    valid_req = (req_state_idx >= 0) & (req_state_idx < max_num_reqs)
 
     ctx_start = tl.load(target_query_start_loc_ptr + req_idx)
     ctx_end = tl.load(target_query_start_loc_ptr + req_idx + 1)
     num_ctx = ctx_end - ctx_start
 
     num_rejected = tl.load(num_rejected_ptr + req_idx)
+    num_rejected = tl.minimum(tl.maximum(num_rejected, 0), num_ctx)
     valid_ctx_end = ctx_end - num_rejected
     num_valid_ctx = valid_ctx_end - ctx_start
 
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
-        bonus_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
+        bonus_token = tl.load(
+            last_sampled_ptr + req_state_idx, mask=valid_req, other=0
+        ).to(tl.int32)
     else:
         # Chunked prefilling: splice in the next prefill token.
-        bonus_token = tl.load(next_prefill_tokens_ptr + req_state_idx).to(tl.int32)
+        bonus_token = tl.load(
+            next_prefill_tokens_ptr + req_state_idx, mask=valid_req, other=0
+        ).to(tl.int32)
 
-    last_valid_pos = tl.load(target_positions_ptr + valid_ctx_end - 1)
+    last_valid_pos = tl.load(
+        target_positions_ptr + tl.maximum(valid_ctx_end - 1, ctx_start),
+        mask=num_ctx > 0,
+        other=0,
+    )
     query_base = req_idx * num_query_per_req
 
     j = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -1035,7 +1045,11 @@ def _prepare_dflash_inputs_kernel(
     sample_pos = query_pos + 1 if SAMPLE_FROM_ANCHOR else query_pos
     tl.store(out_sample_indices_ptr + sample_idx, query_idx, mask=is_sample)
     tl.store(out_sample_pos_ptr + sample_idx, sample_pos, mask=is_sample)
-    tl.store(out_sample_idx_mapping_ptr + sample_idx, req_state_idx, mask=is_sample)
+    tl.store(
+        out_sample_idx_mapping_ptr + sample_idx,
+        tl.where(valid_req, req_state_idx, -1),
+        mask=is_sample,
+    )
 
     if block_idx == 0:
         tl.store(out_query_start_loc_ptr + req_idx, query_base)
@@ -1047,12 +1061,14 @@ def _prepare_dflash_inputs_kernel(
             tl.minimum(last_valid_pos + 1 + num_query_per_req, max_model_len),
         )
         # Copy sampling state.
-        draft_temp = tl.load(temperature_ptr + req_state_idx)
+        draft_temp = tl.load(temperature_ptr + req_state_idx, mask=valid_req, other=0.0)
         tl.store(
             out_temperature_ptr + req_state_idx,
             draft_temp,
+            mask=valid_req,
         )
-        tl.store(out_seeds_ptr + req_state_idx, tl.load(seeds_ptr + req_state_idx))
+        draft_seed = tl.load(seeds_ptr + req_state_idx, mask=valid_req, other=0)
+        tl.store(out_seeds_ptr + req_state_idx, draft_seed, mask=valid_req)
 
 
 def prepare_dflash_inputs(

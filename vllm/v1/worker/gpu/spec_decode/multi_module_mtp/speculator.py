@@ -1042,6 +1042,7 @@ def _shift_input_ids_kernel(
     query_start_loc_ptr,
     last_token_indices_ptr,
     draft_tokens_ptr,
+    num_tokens,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -1054,6 +1055,12 @@ def _shift_input_ids_kernel(
     # Use the post-rejection last token index so the shift and insertion align
     # with the position the draft token was sampled from.
     last_token_index = tl.load(last_token_indices_ptr + req_idx)
+    if (
+        query_start < 0
+        or last_token_index < query_start
+        or last_token_index >= num_tokens
+    ):
+        return
     query_len = last_token_index - query_start + 1
 
     # Shift input token ids to the left by one position and
@@ -1080,6 +1087,7 @@ def _shift_input_embeds_kernel(
     query_start_loc_ptr,
     last_token_indices_ptr,
     hidden_size,
+    num_tokens,
     BLOCK_SIZE_Q: tl.constexpr,
     BLOCK_SIZE_H: tl.constexpr,
 ):
@@ -1095,6 +1103,12 @@ def _shift_input_embeds_kernel(
 
     query_start = tl.load(query_start_loc_ptr + req_idx)
     last_token_index = tl.load(last_token_indices_ptr + req_idx)
+    if (
+        query_start < 0
+        or last_token_index < query_start
+        or last_token_index >= num_tokens
+    ):
+        return
     query_len = last_token_index - query_start + 1
 
     # Shift input token embeddings to the left by one position and
@@ -1145,6 +1159,7 @@ def update_draft_inputs(
         input_buffers.query_start_loc,
         last_token_indices,
         draft_tokens,
+        input_buffers.input_ids.numel(),
         BLOCK_SIZE=1024,
     )
     if input_embeds is not None:
@@ -1162,6 +1177,7 @@ def update_draft_inputs(
             input_buffers.query_start_loc,
             last_token_indices,
             hidden_size,
+            input_embeds.shape[0],
             BLOCK_SIZE_Q=16,
             BLOCK_SIZE_H=hidden_block_size,
         )

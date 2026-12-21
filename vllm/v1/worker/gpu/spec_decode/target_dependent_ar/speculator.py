@@ -470,15 +470,20 @@ def _prepare_prefill_inputs_kernel(
 
     # Get the true query length and next token after accounting for rejected tokens.
     num_rejected = tl.load(num_rejected_ptr + req_idx)
-    query_len -= num_rejected
+    query_len = tl.maximum(0, tl.minimum(query_len - num_rejected, query_len))
 
+    valid_req = (req_state_idx >= 0) & (req_state_idx < max_num_reqs)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
     if num_sampled > 0:
-        next_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
+        next_token = tl.load(
+            last_sampled_ptr + req_state_idx, mask=valid_req, other=0
+        ).to(tl.int32)
     else:
         # Chunked prefilling.
         # Get the next prefill token.
-        next_token = tl.load(next_prefill_tokens_ptr + req_state_idx)
+        next_token = tl.load(
+            next_prefill_tokens_ptr + req_state_idx, mask=valid_req, other=0
+        )
 
     # Shift target_input_ids by one.
     for i in range(1, query_len, BLOCK_SIZE):
@@ -487,9 +492,10 @@ def _prepare_prefill_inputs_kernel(
         input_ids = tl.load(target_input_ids_ptr + query_start + block, mask=mask)
         tl.store(draft_input_ids_ptr + query_start + block - 1, input_ids, mask=mask)
 
-    last_token_index = query_start + query_len - 1
+    last_token_index = query_start + tl.maximum(query_len, 1) - 1
     tl.store(last_token_indices_ptr + req_idx, last_token_index)
-    tl.store(draft_input_ids_ptr + last_token_index, next_token)
+    if query_len > 0:
+        tl.store(draft_input_ids_ptr + last_token_index, next_token)
 
     # Copy positions.
     for i in range(0, query_len, BLOCK_SIZE):

@@ -489,8 +489,12 @@ def _prepare_prefill_inputs_kernel(
     seq_len = tl.load(seq_lens_ptr + req_idx)
     num_rejected = tl.load(num_rejected_ptr + req_idx)
 
-    num_valid = q_next - q_start - num_rejected
-    correction_token = tl.load(last_sampled_ptr + req_state_idx).to(tl.int32)
+    query_len = q_next - q_start
+    num_valid = tl.minimum(tl.maximum(query_len - num_rejected, 0), query_len)
+    valid_req = (req_state_idx >= 0) & (req_state_idx < max_num_reqs)
+    correction_token = tl.load(
+        last_sampled_ptr + req_state_idx, mask=valid_req, other=0
+    ).to(tl.int32)
     start_pos = tl.load(target_positions_ptr + q_start)
     out_start = q_start + req_idx
     total_out = q_next - q_start + 1
