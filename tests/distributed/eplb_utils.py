@@ -5,7 +5,6 @@ import atexit
 import functools
 import os
 import random
-import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -15,6 +14,7 @@ import torch
 import torch.multiprocessing as mp
 from transformers import Qwen3MoeConfig
 
+from tests.config_utils import create_test_model_config
 from vllm.config import (
     EPLBConfig,
     ModelConfig,
@@ -151,9 +151,12 @@ class ExpertModel(MixtureOfExperts):
 @functools.cache
 def moe_model_config(index: int) -> ModelConfig:
     """The config under which the model with this index is registered."""
-    with tempfile.TemporaryDirectory() as path:
-        Qwen3MoeConfig(architectures=["Qwen3MoeForCausalLM"]).save_pretrained(path)
-        return ModelConfig(path, skip_tokenizer_init=True)
+    # EPLB keys models by config hash, so each index needs different content.
+    return create_test_model_config(
+        Qwen3MoeConfig(
+            architectures=["Qwen3MoeForCausalLM"], num_hidden_layers=index + 1
+        )
+    )
 
 
 def make_eplb_state(
