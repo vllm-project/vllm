@@ -73,6 +73,7 @@ from vllm.model_executor.kernels.linear.fp8.rocm import (
 from vllm.model_executor.kernels.linear.fp8.triton import (
     TritonFp8BlockLinearKernel,
     TritonFp8LinearKernel,
+    TritonFp8PerTokenLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.xpu import (
     XPUFp8BlockLinearKernel,
@@ -321,7 +322,7 @@ def _get_linear_backend(*, quantization: str) -> str:
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     can_implement, reason = is_supported_and_can_implement_kernel(kernel, config, None)
     if not can_implement:
-        raise ValueError(f"Batch-invariant FP8: {reason}")
+        raise ValueError(f"Batch-invariant FP8: {kernel.__name__} {reason}")
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend not in ("auto", "triton"):
         logger.warning_once(
@@ -391,6 +392,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "triton": {
         TritonInt8LinearKernel,
         TritonFp8BlockLinearKernel,
+        TritonFp8PerTokenLinearKernel,
         TritonW4A16LinearKernel,
     },
     "deep_gemm": {
@@ -448,10 +450,13 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
 }
 
 
+_KernelClassT = TypeVar("_KernelClassT", bound=type)
+
+
 def _filter_kernels_by_backend(
     backend: str,
-    kernels: list[type],
-) -> list[type]:
+    kernels: list[_KernelClassT],
+) -> list[_KernelClassT]:
     """Prefer matching kernels, falling back to auto by layer type."""
     backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
     filtered = [kernel for kernel in kernels if kernel in backend_kernels]
@@ -466,12 +471,12 @@ def _filter_kernels_by_backend(
 
 
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[_KernelClassT],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[_KernelClassT]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -530,6 +535,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[Fp8LinearKernel]]] = {
         AiterTritonPerTensorFp8LinearKernel,
         ROCmFp8LinearKernel,
         PerTensorTorchFp8LinearKernel,
+        TritonFp8PerTokenLinearKernel,
         RowWiseTorchFp8LinearKernel,
         ChannelWiseTorchFp8LinearKernel,
     ],
@@ -788,9 +794,9 @@ def _int8_activation_quant_key(config: Int8LinearLayerConfig) -> QuantKey:
 
 def is_supported_and_can_implement_kernel(
     kernel: type[_KernelT], config: _KernelConfigT, compute_capability: int | None
-) -> tuple[bool, str]:
+) -> tuple[bool, str | None]:
     if kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
-        return False, f" {kernel.__name__} is disabled by environment variable"
+        return False, "is disabled by environment variable."
 
     if compute_capability is None:
         _cc = current_platform.get_device_capability()
@@ -799,16 +805,9 @@ def is_supported_and_can_implement_kernel(
 
     is_supported, failure_reason = kernel.is_supported(compute_capability)
     if not is_supported:
-        return False, f"{kernel.__name__} {failure_reason}."
+        return False, failure_reason
 
-    can_implement, failure_reason = kernel.can_implement(config)
-    if not can_implement:
-        return (
-            False,
-            f"{kernel.__name__} {failure_reason}.",
-        )
-
-    return True, ""
+    return kernel.can_implement(config)
 
 
 def choose_scaled_mm_linear_kernel(
@@ -865,26 +864,27 @@ def choose_scaled_mm_linear_kernel(
             scope="global",
         )
 
-    platform_kernels = possible_kernels.get(current_platform._enum, [])
+    candidates = possible_kernels.get(current_platform._enum, [])
 
     # Apply --linear-backend filtering when set.
     platform_kernels = _resolve_backend_kernels(
-        platform_kernels,
+        candidates,
         "scaled-mm",
         quantization=quantization,
         compute_capability=compute_capability,
     )
-
     for kernel in platform_kernels:
         is_supported_and_can_implement, failure_reason = (
             is_supported_and_can_implement_kernel(kernel, config, compute_capability)
         )
-        if is_supported_and_can_implement:
-            fallback_reason = _check_activation_fallback(kernel, activation_quant_key)
-            if fallback_reason is None:
-                return kernel
-            failure_reason = fallback_reason
-        failure_reason_list.append(failure_reason)
+        if not is_supported_and_can_implement:
+            failure_reason_list.append(f"{kernel.__name__} {failure_reason}")
+            continue
+
+        fallback_reason = _check_activation_fallback(kernel, activation_quant_key)
+        if fallback_reason is None:
+            return kernel
+        failure_reason_list.append(fallback_reason)
 
     raise ValueError(
         "Failed to find a kernel that can implement the "
