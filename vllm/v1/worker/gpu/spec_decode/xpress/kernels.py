@@ -354,7 +354,32 @@ def fused_add_argmax_to_blk(
 
     """
     rows, v = base.shape
+    if bias.shape != base.shape:
+        raise ValueError(
+            f"bias {tuple(bias.shape)} must match base {tuple(base.shape)}"
+        )
     num_v_blocks = (v + block_v - 1) // block_v
+    scratch_shape = (rows, num_v_blocks)
+    if out_val.shape != scratch_shape or out_idx.shape != scratch_shape:
+        raise ValueError(
+            f"out_val {tuple(out_val.shape)} and out_idx {tuple(out_idx.shape)} "
+            f"must have shape {scratch_shape}"
+        )
+    if blk.ndim != 2 or blk.shape[1] < 2 or blk.shape[0] * (blk.shape[1] - 1) != rows:
+        raise ValueError(
+            f"blk {tuple(blk.shape)} must be [N, B] with N * (B - 1) == {rows}"
+        )
+    # The kernels assume contiguous columns; materialize any view so its
+    # logical values are read, and write a strided blk through a contiguous copy.
+    base = base.contiguous()
+    bias = bias.contiguous()
+    out_val_dst = out_val if not out_val.is_contiguous() else None
+    out_val = out_val.contiguous()
+    out_idx_dst = out_idx if not out_idx.is_contiguous() else None
+    out_idx = out_idx.contiguous()
+    blk_dst = blk if not blk.is_contiguous() else None
+    if blk_dst is not None:
+        blk = blk_dst.contiguous()
     _xpress_add_argmax_partial_kernel[(num_v_blocks, rows)](
         base,
         bias,
@@ -379,6 +404,12 @@ def fused_add_argmax_to_blk(
         BLOCK_N=64,
         num_warps=1,
     )
+    if out_val_dst is not None:
+        out_val_dst.copy_(out_val)
+    if out_idx_dst is not None:
+        out_idx_dst.copy_(out_idx)
+    if blk_dst is not None:
+        blk_dst.copy_(blk)
 
 
 @triton.jit
@@ -431,6 +462,22 @@ def fused_topc_argmax_to_blk(
 ) -> None:
     """Run `_xpress_topc_argmax_to_blk_kernel`; see it for shapes."""
     N, Bm1, C = base_c.shape
+    if bias_c.shape != base_c.shape:
+        raise ValueError(
+            f"bias_c {tuple(bias_c.shape)} must match base_c {tuple(base_c.shape)}"
+        )
+    if cand.shape != base_c.shape:
+        raise ValueError(
+            f"cand {tuple(cand.shape)} must match base_c {tuple(base_c.shape)}"
+        )
+    if blk.shape != (N, Bm1 + 1):
+        raise ValueError(f"blk {tuple(blk.shape)} must have shape {(N, Bm1 + 1)}")
+    base_c = base_c.contiguous()
+    bias_c = bias_c.contiguous()
+    cand = cand.contiguous()
+    blk_dst = blk if not blk.is_contiguous() else None
+    if blk_dst is not None:
+        blk = blk_dst.contiguous()
     _xpress_topc_argmax_to_blk_kernel[(N * Bm1,)](
         base_c,
         bias_c,
@@ -441,3 +488,5 @@ def fused_topc_argmax_to_blk(
         BLOCK_C=triton.next_power_of_2(C),
         num_warps=4,
     )
+    if blk_dst is not None:
+        blk_dst.copy_(blk)
