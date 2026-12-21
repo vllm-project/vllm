@@ -16,10 +16,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
+    gdn_canonical_mapping,
+    short_conv_format_tag,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheGroupRole,
     KVCacheSpec,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.config import (
@@ -119,6 +124,14 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
+    if (
+        parallel_config.distributed_executor_backend == "external_launcher"
+        and parallel_config.data_parallel_size > 1
+    ):
+        # Each external-launcher process owns one DP engine.  TP ranks within
+        # that engine must share a region, while different DP engines need
+        # separate regions even when they receive the same base engine_id.
+        engine_id = f"{engine_id}_dp{parallel_config.data_parallel_index}"
     selected_groups = tuple(
         (group_id, kv_cache_config.kv_cache_groups[group_id])
         for group_id in get_offloading_group_ids(kv_cache_config)
@@ -216,18 +229,43 @@ def build_offloading_config(
     )
 
     canonical_layout = bool(extra_config.get("canonical_layout", False))
+    # Native state encodings (GDN conv/recurrent states) included in the
+    # canonical format identity.
+    state_formats: set[str] = set()
+    # TPs whose canonical GDN pages this engine can read, intersected over
+    # every certified GDN layer.
+    gdn_tp_candidates: set[int] | None = None
+    certified = False
 
     # Only canonical pages can be parallelism-invariant: they are
     # topology-free, so every config whose mappings derive portable, group by
     # group, qualifies; certification happens per layer at registration and
-    # create_worker fails closed on this flag.
+    # create_worker fails closed on this flag. Rank-major GDN canonical pages
+    # store the writer's TP layout, so they are certified but not
+    # parallelism-agnostic; cross-TP reads use their cross_tp_runs.
     is_parallelism_agnostic = False
     if canonical_layout:
         tp_size = parallel_config.tensor_parallel_size
         total_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
+        hf_text_config = vllm_config.model_config.hf_text_config
 
         def spec_certifiable(group: "KVCacheGroup", spec: KVCacheSpec) -> bool:
             """Conservative static mirror of _layer_mapping's per-layer checks."""
+            nonlocal gdn_tp_candidates
+            if isinstance(spec, MambaSpec):
+                if spec.tp_replicated and spec.mamba_type.name == "SHORT_CONV":
+                    state_formats.add(short_conv_format_tag(spec))
+                    return True
+                result = gdn_canonical_mapping(spec, hf_text_config, tp_size, 0)
+                if result is None:
+                    return False
+                state_formats.add(result[1])
+                plans = {tp_size, *(result[0].cross_tp_runs or ())}
+                if gdn_tp_candidates is None:
+                    gdn_tp_candidates = set(plans)
+                else:
+                    gdn_tp_candidates &= plans
+                return True
             if not isinstance(spec, AttentionSpec):
                 return False
             if spec.kv_quant_mode.is_per_token_head:
@@ -256,13 +294,14 @@ def build_offloading_config(
             for group in kv_cache_config.kv_cache_groups
             for spec in group.kv_cache_specs.values()
         ]
-        is_parallelism_agnostic = (
+        certified = (
             len(layer_specs) > 0
             and all(spec_certifiable(group, spec) for group, spec in layer_specs)
             and parallel_config.decode_context_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size == tp_size
         )
+        is_parallelism_agnostic = certified and not gdn_tp_candidates
 
     canonical_kv_replicas = 1
     if canonical_layout:
@@ -360,10 +399,18 @@ def build_offloading_config(
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            per_rank_engine=(
+                parallel_config.distributed_executor_backend == "external_launcher"
+            ),
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         canonical_kv_replicas=canonical_kv_replicas,
+        canonical_state_formats=tuple(sorted(state_formats)),
+        canonical_gdn_rank_major=(
+            certified and len(gdn_tp_candidates or ()) > 1
+        ),
+        canonical_gdn_tp_candidates=tuple(sorted(gdn_tp_candidates or ())),
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         default_num_blocks=default_num_blocks,
     )
