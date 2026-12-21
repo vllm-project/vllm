@@ -234,24 +234,6 @@ def _unpack(
         return (None, result)
 
 
-def _tensor_byte_range(tensor: torch.Tensor) -> tuple[torch.device, int, int] | None:
-    if tensor.numel() == 0 or tensor.device.type == "meta":
-        return None
-    elem_size = tensor.element_size()
-    min_offset = 0
-    max_offset = 0
-    for size, stride in zip(tensor.shape, tensor.stride()):
-        span = (size - 1) * stride
-        if span < 0:
-            min_offset += span
-        else:
-            max_offset += span
-    base = tensor.data_ptr()
-    start = base + min_offset * elem_size
-    end = base + (max_offset + 1) * elem_size
-    return (tensor.device, start, end)
-
-
 class MoERunner(MoERunnerInterface):
     """Standard MoE runner implementation for executing Mixture of Experts layers.
 
@@ -1130,36 +1112,6 @@ class MoERunner(MoERunnerInterface):
     def eplb_state(self) -> EplbLayerState | None:
         return self.router.eplb_state
 
-    def _assert_no_shared_expert_weight_overlap(self) -> None:
-        if self._shared_experts is None:
-            return
-        shared_by_device: dict[torch.device, list[tuple[str, int, int]]] = {}
-        shared_layer = self._shared_experts._layer
-        for name, tensor in (
-            *shared_layer.named_parameters(),
-            *shared_layer.named_buffers(),
-        ):
-            byte_range = _tensor_byte_range(tensor)
-            if byte_range is None:
-                continue
-            device, start, end = byte_range
-            shared_by_device.setdefault(device, []).append((name, start, end))
-        if not shared_by_device:
-            return
-
-        for idx, weight in enumerate(self.get_expert_weights()):
-            byte_range = _tensor_byte_range(weight)
-            if byte_range is None:
-                continue
-            device, w_start, w_end = byte_range
-            for shared_name, s_start, s_end in shared_by_device.get(device, ()):
-                if w_start < s_end and s_start < w_end:
-                    raise RuntimeError(
-                        f"{self.layer_name}: EPLB expert weight at index {idx} "
-                        f"overlaps with shared-expert tensor '{shared_name}'. "
-                        "EPLB rearrangement must not move shared-expert weights."
-                    )
-
     def set_eplb_state(
         self,
         moe_layer_idx: int,
@@ -1172,7 +1124,6 @@ class MoERunner(MoERunnerInterface):
         This is used later in forward pass, where we get the expert mapping
         and record the load metrics in `expert_load_view`.
         """
-        self._assert_no_shared_expert_weight_overlap()
         if self.router.eplb_state is not None:
             self.router.eplb_state.set_layer_state(
                 moe_layer_idx,

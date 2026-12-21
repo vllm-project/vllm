@@ -5,14 +5,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+from vllm.model_executor.models.interfaces import MixtureOfExperts
 
 
 def _make_shared_experts(
     *,
-    all2all_backend: str = "naive",
+    all2all_backend: str = "allgather_reducescatter",
     enable_eplb: bool = True,
     use_fi_nvl_two_sided_kernels: bool = False,
     lora_fully_sharded: bool = False,
@@ -31,6 +35,75 @@ def _make_shared_experts(
         )
     )
     return shared_experts
+
+
+def _bounding_byte_range(tensor: torch.Tensor) -> tuple[int, int]:
+    elem_size = tensor.element_size()
+    min_offset = 0
+    max_offset = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        span = (size - 1) * stride
+        if span < 0:
+            min_offset += span
+        else:
+            max_offset += span
+    base = tensor.data_ptr()
+    return (base + min_offset * elem_size, base + (max_offset + 1) * elem_size)
+
+
+def _merged_byte_ranges(tensor: torch.Tensor) -> list[tuple[int, int]]:
+    base = tensor.data_ptr()
+    elem_size = tensor.element_size()
+    if tensor.is_contiguous():
+        return [(base, base + tensor.numel() * elem_size)]
+
+    offsets = [0]
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        if size == 1:
+            continue
+        step = stride * elem_size
+        offsets = [off + i * step for off in offsets for i in range(size)]
+    raw = sorted((base + off, base + off + elem_size) for off in offsets)
+    merged: list[tuple[int, int]] = []
+    for start, end in raw:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True iff two tensors share at least one byte of live storage."""
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    if a.device.type == "meta" or b.device.type == "meta":
+        return False
+    if a.device != b.device:
+        return False
+    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
+        return False
+
+    a_lo, a_hi = _bounding_byte_range(a)
+    b_lo, b_hi = _bounding_byte_range(b)
+    if not (a_lo < b_hi and b_lo < a_hi):
+        return False
+    if a.is_contiguous() and b.is_contiguous():
+        return True
+
+    ranges_a = _merged_byte_ranges(a)
+    ranges_b = _merged_byte_ranges(b)
+    i = j = 0
+    while i < len(ranges_a) and j < len(ranges_b):
+        sa, ea = ranges_a[i]
+        sb, eb = ranges_b[j]
+        if sa < eb and sb < ea:
+            return True
+        if ea <= eb:
+            i += 1
+        else:
+            j += 1
+    return False
 
 
 @pytest.mark.parametrize(
@@ -74,102 +147,137 @@ def test_shared_experts_overlap_keeps_existing_guards(kwargs: dict[str, bool]):
     assert shared_experts._disable_shared_experts_overlap
 
 
-class _DummySharedLayer(torch.nn.Module):
-    def __init__(self, weight: torch.Tensor, buffer: torch.Tensor | None = None):
+def test_tensors_overlap_exact_alias_checks():
+    # Non-contiguous shared buffer with disjoint contiguous routed weight.
+    x = torch.empty(3, 8)
+    shared_buffer = x[:, :4]
+    routed_disjoint = x[:1, 4:]
+    assert not shared_buffer.is_contiguous()
+    assert routed_disjoint.is_contiguous()
+    assert not _tensors_overlap(shared_buffer, routed_disjoint)
+
+    # Non-contiguous shared buffer with genuinely overlapping routed weight.
+    routed_overlapping = x[:1, 2:6]
+    assert routed_overlapping.is_contiguous()
+    assert _tensors_overlap(shared_buffer, routed_overlapping)
+
+    # Interleaved disjoint slices.
+    interleaved = torch.empty(16)
+    assert not _tensors_overlap(interleaved[::2], interleaved[1::2])
+
+    # Same param, slice view, transposed view, and registered buffer.
+    base = torch.zeros(4, 8)
+    assert _tensors_overlap(base, base)
+    assert _tensors_overlap(base, base[1:3, 2:6])
+    assert _tensors_overlap(base, base.t())
+    assert _tensors_overlap(base, base.view(-1)[:4])
+
+    # Meta and empty tensors never overlap.
+    meta_a = torch.empty(4, 8, device="meta")
+    meta_b = torch.empty(4, 8, device="meta")
+    assert not _tensors_overlap(meta_a, meta_b)
+    assert not _tensors_overlap(base, torch.empty(0))
+    assert not _tensors_overlap(torch.empty(0), torch.empty(0))
+
+
+class _SharedMLP(nn.Module):
+    def __init__(self, hidden_size: int, intermediate_size: int, dtype: torch.dtype):
         super().__init__()
-        self.weight = torch.nn.Parameter(weight)
-        if buffer is not None:
-            self.register_buffer("buf", buffer)
+        self.up = nn.Linear(hidden_size, intermediate_size * 2, bias=False, dtype=dtype)
+        self.down = nn.Linear(intermediate_size, hidden_size, bias=False, dtype=dtype)
+        self.register_buffer("scale_buf", torch.ones(hidden_size, dtype=dtype))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.up(x).chunk(2, dim=-1)
+        return self.down(nn.functional.silu(gate) * up) * self.scale_buf
 
 
-def _make_runner_for_eplb(
-    expert_weights: list[torch.Tensor],
-    shared_layer: torch.nn.Module | None,
-) -> tuple[MoERunner, list[tuple]]:
-    calls: list[tuple] = []
-
-    class _FakeEplbState:
-        def set_layer_state(self, *args) -> None:
-            calls.append(args)
-
-    runner = MoERunner.__new__(MoERunner)
-    runner.layer_name = "model.layers.0.mlp.experts"
-    runner.router = SimpleNamespace(eplb_state=_FakeEplbState())
-    runner.routed_experts = SimpleNamespace(get_expert_weights=lambda: expert_weights)
-    runner._shared_experts = (
-        None if shared_layer is None else SimpleNamespace(_layer=shared_layer)
-    )
-    return runner, calls
+class _ExternalHolder(nn.Module):
+    def __init__(self, shared_mlp: nn.Module, shared_wrapper: nn.Module):
+        super().__init__()
+        self.shared_mlp = shared_mlp
+        self.shared_wrapper = shared_wrapper
 
 
-def test_set_eplb_state_allows_disjoint_shared_expert_weights():
-    routed_weight = torch.zeros(4, 8)
-    shared_weight = torch.zeros(4, 8)
-    runner, calls = _make_runner_for_eplb(
-        [routed_weight],
-        _DummySharedLayer(shared_weight),
-    )
-    empty = torch.empty(0)
-    runner.set_eplb_state(0, empty, empty, empty)
-    assert len(calls) == 1
+@override_parallel_groups(SingleRankGroup())
+def test_real_moe_runner_eplb_weights_exclude_shared_experts(monkeypatch):
+    """Regression test for #28377 using a real MoERunner/RoutedExperts path.
 
+    EPLB weight collection must never return shared-expert parameters or
+    buffers, even when FusedMoEKernel or an external nn.Module holds
+    references to the shared-expert module.
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        import vllm.envs as envs
 
-def test_set_eplb_state_allows_disjoint_slices_of_same_storage():
-    backing = torch.zeros(8, 8)
-    routed_slice = backing[:4]
-    shared_slice = backing[4:]
-    runner, calls = _make_runner_for_eplb(
-        [routed_slice],
-        _DummySharedLayer(shared_slice),
-    )
-    empty = torch.empty(0)
-    runner.set_eplb_state(0, empty, empty, empty)
-    assert len(calls) == 1
+        # SharedExperts.__init__ allocates a CUDA aux stream unless disabled.
+        monkeypatch.setattr(envs, "VLLM_DISABLE_SHARED_EXPERTS_STREAM", True)
+    dtype = torch.bfloat16
+    hidden_size = 64
+    intermediate_size = 128
 
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_eplb = True
+    vllm_config.compilation_config.static_forward_context = {}
 
-@pytest.mark.parametrize(
-    "kind", ["same_param", "slice_view", "transposed_view", "buffer"]
-)
-def test_set_eplb_state_rejects_overlapping_shared_expert_storage(kind: str):
-    if kind == "same_param":
-        shared_tensor = torch.zeros(4, 8)
-        shared_layer = _DummySharedLayer(shared_tensor)
-        expert_weight = shared_layer.weight
-    elif kind == "slice_view":
-        shared_tensor = torch.zeros(4, 8)
-        shared_layer = _DummySharedLayer(shared_tensor)
-        expert_weight = shared_layer.weight[1:3, 2:6]
-    elif kind == "transposed_view":
-        shared_tensor = torch.zeros(4, 8)
-        shared_layer = _DummySharedLayer(shared_tensor)
-        expert_weight = shared_layer.weight.t()
-    else:
-        shared_buffer = torch.zeros(4, 8)
-        shared_layer = _DummySharedLayer(torch.zeros(2, 2), buffer=shared_buffer)
-        expert_weight = shared_buffer[:2]
+    with torch.device(device), set_current_vllm_config(vllm_config):
+        shared_mlp = _SharedMLP(hidden_size, intermediate_size, dtype)
+        runner = FusedMoEFactory(
+            num_experts=4,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            shared_experts=shared_mlp,
+            enable_eplb=True,
+            params_dtype=dtype,
+            prefix="model.layers.0.mlp.experts",
+        )
+        quant_method = runner.routed_experts.quant_method
+        quant_method.process_weights_after_loading(runner.routed_experts)
 
-    runner, calls = _make_runner_for_eplb([expert_weight], shared_layer)
-    empty = torch.empty(0)
-    with pytest.raises(RuntimeError, match="overlaps with shared-expert tensor"):
-        runner.set_eplb_state(0, empty, empty, empty)
-    assert calls == []
+        assert runner.shared_experts is not None
+        assert runner.shared_experts._layer is shared_mlp
+        # UnquantizedFusedMoEMethod is still a CustomOp (nn.Module), so the
+        # #28377 leak is prevented because shared experts live on MoERunner
+        # (outside RoutedExperts) and FusedMoEKernel is not an nn.Module.
+        assert runner.shared_experts not in runner.routed_experts.modules()
+        assert shared_mlp not in runner.routed_experts.modules()
+        if quant_method.moe_kernel is not None:
+            assert not isinstance(quant_method.moe_kernel, nn.Module)
+            # Even if the kernel holds a reference to shared experts,
+            # RoutedExperts.named_modules() cannot traverse through it.
+            quant_method.moe_kernel._shared_ref = shared_mlp
+            quant_method.moe_kernel._wrapper_ref = runner.shared_experts
 
+        # An external nn.Module referencing both runner and shared experts
+        # must also not leak shared parameters into EPLB weight collection.
+        _holder = _ExternalHolder(shared_mlp, runner.shared_experts)
 
-def test_set_eplb_state_skips_meta_and_empty_tensors():
-    meta_weight = torch.empty(4, 8, device="meta")
-    empty_weight = torch.empty(0)
-    meta_shared = torch.empty(4, 8, device="meta")
-    runner, calls = _make_runner_for_eplb(
-        [meta_weight, empty_weight],
-        _DummySharedLayer(meta_shared),
-    )
-    empty = torch.empty(0)
-    runner.set_eplb_state(0, empty, empty, empty)
-    assert len(calls) == 1
+        shared_tensors = [
+            *shared_mlp.named_parameters(),
+            *shared_mlp.named_buffers(),
+        ]
+        assert len(shared_tensors) == 3
 
+        expert_weights = list(runner.get_expert_weights())
+        assert len(expert_weights) > 0
+        for idx, ew in enumerate(expert_weights):
+            for s_name, s_tensor in shared_tensors:
+                assert not _tensors_overlap(ew, s_tensor), (
+                    f"expert weight {idx} overlaps shared tensor '{s_name}'"
+                )
 
-def test_set_eplb_state_without_shared_experts():
-    runner, calls = _make_runner_for_eplb([torch.zeros(4, 8)], None)
-    empty = torch.empty(0)
-    runner.set_eplb_state(0, empty, empty, empty)
-    assert len(calls) == 1
+        # Also exercise MixtureOfExperts.set_eplb_state() end-to-end.
+        model = SimpleNamespace(moe_layers=[runner])
+        expert_load = torch.zeros((1, 4), dtype=torch.int64, device=device)
+        log2phy = torch.zeros((1, 4, 1), dtype=torch.int64, device=device)
+        logcnt = torch.ones((1, 4), dtype=torch.int64, device=device)
+        MixtureOfExperts.set_eplb_state(model, expert_load, log2phy, logcnt)
+        assert len(model.expert_weights) == 1
+        assert len(model.expert_weights[0]) == len(expert_weights)
+        for idx, registered in enumerate(model.expert_weights[0]):
+            for s_name, s_tensor in shared_tensors:
+                assert not _tensors_overlap(registered, s_tensor), (
+                    f"registered EPLB weight {idx} overlaps shared tensor '{s_name}'"
+                )
