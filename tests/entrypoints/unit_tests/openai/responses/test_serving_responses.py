@@ -1343,6 +1343,43 @@ class TestInitializeToolSessions:
         assert error is not None
         assert error.error.type == "invalid_request_error"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stream", "experimental", "use_harmony"),
+        [
+            (True, True, False),
+            (True, False, False),
+            (False, True, False),
+            (True, True, True),
+        ],
+    )
+    async def test_validate_experimental_parser_context_streaming(
+        self,
+        serving_responses_instance,
+        monkeypatch,
+        stream,
+        experimental,
+        use_harmony,
+    ):
+        serving_responses_instance.use_harmony = use_harmony
+        serving_responses_instance._check_model = AsyncMock(return_value=None)
+        monkeypatch.setattr(envs, "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT", experimental)
+        request = ResponsesRequest(input="hi", stream=stream, store=False)
+        if stream and experimental and not use_harmony:
+            raw_request = Request({"type": "http", "headers": []})
+            result = await serving_responses_instance._create_responses(
+                request, raw_request
+            )
+            assert isinstance(result, ErrorResponse)
+            assert result.error.code == 400
+            assert result.error.param == "stream"
+            assert "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT" in result.error.message
+        else:
+            assert (
+                serving_responses_instance._validate_create_responses_input(request)
+                is None
+            )
+
 
 class TestValidateGeneratorInput:
     """Test class for _validate_generator_input method."""

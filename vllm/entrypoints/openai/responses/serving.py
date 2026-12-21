@@ -255,6 +255,22 @@ class OpenAIServingResponses(GenerateBaseServing):
                 status_code=HTTPStatus.BAD_REQUEST,
                 param="previous_response_id",
             )
+        if (
+            request.stream
+            and not self.use_harmony
+            and envs.VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT
+        ):
+            return self.create_error_response(
+                err_type="invalid_request_error",
+                message=(
+                    "Streaming is not supported for non-Harmony models when "
+                    "`VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT` is enabled. "
+                    "Disable that environment variable to use streaming, or "
+                    "send a non-streaming request."
+                ),
+                status_code=HTTPStatus.BAD_REQUEST,
+                param="stream",
+            )
         return None
 
     async def _render_resolved_response_inputs(
