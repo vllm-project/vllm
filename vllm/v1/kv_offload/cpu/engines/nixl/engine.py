@@ -22,6 +22,7 @@ import time
 import numpy as np
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.base import ComputeFence
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -34,8 +35,8 @@ from vllm.v1.kv_offload.cpu.engines.nixl.job import (
 from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex, Request
 from vllm.v1.kv_offload.cpu.engines.nixl.posting import Poster
 from vllm.v1.kv_offload.cpu.engines.nixl.types import (
-    ComputeFence,
     NixlEngineConfig,
+    PollableComputeFence,
 )
 
 logger = init_logger(__name__)
@@ -48,13 +49,18 @@ class NixlCopyStream(CopyStream):
 
     def __init__(self, engine: NixlCopyEngine):
         self._engine = engine
-        self._fence: ComputeFence | None = None
+        self._fence: PollableComputeFence | None = None
         self._job: Job | None = None
         self._state: str | None = None
 
-    def wait_for_compute(self) -> None:
-        # Only records the fence; the posting thread waits for it.
-        self._fence = self._engine.config.record_compute_fence()
+    def wait_for_compute(self, fence: ComputeFence | None = None) -> None:
+        # Only keeps the fence; the posting thread waits for it.
+        if fence is None:
+            fence = self._engine.record_compute_fence()
+        assert isinstance(fence, PollableComputeFence), (
+            f"NIXL streams need a PollableComputeFence, got {type(fence).__name__}"
+        )
+        self._fence = fence
 
     def make_compute_wait(self) -> None:
         # NIXL is not stream-ordered, so block until the transfer is terminal.
@@ -151,6 +157,9 @@ class NixlCopyEngine(CopyEngine):
 
     def enqueue(self, job: Job) -> None:
         self._poster.enqueue(job)
+
+    def record_compute_fence(self) -> PollableComputeFence:
+        return self.config.record_compute_fence()
 
     def new_stream(self) -> CopyStream:
         return NixlCopyStream(self)

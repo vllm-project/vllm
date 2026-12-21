@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    ComputeFence,
     DevicePointers,
     IOCompletion,
     KVCacheAccess,
@@ -43,6 +44,11 @@ class FileOp:
 
 
 DEFAULT_MAX_THREADS = 400
+
+
+@dataclass(frozen=True, slots=True)
+class _FSEventFence(ComputeFence):
+    event: torch.Event
 
 
 @dataclass(slots=True)
@@ -97,10 +103,13 @@ class FSOffloadingWorker(OffloadingWorker):
         Args:
             file_ops: list of (file_path, ops) pairs.
             is_store: True for device->file, False for file->device.
-            ready_event: device data is not valid until this event
-                completes. Honor it with ready_event.synchronize() on an
-                I/O thread, or stream.wait_event(ready_event) on a
-                backend stream. Never wait on it on the calling thread.
+            ready_event: device blocks must not be read (store) or written
+                (load) until this event completes. Honor it with
+                ready_event.synchronize() on an I/O thread, or
+                stream.wait_event(ready_event) on a backend stream. Never wait
+                on it on the calling thread. Multiple `submit_io` calls may
+                share one `ready_event`; implementations must not re-record or
+                mutate it.
 
         Returns:
             IOCompletions whose completion signals the I/O is done.
@@ -113,12 +122,24 @@ class FSOffloadingWorker(OffloadingWorker):
     def shutdown_backend(self) -> None:
         """Release backend resources (e.g. cuFileDriverClose)."""
 
+    @staticmethod
+    def _record_ready_event() -> torch.Event:
+        event = torch.Event()
+        event.record()
+        return event
+
+    def record_compute_fence(self) -> ComputeFence:
+        return _FSEventFence(self._record_ready_event())
+
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
         assert isinstance(dst_spec, FSLoadStoreSpec)
         completions, num_bytes = self._submit_io(
-            device_ptrs, dst_spec.keys, is_store=True
+            device_ptrs,
+            dst_spec.keys,
+            is_store=True,
+            ready_event=self._record_ready_event(),
         )
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
@@ -133,11 +154,24 @@ class FSOffloadingWorker(OffloadingWorker):
         job_id: int,
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
+        *,
         expedited: bool = False,
+        compute_fence: ComputeFence | None = None,
     ) -> bool:
         assert isinstance(src_spec, FSLoadStoreSpec)
+        if compute_fence is None:
+            ready_event = self._record_ready_event()
+        else:
+            assert not expedited, (
+                "expedited loads run before forward and do not accept a compute_fence"
+            )
+            assert isinstance(compute_fence, _FSEventFence), (
+                f"FSOffloadingWorker needs _FSEventFence, "
+                f"got {type(compute_fence).__name__}"
+            )
+            ready_event = compute_fence.event
         completions, num_bytes = self._submit_io(
-            device_ptrs, src_spec.keys, is_store=False
+            device_ptrs, src_spec.keys, is_store=False, ready_event=ready_event
         )
         self._transfers[job_id] = _Transfer(
             job_id=job_id,
@@ -208,6 +242,7 @@ class FSOffloadingWorker(OffloadingWorker):
         device_ptrs: DevicePointers,
         keys: list[OffloadKey],
         is_store: bool,
+        ready_event: torch.Event,
     ) -> tuple[list[IOCompletion], int]:
         """Build per-file ops from device pointers and delegate to submit_io."""
         file_ops: list[tuple[str, list[FileOp]]] = []
@@ -247,8 +282,6 @@ class FSOffloadingWorker(OffloadingWorker):
                 dev_blk += n_blks
 
         assert key_idx == len(keys)
-        ready_event = torch.Event()
-        ready_event.record()
         completions = self.submit_io(file_ops, is_store, ready_event)
         return completions, total_bytes
 

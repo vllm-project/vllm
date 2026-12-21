@@ -60,6 +60,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     CommittedHits,
+    ComputeFence,
     DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -189,6 +190,9 @@ class MockOffloadingWorker(OffloadingWorker):
         self.completed_transfers = []
         return finished
 
+    def record_compute_fence(self) -> ComputeFence:
+        return ComputeFence()
+
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -202,7 +206,9 @@ class MockOffloadingWorker(OffloadingWorker):
         job_id: int,
         src_spec: LoadStoreSpec,
         device_ptrs: DevicePointers,
+        *,
         expedited: bool = False,
+        compute_fence: ComputeFence | None = None,
     ) -> bool:
         gpu_spec = self._gpu_spec_map.pop(id(device_ptrs))
         self.transfer_specs[job_id] = (src_spec, gpu_spec)

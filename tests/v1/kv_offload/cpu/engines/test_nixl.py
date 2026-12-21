@@ -14,12 +14,14 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 
+from vllm.v1.kv_offload.base import ComputeFence
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyShutdownError
 from vllm.v1.kv_offload.cpu.engines.nixl import (
     NixlAgent,
     NixlCopyEngine,
     NixlEngineConfig,
     NixlRegion,
+    PollableComputeFence,
 )
 
 PEER_A_BASE = 0x1000_0000
@@ -130,14 +132,16 @@ class FakeAgent:
         self.released.append(handle)
 
 
-class FakeFence:
+class FakeFence(PollableComputeFence):
     def __init__(self, ready: bool = True, raise_error: bool = False) -> None:
         self._released = threading.Event()
         self._raise = raise_error
+        self.polls = 0
         if ready:
             self._released.set()
 
     def ready(self) -> bool:
+        self.polls += 1
         if self._raise:
             raise RuntimeError("fence boom")
         return self._released.is_set()
@@ -176,6 +180,7 @@ def _engine(
     *,
     device_to_cpu: bool,
     fence: FakeFence | None = None,
+    record_fence: Callable[[], FakeFence] | None = None,
     timeout_s: float = 1.0,
     max_request_bytes: int = 1 << 20,
     max_descriptors: int = 8192,
@@ -184,7 +189,7 @@ def _engine(
         NixlEngineConfig(
             agent=NixlAgent(agent=agent, lock=threading.Lock()),
             regions=tuple(regions),
-            record_compute_fence=lambda: fence or FakeFence(),
+            record_compute_fence=record_fence or (lambda: fence or FakeFence()),
             timeout_s=timeout_s,
             max_request_bytes=max_request_bytes,
             max_descriptors=max_descriptors,
@@ -290,6 +295,65 @@ def test_submit_does_not_wait_for_the_compute_fence() -> None:
     fence.release()
     stream.synchronize()
     assert agent.xfers
+
+
+def test_prerecorded_fence_orders_the_job() -> None:
+    """A fence recorded before forward is the one the job waits for; ordering
+    the stream later must not record a newer fence."""
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.arange(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    recorded: list[FakeFence] = []
+
+    def record_fence() -> FakeFence:
+        recorded.append(FakeFence(ready=False))
+        return recorded[-1]
+
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=False,
+        record_fence=record_fence,
+    )
+    fence: FakeFence | None = None
+    try:
+        recorded_fence = engine.record_compute_fence()
+        assert isinstance(recorded_fence, FakeFence)
+        fence = recorded_fence
+        stream = engine.new_stream()
+        stream.wait_for_compute(fence)
+        stream.submit(_batch(PEER_A_BASE, device.ctypes.data, 8), 1)
+
+        _wait_until(lambda: fence.polls > 0)
+        assert recorded == [fence]
+        assert agent.xfers == []
+        fence.release()
+        stream.synchronize()
+        np.testing.assert_array_equal(device, host)
+    finally:
+        if fence is not None:
+            fence.release()
+        engine.close()
+
+
+def test_wait_for_compute_rejects_non_pollable_fence() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=False,
+    )
+    try:
+        with pytest.raises(AssertionError, match="PollableComputeFence"):
+            engine.new_stream().wait_for_compute(ComputeFence())
+    finally:
+        engine.close()
 
 
 def test_stream_is_reusable() -> None:

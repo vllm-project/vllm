@@ -5,14 +5,18 @@
 from __future__ import annotations
 
 import threading
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any
+
+from vllm.v1.kv_offload.base import ComputeFence
 
 
-class ComputeFence(Protocol):
-    """Device work a transfer must observe before it is posted."""
+class PollableComputeFence(ComputeFence, ABC):
+    """A compute fence the posting thread polls before posting a job."""
 
+    @abstractmethod
     def ready(self) -> bool:
         """Whether the fenced work has completed."""
 
@@ -48,7 +52,7 @@ class NixlAgent:
 class NixlEngineConfig:
     agent: NixlAgent
     regions: tuple[NixlRegion, ...]
-    record_compute_fence: Callable[[], ComputeFence]
+    record_compute_fence: Callable[[], PollableComputeFence]
     timeout_s: float = 30.0
     max_request_bytes: int = 32 << 20
     max_descriptors: int = 8192

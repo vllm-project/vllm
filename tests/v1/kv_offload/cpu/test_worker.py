@@ -5,6 +5,7 @@ import random
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import replace
 from unittest.mock import MagicMock
 
@@ -15,11 +16,12 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
-from vllm.utils.torch_utils import set_random_seed
+from vllm.utils.torch_utils import PIN_MEMORY, set_random_seed
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    ComputeFence,
     DevicePointers,
     GPULoadStoreSpec,
     TransferResult,
@@ -34,6 +36,7 @@ from vllm.v1.kv_offload.cpu.engines.base import (
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
@@ -62,8 +65,8 @@ class FakeCopyStream(CopyStream):
         self.ready = False
         self.synchronized = 0
         self.elapsed_called = False
-        self.waited_compute = 0
         self.compute_waited = 0
+        self.waited_fences: list[ComputeFence | None] = []
         self.waited_for: list[FakeCopyStream] = []
         self.aborted = 0
         self.abort_error: Exception | None = None
@@ -71,8 +74,8 @@ class FakeCopyStream(CopyStream):
         self.make_compute_wait_error: Exception | None = None
         self.submitted: list[tuple[CopyBatch, int]] = []
 
-    def wait_for_compute(self) -> None:
-        self.waited_compute += 1
+    def wait_for_compute(self, fence: ComputeFence | None = None) -> None:
+        self.waited_fences.append(fence)
 
     def make_compute_wait(self) -> None:
         self.compute_waited += 1
@@ -110,9 +113,18 @@ class FakeCopyEngine(CopyEngine):
 
     def __init__(self, submit_fn=None) -> None:
         self.submit_fn = submit_fn
+        self.recorded_fences: list[ComputeFence] = []
+        self.streams: list[FakeCopyStream] = []
+
+    def record_compute_fence(self) -> ComputeFence:
+        fence = ComputeFence()
+        self.recorded_fences.append(fence)
+        return fence
 
     def new_stream(self) -> FakeCopyStream:
-        return FakeCopyStream(self.submit_fn)
+        stream = FakeCopyStream(self.submit_fn)
+        self.streams.append(stream)
+        return stream
 
     def new_batch(self, num_ops: int) -> CopyBatch:
         return CopyBatch(
@@ -1267,10 +1279,14 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
                 block_indices=(0,),
             )
             device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
+            expedited = trial == 1
+            fence = None if expedited else worker.record_compute_fence()
             assert worker.submit_load(
                 trial + 1,
                 CPULoadStoreSpec(loaded_blocks),
                 device_ptrs,
+                expedited=expedited,
+                compute_fence=fence,
             )
             deadline = time.time() + 10
             finished: list[TransferResult] = []
@@ -1362,3 +1378,254 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         if engine.config.clear_error is not None:
             engine.config.clear_error()
         worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    (
+        "runtime_cls",
+        "device_to_cpu",
+        "pinned",
+        "page_size",
+        "expected_compute_units",
+        "expect_batch_copy",
+    ),
+    [
+        (CudaRuntime, False, True, 32 * 1024, False, True),
+        (CudaRuntime, False, False, 16 * 1024, False, True),
+        (CudaRuntime, True, True, 16 * 1024, False, True),
+        (CudaRuntime, False, True, 16 * 1024, True, False),
+        (RocmRuntime, False, True, 64 * 1024, True, True),
+    ],
+)
+def test_runtime_may_use_compute_units_selection(
+    monkeypatch,
+    runtime_cls: type[CudaRuntime],
+    device_to_cpu: bool,
+    pinned: bool,
+    page_size: int,
+    expected_compute_units: bool,
+    expect_batch_copy: bool,
+) -> None:
+    """CUDA small-page pinned Triton loads and ROCm batch copies (no PreferCE)
+    set `may_use_compute_units=True` and record no fence; CUDA DMA copies leave
+    it `False`."""
+    monkeypatch.setattr(cuda_module, "HAS_TRITON", True)
+    monkeypatch.setattr(
+        cuda_module.triton,
+        "next_power_of_2",
+        lambda n: 1 << (n - 1).bit_length(),
+        raising=False,
+    )
+    engine = runtime_cls().create_copy_engine(
+        device_to_cpu=device_to_cpu,
+        host_memory_is_pinned=pinned,
+        page_sizes=(page_size,),
+    )
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.may_use_compute_units is expected_compute_units
+    if expected_compute_units:
+        assert engine.record_compute_fence() is None
+    if expect_batch_copy:
+        assert engine.config.copy_fn is ops.swap_blocks_batch
+    else:
+        assert engine.config.copy_fn is not ops.swap_blocks_batch
+
+
+def test_cpu_worker_fences_regular_loads_with_isolated_expedited_engine() -> None:
+    """Regular loads receive the fence recorded on the regular load engine;
+    expedited loads use their own engine unfenced and reject a fence."""
+
+    class _FakeRuntime(DeviceRuntime):
+        capabilities = RuntimeCapabilities(cpu_offload=True)
+
+        def __init__(self) -> None:
+            self.load_engines: list[FakeCopyEngine] = []
+
+        def create_copy_engine(
+            self,
+            device_to_cpu: bool,
+            host_memory_is_pinned: bool,
+            page_sizes: Sequence[int],
+        ) -> CopyEngine:
+            engine = FakeCopyEngine()
+            if not device_to_cpu:
+                self.load_engines.append(engine)
+            return engine
+
+    page_size = 64
+    gpu_tensor = torch.zeros((4, page_size), dtype=torch.int8)
+    kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=gpu_tensor, page_size_bytes=page_size)],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size)]
+        ],
+    )
+    runtime = _FakeRuntime()
+    endpoint = LocalCPUEndpoint(
+        kv_caches=kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=4,
+        runtime=runtime,
+    )
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+    try:
+        regular_engine, expedited_engine = runtime.load_engines
+        fence = worker.record_compute_fence()
+        assert regular_engine.recorded_fences == [fence]
+        assert expedited_engine.recorded_fences == []
+
+        regular_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)), kv_caches
+        )
+        expedited_ptrs = resolve_device_pointers(
+            GPULoadStoreSpec([1], group_sizes=(1,), block_indices=(0,)), kv_caches
+        )
+        with pytest.raises(AssertionError):
+            worker.submit_load(
+                99,
+                CPULoadStoreSpec([1]),
+                expedited_ptrs,
+                expedited=True,
+                compute_fence=fence,
+            )
+
+        assert worker.submit_load(
+            10, CPULoadStoreSpec([0]), regular_ptrs, compute_fence=fence
+        )
+        assert worker.submit_load(
+            11, CPULoadStoreSpec([1]), expedited_ptrs, expedited=True
+        )
+        assert regular_engine.streams[-1].waited_fences == [fence]
+        assert expedited_engine.streams[-1].waited_fences == [None]
+    finally:
+        worker.shutdown()
+
+
+def _calibrate_cuda_sleep_cycles(target_s: float = 0.25) -> int:
+    probe = 20_000_000
+    torch.cuda._sleep(probe)
+    torch.accelerator.synchronize()
+    start = torch.Event(enable_timing=True)
+    end = torch.Event(enable_timing=True)
+    start.record()
+    torch.cuda._sleep(probe)
+    end.record()
+    torch.accelerator.synchronize()
+    dt = max(start.elapsed_time(end) * 1e-3, 1e-4)
+    return max(probe, min(int(probe * target_s / dt), 2_000_000_000))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not PIN_MEMORY
+    or current_platform.is_confidential_compute(),
+    reason="requires non-CC CUDA with pinned host memory for fence ordering check",
+)
+@pytest.mark.parametrize(
+    ("page_size_bytes", "expect_overlap"),
+    [
+        pytest.param(128 * 1024, True, id="dma_overlaps"),
+        pytest.param(
+            16 * 1024,
+            False,
+            marks=pytest.mark.skipif(
+                not cuda_module.HAS_TRITON,
+                reason="requires Triton for small-page compute-unit guard check",
+            ),
+            id="triton_waits",
+        ),
+    ],
+)
+@torch.inference_mode()
+def test_cuda_fenced_load_ordering_against_post_fence_compute(
+    page_size_bytes: int,
+    expect_overlap: bool,
+) -> None:
+    """Dedicated DMA loads overlap compute queued after their fence, while
+    compute-unit Triton loads record no fence and wait for all compute queued
+    at submission."""
+    device = DEVICES[0]
+    num_loaded = max(16, cuda_module.MIN_N)
+    sentinel = 0x5A
+
+    engine = CudaRuntime().create_copy_engine(
+        device_to_cpu=False,
+        host_memory_is_pinned=True,
+        page_sizes=(page_size_bytes,),
+    )
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.may_use_compute_units is (not expect_overlap)
+    if expect_overlap:
+        assert engine.config.copy_fn is ops.swap_blocks_batch
+    else:
+        assert engine.config.copy_fn is not ops.swap_blocks_batch
+
+    src = torch.full(
+        (num_loaded, page_size_bytes), sentinel, dtype=torch.int8, pin_memory=True
+    )
+    dst = torch.zeros((num_loaded, page_size_bytes), dtype=torch.int8, device=device)
+    batch = engine.new_batch(num_loaded)
+    src_base = src.data_ptr()
+    dst_base = dst.data_ptr()
+    for i in range(num_loaded):
+        batch.src_ptrs[i] = src_base + i * page_size_bytes
+        batch.dst_ptrs[i] = dst_base + i * page_size_bytes
+        batch.sizes[i] = page_size_bytes
+
+    try:
+        # Allocate copy stream first, then two streams from PyTorch's
+        # 32-stream round-robin pool so all three streams are distinct.
+        copy_stream = engine.new_stream()
+        compute_stream = torch.cuda.Stream(device=device)
+        probe_stream = torch.cuda.Stream(device=device)
+
+        # Warm up copy path / Triton compilation before measuring device ordering.
+        copy_stream.wait_for_compute(engine.record_compute_fence())
+        copy_stream.submit(batch, num_loaded)
+        copy_stream.synchronize()
+
+        with torch.cuda.stream(compute_stream):
+            sleep_cycles = _calibrate_cuda_sleep_cycles()
+            dst.fill_(0x11)
+            torch.accelerator.synchronize()
+
+            compute_end = torch.Event(enable_timing=True)
+            submitted = torch.Event(enable_timing=True)
+            copy_done = torch.Event(enable_timing=True)
+
+            fence = engine.record_compute_fence()
+            assert (fence is None) is (not expect_overlap)
+            torch.cuda._sleep(sleep_cycles)
+            compute_end.record()
+
+            # Submit on the compute stream (matching post_forward) so a
+            # submission-time wait_stream serializes behind _sleep.
+            copy_stream.wait_for_compute(fence)
+            copy_stream.submit(batch, num_loaded)
+
+            with torch.cuda.stream(probe_stream):
+                submitted.record(probe_stream)
+                copy_stream.make_compute_wait()
+                copy_done.record(probe_stream)
+
+        torch.accelerator.synchronize()
+        copy_stream.synchronize()
+
+        # An unordered copy must have had time to finish inside the window.
+        copy_s = copy_stream.elapsed_seconds()
+        assert copy_s is not None
+        assert submitted.elapsed_time(compute_end) > copy_s * 1e3, (
+            "compute window too short to observe ordering"
+        )
+        if expect_overlap:
+            assert copy_done.elapsed_time(compute_end) > 0.0, (
+                "DMA load waited for post-fence compute"
+            )
+        else:
+            assert compute_end.elapsed_time(copy_done) >= 0.0, (
+                "Compute-unit Triton load finished before post-fence compute ended"
+            )
+        torch.testing.assert_close(dst.cpu(), src)
+    finally:
+        torch.accelerator.synchronize()
+        engine.close()

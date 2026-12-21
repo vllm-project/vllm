@@ -270,10 +270,14 @@ class KVConnectorBase_V1(ABC):
     @property
     def has_unordered_loads(self) -> bool:
         """Whether this connector may load KV into blocks without ordering the
-        writes after GPU work already enqueued on the compute stream.
+        writes after conflicting GPU work already enqueued on, or joined into,
+        the compute stream before `bind_connector_metadata`.
 
         If True, blocks must not be reused until the steps that write them have
         completed, including the drafter. Defaults to the consumer role.
+
+        In either case, the destination blocks of an async load must remain
+        unused by subsequent model work until the load completes.
         """
         return self._kv_transfer_config.is_kv_consumer
 
@@ -358,8 +362,16 @@ class KVConnectorBase_V1(ABC):
         """Set the connector metadata from the scheduler.
 
         This function should be called by the model runner every time
-        before the model execution. The metadata will be used for runtime
-        KV cache loading and saving.
+        before the model execution, after all pre-forward GPU work that
+        accesses reusable KV blocks (such as zeroing, copy-on-write, and
+        state pre-copies) has been enqueued on, or joined into, the compute
+        stream. The metadata will be used for runtime KV cache loading and
+        saving.
+
+        Work that a sibling connector (e.g. under `MultiConnector`) enqueues in
+        `start_load_kv` is not ordered before loads fenced here. That connector
+        must hold references to every device block whose contents the work needs
+        or writes, until the work completes.
 
         Args:
             connector_metadata (dict): the connector metadata.

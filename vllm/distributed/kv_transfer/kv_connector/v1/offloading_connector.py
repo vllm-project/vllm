@@ -87,7 +87,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     @property
     def has_unordered_loads(self) -> bool:
-        # Loads wait for the compute stream before writing to the device.
+        # Async loads wait for a compute fence captured in
+        # bind_connector_metadata (or stronger submission-time ordering);
+        # expedited sync loads order at submission time.
         return False
 
     def __init__(
@@ -119,6 +121,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             self.connector_worker.shutdown()
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if self.connector_worker is not None:
+            assert isinstance(connector_metadata, OffloadingConnectorMetadata)
+            self.connector_worker.bind_metadata(connector_metadata)
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None

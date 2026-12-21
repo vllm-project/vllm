@@ -35,10 +35,10 @@ Native offload core
 | `KVConnectorBase_V1` | The two-role contract: scheduler-side planning and worker-side transfer hooks. | Any concrete policy or backend. |
 | `OffloadingConnector` | The v1 facade: builds an `OffloadingSpec` and owns the scheduler/worker halves. | Policy, transfer mechanics, tiering. |
 | `OffloadingConnectorScheduler` | Per-request `RequestOffloadState`, key lookup/commit, job creation, events and stats. | GPU bytes, blocking I/O, tier internals, group semantics beyond the normalized config. |
-| `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
+| `OffloadingConnectorWorker` | Executes scheduler metadata: records pre-forward compute fences, submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
-| `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
+| `OffloadingWorker` | Worker-side async transfer and compute-fence ordering for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
@@ -118,12 +118,17 @@ search for `from vllm` under the package and fix the one you touch.
    and fences compute on their completion, then drains previously queued
    `ON_COMPUTE` stores and any remaining background `ON_PREEMPTION` stores
    (whose source KV is already computed). The model-runner hook `pre_forward`
-   binds metadata for the connector worker and calls `start_load_kv` when a
-   step has sync loads (otherwise after forward). `ON_COMPUTE` stores are
-   queued by `prepare_store_kv` for the next step (or drained in
-   `start_kv_transfers` if `handle_preemptions` did not run). An async load
-   makes the request wait for `finished_recving`; a sync load runs in the same
-   step.
+   then binds metadata for the connector worker, which calls
+   `record_compute_fence()` when the step has async loads. `start_load_kv` runs
+   in `pre_forward` when `scheduler_output.has_sync_kv_loads` is set, including
+   by a sibling connector such as HiSparse, and in `post_forward` otherwise.
+   Async loads wait for the recorded fence, or for the compute stream at
+   submission time when `record_compute_fence()` returned `None` because the
+   backend keeps that ordering (compute-unit copies). Sync loads and stores
+   always order at submission time. `ON_COMPUTE` stores are queued by
+   `prepare_store_kv` for the next step (or drained in `start_kv_transfers` if
+   `handle_preemptions` did not run). An async load makes the request wait for
+   `finished_recving`; a sync load runs in the same step.
 6. Completions flow back through the worker metadata, the output aggregator, and
    `update_connector_output` → `manager.on_step_end`; events and stats are
    drained from the connector.

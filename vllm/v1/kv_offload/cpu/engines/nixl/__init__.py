@@ -10,16 +10,16 @@ transfer's state), `posting` (the fence-and-post thread), and `engine` (the
 
 from vllm.v1.kv_offload.cpu.engines.nixl.engine import NixlCopyEngine
 from vllm.v1.kv_offload.cpu.engines.nixl.types import (
-    ComputeFence,
     NixlAgent,
     NixlEngineConfig,
     NixlRegion,
+    PollableComputeFence,
 )
 
 __all__ = [
-    "ComputeFence",
     "NixlAgent",
     "NixlCopyEngine",
     "NixlEngineConfig",
     "NixlRegion",
+    "PollableComputeFence",
 ]
