@@ -72,6 +72,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
+from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -186,6 +187,8 @@ def gdp_prefill(
     cu_seqlens: torch.Tensor,
     out: torch.Tensor | None = None,
     gates: tuple[torch.Tensor, torch.Tensor] | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked GDP prefill over packed sequences: the outputs and each
     sequence's final state. `key`, `value` and `beta` hold each token's
@@ -205,6 +208,7 @@ def gdp_prefill(
         initial_state,
         cu_seqlens,
         out,
+        cu_seqlens_cpu=cu_seqlens_cpu,
     )
 
 
@@ -283,10 +287,19 @@ class GdpPrefillPlans(VllmJitKernel["GdpPrefillPlans.CompileKey"]):
             device="cuda",
         )
         # Even sequences; the plan depends on their count and total only.
-        cu_seqlens = torch.div(
-            torch.arange(seqs + 1, device="cuda") * tokens, seqs, rounding_mode="floor"
+        cu_seqlens_cpu = torch.div(
+            torch.arange(seqs + 1, device="cpu") * tokens, seqs, rounding_mode="floor"
         ).to(torch.int32)
-        gdp_prefill(query, key, value, decay, beta, state, cu_seqlens)
+        gdp_prefill(
+            query,
+            key,
+            value,
+            decay,
+            beta,
+            state,
+            cu_seqlens_cpu.to(query.device),
+            cu_seqlens_cpu=cu_seqlens_cpu,
+        )
 
 
 GDP_PREFILL_PLANS = GdpPrefillPlans()
@@ -638,7 +651,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
         # prefill at the block boundary.
-        self._single_pass = vllm_config.cache_config.enable_prefix_caching
+        # Hopper CAKE uses the scheduler's block-boundary checkpoints.
+        self._single_pass = (
+            vllm_config.cache_config.enable_prefix_caching
+            and not current_platform.is_device_capability(90)
+        )
         if self._single_pass:
             # Checkpoint offsets on the prefix-cache grid: whole blocks.
             self.requires_grid_checkpoint_alignment = True
@@ -1410,6 +1427,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 query_start_loc,
                 out,
                 gates=gates,
+                cu_seqlens_cpu=attn_metadata.non_spec_query_start_loc_cpu,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
