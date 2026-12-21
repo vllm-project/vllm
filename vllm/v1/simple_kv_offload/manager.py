@@ -416,10 +416,18 @@ class SimpleCPUOffloadScheduler:
                 and gpu_pool is not None
                 and gpu_pool.get_num_free_blocks() >= len(pin_blocks)
             ):
-                # The load takes all its blocks at once: start storing what it
-                # and the next steps may evict now, not at the end of the step.
+                # The load takes all its blocks at once: before it does, store
+                # what it may evict. Blocks being stored come back with a CPU
+                # copy, so they count toward the window.
+                in_flight = sum(
+                    len(t.gpu_block_ids)
+                    for t in chain(
+                        self._pending_lazy_stores, self._store_event_to_blocks.values()
+                    )
+                )
                 gpu_ids, cpu_ids = self._offload_eviction_end(
-                    len(pin_blocks) + self._target_free
+                    len(pin_blocks) + self._target_free - in_flight,
+                    num_safe=len(pin_blocks),
                 )
                 if gpu_ids:
                     self._pending_lazy_stores.append(TransferMeta(gpu_ids, cpu_ids))
@@ -652,9 +660,12 @@ class SimpleCPUOffloadScheduler:
         self._pending_lazy_stores.clear()
         return gpu_ids, cpu_ids, [], None
 
-    def _offload_eviction_end(self, num_blocks: int) -> tuple[list[int], list[int]]:
-        """Walk the first `num_blocks` blocks of the GPU free queue, storing
-        cached blocks that have no CPU copy, until CPU capacity is reached.
+    def _offload_eviction_end(
+        self, num_blocks: int, num_safe: int = 0
+    ) -> tuple[list[int], list[int]]:
+        """Walk the GPU free queue from its head, storing cached blocks that
+        have no CPU copy, until `num_blocks` blocks are covered and `num_safe`
+        of them can be evicted without loss, or CPU capacity is reached.
         """
         gpu_pool = self._gpu_block_pool
         assert gpu_pool is not None
@@ -665,18 +676,18 @@ class SimpleCPUOffloadScheduler:
         gpu_ids: list[int] = []
         cpu_held: set[int] = set()
         new_cpu_held: list[KVCacheBlock] = []
-        free_queue = gpu_pool.free_block_queue
-        for covered, node in enumerate(free_queue.iter_blocks_after(None)):
-            if (
-                covered >= num_blocks
-                or len(gpu_ids) + len(new_cpu_held) >= num_cpu_free
-            ):
+        safe = 0
+        for node in gpu_pool.free_block_queue.iter_blocks_after(None):
+            if (safe >= num_safe and safe + len(gpu_ids) >= num_blocks) or len(
+                gpu_ids
+            ) + len(new_cpu_held) >= num_cpu_free:
                 break
             if node.block_hash is None or node.is_null:
-                continue
-            if (cpu_block := cpu_map.get_one_block(node.block_hash)) is None:
+                safe += 1
+            elif (cpu_block := cpu_map.get_one_block(node.block_hash)) is None:
                 gpu_ids.append(node.block_id)
             else:
+                safe += 1
                 cpu_held.add(node.block_id)
                 if node.block_id not in self._walked_cpu_held:
                     new_cpu_held.append(cpu_block)

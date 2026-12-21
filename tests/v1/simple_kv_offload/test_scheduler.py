@@ -1482,18 +1482,43 @@ def test_lazy_lookup_offloads_what_the_load_allocation_evicts() -> None:
     window, so the lookup first offloads the cached blocks it may evict."""
     fix = make_scheduler(num_cpu_blocks=1024, num_gpu_blocks=1024, lazy=True)
     sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
-    num_blocks = sched._target_free + 2
-    req = make_request(num_blocks=num_blocks)
     cpu_pool = sched.cpu_block_pool
-    cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, req, num_blocks))
-    # Only cached blocks without a CPU copy are free on the GPU.
+    req, held = make_request(num_blocks=2), make_request(num_blocks=2)
+    for r in (req, held):
+        cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, r, 2))
+    # Past the window, cached blocks without a CPU copy still come before the
+    # first blocks that the load can evict without loss.
+    num_blocks = sched._target_free + 3
     blocks = _allocate_gpu_blocks(gpu_pool, make_request(num_blocks), num_blocks)
+    safe = _allocate_gpu_blocks(gpu_pool, held, 2)
     _flush_old_blocks_to_lru_head(gpu_pool, gpu_pool.get_num_free_blocks())
-    gpu_pool.free_blocks(blocks)
+    gpu_pool.free_blocks(blocks + safe)
 
     hit, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
-    assert hit == num_blocks * BLOCK_SIZE
+    assert hit == 2 * BLOCK_SIZE
     assert all(b.ref_cnt == 1 for b in blocks), "not stored before allocation"
+
+
+def test_lazy_lookups_count_stores_in_flight() -> None:
+    """Lazy: blocks that an earlier lookup is storing come back with a CPU
+    copy, so the next lookup in the step counts them toward the window."""
+    fix = make_scheduler(num_cpu_blocks=1024, num_gpu_blocks=1024, lazy=True)
+    sched, gpu_pool = fix.scheduler, fix.gpu_block_pool
+    cpu_pool = sched.cpu_block_pool
+    target = sched._target_free
+    reqs = [make_request(num_blocks=2) for _ in range(2)]
+    for r in reqs:
+        cpu_pool.free_blocks(_allocate_gpu_blocks(cpu_pool, r, 2))
+    num_blocks = 2 * target
+    blocks = _allocate_gpu_blocks(gpu_pool, make_request(num_blocks), num_blocks)
+    fillers = _flush_old_blocks_to_lru_head(gpu_pool, gpu_pool.get_num_free_blocks())
+    # The queue holds 4 uncached blocks, then cached blocks without a CPU copy.
+    gpu_pool.free_blocks(blocks + fillers[:4])
+
+    for r in reqs:
+        sched.get_num_new_matched_tokens(r, num_computed_tokens=0)
+        gpu_pool.get_new_blocks(2)
+    assert sum(b.ref_cnt for b in blocks) == target
 
 
 def test_lazy_walk_keeps_cpu_copy_of_block_near_eviction() -> None:
