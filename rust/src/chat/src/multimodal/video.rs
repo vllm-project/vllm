@@ -20,7 +20,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
+    MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
     VisionModalitySupport, tensor,
 };
 use crate::error::{Result, bail_multimodal, multimodal};
@@ -48,7 +48,7 @@ impl MultimodalModelInfo {
         &self,
         sources: Vec<(RawMediaInput<VideoSource, VideoFetchConfig>, String)>,
         model_dtype: ModelDtype,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
         let support = self
             .video
@@ -344,7 +344,7 @@ mod tests {
         assert!(matches!(
             error,
             Error::Multimodal(message)
-                if message.contains("failed to parse video_preprocessor_config.json")
+                if message.contains(&format!("failed to parse {}", video_config_path.display()))
         ));
     }
 
@@ -495,17 +495,17 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = VideoClip::new_rgb_with_sample_fps(
+        let mut clip = VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "<hash>".to_string(),
-            1.0,
         )
         .with_sampling(Some(VideoSamplingInfo {
             source_fps: 30.0,
             frame_indices: vec![0, 30, 60, 90],
         }));
+        clip.sample_fps = 1.0;
         // The same clip as decoded image frames, the decoder's last fallback.
         let image_clip = VideoClip::new_with_sample_fps(
             clip.materialized_frames().unwrap().into_owned(),

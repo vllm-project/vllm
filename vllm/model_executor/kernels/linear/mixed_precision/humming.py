@@ -9,7 +9,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8DynamicTokenSym,
 )
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
 from vllm.utils.import_utils import has_humming
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
@@ -22,6 +21,8 @@ _ACT_QUANT_KEYS = {
 
 
 class HummingLinearKernel(MPLinearKernel):
+    backend = "humming"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 75
@@ -43,8 +44,7 @@ class HummingLinearKernel(MPLinearKernel):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.model_executor.layers.quantization.utils.humming import (
             convert_linear_layer_to_humming_standard,
-            get_humming_linear_compute_config,
-            prepare_humming_linear_layer_config,
+            prepare_humming_linear,
             quant_key_to_input_schema,
         )
 
@@ -69,14 +69,12 @@ class HummingLinearKernel(MPLinearKernel):
         input_schema = None
         if (act_key := _ACT_QUANT_KEYS.get(self.config.act_type)) is not None:
             input_schema = quant_key_to_input_schema(act_key)
-        self.layer_config = prepare_humming_linear_layer_config(
+        self.humming = prepare_humming_linear(
             layer,
             quant_config,
             input_quant_config=input_quant_config,
             input_schema=input_schema,
         )
-        self.compute_config = get_humming_linear_compute_config()
-        self.locks = create_humming_locks(layer.weight.device)
 
     def apply_weights(
         self,
@@ -84,15 +82,4 @@ class HummingLinearKernel(MPLinearKernel):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        from vllm.model_executor.layers.quantization.utils.humming import (
-            apply_humming_linear,
-        )
-
-        return apply_humming_linear(
-            layer,
-            x,
-            skip_bias_add=bias is None,
-            layer_config=self.layer_config,
-            compute_config=self.compute_config,
-            locks=self.locks,
-        )
+        return self.humming(x, skip_bias_add=bias is None)
