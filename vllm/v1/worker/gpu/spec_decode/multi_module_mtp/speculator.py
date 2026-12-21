@@ -857,6 +857,7 @@ def prepare_input_hidden_states_and_embeddings(
 def _pad_trailing_draft_slots_kernel(
     slot_mappings_ptr,
     slot_mappings_stride0,
+    num_tokens_padded,
     query_start_loc_ptr,
     last_token_indices_ptr,
     PAD_ID,
@@ -867,8 +868,10 @@ def _pad_trailing_draft_slots_kernel(
     # Slots computed from stale token positions in the range
     # [last_token_index + 1, query_end) can result in writes to blocks.
     # Pad these slot values so that attention kernels ignore them.
-    start = tl.load(last_token_indices_ptr + req_idx) + 1
-    end = tl.load(query_start_loc_ptr + req_idx + 1)
+    # Clamp both endpoints to the row extent so malformed metadata cannot
+    # write before or past the slot row.
+    start = tl.maximum(tl.load(last_token_indices_ptr + req_idx) + 1, 0)
+    end = tl.minimum(tl.load(query_start_loc_ptr + req_idx + 1), num_tokens_padded)
     base = slot_mappings_ptr + group_idx * slot_mappings_stride0
     for i in range(start, end, BLOCK_SIZE):
         offs = i + tl.arange(0, BLOCK_SIZE)
@@ -885,10 +888,11 @@ def pad_trailing_draft_slots(
     last_token_indices: torch.Tensor,
     num_reqs: int,
 ) -> None:
-    num_groups = slot_mappings.shape[0]
+    num_groups, num_tokens_padded = slot_mappings.shape
     _pad_trailing_draft_slots_kernel[(num_groups, num_reqs)](
         slot_mappings,
         slot_mappings.stride(0),
+        num_tokens_padded,
         query_start_loc,
         last_token_indices,
         PAD_SLOT_ID,
