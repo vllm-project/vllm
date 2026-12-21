@@ -29,7 +29,12 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
+from vllm.v1.kv_offload.cpu.engines.base import (
+    CopyBatch,
+    CopyEngine,
+    CopyShutdownError,
+    CopyStream,
+)
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
@@ -805,6 +810,13 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         the rest. A backend that runs transfers out of submission order
         cannot rely on this.
         """
+        if self._fatal is not None:
+            for transfer in reversed(self._transfers):
+                if transfer.job_id in job_ids:
+                    transfer.failed = True
+                    transfer.num_bytes = 0
+                    return
+            return
         for transfer in reversed(self._transfers):
             if transfer.job_id in job_ids:
                 try:
@@ -835,20 +847,22 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     len(self._transfers) - 1,
                 )
                 if isinstance(e, RuntimeError):
-                    self._transfers.clear()
+                    # The remaining transfers may still touch the rows.
+                    sync_error = e
                 else:
                     self._fatal = e
-                sync_error = e
                 break
             self._transfers.popleft()
 
         if self._fatal is not None:
             raise self._fatal
+        if sync_error is not None:
+            raise CopyShutdownError(
+                "copy direction could not be quiesced; keeping its memory"
+            ) from sync_error
         self._job_transfers.clear()
         self._stream_pool.clear()
         self._buffer_pool.clear()
-        if sync_error is not None:
-            raise sync_error
         self._engine.close()
 
 
