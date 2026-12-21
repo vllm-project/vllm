@@ -2,26 +2,29 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Apply dense or sparse weight updates in checkpoint coordinates.
 
-The model's ``load_weights`` method still handles checkpoint-name mapping,
+The model's `load_weights` method still handles checkpoint-name mapping,
 TP slicing, and packed parameters. Sparse patches use NaN to mark unchanged
 checkpoint elements. The supported sparse-loader contract permits only final
-same-shaped floating-point ``Tensor.copy_`` writes. Composed, multi-stage, and
-custom-write loaders are unsupported.
+same-shaped floating-point `Tensor.copy_` writes. A loader may transform the
+incoming weight if the transform keeps NaN; loaders that transform the stored
+parameter, multi-stage loaders, and custom-write loaders are unsupported.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import NamedTuple
 
 import torch
 
 _DEFAULT_PATCH_CHUNK_BYTES = 512 << 20
+_VALIDATE_CHUNK = 1 << 22  # unsorted indices checked at once
 
 __all__ = [
     "CheckpointWeightPatch",
     "load_checkpoint_weight_patches",
+    "validate_sparse_batch",
 ]
 
 
@@ -33,9 +36,9 @@ class CheckpointWeightPatch(NamedTuple):
         shape: Full checkpoint tensor shape.
         dtype: Checkpoint tensor dtype.
         values: The flattened full tensor for a dense patch, or the values at
-            ``indices`` for a sparse patch.
+            `indices` for a sparse patch.
         indices: Flat indices into the full checkpoint tensor described by
-            ``shape``. ``None`` makes ``values`` a dense replacement.
+            `shape`. `None` makes `values` a dense replacement.
 
     """
 
@@ -136,6 +139,113 @@ def _load_weight_chunk(
     return set() if loaded_names is None else set(loaded_names)
 
 
+def validate_sparse_batch(
+    indices: torch.Tensor,
+    values: Iterable[torch.Tensor],
+    counts: Sequence[int],
+    numels: Sequence[int],
+    validate_unique_indices: bool = True,
+) -> None:
+    """Reject concatenated sparse patches (`counts[i]` indices into a tensor of
+    `numels[i]` elements each) with NaN values, out-of-range indices or, if
+    checked, an index repeated within a patch."""
+    device = indices.device
+    # NaN means "unchanged" on the native-loader path, so it is no value.
+    invalid = torch.zeros((), dtype=torch.bool, device=device)
+    for v in values:
+        if v.is_floating_point():
+            invalid |= torch.isnan(v).any()
+    sizes = [(c, n) for c, n in zip(counts, numels, strict=True) if c]
+    if sizes:
+        lengths = torch.tensor([c for c, _ in sizes], device=device)
+        limits = torch.tensor([n for _, n in sizes], device=device)
+        ends = lengths.cumsum(0)
+        not_increasing = indices[1:] <= indices[:-1]
+        # A step from one patch into the next says nothing about either.
+        not_increasing[ends[:-1] - 1] = False
+        if not_increasing.any().item():
+            # Whole patches at a time, so the int64 scratch stays bounded.
+            end = first = 0
+            while first < len(sizes):
+                last, start = first, end
+                while last < len(sizes) and (
+                    last == first or end + sizes[last][0] - start <= _VALIDATE_CHUNK
+                ):
+                    end += sizes[last][0]
+                    last += 1
+                invalid |= _unsorted_invalid(
+                    indices[start:end], sizes[first:last], validate_unique_indices
+                )
+                first = last
+        else:
+            # Strictly increasing indices cannot repeat, and the ends bound the rest.
+            lowest, highest = indices[ends - lengths], indices[ends - 1]
+            invalid |= (lowest < 0).any() | (highest >= limits).any()
+    if invalid.item():
+        reasons = (
+            "NaN values, out-of-range indices, or duplicate indices"
+            if validate_unique_indices
+            else "NaN values or out-of-range indices"
+        )
+        raise ValueError(f"Sparse checkpoint patches contain {reasons}")
+
+
+def _unsorted_invalid(
+    indices: torch.Tensor, sizes: list[tuple[int, int]], validate_unique: bool
+) -> torch.Tensor:
+    device = indices.device
+    patch = torch.repeat_interleave(
+        torch.arange(len(sizes), device=device),
+        torch.tensor([c for c, _ in sizes], device=device),
+        output_size=len(indices),
+    )
+    limits = torch.tensor([n for _, n in sizes], device=device)
+    index = indices.long()
+    invalid = (index < 0).any() | (index >= limits[patch]).any()
+    if validate_unique:
+        key = torch.sort(patch * max(n for _, n in sizes) + index).values
+        invalid |= (key[1:] == key[:-1]).any()
+    return invalid
+
+
+def _validate_sparse_patches(
+    patches: list[CheckpointWeightPatch],
+    max_chunk_bytes: int,
+    validate_unique_indices: bool,
+) -> None:
+    """Check whole batches at once, since launching work per patch is slow."""
+    batches: list[list[CheckpointWeightPatch]] = []
+    batch_bytes = 0
+    # A batch gets concatenated, so patches of one device and dtype go together.
+    for patch in sorted(
+        patches, key=lambda p: (str(p.values.device), str(p.values.dtype))
+    ):
+        assert patch.indices is not None
+        if not patch.indices.numel():
+            continue
+        patch_bytes = patch.values.nbytes + patch.indices.nbytes
+        first = batches[-1][0].values if batches else None
+        if (
+            first is None
+            or (first.device, first.dtype) != (patch.values.device, patch.values.dtype)
+            or batch_bytes + patch_bytes > max_chunk_bytes
+        ):
+            batches.append([])
+            batch_bytes = 0
+        batches[-1].append(patch)
+        batch_bytes += patch_bytes
+
+    for batch in batches:
+        device = batch[0].values.device
+        validate_sparse_batch(
+            torch.cat([p.indices.to(device) for p in batch if p.indices is not None]),
+            [torch.cat([p.values for p in batch])],
+            [p.values.numel() for p in batch],
+            [math.prod(p.shape) for p in batch],
+            validate_unique_indices,
+        )
+
+
 @torch.no_grad()
 def load_checkpoint_weight_patches(
     model: torch.nn.Module,
@@ -151,9 +261,10 @@ def load_checkpoint_weight_patches(
     order. A later patch may update positions changed by an earlier patch. Each
     sparse patch creates a full checkpoint-shaped tensor whose NaNs mark unchanged
     elements. Each locally applied sparse patch must use one final same-shaped
-    floating-point ``Tensor.copy_``. Intermediate or unrelated ``copy_`` calls,
-    composed loaders, and custom write paths are unsupported. ``max_chunk_bytes``
-    is a batching target; one tensor may exceed it.
+    floating-point `Tensor.copy_`. Intermediate or unrelated `copy_` calls,
+    loaders that transform the stored parameter, and custom write paths are
+    unsupported. `max_chunk_bytes` is a batching target; one tensor may exceed
+    it.
 
     Online checkpoint-format dense updates require the caller to manage vLLM's
     layerwise reload lifecycle. Sparse online updates modify initialized model
@@ -166,17 +277,18 @@ def load_checkpoint_weight_patches(
     restarted.
 
     Args:
-        model: Model whose native ``load_weights`` method applies the patches.
+        model: Model whose native `load_weights` method applies the patches.
         patches: Dense replacements or sparse updates in checkpoint coordinates.
         max_chunk_bytes: Target checkpoint tensor bytes per
-            ``model.load_weights`` call. A single tensor may exceed this target.
+            `model.load_weights` call and patch bytes per sparse validation
+            batch. A single tensor may exceed this target.
         validate_unique_indices: Whether to reject duplicate sparse indices within
             each patch. Repeated patches may update the same positions. Disable
             only for a trusted producer that already guarantees unique positions
             within each patch.
 
     Returns:
-        Union of the weight names reported by all ``model.load_weights`` calls.
+        Union of the weight names reported by all `model.load_weights` calls.
 
     """
     if max_chunk_bytes <= 0:
@@ -190,39 +302,8 @@ def load_checkpoint_weight_patches(
         raise ValueError("Dense and sparse checkpoint patches cannot be mixed")
     sparse = sparse_flags == {True}
 
-    # Keep validation results on their devices and read one combined result per
-    # device, instead of synchronizing the CPU once for every patch.
-    checks_by_device: dict[torch.device, list[torch.Tensor]] = {}
     if sparse:
-        for patch, numel in zip(patch_list, patch_numels, strict=True):
-            assert patch.indices is not None
-
-            # NaN is reserved to mean "leave this checkpoint position unchanged,"
-            # so it cannot also be supplied as a new sparse value.
-            patch_checks = [torch.isnan(patch.values).any()]
-            indices = patch.indices.to(device=patch.values.device)
-            if indices.numel():
-                # Sparse indices address the flattened full checkpoint tensor.
-                patch_checks.append(
-                    torch.logical_or(indices < 0, indices >= numel).any()
-                )
-                if validate_unique_indices:
-                    # Equal neighboring indices after sorting indicate duplicates.
-                    sorted_indices = torch.sort(indices).values
-                    patch_checks.append(
-                        (sorted_indices[1:] == sorted_indices[:-1]).any()
-                    )
-
-            checks_by_device.setdefault(patch.values.device, []).extend(patch_checks)
-
-        for device_checks in checks_by_device.values():
-            if torch.stack(device_checks).any().item():
-                invalid_reasons = (
-                    "NaN values, out-of-range indices, or duplicate indices"
-                    if validate_unique_indices
-                    else "NaN values or out-of-range indices"
-                )
-                raise ValueError(f"Sparse checkpoint patches contain {invalid_reasons}")
+        _validate_sparse_patches(patch_list, max_chunk_bytes, validate_unique_indices)
 
     loaded_names: set[str] = set()
     # Collect checkpoint tensors for one model.load_weights() call.

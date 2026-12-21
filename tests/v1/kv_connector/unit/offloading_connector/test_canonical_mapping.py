@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    sliding_window_layer,
+)
+from tests.v1.kv_connector.unit.utils import gdn_spec
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     _layer_mapping,
     _opaque_fallback_mapping,
@@ -12,10 +18,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     _verify_tiling,
     derive_canonical_mappings,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
+    derive_gdn_geometry,
+    gdn_mapping,
+)
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
+    AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -36,52 +46,49 @@ NUM_BLOCKS = 3
         {"shapes": ((65, 3), (8, 4, 2))},
         {"dtypes": (torch.float32, torch.float32)},
         {"dtypes": (torch.bfloat16, torch.float16)},
-        {"num_prefill_checkpoint_blocks": 1},
-        {"num_speculative_blocks": 1},
+        {"component_specs": ()},
+        {"mamba_type": MambaAttentionBackendEnum.MAMBA2},
         {"page_size_padded": 4},
-        {"mamba_cache_mode": "none"},
+        {"page_size_padded": 641},
     ],
 )
-def test_gdn_rejects_unsupported_state_contract(change, monkeypatch):
-    from dataclasses import replace
-
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
-        derive_gdn_geometry,
-    )
-    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
-    get_conv_state_layout.cache_clear()
-    spec = MambaSpec(
+def test_gdn_rejects_unsupported_state_contract(change):
+    spec = gdn_spec(
         block_size=16,
         shapes=((64, 3), (8, 4, 2)),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-        mamba_cache_mode="align",
     )
     assert derive_gdn_geometry(replace(spec, **change), 1) is None
-    get_conv_state_layout.cache_clear()
+
+
+@pytest.mark.parametrize("damage", ["order", "layout", "replication"])
+def test_gdn_rejects_incompatible_components(damage):
+    spec = gdn_spec(
+        block_size=16,
+        shapes=((64, 3), (8, 4, 2)),
+        dtypes=(torch.bfloat16, torch.float32),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    conv, temporal = spec.components.values()
+    if damage == "order":
+        conv = replace(conv, parts=(("k", 16), ("q", 16), ("v", 32)))
+    elif damage == "layout":
+        conv = replace(conv, dim_first=False)
+    else:
+        conv = replace(conv, part_max_tp_shards=(("k", 1),))
+    incompatible = replace(
+        spec, component_specs=(("conv", conv), ("temporal", temporal))
+    )
+    assert derive_gdn_geometry(incompatible, 1) is None
 
 
 @pytest.mark.parametrize("producer_tp", [1, 2, 4])
 @pytest.mark.parametrize("consumer_tp", [1, 2, 4])
 @pytest.mark.parametrize("conv_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("padding", [0, 32])
-def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding, monkeypatch):
+def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding):
     """An independent projection/head oracle catches rank-major GDN corruption."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
-        derive_gdn_geometry,
-        gdn_mapping,
-    )
-    from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import MambaSpec
-
-    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
-    from vllm.model_executor.layers.mamba.mamba_utils import get_conv_state_layout
-
-    get_conv_state_layout.cache_clear()
     # Global Q/K widths 16, V width 32; temporal has eight (V=4,K=2) heads.
     sizes = (96, 96, 192, 256)
     components = [
@@ -108,13 +115,12 @@ def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding, monke
     def page_and_mapping(tp, rank):
         local_bytes = sum(sizes) // tp
         physical_page = local_bytes + padding
-        spec = MambaSpec(
+        spec = gdn_spec(
             block_size=16,
             shapes=((64 // tp, 3), (8 // tp, 4, 2)),
             dtypes=(conv_dtype, torch.float32),
             page_size_padded=physical_page,
             mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
-            mamba_cache_mode="align",
         )
         backing = torch.full(
             (32 + NUM_BLOCKS * physical_page + 32,), -91, dtype=torch.int8
@@ -122,8 +128,6 @@ def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding, monke
         raw = backing.as_strided(
             (NUM_BLOCKS, 1, 1, local_bytes), (physical_page, 7, 5, 1), storage_offset=32
         )
-        geometry = derive_gdn_geometry(spec, tp)
-        assert geometry is not None
         mapping = gdn_mapping(spec, raw, NUM_BLOCKS, tp, rank)
         assert mapping.parallelism_agnostic
         return backing, raw.squeeze((1, 2)), mapping, physical_page
@@ -147,7 +151,6 @@ def test_gdn_cross_tp_bytes(producer_tp, consumer_tp, conv_dtype, padding, monke
         assert torch.all(backing[-32:] == -91)
         physical = backing[32:-32].reshape(NUM_BLOCKS, physical_page)
         assert torch.all(physical[:, mapping.local_page_size_bytes :] == -91)
-    get_conv_state_layout.cache_clear()
 
 
 def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
@@ -161,10 +164,10 @@ def _ctx(rank, tp=1, dcp=1, pcp=1, interleave=1, total=None, heads=2):
     )
 
 
-def _full_spec(num_kv_heads: int = 2, **kwargs) -> FullAttentionSpec:
+def _full_spec(num_kv_heads: int = 2, **kwargs) -> AttentionSpec:
     # block_size=4, head_dim=64, int8
     return TritonAttentionBackend.customize_spec(
-        FullAttentionSpec(
+        AttentionSpec(
             block_size=4,
             num_kv_heads=num_kv_heads,
             head_size=64,
@@ -462,6 +465,145 @@ def test_cross_tp_store_load(form):
         assert _store_all(mappings, pages, canonical_size) == reference
 
 
+def _sliding_window_mappings(
+    tp: int, rank: int, total_heads: int, hybrid: bool
+) -> dict[str, CanonicalPageMapping]:
+    local_heads = total_heads // tp
+    swa_layer = sliding_window_layer(
+        block_size=4,
+        num_kv_heads=local_heads,
+        head_size=64,
+        dtype=torch.int8,
+        sliding_window=16,
+    )
+    groups = [make_kv_cache_group(["swa_layer"], swa_layer)]
+    if hybrid:
+        groups.append(
+            make_kv_cache_group(["full_layer"], _full_spec(num_kv_heads=local_heads))
+        )
+    config = _vllm_config(tp=tp, total_kv_heads=total_heads)
+    config.parallel_config.rank = rank
+    caches = {
+        name: _split_nhd_cache(spec)
+        for group in groups
+        for name, spec in group.kv_cache_specs.items()
+    }
+    mappings = derive_canonical_mappings(config, _kv_cache_config(groups), caches)
+    assert mappings.keys() == caches.keys()
+    assert all(mapping.parallelism_agnostic for mapping in mappings.values())
+    return mappings
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "writer_tp,reader_tp", [(1, 2), (2, 1)], ids=["tp1-to-tp2", "tp2-to-tp1"]
+)
+@pytest.mark.parametrize("hybrid", [False, True], ids=["swa-only", "full+swa"])
+def test_sliding_window_cross_tp_store_load(
+    writer_tp: int, reader_tp: int, hybrid: bool
+) -> None:
+    """Reconstruct SWA KV across TP sizes against independent head slices."""
+    total_heads = 8
+    layer_names = ["full_layer", "swa_layer"] if hybrid else ["swa_layer"]
+    generator = torch.Generator().manual_seed(0)
+    references = {
+        name: torch.randint(
+            -128,
+            128,
+            (2, 4, total_heads, 64),
+            dtype=torch.int8,
+            device="cpu",
+            generator=generator,
+        )
+        for name in layer_names
+    }
+    writer_mappings = [
+        _sliding_window_mappings(writer_tp, rank, total_heads, hybrid)
+        for rank in range(writer_tp)
+    ]
+    reader_mappings = [
+        _sliding_window_mappings(reader_tp, rank, total_heads, hybrid)
+        for rank in range(reader_tp)
+    ]
+    for layer_name, reference in references.items():
+        expected_full = reference.numpy().tobytes()
+        pages = [page.numpy().tobytes() for page in reference.chunk(writer_tp, dim=2)]
+        stored = _store_all(
+            mappings=[m[layer_name] for m in writer_mappings],
+            pages=pages,
+            size=len(expected_full),
+        )
+        assert stored == expected_full, (
+            f"Store mismatch: layer={layer_name}, TP{writer_tp}->TP{reader_tp}"
+        )
+
+        expected_pages = reference.chunk(reader_tp, dim=2)
+        for rank, mappings in enumerate(reader_mappings):
+            loaded = _load_one(mappings[layer_name], stored)
+            expected = expected_pages[rank].numpy().tobytes()
+            assert loaded == expected, (
+                f"Load mismatch: layer={layer_name}, "
+                f"rank={rank}, TP{writer_tp}->TP{reader_tp}"
+            )
+
+
+def _reference_page(form, tokens, heads, head_size) -> bytes:
+    """Serialize logical K/V, token, head, and dimension coordinates."""
+    if form.endswith("nhd"):
+        token_heads = [(token, head) for token in tokens for head in heads]
+    else:
+        token_heads = [(token, head) for head in heads for token in tokens]
+    if form.startswith("split"):
+        cells = ((kv, token, head) for kv in range(2) for token, head in token_heads)
+    else:
+        cells = ((kv, token, head) for token, head in token_heads for kv in range(2))
+    return bytes(
+        (32 * token + 8 * head + 4 * kv + dim) % 256
+        for kv, token, head in cells
+        for dim in range(head_size)
+    )
+
+
+@pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
+@pytest.mark.parametrize("interleave", [1, 2])
+def test_tp2_pcp2_store_load_matches_reference(form, interleave):
+    """TP head shards and PCP token shards preserve independent reference bytes."""
+    spec = _full_spec()
+    cache = CACHE_BUILDERS[form](spec)
+    mappings = [
+        _mapping(
+            spec,
+            cache,
+            _ctx(rank, tp=2, dcp=1, pcp=2, interleave=interleave, total=4),
+        )
+        for rank in range(4)
+    ]
+    pcp_tokens = {
+        1: ((0, 2, 4, 6), (1, 3, 5, 7)),
+        2: ((0, 1, 4, 5), (2, 3, 6, 7)),
+    }[interleave]
+    # Rank order: PCP0/TP0, PCP0/TP1, PCP1/TP0, PCP1/TP1.
+    rank_coordinates = (
+        (pcp_tokens[0], (0, 1)),
+        (pcp_tokens[0], (2, 3)),
+        (pcp_tokens[1], (0, 1)),
+        (pcp_tokens[1], (2, 3)),
+    )
+    pages = [
+        _reference_page(form, tokens, heads, spec.head_size)
+        for tokens, heads in rank_coordinates
+    ]
+    reference = _reference_page(form, range(8), range(4), spec.head_size)
+
+    _verify_tiling("tp2-pcp2", mappings)
+    assert _store_all(mappings, pages, len(reference)) == reference
+    for rank, (mapping, page) in enumerate(zip(mappings, pages)):
+        assert mapping.canonical_page_size_bytes == len(reference)
+        assert mapping.local_page_size_bytes == len(page)
+        assert not mapping.parallelism_agnostic
+        assert _load_one(mapping, reference) == page, f"rank {rank}"
+
+
 def test_cp_round_trip():
     # tp=4 / dcp=2 / 2 KV heads: 4 workers jointly hold one canonical page
     spec = _full_spec(num_kv_heads=1)
@@ -567,9 +709,9 @@ def test_derive_mixed_model_with_dcp():
     )
     kv_cache_config = _kv_cache_config(
         [
-            KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attn_spec),
-            KVCacheGroupSpec(layer_names=["mla"], kv_cache_spec=mla_spec),
-            KVCacheGroupSpec(layer_names=["quant"], kv_cache_spec=quant_spec),
+            make_kv_cache_group(["attn"], attn_spec),
+            make_kv_cache_group(["mla"], mla_spec),
+            make_kv_cache_group(["quant"], quant_spec),
         ]
     )
     kv_caches = {
@@ -592,9 +734,7 @@ def test_derive_mixed_model_with_dcp():
 
 def test_derive_refuses_foreign_worker_groups():
     attn_spec = _full_spec()
-    kv_cache_config = _kv_cache_config(
-        [KVCacheGroupSpec(layer_names=["attn"], kv_cache_spec=attn_spec)]
-    )
+    kv_cache_config = _kv_cache_config([make_kv_cache_group(["attn"], attn_spec)])
     kv_caches = {"attn": _split_nhd_cache(attn_spec)}
     assert (
         derive_canonical_mappings(

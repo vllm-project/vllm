@@ -7,20 +7,19 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
-    derive_mamba_conv_split,
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    ConvComponentSpec,
+    create_conv_temporal_state_spec,
 )
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.utils.torch_utils import get_kv_cache_torch_dtype
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
+    AttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
-    iter_layer_specs,
 )
 from vllm.v1.kv_offload.base import CanonicalKVCaches, CanonicalPageMapping, CopyRun
 from vllm.v1.kv_offload.config import (
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class GDNGeometry:
     projection_dims: tuple[int, ...]
     conv_rows: int
@@ -59,10 +58,9 @@ class GDNGeometry:
 def derive_gdn_geometry(spec: KVCacheSpec, tp_size: int) -> GDNGeometry | None:
     """Parse only the two-component, fully sharded DS GDN contract."""
     if (
-        not isinstance(spec, MambaSpec)
+        type(spec) is not MambaSpec
         or spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
         or spec.tp_replicated
-        or not is_conv_state_dim_first()
         or tp_size < 1
         or len(spec.shapes) != 2
         or len(spec.dtypes) != 2
@@ -72,10 +70,6 @@ def derive_gdn_geometry(spec: KVCacheSpec, tp_size: int) -> GDNGeometry | None:
         )
         or spec.dtypes
         not in ((torch.bfloat16, torch.float32), (torch.float16, torch.float32))
-        or spec.mamba_cache_mode != "align"
-        or spec.num_speculative_blocks != 0
-        or spec.num_prefill_checkpoint_blocks != 0
-        or spec.prefill_checkpoint_alignment is not None
     ):
         return None
     conv_dim, rows = spec.shapes[0]
@@ -86,15 +80,30 @@ def derive_gdn_geometry(spec: KVCacheSpec, tp_size: int) -> GDNGeometry | None:
     q = remainder // 2
     if q % kd or heads % (q // kd):
         return None
-    split = derive_mamba_conv_split(spec, tp_size)
-    component_bytes = (*split.proj_bytes, split.ssm_sizes[1])
+    # Match the layer's declared sharding, including DS order and absence of
+    # replicated subprojections. Shapes alone cannot distinguish these layouts.
+    parts = {"q": q, "k": q, "v": heads * vd}
+    expected = create_conv_temporal_state_spec(spec, parts, dim_first=True)
+    if spec.component_specs != expected.component_specs:
+        return None
+    conv, temporal = spec.components.values()
+    assert isinstance(conv, ConvComponentSpec)
+    component_bytes = (
+        *(part.unpadded_page_size_bytes for part in conv.components.values()),
+        temporal.unpadded_page_size_bytes,
+    )
     if (
-        spec.page_size_padded is not None
-        and spec.page_size_padded < sum(component_bytes)
-    ) or split.ssm_sizes[0] % 4:
+        sum(component_bytes) != spec.unpadded_page_size_bytes
+        or (
+            spec.page_size_padded is not None
+            and spec.page_size_padded < sum(component_bytes)
+        )
+        or spec.page_size_bytes % spec.dtypes[1].itemsize
+        or conv.unpadded_page_size_bytes % spec.dtypes[1].itemsize
+    ):
         return None
     return GDNGeometry(
-        split.local_proj_dims,
+        tuple(parts.values()),
         rows,
         (heads, vd, kd),
         component_bytes,
@@ -144,12 +153,11 @@ def resolve_gdn_format(
     if not any(
         isinstance(spec, MambaSpec)
         for group in groups
-        for spec in iter_layer_specs(group.kv_cache_spec)
+        for spec in group.kv_cache_specs.values()
     ):
         return None
     if (
-        config.use_v2_model_runner
-        or p.pipeline_parallel_size != 1
+        p.pipeline_parallel_size != 1
         or p.prefill_context_parallel_size != 1
         or p.decode_context_parallel_size != 1
         or p.world_size != tp
@@ -161,71 +169,65 @@ def resolve_gdn_format(
         or not config.cache_config.enable_prefix_caching
         or cache.hisparse_host_num_blocks is not None
         or cache.num_blocks <= 0
-        or not groups
+        or config.cache_config.kv_cache_layout not in ("LBNHC", "LBHNC")
+        or not getattr(config.model_config.hf_text_config, "is_causal", True)
+        or cache.kv_tp_replicas != 1
     ):
         return None
     count = len(groups[0].layer_names)
-    if not count or len(cache.kv_cache_tensors) != len(groups):
+    if not count:
         return None
     names = [name for group in groups for name in group.layer_names]
     if len(set(names)) != len(names):
         return None
     schemas: list[GDNLayerSchema] = []
     canonical_sizes = []
-    physical_pages = []
     total_heads = config.model_config.get_total_num_kv_heads()
     attention_dtype = get_kv_cache_torch_dtype(
         config.cache_config.cache_dtype, config.model_config.dtype
     )
     attention_seen = False
-    for group, allocation in zip(groups, cache.kv_cache_tensors):
-        spec = group.kv_cache_spec
-        if isinstance(spec, UniformTypeKVCacheSpecs):
-            if set(spec.kv_cache_specs) != set(group.layer_names) or not all(
-                value == spec.first_spec for value in spec.kv_cache_specs.values()
-            ):
-                return None
-            spec = spec.first_spec
-        if group.host_resident or not group.enable_kv_transfer or group.is_eagle_group:
+    # Scheduler configs carry no tensors. Certify the common, overlaid
+    # layer slots here and check the live spans at worker registration.
+    for group in groups:
+        if (
+            len(group.kv_cache_specs) != count
+            or group.host_resident
+            or not group.enable_kv_transfer
+        ):
+            return None
+        spec = next(iter(group.kv_cache_specs.values()))
+        if any(other != spec for other in group.kv_cache_specs.values()):
             return None
         if isinstance(spec, MambaSpec):
+            params = group.manager_config.params
+            if (
+                group.manager_cls is not MambaManager
+                or not isinstance(params, MambaManager.Params)
+                or not params.enable_prefix_caching
+                or params.num_speculative_blocks
+                or params.num_prefill_checkpoint_blocks not in (0, 1)
+                or bool(params.num_prefill_checkpoint_blocks)
+                != (params.prefill_checkpoint_alignment is not None)
+            ):
+                return None
             geometry = derive_gdn_geometry(spec, tp)
             if geometry is None:
                 return None
-            hf = config.model_config.hf_text_config
-            declared = (
-                "linear_num_key_heads",
-                "linear_num_value_heads",
-                "linear_key_head_dim",
-                "linear_value_head_dim",
-                "linear_conv_kernel_dim",
-            )
-            if all(type(getattr(hf, field, None)) is int for field in declared):
-                q, _, v = geometry.projection_dims
-                if (
-                    hf.linear_num_key_heads * hf.linear_key_head_dim != q * tp
-                    or hf.linear_num_value_heads * hf.linear_value_head_dim != v * tp
-                    or hf.linear_num_value_heads != geometry.temporal_shape[0] * tp
-                    or (hf.linear_value_head_dim, hf.linear_key_head_dim)
-                    != geometry.temporal_shape[1:]
-                    or hf.linear_conv_kernel_dim - 1 != geometry.conv_rows
-                ):
-                    return None
             schemas.extend(geometry.schema(name, tp) for name in group.layer_names)
             canonical_size = sum(geometry.component_bytes) * tp
         elif (
-            type(spec) is FullAttentionSpec
-            and spec.attention_chunk_size is None
-            and spec.sliding_window is None
-            and not spec.non_causal
+            type(spec) is AttentionSpec
+            and group.manager_cls is FullAttentionManager
             and spec.kv_quant_mode is KVQuantMode.NONE
             and spec.dtype in (torch.bfloat16, torch.float16)
             and spec.dtype == attention_dtype
             and spec.head_size_v == spec.head_size
             and spec.num_heads == spec.num_kv_heads
+            and (spec.max_tp_shards is None or spec.max_tp_shards >= tp)
             and spec.tokens_per_state == 1
             and spec.state_content_size_bytes
-            == 2 * spec.head_size * torch.empty((), dtype=spec.dtype).element_size()
+            == 2 * spec.head_size * spec.dtype.itemsize
             and total_heads % tp == 0
             and spec.num_kv_heads == total_heads // tp
         ):
@@ -233,20 +235,10 @@ def resolve_gdn_format(
             canonical_size = spec.real_page_size_bytes * tp
         else:
             return None
-        page = spec.page_size_bytes
-        if (
-            len(group.layer_names) != count
-            or allocation.layers != group.layer_names
-            or allocation.offset != 0
-            or allocation.host_resident
-            or allocation.block_stride != page
-            or allocation.layer_stride != cache.num_blocks * page
-            or allocation.size != count * cache.num_blocks * page
-        ):
+        if count * spec.page_size_bytes != cache.max_stage_bytes_per_block:
             return None
         canonical_sizes.append(canonical_size)
-        physical_pages.append(page)
-    if not attention_seen or len(set(physical_pages)) != 1:
+    if not attention_seen:
         return None
     return RecurrentSchema(tuple(schemas)), CanonicalStorageLayout(
         segment_page_sizes=(max(canonical_sizes),) * count,

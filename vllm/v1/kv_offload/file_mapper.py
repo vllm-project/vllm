@@ -39,6 +39,7 @@ class FileMapper:
         parallel_agnostic: bool = False,
         replicated_layout: bool = False,
         canonical_format: str | None = None,
+        kv_cache_layout: str | None = None,
         recurrent_schema: dict | None = None,
         canonical_storage_layout: dict | None = None,
     ):
@@ -74,6 +75,13 @@ class FileMapper:
         # identity participates in the storage namespace.
         if canonical_format is not None:
             self.fields["canonical_format"] = canonical_format
+        else:
+            if kv_cache_layout is None:
+                raise ValueError(
+                    "KV cache layout has not been resolved; the direct page "
+                    "format records it in the storage namespace."
+                )
+            self.fields["kv_cache_layout"] = kv_cache_layout
         if (recurrent_schema is None) != (canonical_storage_layout is None):
             raise ValueError("GDN schema and storage layout must be paired")
         if recurrent_schema is not None:
@@ -136,17 +144,31 @@ class FileMapper:
             ),
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
+            kv_cache_layout=config.kv_cache_layout,
             recurrent_schema=recurrent_schema,
             canonical_storage_layout=storage_layout,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:
         """Map an OffloadKey to <base>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash>.bin."""
+        return self._get_file_name(key, self.rank)
+
+    def get_all_rank_file_names(self, key: OffloadKey) -> list[str]:
+        """File names of `key` for every rank of this engine."""
+        f = self.fields
+        # DCP splits KV across the TP ranks, so it adds no ranks of its own.
+        num_ranks = f["tp_size"] * f["pp_size"] * f["pcp_size"]
+        # Ranks are laid out replica-major (e.g. DP with external_launcher), so
+        # this engine's ranks start at the first multiple of num_ranks.
+        first = self.rank - self.rank % num_ranks
+        return [self._get_file_name(key, r) for r in range(first, first + num_ranks)]
+
+    def _get_file_name(self, key: OffloadKey, rank: int) -> str:
         hash_hex = get_offload_block_hash(key).hex()
         group_idx = get_offload_group_idx(key)
         subfolder1, subfolder2 = hash_hex[:3], hash_hex[3:5]
         return (
-            f"{self.base_path}_r{self.rank}"
+            f"{self.base_path}_r{rank}"
             f"/{subfolder1}/{subfolder2}_g{group_idx}/{hash_hex}.bin"
         )
 

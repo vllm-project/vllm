@@ -15,8 +15,8 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.recurrent import (
-    derive_gdn_geometry,
     gdn_mapping,
+    resolve_gdn_format,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -25,7 +25,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 from vllm.v1.kv_offload.config import RecurrentSchema
@@ -34,7 +33,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 1
+CANONICAL_FORMAT_VERSION = 2
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -49,7 +48,7 @@ def canonical_format_id(kv_cache_layout: str) -> str:
     return f"v{CANONICAL_FORMAT_VERSION}-{family}"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _RankContext:
     """Sharding parameters of one worker rank within the offload group."""
 
@@ -74,7 +73,7 @@ class _RankContext:
         return pcp_rank * self.dcp_size + self.tp_rank % self.dcp_size
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ByteRegion:
     """A byte region within a page that repeats once per token."""
 
@@ -425,29 +424,10 @@ def derive_canonical_mappings(
             raise ValueError("GDN canonical schema requires TP-only workers")
         return {}
 
-    schema_layers = {}
     if recurrent_schema is not None:
-        schema_layers = {layer.layer_name: layer for layer in recurrent_schema.layers}
-        mamba_layers = {
-            name
-            for group in kv_cache_config.kv_cache_groups
-            for name in group.layer_names
-            if isinstance(
-                group.kv_cache_spec.kv_cache_specs[name]
-                if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                else group.kv_cache_spec,
-                MambaSpec,
-            )
-        }
-        if (
-            recurrent_schema.format != "gdn-ds-v1"
-            or not mamba_layers
-            or set(schema_layers) != mamba_layers
-            or len(schema_layers) != len(recurrent_schema.layers)
-            or pcp_size != 1
-            or parallel_config.decode_context_parallel_size != 1
-        ):
-            raise ValueError("Invalid GDN canonical schema coverage or topology")
+        resolved = resolve_gdn_format(vllm_config, kv_cache_config)
+        if resolved is None or resolved[0] != recurrent_schema:
+            raise ValueError("GDN canonical schema differs from the worker cache")
 
     def ctx(rank: int) -> _RankContext:
         return _RankContext(
@@ -464,24 +444,11 @@ def derive_canonical_mappings(
 
     mappings: dict[str, CanonicalPageMapping] = {}
     for kv_cache_group in kv_cache_config.kv_cache_groups:
-        group_kv_cache_spec = kv_cache_group.kv_cache_spec
-        if isinstance(group_kv_cache_spec, UniformTypeKVCacheSpecs):
-            per_layer_specs = group_kv_cache_spec.kv_cache_specs
-        else:
-            per_layer_specs = {}
-        for layer_name in kv_cache_group.layer_names:
-            spec = per_layer_specs.get(layer_name, group_kv_cache_spec)
+        for layer_name, spec in kv_cache_group.kv_cache_specs.items():
             per_rank: list[CanonicalPageMapping] = []
             for rank in range(group_size):
                 mapping: CanonicalPageMapping | None
-                if layer_name in schema_layers:
-                    geometry = derive_gdn_geometry(spec, tp_size)
-                    if (
-                        geometry is None
-                        or geometry.schema(layer_name, tp_size)
-                        != schema_layers[layer_name]
-                    ):
-                        raise ValueError(f"GDN schema mismatch for layer {layer_name}")
+                if recurrent_schema is not None and isinstance(spec, MambaSpec):
                     try:
                         mapping = gdn_mapping(
                             spec, kv_caches.get(layer_name), num_blocks, tp_size, rank

@@ -7,7 +7,8 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -17,21 +18,31 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import (
+    WarmupChoices,
     WarmupIntRange,
     kernel_launcher,
 )
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    DispatchSpec,
     LaunchSpec,
     TritonWarmupTensor,
     VllmTritonJitKernel,
+    triton_kernel_dispatcher_with_warmup,
     triton_scalar_specialization_rep,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backend import max_decode_query_len
+from vllm.utils.import_utils import has_cutedsl
+from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
+from vllm.v1.attention.backends.utils import split_decodes_prefills_and_extends
 from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
     direct_cp_multicast_enabled,
+)
+from vllm.v1.attention.ops.flashinfer_dcp import (
+    FlashInferDCPWorkspace,
+    get_flashinfer_dcp_workspace,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -101,7 +112,7 @@ def mask_dcp_empty_shards_(
 
 
 class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.CompileKey"]):
-    @dataclass(frozen=True)
+    @dataclass(frozen=True, slots=True)
     class CompileKey:
         output_dtype: torch.dtype
         lse_dtype: torch.dtype
@@ -147,12 +158,12 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
                 Pointer to output tensor of shape [ B, H, D ]
             vlse_ptr (triton.PointerType):
                 Pointer to output tensor of shape [ B, H ]
-            outputs_stride_B (int): Batch stride of ``outputs_ptr``
-            outputs_stride_H (int): Head stride of ``outputs_ptr``
-            outputs_stride_D (int): Head-dim stride of ``outputs_ptr``
-            lses_stride_N (int): Rank stride of ``lses_ptr``
-            lses_stride_B (int): Batch stride of ``lses_ptr``
-            lses_stride_H (int): Head stride of ``lses_ptr``
+            outputs_stride_B (int): Batch stride of `outputs_ptr`
+            outputs_stride_H (int): Head stride of `outputs_ptr`
+            outputs_stride_D (int): Head-dim stride of `outputs_ptr`
+            lses_stride_N (int): Rank stride of `lses_ptr`
+            lses_stride_B (int): Batch stride of `lses_ptr`
+            lses_stride_H (int): Head stride of `lses_ptr`
             lse_idx (int): Index of this rank's lse within the all-gathered tensor
             HEAD_DIM: Head dimension, as a constexpr
             N_ROUNDED: Rank count rounded to a power of two, as a constexpr
@@ -217,7 +228,7 @@ class CorrectAttnCPOutKernel(VllmTritonJitKernel["CorrectAttnCPOutKernel.Compile
 
         tl.store(new_output_ptr + output_offsets, output)
 
-    def dispatch(  # type: ignore[override]
+    def dispatch(
         self,
         *,
         output_dtype: torch.dtype,
@@ -623,7 +634,7 @@ def _dcp_a2a_send_recv_buffers(
     # first request: the post-capture warmup runs an eager decode at
     # max_num_seqs (> the cap), so the graphs are already dangling before the
     # server is ready. torch.empty buffers instead live in the graph's private
-    # pool and stay valid for its lifetime (as _dcp_a2a_unpack_combine and the
+    # pool and stay valid for its lifetime (as the unpack output and the
     # AG+RS combine path already rely on).
     return (
         torch.empty(shape, device=device, dtype=dtype),
@@ -631,7 +642,11 @@ def _dcp_a2a_send_recv_buffers(
     )
 
 
-@triton.jit
+# The batch size and the LSE layout (the attention backend's, e.g. a
+# transposed [H, B] buffer) change from step to step; only scalar loads use
+# them, so the kernel compiles once per NUM_SEQS_POW2 bucket instead of once
+# per their alignments.
+@triton.jit(do_not_specialize=["num_seqs", "lse_stride_B", "lse_stride_H"])
 def _dcp_a2a_pack_send_kernel(
     out_ptr,
     lse_ptr,
@@ -846,41 +861,95 @@ def _dcp_a2a_unpack_combine_kernel(
         tl.store(out_lse_ptr + out_lse_offset, global_lse)
 
 
+def _next_num_seqs_specialization(num_seqs: int) -> int:
+    """Advance to the next `num_seqs` with a new pack-kernel specialization.
+
+    The pack kernel specializes on `num_seqs` (Triton's `== 1` and
+    multiple-of-16 integer classes) and on `NUM_SEQS_POW2`. Every value up to
+    16 is visited; above that, each power-of-two bucket `(p / 2, p]` holds only
+    a generic value (first: `p / 2 + 1`) and multiples of 16 (first:
+    `p / 2 + 16`), so any `max_num_seqs` cap keeps every reachable class.
+    """
+    if num_seqs < 16:
+        return num_seqs + 1
+    bucket = triton.next_power_of_2(num_seqs)
+    if num_seqs == bucket // 2 + 1:
+        return bucket // 2 + 16
+    return bucket + 1
+
+
+def _dcp_a2a_pack_send_warmup_inputs(
+    *,
+    output_dtype: torch.dtype,
+    num_heads: int,
+    head_dim: int,
+    world_size: int,
+    max_num_seqs: int,
+) -> dict[str, Any]:
+    # The send-buffer strides scale with the token count; 16 consecutive
+    # counts cover every residue modulo 16. LSEs arrive in fp32, or in the
+    # query dtype from Triton MLA decode.
+    num_tokens: Any = WarmupIntRange(1, 17)
+    num_seqs: Any = WarmupIntRange(
+        0, max_num_seqs + 1, advance=_next_num_seqs_specialization
+    )
+    lse_dtype = WarmupChoices(torch.float32, output_dtype)
+    heads_per_rank = num_heads // world_size
+    lse_pack_dim = _dcp_a2a_lse_pack_dim(output_dtype)
+    return dict(
+        cp_attn_out=TritonWarmupTensor(
+            output_dtype, shape=(num_tokens, num_heads, head_dim)
+        ),
+        cp_attn_lse=TritonWarmupTensor(lse_dtype, shape=(num_tokens, num_heads)),
+        send_buffer=TritonWarmupTensor(
+            output_dtype,
+            shape=(world_size, num_tokens, heads_per_rank, head_dim + lse_pack_dim),
+        ),
+        seq_lens=TritonWarmupTensor(torch.int32, shape=(num_seqs,)),
+        query_start_loc=TritonWarmupTensor(torch.int32, shape=(num_seqs + 1,)),
+        has_mask=True,
+        world_size=world_size,
+        h_per_rank=heads_per_rank,
+        head_dim=head_dim,
+        lse_pack_dim=lse_pack_dim,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_dcp_a2a_pack_send_kernel,
+    warmup_inputs=_dcp_a2a_pack_send_warmup_inputs,
+)
 def _dcp_a2a_pack_send(
     cp_attn_out: torch.Tensor,
     cp_attn_lse: torch.Tensor,
     send_buffer: torch.Tensor,
+    seq_lens: torch.Tensor | None,
+    query_start_loc: torch.Tensor | None,
+    *,
+    has_mask: bool,
     world_size: int,
     h_per_rank: int,
     head_dim: int,
     lse_pack_dim: int,
-    seq_lens: torch.Tensor | None = None,
-    query_start_loc: torch.Tensor | None = None,
-) -> None:
-    # The empty-shard mask is fused into the pack kernel below rather than
-    # applied as a separate pass: the mask is a pure function of seq_lens and
-    # query_start_loc, which are identical for every MLA layer in a step, while
-    # the eager form costs eight launch-bound kernels per layer.
-    has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
+) -> DispatchSpec:
     num_seqs = seq_lens.shape[0] if has_mask and seq_lens is not None else 0
-
     grid = (cp_attn_out.shape[0], h_per_rank, 1)
-    _dcp_a2a_pack_send_kernel[grid](
-        cp_attn_out,
-        cp_attn_lse,
-        send_buffer,
-        seq_lens,
-        query_start_loc,
-        num_seqs,
-        cp_attn_out.stride(0),
-        cp_attn_out.stride(1),
-        cp_attn_out.stride(2),
-        cp_attn_lse.stride(0),
-        cp_attn_lse.stride(1),
-        send_buffer.stride(0),
-        send_buffer.stride(1),
-        send_buffer.stride(2),
-        send_buffer.stride(3),
+    return grid, dict(
+        out_ptr=cp_attn_out,
+        lse_ptr=cp_attn_lse,
+        send_ptr=send_buffer,
+        seq_lens_ptr=seq_lens,
+        query_start_loc_ptr=query_start_loc,
+        num_seqs=num_seqs,
+        out_stride_B=cp_attn_out.stride(0),
+        out_stride_H=cp_attn_out.stride(1),
+        out_stride_D=cp_attn_out.stride(2),
+        lse_stride_B=cp_attn_lse.stride(0),
+        lse_stride_H=cp_attn_lse.stride(1),
+        send_stride_N=send_buffer.stride(0),
+        send_stride_B=send_buffer.stride(1),
+        send_stride_H=send_buffer.stride(2),
+        send_stride_D=send_buffer.stride(3),
         N=world_size,
         HEAD_DIM=head_dim,
         H_PER_RANK=h_per_rank,
@@ -893,47 +962,72 @@ def _dcp_a2a_pack_send(
     )
 
 
+def _dcp_a2a_unpack_combine_warmup_inputs(
+    *,
+    dtype: torch.dtype,
+    num_heads: int,
+    head_dim: int,
+    world_size: int,
+    is_base_e: bool,
+    return_lse: bool,
+) -> dict[str, Any]:
+    # Buffers as dcp_a2a_lse_reduce allocates them; the receive-buffer strides
+    # scale with the token count.
+    num_tokens: Any = WarmupIntRange(1, 17)
+    heads_per_rank = num_heads // world_size
+    lse_pack_dim = _dcp_a2a_lse_pack_dim(dtype)
+    return dict(
+        recv_buffer=TritonWarmupTensor(
+            dtype,
+            shape=(world_size, num_tokens, heads_per_rank, head_dim + lse_pack_dim),
+        ),
+        out=TritonWarmupTensor(dtype, shape=(num_tokens, heads_per_rank, head_dim)),
+        out_lse=TritonWarmupTensor(
+            torch.float32 if return_lse else dtype,
+            shape=(num_tokens, heads_per_rank) if return_lse else (1, 1),
+        ),
+        head_dim=head_dim,
+        lse_pack_dim=lse_pack_dim,
+        return_lse=return_lse,
+        is_lse_base_on_e=is_base_e,
+    )
+
+
+@triton_kernel_dispatcher_with_warmup(
+    kernel=_dcp_a2a_unpack_combine_kernel,
+    warmup_inputs=_dcp_a2a_unpack_combine_warmup_inputs,
+)
 def _dcp_a2a_unpack_combine(
     recv_buffer: torch.Tensor,
+    out: torch.Tensor,
+    out_lse: torch.Tensor,
+    *,
     head_dim: int,
     lse_pack_dim: int,
     return_lse: bool,
     is_lse_base_on_e: bool,
-) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+) -> DispatchSpec:
     world_size, num_tokens, h_per_rank, _ = recv_buffer.shape
-    out = torch.empty(
-        (num_tokens, h_per_rank, head_dim),
-        device=recv_buffer.device,
-        dtype=recv_buffer.dtype,
-    )
-    out_lse = torch.empty(
-        (num_tokens, h_per_rank) if return_lse else (1, 1),
-        device=recv_buffer.device,
-        dtype=torch.float32 if return_lse else recv_buffer.dtype,
-    )
     grid = (num_tokens, h_per_rank, 1)
-    _dcp_a2a_unpack_combine_kernel[grid](
-        recv_buffer,
-        out,
-        out_lse,
-        recv_buffer.stride(0),
-        recv_buffer.stride(1),
-        recv_buffer.stride(2),
-        recv_buffer.stride(3),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
-        out_lse.stride(0),
-        out_lse.stride(1),
+    return grid, dict(
+        recv_ptr=recv_buffer,
+        out_ptr=out,
+        out_lse_ptr=out_lse,
+        recv_stride_N=recv_buffer.stride(0),
+        recv_stride_B=recv_buffer.stride(1),
+        recv_stride_H=recv_buffer.stride(2),
+        recv_stride_D=recv_buffer.stride(3),
+        out_stride_B=out.stride(0),
+        out_stride_H=out.stride(1),
+        out_stride_D=out.stride(2),
+        out_lse_stride_B=out_lse.stride(0),
+        out_lse_stride_H=out_lse.stride(1),
         N=world_size,
         HEAD_DIM=head_dim,
         IS_BASE_E=is_lse_base_on_e,
         RETURN_LSE=return_lse,
         LSE_PACK_DIM=lse_pack_dim,
     )
-    if return_lse:
-        return out, out_lse
-    return out
 
 
 def dcp_a2a_lse_reduce(
@@ -945,6 +1039,7 @@ def dcp_a2a_lse_reduce(
     is_lse_base_on_e: bool = True,
     seq_lens: torch.Tensor | None = None,
     query_start_loc: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Combine partial attention outputs across DCP ranks using All-to-All.
 
@@ -960,6 +1055,7 @@ def dcp_a2a_lse_reduce(
         is_lse_base_on_e: If True, LSE is base e; if False, base 2
         seq_lens: Local KV lengths. Empty shards contribute zero weight.
         query_start_loc: Cumulative query-token offsets for each request.
+        out: Optional [B, H/N, D] buffer the combined output is written to.
 
     Returns:
         Combined output [B, H/N, D] (head-scattered)
@@ -968,7 +1064,7 @@ def dcp_a2a_lse_reduce(
     """
     world_size = cp_group.world_size
 
-    if world_size == 1:
+    if world_size == 1 and out is None:
         if return_lse:
             return cp_attn_out, cp_attn_lse
         return cp_attn_out
@@ -985,16 +1081,22 @@ def dcp_a2a_lse_reduce(
         dtype=cp_attn_out.dtype,
     )
 
+    # The empty-shard mask is fused into the pack kernel below rather than
+    # applied as a separate pass: the mask is a pure function of seq_lens and
+    # query_start_loc, which are identical for every MLA layer in a step, while
+    # the eager form costs eight launch-bound kernels per layer.
+    has_mask = _validate_dcp_empty_shard_args(seq_lens, query_start_loc)
     _dcp_a2a_pack_send(
         cp_attn_out,
         cp_attn_lse,
         send_buffer,
-        world_size,
-        H_per_rank,
-        D,
-        lse_pack_dim,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
+        seq_lens,
+        query_start_loc,
+        has_mask=has_mask,
+        world_size=world_size,
+        h_per_rank=H_per_rank,
+        head_dim=D,
+        lse_pack_dim=lse_pack_dim,
     )
 
     work = dist.all_to_all_single(
@@ -1005,8 +1107,96 @@ def dcp_a2a_lse_reduce(
     )
     work.wait()
 
-    return _dcp_a2a_unpack_combine(
-        recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e
+    if out is None:
+        out = torch.empty(
+            (B, H_per_rank, D),
+            device=recv_buffer.device,
+            dtype=recv_buffer.dtype,
+        )
+    out_lse = torch.empty(
+        (B, H_per_rank) if return_lse else (1, 1),
+        device=recv_buffer.device,
+        dtype=torch.float32 if return_lse else recv_buffer.dtype,
+    )
+    _dcp_a2a_unpack_combine(
+        recv_buffer,
+        out,
+        out_lse,
+        head_dim=D,
+        lse_pack_dim=lse_pack_dim,
+        return_lse=return_lse,
+        is_lse_base_on_e=is_lse_base_on_e,
+    )
+    if return_lse:
+        return out, out_lse
+    return out
+
+
+# Below this many tokens, reading every head's W_UV costs more than the smaller
+# All-to-All saves (measured on MI355X, DCP8).
+_V_UP_PROJ_FIRST_MIN_TOKENS = 8
+
+
+def dcp_a2a_v_up_proj_lse_reduce(
+    cp_attn_out: torch.Tensor,
+    cp_attn_lse: torch.Tensor,
+    w_uv: torch.Tensor,
+    out: torch.Tensor,
+    cp_group: GroupCoordinator,
+    is_lse_base_on_e: bool = True,
+    seq_lens: torch.Tensor | None = None,
+    query_start_loc: torch.Tensor | None = None,
+) -> None:
+    """Combine partial MLA outputs with All-to-All and up-project them by W_UV.
+
+    The LSE merge is a per-head weighted sum and W_UV is linear per head, so
+    up-projecting first matches `dcp_a2a_lse_reduce` followed by the
+    up-projection up to rounding, while the All-to-All carries V instead of L
+    values per head. Below `_V_UP_PROJ_FIRST_MIN_TOKENS` tokens it merges
+    first and projects only this rank's heads instead.
+
+    Args:
+        cp_attn_out: [B, H, L] partial latent outputs, H = total heads
+        cp_attn_lse: [B, H] floating-point log-sum-exp values
+        w_uv: [H, L, V] up-projection of all H heads, in DCP rank order
+        out: [B, H/N * V] combined output of this rank's heads
+        cp_group: GroupCoordinator for DCP communication
+        is_lse_base_on_e: If True, LSE is base e; if False, base 2
+        seq_lens: Local KV lengths. Empty shards contribute zero weight.
+        query_start_loc: Cumulative query-token offsets for each request.
+
+    """
+    B, H, _ = cp_attn_out.shape
+    V = w_uv.shape[-1]
+    if B < _V_UP_PROJ_FIRST_MIN_TOKENS:
+        H_per_rank = H // cp_group.world_size
+        rank = cp_group.rank_in_group
+        latent = dcp_a2a_lse_reduce(
+            cp_attn_out,
+            cp_attn_lse,
+            cp_group,
+            is_lse_base_on_e=is_lse_base_on_e,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+        assert isinstance(latent, torch.Tensor)
+        torch.bmm(
+            latent.transpose(0, 1),
+            w_uv[rank * H_per_rank : (rank + 1) * H_per_rank],
+            out=out.view(B, H_per_rank, V).transpose(0, 1),
+        )
+        return
+    v = cp_attn_out.new_empty((B, H, V))
+    # (H, B, L) x (H, L, V) -> (H, B, V) written transposed into (B, H, V)
+    torch.bmm(cp_attn_out.transpose(0, 1), w_uv, out=v.transpose(0, 1))
+    dcp_a2a_lse_reduce(
+        v,
+        cp_attn_lse,
+        cp_group,
+        is_lse_base_on_e=is_lse_base_on_e,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        out=out.view(B, -1, V),
     )
 
 
@@ -1041,6 +1231,22 @@ def reserve_query_head_storage(
 
 
 _A2A_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _use_cutedsl_direct_a2a(
+    world_size: int, heads_per_rank: int, head_dim: int, dtype: torch.dtype
+) -> bool:
+    # The CuTe DSL kernels hold every source in registers (W <= 8), push one
+    # LSE per thread (H / W <= 64) and cover MLA's 512-dim BF16 latent.
+    return (
+        dtype == torch.bfloat16
+        and 1 < world_size <= 8
+        and 0 < heads_per_rank <= 64
+        and head_dim == 512
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+        and has_cutedsl()
+    )
 
 
 class DirectDCPA2AWorkspace(DirectCPWorkspace):
@@ -1090,6 +1296,15 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         self.received_signal, self.peer_signal_ptrs = self._allocate(
             signal_shape, torch.int32
         )
+        # Set on SM100 to select the CuTe DSL kernels (same buffers and
+        # protocol, two launches instead of four): [W + 1] int32 per ubatch.
+        self.cutedsl_counters: torch.Tensor | None = None
+        if _use_cutedsl_direct_a2a(self.world_size, heads_per_rank, head_dim, dtype):
+            self.cutedsl_counters = torch.zeros(
+                (num_ubatches, self.world_size + 1),
+                dtype=torch.int32,
+                device=self.device,
+            )
 
     def lse_reduce(
         self,
@@ -1104,7 +1319,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         output = partial_output.new_empty(
             (num_tokens, self.heads_per_rank, self.head_dim)
         )
-        torch.ops._C.direct_dcp_a2a_lse_reduce(
+        args = (
             partial_output,
             partial_lse,
             seq_lens,
@@ -1122,6 +1337,16 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
             self.max_num_tokens,
             is_lse_base_on_e,
         )
+        if self.cutedsl_counters is None:
+            torch.ops._C.direct_dcp_a2a_lse_reduce(*args)
+        else:
+            from vllm.v1.attention.ops.dcp_direct_a2a_cutedsl import (
+                direct_dcp_a2a_lse_reduce_cutedsl,
+            )
+
+            direct_dcp_a2a_lse_reduce_cutedsl(
+                *args, counters=self.cutedsl_counters[ubatch]
+            )
         return output
 
 
@@ -1468,8 +1693,20 @@ class MLADCPManager:
         self.device = torch.device(device)
         self.num_ubatches = max(parallel_config.num_ubatches, 1)
         self.max_num_tokens = get_dcp_workspace_max_num_tokens(vllm_config)
-        self.use_a2a = parallel_config.dcp_comm_backend == "a2a"
+        comm_backend = parallel_config.dcp_comm_backend
+        self.use_flashinfer = comm_backend == "flashinfer_a2a_fused"
+        # FlashInfer falls back to the NCCL A2A combine for oversized batches.
+        self.use_a2a = comm_backend in ("a2a", "flashinfer_a2a_fused")
         self.padded_num_heads = padded_num_heads
+        self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        self.num_heads = num_heads
+        self.query_head_dim = query_head_dim
+        self.output_head_dim = output_head_dim
+        self.query_dtype = query_dtype
+        self.output_dtype = output_dtype
+        self.direct_a2a: DirectDCPA2AWorkspace | None = None
+        # Set when the combine can merge W_UV-projected outputs instead.
+        self.v_up_proj_combine: Callable[..., None] | None = None
 
         self.combine = self._init_combine(
             num_heads,
@@ -1486,6 +1723,42 @@ class MLADCPManager:
                 head_dim=output_head_dim,
                 is_base_e=is_lse_base_on_e,
             )
+        if (
+            vllm_config.kernel_config.enable_jit_warmup
+            and self.use_a2a
+            and (
+                (self.direct_a2a is None and not self.use_flashinfer)
+                or self.max_num_tokens
+                < vllm_config.scheduler_config.max_num_batched_tokens
+            )
+        ):
+            # dcp_a2a_lse_reduce is the combine without a direct workspace,
+            # and otherwise the fallback for batches larger than it.
+            _dcp_a2a_pack_send.register_warmup(
+                output_dtype=output_dtype,
+                num_heads=num_heads * self.group.world_size,
+                head_dim=output_head_dim,
+                world_size=self.group.world_size,
+                max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
+            )
+            _dcp_a2a_unpack_combine.register_warmup(
+                dtype=output_dtype,
+                num_heads=num_heads * self.group.world_size,
+                head_dim=output_head_dim,
+                world_size=self.group.world_size,
+                is_base_e=is_lse_base_on_e,
+                return_lse=False,
+            )
+        if (
+            vllm_config.kernel_config.enable_jit_warmup
+            and self.direct_a2a is not None
+            and self.direct_a2a.cutedsl_counters is not None
+        ):
+            from vllm.v1.attention.ops import dcp_direct_a2a_cutedsl
+
+            dcp_direct_a2a_cutedsl.register_warmup(self.group.world_size, num_heads)
+        # Largest batch the query gather serves without NCCL; 0 if never.
+        self.direct_query_gather_max_tokens = 0
         self.query_gather = (
             None
             if use_pcp
@@ -1504,6 +1777,21 @@ class MLADCPManager:
         is_lse_base_on_e: bool,
         use_pcp: bool,
     ) -> DCPCombine:
+        if self.use_flashinfer:
+            flashinfer_workspace = get_flashinfer_dcp_workspace(
+                self.group,
+                self.device,
+                self.max_num_tokens,
+                num_heads,
+                head_dim,
+                dtype,
+            )
+            logger.info_once("Using FlashInfer fused DCP A2A + LSE reduce for MLA.")
+            return functools.partial(
+                self._direct_workspace_combine,
+                flashinfer_workspace,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
         direct_workspace = None
         if self.use_a2a:
             direct_workspace = get_direct_dcp_a2a_workspace(
@@ -1515,6 +1803,7 @@ class MLADCPManager:
                 dtype,
                 self.num_ubatches,
             )
+        self.direct_a2a = direct_workspace
         if direct_workspace is not None:
             logger.info_once("Using direct symmetric-memory DCP A2A for MLA.")
             return functools.partial(
@@ -1523,6 +1812,13 @@ class MLADCPManager:
                 is_lse_base_on_e=is_lse_base_on_e,
             )
 
+        # PCP regroups the merged heads before the up-projection.
+        if self.use_a2a and not use_pcp:
+            self.v_up_proj_combine = functools.partial(
+                dcp_a2a_v_up_proj_lse_reduce,
+                cp_group=self.group,
+                is_lse_base_on_e=is_lse_base_on_e,
+            )
         combine_fn = (
             dcp_a2a_lse_reduce
             if self.use_a2a
@@ -1538,7 +1834,7 @@ class MLADCPManager:
 
     def _direct_workspace_combine(
         self,
-        direct_workspace: DirectDCPA2AWorkspace,
+        direct_workspace: DirectDCPA2AWorkspace | FlashInferDCPWorkspace,
         partial_output: torch.Tensor,
         partial_lse: torch.Tensor,
         is_lse_base_on_e: bool,
@@ -1583,6 +1879,7 @@ class MLADCPManager:
         )
         if direct_workspace is not None:
             logger.info_once("Using direct symmetric-memory DCP query gather for MLA.")
+            self.direct_query_gather_max_tokens = direct_workspace.max_num_tokens
             return functools.partial(
                 self._direct_workspace_query_gather,
                 direct_workspace,
@@ -1650,3 +1947,176 @@ class MLADCPManager:
 
 
 _CORRECT_ATTN_CP_OUT_KERNEL = CorrectAttnCPOutKernel()
+
+
+# FA2 DCP context attention
+
+
+def should_skip_dcp_context_attention(context_kv_lens_cpu: torch.Tensor) -> bool:
+    """Whether DCP context attention can be skipped for this batch.
+
+    Must be computed from rank-invariant inputs only (the global context
+    lengths, NOT this rank's local share from get_dcp_local_seq_lens): the
+    non-skip path in _forward_with_dcp issues DCP collectives (query
+    all-gather + LSE combine), so every DCP rank must take the same branch.
+    A rank can hold zero local context tokens while other ranks still hold
+    context for the same batch.
+    """
+    return int(context_kv_lens_cpu.max().item()) == 0
+
+
+def split_dcp_context_queries(
+    query_start_loc: torch.Tensor,
+    seq_lens_cpu_upper_bound: torch.Tensor | None,
+    max_query_len: int,
+    num_actual_tokens: int,
+) -> tuple[int, int, int, int]:
+    """Split reordered DCP context queries into decode and extend regions."""
+    num_reqs = query_start_loc.shape[0] - 1
+    if max_query_len <= 1:
+        return num_reqs, 0, num_actual_tokens, 0
+    if seq_lens_cpu_upper_bound is None:
+        return 0, num_reqs, 0, num_actual_tokens
+
+    common_attn_metadata = cast(
+        CommonAttentionMetadata,
+        SimpleNamespace(
+            max_query_len=max_query_len,
+            num_reqs=num_reqs,
+            num_actual_tokens=num_actual_tokens,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
+            is_prefilling=None,
+        ),
+    )
+    (
+        num_decodes,
+        num_extends,
+        _num_prefills,
+        num_decode_tokens,
+        num_extend_tokens,
+        _num_prefill_tokens,
+    ) = split_decodes_prefills_and_extends(common_attn_metadata)
+    return num_decodes, num_extends, num_decode_tokens, num_extend_tokens
+
+
+def should_split_fa2_dcp_context_attention(
+    fa_version: int | None,
+    max_query_len: int,
+    num_reqs: int,
+    num_decode_reqs: int,
+    num_context_prefill_reqs: int,
+) -> bool:
+    num_prefills = num_reqs - num_decode_reqs
+    # TODO: Remove this FA2-only DCP compatibility path once FA4 supports
+    # the Qwen3.5 head_size=256 shape on Blackwell and can be used here.
+    # FA2 paged-varlen context attention can fail for DCP mixed batches when
+    # decode rows, context-bearing extend rows, and zero-context pure prefill
+    # rows are submitted together.
+    return (
+        fa_version == 2
+        and max_query_len > 1
+        and num_prefills > 0
+        and (num_decode_reqs > 0 or num_context_prefill_reqs < num_prefills)
+    )
+
+
+def run_split_fa2_dcp_context_attention(
+    flash_attn_varlen_func: Any,
+    query_across_dcp: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    dcp_context_out: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    max_seqlen_q: int,
+    dcp_context_kv_lens: torch.Tensor,
+    max_dcp_context_kv_len: int,
+    softmax_scale: float,
+    alibi_slopes: torch.Tensor | None,
+    sliding_window_size: list[int] | None,
+    block_table: torch.Tensor,
+    softcap: float,
+    fa_version: int,
+    q_descale: torch.Tensor | None,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    max_num_splits: int,
+    num_heads: int,
+    dcp_world_size: int,
+    num_decode_reqs: int,
+    num_context_prefill_reqs: int,
+    num_decode_tokens: int,
+    num_context_prefill_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    dcp_context_out.zero_()
+    context_lse = torch.full(
+        (num_heads * dcp_world_size, query_across_dcp.shape[0]),
+        -torch.inf,
+        dtype=torch.float32,
+        device=query_across_dcp.device,
+    )
+
+    if num_decode_tokens > 0:
+        _, decode_context_lse = flash_attn_varlen_func(
+            q=query_across_dcp[:num_decode_tokens],
+            k=key_cache,
+            v=value_cache,
+            out=dcp_context_out[:num_decode_tokens],
+            cu_seqlens_q=cu_seqlens_q[: num_decode_reqs + 1],
+            max_seqlen_q=1,
+            seqused_k=dcp_context_kv_lens[:num_decode_reqs],
+            max_seqlen_k=max_dcp_context_kv_len,
+            softmax_scale=softmax_scale,
+            causal=False,
+            alibi_slopes=alibi_slopes,
+            window_size=sliding_window_size,
+            block_table=block_table[:num_decode_reqs],
+            softcap=softcap,
+            return_softmax_lse=True,
+            scheduler_metadata=None,
+            fa_version=fa_version,
+            q_descale=q_descale[:num_decode_reqs] if q_descale is not None else None,
+            k_descale=k_descale[:num_decode_reqs] if k_descale is not None else None,
+            v_descale=v_descale[:num_decode_reqs] if v_descale is not None else None,
+            num_splits=max_num_splits,
+        )
+        context_lse[:, :num_decode_tokens] = decode_context_lse
+
+    if num_context_prefill_tokens > 0:
+        prefill_start = num_decode_tokens
+        prefill_end = prefill_start + num_context_prefill_tokens
+        prefill_query_start_loc = (
+            cu_seqlens_q[
+                num_decode_reqs : num_decode_reqs + num_context_prefill_reqs + 1
+            ]
+            - num_decode_tokens
+        )
+        prefill_req_slice = slice(
+            num_decode_reqs, num_decode_reqs + num_context_prefill_reqs
+        )
+        _, prefill_context_lse = flash_attn_varlen_func(
+            q=query_across_dcp[prefill_start:prefill_end],
+            k=key_cache,
+            v=value_cache,
+            out=dcp_context_out[prefill_start:prefill_end],
+            cu_seqlens_q=prefill_query_start_loc,
+            max_seqlen_q=max_seqlen_q,
+            seqused_k=dcp_context_kv_lens[prefill_req_slice],
+            max_seqlen_k=max_dcp_context_kv_len,
+            softmax_scale=softmax_scale,
+            causal=False,
+            alibi_slopes=alibi_slopes,
+            window_size=sliding_window_size,
+            block_table=block_table[prefill_req_slice],
+            softcap=softcap,
+            return_softmax_lse=True,
+            scheduler_metadata=None,
+            fa_version=fa_version,
+            q_descale=q_descale[prefill_req_slice] if q_descale is not None else None,
+            k_descale=k_descale[prefill_req_slice] if k_descale is not None else None,
+            v_descale=v_descale[prefill_req_slice] if v_descale is not None else None,
+            num_splits=max_num_splits,
+        )
+        context_lse[:, prefill_start:prefill_end] = prefill_context_lse
+
+    return dcp_context_out, context_lse

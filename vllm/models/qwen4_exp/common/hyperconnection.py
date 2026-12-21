@@ -6,14 +6,14 @@ Implements the HyperConnection residual scheme proposed in
 "HyperConnections" (https://arxiv.org/abs/2409.19606).
 
 The two concrete variants are:
-  - ``HyperConnectionBase``  - simple average pooling across hc_count parallel
+  - `HyperConnectionBase`  - simple average pooling across hc_count parallel
     streams (equivalent to hyperconnection_average).
-  - ``GatedResidual``  - learnable low-rank gated mixing and injection
+  - `GatedResidual`  - learnable low-rank gated mixing and injection
     (gated_residual).
 
-Hidden states between layers have shape ``[..., HC*HS]`` with HS inner
+Hidden states between layers have shape `[..., HC*HS]` with HS inner
 (HC outer, HS inner — checkpoint-native layout). The local torch
-implementation consumes the hyper input viewed as ``[..., HC, HS]``.
+implementation consumes the hyper input viewed as `[..., HC, HS]`.
 
 Typical usage inside a transformer decoder layer::
 
@@ -49,7 +49,7 @@ def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-@dataclass
+@dataclass(slots=True)
 class HyperConnectionConfig:
     """Configuration shared by all HyperConnection variants."""
 
@@ -101,10 +101,10 @@ class GroupedGemmaRMSNorm(nn.Module):
 # Average-pooling variant
 # ---------------------------------------------------------------------------
 class HyperConnectionBase(nn.Module):
-    """Average-pooling HyperConnection (``hyperconnection_average``).
+    """Average-pooling HyperConnection (`hyperconnection_average`).
 
-    Splits the incoming ``[..., HC*HS]`` tensor (HC outer, HS inner) into
-    ``HC`` parallel streams, averages them for the block input, and
+    Splits the incoming `[..., HC*HS]` tensor (HC outer, HS inner) into
+    `HC` parallel streams, averages them for the block input, and
     broadcasts the block output back to every stream.
     """
 
@@ -150,8 +150,8 @@ class HyperConnectionBase(nn.Module):
 class GatedResidual(HyperConnectionBase):
     """Gated HyperConnection with learnable low-rank mixing and injection.
 
-    ``mix()`` applies GemmaRMSNorm per HC stream and projects through a
-    low-rank sigmoid gate to produce a single block input. ``combine()``
+    `mix()` applies GemmaRMSNorm per HC stream and projects through a
+    low-rank sigmoid gate to produce a single block input. `combine()`
     injects the block output back into each stream through a learned
     per-stream injection weight.
 
@@ -252,9 +252,42 @@ class GatedResidual(HyperConnectionBase):
         return output.flatten(-2).to(hyper_input.dtype)
 
 
+_AUX_HIDDEN_STATE_SOURCES = ("hc_mean", "hc_mix")
+
+
+def resolve_aux_hidden_state_source(spec_config: object | None) -> str:
+    """Validate and return the Qwen4Exp aux hidden-state tap ('hc_mean' or 'hc_mix')."""
+    method = getattr(spec_config, "method", None)
+    if method not in ("dflash", "dspark", "extract_hidden_states"):
+        return "hc_mean"
+    draft_model_config = getattr(spec_config, "draft_model_config", None)
+    draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
+    aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
+    if aux_source is None or aux_source == "":
+        if method == "extract_hidden_states":
+            raise ValueError(
+                "Qwen4Exp extraction requires draft_model_config.hf_config."
+                "aux_hidden_state to be set to 'hc_mean' or 'hc_mix'."
+            )
+        raise ValueError(
+            "Qwen4Exp speculative decoding with DFlash/DSpark requires the "
+            "draft config to set `aux_hidden_state` ('hc_mean' or 'hc_mix'). "
+            "For checkpoints that omit this field, pass "
+            '`--hf-overrides \'{"aux_hidden_state": "hc_mean"}\'` or '
+            '`--hf-overrides \'{"aux_hidden_state": "hc_mix"}\'`.'
+        )
+    if aux_source not in _AUX_HIDDEN_STATE_SOURCES:
+        raise ValueError(
+            f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
+            "Expected 'hc_mean' or 'hc_mix'."
+        )
+    return str(aux_source)
+
+
 __all__ = [
     "GatedResidual",
     "GroupedGemmaRMSNorm",
     "HyperConnectionBase",
     "HyperConnectionConfig",
+    "resolve_aux_hidden_state_source",
 ]
