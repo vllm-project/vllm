@@ -4,7 +4,6 @@
 servers through a loopback for Ray, and must equal a cold start after two
 syncs, byte for byte and address for address."""
 
-import dataclasses
 import weakref
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm.distributed.weight_transfer.sharded_engine as shared_mod
 import vllm.distributed.weight_transfer.sharded_rdt_engine as engine_mod
 from tests.distributed.sharded_rdt_utils import make_server, patch_for_cpu
 from tests.model_executor.model_loader.test_load_plan import (
@@ -26,16 +26,16 @@ from tests.model_executor.model_loader.test_load_plan import (
     _state,
     _toy_model,
 )
-from vllm.distributed.weight_transfer.sharded_rdt_common import (
-    RdtRouter,
+from vllm.distributed.weight_transfer.sharded_common import (
+    ShardedRouter,
     gather_units,
 )
+from vllm.distributed.weight_transfer.sharded_engine import _Bucket
 from vllm.distributed.weight_transfer.sharded_rdt_engine import (
+    RDTConsumerAPI,
     ShardedRDTWeightTransferEngine,
     ShardedRDTWeightTransferInitInfo,
     ShardedRDTWeightTransferUpdateInfo,
-    _Bucket,
-    _PullHooks,
 )
 from vllm.model_executor.model_loader.reload import lifecycle
 from vllm.model_executor.model_loader.reload.direct import track_loaded_params
@@ -70,23 +70,19 @@ class _Handle:
 
     def __del__(self):
         # dropping the last ref frees the object, and with it the block
-        self.server._freed_bucket(*self.key)
+        self.server.release(*self.key)
 
 
-class _Loopback:
-    """Ray's part of a pull, in process."""
+class _Loopback(RDTConsumerAPI):
+    """Ray's part of a pull, in process; the startup calls are RDT's own."""
 
     def __init__(self, servers, consumer_id):
+        super().__init__()
         self.servers, self.consumer_id = servers, consumer_id
         self.pulls: list[_Bucket] = []
 
-    def hooks(self) -> _PullHooks:
-        return _PullHooks(
-            issue=self.issue,
-            wait=lambda hs: list(hs),
-            get=self.get,
-            register=self.register,
-        )
+    def wait(self, handles):
+        return list(handles)
 
     def register(self, per_producer):
         for server, buckets in zip(self.servers, per_producer):
@@ -181,6 +177,7 @@ class _Fleet:
             torch.device("cpu"),
             model,
         )
+        self.engine._api = self.loopback
         self.engine.init_transfer_engine(
             ShardedRDTWeightTransferInitInfo(
                 trainer_actor_names=[f"p{p}" for p in range(num_producers)],
@@ -192,7 +189,6 @@ class _Fleet:
                 **_metas_info(shapes),
             )
         )
-        self.engine._hooks = self.loopback.hooks()
 
     def sync(self, weights, sync_idx):
         self.engine.start_weight_update()
@@ -208,7 +204,7 @@ class _Fleet:
         for server in self.servers:
             server.end_sync()
             assert not server._resident, "a unit outlived the sync"
-            assert not server._blocks
+            assert not server._holds
         self.engine.finish_weight_update()
 
 
@@ -350,16 +346,21 @@ def test_expert_tp_two_boxes_per_name(monkeypatch, tp_rank, buffer_bytes):
 
 def test_plan_failure_leaves_a_note_and_retries(monkeypatch):
     fleet = _toy_fleet(monkeypatch)
-    hooks = fleet.engine._hooks
+    register = fleet.loopback.register
+    pinned: list[int] = []
 
     def boom(_):
+        pinned.append(len(_PINNED))
         raise RuntimeError("producers unreachable")
 
-    fleet.engine._hooks = dataclasses.replace(hooks, register=boom)
+    fleet.loopback.register = boom
     with pytest.raises(RuntimeError, match="unreachable") as info:
         fleet.engine.start_weight_update()
     assert "mid-reload" in "".join(info.value.__notes__)
-    fleet.engine._hooks = hooks
+    # a registration may name the receive area: it is pinned before, and
+    # let go when the registration fails
+    assert pinned == [1] and not _PINNED
+    fleet.loopback.register = register
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
 
 
@@ -376,7 +377,7 @@ def test_a_pull_that_misses_its_slot_fails_the_sync(monkeypatch):
     monkeypatch.setattr(ray.experimental, "set_target_for_ref", lambda ref, ts: None)
     monkeypatch.setattr(ray, "get", lambda refs: [[target.clone()] for _ in refs])
     with pytest.raises(RuntimeError, match="did not land"):
-        fleet.engine._ray_hooks().get(["ref"], [target])
+        RDTConsumerAPI.get(fleet.loopback, ["ref"], [target])
 
 
 def test_a_row_over_buffer_bytes_is_refused_at_plan_time(monkeypatch):
@@ -387,10 +388,10 @@ def test_a_row_over_buffer_bytes_is_refused_at_plan_time(monkeypatch):
 def test_rows_round_down_to_whole_rows_within_the_cap():
     t = torch.zeros(10, 3, dtype=BF16)  # rows of 6 B: 6 fit in 40 B, 5 in 32
     piece = ("w", ((0, 10), (0, 3)), BF16, [t])
-    segs = engine_mod._rows(piece, 40)
+    segs = shared_mod._rows(piece, 40)
     assert [seg[1][0] for seg in segs] == [(0, 5), (5, 10)]
     assert [seg[3][0].data_ptr() for seg in segs] == [t.data_ptr(), t[5].data_ptr()]
-    assert engine_mod._rows(piece, 64) == [piece]
+    assert shared_mod._rows(piece, 64) == [piece]
 
 
 @pytest.mark.parametrize(("is_rocm", "entered"), [(True, [True]), (False, [])])
@@ -408,8 +409,8 @@ def test_receive_arena_is_allocated_with_expandable_segments_off_on_rocm(
         seen.append(True)
         yield
 
-    monkeypatch.setattr(engine_mod, "non_expandable_allocations", spy)
-    monkeypatch.setattr(engine_mod.current_platform, "is_rocm", lambda: is_rocm)
+    monkeypatch.setattr(shared_mod, "non_expandable_allocations", spy)
+    monkeypatch.setattr(shared_mod.current_platform, "is_rocm", lambda: is_rocm)
     fleet = _toy_fleet(monkeypatch, buffer_bytes=48, num_buffers=3)
     assert not seen
     fleet.sync(_checkpoint(_TOY_SHAPES, seed=1), 1)
@@ -461,6 +462,16 @@ def test_init_and_receive_refusals(monkeypatch):
     )
     with pytest.raises(ValueError, match="2 names, 1 dtypes"):
         fleet.engine.init_transfer_engine(bad)
+    # a bad routing is refused before the transport switches producers
+    monkeypatch.setattr(fleet.loopback, "connect", None)
+    bad = ShardedRDTWeightTransferInitInfo(
+        trainer_actor_names=["p0"],
+        owner_sets=[[1]],
+        name_owner_class=[0] * len(_TOY_SHAPES),
+        **_metas_info(_TOY_SHAPES),
+    )
+    with pytest.raises(ValueError, match="owner set 0 out of range"):
+        fleet.engine.init_transfer_engine(bad)
     monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
     with pytest.raises(RuntimeError, match="sharded_rdt.*requires direct reload"):
         _toy_fleet(monkeypatch)
@@ -506,31 +517,56 @@ def test_a_failed_sync_leaves_no_partial_fallback(monkeypatch):
         get(handles, targets)
 
     fleet.loopback.get = get_then_fail
-    fleet.engine._hooks = fleet.loopback.hooks()
     with pytest.raises(RuntimeError, match="pull failed"):
         fleet.sync(_checkpoint(_TOY_SHAPES, seed=5), 5)
     with pytest.raises(RuntimeError, match="did not load"):  # a partial update
         fleet.engine.finish_weight_update()
     fleet.loopback.get = get
-    fleet.engine._hooks = fleet.loopback.hooks()
     _check_equals_cold_start(fleet, _toy_model, _TOY_SHAPES)
 
 
 # ------------------------------------------------------------ common
 
 
+@pytest.mark.parametrize(
+    "name", ["sharded_common", "sharded_engine", "sharded_trainer"]
+)
+def test_shared_files_import_no_transport(name):
+    """The shared logic serves every transport, one of which runs where Ray
+    is not installed: it imports neither Ray nor NIXL nor a transport's file,
+    at module level or inside a function."""
+    import ast
+    import importlib
+
+    module = importlib.import_module(f"vllm.distributed.weight_transfer.{name}")
+    with open(module.__file__) as f:
+        tree = ast.parse(f.read())
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+    transport = {
+        m
+        for m in imported
+        if "ray" in m.split(".") or "nixl" in m or "sharded_rdt" in m
+    }
+    assert not transport
+
+
 @pytest.mark.parametrize("installed,ok", [("2.56.0", True), ("2.55.1", False)])
 def test_ray_version_floor(monkeypatch, installed, ok):
     import importlib.metadata
 
-    from vllm.distributed.weight_transfer import sharded_rdt_common
+    from vllm.distributed.weight_transfer import sharded_rdt_trainer
 
     monkeypatch.setattr(importlib.metadata, "version", lambda pkg: installed)
     if ok:
-        sharded_rdt_common.check_ray_rdt_version()
+        sharded_rdt_trainer.check_ray_rdt_version()
     else:
         with pytest.raises(ValueError, match="requires Ray"):
-            sharded_rdt_common.check_ray_rdt_version()
+            sharded_rdt_trainer.check_ray_rdt_version()
 
 
 def test_gather_units():
@@ -541,9 +577,9 @@ def test_gather_units():
 @pytest.mark.parametrize(
     "router,expected",
     [
-        (RdtRouter(4, 4), [0, 1, 2, 3]),  # identity
-        (RdtRouter(2, 4), [0, 0, 1, 1]),  # fan-in
-        (RdtRouter(2, 4, workers_per_replica=2), [0, 1, 0, 1]),  # two deployments
+        (ShardedRouter(4, 4), [0, 1, 2, 3]),  # identity
+        (ShardedRouter(2, 4), [0, 0, 1, 1]),  # fan-in
+        (ShardedRouter(2, 4, workers_per_replica=2), [0, 1, 0, 1]),  # two deployments
     ],
 )
 def test_router_spreads_consumers(router, expected):
@@ -551,13 +587,13 @@ def test_router_spreads_consumers(router, expected):
 
 
 def test_router_owner_sets_fan_in_and_components():
-    assert {RdtRouter(4, 2).producer_for(0, "w", u) for u in range(4)} == {0, 1}
-    r = RdtRouter(4, 2, [[0, 1], [2, 3], [3]], [0, 1, 2], ["s0", "s1", "e"])
+    assert {ShardedRouter(4, 2).producer_for(0, "w", u) for u in range(4)} == {0, 1}
+    r = ShardedRouter(4, 2, [[0, 1], [2, 3], [3]], [0, 1, 2], ["s0", "s1", "e"])
     assert r.producer_for(1, "s0", 0) in (0, 1) and r.producer_for(0, "s1", 0) in (2, 3)
     assert r.producer_for(0, "e", 0) == r.producer_for(1, "e", 5) == 3
     assert r.consumers_of(0) == [0] and r.consumers_of(3) == [0, 1]
     assert r.components() == [0, 0, 2, 2]
-    assert len(set(RdtRouter(3, 1).components())) == 1
+    assert len(set(ShardedRouter(3, 1).components())) == 1
 
 
 @pytest.mark.parametrize(
@@ -566,6 +602,6 @@ def test_router_owner_sets_fan_in_and_components():
 )
 def test_router_validate(owner_sets, classes, match):
     with pytest.raises(ValueError, match=match):
-        RdtRouter(2, 1, owner_sets, classes, ["w"]).validate()
+        ShardedRouter(2, 1, owner_sets, classes, ["w"])
     with pytest.raises(ValueError, match="uniform"):
-        RdtRouter(2, 3, workers_per_replica=2)
+        ShardedRouter(2, 3, workers_per_replica=2)
