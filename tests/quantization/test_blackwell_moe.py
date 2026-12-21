@@ -447,6 +447,77 @@ def test_moe_reprocess_is_noop(tmp_path, monkeypatch, vllm_runner, quant, moe_ba
         _assert_generates_finite_logprobs(llm)
 
 
+@pytest.mark.parametrize(
+    ("quant", "moe_backend"),
+    [
+        ("nvfp4", "cutlass"),
+        ("nvfp4", "flashinfer_trtllm"),
+        ("nvfp4", "flashinfer_cutlass"),
+        ("nvfp4", "flashinfer_cutedsl"),
+        ("mxfp4", "marlin"),
+    ],
+)
+def test_moe_rebuild_before_experts_arrive(
+    tmp_path, monkeypatch, vllm_runner, quant, moe_backend
+):
+    """Elastic EP scale-up rebuilds a new rank's MoE state while its routed
+    experts still hold dummy values, then EPLB writes the real experts into
+    the views it took at load. Nothing may stay derived from the dummies."""
+    import torch
+
+    from vllm import SamplingParams
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.utils import weights_already_processed
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    quantization_config = {"nvfp4": NVFP4_QUANT_CONFIG, "mxfp4": MXFP4_QUANT_CONFIG}
+    _save_tiny_qwen3_moe(tmp_path, quantization_config[quant])
+    derived = ("_a1_gscale", "_a2_gscale")
+
+    def state(layer):
+        names = [n for n, _ in layer.named_parameters()]
+        names += [n for n in derived if hasattr(layer, n)]
+        return {n: getattr(layer, n).clone() for n in names}
+
+    def scale_up(model):
+        (layer,) = [m for m in model.modules() if isinstance(m, RoutedExperts)]
+        before = state(layer)
+        views = layer.get_expert_weights()
+        real = [view.clone() for view in views]
+        with torch.no_grad():
+            for view in views:
+                if view.element_size() == 1:
+                    raw = view.view(torch.uint8)
+                    raw.copy_(raw ^ 0x11)
+                else:
+                    view.mul_(2)
+            with weights_already_processed():
+                layer.quant_method.process_weights_after_loading(layer)
+            for view, value in zip(views, real):
+                view.copy_(value)
+        after = state(layer)
+        return [n for n in before if not torch.equal(after[n], before[n])]
+
+    def generate(llm):
+        output = (
+            llm.get_llm()
+            .generate(
+                [{"prompt_token_ids": [1, 2, 3]}],
+                SamplingParams(
+                    temperature=0, max_tokens=4, ignore_eos=True, logprobs=1
+                ),
+            )[0]
+            .outputs[0]
+        )
+        logprobs = [next(iter(step.values())).logprob for step in output.logprobs]
+        return list(output.token_ids), logprobs
+
+    with _run_tiny_qwen3_moe(vllm_runner, tmp_path, moe_backend) as llm:
+        expected = generate(llm)
+        assert llm.apply_model(scale_up) == [[]]
+        assert generate(llm) == expected
+
+
 @pytest.mark.parametrize("nvfp4", [False, True])
 def test_muse_megamoe_dummy_loading(tmp_path, monkeypatch, vllm_runner, nvfp4):
     """Dummy-loaded Muse experts generate finite outputs in both weight formats."""
