@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import time
 from contextlib import contextmanager, nullcontext
+from multiprocessing.connection import Connection
 from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, NamedTuple
@@ -178,10 +179,8 @@ def _print_startup_timing(
     return stats
 
 
-def run_startup_in_subprocess(engine_args, result_queue):
-    """Run LLM startup in a subprocess and return timing metrics via a queue.
-    This ensures complete isolation between iterations.
-    """
+def run_startup_in_subprocess(engine_args: EngineArgs, sender: Connection) -> None:
+    """Measure LLM construction in an isolated subprocess."""
     try:
         # Import inside the subprocess to avoid issues with forking
         from vllm import LLM
@@ -207,17 +206,39 @@ def run_startup_in_subprocess(engine_args, result_queue):
                     vllm_config.compilation_config.encoder_compilation_time
                 )
 
-        result_queue.put(
-            {
-                "total_startup_time": total_startup_time,
-                "compilation_time": compilation_time,
-                "encoder_compilation_time": encoder_compilation_time,
-            }
-        )
+        result: dict[str, float] | str = {
+            "total_startup_time": total_startup_time,
+            "compilation_time": compilation_time,
+            "encoder_compilation_time": encoder_compilation_time,
+        }
+    except Exception as exc:
+        result = str(exc)
 
-    except Exception as e:
-        result_queue.put(None)
-        result_queue.put(str(e))
+    with sender:
+        sender.send(result)
+
+
+def _run_engine_startup_iteration(engine_args: EngineArgs) -> dict[str, Any]:
+    ctx = multiprocessing.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    process = ctx.Process(target=run_startup_in_subprocess, args=(engine_args, writer))
+    row: dict[str, Any] = {}
+    with reader, writer, _record_startup_timing(row, None):
+        process.start()
+        writer.close()
+        try:
+            # Receive before joining: a long error may fill the IPC pipe.
+            result = reader.recv()
+        except EOFError as exc:
+            raise RuntimeError("Subprocess did not return a result") from exc
+        finally:
+            process.join()
+
+    if isinstance(result, str):
+        raise RuntimeError(f"Subprocess failed: {result}")
+    if process.exitcode:
+        raise RuntimeError(f"Subprocess exited with code {process.exitcode}")
+    return {**result, **row}
 
 
 def save_to_pytorch_benchmark_format(
@@ -475,41 +496,7 @@ def main(args: argparse.Namespace):
     if args.serve_cmd:
         return _bench_server(args)
 
-    # Set multiprocessing start method to 'spawn' for clean process isolation
-    # This ensures each subprocess starts fresh without inheriting state
-    multiprocessing.set_start_method("spawn", force=True)
-
     engine_args = EngineArgs.from_cli_args(args)
-
-    def create_llm_and_measure_startup():
-        """Create LLM instance in a subprocess and measure startup time.
-        Returns timing metrics, using subprocess for complete isolation.
-        """
-        # Create a queue for inter-process communication
-        result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
-        process = multiprocessing.Process(
-            target=run_startup_in_subprocess,
-            args=(
-                engine_args,
-                result_queue,
-            ),
-        )
-        row: dict[str, Any] = {}
-        with _record_startup_timing(row, None):
-            process.start()
-            process.join()
-
-        if not result_queue.empty():
-            result = result_queue.get()
-            if result is None:
-                if not result_queue.empty():
-                    error_msg = result_queue.get()
-                    raise RuntimeError(f"Subprocess failed: {error_msg}")
-                else:
-                    raise RuntimeError("Subprocess failed with unknown error")
-            return {**result, **row}
-        else:
-            raise RuntimeError("Subprocess did not return a result")
 
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     print("Setting VLLM_ENABLE_V1_MULTIPROCESSING=0 to collect startup metrics.\n")
@@ -519,18 +506,18 @@ def main(args: argparse.Namespace):
     cold_iterations = []
     for _ in tqdm(range(args.num_iters_cold), desc="Cold startup iterations"):
         with cold_startup():
-            cold_iterations.append(create_llm_and_measure_startup())
+            cold_iterations.append(_run_engine_startup_iteration(engine_args))
 
     # Warmup for warm startup
     print("\nWarming up for warm startup measurement...\n")
     for _ in tqdm(range(args.num_iters_warmup), desc="Warmup iterations"):
-        create_llm_and_measure_startup()
+        _run_engine_startup_iteration(engine_args)
 
     # Collect warm startup iterations
     print("\nMeasuring warm startup time...\n")
     warm_iterations = []
     for _ in tqdm(range(args.num_iters_warm), desc="Warm startup iterations"):
-        warm_iterations.append(create_llm_and_measure_startup())
+        warm_iterations.append(_run_engine_startup_iteration(engine_args))
 
     # Determine if encoder compilation occurred in any iteration
     has_encoder = any(
