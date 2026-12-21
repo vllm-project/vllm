@@ -24,6 +24,7 @@ from vllm.model_executor.model_loader.tensorizer import (
     TensorizerConfig,
     TensorSerializer,
     is_vllm_tensorized,
+    meta_tensor_mode,
     open_stream,
     tensorize_vllm_model,
 )
@@ -31,6 +32,7 @@ from vllm.model_executor.model_loader.tensorizer_loader import (
     BLACKLISTED_TENSORIZER_ARGS,
     TensorizerLoader,
 )
+from vllm.platforms import current_platform
 from vllm.utils.import_utils import PlaceholderModule
 
 from .conftest import DummyExecutor, assert_from_collective_rpc
@@ -107,6 +109,48 @@ def write_keyfile(keyfile_path: str):
     pathlib.Path(keyfile_path).parent.mkdir(parents=True, exist_ok=True)
     with open(keyfile_path, "wb") as f:
         f.write(encryption_params.key)
+
+
+def test_meta_tensor_mode_overrides_loader_device():
+    """The loader sets a default device before constructing the model."""
+    with torch.device(current_platform.device_type):
+        with meta_tensor_mode():
+            layer = torch.nn.Linear(8, 4)
+            assert layer.weight.is_meta
+            assert layer.bias.is_meta
+            assert torch.ones(4, device="cpu").is_meta
+        assert torch.empty(1).device.type == current_platform.device_type
+
+
+def test_meta_tensor_mode_redirects_factories():
+    ref = torch.empty(2, 3, device="cpu")
+    with meta_tensor_mode():
+        for factory in (torch.empty, torch.zeros, torch.ones, torch.rand, torch.randn):
+            assert factory(ref.shape).is_meta
+        assert torch.full(ref.shape, 1.0).is_meta
+        assert torch.empty_strided(ref.shape, ref.stride()).is_meta
+
+        for factory in (
+            torch.empty_like,
+            torch.zeros_like,
+            torch.ones_like,
+            torch.rand_like,
+            torch.randn_like,
+        ):
+            assert factory(ref).is_meta
+        assert torch.full_like(ref, 1.0).is_meta
+        assert ref.new_empty(ref.shape).is_meta
+        assert ref.new_zeros(ref.shape).is_meta
+        assert ref.new_ones(ref.shape).is_meta
+        assert ref.new_full(ref.shape, 1.0).is_meta
+        assert ref.new_empty_strided(ref.shape, ref.stride()).is_meta
+
+
+def test_meta_tensor_mode_preserves_out_tensor():
+    out = torch.ones(2, device="cpu")
+    with meta_tensor_mode():
+        assert torch.zeros(2, out=out) is out
+    assert out.tolist() == [0, 0]
 
 
 @pytest.mark.skipif(not is_curl_installed(), reason="cURL is not installed")
