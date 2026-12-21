@@ -13,16 +13,19 @@ amd-kernels `Rank8Comm` block, mapped on every peer) and polls its own mailbox
 for the other ranks' words; the maximum word is the step's token on every rank.
 After the last step the shards are all-gathered once into the replicated
 draft-logits cache, so every verify sampler reads it unchanged. Under
-batch-sharded sampling an all-to-all instead gives each rank the full rows of
-the requests it verifies, for its rows of the batch-sharded cache. With the
-replicated cache, up to CHAIN_ROWS requests take all the steps in one launch
-(`_chain_kernel`), in place of a round and a combine kernel per step.
+batch-sharded sampling the shards live in another Rank8Comm block, and each
+rank instead loads every rank's columns of the requests it verifies into its
+rows of the batch-sharded cache (`_pull_kernel`). With the replicated cache, up
+to CHAIN_ROWS requests take all the steps in one launch (`_chain_kernel`), in
+place of a round and a combine kernel per step.
 
 A combine that waits too long for a peer rank sets a health word in host memory;
 the model state checks it every step and raises (fail-stop).
 """
 
+import math
 import os
+from types import SimpleNamespace
 
 import torch
 
@@ -34,7 +37,6 @@ from vllm.models.ergo.amd.akr_spec import (
     sharded_reason,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
@@ -46,6 +48,10 @@ TAG_MOD = tl.constexpr((1 << 14) - 1)
 CHAIN_BV = 128  # vocabulary columns of a chain program
 CHAIN_ROWS = tl.constexpr(4)  # most rows (requests) a chain launch takes
 MIN_DOT = tl.constexpr(16)
+PULL_PROGRAMS = 16  # programs of a pull per source rank
+PULL_BLOCK = 4096
+# a peer maps a shard block in 2 MiB granules, so the block is a whole number of them
+SHARD_GRANULE = 2 << 20
 
 
 @triton.jit
@@ -362,6 +368,44 @@ def _cache_copy_kernel(
     tl.store(cache_ptr + row * cache_stride_0 + s * cache_stride_1 + blk, x, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_reqs"])
+def _pull_kernel(
+    shards_ptr,
+    cache_ptr,
+    cache_stride_0,
+    cache_stride_1,
+    row_mapping_ptr,
+    idx_map_ptr,
+    idx_stride,
+    num_reqs,
+    rank,
+    NSPEC: tl.constexpr,
+    WORLD: tl.constexpr,
+    SHARD: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Rank s's columns of the batch positions this rank verifies (rank,
+    rank + WORLD, ...: `shard_owner`), from s's shard [rows, NSPEC, SHARD]
+    into this rank's cache rows."""
+    s = (rank + tl.program_id(1)) % WORLD
+    src = tl.load(shards_ptr + s).to(tl.pointer_type(tl.float32))
+    blk = tl.arange(0, BLOCK_SIZE)
+    for t in range(
+        tl.program_id(0), tl.cdiv(num_reqs, WORLD) * NSPEC, tl.num_programs(0)
+    ):
+        i = t % NSPEC
+        p = t // NSPEC * WORLD + rank
+        if p < num_reqs:
+            req = tl.load(idx_map_ptr + p * idx_stride + i).to(tl.int64)
+            row = draft_logits_row(req, row_mapping_ptr)
+            if row >= 0:
+                x = src + (p.to(tl.int64) * NSPEC + i) * SHARD
+                y = cache_ptr + row * cache_stride_0 + i * cache_stride_1 + s * SHARD
+                for b in tl.static_range(0, SHARD, BLOCK_SIZE):
+                    # 16-byte loads: a shard's base is aligned
+                    tl.store(y + b + blk, tl.load(tl.multiple_of(x + b + blk, 16)))
+
+
 class Fp32ShardedMarkov:
     """The Markov steps of a DSpark speculator with an FP32 draft-logits cache,
     on this rank's vocabulary shard (TP8)."""
@@ -377,6 +421,7 @@ class Fp32ShardedMarkov:
         max_rows: int,
         vocab_shard: int,
         eplb: bool = False,
+        batch_sharded: bool = False,
     ) -> None:
         from amd_kernels.common.rank8_comm import Rank8Comm
 
@@ -397,13 +442,22 @@ class Fp32ShardedMarkov:
         # this rank's rows of the replicated markov_w2 (a view: no copy)
         self.w2_shard = w2[self.vocab_start : self.vocab_start + vocab_shard]
         self.rank_dim = self.w1.shape[1]
-        self.cache_local = torch.empty(
-            self.max_rows,
-            self.nspec,
-            vocab_shard,
-            dtype=torch.float32,
-            device=device,
-        )
+        shape = (max_rows, num_steps, vocab_shard)
+        self.shards = None
+        if batch_sharded:
+            assert vocab_shard % PULL_BLOCK == 0  # the pull copies whole blocks
+            # The verifiers load a batch-sharded cache's rows from the shards
+            # (`_pull_kernel`). In uncached memory, a kernel's stores have
+            # reached memory when it ends.
+            nbytes = -(-4 * math.prod(shape) // SHARD_GRANULE) * SHARD_GRANULE
+            shard = Rank8Comm(self.rank, tp.cpu_group, device, nbytes, 1)
+            self.shards = torch.tensor(shard.bases, dtype=torch.int64, device=device)
+            cai = dict(shape=shape, typestr="<f4", data=(shard.block, False), version=3)
+            self.cache_local = torch.as_tensor(
+                SimpleNamespace(__cuda_array_interface__=cai), device=device
+            )
+        else:
+            self.cache_local = torch.empty(shape, dtype=torch.float32, device=device)
         self.num_blocks = triton.cdiv(vocab_shard, BLOCK)
         self.pv = torch.empty(
             self.max_rows, self.num_blocks, dtype=torch.float32, device=device
@@ -446,8 +500,9 @@ class Fp32ShardedMarkov:
         n = self.nspec
         dev = self.epoch.device
         i64, f32 = torch.int64, torch.float32
-        # a replicated and a batch-sharded cache (row_mapping)
-        row_mappings = (None, torch.full((1,), -1, dtype=torch.int32, device=dev))
+        row_mappings: list[torch.Tensor | None] = [None]
+        if self.shards is not None:  # a batch-sharded cache
+            row_mappings.append(torch.full((1,), -1, dtype=torch.int32, device=dev))
         # the chain at every row count it takes, then the per-step kernels
         for rows in range(1, min(CHAIN_ROWS.value + 1, self.max_rows) + 1):
             bias = torch.empty(rows, self.vocab_local, dtype=f32, device=dev)
@@ -647,50 +702,46 @@ class Fp32ShardedMarkov:
         # The draft distribution the verify sampler reads: every rank's biased
         # logits, in the replicated cache, or of the requests this rank verifies
         # in the batch-sharded one.
-        local = cache[:num_reqs]
-        if row_mapping is None:
-            reqs = idx_map
-            if warm:
-                full = local.new_empty(num_sample, self.vocab)
-            else:
-                full = tensor_model_parallel_all_gather(
-                    local.view(num_sample, self.vocab_local), dim=-1
-                )
+        if row_mapping is not None:
+            # Every rank's last round kernel ended before its last combine put
+            # the words this one waited for, so the shards are complete. The next
+            # call's rounds must follow a collective, which orders them after
+            # every rank's pull.
+            launch(
+                _pull_kernel,
+                (PULL_PROGRAMS, self.world),
+                self.shards,
+                cache_values,
+                cache_values.stride(0),
+                cache_values.stride(1),
+                row_mapping,
+                idx_map,
+                idx_map.stride(0),
+                num_reqs,
+                self.rank,
+                NSPEC=n_spec,
+                WORLD=self.world,
+                SHARD=self.vocab_local,
+                BLOCK_SIZE=PULL_BLOCK,
+            )
+            return
+        local = cache[:num_reqs].view(num_sample, self.vocab_local)
+        if warm:
+            full = local.new_empty(num_sample, self.vocab)
         else:
-            full, reqs = self._verifier_rows(local, idx_map, warm)
+            full = tensor_model_parallel_all_gather(local, dim=-1)
         launch(
             _cache_copy_kernel,
-            (reqs.numel(), triton.cdiv(self.vocab, 8192)),
+            (num_sample, triton.cdiv(self.vocab, 8192)),
             full,
             full.stride(0),
             cache_values,
             cache_values.stride(0),
             cache_values.stride(1),
             row_mapping,
-            reqs,
-            reqs.stride(0),
+            idx_map,
+            idx_map.stride(0),
             self.vocab,
             NSPEC=n_spec,
             BLOCK_SIZE=8192,
         )
-
-    def _verifier_rows(self, local, idx_map, warm):
-        """Every rank's columns of the requests this rank verifies (batch
-        positions rank, rank + world, ...: `shard_owner`), and their request
-        state indices (-1 for padding). The shapes depend only on the batch
-        size, so the step can be captured."""
-        num_reqs, world, n_spec = local.shape[0], self.world, self.nspec
-        cap = triton.cdiv(num_reqs, world)
-        # pos[r, k] = k * world + r, the batch positions rank r verifies
-        pos = torch.arange(cap * world, device=local.device).view(cap, world).t()
-        last = num_reqs - 1
-        if warm:
-            full = local.new_empty(cap * n_spec, self.vocab)
-        else:
-            send = local[pos.clamp(max=last).flatten()]
-            full = all_to_all_vocab_shards(
-                send.view(-1, self.vocab_local), [cap * n_spec] * world, cap * n_spec
-            )
-        own = pos[self.rank]
-        reqs = torch.where((own <= last)[:, None], idx_map[own.clamp(max=last)], -1)
-        return full, reqs

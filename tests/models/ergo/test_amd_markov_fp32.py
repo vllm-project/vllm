@@ -121,7 +121,7 @@ def _compiled_variants() -> set:
     kernels = (route._chain_kernel, route._round_kernel, route._combine_kernel)
     return {
         (kernel.fn.__name__, key)
-        for kernel in (*kernels, route._cache_copy_kernel)
+        for kernel in (*kernels, route._cache_copy_kernel, route._pull_kernel)
         for caches in kernel.device_caches.values()
         for key in caches[0]
     }
@@ -264,7 +264,9 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
         for name in ("sample_idx_mapping", "sample_pos", "temperature", "seeds"):
             setattr(sharded, name, getattr(replicated, name))
         sharded.input_buffers = replicated.input_buffers
-        chain = Fp32ShardedMarkov(model, NSPEC, SHARDED_MAX_ROWS, VOCAB // WORLD)
+        chain = Fp32ShardedMarkov(
+            model, NSPEC, SHARDED_MAX_ROWS, VOCAB // WORLD, batch_sharded=True
+        )
         chain.warm_up()
         warmed = _compiled_variants()
         model.sample_sequential = chain
