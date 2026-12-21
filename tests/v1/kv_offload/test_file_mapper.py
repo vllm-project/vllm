@@ -62,6 +62,8 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         ),
         replicated_layout=kwargs.get("replicated_layout", False),
         canonical_layout=kwargs.get("canonical_layout", False),
+        canonical_gdn_rank_major=kwargs.get("canonical_gdn_rank_major", False),
+        canonical_gdn_tp_candidates=kwargs.get("canonical_gdn_tp_candidates", ()),
         kv_cache_layout=kwargs.get("kv_cache_layout", "LBNHC"),
     )
     spec = MagicMock(spec=OffloadingSpec)
@@ -71,6 +73,7 @@ def make_mapper_from_offloading_spec(**kwargs) -> FileMapper:
         offloading_spec=spec,
         blocks_per_file=config.cache.blocks_per_chunk,
         parallel_agnostic=kwargs.get("parallel_agnostic", False),
+        source_tp_namespace=kwargs.get("source_tp_namespace", False),
     )
 
 
@@ -358,3 +361,63 @@ def test_replicated_layout_run_config_tp_invariant():
     tp2 = make_mapper_from_offloading_spec(tp_size=2, world_size=2, rank=0, **shared)
     tp4 = make_mapper_from_offloading_spec(tp_size=4, world_size=4, rank=2, **shared)
     assert tp2.get_run_config() == tp4.get_run_config()
+
+
+# ---------------------------------------------------------------------------
+# Rank-major canonical pages (GDN): TP-tagged namespace
+# ---------------------------------------------------------------------------
+
+
+def test_source_tp_namespace_shares_base_path_across_tp_sizes():
+    """A rank-major canonical page is the same block at any TP: the namespace
+    drops the topology and moves the writer TP into the file name."""
+    key = make_offload_key(bytes(range(8)), 0)
+    tp2 = make_mapper_from_offloading_spec(
+        tp_size=2,
+        canonical_layout=True,
+        canonical_format="gdn",
+        canonical_gdn_rank_major=True,
+        canonical_gdn_tp_candidates=(1, 2, 4, 8),
+        source_tp_namespace=True,
+    )
+    tp4 = make_mapper_from_offloading_spec(
+        tp_size=4,
+        canonical_layout=True,
+        canonical_format="gdn",
+        canonical_gdn_rank_major=True,
+        canonical_gdn_tp_candidates=(1, 2, 4, 8),
+        source_tp_namespace=True,
+    )
+    assert tp2.base_path == tp4.base_path
+    assert tp2.fields["source_tp_namespace"] is True
+    assert tp2.rank == 0 and tp2.fields["tp_size"] == 1
+    assert "_tp2/" in tp2.get_file_name(key)
+    assert "_tp4/" in tp4.get_file_name(key)
+    # Any compatible writer TP is addressable from either engine.
+    assert tp4.get_file_name(key, source_tp=2) == tp2.get_file_name(key)
+    assert tp2.source_tp_candidates == (2, 1, 4, 8)
+    assert tp4.source_tp_candidates == (4, 1, 2, 8)
+    with pytest.raises(ValueError):
+        tp4.get_file_name(key, source_tp=3)
+
+
+def test_source_tp_namespace_opts_in_only_the_cross_tp_tier():
+    """The topology is only collapsed when the tier can re-map another writer
+    TP; a tier that cannot (p2p) keeps its exact-topology namespace."""
+    kwargs = dict(
+        canonical_layout=True,
+        canonical_format="gdn",
+        canonical_gdn_rank_major=True,
+        canonical_gdn_tp_candidates=(1, 2, 4),
+        parallel_agnostic=True,
+    )
+    opted_in = make_mapper_from_offloading_spec(
+        tp_size=2, source_tp_namespace=True, **kwargs
+    )
+    opted_out = make_mapper_from_offloading_spec(tp_size=2, **kwargs)
+    assert opted_in.base_path != opted_out.base_path
+    assert opted_in.source_tp == 2
+    assert opted_out.source_tp is None
+    assert opted_out.fields["tp_size"] == 2
+    assert opted_out.fields.get("parallel_agnostic") is False
+    assert "_r0/" in opted_out.get_file_name(make_offload_key(bytes(range(8)), 0))
