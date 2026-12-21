@@ -9,7 +9,7 @@ import time
 import uuid
 from abc import abstractmethod
 from collections.abc import Generator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
@@ -267,10 +267,12 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
 
         self._pool = ThreadPoolExecutor(max_workers=max_io_threads, initializer=_init)
         self._device = device
-        self._completion_stream: torch.cuda.Stream | None = None
+        cuda = device is not None and device.type == "cuda"
+        self._completion_stream = torch.cuda.Stream(device=device) if cuda else None
+        self._cuda_rt = CudaRTLibrary() if cuda else None
         # Host callbacks must outlive the transfer: get_finished can drop it
-        # after the Future is done and before the host function runs.
-        self._future_events = {}
+        # after the I/O is done and before the host function runs.
+        self._job_events: dict[int, _FutureEvent] = {}
 
     @abstractmethod
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
@@ -331,33 +333,34 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         if device is None or device.type != "cuda":
             super().make_compute_wait(job_ids)
             return
-        self._future_events = {
-            future: pending
-            for future, pending in self._future_events.items()
+        stream = self._completion_stream
+        runtime = self._cuda_rt
+        assert stream is not None and runtime is not None
+        self._job_events = {
+            job_id: pending
+            for job_id, pending in self._job_events.items()
             if not pending.event.query()
         }
         compute_stream = torch.accelerator.current_stream()
-        for job_id in job_ids:
-            transfer = self._transfers.get(job_id)
-            if transfer is None:
-                continue
-            for completion in transfer.completions:
-                assert isinstance(completion, Future)
-                pending = self._future_events.get(completion)
+        with torch.accelerator.device_index(device.index):
+            for job_id in job_ids:
+                transfer = self._transfers.get(job_id)
+                if transfer is None:
+                    continue
+                pending = self._job_events.get(job_id)
                 if pending is None:
-                    stream = self._completion_stream
-                    if stream is None:
-                        stream = torch.cuda.Stream(device=device)
-                        self._completion_stream = stream
-                    pending = _FutureEvent(completion, stream, device)
-                    self._future_events[completion] = pending
+                    unfinished = [c for c in transfer.completions if not c.done()]
+                    if not unfinished:
+                        continue
+                    pending = _FutureEvent(unfinished, stream, runtime)
+                    self._job_events[job_id] = pending
                 compute_stream.wait_event(pending.event)
 
     def shutdown_dispatch(self) -> None:
         self._pool.shutdown(wait=True)
         if self._completion_stream is not None:
             self._completion_stream.synchronize()
-        self._future_events.clear()
+        self._job_events.clear()
 
 
 def open_direct(path: str, flags: int) -> int:
@@ -533,27 +536,27 @@ _HostFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 
 
 class _FutureEvent:
-    """Device event recorded after a host function waits for a Future."""
+    """Device event recorded after a host function waits for a job's I/O."""
 
     __slots__ = ("_host_fn", "event")
 
     def __init__(
         self,
-        future: Future,
+        completions: list[IOCompletion],
         stream: torch.cuda.Stream,
-        device: torch.device,
+        runtime: CudaRTLibrary,
     ):
         self.event = torch.Event()
 
         def _wait(_userdata: int) -> None:
             # Host functions must not call CUDA APIs.
-            with contextlib.suppress(BaseException):
-                future.result()
+            for completion in completions:
+                with contextlib.suppress(BaseException):
+                    completion.result()
 
         self._host_fn = _HostFn(_wait)
-        with torch.accelerator.device_index(device.index):
-            CudaRTLibrary().cudaLaunchHostFunc(stream.cuda_stream, self._host_fn)
-            self.event.record(stream)
+        runtime.cudaLaunchHostFunc(stream.cuda_stream, self._host_fn)
+        self.event.record(stream)
 
 
 class StreamCompletion:

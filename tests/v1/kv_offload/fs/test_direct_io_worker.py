@@ -445,6 +445,24 @@ def test_make_compute_wait_returns_before_store_future_done(
         worker.shutdown()
 
 
+def test_make_compute_wait_skips_finished_store(worker, kv_caches):
+    """A finished store does not stall the compute stream."""
+    block = kv_caches.tensors[0].tensor[1]
+    block.fill_(0x11)
+    torch.accelerator.synchronize()
+    _store_block(worker, block)
+    worker.wait({1})
+    worker.make_compute_wait({1})
+    done = torch.Event()
+    done.record()
+    deadline = time.monotonic() + 1.0
+    while not done.query():
+        if time.monotonic() > deadline:
+            pytest.fail("compute stream waited on an already finished store")
+    finished = worker.get_finished()
+    assert [(result.job_id, result.success) for result in finished] == [(1, True)]
+
+
 def test_reused_block_is_not_rewritten_before_store_finishes(
     fake, monkeypatch, mapper, kv_caches, tmp_path
 ):
