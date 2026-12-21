@@ -308,7 +308,14 @@ def _unswizzle_sf(
     ).to(flat.device)
 
 
-def _build_quant_kernel(scheme: str, moe_config: FusedMoEConfig, w13_bf16, w2_bf16):
+def _build_quant_kernel(
+    scheme: str,
+    moe_config: FusedMoEConfig,
+    w13_bf16,
+    w2_bf16,
+    *,
+    dirty_pad: bool = False,
+):
     """Quantize `(w13_bf16, w2_bf16)` in checkpoint `[gate; up]` order and build
     the real oracle-selected `FusedMoEKernel` for `scheme`."""
     from flashinfer.fused_moe import (
@@ -380,6 +387,14 @@ def _build_quant_kernel(scheme: str, moe_config: FusedMoEConfig, w13_bf16, w2_bf
             return t
         half = t.shape[1] // 2
         return torch.stack([t[:, :half], t[:, half:]], dim=2).flatten(1, 2).contiguous()
+
+    def _maybe_dirty_pad(w13_c: torch.Tensor, w2_c: torch.Tensor) -> None:
+        valid = moe_config.intermediate_size_per_partition_unpadded
+        if not dirty_pad or valid is None or valid >= inter:
+            return
+        w13_c.view(torch.uint8)[:, 2 * valid :] = 0x22
+        w2_cut = valid // 2 if w2_c.shape[2] * 2 == inter else valid
+        w2_c.view(torch.uint8)[:, :, w2_cut:] = 0x22
 
     class _LayerStub(torch.nn.Module):
         def __init__(self):
@@ -478,6 +493,7 @@ def _build_quant_kernel(scheme: str, moe_config: FusedMoEConfig, w13_bf16, w2_bf
                 s1 = torch.cat([s1[:, half:], s1[:, :half]], dim=1).contiguous()
                 s1 = _maybe_oai_interleave(s1)
             s2 = ref_view["w2_sf"].clone()
+        _maybe_dirty_pad(w13_ckpt, w2_ckpt)
         w13_k, w2_k, s1_k, s2_k = convert_to_fp8_moe_kernel_format(
             experts_cls, layer, w13_ckpt, w2_ckpt, s1, s2, None, None
         )
@@ -529,6 +545,7 @@ def _build_quant_kernel(scheme: str, moe_config: FusedMoEConfig, w13_bf16, w2_bf
         g2 = ref_view["gemm2_alpha"].clone()
         a13_s = torch.full((1,), 1e-3, dtype=torch.float32, device="cuda")
         a2_s = torch.full((1,), 1e-3, dtype=torch.float32, device="cuda")
+        _maybe_dirty_pad(w13_ckpt, w2_ckpt)
         (
             w13_k,
             s1_k,
@@ -599,6 +616,7 @@ def _build_quant_kernel(scheme: str, moe_config: FusedMoEConfig, w13_bf16, w2_bf
     if gated:
         s1 = _maybe_oai_interleave(_deinterleave_bi_fc1(s1))
     s2 = _unswizzle_sf(ref_view["gemm2_weights_scale"], h, inter, 32)
+    _maybe_dirty_pad(w13_ckpt, w2_ckpt)
     w13_k, w2_k, s1_k, s2_k, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend, experts_cls, layer, w13_ckpt, w2_ckpt, s1, s2, None, None, act_key
     )
@@ -846,7 +864,9 @@ def test_flashinfer_batch_invariant_swigluoai_and_uint8_mxfp8_scales():
         w2_clean = w2.clone()
         w13_clean[:, 2 * valid :] = 0
         w2_clean[:, :, valid:] = 0
-        kern_pad, lyr_pad = _build_quant_kernel(scheme, pad_cfg, w13_clean, w2_clean)
+        kern_pad, lyr_pad = _build_quant_kernel(
+            scheme, pad_cfg, w13_clean, w2_clean, dirty_pad=True
+        )
         torch.testing.assert_close(
             _run_kernel(kern_pad, lyr_pad, a, topk_weights, topk_ids).float(),
             pad_ref,
