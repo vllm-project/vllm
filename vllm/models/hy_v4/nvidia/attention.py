@@ -268,8 +268,7 @@ class HYV4MLAAttention(nn.Module):
     gate (`gated_mla`) and a per-head learnable attention sink.
 
     The sink is applied by binding the sink-capable backend from
-    `.flashmla_sparse`; if no backend on this platform can consume sinks, the
-    weight is still loaded but the bias is disabled with a warning.
+    `.flashmla_sparse`; if no backend can apply sinks, building the layer fails.
     """
 
     def __init__(
@@ -556,15 +555,13 @@ class HYV4MLAAttention(nn.Module):
         2. Otherwise fall back to the sink-capable `FLASHMLA_SPARSE` subclass
            in `.flashmla_sparse`, whose kernels accept `attn_sink`, provided
            it validates against the current runtime configuration.
-        3. Otherwise give up on the bias rather than failing the load.
+        3. Otherwise raise.
 
         Args:
             kv_cache_dtype: The layer's KV cache dtype string.
 
         Returns:
-            The backend class to bind, or None when no sink-capable backend is
-            available; the caller then loads the sink weight but disables the
-            bias.
+            The backend class to bind, or None when no backend can be selected.
 
         """
         head_size = self.kv_lora_rank + self.qk_rope_head_dim
@@ -629,15 +626,10 @@ class HYV4MLAAttention(nn.Module):
             attn_type=AttentionType.DECODER,
         )
         if invalid_reasons:
-            logger.warning_once(
-                "HYV4 learnable sink is unavailable: the selected backend %s "
-                "cannot apply sinks and the sink-capable FLASHMLA_SPARSE path "
-                "is invalid here (%s). The sink parameter is loaded but the "
-                "sink bias is disabled.",
-                selected_cls.get_name(),
-                ", ".join(invalid_reasons),
+            raise ValueError(
+                "HYV4's learnable sink needs FLASHMLA_SPARSE, which can't run with "
+                f"{dtype=}, {kv_cache_dtype=} here: {', '.join(invalid_reasons)}."
             )
-            return None
 
         logger.info_once(
             "HYV4 learnable sink enabled: using the sink-capable "

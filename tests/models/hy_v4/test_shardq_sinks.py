@@ -23,12 +23,17 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
 )
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+from vllm.models.hy_v4.nvidia import attention
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
 from vllm.models.hy_v4.nvidia.flashmla_sparse import HYV4FlashMLASparseImpl
 from vllm.platforms import current_platform
+from vllm.platforms.interface import DeviceCapability
 from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 from vllm.utils.network_utils import get_open_port
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
+    FlashInferMLASparseTRTLLMBackend,
+)
 from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
 _SINK_CASES = [(1, 64, False), (2, 32, True), (8, 64, False)]
@@ -259,3 +264,23 @@ def test_local_and_shardq_sinks_follow_checkpoint_reload(
         args=(world, num_heads, offload, get_open_port(), str(tmp_path)),
         nprocs=world,
     )
+
+
+def test_sinks_need_a_backend_that_applies_them(monkeypatch):
+    monkeypatch.setattr(
+        attention, "get_attn_backend", lambda **kwargs: FlashInferMLASparseTRTLLMBackend
+    )
+    monkeypatch.setattr(
+        attention.current_platform,
+        "get_device_capability",
+        lambda: DeviceCapability(10, 0),
+    )
+    layer = SimpleNamespace(
+        kv_lora_rank=512, qk_rope_head_dim=64, is_sparse=True, num_local_heads=64
+    )
+    with (
+        set_current_vllm_config(VllmConfig()),
+        set_default_torch_dtype(torch.bfloat16),
+        pytest.raises(ValueError, match="kv_cache_dtype not supported"),
+    ):
+        HYV4MLAAttention._resolve_sink_backend(layer, "fp8_e4m3")
