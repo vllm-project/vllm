@@ -4,7 +4,6 @@
 
 import math
 from itertools import accumulate
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -20,6 +19,7 @@ from tests.models.qwen4_exp.test_ple import (
     _short_conv_dilated_dispatch_pytorch,
 )
 from vllm import _cpu_ops as cpu_ops
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointMetadata,
 )
@@ -52,6 +52,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 if current_platform.is_cpu() and torch.cpu._is_amx_tile_supported():
     torch.cpu._init_amx()
@@ -1710,47 +1711,41 @@ def test_qsa_sparse_decode_vec_cpu_excludes_dropped_group() -> None:
 
 
 @requires_vec_qsa
-@pytest.mark.parametrize("prefill_backend", ["native", "zentorch"])
 @pytest.mark.parametrize("query_chunk", [512, 2], ids=["one_chunk", "split_chunks"])
 @pytest.mark.parametrize("decode_rows", [1, 3], ids=["decode", "spec_decode"])
 def test_qsa_sparse_vec_mixed_batch_rows(
     monkeypatch: pytest.MonkeyPatch,
-    prefill_backend: str,
+    default_vllm_config: VllmConfig,
     query_chunk: int,
     decode_rows: int,
 ) -> None:
     """Decode rows first (several per request under speculative decoding), then
     prefill chunks (one crossing a group boundary, one attending only late
-    groups), then padding rows."""
+    groups), then padding rows. Prefill runs on zentorch SDPA when that op is
+    available, otherwise on torch SDPA."""
     from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
     from vllm.models.qwen4_exp.cpu import qsa_prefill
 
-    if prefill_backend == "zentorch" and not has_zentorch_op(["zentorch_sdpa_attn"]):
-        pytest.skip("zentorch SDPA is not available")
     monkeypatch.setattr(qsa_prefill, "_MAX_QUERY_CHUNK", query_chunk)
     torch.manual_seed(11)
     num_heads, num_kv_heads, head_dim, block_size = 16, 2, 256, 1152
     compress_ratio, block_topk = 4, 512
     seq_lens = [4097, 2052, 2308, 8195]
-    query_lens = [decode_rows, decode_rows, 5, 3]
+    query_lens = [decode_rows, decode_rows, 5, 7]
     impl = Qwen4ExpQSACPUAttentionImpl(num_heads, head_dim, num_kv_heads, "bfloat16")
-    impl.use_zentorch_sdpa = prefill_backend == "zentorch"
+    assert impl.use_zentorch_sdpa == has_zentorch_op(["zentorch_sdpa_attn"])
     kv_cache, block_table, keys, values = _fill_vec_cache(
         impl, seq_lens, num_kv_heads, head_dim, block_size
     )
     query_start_loc = torch.tensor([0, *accumulate(query_lens)], dtype=torch.int32)
     mapped = int(query_start_loc[-1])
     num_actual_tokens, capacity = mapped + 2, mapped + 3
-    token_to_req = torch.zeros(capacity, dtype=torch.int32)
-    positions = torch.full((capacity,), -1, dtype=torch.int64)
     block_indices = torch.full((capacity, block_topk), -1, dtype=torch.int32)
     rows = []
     for req, (length, q_len) in enumerate(zip(seq_lens, query_lens)):
         for i in range(q_len):
             row = int(query_start_loc[req]) + i
             pos = length - q_len + i
-            token_to_req[row] = req
-            positions[row] = pos
             block_indices[row] = _select_blocks(
                 pos, length, block_topk, compress_ratio, latest=(req == 3)
             )
@@ -1782,14 +1777,45 @@ def test_qsa_sparse_vec_mixed_batch_rows(
         max_seq_len=max(seq_lens),
         seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
     )
-    compressed = SimpleNamespace(
-        num_decode_tokens=2 * decode_rows,
-        num_decodes=2,
-        decode_query_len=decode_rows,
-        query_start_loc=query_start_loc,
-        token_to_req=token_to_req,
-        logical_positions=positions,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+    if decode_rows > 1:
+        default_vllm_config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=decode_rows - 1
+        )
+    builder = qsa_indexer.QSAIndexerMetadataBuilder(
+        MLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            tokens_per_state=compress_ratio,
+        ),
+        ["indexer"],
+        default_vllm_config,
+        torch.device("cpu"),
+    )
+    compressed = builder.build(
+        0,
+        CommonAttentionMetadata(
+            query_start_loc=query_start_loc,
+            query_start_loc_cpu=query_start_loc,
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+            num_reqs=len(seq_lens),
+            num_actual_tokens=num_actual_tokens,
+            max_query_len=max(query_lens),
+            max_seq_len=max(seq_lens),
+            block_table_tensor=block_table,
+            slot_mapping=torch.where(
+                torch.arange(num_actual_tokens) < mapped, 0, -1
+            ).to(torch.int64),
+        ),
+    )
+    assert (compressed.num_decodes, compressed.num_decode_tokens) == (
+        2,
+        2 * decode_rows,
+    )
+    assert compressed.token_to_req[:mapped].tolist() == [req for _, req, _ in rows]
+    assert compressed.logical_positions.tolist() == [pos for *_, pos in rows] + [-1] * (
+        num_actual_tokens - mapped
     )
     impl.forward_sparse_vec(
         _isa_layer("vec"),
