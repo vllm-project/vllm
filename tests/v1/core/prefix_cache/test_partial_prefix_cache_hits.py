@@ -827,6 +827,105 @@ def test_admission_takes_the_largest_phase_peak(max_in_flight_tokens):
     assert pool.blocks[checkpoint_id].block_hash_num_tokens == 4032
 
 
+@pytest.mark.parametrize("defer_block_free", [False, True])
+def test_async_scheduler_admission_follows_cow_release_policy(
+    defer_block_free, monkeypatch
+):
+    """A 992-token prompt resumes at a partial local hit at 96 under a
+    1024-token budget, with 13 usable blocks. Without deferred block frees the
+    scheduler releases the CoW source right after the first chunk's step is
+    scheduled, so no later chunk overlaps it: admission estimates 12 blocks and
+    the prefill runs in chunks ending at 128 and 992. With deferred frees the
+    source stays retained behind the step's fence while the in-flight window
+    reaches the end of the prefill, so admission estimates 14 and waits."""
+    from tests.v1.core.utils import create_scheduler
+    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    block_size, hash_block_size, budget = 128, 32, 1024
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=budget,
+        max_model_len=budget,
+        num_blocks=14,
+        block_size=block_size,
+        hash_block_size=hash_block_size,
+        mamba_layer_config=MambaManager.layer_config(
+            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=64,
+        ),
+        prefix_cache_retention_interval=0,
+    )
+    assert isinstance(scheduler, AsyncScheduler)
+    assert scheduler.vllm_config.max_concurrent_batches == 2
+    assert scheduler.connector is None
+    assert scheduler.scheduler_reserve_full_isl
+    assert not scheduler.defer_block_free
+    manager = scheduler.kv_cache_manager
+    if defer_block_free:
+        scheduler.defer_block_free = manager.defer_block_free = True
+
+    def step():
+        output = scheduler.schedule()
+        req_ids = list(output.num_scheduled_tokens)
+        reqs = [scheduler.requests[req_id] for req_id in req_ids]
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                # Only a step that completes the prefill samples a token.
+                sampled_token_ids=[
+                    [0] if req.num_computed_tokens >= req.num_prompt_tokens else []
+                    for req in reqs
+                ],
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        return output
+
+    primer = make_request("primer", list(range(100)), hash_block_size, sha256)
+    scheduler.add_request(primer)
+    while primer.num_computed_tokens < 100:
+        step()
+    scheduler.finish_requests(primer.request_id, RequestStatus.FINISHED_STOPPED)
+    assert manager.block_pool.get_num_free_blocks() == 13
+
+    estimates: list[int] = []
+    phase_admission_blocks = manager._phase_admission_blocks
+
+    def record(*args):
+        estimates.append(phase_admission_blocks(*args))
+        return estimates[-1]
+
+    monkeypatch.setattr(manager, "_phase_admission_blocks", record)
+    prompt_len = 992
+    request = make_request(
+        "follower",
+        list(range(100)) + [7] * (prompt_len - 100),
+        hash_block_size,
+        sha256,
+    )
+    scheduler.add_request(request)
+    output = step()
+    assert estimates == [14 if defer_block_free else 12]
+    if defer_block_free:
+        assert not output.scheduled_new_reqs
+        assert request.status == RequestStatus.WAITING
+        return
+    (new_req,) = output.scheduled_new_reqs
+    assert new_req.num_computed_tokens == 96
+    ends = [request.num_computed_tokens]
+    while request.num_computed_tokens < prompt_len:
+        assert step().num_scheduled_tokens
+        ends.append(request.num_computed_tokens)
+    assert ends == [128, prompt_len]
+
+
 def _resume_mid_block(retention_interval, prompt_len, num_blocks=64):
     """A 100-token prompt caches state@96, mid Mamba block 1 (block 64); a
     request extending it to `prompt_len` hits there."""
@@ -891,14 +990,15 @@ def test_mid_block_resume_exports_checkpoint_into_detached_block(retention_inter
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])
-@pytest.mark.parametrize("num_blocks", [14, 16])
+@pytest.mark.parametrize("num_blocks", [14, 15, 16])
 def test_mid_block_resume_admission_covers_cow_and_export(
     retention_interval, num_blocks
 ):
     """The resume at 96 ending at 150 runs the CoW of its hit and the export
     @144 in one step, so admission must reserve both: 14 blocks (the adopted
     hits included) are taken in that step, and a pool with 13 free blocks
-    must not admit it."""
+    must not admit it. The step completes the prefill, so admission takes its
+    exact estimate: a pool with exactly 14 free blocks admits it."""
     manager, request, computed_blocks = _resume_mid_block(
         retention_interval, 150, num_blocks=num_blocks
     )

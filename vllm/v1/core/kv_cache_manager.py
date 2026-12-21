@@ -170,6 +170,7 @@ class KVCacheManager:
         hash_block_size: int,
         max_in_flight_tokens: int | None = None,
         max_num_batched_tokens: int | None = None,
+        defer_block_free: bool = True,
         enable_caching: bool = True,
         num_hash_lookahead_tokens: int = 0,
         collect_stats: bool = False,
@@ -185,10 +186,14 @@ class KVCacheManager:
         # always supplies the real value at runtime.
         if max_in_flight_tokens is None:
             max_in_flight_tokens = max_model_len
-        # Tokens later steps can schedule before the first one's output is
-        # processed: a partial-hit CoW source stays retained until then. Without
-        # the per-step budget, assume every in-flight token can come after it.
-        self.cow_release_lag_tokens = max_in_flight_tokens - (
+        # Whether the scheduler defers block frees: a partial-hit CoW source is
+        # then retained until its copy's step output is processed, otherwise
+        # released right after that step is scheduled.
+        self.defer_block_free = defer_block_free
+        # Tokens later steps can schedule before a deferred CoW source is
+        # released. Without the per-step budget, assume every in-flight token
+        # can come after it.
+        self.deferred_cow_release_lag_tokens = max_in_flight_tokens - (
             max_num_batched_tokens or 0
         )
 
@@ -346,13 +351,14 @@ class KVCacheManager:
         every phase fits in. The phases are the first scheduled chunk (exact
         per-step estimate, adopting the hit and its CoW), the chunks scheduled
         while that step may still be in flight (the CoW source still held), and
-        the rest of the prefill (CoW source released)."""
+        the rest of the prefill (CoW source released). If the first chunk
+        completes the prefill, its exact estimate is the admission estimate."""
         if num_new_computed_tokens == 0:
             return full_sequence_blocks
         num_cow_sources = self.coordinator.get_num_released_cow_source_blocks(
             new_computed_blocks, num_local_computed_tokens
         )
-        if num_cow_sources == 0 or first_chunk_end >= full_num_tokens:
+        if num_cow_sources == 0:
             return full_sequence_blocks
 
         def estimate(num_tokens: int, **kwargs) -> int:
@@ -368,14 +374,20 @@ class KVCacheManager:
                 **kwargs,
             )
 
-        phases = [
-            estimate(
-                min(first_chunk_end + num_lookahead_tokens, self.max_model_len),
-                num_tokens_main_model=first_chunk_end,
-                reachable_boundaries=reachable_boundaries,
-            )
-        ]
-        live_end = min(first_chunk_end + self.cow_release_lag_tokens, full_num_tokens)
+        first_chunk_blocks = estimate(
+            min(first_chunk_end + num_lookahead_tokens, self.max_model_len),
+            num_tokens_main_model=first_chunk_end,
+            reachable_boundaries=reachable_boundaries,
+        )
+        if first_chunk_end >= full_num_tokens:
+            # The first chunk completes the prefill: no later chunk's
+            # reservation applies.
+            return first_chunk_blocks
+        phases = [first_chunk_blocks]
+        cow_release_lag_tokens = (
+            self.deferred_cow_release_lag_tokens if self.defer_block_free else 0
+        )
+        live_end = min(first_chunk_end + cow_release_lag_tokens, full_num_tokens)
         if live_end > first_chunk_end:
             phases.append(
                 estimate(
