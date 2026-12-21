@@ -11,17 +11,31 @@ reached five figures of kernel code with no numerics test.
 
 A package is enforced when it is a directory named `specialized_decode` or
 `mono` under `vllm/models/`, with an `__init__.py`, an `/amd/` path segment,
-and no enclosing package of its own.
+and no enclosing package of its own at the same enforcement.
 
 A package is covered when some test module under `tests/` declares it:
+
+    from tests.models.common.specialized_decode.numerics import DecodeNumerics
+
 
     class TestDeepseekV41MonoNumerics(DecodeNumerics):
         package = "vllm/models/deepseek_v41/amd/mono"
 
 The declaration is read statically, so nothing here imports torch or the
-contract. It must be a string literal in the subclass body; an inherited
-`package` does not count, because the class that runs is the one that must say
-what it covers. `package = None` opts a shared base class out.
+contract. That static reading is the whole value of the gate - it runs on a
+CPU agent in milliseconds - but it also means every way of faking a
+declaration has to be rejected by reading alone, because there is no runtime
+to catch it later. So the base class must resolve to the real contract
+through an import rather than merely share its name, the declaration must be
+a string literal in the subclass body, the class must be one pytest will
+actually collect and run, and an inherited `package` does not count: the class
+that runs is the one that must say what it covers. `package = None` opts a
+shared base class out, including one this module defines for itself.
+
+What static reading still cannot see, and what the contract would have to
+check at runtime: whether the declared string names the package the test
+actually exercises, and whether a `skipif` the gate cannot evaluate leaves the
+adapter never running on the hardware it claims to cover.
 
 Packages that predate the contract are listed in
 `tools/pre_commit/decode_numerics_allowlist.txt` so the gate starts green, and
@@ -51,6 +65,7 @@ CONTRACT_PREFIX = "tests/models/common/"
 
 PACKAGE_DIR_NAMES = ("specialized_decode", "mono")
 BASE_CLASS = "DecodeNumerics"
+CONTRACT_MODULE = "tests.models.common.specialized_decode.numerics"
 DECLARATION_ATTR = "package"
 
 # AMD only while the NVIDIA arm has no owner (see #68016). Widening the gate is
@@ -58,6 +73,24 @@ DECLARATION_ATTR = "package"
 VENDOR_SEGMENT = "amd"
 
 _INIT_SUFFIX = "/__init__.py"
+
+# Statements that hold module-level code, so a class under one is still a
+# class pytest collects. `ast.TryStar` (`except*`) is 3.11+, and pre-commit
+# builds this hook's venv from whatever `python` it finds rather than from
+# vLLM's own interpreter, so it is looked up rather than named.
+_NESTING_STATEMENTS: tuple[type[ast.AST], ...] = tuple(
+    node
+    for node in (
+        ast.If,
+        ast.Try,
+        getattr(ast, "TryStar", None),
+        ast.With,
+        ast.AsyncWith,
+        ast.ExceptHandler,
+        ast.match_case,
+    )
+    if node is not None
+)
 
 
 def _tracked(prefix: str) -> list[str]:
@@ -81,15 +114,26 @@ def _tracked(prefix: str) -> list[str]:
     return sorted(path for path in paths if path.endswith(".py"))
 
 
+def _is_enforced(package: str) -> bool:
+    """True if this gate requires an adapter for `package`."""
+    return f"/{VENDOR_SEGMENT}/" in package
+
+
 def discover_packages() -> list[str]:
     """Every specialized-decode package under `vllm/models/`, sorted.
 
     A candidate is a directory named in `PACKAGE_DIR_NAMES` holding an
-    `__init__.py`, and is a package unless another candidate encloses it, which
-    folds an implementation `mono/` into the `specialized_decode/` that owns it
-    while keeping two that merely sit side by side. Presence of `__init__.py`
-    decides, never its contents: at least one is empty, and reading contents
-    would make emptying a file a way to disappear a package.
+    `__init__.py`. Presence of `__init__.py` decides, never its contents: at
+    least one is empty, and reading contents would make emptying a file a way
+    to disappear a package.
+
+    A candidate is a package unless another candidate encloses it *at the same
+    enforcement*, which folds an implementation `mono/` into the
+    `specialized_decode/` that owns it while keeping two that merely sit side
+    by side. The enforcement clause matters: folding across it would let a
+    `foo/mono/amd/specialized_decode/` disappear into a `foo/mono/` the gate
+    does not enforce, and the AMD kernel would be neither covered, allowlisted,
+    nor reported.
     """
     candidates = set()
     for path in _tracked(MODELS_PREFIX):
@@ -101,13 +145,17 @@ def discover_packages() -> list[str]:
     return sorted(
         package
         for package in candidates
-        if not any(package.startswith(f"{other}/") for other in candidates)
+        if not any(
+            package.startswith(f"{other}/")
+            and _is_enforced(other) == _is_enforced(package)
+            for other in candidates
+        )
     )
 
 
 def enforced_packages(packages: list[str]) -> list[str]:
     """The subset of `packages` this gate requires an adapter for."""
-    return [package for package in packages if f"/{VENDOR_SEGMENT}/" in package]
+    return [package for package in packages if _is_enforced(package)]
 
 
 def is_test_module(repo_path: str) -> bool:
@@ -125,25 +173,81 @@ def is_test_module(repo_path: str) -> bool:
 
 
 def _module_level_classes(node: ast.AST) -> list[ast.ClassDef]:
-    """Classes pytest would collect from a module.
+    """Classes pytest would collect from a module, in source order.
 
     Not one in a function or another class: pytest collects neither, so
-    counting one would invent coverage that never runs.
+    counting one would invent coverage that never runs. One under an `if`,
+    `try` or `match` is collected, so it counts.
     """
     found: list[ast.ClassDef] = []
-    for field in ("body", "orelse", "finalbody", "handlers"):
+    for field in ("body", "orelse", "finalbody", "handlers", "cases"):
         for child in getattr(node, field, None) or []:
             if isinstance(child, ast.ClassDef):
                 found.append(child)
-            elif isinstance(
-                child, (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.ExceptHandler)
-            ):
+            elif isinstance(child, (*_NESTING_STATEMENTS, ast.Match)):
                 found.extend(_module_level_classes(child))
     return found
 
 
-def _subclasses_contract(node: ast.ClassDef) -> bool:
-    """True if `node` lists `DecodeNumerics` as a base, plain or dotted."""
+def _dotted_name(node: ast.expr) -> str | None:
+    """`a.b.c` as a string, for a node built only of names and attributes."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _contract_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """How this module refers to the contract, as `(class_names, modules)`.
+
+    `class_names` are names bound to `DecodeNumerics` itself, `modules` are
+    names bound to the module that defines it. A module that does neither
+    cannot be declaring an adapter, however its base class is spelled.
+    """
+    class_names: set[str] = set()
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            for alias in node.names:
+                if module == CONTRACT_MODULE and alias.name == BASE_CLASS:
+                    class_names.add(alias.asname or alias.name)
+                elif f"{module}.{alias.name}" == CONTRACT_MODULE:
+                    modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == CONTRACT_MODULE and alias.asname:
+                    modules.add(alias.asname)
+    return class_names, modules
+
+
+def _names_contract(
+    node: ast.ClassDef, class_names: set[str], modules: set[str]
+) -> bool:
+    """True if `node` lists the real contract as a base."""
+    for base in node.bases:
+        if isinstance(base, ast.Name) and base.id in class_names:
+            return True
+        if isinstance(base, ast.Attribute) and base.attr == BASE_CLASS:
+            if isinstance(base.value, ast.Name) and base.value.id in modules:
+                return True
+            if _dotted_name(base.value) == CONTRACT_MODULE:
+                return True
+    return False
+
+
+def _mentions_contract(node: ast.ClassDef) -> bool:
+    """True if `node` lists *something* called `DecodeNumerics` as a base.
+
+    Deliberately looser than `_names_contract`: a class that subclasses a
+    same-named local stub is reported rather than skipped, because skipping it
+    would leave the author reading "has no DecodeNumerics subclass" about a
+    file that plainly has one.
+    """
     for base in node.bases:
         if isinstance(base, ast.Name) and base.id == BASE_CLASS:
             return True
@@ -152,24 +256,95 @@ def _subclasses_contract(node: ast.ClassDef) -> bool:
     return False
 
 
-def _declared_value(node: ast.ClassDef) -> ast.expr | None:
-    """The right-hand side of `package = ...` in this class body, if any.
+def _contract_subclasses(
+    classes: list[ast.ClassDef], class_names: set[str], modules: set[str]
+) -> set[str]:
+    """Names of module-level classes that reach the contract, transitively.
 
-    Not an inherited one: the subclass pytest collects is the one that has to
-    say what it covers.
+    A shared base defined in this module is itself a contract subclass, so the
+    classes deriving from it are too. Resolving that is what makes the
+    `package = None` opt-out the error messages recommend actually usable.
     """
+    reaching = set(class_names)
+    changed = True
+    while changed:
+        changed = False
+        for node in classes:
+            if node.name in reaching:
+                continue
+            if _names_contract(node, reaching, modules):
+                reaching.add(node.name)
+                changed = True
+    return reaching - class_names
+
+
+def _declared_value(node: ast.ClassDef) -> ast.expr | None:
+    """The right-hand side of the *last* `package = ...` in this class body.
+
+    Last, not first: Python rebinds, so a body that assigns twice ends up with
+    the second value, and reporting the first would register coverage for a
+    class that opted out one line later.
+    """
+    found: ast.expr | None = None
     for stmt in node.body:
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name) and target.id == DECLARATION_ATTR:
-                    return stmt.value
+                    found = stmt.value
         elif (
             isinstance(stmt, ast.AnnAssign)
             and isinstance(stmt.target, ast.Name)
             and stmt.target.id == DECLARATION_ATTR
+            and stmt.value is not None
         ):
-            return stmt.value
+            found = stmt.value
+    return found
+
+
+def _defines(node: ast.ClassDef, names: tuple[str, ...]) -> str | None:
+    """The first of `names` this class body defines as a method, if any."""
+    for stmt in node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            stmt.name in names
+        ):
+            return stmt.name
     return None
+
+
+def _is_skip_marker(node: ast.expr) -> bool:
+    """True if `node` is `pytest.mark.skip`, called or bare.
+
+    Only the unconditional marker. A `skipif` carries a runtime condition this
+    gate cannot evaluate, so it is left alone and named in the module
+    docstring as a known blind spot.
+    """
+    if isinstance(node, ast.Call):
+        node = node.func
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "skip"
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "mark"
+    )
+
+
+def _module_skip_markers(tree: ast.Module) -> bool:
+    """True if a module-level `pytestmark` skips the whole file."""
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            targets = [t for t in stmt.targets if isinstance(t, ast.Name)]
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            targets = [stmt.target]
+            value = stmt.value
+        else:
+            continue
+        if value is None or not any(t.id == "pytestmark" for t in targets):
+            continue
+        marks = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+        if any(_is_skip_marker(mark) for mark in marks):
+            return True
+    return False
 
 
 def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
@@ -185,10 +360,28 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
     except SyntaxError as exc:
         return [], [f"{path}:{exc.lineno}: cannot parse: {exc.msg}"]
 
-    for node in _module_level_classes(tree):
-        if not _subclasses_contract(node):
+    classes = _module_level_classes(tree)
+    class_names, modules = _contract_bindings(tree)
+    local_bases = _contract_subclasses(classes, class_names, modules)
+    reaching = class_names | local_bases
+    module_skipped = _module_skip_markers(tree)
+
+    defined_twice = {
+        node.name for node in classes if sum(c.name == node.name for c in classes) > 1
+    }
+
+    for node in classes:
+        binds = _names_contract(node, reaching, modules)
+        if not binds and not _mentions_contract(node):
             continue
         where = f"{path}:{node.lineno}"
+        if not binds:
+            errors.append(
+                f"{where}: {node.name} subclasses a {BASE_CLASS} that is not "
+                f"{CONTRACT_MODULE}.{BASE_CLASS} - import the contract, so a "
+                "same-named class cannot register a package it never checks"
+            )
+            continue
         value = _declared_value(node)
         if isinstance(value, ast.Constant) and value.value is None:
             continue
@@ -213,6 +406,28 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
                 "literal, so it can be read without importing the test"
             )
             continue
+        if node.name in defined_twice:
+            errors.append(
+                f"{where}: {node.name} is defined more than once in this "
+                "module, so only the last one exists at import - give each "
+                "adapter its own name"
+            )
+            continue
+        constructor = _defines(node, ("__init__", "__new__"))
+        if constructor is not None:
+            errors.append(
+                f"{where}: {node.name} defines {constructor}, so pytest refuses "
+                "to collect it and warns instead of failing - move the setup "
+                "into the `spec` fixture"
+            )
+            continue
+        if module_skipped or any(_is_skip_marker(d) for d in node.decorator_list):
+            errors.append(
+                f"{where}: {node.name} is marked skip, so it registers "
+                f"{value.value} while running nothing - delete the marker, or "
+                "add the package to the allowlist with a reason"
+            )
+            continue
         packages.append(value.value)
     return packages, errors
 
@@ -225,11 +440,28 @@ def covered_packages(known: set[str]) -> tuple[set[str], list[str]]:
     """
     covered: set[str] = set()
     errors: list[str] = []
+    needle = BASE_CLASS.encode()
     for rel_path in _tracked(TESTS_PREFIX):
         if not is_test_module(rel_path) or rel_path.startswith(CONTRACT_PREFIX):
             continue
-        source = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
-        if BASE_CLASS not in source:
+        try:
+            # Bytes, so the 99% of test modules that never mention the contract
+            # cost a scan rather than a decode, and so a file git tracks but the
+            # working tree does not have (mid-rebase, `git rm --cached`) is
+            # skipped rather than killing the hook. A missing file cannot hold
+            # an adapter, and if it held the only one its package goes
+            # uncovered and is reported.
+            data = (REPO_ROOT / rel_path).read_bytes()
+        except OSError:
+            continue
+        if needle not in data:
+            continue
+        try:
+            source = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(
+                f"{rel_path}: is not valid UTF-8, so it cannot be read: {exc}"
+            )
             continue
         declared, found = declarations_in(source, rel_path)
         errors.extend(found)

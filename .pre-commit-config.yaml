@@ -286,7 +286,7 @@ repos:
     name: Check every specialized decode is held to DecodeNumerics
     language: python
     entry: python tools/pre_commit/check_decode_numerics.py
-    files: ^(vllm/models/.*/__init__\.py|tests/.*\.py|tools/pre_commit/decode_numerics_allowlist\.txt)$
+    files: ^(vllm/models/.*/__init__\.py|tests/.*\.py|tools/pre_commit/(check_decode_numerics\.py|decode_numerics_allowlist\.txt))$
     pass_filenames: false
     verbose: true # the pending count on a passing run is the forcing function
   - id: png-lint

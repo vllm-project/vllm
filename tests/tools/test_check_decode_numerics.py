@@ -71,11 +71,19 @@ def _write(root: Path, rel: str, text: str = "") -> None:
     path.write_text(text, encoding="utf-8")
 
 
+# The import that binds `DecodeNumerics` to the real contract. The check
+# requires it, so every source below that means to declare an adapter opens
+# with it, exactly as a model's test file would.
+IMPORT = "from tests.models.common.specialized_decode.numerics import DecodeNumerics"
+
+
+def _source(body: str, prologue: str = IMPORT) -> str:
+    """A test module: the contract import, then `body`."""
+    return f"{prologue}\n\n\n{textwrap.dedent(body).strip()}\n"
+
+
 def _adapter(package: str, name: str = "TestDecodeNumerics") -> str:
-    return textwrap.dedent(f"""
-        from tests.models.common.specialized_decode.numerics import DecodeNumerics
-
-
+    return _source(f"""
         class {name}(DecodeNumerics):
             package = "{package}"
     """)
@@ -118,6 +126,24 @@ def test_a_nested_mono_folds_into_the_package_that_owns_it(fake_repo):
     _write(fake_repo, "vllm/models/qwen4_exp/amd/specialized_decode/mono/__init__.py")
 
     assert discover_packages() == ["vllm/models/qwen4_exp/amd/specialized_decode"]
+
+
+def test_a_nested_package_the_gate_enforces_does_not_fold_away(fake_repo):
+    # Folding across the enforcement boundary would hide an AMD package inside
+    # a parent the gate never looks at, so it would be neither covered,
+    # allowlisted, nor reported - the one outcome the check cannot allow.
+    _write(fake_repo, "vllm/models/ergo/mono/__init__.py")
+    _write(fake_repo, "vllm/models/ergo/mono/amd/specialized_decode/__init__.py")
+
+    packages = discover_packages()
+
+    assert packages == [
+        "vllm/models/ergo/mono",
+        "vllm/models/ergo/mono/amd/specialized_decode",
+    ]
+    assert enforced_packages(packages) == [
+        "vllm/models/ergo/mono/amd/specialized_decode"
+    ]
 
 
 def test_two_sibling_packages_stay_two_packages(fake_repo):
@@ -191,19 +217,45 @@ def test_a_subclass_declares_the_package_it_covers():
 
 
 def test_a_dotted_base_is_recognized():
-    source = textwrap.dedent("""
-        from tests.models.common.specialized_decode import numerics
-
-
+    source = _source(
+        """
         class TestErgo(numerics.DecodeNumerics):
             package = "vllm/models/ergo/amd/mono"
-    """)
+        """,
+        prologue="from tests.models.common.specialized_decode import numerics",
+    )
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_a_fully_dotted_base_is_recognized():
+    source = _source(
+        """
+        class TestErgo(
+            tests.models.common.specialized_decode.numerics.DecodeNumerics
+        ):
+            package = "vllm/models/ergo/amd/mono"
+        """,
+        prologue="import tests.models.common.specialized_decode.numerics",
+    )
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_an_aliased_import_is_recognized():
+    source = _source(
+        """
+        class TestErgo(N.DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+        """,
+        prologue=("from tests.models.common.specialized_decode import numerics as N"),
+    )
 
     assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
 
 
 def test_an_annotated_declaration_is_recognized():
-    source = textwrap.dedent("""
+    source = _source("""
         class TestErgo(DecodeNumerics):
             package: str = "vllm/models/ergo/amd/mono"
     """)
@@ -217,8 +269,56 @@ def test_a_class_that_is_not_the_contract_is_ignored():
     assert declarations_in(source, "t.py") == ([], [])
 
 
-def test_a_none_declaration_opts_a_shared_base_out():
+# --------------------------------------------------------------------------- #
+# The base class has to *be* the contract, not merely share its name
+# --------------------------------------------------------------------------- #
+
+
+def test_a_locally_defined_base_of_the_same_name_is_an_error():
+    # The cheapest possible bypass: without the import check this registers a
+    # package, prints "1 of 1 enforced" and runs nothing at all.
     source = textwrap.dedent("""
+        class DecodeNumerics:
+            pass
+
+
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not tests.models.common.specialized_decode.numerics" in errors[0]
+
+
+def test_a_base_imported_from_somewhere_else_is_an_error():
+    source = _source(
+        """
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+        """,
+        prologue="from vllm.models.ergo.amd.mono.helpers import DecodeNumerics",
+    )
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "import the contract" in errors[0]
+
+
+def test_a_module_with_no_contract_import_registers_nothing():
+    # Not a silent skip: the author gets told which import is missing.
+    source = "class TestErgo(DecodeNumerics):\n    package = 'vllm/models/x/amd/mono'\n"
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert len(errors) == 1
+
+
+def test_a_none_declaration_opts_a_shared_base_out():
+    source = _source("""
         class _MonoBase(DecodeNumerics):
             package = None
     """)
@@ -226,15 +326,29 @@ def test_a_none_declaration_opts_a_shared_base_out():
     assert declarations_in(source, "t.py") == ([], [])
 
 
+def test_a_shared_base_lets_its_subclass_register():
+    # The pattern the error messages recommend, which must therefore work:
+    # the base opts out, the collected subclass declares.
+    source = _source("""
+        class _MonoBase(DecodeNumerics):
+            package = None
+
+
+        class TestErgo(_MonoBase):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
 def test_a_subclass_without_a_declaration_is_an_error():
-    source = "class TestErgo(DecodeNumerics):\n    pass\n"
+    source = _source("class TestErgo(DecodeNumerics):\n    pass")
 
     packages, errors = declarations_in(source, "t.py")
 
     assert packages == []
     assert len(errors) == 1
     assert "declares no `package`" in errors[0]
-    assert errors[0].startswith("t.py:1:")
 
 
 @pytest.mark.parametrize(
@@ -247,7 +361,7 @@ def test_a_subclass_without_a_declaration_is_an_error():
     ],
 )
 def test_a_declaration_that_is_not_a_string_literal_is_an_error(value):
-    source = f"class TestErgo(DecodeNumerics):\n    package = {value}\n"
+    source = _source(f"class TestErgo(DecodeNumerics):\n    package = {value}")
 
     packages, errors = declarations_in(source, "t.py")
 
@@ -266,7 +380,9 @@ def test_a_subclass_pytest_would_not_collect_is_an_error():
 
 
 def test_an_inherited_declaration_does_not_count():
-    source = textwrap.dedent("""
+    # The base is uncollectable and the subclass says nothing, so neither one
+    # registers and both are reported.
+    source = _source("""
         class _ErgoBase(DecodeNumerics):
             package = "vllm/models/ergo/amd/mono"
 
@@ -278,11 +394,111 @@ def test_an_inherited_declaration_does_not_count():
     packages, errors = declarations_in(source, "t.py")
 
     assert packages == []
-    assert "pytest will not collect it" in errors[0]
+    assert any("pytest will not collect it" in error for error in errors)
+    assert any("declares no `package`" in error for error in errors)
+
+
+def test_the_last_declaration_wins_when_a_body_assigns_twice():
+    # Python rebinds, so this class ends up opted out. Reading the first
+    # assignment would register a package nothing covers.
+    source = _source("""
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            package = None
+    """)
+
+    assert declarations_in(source, "t.py") == ([], [])
+
+
+def test_the_last_declaration_wins_in_the_other_order_too():
+    source = _source("""
+        class TestErgo(DecodeNumerics):
+            package = None
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_two_classes_of_the_same_name_is_an_error():
+    # Only the second exists at import, so the first package is "covered" by a
+    # class that does not exist.
+    source = _source("""
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+
+
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/muse_spark/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert all("defined more than once" in error for error in errors)
+
+
+@pytest.mark.parametrize("method", ["__init__", "__new__"])
+def test_a_subclass_with_a_constructor_is_an_error(method):
+    # pytest refuses to collect such a class and only warns, so the suite is
+    # green at both ends while nothing runs.
+    source = _source(f"""
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+
+            def {method}(self):
+                pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert f"defines {method}" in errors[0]
+
+
+def test_a_skipped_subclass_is_an_error():
+    source = _source("""
+        @pytest.mark.skip(reason="flaky")
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is marked skip" in errors[0]
+
+
+def test_a_module_level_pytestmark_skip_is_an_error():
+    source = _source("""
+        pytestmark = pytest.mark.skip(reason="nothing works")
+
+
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is marked skip" in errors[0]
+
+
+def test_a_skipif_is_left_alone():
+    # A runtime condition this gate cannot evaluate. Rejecting every `skipif`
+    # would reject every ROCm-gated adapter, so it is a stated blind spot
+    # rather than an error.
+    source = _source("""
+        @pytest.mark.skipif(not on_mi3xx(), reason="MI300/MI350 ROCm only")
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
 
 
 def test_a_class_inside_a_function_is_not_collected():
-    source = textwrap.dedent("""
+    source = _source("""
         def make():
             class TestErgo(DecodeNumerics):
                 package = "vllm/models/ergo/amd/mono"
@@ -294,7 +510,7 @@ def test_a_class_inside_a_function_is_not_collected():
 
 
 def test_a_class_nested_in_another_class_is_not_collected():
-    source = textwrap.dedent("""
+    source = _source("""
         class Outer:
             class TestErgo(DecodeNumerics):
                 package = "vllm/models/ergo/amd/mono"
@@ -304,7 +520,10 @@ def test_a_class_nested_in_another_class_is_not_collected():
 
 
 def test_a_class_under_a_conditional_is_collected():
-    source = textwrap.dedent("""
+    # Counted even though the guard may be false at runtime: the gate cannot
+    # evaluate it, and the same blind spot as `skipif`. Stated in the module
+    # docstring rather than silently assumed.
+    source = _source("""
         try:
             import flydsl
         except ImportError:
@@ -313,6 +532,17 @@ def test_a_class_under_a_conditional_is_collected():
         if flydsl is not None:
             class TestErgo(DecodeNumerics):
                 package = "vllm/models/ergo/amd/mono"
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_a_class_under_a_match_is_collected():
+    source = _source("""
+        match backend:
+            case "aiter":
+                class TestErgo(DecodeNumerics):
+                    package = "vllm/models/ergo/amd/mono"
     """)
 
     assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
@@ -499,6 +729,35 @@ def test_the_contract_directory_cannot_register_a_package(fake_repo, capsys):
     assert "has no DecodeNumerics subclass" in capsys.readouterr().out
 
 
+def test_a_tracked_test_module_missing_from_the_tree_does_not_crash(fake_repo, capsys):
+    # `git ls-files` names the index, contents come from the working tree, so
+    # a mid-rebase or `git rm --cached` leaves a path with no file behind it.
+    _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
+    _write(
+        fake_repo,
+        "tests/models/ergo/amd/test_decode_numerics.py",
+        _adapter("vllm/models/ergo/amd/mono"),
+    )
+    subprocess.run(["git", "-C", str(fake_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(fake_repo), "add", "-A"], check=True)
+    (fake_repo / "tests/models/ergo/amd/test_decode_numerics.py").unlink()
+
+    # Reported as an uncovered package, not as a FileNotFoundError traceback.
+    assert run_check() == 1
+    assert "has no DecodeNumerics subclass" in capsys.readouterr().out
+
+
+def test_a_test_module_that_is_not_utf8_is_reported(fake_repo, capsys):
+    _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
+    _write(fake_repo, "allowlist.txt", "vllm/models/ergo/amd/mono  # no adapter\n")
+    path = fake_repo / "tests/models/ergo/amd/test_decode_numerics.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"# DecodeNumerics \xff\xfe\n")
+
+    assert run_check() == 1
+    assert "is not valid UTF-8" in capsys.readouterr().out
+
+
 def test_a_malformed_allowlist_fails_even_when_coverage_is_complete(fake_repo, capsys):
     _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
     _write(fake_repo, "allowlist.txt", "vllm/models/ergo/amd/mono\n")
@@ -574,13 +833,13 @@ def test_the_real_tree_is_green(capsys):
     assert "pending" in capsys.readouterr().out
 
 
-@pytest.mark.skipif(
-    not (REPO_ROOT / "tests/models/common/specialized_decode/numerics.py").is_file(),
-    reason="the DecodeNumerics contract has not landed yet",
-)
 def test_the_contract_self_test_is_not_counted_as_a_model():
-    # Arms itself when the contract lands: its synthetic subclass lives under
-    # `tests/models/common/`, which may never register a package.
+    # `TestSyntheticDecode` in the contract's own self-test is a real
+    # `DecodeNumerics` subclass that runs against a synthetic decode. It lives
+    # under `tests/models/common/`, which may never register a package, and it
+    # sets `package = None` besides, so neither belt depends on the other.
+    assert (REPO_ROOT / "tests/models/common/specialized_decode/numerics.py").is_file()
+
     covered, errors = checker.covered_packages(set(discover_packages()))
 
     assert errors == []
