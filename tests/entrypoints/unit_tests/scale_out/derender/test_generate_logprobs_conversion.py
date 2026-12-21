@@ -95,11 +95,12 @@ def test_byte_fallback_second_half_uses_preceding_token_as_context():
     assert resolved.content is not None
     # The first half has no preceding context to repair it with, so it stays
     # empty (existing `_correct_decoded_token` behaviour). The second resolves
-    # to the complete character once the first is used as context.
+    # to the complete character once the first is used as context. `bytes` are
+    # each token's own.
     assert resolved.content[0].token == ""
-    assert resolved.content[0].bytes == []
+    assert resolved.content[0].bytes == [0xC3]
     assert resolved.content[1].token == "é"
-    assert resolved.content[1].bytes == list("é".encode())
+    assert resolved.content[1].bytes == [0xA9]
 
 
 def test_content_none_is_not_an_error():

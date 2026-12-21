@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from functools import lru_cache
 from itertools import groupby
+from typing import TYPE_CHECKING
 
 from sentencepiece import sentencepiece_pb2
 from tokenizers.decoders import ByteLevel
@@ -16,10 +17,22 @@ from vllm.tokenizers.fastokens import get_fastokens_decoder_config
 from vllm.tokenizers.hf import get_tokenizer_component_config
 from vllm.tokenizers.protocol import supports_prompt_offsets
 
+if TYPE_CHECKING:
+    from openai_harmony import HarmonyEncoding
+
 
 @lru_cache(maxsize=1)
 def _byte_level_decoder() -> dict[str, int]:
     return {char: byte for byte, char in bytes_to_unicode().items()}
+
+
+def _decode_byte_level_piece(piece: str) -> bytes:
+    try:
+        return bytes(map(_byte_level_decoder().__getitem__, piece))
+    except KeyError:
+        # ByteLevel decodes a token literally if any character is outside
+        # its alphabet (for example an added Unicode token).
+        return piece.encode("utf-8")
 
 
 def decode_token_ids_with_offsets(
@@ -90,18 +103,7 @@ def decode_token_ids_with_offsets(
     if byte_fallback_config is not None:
         return _decode_byte_fallback_with_offsets(tokens, byte_fallback_config)
 
-    byte_decoder = _byte_level_decoder()
-    pieces: list[bytes] = []
-    for token in tokens:
-        try:
-            piece = bytes(byte_decoder[char] for char in token)
-        except KeyError:
-            # ByteLevel decodes a token literally if any character is outside
-            # its alphabet (for example an added Unicode token).
-            piece = token.encode("utf-8")
-        pieces.append(piece)
-
-    return decode_utf8_with_offsets(pieces)
+    return decode_utf8_with_offsets([_decode_byte_level_piece(t) for t in tokens])
 
 
 def decode_utf8_with_offsets(pieces: list[bytes]) -> tuple[str, list[int]]:
@@ -418,6 +420,66 @@ def convert_ids_list_to_tokens(
             token_str = _restore_leading_spaces(raw, token_str, marker)
         tokens.append(token_str)
     return tokens
+
+
+_CACHED_BYTE_LEVEL_KEY = "_vllm_byte_level_cache"
+
+
+def _has_byte_level_decoder(tokenizer: TokenizerLike) -> bool:
+    result = getattr(tokenizer, _CACHED_BYTE_LEVEL_KEY, None)
+    if result is None:
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        decoder = getattr(backend, "decoder", None)
+        # A ByteLevel decoder, alone or in a Sequence, decodes "Ã©" to "é".
+        result = decoder is not None and decoder.decode(["\u00c3\u00a9"]) == "\u00e9"
+        setattr(tokenizer, _CACHED_BYTE_LEVEL_KEY, result)
+    return result
+
+
+def _get_vocab_bytes(tokenizer: TokenizerLike, token_id: int) -> bytes | None:
+    """The raw bytes of a vocabulary entry, or None if the tokenizer hides them."""
+    piece = tokenizer.convert_ids_to_tokens([token_id])[0]
+    if isinstance(piece, bytes):  # Mistral Tekken
+        return piece
+    if not isinstance(piece, str):
+        return None
+    if _has_byte_level_decoder(tokenizer):
+        return _decode_byte_level_piece(piece)
+    if _is_byte_fallback_token(piece):
+        return bytes([int(piece[3:5], 16)])
+
+    # tiktoken: `model` on Kimi's HF tokenizer, `_tokenizer` on KimiAudioTokenizer.
+    for name in ("model", "_tokenizer"):
+        encoding = getattr(tokenizer, name, None)
+        if decode := getattr(encoding, "decode_single_token_bytes", None):
+            try:
+                return decode(token_id)
+            except KeyError:
+                return None
+    return None
+
+
+def get_token_bytes(
+    tokenizer: TokenizerLike,
+    token_id: int,
+    text: str,
+    harmony_encoding: HarmonyEncoding | None = None,
+) -> list[int]:
+    """The raw bytes of one token, for the `bytes` field of a logprob entry.
+
+    `text` is the token's decoded string. For a UTF-8 character split across
+    tokens, it is "" for every token but the last, which holds the character.
+    """
+    if harmony_encoding is not None:
+        raw = harmony_encoding.decode([token_id], errors="surrogateescape")
+        return list(raw.encode("utf-8", errors="surrogateescape"))
+
+    # Non-empty ASCII text is always the token's own bytes, so skip the lookup.
+    if not (text and text.isascii()):
+        vocab_bytes = _get_vocab_bytes(tokenizer, token_id)
+        if vocab_bytes is not None:
+            return list(vocab_bytes)
+    return list(text.encode("utf-8", errors="replace"))
 
 
 # Based on

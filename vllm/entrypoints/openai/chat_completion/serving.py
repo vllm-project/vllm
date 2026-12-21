@@ -69,6 +69,7 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.detokenizer_utils import get_token_bytes
 from vllm.utils.collection_utils import as_list
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.serial_utils import numpy2base64
@@ -1204,16 +1205,14 @@ class OpenAIServingChat(GenerateBaseServing):
     ) -> list[ChatCompletionLogProb]:
         return [
             ChatCompletionLogProb(
-                token=(
-                    token := self._get_decoded_token(
-                        p[1],
-                        p[0],
-                        tokenizer,
-                        return_as_token_id=should_return_as_token_id,
-                    )
+                token=self._get_decoded_token(
+                    p[1],
+                    p[0],
+                    tokenizer,
+                    return_as_token_id=should_return_as_token_id,
                 ),
                 logprob=max(p[1].logprob, -9999.0),
-                bytes=list(token.encode("utf-8", errors="replace")),
+                bytes=self._get_logprob_bytes(p[1], p[0], tokenizer),
             )
             for p in itertools.islice(
                 logprobs.items(), chat_top_logprobs_limit(top_logprobs, return_all)
@@ -1253,12 +1252,17 @@ class OpenAIServingChat(GenerateBaseServing):
                 logprobs_content.append(
                     ChatCompletionLogProbsContent(
                         token=token,
-                        bytes=list(token.encode("utf-8", errors="replace")),
+                        bytes=(
+                            None
+                            if tokenizer is None
+                            else get_token_bytes(
+                                tokenizer, token_id, tokenizer.decode(token_id)
+                            )
+                        ),
                     )
                 )
             else:
                 step_token = step_top_logprobs[token_id]
-                step_decoded = step_token.decoded_token
 
                 logprobs_content.append(
                     ChatCompletionLogProbsContent(
@@ -1269,11 +1273,7 @@ class OpenAIServingChat(GenerateBaseServing):
                             should_return_as_token_id,
                         ),
                         logprob=max(step_token.logprob, -9999.0),
-                        bytes=(
-                            None
-                            if step_decoded is None
-                            else list(step_decoded.encode("utf-8", errors="replace"))
-                        ),
+                        bytes=self._get_logprob_bytes(step_token, token_id, tokenizer),
                         top_logprobs=self._get_top_logprobs(
                             step_top_logprobs,
                             num_output_top_logprobs,

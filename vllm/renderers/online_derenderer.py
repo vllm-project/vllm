@@ -61,6 +61,7 @@ from vllm.tokenizers.detokenizer_utils import (
     convert_prompt_ids_to_tokens,
     detokenize_incrementally,
     get_leading_space_marker,
+    get_token_bytes,
 )
 from vllm.utils.async_utils import make_async
 from vllm.v1.engine.detokenizer import check_stop_strings, uses_fast_detokenizer
@@ -1529,7 +1530,7 @@ def _resolve_logprobs(
     """Convert generate's integer-id logprobs to the OpenAI chat shape.
 
     The generate server has no tokenizer, so `token` and `bytes` are filled
-    here, with the same U+FFFD byte-fallback correction the coupled path
+    here. `token` gets the same U+FFFD byte-fallback correction the coupled path
     applies (`_correct_decoded_token`, which needs the preceding sampled token
     ids as context). `initial_context_token_ids` seeds that context with
     sampled IDs from preceding chunks (streaming), so multi-byte characters
@@ -1563,7 +1564,7 @@ def _resolve_logprobs(
             token_str = _correct_decoded_token(
                 entry.token_id, context_token_ids, tokenizer
             )
-            token_bytes = list(token_str.encode("utf-8"))
+            token_bytes = get_token_bytes(tokenizer, entry.token_id, token_str)
 
         resolved_top = []
         for top, (top_str, top_bytes) in zip(top_entries, top_decoded):
@@ -1571,7 +1572,7 @@ def _resolve_logprobs(
                 top_str = _correct_decoded_token(
                     top.token_id, context_token_ids, tokenizer
                 )
-                top_bytes = list(top_str.encode("utf-8"))
+                top_bytes = get_token_bytes(tokenizer, top.token_id, top_str)
             resolved_top.append(
                 ChatCompletionLogProb(
                     token=top_str,

@@ -93,6 +93,7 @@ from vllm.renderers.online_renderer import (
 )
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tokenizers.detokenizer_utils import get_token_bytes
 from vllm.utils import random_uuid
 from vllm.utils.collection_utils import as_list
 
@@ -948,7 +949,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 LogprobTopLogprob(
                     token=text,
                     logprob=max(_logprob.logprob, -9999.0),
-                    bytes=self._token_bytes(token_id, text),
+                    bytes=self._token_bytes(_logprob, token_id, tokenizer),
                 )
             )
         return out
@@ -978,7 +979,7 @@ class OpenAIServingResponses(GenerateBaseServing):
                 Logprob(
                     token=text,
                     logprob=max(token_logprob.logprob, -9999.0),
-                    bytes=self._token_bytes(token_id, text),
+                    bytes=self._token_bytes(token_logprob, token_id, tokenizer),
                     top_logprobs=(
                         self._topk_logprobs(
                             logprob, top_logprobs=top_logprobs, tokenizer=tokenizer
@@ -990,16 +991,16 @@ class OpenAIServingResponses(GenerateBaseServing):
             )
         return out
 
-    def _token_bytes(self, token_id: int, text: str) -> list[int]:
-        """Bytes of a token for the logprobs `bytes` field.
-
-        For gpt-oss, these are the token's raw bytes, so tokens that split a
-        multi-byte character can be joined back into it.
-        """
-        if self.use_harmony and not self.return_tokens_as_token_ids:
-            raw = get_encoding().decode([token_id], errors="surrogateescape")
-            return list(raw.encode("utf-8", errors="surrogateescape"))
-        return list(text.encode("utf-8", errors="replace"))
+    def _token_bytes(
+        self, logprob: SampleLogprob, token_id: int, tokenizer: TokenizerLike
+    ) -> list[int]:
+        """The token's raw bytes, decoded by the Harmony encoding for gpt-oss."""
+        return get_token_bytes(
+            tokenizer,
+            token_id,
+            self._get_decoded_token(logprob, token_id, tokenizer),
+            harmony_encoding=get_encoding() if self.use_harmony else None,
+        )
 
     def _create_harmony_logprobs(
         self,
