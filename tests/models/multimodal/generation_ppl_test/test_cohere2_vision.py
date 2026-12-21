@@ -11,8 +11,9 @@ from .ppl_utils import vqa_ppl_test
 MODEL = GenerateModelInfo(
     "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration",
     revision="ca5be3c9df07de3d3df3b5b016e11ee5f03e3591",
+    hf_overrides={"text_config": {"max_position_embeddings": 1280}},
     ignore_token_ids=[255033, 255034, 255035],
-    max_model_len=512,
+    max_model_len=1280,
 )
 
 
