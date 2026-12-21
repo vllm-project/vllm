@@ -7,12 +7,16 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.draft_early_exit import (
     DraftEarlyExit,
     _draft_early_exit_kernel,
     rejections_of_drafted,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
+
+DEVICE_TYPE = current_platform.device_type
+HAS_GPU = current_platform.is_cuda_alike() or current_platform.is_xpu()
 
 
 def keep_drafting(
@@ -65,7 +69,7 @@ def decide(
     return bool(keep)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not HAS_GPU, reason="requires a GPU")
 @pytest.mark.parametrize("num_steps", [3, 7])
 @pytest.mark.parametrize("seed", range(4))
 def test_draft_early_exit_kernel_matches_reference(num_steps, seed):
@@ -79,8 +83,10 @@ def test_draft_early_exit_kernel_matches_reference(num_steps, seed):
     is_real = rng.random(num_reqs) < 0.8
     confidences[~is_real] = np.nan
     confidences = confidences.astype(np.float32)
-    conf_gpu = torch.from_numpy(confidences).cuda()
-    idx_mapping = torch.from_numpy(np.where(is_real, np.arange(num_reqs), -1)).cuda()
+    conf_gpu = torch.from_numpy(confidences).to(DEVICE_TYPE)
+    idx_mapping = torch.from_numpy(np.where(is_real, np.arange(num_reqs), -1)).to(
+        DEVICE_TYPE
+    )
     num_real = int(is_real.sum())
 
     def near(gain: float, threshold: float) -> bool:
@@ -96,7 +102,7 @@ def test_draft_early_exit_kernel_matches_reference(num_steps, seed):
                 expected, _ = keep_drafting(
                     confidences, is_real, step, threshold, budget, num_steps
                 )
-                current = torch.tensor(step, device="cuda")
+                current = torch.tensor(step, device=DEVICE_TYPE)
                 assert (
                     decide(
                         conf_gpu,
@@ -123,7 +129,7 @@ def test_draft_early_exit_kernel_matches_reference(num_steps, seed):
                 confidences, is_real, expected, threshold, budget, num_steps
             )[0]:
                 expected += 1
-            current = torch.tensor(1, device="cuda")
+            current = torch.tensor(1, device=DEVICE_TYPE)
             keep = decide(
                 conf_gpu, idx_mapping, num_reqs, current, threshold, budget, False
             )
@@ -134,29 +140,29 @@ def test_draft_early_exit_kernel_matches_reference(num_steps, seed):
             assert int(current) == expected
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(not HAS_GPU, reason="requires a GPU")
 def test_gather_draft_sampled_marks_slots_past_draft_counts():
     """Draft i sits at local position i + 1; past a request's draft count, its
     draft slots become -1 placeholders, which verification rejects."""
     rows_per_req = [4, 4, 2]
     num_logits = sum(rows_per_req)
-    input_ids = torch.arange(100, 100 + num_logits, device="cuda")
-    positions = torch.arange(50, 50 + num_logits, device="cuda")
+    input_ids = torch.arange(100, 100 + num_logits, device=DEVICE_TYPE)
+    positions = torch.arange(50, 50 + num_logits, device=DEVICE_TYPE)
     expanded_idx_mapping = torch.tensor(
-        [r for r, n in enumerate(rows_per_req) for _ in range(n)], device="cuda"
+        [r for r, n in enumerate(rows_per_req) for _ in range(n)], device=DEVICE_TYPE
     )
     expanded_local_pos = torch.tensor(
         [j for n in rows_per_req for j in range(n)],
         dtype=torch.int32,
-        device="cuda",
+        device=DEVICE_TYPE,
     )
-    prefill_len = torch.ones(3, dtype=torch.int32, device="cuda")
-    num_drafts = torch.tensor([3, 1, 0], dtype=torch.int32, device="cuda")
+    prefill_len = torch.ones(3, dtype=torch.int32, device=DEVICE_TYPE)
+    num_drafts = torch.tensor([3, 1, 0], dtype=torch.int32, device=DEVICE_TYPE)
 
     draft_sampled, pos = gather_draft_sampled(
         input_ids,
         positions,
-        torch.arange(num_logits, device="cuda"),
+        torch.arange(num_logits, device=DEVICE_TYPE),
         expanded_idx_mapping,
         expanded_local_pos,
         prefill_len,
@@ -167,7 +173,7 @@ def test_gather_draft_sampled_marks_slots_past_draft_counts():
     unmarked, _ = gather_draft_sampled(
         input_ids,
         positions,
-        torch.arange(num_logits, device="cuda"),
+        torch.arange(num_logits, device=DEVICE_TYPE),
         expanded_idx_mapping,
         expanded_local_pos,
         prefill_len,
