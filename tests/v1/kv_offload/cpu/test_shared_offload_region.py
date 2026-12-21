@@ -1858,7 +1858,7 @@ def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
         num_chunks=4,
         num_workers=1,
         cpu_page_size=1 << 20,
-        num_segments=3,
+        num_segments=4,
     ) as region:
         assert len(region._segments) == 2
         assert all(offset % alignment == 0 for _, offset, _ in region._segments)
