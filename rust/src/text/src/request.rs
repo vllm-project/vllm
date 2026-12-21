@@ -152,6 +152,9 @@ pub struct SamplingParams {
     /// `None` returns routing for the whole prompt.
     pub routed_experts_prompt_start: Option<u32>,
     /// Additional request parameters for custom extensions.
+    // Older Rust `/render` responses used `vllm_xargs`. Generate ignores unknown
+    // fields, so without this alias it would silently drop those arguments.
+    // TODO: Remove the alias once all supported Rust versions emit `extra_args`.
     #[serde(alias = "vllm_xargs")]
     pub extra_args: Option<HashMap<String, Value>>,
     /// Number of newly generated tokens to batch into each streamed output.
