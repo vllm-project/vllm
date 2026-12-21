@@ -241,6 +241,7 @@ def _prompt_logprobs_token_ids_kernel(
     num_computed_tokens_ptr,
     all_token_ids_ptr,
     all_token_ids_stride,
+    all_token_ids_extent,
     BLOCK_SIZE: tl.constexpr,
 ):
     batch_idx = tl.program_id(0)
@@ -251,15 +252,20 @@ def _prompt_logprobs_token_ids_kernel(
     query_len = query_end - query_start
 
     num_computed_tokens = tl.load(num_computed_tokens_ptr + req_state_idx)
+    valid_request = num_computed_tokens >= 0
     for i in range(0, query_len, BLOCK_SIZE):
         block = i + tl.arange(0, BLOCK_SIZE)
         mask = block < query_len
         # NOTE(woosuk): We should shift the pos by one
         # because the logprob is computed for the next token.
         target_pos = num_computed_tokens + 1 + block
+        in_bounds = (
+            valid_request & (target_pos >= 0) & (target_pos < all_token_ids_extent)
+        )
         token_ids = tl.load(
             all_token_ids_ptr + req_state_idx * all_token_ids_stride + target_pos,
-            mask=mask,
+            mask=mask & in_bounds,
+            other=-1,
         )
         tl.store(
             prompt_logprobs_token_ids_ptr + query_start + block, token_ids, mask=mask
@@ -282,6 +288,7 @@ def get_prompt_logprobs_token_ids(
         num_computed_tokens,
         all_token_ids,
         all_token_ids.stride(0),
+        all_token_ids.shape[1],
         BLOCK_SIZE=1024,
     )
     return token_ids
