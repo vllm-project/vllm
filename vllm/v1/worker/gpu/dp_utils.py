@@ -315,11 +315,11 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
-        # all-reduce-overlap: the split is a local decision; a split step runs eager.
+        # With one DP rank, the split is a local decision and runs eager.
         if (
             allow_ubatching
             and parallel_config is not None
-            and parallel_config.dbo_schedule == "all-reduce-overlap"
+            and parallel_config.dbo_schedule in ("all-reduce-overlap", "tp-ep-overlap")
             and check_ubatch_thresholds(
                 parallel_config, num_tokens, uniform_decode=uniform_decode
             )

@@ -124,6 +124,19 @@ class Qwen4ExpModelState(MambaHybridModelState):
         )
         return model_inputs
 
+    def slice_ubatch_inputs(
+        self,
+        model_inputs: dict[str, Any],
+        request_slice: slice,
+        query_start_loc: torch.Tensor,
+    ) -> dict[str, Any]:
+        if not self.uses_ngram_embedding:
+            return {}
+        return {
+            "query_start_loc": query_start_loc,
+            "ngram_context": model_inputs["ngram_context"][request_slice],
+        }
+
     def prepare_dummy_inputs(
         self,
         num_reqs: int,
