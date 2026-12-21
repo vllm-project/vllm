@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-side KV checksums match their definition (per-slice checksums
-weighted by layer and head), computed independently here, whatever the TP or
-PP sharding, replication, memory layout or kernel block size of the KV
-cache."""
+weighted by layer and head), computed independently here, whatever the TP,
+PP or context sharding, replication, memory layout or kernel block size of
+the KV cache."""
 
 import copy
 from collections.abc import Iterable
 from dataclasses import replace
+from itertools import product
 from types import SimpleNamespace
 
 import msgspec
@@ -24,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumScheduled,
     kv_checksum_platform_supported,
 )
+from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     KVChecksumPayload,
     _sum_replicas,
@@ -121,7 +123,14 @@ def _group(
 
 
 def _worker(
-    config, caches, *, tp_rank=0, tp_size=1, uniform_kv_heads=2, draft_layers=()
+    config,
+    caches,
+    *,
+    tp_rank=0,
+    tp_size=1,
+    uniform_kv_heads=2,
+    draft_layers=(),
+    **kwargs,
 ):
     return KVChecksumWorker(
         config,
@@ -131,6 +140,7 @@ def _worker(
         pp_rank=0,
         uniform_kv_heads=uniform_kv_heads,
         draft_layer_names=frozenset(draft_layers),
+        **kwargs,
     )
 
 
@@ -237,41 +247,27 @@ def _recv(worker: KVChecksumWorker, blocks=BLOCKS):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "platform_supported,dcp_size,pcp_size,error",
-    [
-        (False, 1, 1, "need Triton"),
-        (True, 2, 1, "context parallelism"),
-        (True, 1, 2, "context parallelism"),
-        (True, 1, 1, None),
-    ],
-)
-def test_unsupported_setups_fail_validation(
-    monkeypatch, platform_supported, dcp_size, pcp_size, error
-):
+@pytest.mark.parametrize("platform_supported", [False, True])
+def test_unsupported_setups_fail_validation(monkeypatch, platform_supported):
     """Enabling KV checksums where they cannot run fails startup rather than
     silently leaving loads unverified."""
     monkeypatch.setattr(
         checksum, "kv_checksum_platform_supported", lambda: platform_supported
     )
     config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(enable_kv_checksum=True),
-        parallel_config=SimpleNamespace(
-            decode_context_parallel_size=dcp_size,
-            prefill_context_parallel_size=pcp_size,
-        ),
+        kv_transfer_config=SimpleNamespace(enable_kv_checksum=True)
     )
-    if error is None:
+    if platform_supported:
         VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
     else:
-        with pytest.raises(ValueError, match=error):
+        with pytest.raises(ValueError, match="need Triton"):
             VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
 
 
 @pytest.mark.cpu_test
 def test_sliding_window_transfer_blocks():
-    """Sliding-window groups keep cdiv(window, block_size) + 1 blocks;
-    full-attention groups keep all blocks (0)."""
+    """Sliding-window groups keep one block more than the tokens they retain
+    span; full-attention groups keep all blocks (0)."""
     full_group = _group(_spec(2))
     assert sliding_window_transfer_blocks(full_group) == 0
 
@@ -281,11 +277,13 @@ def test_sliding_window_transfer_blocks():
     )
     assert sliding_window_transfer_blocks(sw_aligned) == 3
 
-    sw_unaligned = _group(
+    sw_mtp = _group(
         _spec(2, block_size=16),
-        manager_config=SlidingWindowManager.config(sliding_window=33),
+        manager_config=SlidingWindowManager.config(
+            sliding_window=32, extra_retained_tokens=3
+        ),
     )
-    assert sliding_window_transfer_blocks(sw_unaligned) == 4
+    assert sliding_window_transfer_blocks(sw_mtp) == 4
 
 
 @pytest.mark.cpu_test
@@ -318,20 +316,22 @@ def test_checksum_payload_roundtrip_and_bounds_validation():
 
 
 @_NEEDS_TRITON
-@pytest.mark.parametrize("tp_rank", [0, 1])
-def test_only_the_first_worker_passes_on_received_checksums(tp_rank):
+@pytest.mark.parametrize("pcp_rank,tp_rank", [(0, 0), (0, 1), (1, 0)])
+def test_only_the_first_worker_passes_on_received_checksums(pcp_rank, tp_rank):
     """Every consumer worker's connector receives the producer's checksums;
     the scheduler needs them once."""
     worker = _worker(
         _config(_group(_spec(2))),
         {_name(0): _cache(_logical_kv(heads=2))},
+        pcp_rank=pcp_rank,
+        pcp_size=2,
         tp_rank=tp_rank,
         tp_size=2,
     )
     results = _results("req")
     results.kv_checksums = {"req": b"checksums"}
     pending = worker.post_forward(results, set())
-    if tp_rank == 0:
+    if pcp_rank == tp_rank == 0:
         assert _finish(pending).received == {"req": b"checksums"}
     else:
         # Nothing else to report this step.
@@ -444,13 +444,8 @@ def test_gqa_replicas_are_checked_per_replica():
         )
 
 
-@_NEEDS_TRITON
-@pytest.mark.parametrize("declared", [True, False])
-def test_mla_replicas_are_checked_per_replica(declared):
-    """A cache with one TP shard (MLA) is replicated on every rank, as its
-    spec declares (max_tp_shards=1) or its type implies, whatever the model's
-    KV head count (above 1 in Kimi-K3's config)."""
-    spec = MLAAttentionSpec(
+def _mla_spec(declared: bool = True) -> MLAAttentionSpec:
+    return MLAAttentionSpec(
         block_size=BLOCK_SIZE,
         num_kv_heads=1,
         head_size=2 * HEAD_SIZE,
@@ -458,24 +453,77 @@ def test_mla_replicas_are_checked_per_replica(declared):
         dtype=torch.bfloat16,
         max_tp_shards=1 if declared else None,
     )
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("declared", [True, False])
+@pytest.mark.parametrize("pcp_size", [1, 2])
+def test_mla_replicas_are_checked_per_replica(declared, pcp_size):
+    """A cache with one TP shard (MLA) is replicated on every rank, as its
+    spec declares (max_tp_shards=1) or its type implies, whatever the model's
+    KV head count (above 1 in Kimi-K3's config)."""
+    spec = _mla_spec(declared)
     logical = _logical_kv(heads=1)
     workers = [
         _worker(
             _config(_group(spec)),
             {_name(0): _cache(logical)},
-            tp_rank=r,
+            tp_rank=tp,
             tp_size=2,
+            pcp_rank=pcp,
+            pcp_size=pcp_size,
             uniform_kv_heads=8,
         )
-        for r in range(2)
+        for pcp, tp in product(range(pcp_size), range(2))
     ]
-    assert _send(workers[1]) == {}
+    assert all(_send(worker) == {} for worker in workers[1:])
     [group] = _send(workers[0]).values()
-    assert group.replica_keys == [(2, 0)]
+    assert group.replica_keys == [(len(workers), 0)]
     for rank, worker in enumerate(workers):
         [received] = _recv(worker).values()
-        assert received.replica_keys == [(2, rank)]
+        assert received.replica_keys == [(len(workers), rank)]
         np.testing.assert_array_equal(received.values[:, 0], _reference({0: logical}))
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("dcp_size", [2, 4])
+@pytest.mark.parametrize("interleave", [1, 4, BLOCK_SIZE])
+def test_dcp_shards_and_replicas_match_logical_kv(dcp_size, interleave):
+    """DCP shards one group across ranks while another stays replicated.
+    The last sharded block can leave entire ranks without valid tokens."""
+    spec = _mla_spec()
+    config = _config(_group(spec), _group(replace(spec, dcp_sharded=False), _name(1)))
+    sharded = _logical_kv(heads=1, tokens=BLOCK_SIZE * dcp_size)
+    replicated = _logical_kv(heads=1, seed=1)
+    # [block, head, round, rank, token within round, cell]
+    shards = sharded.unflatten(2, (-1, dcp_size, interleave))
+    ids = [3, 1] if dcp_size == 2 else [3]
+    blocks = KVChecksumBlocks(BLOCKS.num_tokens, {0: (0, ids), 1: BLOCKS.groups[0]})
+    workers = [
+        _worker(
+            config,
+            {
+                _name(0): _cache(shards.select(3, rank % dcp_size).flatten(2, 3)),
+                _name(1): _cache(replicated),
+            },
+            tp_rank=rank,
+            tp_size=4,
+            dcp=DCPLayout(rank % dcp_size, dcp_size, interleave),
+        )
+        for rank in range(4)
+    ]
+    sent = [_send(w, blocks) for w in workers]
+    assert [i for i, groups in enumerate(sent) if 0 in groups] == list(range(dcp_size))
+    assert [i for i, groups in enumerate(sent) if 1 in groups] == [0]
+    np.testing.assert_array_equal(sent[0][1].values[:, 0], _reference({1: replicated}))
+    expected = _reference({0: sharded}, blocks)
+    np.testing.assert_array_equal(
+        sum(group[0].values[:, 0] for group in sent if 0 in group), expected
+    )
+    checks = _sum_replicas([_recv(w, blocks)[0] for w in workers], len(ids))
+    assert len(checks) == 4 // dcp_size
+    for check in checks:
+        np.testing.assert_array_equal(check, expected)
 
 
 @_NEEDS_TRITON
@@ -754,6 +802,12 @@ def _mamba_reference(rank_pages: list[torch.Tensor], block_id: int) -> np.uint64
             lambda: {_name(0): _cache(_LOGICAL[:, :1])},
             {"tp_size": 2, "uniform_kv_heads": None},
         ),
+        # These ranks hold different heads, so cannot shard one head's tokens.
+        (
+            lambda: _group(_spec(1)),
+            lambda: {_name(0): _cache(_LOGICAL[:, :1])},
+            {"tp_size": 2, "dcp": DCPLayout(0, 2, 1)},
+        ),
         (
             lambda: _group(_spec(2)),
             lambda: {_name(0): _bf16_cache(NUM_BLOCKS + 1)},
@@ -786,6 +840,7 @@ def _mamba_reference(rank_pages: list[torch.Tensor], block_id: int) -> np.uint64
         "packed-head-slots",
         "host-resident",
         "unknown-replication",
+        "dcp-spans-different-heads",
         "block-count",
         "misaligned",
         "kernel-blocks-do-not-tile",
@@ -798,7 +853,9 @@ def test_unsupported_groups_are_skipped(make_group, make_caches, worker_kwargs):
     good = _name(9)
     caches = {**make_caches(), good: _cache(_LOGICAL)}
     worker = _worker(
-        _config(make_group(), _group(_spec(2), good)), caches, **worker_kwargs
+        _config(make_group(), _group(_spec(2, dcp_sharded=False), good)),
+        caches,
+        **worker_kwargs,
     )
     blocks = KVChecksumBlocks(
         num_tokens=40, groups={0: (0, [3, 1, 4]), 1: (0, [3, 1, 4])}
@@ -879,10 +936,12 @@ def test_outputs_serialize_and_aggregate_across_workers():
     merges every worker's records."""
     logical = _logical_kv(heads=4)
     outputs = []
-    for rank in range(2):
+    for pcp, rank in product(range(2), repeat=2):
         worker = _worker(
             _config(_group(_spec(2))),
             {_name(0): _cache(logical[:, 2 * rank : 2 * rank + 2])},
+            pcp_rank=pcp,
+            pcp_size=2,
             tp_rank=rank,
             tp_size=2,
             uniform_kv_heads=4,
@@ -896,12 +955,14 @@ def test_outputs_serialize_and_aggregate_across_workers():
             copy.deepcopy(ModelRunnerOutput.with_kv_conn_output_only(kv_output))
         )
 
-    merged = KVOutputAggregator(expected_finished_count=2).aggregate(outputs)
+    merged = KVOutputAggregator(expected_finished_count=4).aggregate(outputs)
     assert merged is not None and merged.kv_connector_output is not None
     records = merged.kv_connector_output.kv_checksums
     assert records is not None
-    assert sorted(r.tp_rank for r in records) == [0, 1]
-    total = sum(r.checksums["req"][0].values[:, 0] for r in records)
+    assert sorted(r.rank for r in records) == list(product([0], range(2), range(2)))
+    total = sum(
+        r.checksums["req"][0].values[:, 0] for r in records if r.checksums["req"]
+    )
     np.testing.assert_array_equal(total, _reference({0: logical}))
 
 

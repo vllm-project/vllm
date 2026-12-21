@@ -928,7 +928,9 @@ def test_pytest_plugin_failure_cannot_fail_pytest(tmp_path):
     assert "1 passed" in result.stdout
 
 
-def test_gpu_samples_preserve_zero_and_omit_unsupported_metrics():
+def test_gpu_samples_preserve_zero_and_omit_unsupported_metrics(monkeypatch):
+    monkeypatch.delenv("VLLM_CI_HAMI_GPUMEM_MIB", raising=False)
+    monkeypatch.delenv("BUILDKITE_AGENT_META_DATA_QUEUE", raising=False)
     events = ci_gpu.parse_samples(
         "0, GPU-a, H200, 0, 1024, 2048, Disabled\n"
         "1, GPU-b, H200, [N/A], [N/A], 2048, Disabled\n"
@@ -1376,3 +1378,131 @@ def test_bundled_nvml_load_does_not_import_vllm_or_torch(tmp_path):
         timeout=5,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_hami_reports_only_matching_slice_memory(monkeypatch):
+    monkeypatch.delenv("BUILDKITE_AGENT_META_DATA_QUEUE", raising=False)
+    monkeypatch.setenv("VLLM_CI_HAMI_GPUMEM_MIB", "90000")
+    events = ci_gpu.parse_samples(
+        "0, GPU-a, NVIDIA B200, 87, 0, 90000, Disabled\n"
+        "1, GPU-b, NVIDIA B200, 99, 5120, 90000, Disabled\n",
+        1234,
+    )
+    first, second = (event["attributes"] for event in events)
+    assert first["gpu.memory.used"] == 0
+    assert second["gpu.memory.used"] == 5 * 1024**3
+    assert second["gpu.memory.total"] == 90000 * 1024**2
+    for attrs in (first, second):
+        assert attrs["gpu.status"] == "hami_memory_only"
+        assert "gpu.utilization" not in attrs
+
+
+@pytest.mark.parametrize(
+    "quota,used,total",
+    [
+        (None, "512", "183359"),
+        ("invalid", "512", "73728"),
+        ("73728", "512", "183359"),
+        ("73728", "73729", "73728"),
+        ("73728", "[N/A]", "73728"),
+        ("0", "0", "0"),
+    ],
+)
+def test_hami_rejects_unverifiable_memory(monkeypatch, quota, used, total):
+    monkeypatch.setenv("BUILDKITE_AGENT_META_DATA_QUEUE", "b200-k8s-hami")
+    if quota is None:
+        monkeypatch.delenv("VLLM_CI_HAMI_GPUMEM_MIB", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_CI_HAMI_GPUMEM_MIB", quota)
+    (event,) = ci_gpu.parse_samples(
+        f"0, GPU-a, NVIDIA B200, 100, {used}, {total}, Disabled", 1234
+    )
+    attrs = event["attributes"]
+    assert attrs["gpu.status"] == "unavailable_hami_memory"
+    assert not {"gpu.memory.used", "gpu.memory.total", "gpu.utilization"} & attrs.keys()
+
+
+@pytest.mark.parametrize(
+    "queue,invalid,expect_samples",
+    [
+        ("b200-k8s-hami", None, True),
+        ("b200-k8s", None, True),
+        ("b200-k8s-hami", "CapBnd", False),
+        ("b200-k8s-hami", "NoNewPrivs", False),
+        ("b200-k8s-hami", "Seccomp", False),
+        ("b200-k8s-hami", "workdir", False),
+        ("b200-k8s-hami", "kubernetes", False),
+        ("other", None, False),
+    ],
+)
+def test_b200_pod_sampler(tmp_path, queue, invalid, expect_samples):
+    # Model the restricted pod even on non-Linux test hosts.
+    profile = {"CapBnd": "0000000001004000", "NoNewPrivs": "1", "Seccomp": "2"}
+    if invalid in profile:
+        profile[invalid] = "00000000a80425fb" if invalid == "CapBnd" else "0"
+    status = tmp_path / "status"
+    status.write_text("".join(f"{k}:\t{v}\n" for k, v in profile.items()))
+    workdir = tmp_path / "workdir"
+    if invalid == "workdir":
+        workdir.mkdir()
+    wrapper = tmp_path / "wrapper.sh"
+    wrapper.write_text(
+        (SCRIPTS_DIR / "ci_otel.sh")
+        .read_text()
+        .replace("/proc/self/status", str(status))
+        .replace("/workdir", str(workdir))
+    )
+    for tool in ("chown", "setpriv"):
+        _write_executable(tmp_path / tool, "echo forbidden >&2; exit 1\n")
+    _write_executable(tmp_path / "id", "echo 0\n")
+    hami = queue.endswith("-hami")
+    total = 73728 if hami else 183359
+    # The second query means the sampler has consumed the first reading.
+    _write_executable(
+        tmp_path / "nvidia-smi",
+        "if [ -e queried ]; then touch sampled; else touch queried; fi\n"
+        f'echo "0, GPU-a, NVIDIA B200, 87, 512, {total}, Disabled"\n',
+    )
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "BUILDKITE": "false",
+        "BUILDKITE_AGENT_META_DATA_QUEUE": queue,
+        "KUBERNETES_SERVICE_HOST": "" if invalid == "kubernetes" else "10.0.0.1",
+        "CI_INFRA_OTEL_DIR": str(SCRIPTS_DIR),
+        "CI_INFRA_OTEL_RUNTIME_DIR": str(tmp_path / "runtime"),
+    }
+    if hami:
+        env["VLLM_CI_HAMI_GPUMEM_MIB"] = str(total)
+    shell = f"""
+        . "{wrapper}"
+        ci_otel_start 1 workload
+        while [ ! -e sampled ] && kill -0 "$_CI_INFRA_GPU_PID" 2>/dev/null; do
+            sleep 0.05
+        done
+        exit 7
+    """
+    result = subprocess.run(
+        ["/bin/sh", "-c", shell],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert result.returncode == 7, result.stderr
+    records = [
+        json.loads(line)
+        for path in (tmp_path / "runtime/spans").glob("spans-*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    command = next(r for r in records if r["name"] == "ci.command")
+    batches = [r for r in records if r["name"] == "ci.gpu.samples"]
+    assert bool(batches) == expect_samples, result.stderr
+    assert ("sampling disabled" in result.stderr) == (not expect_samples)
+    if expect_samples:
+        assert "forbidden" not in result.stderr
+        assert batches[0]["parent_span_id"] == command["span_id"]
+        attrs = batches[0]["events"][0]["attributes"]
+        assert attrs["gpu.memory.used"] == 512 * 1024**2
+        assert attrs["gpu.memory.total"] == total * 1024**2
+        assert attrs.get("gpu.utilization") == (None if hami else 87)
