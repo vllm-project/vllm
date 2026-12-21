@@ -778,6 +778,31 @@ steps:
   commands:
     - pytest -v -s tests/distributed/test_cp_correctness.py
 
+- label: ":nvidia: (B200) Sparse MLA Context Parallel Core (2 GPUs)"
+  key: cp-sparse-correctness-2xb200
+  device: b200-k8s
+  num_devices: 2
+  automatic_shard: false
+  optional: false
+  soft_fail: false
+  timeout_in_minutes: 25
+  source_file_dependencies:
+    - vllm/config/parallel.py
+    - vllm/distributed/parallel_state.py
+    - vllm/model_executor/layers/attention/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/models/deepseek_v32/
+    - vllm/models/glm5next/
+    - vllm/v1/attention/
+    - vllm/v1/worker/gpu/
+    - tests/distributed/test_cp_correctness.py
+    - tests/distributed/test_context_parallel.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - >-
+      pytest -v -s tests/distributed/test_cp_correctness.py
+      -k test_glm53_sparse_pcp_dcp
+
 - label: ":nvidia: (H100) [Nightly] Distributed Features"
   key: distributed-tests-2xh100-2xmi300
   automatic_shard: true

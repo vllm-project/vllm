@@ -24,6 +24,12 @@ _SM90 = pytest.mark.skipif(
     not current_platform.is_cuda() or not current_platform.is_device_capability(90),
     reason="Dense FlashMLA requires SM90",
 )
+_SM100 = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(100),
+    reason="Sparse FlashMLA PCP requires SM100",
+)
+_GLM53_SMALL = "inference-optimization/GLM-5.3-3.5B-A3.3B-small"
 
 
 def _generate(
@@ -47,17 +53,23 @@ def _generate(
     return outputs
 
 
-def _compare(reference: list[TokensTextLogprobs], actual: list[TokensTextLogprobs]):
+def _compare(
+    reference: list[TokensTextLogprobs],
+    actual: list[TokensTextLogprobs],
+    *,
+    name_0: str = "TP",
+    name_1: str = "CP",
+):
     check_logprobs_close(
-        outputs_0_lst=reference, outputs_1_lst=actual, name_0="TP", name_1="CP"
+        outputs_0_lst=reference, outputs_1_lst=actual, name_0=name_0, name_1=name_1
     )
     # Initial bounds for BF16 reduction order and FP8 KV rounding. Check the
     # reported mean and worst shared-context shifts on the first H100 runs.
     check_logprobs_shift(
         outputs_0_lst=reference,
         outputs_1_lst=actual,
-        name_0="TP",
-        name_1="CP",
+        name_0=name_0,
+        name_1=name_1,
         num_logprobs=5,
         max_mean_shift=0.1,
         max_shift=0.5,
@@ -82,13 +94,15 @@ def _lite_runner(vllm_runner, mode: CUDAGraphMode, **parallel):
     )
 
 
-def _natural_pcp_prompts() -> tuple[
+def _natural_pcp_prompts(
+    model_id: str = "deepseek-ai/DeepSeek-V2-Lite-Chat",
+) -> tuple[
     TokensPrompt, list[TokensPrompt], TokensPrompt, TokensPrompt
 ]:
     """Build exact-length natural-text prompts so BF16 logits stay peaked."""
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/DeepSeek-V2-Lite-Chat")
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
 
     def encode(text: str) -> list[int]:
         return tokenizer.encode(text, add_special_tokens=False)
@@ -215,6 +229,50 @@ def test_lite_pcp_owner_and_cache(vllm_runner):
             results.extend(_generate(llm, [hot], cached=512))
             outputs.append(results)
     _compare(*outputs)
+
+
+def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int):
+    return vllm_runner(
+        _GLM53_SMALL,
+        seed=0,
+        dtype="bfloat16",
+        distributed_executor_backend="mp",
+        tensor_parallel_size=tp_size,
+        prefill_context_parallel_size=pcp_size,
+        decode_context_parallel_size=2,
+        dcp_comm_backend="ag_rs",
+        additional_config={"decode_backend": "stock"},
+        attention_config={"backend": "FLASHMLA_SPARSE"},
+        kv_cache_dtype="fp8_ds_mla",
+        block_size=64,
+        cp_kv_cache_interleave_size=1,
+        max_num_batched_tokens=1024,
+        max_model_len=2048,
+        max_num_seqs=4,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        enforce_eager=True,
+    )
+
+
+@_SM100
+@multi_gpu_test(num_gpus=2)
+def test_glm53_sparse_pcp_dcp(vllm_runner):
+    """GLM-5.3 sparse MLA matches between TP2-DCP2 and PCP2-DCP2."""
+    single, batch, cold, hot = _natural_pcp_prompts(_GLM53_SMALL)
+    outputs = []
+    for tp_size, pcp_size in ((2, 1), (1, 2)):
+        with _glm53_sparse_runner(
+            vllm_runner, tp_size=tp_size, pcp_size=pcp_size
+        ) as runner:
+            llm = runner.get_llm()
+            results = _generate(llm, [single])
+            results.extend(_generate(llm, batch))
+            results.extend(_generate(llm, batch[1:] + batch[:1]))
+            results.extend(_generate(llm, [cold], cached=0))
+            results.extend(_generate(llm, [hot], cached=512))
+            outputs.append(results)
+    _compare(outputs[0], outputs[1], name_0="TP2-DCP2", name_1="PCP2-DCP2")
 
 
 @_SM90
