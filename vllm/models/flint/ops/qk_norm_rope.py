@@ -143,6 +143,11 @@ def qk_norm_rope_cache(
 
     """
     num_tokens = qkv.shape[0]
+    expected_width = (num_q_heads + 2 * num_kv_heads) * head_dim
+    assert qkv.ndim == 2 and qkv.shape[-1] == expected_width, (
+        f"qkv shape {tuple(qkv.shape)} does not match "
+        f"(num_q_heads + 2 * num_kv_heads) * head_dim = {expected_width}"
+    )
     q = torch.empty(
         (num_tokens, num_q_heads * head_dim), dtype=qkv.dtype, device=qkv.device
     )

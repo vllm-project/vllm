@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.models.flint.ops import qk_norm_rope
 from vllm.models.flint.ops.qk_norm_rope import qk_norm_rope_cache
 from vllm.platforms import current_platform
 
@@ -79,3 +80,66 @@ def test_matches_unfused_ops(num_tokens: int, apply_rope: bool):
     assert (out_k != ref_k).float().mean() < 0.01
     torch.testing.assert_close(cache, ref_cache, atol=4e-3, rtol=1.6e-2)
     assert torch.equal(out_qkv[:, (HQ + HKV) * D :], v)
+
+
+class _RecordingKernel:
+    """Record launch arguments instead of compiling a Triton kernel."""
+
+    def __init__(self):
+        self.launches = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.launches.append((grid, kwargs))
+
+        return launch
+
+
+def _wrapper_args(num_q_heads, num_kv_heads, head_dim):
+    num_tokens = 3
+    return (
+        torch.zeros(num_tokens, (HQ + 2 * HKV) * D, dtype=torch.bfloat16),
+        torch.zeros(num_tokens, dtype=torch.int64),
+        torch.ones(head_dim, dtype=torch.bfloat16),
+        torch.ones(head_dim, dtype=torch.bfloat16),
+        1e-6,
+        None,
+        None,
+        None,
+        None,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+    )
+
+
+def test_matching_head_counts_launches_expected_grid(monkeypatch):
+    kernel = _RecordingKernel()
+    monkeypatch.setattr(qk_norm_rope, "_qk_norm_rope_cache_kernel", kernel)
+    q = qk_norm_rope_cache(*_wrapper_args(HQ, HKV, D))
+    assert q.shape == (3, HQ * D)
+    assert len(kernel.launches) == 1
+    grid, kwargs = kernel.launches[0]
+    assert grid == (1, HQ + 2 * HKV)
+    assert kwargs["NUM_Q_HEADS"] == HQ
+    assert kwargs["NUM_KV_HEADS"] == HKV
+    assert kwargs["HEAD_DIM"] == D
+
+
+@pytest.mark.parametrize(
+    ("num_q_heads", "num_kv_heads", "head_dim"),
+    [
+        (HQ + 1, HKV, D),
+        (HQ, HKV + 1, D),
+        (HQ - 1, HKV, D),
+        (HQ, HKV, D // 2),
+    ],
+)
+def test_rejects_head_counts_not_matching_qkv_width(
+    monkeypatch, num_q_heads, num_kv_heads, head_dim
+):
+    kernel = _RecordingKernel()
+    monkeypatch.setattr(qk_norm_rope, "_qk_norm_rope_cache_kernel", kernel)
+    with pytest.raises(AssertionError):
+        qk_norm_rope_cache(*_wrapper_args(num_q_heads, num_kv_heads, head_dim))
+    assert kernel.launches == []
