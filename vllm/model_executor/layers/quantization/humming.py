@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
+from copy import deepcopy
 from math import gcd
 from typing import TYPE_CHECKING, Any
 
@@ -40,11 +41,6 @@ from vllm.model_executor.layers.quantization.utils.humming import (
     select_humming_moe_experts,
     weight_schema_to_quant_key,
 )
-from vllm.model_executor.layers.quantization.utils.humming.linear import (
-    HummingLinearForward,
-    kernel_parameters,
-    replace_layer_parameters,
-)
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -59,6 +55,7 @@ from vllm.model_executor.parameter import (
 from vllm.model_executor.utils import set_weight_attrs
 
 if TYPE_CHECKING:
+    from vllm.model_executor.kernels.linear.humming import NativeHummingLinearKernel
     from vllm.model_executor.models.utils import WeightsMapper
     from vllm.utils.humming import (
         BaseInputSchema,
@@ -372,12 +369,8 @@ class HummingLayerQuantizationConfig(HummingConfig):
 
 class HummingLinearMethod(LinearMethodBase):
     def __init__(self, quant_config: HummingLayerQuantizationConfig):
-        self.quant_config = quant_config
-        self.weight_schema = quant_config.weight_schema
-        self.input_schema = quant_config.input_schema
-        self.force_weight_schema = quant_config.force_weight_schema
-        self.force_input_schema = quant_config.force_input_schema
-        self.is_online_quant = self.quant_config.is_online_quant
+        self.quant_config = deepcopy(quant_config)
+        self.kernel: NativeHummingLinearKernel | None = None
 
     def prepare_weight_loader(self, layer: torch.nn.Module, weight_loader: Callable):
         def new_weight_loader(
@@ -388,12 +381,14 @@ class HummingLinearMethod(LinearMethodBase):
             name = param.param_name
             float_dtypes = [torch.float16, torch.bfloat16, torch.float32]
             is_unquantized = name == "weight" and loaded_weight.dtype in float_dtypes
-            if is_unquantized and self.is_online_quant:
+            if is_unquantized and self.quant_config.is_online_quant:
                 # online quant (fp16/bf16 -> quant_type)
-                assert isinstance(self.weight_schema, _hm.HummingWeightSchema)
-                tensors = self.weight_schema.quant_tensor(
+                assert isinstance(
+                    self.quant_config.weight_schema, _hm.HummingWeightSchema
+                )
+                tensors = self.quant_config.weight_schema.quant_tensor(
                     loaded_weight.to(param.device),
-                    self.weight_schema,
+                    self.quant_config.weight_schema,
                     layer.param_dtype,
                 )
 
@@ -404,7 +399,7 @@ class HummingLinearMethod(LinearMethodBase):
                     param.weight_loader(param, tensor, shard_id)
 
                 return None
-            elif is_unquantized and not self.is_online_quant:
+            elif is_unquantized and not self.quant_config.is_online_quant:
                 # fallback to unquantized linear
                 # some model skip some layer when quantizing model, but
                 # don't mark the layer as unquantized.
@@ -440,7 +435,7 @@ class HummingLinearMethod(LinearMethodBase):
                 return layer.weight.weight_loader(param, loaded_weight)
 
             # weight processing logic for specific quantization schema
-            loaded_weight = self.weight_schema.process_loaded_weight(
+            loaded_weight = self.quant_config.weight_schema.process_loaded_weight(
                 tensor=loaded_weight,
                 name=name,
             )
@@ -469,35 +464,37 @@ class HummingLinearMethod(LinearMethodBase):
         layer.output_partition_sizes = output_partition_sizes
         layer.extra_weight_attrs = extra_weight_attrs.copy()
 
-        input_schema = self.force_input_schema or self.input_schema
+        input_schema = (
+            self.quant_config.force_input_schema or self.quant_config.input_schema
+        )
         input_schema = input_schema.to_humming_schema(params_dtype)
         for name in ("weight_schema", "force_weight_schema"):
-            schema = getattr(self, name)
+            schema = getattr(self.quant_config, name)
             if getattr(schema, "hadamard_block_size", None) == -1:
                 schema = humming_update_schema_hadamard_block_size(
                     weight_schema=schema,
                     input_schema=input_schema,
                     shape_k=input_size_per_partition,
                 )
-                setattr(self, name, schema)
+                setattr(self.quant_config, name, schema)
 
         weight_loader = extra_weight_attrs.get("weight_loader", default_weight_loader)
         new_weight_loader = self.prepare_weight_loader(layer, weight_loader)
         extra_weight_attrs["weight_loader"] = new_weight_loader
 
         for key in ["weight_block_size", "block_structure"]:
-            block_size = getattr(self.weight_schema, key, None)
+            block_size = getattr(self.quant_config.weight_schema, key, None)
             if block_size is not None:
                 layer.weight_block_size = block_size
 
-        weight_tensor_attrs = self.weight_schema.get_tensors_attrs(
+        weight_tensor_attrs = self.quant_config.weight_schema.get_tensors_attrs(
             shape_n=layer.output_partition_sizes_sum,
             shape_k=layer.input_size_per_partition,
             param_dtype=params_dtype,
             stack_size=len(layer.output_partition_sizes),
         )
 
-        input_tensor_attrs = self.input_schema.get_tensors_attrs(
+        input_tensor_attrs = self.quant_config.input_schema.get_tensors_attrs(
             shape_k=layer.input_size_per_partition,
             param_dtype=params_dtype,
             stack_size=len(layer.output_partition_sizes),
@@ -512,88 +509,30 @@ class HummingLinearMethod(LinearMethodBase):
             param = prepare_param(tensor, name, extra_attrs)
             setattr(layer, name, param)
 
-        if self.force_input_schema is not None:
-            self.input_schema = self.force_input_schema
-
         if not hasattr(layer, "weight"):
             param = prepare_param(torch.tensor(0), "weight", extra_weight_attrs)
             layer.weight = param
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if layer.is_fallback:
-            return None
+            return
 
-        # convert from checkpoint format to humming format
-        is_humming_weight = isinstance(self.weight_schema, _hm.HummingWeightSchema)
-        is_humming_input = isinstance(self.input_schema, _hm.HummingInputSchema)
-
-        if not is_humming_weight or not is_humming_input:
-            self.weight_schema, tensors = self.weight_schema.convert_humming(
-                tensors=layer.state_dict(),
-                shape_n_stacks=layer.output_partition_sizes,
-                shape_k_stacks=[layer.input_size_per_partition],
-                param_dtype=layer.param_dtype,
-            )
-
-            self.input_schema, input_tensors = self.input_schema.convert_humming(
-                tensors=layer.state_dict(),
-                shape_n_stacks=layer.output_partition_sizes,
-                shape_k_stacks=[layer.input_size_per_partition],
-                param_dtype=layer.param_dtype,
-            )
-            tensors.update(input_tensors)
-            replace_layer_parameters(layer, tensors, list(layer._parameters))
-            del tensors
-
-        # force requant (origin quant setting -> fp16/bf16 -> new_quant setting)
-        assert isinstance(self.weight_schema, _hm.HummingWeightSchema)
-        force_requant = self.force_weight_schema is not None
-        if force_requant and self.weight_schema != self.force_weight_schema:
-            source_tensors = kernel_parameters(layer)
-            tensors = self.weight_schema.requant_tensors(
-                tensors=source_tensors,
-                target_weight_schema=self.force_weight_schema,
-                param_dtype=layer.param_dtype,
-            )
-            name = self.input_schema.static_tensor_scale_name
-            if name is not None:
-                tensors[name] = source_tensors[name]
-
-            self.weight_schema = self.force_weight_schema
-
-            names = [name for name in layer._parameters if name != "bias"]
-            replace_layer_parameters(layer, tensors, names)
-            del tensors
-
-        self.input_schema = check_and_fallback_input_schema(
-            weight_schema=self.weight_schema,
-            input_schema=self.input_schema,
-            param_dtype=layer.param_dtype,
-            allow_fallback=self.quant_config.allow_input_schema_fallback,
+        from vllm.model_executor.kernels.linear.humming import (
+            NativeHummingLinearConfig,
+            NativeHummingLinearKernel,
         )
-        source_tensors = kernel_parameters(layer)
-        layer_config, tensors = _hm.prepare_and_transform_humming_tensors(
-            tensors=source_tensors,
-            shape_n=layer.output_partition_sizes_sum,
-            shape_k=layer.input_size_per_partition,
-            weight_schema=self.weight_schema,
-            input_schema=self.input_schema,
-            pad_n_to_multiple=256,
-            pad_k_to_multiple=128,
-            has_bias=layer.has_bias,
-            torch_dtype=layer.param_dtype,
-            device=layer.weight.device,
+
+        source = self.quant_config
+        config = NativeHummingLinearConfig(
+            weight_schema=source.weight_schema,
+            input_schema=source.input_schema,
+            force_weight_schema=source.force_weight_schema,
+            force_input_schema=source.force_input_schema,
+            allow_input_schema_fallback=source.allow_input_schema_fallback,
         )
-        name = self.input_schema.static_tensor_scale_name
-        if name is not None:
-            tensors[name] = source_tensors[name]
-        if "bias" in tensors:
-            zero_bias = torch.zeros_like(tensors["bias"])
-            layer.register_buffer("zero_bias", zero_bias)
-        replace_layer_parameters(layer, tensors, list(layer._parameters))
-        self.humming = HummingLinearForward.from_layer(
-            layer, layer_config, self.weight_schema.hadamard_block_size
-        )
+        kernel = NativeHummingLinearKernel(config)
+        kernel.process_weights_after_loading(layer)
+        self.kernel = kernel
 
     def apply(
         self,
@@ -601,7 +540,8 @@ class HummingLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.humming(x, skip_bias_add=bias is None)
+        assert self.kernel is not None
+        return self.kernel.apply_weights(layer, x, bias)
 
 
 class HummingMoEMethod(FusedMoEMethodBase):
