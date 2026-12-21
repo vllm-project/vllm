@@ -363,6 +363,12 @@ class NemotronParsePixelInputs(TensorSchema):
     data: Annotated[torch.Tensor, TensorShape("b", 3, "h", "w")]
 
 
+def _get_num_image_tokens(config: PreTrainedConfig) -> int:
+    h, w = config.image_size
+    patch_size = config.encoder.patch_size
+    return (h // patch_size) * ((w // patch_size) // 4) + 1
+
+
 class NemotronParseProcessingInfo(BaseProcessingInfo):
     def get_default_tok_params(self) -> TokenizeParams:
         return super().get_default_tok_params().with_kwargs(add_special_tokens=False)
@@ -375,11 +381,7 @@ class NemotronParseProcessingInfo(BaseProcessingInfo):
         return {"image": 1}
 
     def get_num_image_tokens(self) -> int:
-        config = self.get_hf_config()
-        final_size = config.image_size
-        patch_size = config.encoder.patch_size
-
-        return (final_size[0] // patch_size) * ((final_size[1] // patch_size) // 4) + 1
+        return _get_num_image_tokens(self.get_hf_config())
 
     def get_mm_max_tokens_per_item(
         self,
@@ -713,7 +715,9 @@ class NemotronParseForConditionalGeneration(
         self, image_input: NemotronParsePixelInputs
     ) -> torch.Tensor:
         assert image_input["type"] == "pixel_values"
-        pixel_values = image_input["data"]
+        return self._encode_pixel_values(image_input["data"])
+
+    def _encode_pixel_values(self, pixel_values: torch.Tensor) -> torch.Tensor:
         dtype = next(self.encoder.parameters()).dtype
         flat = self.input_norm(pixel_values.flatten(1), dtype)
         return self.encoder(flat.view(pixel_values.shape))
@@ -794,9 +798,7 @@ class NemotronParseForConditionalGeneration(
 
     @property
     def _num_image_tokens(self) -> int:
-        h, w = self.config.image_size
-        patch_size = self.vision_config.patch_size
-        return (h // patch_size) * ((w // patch_size) // 4) + 1
+        return _get_num_image_tokens(self.config)
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         supported = not isinstance(self.encoder, StageMissingLayer)
@@ -891,10 +893,7 @@ class NemotronParseForConditionalGeneration(
         values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
-        pixel_values = values["pixel_values"]
-        dtype = next(self.encoder.parameters()).dtype
-        flat = self.input_norm(pixel_values.flatten(1), dtype)
-        out = self.encoder(flat.view(pixel_values.shape))
+        out = self._encode_pixel_values(values["pixel_values"])
         return out.reshape(-1, out.shape[-1])
 
     def encoder_eager_forward(
