@@ -1403,11 +1403,13 @@ fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
             }),
             outputs: None,
             sequences: vec![],
+            prefill_progress: None,
         }),
         Ok(pb::GenerateResponse {
             prompt_info: None,
             outputs: Some(sequence.clone()),
             sequences: vec![sequence],
+            prefill_progress: None,
         }),
     ]
 }

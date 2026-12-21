@@ -257,6 +257,7 @@ impl pb::inference_server::Inference for InferenceServiceImpl {
             prompt_info: Some(prompt_info),
             outputs: Some(sequences[0].clone()),
             sequences,
+            prefill_progress: None,
         }))
     }
 
@@ -395,8 +396,17 @@ async fn generate_stream_responses(
                     prompt_info: Some(prompt_info),
                     outputs: None,
                     sequences: vec![],
+                    prefill_progress: None,
                 })
             }
+            Ok(DecodedTextEvent::PrefillProgress(progress)) => Ok(pb::GenerateResponse {
+                prompt_info: None,
+                outputs: None,
+                sequences: vec![],
+                prefill_progress: Some(pb::PrefillProgress {
+                    remaining_prefill_tokens: progress,
+                }),
+            }),
             Ok(DecodedTextEvent::TextDelta {
                 decoded,
                 sampled:
@@ -427,6 +437,7 @@ async fn generate_stream_responses(
                         prompt_info: None,
                         outputs: Some(sequence.clone()),
                         sequences: vec![sequence],
+                        prefill_progress: None,
                     }
                 })
             }
