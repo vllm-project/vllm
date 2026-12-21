@@ -823,6 +823,7 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     cudart = MagicMock()
     cudart.cudaHostUnregister.return_value = 0
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(host_memory.current_platform, "is_xpu", lambda: False)
     monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
