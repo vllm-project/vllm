@@ -956,5 +956,4 @@ void fused_mqa_topk_prefill(
     torch::stable::Tensor starts, torch::stable::Tensor ends,
     torch::stable::Tensor out, torch::stable::Tensor counter,
     torch::stable::Tensor codes, torch::stable::Tensor values,
-    torch::stable::Tensor indices, torch::stable::Tensor row_state,
-    torch::stable::Tensor recovery, int64_t num_ctas);
+    torch::stable::Tensor indices, torch::stable::Tensor row_state);

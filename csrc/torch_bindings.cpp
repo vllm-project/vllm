@@ -9,16 +9,12 @@
 // torch.ops._C.<op_name> for compatibility with existing code.
 STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
 #ifdef VLLM_ENABLE_FUSED_MQA_TOPK
-  // Fused FP8 MQA-logits + top-k (multiple of 4 in [4, 2048]) prefill
-  // selection for 32 or 64 index heads (SM100 family): candidate producer,
-  // selector and recovery launches. Workspace tensors are caller-owned;
-  // counter must be zero; num_ctas caps the persistent producer grid (0: all
-  // SMs).
+  // SM100 FP8 indexer prefill. The caller supplies a zeroed counter.
   ops.def(
       "fused_mqa_topk_prefill(Tensor q, Tensor k, Tensor scales, "
       "Tensor weights, Tensor starts, Tensor ends, Tensor! out, "
       "Tensor! counter, Tensor! codes, Tensor! values, Tensor! indices, "
-      "Tensor! row_state, Tensor! recovery, int num_ctas=0) -> ()");
+      "Tensor! row_state) -> ()");
 #endif
 
   // Compute per-token-group FP8 quantized tensor and scaling factor.

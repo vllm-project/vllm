@@ -1,29 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// Fused FP8 MQA-logits + top-k (multiple of 4 in [4, 2048]) prefill selection
-// for 32 or 64 index heads (SM100 family), LiteTopK sample -> filter -> select
-// without materializing the [rows, keys] logits:
-//   1. candidate producer (fp8_indexer.cuh, persistent, one CTA per SM): per
-//      block of 256 / heads rows it scores a strided key sample, takes a
-//      per-row threshold from it, then scores every visible key and appends
-//      the (score, key) pairs above the threshold to the row's candidate slab;
-//   2. candidate selector (topk_candidates_fp32.cuh, one CTA per row): the
-//      exact fp32 top-k of each slab;
-//   3. recovery (fp8_recovery_kernel): rows whose slab overflowed or holds
-//      fewer than min(k, visible) candidates are rescored densely into a
-//      bounded scratch pool and selected exactly; other blocks exit at once.
-// The kernels are adapted from SGLang PR #47469 (see fp8_indexer.cuh).
-// This file is the libtorch-stable host wrapper (and holds the selector
-// kernels; the producer and recovery are in fp8_indexer.cu). All scratch
-// memory is passed in by the caller and nothing is read back on the host, so
-// the op is CUDA-graph friendly.
+// SM100 FP8 prefill indexer adapted from SGLang PR #47469. Each block
+// samples the visible keys and appends scores above a per-row threshold.
+// The selector ranks those candidates in fp32. Rows with too few candidates
+// or a slab overflow are rescored and selected exactly on the same stream.
 //
 // Acknowledgement: LiteTopK (arXiv:2607.11976) was the first to fuse
 // sparse-attention indexer scoring with top-k selection without materializing
 // the full logits matrix, using classic sample-based threshold filtering.
 
-#include "../../../torch_utils.h"
+#include "torch_utils.h"
 
 #include <torch/headeronly/core/ScalarType.h>
 
@@ -47,9 +34,7 @@ using fused_mqa_topk::device::fp8_indexer::Fp8Impl;
 using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
 
-// Most gathered keys per call: widest span the strided threshold sample covers
-// (32 sample tiles x 256 keys x widest stride 257).
-constexpr int64_t kMaxKeys = int64_t(32) * 256 * 257;
+constexpr int64_t kMaxKeys = int64_t(1) << 20;
 
 void check_cuda(cudaError_t err) {
   STD_TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
@@ -156,23 +141,20 @@ uint32_t tail_chunks(int64_t blocks, int64_t sms, int64_t tiles) {
   return best;
 }
 
-// The candidate selector for top-`kTopK` (or runtime `out.size(1)` when kTopK
-// is 0) over `rows` candidate slabs.
+// The candidate selector for top-`kTopK` over `rows` candidate slabs.
 template <uint32_t kTopK>
 void select_topk(const Tensor& values, const Tensor& indices,
                  const int32_t* counts, const float* thresholds,
                  const Tensor& out, cudaStream_t stream) {
   using Impl = fused_mqa_topk::TopKCandidatesFP32Impl<kTopK>;
-  const int64_t rows = values.size(0), cap = values.size(1);
+  const int64_t rows = out.size(0), cap = indices.size(1);
   const fused_mqa_topk::TopKCandidatesFP32Params p{
       .scores = static_cast<const float*>(values.data_ptr()),
       .indices = static_cast<const int32_t*>(indices.data_ptr()),
       .count = counts,
       .thr = thresholds,
       .out = static_cast<int32_t*>(out.data_ptr()),
-      .out_stride = out.stride(0),
       .cap = static_cast<uint32_t>(cap),
-      .topk = static_cast<uint32_t>(out.size(1)),
   };
   const auto kernel = fused_mqa_topk::topk_candidates_fp32_kernel<Impl>;
   set_smem(reinterpret_cast<const void*>(kernel), Impl::kSmemBytes);
@@ -185,8 +167,7 @@ template <uint32_t kHeads>
 void run(const Tensor& q, const Tensor& k, const Tensor& scales,
          const Tensor& weights, const Tensor& starts, const Tensor& ends,
          const Tensor& out, const Tensor& counter, const Tensor& codes,
-         const Tensor& values, const Tensor& indices, const Tensor& row_state,
-         const Tensor& recovery, int64_t num_ctas) {
+         const Tensor& values, const Tensor& indices, const Tensor& row_state) {
   using Impl = Fp8Impl<kHeads, false>;
   using RecoveryImpl = Fp8Impl<kHeads, true>;
   static_assert(Impl::kSmemBytes == RecoveryImpl::kSmemBytes &&
@@ -194,27 +175,25 @@ void run(const Tensor& q, const Tensor& k, const Tensor& scales,
   constexpr uint32_t kHeadDim = Impl::kHeadDim;
   const int64_t rows = q.size(0), keys = k.size(0), topk = out.size(1);
   const int64_t blocks = (rows + Impl::kBlockQ - 1) / Impl::kBlockQ;
-  STD_TORCH_CHECK(counter.numel() >= 2 * blocks,
-                  "counter must hold 2 * ceil(rows / ", Impl::kBlockQ,
-                  ") zeros");
-  STD_TORCH_CHECK(recovery.numel() >= int64_t(Impl::kBlockQ) * keys,
-                  "recovery must hold at least ", Impl::kBlockQ,
-                  " * keys floats (one block of rows)");
+  STD_TORCH_CHECK(counter.numel() >= blocks + 1,
+                  "counter must hold one zero per block and one slot bitmap");
+  const int64_t slot_size = Impl::kBlockQ * keys;
+  STD_TORCH_CHECK(values.numel() >= slot_size,
+                  "values must hold at least one block of recovery scores");
 
-  const int dev_sms = get_device_prop()->multiProcessorCount;
-  const int sms = num_ctas > 0
-                      ? static_cast<int>(std::min<int64_t>(num_ctas, dev_sms))
-                      : dev_sms;
-  // One CTA per SM at most, capped by num_ctas (0: all SMs). A scan piece waits
-  // for its block's thresholds, published by its own CTA or a lower one (see
-  // unit_at), so the grid does not need to be co-resident.
+  const int sms = get_device_prop()->multiProcessorCount;
+  // One CTA per SM at most. A scan piece waits for its block's thresholds,
+  // published by its own CTA or a lower one (see unit_at), so the grid does not
+  // need to be co-resident.
   const uint32_t chunks = tail_chunks(blocks, sms, keys / Impl::kSplitKV);
   const auto grid =
       static_cast<uint32_t>(std::min<int64_t>(sms, blocks * chunks));
-  STD_TORCH_CHECK(
-      codes.numel() >= 2 * int64_t(grid) * Impl::kCodesPerCta,
-      "codes must hold ", 2 * Impl::kCodesPerCta,
-      " int32 per producer CTA (at most min(SMs, 32 * row blocks))");
+  constexpr uint64_t stride = Impl::kSampleStride;
+  constexpr int64_t tile_span = stride * Impl::kSplitKV;
+  const int64_t codes_per_cta =
+      ((keys + tile_span - 1) / tile_span) * Impl::kCodesPerTile;
+  STD_TORCH_CHECK(codes.numel() >= 2 * grid * codes_per_cta,
+                  "codes must hold the threshold samples of each CTA");
 
   // Q: rows * heads rows of 128 bytes, a block's per box; KV: keys rows of 128
   // bytes, a tile's 256 per box (both 128B-swizzled); weights: a block's rows;
@@ -229,16 +208,11 @@ void run(const Tensor& q, const Tensor& k, const Tensor& scales,
   tmaps.kv = make_map(k.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                       {kHeadDim, uint64_t(keys)}, {kHeadDim},
                       {kHeadDim, Impl::kSplitKV}, CU_TENSOR_MAP_SWIZZLE_128B);
-  // Threshold samples: KV as [keys / S, S, 128] (key = row * S + phase), one
-  // map per sample stride S.
-  for (uint32_t m = 0; m < 3; ++m) {
-    const uint64_t S = Impl::sample_stride(m);
-    tmaps.kv_strided[m] =
-        make_map(k.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8,
-                 {kHeadDim, S, std::max<uint64_t>(keys / S, 1)},
-                 {kHeadDim, S * kHeadDim}, {kHeadDim, 1, Impl::kSplitKV},
-                 CU_TENSOR_MAP_SWIZZLE_128B);
-  }
+  tmaps.kv_strided =
+      make_map(k.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8,
+               {kHeadDim, stride, std::max<uint64_t>(keys / stride, 1)},
+               {kHeadDim, stride * kHeadDim}, {kHeadDim, 1, Impl::kSplitKV},
+               CU_TENSOR_MAP_SWIZZLE_128B);
   tmaps.sf_kv = make_map(
       scales.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_FLOAT32, {uint64_t(keys), 1},
       {uint64_t((keys * 4 + 15) / 16 * 16)}, {Impl::kSplitKV, 1});
@@ -250,24 +224,18 @@ void run(const Tensor& q, const Tensor& k, const Tensor& scales,
   p.ke = static_cast<const int32_t*>(ends.data_ptr());
   p.kv_scale = static_cast<const float*>(scales.data_ptr());
   p.block_ready = static_cast<uint32_t*>(counter.data_ptr());
-  p.block_done = p.block_ready + blocks;
   p.sample_codes = static_cast<uint2*>(codes.data_ptr());
   p.cand_scores = static_cast<float*>(values.data_ptr());
   p.cand_indices = static_cast<int32_t*>(indices.data_ptr());
   p.cand_count = counts;
   p.thresholds = thresholds;
-  p.overflow = counts + 2 * rows;
   p.num_rows = static_cast<uint32_t>(rows);
   p.num_blocks = static_cast<uint32_t>(blocks);
   p.num_keys = static_cast<uint32_t>(keys);
-  for (uint32_t m = 0; m < 3; ++m) {
-    p.sample_limit[m] = static_cast<uint32_t>(keys / Impl::sample_stride(m) *
-                                              Impl::sample_stride(m));
-  }
-  p.cap = static_cast<uint32_t>(values.size(1));
+  p.sample_limit = keys / stride * stride;
+  p.codes_per_cta = codes_per_cta;
+  p.cap = static_cast<uint32_t>(indices.size(1));
   p.topk = static_cast<uint32_t>(topk);
-  // Rows that see at most top-k keys keep them all (threshold -inf).
-  p.dense_bound = static_cast<uint32_t>(topk);
   p.tail_chunks = chunks;
 
   const cudaStream_t stream = get_current_cuda_stream(q.get_device_index());
@@ -283,23 +251,15 @@ void run(const Tensor& q, const Tensor& k, const Tensor& scales,
     case 1024:
       select_topk<1024>(values, indices, counts, thresholds, out, stream);
       break;
-    case 2048:
-      select_topk<2048>(values, indices, counts, thresholds, out, stream);
-      break;
     default:
-      select_topk<0>(values, indices, counts, thresholds, out, stream);
+      select_topk<2048>(values, indices, counts, thresholds, out, stream);
   }
 
-  // The recovery: one CTA per block; blocks without a bad row exit at once.
-  // A bad block borrows one of min(32, pool / (block rows * keys)) slots of the
-  // pool for its dense scores.
-  p.recovery_scores = static_cast<float*>(recovery.data_ptr());
+  // Recovery runs after the selector (no PDL), so the candidate score
+  // slab can now hold up to 32 dense blocks, one per bit in the slot bitmap.
   p.recovery_out = static_cast<int32_t*>(out.data_ptr());
   p.recovery_weights = static_cast<const float*>(weights.data_ptr());
-  p.recovery_stride = keys;
-  p.recovery_out_stride = out.stride(0);
-  p.recovery_slots = static_cast<uint32_t>(std::min<int64_t>(
-      32, recovery.numel() / (int64_t(Impl::kBlockQ) * keys)));
+  p.recovery_slots = std::min<int64_t>(32, values.numel() / slot_size);
   const auto recover = fused_mqa_topk::fp8_kernel(kHeads, true);
   set_smem(reinterpret_cast<const void*>(recover), RecoveryImpl::kSmemBytes);
   launch(recover, static_cast<uint32_t>(blocks), RecoveryImpl::kNumThreads,
@@ -308,48 +268,16 @@ void run(const Tensor& q, const Tensor& k, const Tensor& scales,
 
 }  // namespace
 
-// Inputs: q [rows, H, 128] fp8e4m3 with H (the index heads) 32 or 64,
-// k [keys, 128] fp8e4m3, scales [keys] fp32, weights [rows, H] fp32,
-// starts/ends [rows] int32 (the visible key range [start, end) of each row),
-// with rows >= 1, rows * H < 2^31 and 1 <= keys <= 2105344 (32 * 256 * 257).
-// starts/ends are clamped to [0, keys]; an end before its start means an empty
-// row. num_ctas >= 0 caps the persistent producer grid (0: all SMs).
-//
-// Output: out [rows, K] int32 with K (the top-k) a multiple of 4 in [4, 2048],
-// unit inner stride, and row stride >= K a multiple of 4: key indices relative
-// to the row's start (key - start, the top_k_per_row_prefill convention),
-// unordered, -1 padded when fewer than K keys are visible. Exact on the
-// kernels' fp32 scores up to ties at the K-th score. The thresholds are fp16
-// distances to a sampled score of each row, so a common offset of the scores
-// does not matter; rows whose top scores spread over more than 65504 (or are
-// packed within 2^-24) may overflow and take the recovery: exact, but seconds
-// at 1M keys.
-//
-// All input and workspace tensors are contiguous; q, k, scales, weights, out,
-// codes, values and indices are 16-byte aligned (TMA / bulk copies / vector
-// stores).
-//
-// Workspace (caller-owned), with B = ceil(rows / (256 / H)) row blocks and
-// G <= min(sms, 32 B) the producer's grid:
-//   counter [>= 2B] int32: zero between calls; the kernels leave it zeroed, so
-//     a workspace must not be shared by launches that can run concurrently
-//     (e.g. on two streams),
-//   codes [>= 32768 G] int32: the producer's per-CTA sample codes,
-//   values [rows, C] fp32 and indices [rows, C] int32: the candidate slab, C in
-//     [4096, 12288] and a multiple of 4 (a row with more candidates is
-//     recovered),
-//   row_state [3, rows] int32: candidate counts, thresholds (fp32 bits),
-//     overflow flags,
-//   recovery [>= (256 / H) * keys] fp32: the recovery's dense score pool, used
-//     as min(32, numel / ((256 / H) * keys)) slots.
+// Workspaces are reused in stream order. The caller zeros counter once,
+// and recovery resets it before the next window. Candidate counts are
+// unclipped so both the selector and recovery can detect overflow.
 void fused_mqa_topk_prefill(
     torch::stable::Tensor q, torch::stable::Tensor k,
     torch::stable::Tensor scales, torch::stable::Tensor weights,
     torch::stable::Tensor starts, torch::stable::Tensor ends,
     torch::stable::Tensor out, torch::stable::Tensor counter,
     torch::stable::Tensor codes, torch::stable::Tensor values,
-    torch::stable::Tensor indices, torch::stable::Tensor row_state,
-    torch::stable::Tensor recovery, int64_t num_ctas) {
+    torch::stable::Tensor indices, torch::stable::Tensor row_state) {
   STD_TORCH_CHECK(q.is_cuda(), "q must be a CUDA tensor");
   const int32_t dev = q.get_device_index();
   check_tensor(q, dev, ScalarType::Float8_e4m3fn, "q");
@@ -358,16 +286,12 @@ void fused_mqa_topk_prefill(
   check_tensor(weights, dev, ScalarType::Float, "weights");
   check_tensor(starts, dev, ScalarType::Int, "starts");
   check_tensor(ends, dev, ScalarType::Int, "ends");
-  STD_TORCH_CHECK(out.is_cuda() && out.get_device_index() == dev,
-                  "out must be on the same CUDA device as q");
-  STD_TORCH_CHECK(out.scalar_type() == ScalarType::Int,
-                  "out has the wrong dtype");
+  check_tensor(out, dev, ScalarType::Int, "out");
   check_tensor(counter, dev, ScalarType::Int, "counter");
   check_tensor(codes, dev, ScalarType::Int, "codes");
   check_tensor(values, dev, ScalarType::Float, "values");
   check_tensor(indices, dev, ScalarType::Int, "indices");
   check_tensor(row_state, dev, ScalarType::Int, "row_state");
-  check_tensor(recovery, dev, ScalarType::Float, "recovery");
 
   STD_TORCH_CHECK(
       q.dim() == 3 && (q.size(1) == 32 || q.size(1) == 64) && q.size(2) == 128,
@@ -377,8 +301,7 @@ void fused_mqa_topk_prefill(
   // TMA row coordinates (rows * heads Q rows) are int32.
   STD_TORCH_CHECK(rows > 0 && rows * heads <= INT32_MAX,
                   "rows must be in [1, 2^31 / heads)");
-  STD_TORCH_CHECK(keys > 0 && keys <= kMaxKeys, "keys must be in [1, ",
-                  kMaxKeys, "]");
+  STD_TORCH_CHECK(keys > 0 && keys <= kMaxKeys, "keys must be in [1, 1048576]");
   STD_TORCH_CHECK(scales.numel() == keys, "scales must be [keys]");
   STD_TORCH_CHECK(
       weights.dim() == 2 && weights.size(0) == rows && weights.size(1) == heads,
@@ -386,22 +309,18 @@ void fused_mqa_topk_prefill(
   STD_TORCH_CHECK(starts.numel() == rows && ends.numel() == rows,
                   "starts/ends must be [rows]");
   STD_TORCH_CHECK(
-      out.dim() == 2 && out.size(0) == rows && out.stride(1) == 1 &&
-          out.stride(0) >= out.size(1) && out.stride(0) % 4 == 0,
-      "out must be [rows, K] with unit inner stride and 4-aligned row stride");
-  const int64_t topk = out.size(1);
-  STD_TORCH_CHECK(topk >= 4 && topk <= 2048 && topk % 4 == 0,
-                  "out must be [rows, K] with K a multiple of 4 in [4, 2048]");
-  STD_TORCH_CHECK(num_ctas >= 0, "num_ctas must be >= 0");
-  STD_TORCH_CHECK(values.dim() == 2 && values.size(0) == rows &&
-                      indices.dim() == 2 && indices.size(0) == rows &&
-                      indices.size(1) == values.size(1),
-                  "values/indices must be [rows, C]");
-  const int64_t cap = values.size(1);
-  STD_TORCH_CHECK(cap >= 4096 && cap <= 12288 && cap % 4 == 0,
-                  "values/indices must be [rows, C] with C in [4096, 12288] "
+      out.dim() == 2 && out.size(0) == rows &&
+          (out.size(1) == 512 || out.size(1) == 1024 || out.size(1) == 2048),
+      "out must be [rows, K] with K in {512, 1024, 2048}");
+  STD_TORCH_CHECK(indices.dim() == 2 && indices.size(0) >= rows &&
+                      values.numel() >= rows * indices.size(1),
+                  "values and indices must hold one candidate slab per row");
+  const int64_t cap = indices.size(1);
+  STD_TORCH_CHECK(cap >= 4096 && cap <= 8192 && cap % 4 == 0,
+                  "candidate capacity must be in [4096, 8192] "
                   "and a multiple of 4");
-  STD_TORCH_CHECK(row_state.numel() == 3 * rows, "row_state must be [3, rows]");
+  STD_TORCH_CHECK(row_state.numel() >= 2 * rows,
+                  "row_state must hold counts and thresholds");
   check_aligned(q, "q");
   check_aligned(k, "k");
   check_aligned(scales, "scales");
@@ -414,9 +333,9 @@ void fused_mqa_topk_prefill(
   torch::stable::accelerator::DeviceGuard guard(dev);
   if (heads == 32) {
     run<32>(q, k, scales, weights, starts, ends, out, counter, codes, values,
-            indices, row_state, recovery, num_ctas);
+            indices, row_state);
   } else {
     run<64>(q, k, scales, weights, starts, ends, out, counter, codes, values,
-            indices, row_state, recovery, num_ctas);
+            indices, row_state);
   }
 }

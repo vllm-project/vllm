@@ -13,9 +13,8 @@ namespace fused_mqa_topk::device::litetopk_recovery {
 
 struct alignas(16) Scratch {
   uint32_t hist[256];
-  uint32_t prefix, mask, rank, greater;
-  uint32_t greater_written, equal_written;
-  uint32_t min_key, max_key;
+  uint64_t prefix;
+  uint32_t rank, written;
 };
 
 // A slot can only be owned by a resident CTA, so waiting CTAs cannot prevent
@@ -64,99 +63,62 @@ __device__ __noinline__ void exact_topk(const float* scores,
                                         uint32_t topk, int32_t* out,
                                         Scratch& scratch) {
   const uint32_t tx = threadIdx.x;
-  const uint32_t wanted = min(n, topk);
-  for (uint32_t i = tx; i < topk; i += blockDim.x) out[i] = -1;
-  if (tx == 0) {
-    scratch.prefix = 0;
-    scratch.mask = 0;
-    scratch.rank = wanted;
-    scratch.min_key = 0xffffffffu;
-    scratch.max_key = 0;
-  }
-  __syncthreads();
-  if (wanted == 0) return;
   if (n <= topk) {
-    for (uint32_t i = tx; i < n; i += blockDim.x) {
-      out[i] = indices ? __ldcg(indices + i) : int32_t(i);
-    }
+    for (uint32_t i = tx; i < topk; i += blockDim.x)
+      out[i] = i < n ? (indices ? __ldcg(indices + i) : int32_t(i)) : -1;
     __syncthreads();
     return;
   }
-
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (uint32_t i = tx; i < 256; i += blockDim.x) scratch.hist[i] = 0;
+  // Rank by fp32 score, then by the original key, independent of the order
+  // in which the producer appended candidates. Key indices fit in 20 bits.
+  const auto index = [&](uint32_t i) {
+    return indices ? __ldcg(indices + i) : int32_t(i);
+  };
+  const auto key = [&](uint32_t i) {
+    return (uint64_t{ordered_key(__ldcg(scores + i))} << 24) |
+           (0xffffffu - static_cast<uint32_t>(index(i)));
+  };
+  if (tx == 0) {
+    scratch.prefix = 0;
+    scratch.rank = topk;
+    scratch.written = 0;
+  }
+  for (int shift = 48; shift >= 0; shift -= 8) {
+    if (tx < 256) scratch.hist[tx] = 0;
     __syncthreads();
-    const uint32_t prefix = scratch.prefix, mask = scratch.mask;
-    const bool first_pass = shift == 24;
-    uint32_t local_min = 0xffffffffu, local_max = 0;
+    const uint64_t prefix = scratch.prefix;
     for (uint32_t base = 0; base < n; base += blockDim.x) {
       const uint32_t i = base + tx;
-      const uint32_t key = i < n ? ordered_key(__ldcg(scores + i)) : 0;
-      if (first_pass && i < n) {
-        local_min = min(local_min, key);
-        local_max = max(local_max, key);
-      }
-      const bool active = i < n && (key & mask) == prefix;
+      const uint64_t part = i < n ? key(i) >> shift : 0;
+      const bool active = i < n && (part >> 8) == prefix;
       const uint32_t voters = __ballot_sync(0xffffffffu, active);
       if (active) {
-        const uint32_t bin = (key >> shift) & 255u;
+        const uint32_t bin = part & 255u;
         const uint32_t peers = __match_any_sync(voters, bin);
-        if ((tx & 31u) == uint32_t(__ffs(peers) - 1)) {
+        if ((tx & 31u) == uint32_t(__ffs(peers) - 1))
           atomicAdd(scratch.hist + bin, __popc(peers));
-        }
-      }
-    }
-    if (first_pass) {
-      local_min = __reduce_min_sync(0xffffffffu, local_min);
-      local_max = __reduce_max_sync(0xffffffffu, local_max);
-      if ((tx & 31u) == 0) {
-        atomicMin(&scratch.min_key, local_min);
-        atomicMax(&scratch.max_key, local_max);
       }
     }
     __syncthreads();
-    if (first_pass && scratch.min_key == scratch.max_key) {
-      for (uint32_t i = tx; i < wanted; i += blockDim.x) {
-        out[i] = indices ? __ldcg(indices + i) : int32_t(i);
-      }
-      __syncthreads();
-      return;
-    }
     if (tx == 0) {
-      uint32_t above = 0;
+      uint32_t rank = scratch.rank;
       for (int bin = 255; bin >= 0; --bin) {
-        const uint32_t count = scratch.hist[bin];
-        if (above + count >= scratch.rank) {
-          scratch.prefix |= static_cast<uint32_t>(bin) << shift;
-          scratch.mask |= 255u << shift;
-          scratch.rank -= above;
+        if (rank <= scratch.hist[bin]) {
+          scratch.prefix = (prefix << 8) | bin;
+          scratch.rank = rank;
           break;
         }
-        above += count;
+        rank -= scratch.hist[bin];
       }
     }
     __syncthreads();
   }
-  if (tx == 0) {
-    scratch.greater = wanted - scratch.rank;
-    scratch.greater_written = 0;
-    scratch.equal_written = 0;
-  }
-  __syncthreads();
-  const uint32_t threshold = scratch.prefix;
-  const uint32_t greater = scratch.greater;
   for (uint32_t base = 0; base < n; base += blockDim.x) {
     const uint32_t i = base + tx;
-    const uint32_t key = i < n ? ordered_key(__ldcg(scores + i)) : 0;
-    const bool gt = i < n && key > threshold, eq = i < n && key == threshold;
-    const uint32_t gt_slot =
-        reserve_warp(__ballot_sync(0xffffffffu, gt), &scratch.greater_written);
-    const uint32_t eq_slot =
-        reserve_warp(__ballot_sync(0xffffffffu, eq), &scratch.equal_written);
-    if (gt && gt_slot < greater)
-      out[gt_slot] = indices ? __ldcg(indices + i) : int32_t(i);
-    if (eq && eq_slot < wanted - greater)
-      out[greater + eq_slot] = indices ? __ldcg(indices + i) : int32_t(i);
+    const bool take = i < n && key(i) >= scratch.prefix;
+    const uint32_t slot =
+        reserve_warp(__ballot_sync(0xffffffffu, take), &scratch.written);
+    if (take) out[slot] = index(i);
   }
   __syncthreads();
 }

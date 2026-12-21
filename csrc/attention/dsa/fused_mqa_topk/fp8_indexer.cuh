@@ -65,10 +65,7 @@ struct Fp8IndexerTensorMaps {
   CUtensorMap weights;  // weights as [rows, heads] fp32, kBlockQ rows per box
   CUtensorMap kv;       // kv as [keys, 128] u8, 128 B swizzle, 256 rows per box
   CUtensorMap sf_kv;    // kv_scale as [1, keys] fp32, 256 keys per box
-  // threshold samples: kv as [keys / S, S, 128] u8 (key = row * S + phase), 256
-  // rows of one phase per box, one map per odd sample stride S (see
-  // sample_stride)
-  CUtensorMap kv_strided[3];
+  CUtensorMap kv_strided;  // [keys / stride, stride, 128]
 };
 
 struct Fp8IndexerParams;
@@ -81,33 +78,23 @@ struct Fp8IndexerParams {
   const int32_t* __restrict__ ks;      // [rows] first visible key
   const int32_t* __restrict__ ke;      // [rows] one past the last visible key
   const float* __restrict__ kv_scale;  // [keys]
-  uint32_t* __restrict__ block_ready;  // [num_blocks] 1 once the block's
-                                       // thresholds are out (0 between
-                                       // launches)
-  uint32_t* __restrict__ block_done;   // [num_blocks] scan tiles of the block
-                                       // done (0 between launches)
+  uint32_t* __restrict__ block_ready;  // [num_blocks] followed by slot bitmap
   float* __restrict__ cand_scores;     // [rows, cap]
   int32_t* __restrict__ cand_indices;  // [rows, cap], key - ks[row]
   int32_t* __restrict__ cand_count;  // [rows] number of scores >= T (may exceed
                                      // cap)
   float* __restrict__ thresholds;    // [rows] T
-  int32_t* __restrict__ overflow;    // [rows] 1 when count > cap
   uint32_t num_rows;
   uint32_t num_blocks;  // ceil(rows / rows per CTA)
   uint32_t num_keys;
   uint32_t cap;
   uint32_t topk;
-  uint32_t dense_bound;  // rows with at most this many keys take T = -inf
   uint32_t tail_chunks;  // pieces per block of the last, partial wave (1: whole
                          // blocks)
-  uint2* __restrict__ sample_codes;  // [grid][Impl::kCodesPerCta] a block's
-                                     // sample codes between the two passes
-  uint32_t sample_limit[3];  // keys < limit[m] = (num_keys / S_m) * S_m are
-                             // reachable through kv_strided[m]
-  float* recovery_scores;
+  uint2* __restrict__ sample_codes;
+  uint32_t codes_per_cta;
+  uint32_t sample_limit;  // full strides covered by kv_strided
   int32_t* recovery_out;
-  int64_t recovery_stride;
-  int64_t recovery_out_stride;
   uint32_t recovery_block;
   uint32_t recovery_slot, recovery_slots;
   const float* recovery_weights;
@@ -164,7 +151,7 @@ FMT_DEVICE void hist_add(uint32_t* h, uint32_t bin) {
 
 // Warp-collective walk of a 256-bin histogram from the top: the bin holding
 // rank `rank` (1-based from the top), with `above` the count in higher bins.
-// `total` receives the histogram sum. Requires 1 <= rank <= total.
+// If the histogram has fewer than `rank` samples, the caller takes every key.
 FMT_DEVICE uint32_t find_rank_bin(const uint32_t* h, uint32_t rank,
                                   uint32_t& above, uint32_t& total) {
   const uint32_t lane_id = get_lane_id();
@@ -249,14 +236,10 @@ FMT_DEVICE float reduce_heads_lin(const float* acc, const float* lin,
   return (sum.x + sum.y) * scale;
 }
 
-// kNumHeads    index heads (32 or 64).
-// kNumKVStages KV pipeline depth (32 KB per stage).
-// kNumQStages  Q pipeline depth.
-template <uint32_t kNumHeads, uint32_t kNumKVStages, uint32_t kNumQStages,
-          bool kRecovery = false>
-struct Fp8IndexerImpl {
-  // 64 heads at most: a uint2 sample code holds 4 rows, a drain warp serves 4
-  // rows (8 lanes each).
+template <uint32_t kNumHeads, bool kRecovery>
+struct Fp8Impl {
+  static constexpr uint32_t kNumKVStages = 3;
+  static constexpr uint32_t kNumQStages = 2;
   static_assert(kNumHeads == 32 || kNumHeads == 64, "32 or 64 index heads");
   static constexpr uint32_t kHeadDim = 128;
   // A math warpgroup reduces 128 row x head columns: 4 rows at 32 heads, 2
@@ -279,13 +262,9 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kUmmaN = kHeadCols + kLinRows;
   static constexpr uint32_t kNumTmemStages = 3;
   static constexpr uint32_t kNumTmemCols = 512;
-  // Threshold samples are single keys on an odd stride: 65 up to 512K keys of
-  // span, 129 up to 1M, 257 up to kMaxSampleTiles * 256 * 257 = 2,105,344 (at
-  // most kMaxSampleTiles tiles of 256). Top keys sit in runs, so a block of
-  // consecutive keys lands in one or misses it and makes the threshold noisy.
-  static constexpr uint32_t sample_stride(uint32_t m) {
-    return m == 0 ? 65u : m == 1 ? 129u : 257u;
-  }
+  // An odd stride spreads samples across runs of hot keys. Keep it fixed
+  // even for long contexts to bound the variance of the candidate count.
+  static constexpr uint32_t kSampleStride = 65;
   // Q stage: [lin WG0 16 | Q 256 | lin WG1 16] (each warpgroup's B is kUmmaN
   // contiguous rows), 128 B swizzled rows.
   static constexpr uint32_t kQTmaRows = kBlockQ * kNumHeads;
@@ -298,12 +277,8 @@ struct Fp8IndexerImpl {
   static constexpr uint32_t kSFBytes = kSplitKV * 4;  // 1 KB
   static constexpr uint32_t kNumMathWarps = 8,
                             kNumMathThreads = 32 * kNumMathWarps;
-  // At most 32 sample tiles per block (see make_block_info). Their codes (16
-  // bits per row and key) wait in a global scratch for the second, low-byte
-  // pass: per CTA [tile][half][math thread] x up to 4 rows.
-  static constexpr uint32_t kMaxSampleTiles = 32;
-  static constexpr uint32_t kCodesPerCta =
-      kMaxSampleTiles * kKeysPerThread * kNumMathThreads;
+  // One uint2 per math thread and key holds four 16-bit sample codes.
+  static constexpr uint32_t kCodesPerTile = kKeysPerThread * kNumMathThreads;
   static constexpr uint32_t kNumThreads = 384;
   // Candidate emission: per (bank, warp, row) the passing lanes store their
   // fp32 score at a fixed slot [tile][half][lane] plus the ballot mask per
@@ -415,11 +390,7 @@ struct Fp8IndexerImpl {
     uint32_t len[kBlockQ];
     uint32_t kv_lo;
     uint32_t splits;
-    uint32_t stride;  // keys between consecutive samples
-    uint32_t sbase;   // first sampled key
-    uint32_t smap;    // kv_strided map of the stride
-    uint32_t slimit;  // samples at or past this key are not reachable through
-                      // the map
+    uint32_t sbase;         // first sampled key
     uint32_t sample_tiles;  // 0 when no row needs a threshold
     uint32_t blk;           // row block index (rows blk * kBlockQ ..)
     bool any;
@@ -429,8 +400,7 @@ struct Fp8IndexerImpl {
                                         uint32_t row, uint32_t length) {
     const int32_t count = __ldg(params.cand_count + row);
     return count < static_cast<int32_t>(min(length, params.topk)) ||
-           count > static_cast<int32_t>(params.cap) ||
-           __ldg(params.overflow + row) != 0;
+           count > static_cast<int32_t>(params.cap);
   }
 
   FMT_DEVICE static uint32_t visible_keys(const Fp8IndexerParams& params,
@@ -466,7 +436,7 @@ struct Fp8IndexerImpl {
       if (e > s) {
         lo = min(lo, s);
         hi = max(hi, e);
-        need_t |= !kRecovery && (e - s) > params.dense_bound;
+        need_t |= !kRecovery && (e - s) > params.topk;
       }
     }
     b.any = hi > 0;
@@ -477,14 +447,9 @@ struct Fp8IndexerImpl {
     if (need_t) {
       // a per-block phase in [0, S) keeps the grid off any fixed alignment of
       // the keys
-      const uint32_t m = span <= 524288u ? 0u : span <= 1048576u ? 1u : 2u;
-      const uint32_t stride = sample_stride(m);
-      b.stride = stride;
-      b.smap = m;
-      b.slimit = params.sample_limit[m];
-      b.sbase = b.kv_lo + ((blk * 2654435761u) >> 8) % stride;
-      const uint32_t n = b.sbase < hi ? div_ceil(hi - b.sbase, stride) : 0u;
-      b.sample_tiles = min(div_ceil(n, kSplitKV), kMaxSampleTiles);
+      b.sbase = b.kv_lo + ((blk * 2654435761u) >> 8) % kSampleStride;
+      if (b.sbase < hi)
+        b.sample_tiles = div_ceil(hi - b.sbase, kSampleStride * kSplitKV);
     }
     return b;
   }
@@ -614,7 +579,8 @@ struct Fp8IndexerImpl {
                       fmaxf(fabsf(acc[2]), fabsf(acc[3])));
       m = warp::reduce_max(m);
       // s >= m / 448 keeps term 0 finite; clamped so 1 / s stays finite too.
-      int e = -120;
+      // If the weighted queries cancel, leave the absolute term unscaled.
+      int e = 0;
       if (m > 0.f && isfinite(m)) {
         frexpf(m * (1.0f / 448.0f), &e);
         e = max(e, -120);
@@ -698,13 +664,14 @@ struct Fp8IndexerImpl {
         const auto [s, ph] = kv_pipe.advance();
         ptx::mbar_wait_parity(&smem.empty_kv[s], ph ^ 1);
         const uint32_t key0 =
-            b.sbase + t * kSplitKV * b.stride;  // first sample of the tile
+            b.sbase + t * kSplitKV * kSampleStride;  // first sample of the tile
         {
           float v[8];
 #pragma unroll
           for (uint32_t e = 0; e < 8; ++e) {
-            const uint32_t key = key0 + (lane_id * 8 + e) * b.stride;
-            v[e] = key < b.slimit ? __ldg(params.kv_scale + key) : 0.0f;
+            const uint32_t key = key0 + (lane_id * 8 + e) * kSampleStride;
+            v[e] =
+                key < params.sample_limit ? __ldg(params.kv_scale + key) : 0.0f;
           }
           reinterpret_cast<float4*>(smem.sf_kv[s] + lane_id * 8)[0] =
               make_float4(v[0], v[1], v[2], v[3]);
@@ -715,9 +682,9 @@ struct Fp8IndexerImpl {
         if (warp::elect_one_lane()) {
           ptx::mbar_expect_tx(&smem.full_kv[s], kKVBytes);
           ptx::cp_async_bulk_tensor_3d(
-              ptx::to_shared(smem.kv[s]), &tmaps.kv_strided[b.smap], 0,
-              static_cast<int32_t>(key0 % b.stride),
-              static_cast<int32_t>(key0 / b.stride), &smem.full_kv[s]);
+              ptx::to_shared(smem.kv[s]), &tmaps.kv_strided, 0,
+              static_cast<int32_t>(key0 % kSampleStride),
+              static_cast<int32_t>(key0 / kSampleStride), &smem.full_kv[s]);
         }
         __syncwarp();
         ptx::mbar_arrive(&smem.full_kv[s]);
@@ -814,26 +781,15 @@ struct Fp8IndexerImpl {
     }
   }
 
-  // Coarse selection, warp r for row r: the high-byte bin of the row's rank-j'
-  // sample (j = topk S / M, alpha = 4 sqrt(2 / j), j' = ceil((1 + alpha) j), S
-  // the row's sample count). Rank 0: every key is a candidate. With single-key
-  // samples the hit count has dispersion ~0.75 on real GLM-5.3 data and alpha 4
-  // left no row short in 7M.
+  // With a fixed stride the sample rank ceil(j + 4 sqrt(2j)), j = topk /
+  // kSampleStride, is known before the histogram walk. Rank 0 takes every key.
   FMT_DEVICE static void select_coarse(const Fp8IndexerParams& params,
                                        Smem& smem, uint32_t r, uint32_t len_r) {
     uint32_t above = 0, total = 0, bin = 0, rank = 0;
-    if (len_r > params.dense_bound) {
-      bin = find_rank_bin(smem.hist[r], 1, above, total);
-      const auto num_samples = static_cast<float>(total);
-      const float j = static_cast<float>(params.topk) * num_samples /
-                      static_cast<float>(len_r);
-      const float jp = ceilf((1.0f + 4.0f * sqrtf(2.0f / j)) * j);
-      rank = static_cast<uint32_t>(jp);
-      if (total == 0 || jp > num_samples || rank == 0) {
-        rank = 0;
-      } else {
-        bin = find_rank_bin(smem.hist[r], rank, above, total);
-      }
+    if (len_r > params.topk) {
+      rank = params.topk == 512 ? 24 : params.topk == 1024 ? 39 : 64;
+      bin = find_rank_bin(smem.hist[r], rank, above, total);
+      if (rank > total) rank = 0;
     }
     if (get_lane_id() == 0) {
       smem.sel_bin[r] = bin;
@@ -870,26 +826,6 @@ struct Fp8IndexerImpl {
       }
     }
     last = max(last, first);
-  }
-
-  // A piece's scan is drained: count its tiles; the block's last piece writes
-  // the rows' overflow flags and resets the block's workspace for the next
-  // launch.
-  FMT_DEVICE static void finish_piece(const Fp8IndexerParams& params,
-                                      uint32_t blk, uint32_t tiles,
-                                      uint32_t splits) {
-    __threadfence();
-    if (atomicAdd(params.block_done + blk, tiles) + tiles != splits) return;
-    __threadfence();
-#pragma unroll
-    for (uint32_t i = 0; i < kBlockQ; ++i) {
-      const uint32_t row = blk * kBlockQ + i;
-      if (row < params.num_rows)
-        params.overflow[row] =
-            static_cast<uint32_t>(__ldcg(params.cand_count + row)) > params.cap;
-    }
-    params.block_done[blk] = 0;
-    params.block_ready[blk] = 0;
   }
 
   // One tile half's ballots of the warpgroup's rows into the drain's mask
@@ -940,7 +876,6 @@ struct Fp8IndexerImpl {
             row < params.num_rows) {
           params.thresholds[row] = INFINITY;
           params.cand_count[row] = 0;
-          params.overflow[row] = 0;
         }
         continue;
       }
@@ -955,10 +890,9 @@ struct Fp8IndexerImpl {
                    : b.ks[i];  // constant indices: the arrays stay in registers
         len[i] = wg ? b.len[kRowsPerWG + i] : b.len[i];
       }
-      const uint32_t kv_lo = b.kv_lo, stride = b.stride,
-                     sample_tiles = u.sample_tiles, blk = b.blk,
-                     splits = b.splits;
-      const uint32_t sbase = b.sbase, slimit = b.slimit;
+      const uint32_t kv_lo = b.kv_lo, sample_tiles = u.sample_tiles,
+                     blk = b.blk, splits = b.splits;
+      const uint32_t sbase = b.sbase, slimit = params.sample_limit;
       const uint32_t t0 = u.t0, t1 = u.t1;
       const UnitKind kind = u.kind;
       // Length of row `warp_id` of the block, for the per-row selection warps.
@@ -997,13 +931,13 @@ struct Fp8IndexerImpl {
       uint32_t need_t = 0;
 #pragma unroll
       for (uint32_t i = 0; i < kRowsPerWG; ++i) {
-        need_t |= (len[i] > params.dense_bound ? 1u : 0u) << i;
+        need_t |= (len[i] > params.topk ? 1u : 0u) << i;
       }
 
-      // This thread's sample codes of the block (see kCodesPerCta).
-      uint2* const codes = params.sample_codes +
-                           (kRecovery ? 0u : blockIdx.x) * kCodesPerCta +
-                           threadIdx.x;
+      // This thread's sample codes of the block.
+      uint2* const codes =
+          params.sample_codes +
+          (kRecovery ? 0u : blockIdx.x) * params.codes_per_cta + threadIdx.x;
       // Per row the reference of its codes and the sample tile it comes from:
       // the tile of the row's first sample (~0u: the row samples nothing).
       float ref[kRowsPerWG];
@@ -1027,7 +961,7 @@ struct Fp8IndexerImpl {
             ptx::fence_proxy_async_shared();
             ptx::mbar_arrive(&smem.empty_kv[s]);
           }
-          const uint32_t key = sbase + (t * kSplitKV + idx) * stride;
+          const uint32_t key = sbase + (t * kSplitKV + idx) * kSampleStride;
 #pragma unroll
           for (uint32_t i = 0; i < kRowsPerWG; ++i) {
             float acc[kNumHeads];
@@ -1111,7 +1045,7 @@ struct Fp8IndexerImpl {
         for (uint32_t i = 0; i < kRowsPerWG; ++i) {
           // sample n is key sbase + n * stride
           const uint32_t first =
-              ks[i] > sbase ? div_ceil(ks[i] - sbase, stride) : 0u;
+              ks[i] > sbase ? div_ceil(ks[i] - sbase, kSampleStride) : 0u;
           ref[i] = 0.0f;
           ref_tile[i] = ((need_t >> i) & 1u) ? first / kSplitKV : ~0u;
         }
@@ -1261,12 +1195,12 @@ struct Fp8IndexerImpl {
             any |= pass[r];
             if (r + 1 == kRowsPerWG && more) load_half(ts, 0, 0, acc_a, lin_a);
           }
-          // Emission: one any-vote, then the row ballots back to back and
-          // predicated slot stores (fixed slot [tile in interval][half][lane]
-          // per row, exact fp32); the votes stay off the reduce chain.
+          // At four rows per warpgroup, skip empty ballots and stores.
+          // At two rows (64 heads) the extra vote costs more than it saves.
           uint32_t* const masks =
               smem.masks[bank][warp_id][t % kInterval][half];
-          const bool emit_any = __any_sync(warp::kFullMask, any);
+          const bool emit_any =
+              kRowsPerWG == 2 || __any_sync(warp::kFullMask, any);
           if (!emit_any && lane_id == 0) {
             const uint32_t zero[kRowsPerWG] = {};
             store_masks(masks, zero);
@@ -1341,7 +1275,6 @@ struct Fp8IndexerImpl {
         if (!kRecovery && row_owner && row < params.num_rows) {
           const uint32_t c = smem.cnt[row0 + lane_id];
           params.cand_count[row] = static_cast<int32_t>(c);
-          params.overflow[row] = c > params.cap ? 1 : 0;
           params.thresholds[row] = select_at(thr, lane_id);
         }
       } else if (kind == UnitKind::SAMPLE) {
@@ -1360,8 +1293,6 @@ struct Fp8IndexerImpl {
         ptx::mbar_wait_parity(&smem.drain_done, drain_phase);
         drain_phase ^= 1;
         ptx::bar_sync(BAR_MATH, kNumMathThreads);
-        if (warp_id == 0 && lane_id == 0)
-          finish_piece(params, blk, t1 - t0, splits);
       }
       ptx::fence_proxy_async_shared();
       ptx::mbar_arrive(&smem.empty_q[qs]);
@@ -1401,10 +1332,10 @@ struct Fp8IndexerImpl {
     const uint32_t m0 = group_mask(2 * q), m1 = group_mask(2 * q + 1);
     if constexpr (kRecovery) {
       float* const scores =
-          params.recovery_scores +
+          params.cand_scores +
           (static_cast<int64_t>(params.recovery_slot) * kBlockQ +
            row % kBlockQ) *
-              params.recovery_stride;
+              params.num_keys;
       const uint32_t* const slots =
           &smem.recs[bank][g * 4 + (q >> 1)][lane_r][(q & 1) * 64];
       const uint32_t key0 = key_base + (q & 1) * kSplitKV + (q >> 1) * 32;
@@ -1517,9 +1448,7 @@ struct Fp8IndexerImpl {
       ptx::prefetch_tensormap(&tmaps.weights);
       ptx::prefetch_tensormap(&tmaps.kv);
       ptx::prefetch_tensormap(&tmaps.sf_kv);
-      ptx::prefetch_tensormap(&tmaps.kv_strided[0]);
-      ptx::prefetch_tensormap(&tmaps.kv_strided[1]);
-      ptx::prefetch_tensormap(&tmaps.kv_strided[2]);
+      ptx::prefetch_tensormap(&tmaps.kv_strided);
     } else if (warp_id == 9 && lane_id == 0) {
 #pragma unroll
       for (uint32_t i = 0; i < kNumQStages; ++i) {
@@ -1583,6 +1512,9 @@ __global__ void __launch_bounds__(Impl::kNumThreads, 1)
                         const __grid_constant__ Fp8IndexerTensorMaps tmaps) {
   extern __shared__ __align__(1024) uint8_t smem_buffer[];
   const uint32_t block = blockIdx.x, row = block * Impl::kBlockQ + threadIdx.x;
+  // Reset the producer's ready flag for the next window or graph replay.
+  if (threadIdx.x == 0) params.block_ready[block] = 0;
+  auto* slots = params.block_ready + params.num_blocks;
   bool bad = false;
   if (threadIdx.x < Impl::kBlockQ && row < params.num_rows) {
     bad = Impl::needs_recovery(params, row, Impl::visible_keys(params, row));
@@ -1603,9 +1535,8 @@ __global__ void __launch_bounds__(Impl::kNumThreads, 1)
     if (!__syncthreads_or(nonzero)) {
       // For finite operands, zero head weights prove that every score is zero.
       for (uint32_t i = threadIdx.x; i < params.topk; i += blockDim.x) {
-        params.recovery_out[static_cast<int64_t>(row_id) *
-                                params.recovery_out_stride +
-                            i] = i < length ? static_cast<int32_t>(i) : -1;
+        params.recovery_out[static_cast<int64_t>(row_id) * params.topk + i] =
+            i < length ? static_cast<int32_t>(i) : -1;
       }
       zero_rows |= 1u << r;
     } else {
@@ -1614,8 +1545,8 @@ __global__ void __launch_bounds__(Impl::kNumThreads, 1)
   }
   if (!needs_scoring) return;
   if (threadIdx.x == 0) {
-    *reinterpret_cast<uint32_t*>(smem_buffer) = litetopk_recovery::acquire_slot(
-        params.block_ready, params.recovery_slots);
+    *reinterpret_cast<uint32_t*>(smem_buffer) =
+        litetopk_recovery::acquire_slot(slots, params.recovery_slots);
   }
   __syncthreads();
   const uint32_t slot = *reinterpret_cast<uint32_t*>(smem_buffer);
@@ -1632,25 +1563,18 @@ __global__ void __launch_bounds__(Impl::kNumThreads, 1)
     if (!(zero_rows & (1u << r)) &&
         Impl::needs_recovery(params, row_id, length)) {
       litetopk_recovery::exact_topk<Impl>(
-          params.recovery_scores +
+          params.cand_scores +
               (static_cast<int64_t>(slot) * Impl::kBlockQ + r) *
-                  params.recovery_stride,
+                  params.num_keys,
           nullptr, length, params.topk,
-          params.recovery_out +
-              static_cast<int64_t>(row_id) * params.recovery_out_stride,
+          params.recovery_out + static_cast<int64_t>(row_id) * params.topk,
           *reinterpret_cast<litetopk_recovery::Scratch*>(smem_buffer));
     }
   }
   __threadfence();
   __syncthreads();
-  if (threadIdx.x == 0)
-    litetopk_recovery::release_slot(params.block_ready, slot);
+  if (threadIdx.x == 0) litetopk_recovery::release_slot(slots, slot);
 }
-
-// The producer (kRecovery false) and recovery instances fp8_indexer.cu builds
-// and fused_mqa_topk.cu launches: 3 KV stages, 2 Q stages.
-template <uint32_t kHeads, bool kRecovery>
-using Fp8Impl = Fp8IndexerImpl<kHeads, 3, 2, kRecovery>;
 
 }  // namespace device::fp8_indexer
 
