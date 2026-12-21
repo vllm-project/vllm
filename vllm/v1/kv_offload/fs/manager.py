@@ -3,7 +3,7 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 
 from typing_extensions import override
 
@@ -95,7 +95,10 @@ class FSOffloadingManager(OffloadingManager):
 
     @override
     def commit_hits(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         # Nothing to pin, and the bounded index may already have dropped a key
         # the lookup just found: trust the lookup, as a missing file fails the
@@ -106,14 +109,18 @@ class FSOffloadingManager(OffloadingManager):
 
     @override
     def prepare_load(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
     ) -> LoadStoreSpec:
         return FSLoadStoreSpec(list(keys))
 
     @override
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -164,10 +171,7 @@ class FSOffloadingManager(OffloadingManager):
                             removed=False,
                             locality=self.locality,
                             req_id=transfer.req_context.req_id,
-                            positions=[
-                                transfer.req_context.get_offload_key_position(key)
-                                for key in transfer.keys
-                            ],
+                            positions=list(transfer.positions),
                         )
                     )
             elif not transfer.success:
