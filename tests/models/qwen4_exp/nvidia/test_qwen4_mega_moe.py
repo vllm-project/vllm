@@ -25,6 +25,7 @@ import copy
 import json
 import weakref
 
+import numpy as np
 import pytest
 import regex as re
 import torch
@@ -402,6 +403,8 @@ _EXTERNAL_LB = {
     "data_parallel_rank": 1,
 }
 _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
+_LOCALITY_DOMAINS = {"env": {"VLLM_USE_LOCALITY_DOMAINS": "1"}}
+_W4A16 = _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4"))
 
 
 @pytest.mark.parametrize(
@@ -418,10 +421,7 @@ _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
         ),
         ({"other_model": True}, ("model architecture ['Qwen3MoeForCausalLM']",)),
         (_text_config(hidden_size=4096), ("hidden size 4096",)),
-        (
-            _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4")),
-            ("routed experts run as nvfp4/None",),
-        ),
+        (_W4A16, ("routed experts run as nvfp4/None",)),
         (
             _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "FP8")),
             ("routed experts: Cannot determine the checkpoint format",),
@@ -479,8 +479,27 @@ _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
             },
             ("all2all backend", "micro-batching", "elastic EP"),
         ),
+        # The model hook runs before VllmConfig sets the redundant expert count
+        # from an initial placement plan.
+        ({"eplb_plan_slots": NUM_EXPERTS, "auto": True}, ()),
+        (
+            {"eplb_plan_slots": NUM_EXPERTS + 4, "auto": True},
+            ("4 redundant EPLB experts",),
+        ),
+        ({"eplb_plan_slots": NUM_EXPERTS + 4}, ("4 redundant EPLB experts",)),
+        ({"all2all_timeout_seconds": 5}, ("--all2all-timeout-seconds",)),
+        (
+            {"all2all_timeout_seconds": 5, "auto": True},
+            ("--all2all-timeout-seconds",),
+        ),
         ({"capability": DeviceCapability(9, 0)}, ("device capability 9.0",)),
-        ({"batch_invariant": True}, ("VLLM_BATCH_INVARIANT=1",)),
+        ({"env": {"VLLM_BATCH_INVARIANT": "1"}}, ("VLLM_BATCH_INVARIANT=1",)),
+        (_LOCALITY_DOMAINS, ("VLLM_USE_LOCALITY_DOMAINS=1",)),
+        ({**_LOCALITY_DOMAINS, "auto": True}, ("VLLM_USE_LOCALITY_DOMAINS=1",)),
+        # `auto` checks the quantization of the routed experts last, and only if
+        # all else is met.
+        ({**_W4A16, "lora": True}, ("LoRA", "routed experts run as nvfp4/None")),
+        ({**_W4A16, "lora": True, "auto": True}, ("LoRA",)),
         (
             {
                 "offload_config": OffloadConfig(
@@ -498,19 +517,25 @@ _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
     ],
 )
 def test_deployment_requirements(
-    qwen4_checkpoint, other_model_config, change, reasons, monkeypatch
+    qwen4_checkpoint, other_model_config, change, reasons, monkeypatch, tmp_path
 ):
     """`auto` picks the megakernel exactly where no requirement is unmet, and
     an explicit qwen4_mega_moe fails naming every unmet one. Each row changes
     the NVFP4 Qwen4Exp on DEP4 on one SM100 host, for an explicit choice
     unless it sets `auto`."""
     change = dict(change)
-    if change.pop("batch_invariant", False):
-        monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    for name, value in change.pop("env", {}).items():
+        monkeypatch.setenv(name, value)
     if change.get("distributed_executor_backend") == "external_launcher":
         # The launcher's rank env; ParallelConfig also sets this one.
         monkeypatch.setenv("RANK", "0")
         monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    if slots := change.pop("eplb_plan_slots", None):
+        # One MoE layer whose extra slots hold the first experts again.
+        plan = str(tmp_path / "plan.npz")
+        phys2log = np.arange(slots)[None] % NUM_EXPERTS
+        np.savez(plan, phys2log=phys2log, layer_ids=[0], world_size=4)
+        change.update(enable_eplb=True, eplb_config=EPLBConfig(initial_placement=plan))
     if change.pop("other_model", False):
         model_config = other_model_config
     else:
@@ -524,9 +549,13 @@ def test_deployment_requirements(
     multi_node_nvlink = change.pop("multi_node_nvlink", False)
     auto = change.pop("auto", False)
     offload_config = change.pop("offload_config", None)
+    timeout = change.pop("all2all_timeout_seconds", None)
     vllm_config = _deployment(model_config, **{"data_parallel_size": 4, **change})
     if offload_config is not None:
         vllm_config.offload_config = offload_config
+    # The model hook sees it before VllmConfig rejects it for the regular all2all
+    # backends.
+    vllm_config.parallel_config.all2all_timeout_seconds = timeout
     unmet = qwen4_mega_moe_deployment_unsupported_reasons(
         vllm_config, capability, multi_node_nvlink=multi_node_nvlink, auto=auto
     )

@@ -96,7 +96,8 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     """Every requirement of the megakernel that the deployment on GPUs of
     `capability` does not meet; `multi_node_nvlink`: NVLink connects the
     GPUs of several hosts (GB200 / GB300 / VR200 racks); `auto`: for
-    `--moe-backend auto` rather than an explicit qwen4_mega_moe.
+    `--moe-backend auto` rather than an explicit qwen4_mega_moe, skipping the
+    quantization check of the routed experts once another requirement is unmet.
 
     Expert bias and SwiGLU variants are not in this list: the supported
     architectures build their routed experts without them.
@@ -106,13 +107,12 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     reasons: list[str] = []
 
     architectures = list(model_config.architectures or ())
-    if not QWEN4_MEGA_MOE_ARCHITECTURES.intersection(architectures):
+    qwen4_exp = bool(QWEN4_MEGA_MOE_ARCHITECTURES.intersection(architectures))
+    if not qwen4_exp:
         reasons.append(
             f"model architecture {architectures} (needs one of "
             f"{sorted(QWEN4_MEGA_MOE_ARCHITECTURES)})"
         )
-    elif (reason := _routed_experts_quant_reason(vllm_config)) is not None:
-        reasons.append(reason)
     text_config = model_config.hf_text_config
     for what, value, needed in (
         ("hidden size", getattr(text_config, "hidden_size", None), HIDDEN),
@@ -171,11 +171,27 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
         and parallel._all2all_backend_auto_one_sided
     ):
         reasons.append(f"all2all backend {all2all}")
+    # The kernels wait for the other EP ranks without a timeout.
+    if parallel.all2all_timeout_seconds is not None:
+        reasons.append("--all2all-timeout-seconds")
     if parallel.expert_placement_strategy != "linear":
         reasons.append(
             f"expert placement {parallel.expert_placement_strategy} (needs linear)"
         )
-    redundant = parallel.eplb_config.num_redundant_experts
+    eplb = parallel.eplb_config
+    redundant = eplb.num_redundant_experts
+    # The model hook runs before VllmConfig sets the count from the plan.
+    if parallel.enable_eplb and redundant is None and eplb.initial_placement:
+        from vllm.distributed.eplb import initial_placement
+
+        redundant = initial_placement.load(
+            initial_placement.resolve(eplb.initial_placement)
+        ).num_redundant_experts(
+            model_config.get_num_experts(),
+            parallel.tensor_parallel_size
+            * parallel.prefill_context_parallel_size
+            * parallel.data_parallel_size,
+        )
     if parallel.enable_eplb and redundant:
         reasons.append(f"{redundant} redundant EPLB experts")
     # One shared workspace per EP group: no concurrent micro-batches, no EP
@@ -195,6 +211,10 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     # batch size.
     if envs.VLLM_BATCH_INVARIANT:
         reasons.append("VLLM_BATCH_INVARIANT=1")
+    # The shared FlashInfer CuTeDSL weight preparation would add per-die weight
+    # copies the kernels do not read, and may free w13 / w2.
+    if envs.VLLM_USE_LOCALITY_DOMAINS:
+        reasons.append("VLLM_USE_LOCALITY_DOMAINS=1")
     if capability is None:
         reasons.append("no CUDA device capability (needs SM100 or SM103)")
     elif (capability.major, capability.minor) not in SUPPORTED_CAPABILITIES:
@@ -202,6 +222,13 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
             f"device capability {capability.major}.{capability.minor} "
             "(needs SM100 or SM103)"
         )
+    # Last: it resolves the model class and builds the quantization config.
+    if (
+        qwen4_exp
+        and not (auto and reasons)
+        and (reason := _routed_experts_quant_reason(vllm_config)) is not None
+    ):
+        reasons.append(reason)
     return reasons
 
 
