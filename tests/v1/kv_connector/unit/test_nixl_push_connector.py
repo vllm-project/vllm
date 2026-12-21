@@ -2385,7 +2385,7 @@ class TestFarPush:
         m.push_armed_blocks = {"req-b": (([1, 2],), "xfer-b")}
         w.wait_for_save(m)
         _real_do_start_push_kv(w, "req-b", ([1, 2],), _registration_data("req-b"))
-        assert order == []
+        assert order == [] and cuda.set_device.call_count == 1
 
         # Commit/cancel release + replicated-PCP cancel via public hooks.
         pw = TestPushWriterNotifs._pollable_worker()

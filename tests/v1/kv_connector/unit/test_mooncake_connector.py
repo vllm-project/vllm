@@ -4373,31 +4373,40 @@ def test_far_scheduler_and_guards():
     for r in (r_clip, r_chk):
         far.track(r)
     mgr = SimpleNamespace(
-        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 64)
+        block_size=16, get_num_skipped_tokens=lambda n: max(0, n - 63)
     )
     kv = SimpleNamespace(
         coordinator=SimpleNamespace(single_type_managers=[mgr]),
-        get_block_ids_for_computed_tokens=lambda rid, n: ([0, 1, 2, 3, 4, 5, 6, 7],),
+        get_block_ids_for_computed_tokens=lambda rid, n: (
+            [10, 11, 12, 13, 14, 15, 16, 17],
+        ),
     )
     o = SimpleNamespace(
         has_sync_kv_loads=False,
         kv_checksum_scheduled=SimpleNamespace(reqs_to_send={r_chk.request_id: None}),
         num_scheduled_tokens={r_clip.request_id: 128, r_chk.request_id: 128},
     )
-    assert far.arm(o, kv) == [(r_clip, ([4, 5, 6, 7],))]
+    assert far.arm(o, kv) == [(r_clip, ([0, 0, 0, 0, 14, 15, 16, 17],))]
     assert far.finish(r_clip) and not far.finish(r_chk)
-    far.track(r_sync)
-    o_sync = SimpleNamespace(
-        has_sync_kv_loads=True,
-        kv_checksum_scheduled=None,
-        num_scheduled_tokens={r_sync.request_id: 32},
-    )
-    assert far.arm(o_sync, kv) == [] and not far.finish(r_sync)
+    for o_sync in (
+        SimpleNamespace(
+            has_sync_kv_loads=True,
+            kv_checksum_scheduled=None,
+            num_scheduled_tokens={r_sync.request_id: 32},
+        ),
+        SimpleNamespace(
+            has_sync_kv_loads=False,
+            kv_connector_block_state=SimpleNamespace(has_inflight_sync_kv_loads=True),
+            kv_checksum_scheduled=None,
+            num_scheduled_tokens={r_sync.request_id: 32},
+        ),
+    ):
+        far.track(r_sync)
+        assert far.arm(o_sync, kv) == [] and not far.finish(r_sync)
 
 
 @contextlib.contextmanager
 def _far_mc_worker(remote_tp_size: int = 1):
-    cfg = _make_worker_vllm_config("kv_producer")
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True), set_device=MagicMock())
     started, release = threading.Event(), threading.Event()
 
@@ -4405,32 +4414,17 @@ def _far_mc_worker(remote_tp_size: int = 1):
         started.set()
         assert release.wait(5)
 
-    with (
-        set_current_vllm_config(cfg),
-        patch_worker_dependencies(),
-        patch.object(mooncake_connector, "current_platform", cuda),
-    ):
-        w = MooncakeConnector(
-            cfg, KVConnectorRole.WORKER, _make_test_kv_cache_config()
-        ).connector_worker
-        assert w is not None
-        w.kv_caches_base_addr, w.block_len_per_layer = [0x1000], [4096]
-        w.kv_block_len_per_layer, w.registered_layer_indices = [4096], [0]
-        w.registered_layer_names = ["model.layers.0.self_attn"]
+    with patch.object(mooncake_connector, "current_platform", cuda):
+        w = _gqa_worker(1, kv_role="kv_producer")
+        decoder = _gqa_worker(remote_tp_size, kv_role="kv_consumer")
+        (reg,) = decoder.registered_regions
+        decoder.shutdown()
         orig_loop, w.sender_loop = w.sender_loop, asyncio.get_running_loop()
-        reg = _region(
-            0x2000,
-            block_len=4096 // remote_tp_size,
-            row_offset=-1,
-            layer_name="model.layers.0.self_attn",
-            layer_index=0,
-        )
         sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
 
         def make_pull(rid: str = "d-req-1", rank: int = 0, port: int = 54321):
-            return _xfer_meta(
-                [reg],
-                {rid: ("xfer-1", [[20, 21]])},
+            return msgspec.structs.replace(
+                _xfer_meta([reg], {rid: ("xfer-1", [[20, 21]])}),
                 remote_port=port,
                 remote_tp_size=remote_tp_size,
                 remote_tp_rank=rank,
@@ -4561,7 +4555,7 @@ async def test_far_worker_cancel_and_error_settlement():
         assert h.resp().err_reqs == ["d-req-1"] and not retry.ready.is_set()
         assert h.w.get_finished()[0] == {"p-req-1"}
 
-    # 3) Cancel while in-flight records expiry & defers free until send exits.
+    # 3) Cancel while in-flight isolates transfer_id reuse & defers free until exit.
     with _far_mc_worker() as h, patch.object(h.w, "_send_blocks", side_effect=h.block):
         await h.w._arm_send_reqs(reqs, MagicMock())
         pull = asyncio.create_task(h.w.send_kv_to_decode(b"d", h.sock, h.pull()))
@@ -4569,9 +4563,12 @@ async def test_far_worker_cancel_and_error_settlement():
         assert "xfer-1" not in h.w._expired_transfer_ids
         await h.w.record_send_reqs(cancel)
         assert "xfer-1" in h.w._expired_transfer_ids and h.w.get_finished()[0] is None
+        await h.w._arm_send_reqs({"p-retry": ("xfer-1", [[30, 31]])}, MagicMock())
+        retry = h.w.reqs_need_send["xfer-1"]
         h.release.set()
         await asyncio.wait_for(pull, timeout=5)
         assert h.w.get_finished()[0] == {"p-req-1"}
+        assert h.w.reqs_need_send.get("xfer-1") is retry and not retry.cancelled
 
     # 4) Forward sync error wakes waiting D & releases on commit.
     with _far_mc_worker() as h:

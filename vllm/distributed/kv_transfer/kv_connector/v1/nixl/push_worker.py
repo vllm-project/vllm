@@ -90,6 +90,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
     _supports_pp_hma = True
 
+    _writer_device_bound: bool = False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -299,7 +301,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         while not self._push_writer_stop.is_set():
             try:
                 # 1. D registrations to send.
-                while True:
+                while not self._push_writer_stop.is_set():
                     try:
                         rid, rd = self._reg_send_inbox.get_nowait()
                     except queue.Empty:
@@ -307,7 +309,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self._send_registration_to_p(rid, rd)
 
                 # 2. Deferred P→D pushes whose handshake just completed; do xfer now
-                while True:
+                while not self._push_writer_stop.is_set():
                     try:
                         rid, blocks, rd = self._deferred_push_inbox.get_nowait()
                     except queue.Empty:
@@ -315,7 +317,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self._do_start_push_kv(rid, blocks, rd)
 
                 # 3. P-side finished blocks; match against pending regs.
-                while True:
+                while not self._push_writer_stop.is_set():
                     try:
                         rid, blocks, transfer_id, checksums = (
                             self._finished_blocks_inbox.get_nowait()
@@ -334,7 +336,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 # 3b. Evict finished blocks for requests that have either
                 # completed (WRITE acknowledged) or whose lease expired
                 # without a D registration.
-                while True:
+                while not self._push_writer_stop.is_set():
                     try:
                         rid = self._evict_finished_inbox.get_nowait()
                     except queue.Empty:
@@ -343,13 +345,20 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     self._push_kv_checksums.pop(rid, None)
                     self._kv_ready_events.pop(rid, None)
 
+                if self._push_writer_stop.is_set():
+                    break
+
                 # 4. NIXL notifs: route PUSH_REG; forward the rest.
                 for notifs in self.nixl_wrapper.get_new_notifs().values():
                     for notif in notifs:
+                        if self._push_writer_stop.is_set():
+                            break
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(notif)
                         else:
                             self._pending_completion_notifs.put(notif)
+                    if self._push_writer_stop.is_set():
+                        break
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
 
@@ -620,7 +629,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         )
 
         if (event := self._kv_ready_events.pop(request_id, None)) is not None:
-            current_platform.set_device(self.device_id)  # device is per-thread
+            if not self._writer_device_bound:
+                current_platform.set_device(self.device_id)
+                self._writer_device_bound = True
             event.synchronize()
             if self._push_writer_stop.is_set():
                 return

@@ -2478,12 +2478,13 @@ class MooncakeConnectorWorker:
                                 continue
                             if send_meta.cancelled:
                                 if (
+                                    self.reqs_need_send.get(send_meta.transfer_id)
+                                    is send_meta
+                                ):
                                     self._drop_transfer(
                                         send_meta.transfer_id, abort=True
                                     )
-                                    is not None
-                                ):
-                                    self.finished_sending_reqs.add(send_meta.p_req_id)
+                                self.finished_sending_reqs.add(send_meta.p_req_id)
                             elif (
                                 not send_meta.awaiting_commit
                                 and send_meta.need_send
@@ -3404,10 +3405,8 @@ class MooncakeConnectorWorker:
             aborted_meta = self.reqs_need_send.get(transfer_id)
             if aborted_meta is not None:
                 aborted_meta.cancelled = True
-                if aborted_meta.sending:
-                    continue  # the in-flight pull reports it
                 self._drop_transfer(transfer_id, abort=True)
-                if aborted_meta.awaiting_commit:
+                if not aborted_meta.sending and aborted_meta.awaiting_commit:
                     # Armed: the scheduler holds its blocks until reported.
                     self.finished_sending_reqs.add(aborted_meta.p_req_id)
 
@@ -3445,7 +3444,7 @@ class MooncakeConnectorWorker:
                 else:
                     send_meta.ready.set()
             return
-        lease = self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        lease = self.worker_config.kv_retention_timeout
         for send_meta in armed:
             # Skip sends cancelled while the forward was still running.
             if self.reqs_need_send.get(send_meta.transfer_id) is send_meta:
@@ -3482,11 +3481,13 @@ class MooncakeConnectorWorker:
                 for req_id, (_, block_ids) in metadata.reqs_to_send.items()
                 if block_ids
             )
+            for transfer_id in metadata.reqs_to_commit | metadata.reqs_not_processed:
+                if (
+                    armed_req_id := self._pcp_armed_reqs.pop(transfer_id, None)
+                ) is not None:
+                    self.finished_sending_reqs.add(armed_req_id)
             for req_id, (transfer_id, _) in metadata.reqs_to_arm.items():
                 self._pcp_armed_reqs[transfer_id] = req_id
-            for transfer_id in metadata.reqs_to_commit | metadata.reqs_not_processed:
-                if (req_id := self._pcp_armed_reqs.pop(transfer_id, None)) is not None:
-                    self.finished_sending_reqs.add(req_id)
         elif (
             metadata.reqs_to_send
             or metadata.reqs_not_processed

@@ -1170,7 +1170,10 @@ class ForwardAnchoredSends:
         """Return tracked requests finishing prefill this step with prompt blocks."""
         if not self._pending:
             return []
-        if scheduler_output.has_sync_kv_loads:
+        block_state = getattr(scheduler_output, "kv_connector_block_state", None)
+        if scheduler_output.has_sync_kv_loads or (
+            block_state is not None and block_state.has_inflight_sync_kv_loads
+        ):
             self._pending.clear()
             return []
         assert kv_cache_manager is not None
@@ -1181,10 +1184,10 @@ class ForwardAnchoredSends:
         )
         managers = kv_cache_manager.coordinator.single_type_managers
         armed: list[tuple[Request, tuple[list[int], ...]]] = []
-        for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
-            req = self._pending.get(req_id)
+        for req_id, req in list(self._pending.items()):
+            num_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
             if (
-                req is None
+                num_tokens is None
                 or req.num_computed_tokens + num_tokens < req.num_prompt_tokens
             ):
                 continue
@@ -1195,10 +1198,19 @@ class ForwardAnchoredSends:
                 req_id, req.num_prompt_tokens
             )
             prompt_blocks = tuple(
-                blocks[
-                    mgr.get_num_skipped_tokens(req.num_prompt_tokens)
-                    // mgr.block_size :
-                ]
+                (
+                    # Mirror remove_skipped_blocks(): pad with NULL_BLOCK_ID (0)
+                    # to preserve block-count parity with the consumer.
+                    [0] * n_skip + blocks[n_skip:]
+                    if (
+                        n_skip := min(
+                            max(0, mgr.get_num_skipped_tokens(req.num_prompt_tokens))
+                            // mgr.block_size,
+                            len(blocks),
+                        )
+                    )
+                    else blocks
+                )
                 for blocks, mgr in zip(block_ids, managers, strict=True)
             )
             if not any(prompt_blocks):
