@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import subprocess
+import sys
 import threading
 
 import numpy as np
@@ -296,6 +298,72 @@ def test_set_default_torch_num_threads_restores_after_exception(
         assert torch.get_num_threads() == 4
         raise RuntimeError("expected failure")
     assert torch.get_num_threads() == 1
+
+
+def test_set_default_torch_num_threads_failed_entry_and_nested_scope(
+    restore_torch_threads,
+) -> None:
+    torch.set_num_threads(2)
+    with pytest.raises(RuntimeError), set_default_torch_num_threads(0):
+        pytest.fail("invalid thread count entered the scope")
+
+    with set_default_torch_num_threads(4):
+        assert torch.get_num_threads() == 4
+        with set_default_torch_num_threads(1):
+            assert torch.get_num_threads() == 1
+        assert torch.get_num_threads() == 4
+        with pytest.raises(RuntimeError), set_default_torch_num_threads(0):
+            pytest.fail("invalid nested thread count entered the scope")
+        assert torch.get_num_threads() == 4
+    assert torch.get_num_threads() == 2
+
+
+@pytest.mark.parametrize("omp", ["0", "-1"])
+def test_set_default_torch_num_threads_nonpositive_omp(
+    restore_torch_threads, monkeypatch: pytest.MonkeyPatch, omp: str
+) -> None:
+    torch.set_num_threads(2)
+    monkeypatch.setenv("OMP_NUM_THREADS", omp)
+    with set_default_torch_num_threads():
+        assert torch.get_num_threads() == 1
+    assert torch.get_num_threads() == 2
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux fork")
+def test_set_default_torch_num_threads_fork_does_not_inherit_parent_scopes():
+    # Use an isolated process so no initialized CUDA or OpenMP work from pytest
+    # is inherited by the forked child.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import multiprocessing as mp
+import torch
+from vllm.utils.torch_utils import set_default_torch_num_threads
+
+def child():
+    torch.set_num_threads(2)
+    with set_default_torch_num_threads(3):
+        assert torch.get_num_threads() == 3
+    assert torch.get_num_threads() == 2
+
+torch.set_num_threads(2)
+with set_default_torch_num_threads(1):
+    p = mp.get_context("fork").Process(target=child)
+    p.start()
+    p.join(timeout=15)
+    if p.is_alive():
+        p.kill()
+        p.join()
+    assert p.exitcode == 0, p.exitcode
+    assert torch.get_num_threads() == 1
+assert torch.get_num_threads() == 2
+""",
+        ],
+        check=True,
+        timeout=60,
+    )
 
 
 @pytest.mark.parametrize("exit_order", ["a_first", "b_first"])

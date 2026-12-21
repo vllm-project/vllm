@@ -344,6 +344,19 @@ _torch_num_threads_active: list[int] = []
 _torch_num_threads_saved: int | None = None
 
 
+def _reset_torch_num_threads_after_fork() -> None:
+    global _torch_num_threads_lock, _torch_num_threads_saved
+
+    # A child inherits the thread setting, but not the parent's live scopes.
+    _torch_num_threads_lock = threading.Lock()
+    _torch_num_threads_active.clear()
+    _torch_num_threads_saved = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_torch_num_threads_after_fork)
+
+
 @contextlib.contextmanager
 def set_default_torch_num_threads(num_threads: int | None = None):
     """Sets the default number of threads for PyTorch to the given value.
@@ -361,7 +374,7 @@ def set_default_torch_num_threads(num_threads: int | None = None):
         num_threads = 1
 
         try:
-            num_threads = int(os.environ["OMP_NUM_THREADS"])
+            num_threads = max(1, int(os.environ["OMP_NUM_THREADS"]))
         except KeyError:
             logger.debug_once(
                 "OMP_NUM_THREADS is not set; defaulting Torch threads to %d.",
@@ -373,22 +386,30 @@ def set_default_torch_num_threads(num_threads: int | None = None):
                 num_threads,
             )
 
-    with _torch_num_threads_lock:
-        if not _torch_num_threads_active:
-            _torch_num_threads_saved = torch.get_num_threads()
+    lock = _torch_num_threads_lock
+    with lock:
+        old_num_threads = (
+            torch.get_num_threads() if not _torch_num_threads_active else None
+        )
+        # Only register the scope once the setting succeeds.
+        torch.set_num_threads(min([num_threads, *_torch_num_threads_active]))
+        if old_num_threads is not None:
+            _torch_num_threads_saved = old_num_threads
         _torch_num_threads_active.append(num_threads)
-        torch.set_num_threads(min(_torch_num_threads_active))
 
     try:
         yield
     finally:
-        with _torch_num_threads_lock:
-            _torch_num_threads_active.remove(num_threads)
-            if _torch_num_threads_active:
-                torch.set_num_threads(min(_torch_num_threads_active))
-            elif _torch_num_threads_saved is not None:
-                torch.set_num_threads(_torch_num_threads_saved)
-                _torch_num_threads_saved = None
+        # A scope entered before a fork does not belong to the child.
+        if lock is _torch_num_threads_lock:
+            with lock:
+                _torch_num_threads_active.remove(num_threads)
+                if _torch_num_threads_active:
+                    torch.set_num_threads(min(_torch_num_threads_active))
+                elif _torch_num_threads_saved is not None:
+                    saved = _torch_num_threads_saved
+                    _torch_num_threads_saved = None
+                    torch.set_num_threads(saved)
 
 
 @contextlib.contextmanager

@@ -4,11 +4,13 @@
 import asyncio
 import threading
 
+import numpy as np
 import pytest
 import torch
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.multimodal.audio import resample_audio_torchaudio
 from vllm.multimodal.utils import encode_image_url
 from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.renderers.hf import HfRenderer
@@ -153,11 +155,11 @@ def test_async_process_multimodal_uses_bounded_threads_and_preserves_sync_and_wa
 
 
 @pytest.mark.parametrize("exit_order", ["mm_first", "other_first"])
-def test_async_process_multimodal_interleaved_with_single_thread_scope(
+def test_async_process_multimodal_interleaved_with_audio_resampling(
     monkeypatch: pytest.MonkeyPatch, exit_order: str
 ) -> None:
-    """Concurrent 4-thread `render_chat_async` and a 1-thread scope on another
-    thread (e.g. `resample_audio_torchaudio`) must not leak threads or corrupt
+    """Concurrent `render_chat_async` and audio resampling on another
+    thread must not leak threads or corrupt
     outputs regardless of exit order, and subsequent requests must still work."""
     original_threads = torch.get_num_threads()
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
@@ -165,6 +167,8 @@ def test_async_process_multimodal_interleaved_with_single_thread_scope(
     monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 16)
 
     messages = _image_messages()
+    audio = np.linspace(-0.5, 0.5, 4800, dtype=np.float32)
+    audio_ref = resample_audio_torchaudio(audio, orig_sr=48000, target_sr=16000)
 
     async def _run() -> None:
         loop = asyncio.get_running_loop()
@@ -188,6 +192,7 @@ def test_async_process_multimodal_interleaved_with_single_thread_scope(
             mm_done = threading.Event()
             observed_mm: list[int] = []
             observed_other: list[int] = []
+            audio_outputs = []
 
             mm_processor = renderer.get_mm_processor()
             orig_apply = mm_processor.apply
@@ -209,6 +214,9 @@ def test_async_process_multimodal_interleaved_with_single_thread_scope(
                 with set_default_torch_num_threads(1):
                     observed_other.append(torch.get_num_threads())
                     other_entered.set()
+                    audio_outputs.append(
+                        resample_audio_torchaudio(audio, orig_sr=48000, target_sr=16000)
+                    )
                     if exit_order == "mm_first":
                         assert mm_done.wait(timeout=10)
                 other_done.set()
@@ -216,17 +224,18 @@ def test_async_process_multimodal_interleaved_with_single_thread_scope(
             torch.set_num_threads(1)
             await loop.run_in_executor(renderer._mm_executor, torch.set_num_threads, 1)
 
-            other_thread = threading.Thread(target=concurrent_single_thread_worker)
-            other_thread.start()
-            _, interleaved_inputs = await renderer.render_chat_async(
-                [messages], ChatParams()
-            )
-            mm_done.set()
-            other_thread.join(timeout=10)
-            assert not other_thread.is_alive()
+            other_future = loop.run_in_executor(None, concurrent_single_thread_worker)
+            try:
+                _, interleaved_inputs = await renderer.render_chat_async(
+                    [messages], ChatParams()
+                )
+            finally:
+                mm_done.set()
+                await asyncio.wait_for(other_future, timeout=15)
 
             assert observed_mm == [4]
             assert observed_other == [1]
+            np.testing.assert_array_equal(audio_outputs[0], audio_ref)
             assert torch.get_num_threads() == 1
             _assert_mm_outputs_match(interleaved_inputs[0], ref_inputs[0])
 
