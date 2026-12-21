@@ -337,6 +337,7 @@ class MoRIIOWriter:
                     "Write task failed for request %s, marking done",
                     task.request_id,
                 )
+                self.worker._invalidate_peer(task.dst_engine_id)
                 self._mark_request_done(task.transfer_id)
 
     def _process_deferred_tasks(self) -> None:
@@ -362,6 +363,7 @@ class MoRIIOWriter:
                         "Deferred write task failed for request %s, marking done",
                         task.request_id,
                     )
+                    self.worker._invalidate_peer(task.dst_engine_id)
                     self._mark_request_done(task.transfer_id)
             elif (
                 now - task.enqueue_time > defer_timeout
@@ -498,6 +500,7 @@ class MoRIIOWriter:
             if task.transfer_state is not None and task.transfer_state.cancelled:
                 return
             request_info = self._get_remote_alloc_info(task.transfer_id)
+            request_info.dst_engine_id = task.dst_engine_id
             request_info.completion_request_id = task.request_id
             # Resolve the final notify endpoints under the lock so finalize
             # only reads them.
@@ -878,7 +881,12 @@ class MoRIIOWriter:
             bytes_written = request_info.bytes_written
 
         # Wait for this request's transfers to complete.
-        self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+        try:
+            self.worker.moriio_wrapper.waiting_for_transfer_complete(transfer_statuses)
+        except TransferError:
+            if request_info.dst_engine_id is not None:
+                self.worker._invalidate_peer(request_info.dst_engine_id)
+            raise
 
         # Consider using RDMA immediate data in decode side
         # to eliminate the need for this notification.

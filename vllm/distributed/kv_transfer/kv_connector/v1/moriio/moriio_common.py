@@ -119,6 +119,7 @@ class RemoteAllocInfo:
     writes_done: int = 0
     writes_expected: int | None = None
     decode_dp_rank: int = 0
+    dst_engine_id: str | None = None
     completion_request_id: str | None = None
     completion_notify_port: int | None = None
     completion_remote_ip: str | None = None
@@ -659,18 +660,22 @@ class ReqMeta:
 
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
-    blocks_to_zero: set[int]
+    blocks_to_zero: set[int] = field(default_factory=set)
     # WRITE producer: transfers whose decode blocks arrived, or that the decode
     # released without allocating (prefill_admission="after_decode_alloc").
     allocated_transfer_ids: set[TransferId] = field(default_factory=set)
+    invalidated_peers: set[EngineId] = field(default_factory=set)
 
     def aggregate(
         self, other: KVConnectorWorkerMetadata
     ) -> "MoRIIOConnectorWorkerMetadata":
         assert isinstance(other, MoRIIOConnectorWorkerMetadata)
         return MoRIIOConnectorWorkerMetadata(
-            self.blocks_to_zero | other.blocks_to_zero,
-            self.allocated_transfer_ids | other.allocated_transfer_ids,
+            blocks_to_zero=self.blocks_to_zero | other.blocks_to_zero,
+            allocated_transfer_ids=(
+                self.allocated_transfer_ids | other.allocated_transfer_ids
+            ),
+            invalidated_peers=self.invalidated_peers | other.invalidated_peers,
         )
 
 
@@ -683,6 +688,7 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
         self.order_reads_after_compute_stream = False
         self.unzeroed_read_block_ids: set[int] = set()
+        self.invalidated_peers: set[EngineId] = set()
 
     def __repr__(self):
         return (
@@ -693,7 +699,8 @@ class MoRIIOConnectorMetadata(KVConnectorMetadata):
             f"transfer_id_to_request_id={self.transfer_id_to_request_id}, "
             f"order_reads_after_compute_stream="
             f"{self.order_reads_after_compute_stream}, "
-            f"unzeroed_read_block_ids={self.unzeroed_read_block_ids}"
+            f"unzeroed_read_block_ids={self.unzeroed_read_block_ids}, "
+            f"invalidated_peers={self.invalidated_peers}"
         )
 
     def add_new_req(
