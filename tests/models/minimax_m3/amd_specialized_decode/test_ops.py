@@ -37,6 +37,9 @@ import flydsl.expr as fx  # noqa: E402
 from tests.models.minimax_m3.amd_specialized_decode import (  # noqa: E402
     _xcd_stress as xs,
 )
+from tests.models.minimax_m3.amd_specialized_decode._reference import (  # noqa: E402
+    reference_experts,
+)
 from vllm.models.minimax_m3.amd.ops.gemma_rmsnorm import (  # noqa: E402
     gemma_fused_add_rmsnorm,
 )
@@ -84,17 +87,24 @@ def weights():
         )
 
     def param(t):
-        return torch.nn.Parameter(t, requires_grad=False)
+        return torch.nn.Parameter(t.clone(), requires_grad=False)
 
+    raw = SimpleNamespace(
+        w13=codes(E, 2 * INTER, H // 2),
+        w2=codes(E, H, INTER // 2),
+        s13=scales(E, 2 * INTER, H // 32),
+        s2=scales(E, H, INTER // 32),
+    )
     w13, w2, s13, s2, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         layer=torch.nn.Module(),
-        w13_weight=param(codes(E, 2 * INTER, H // 2)),
-        w2_weight=param(codes(E, H, INTER // 2)),
-        w13_weight_scale=param(scales(E, 2 * INTER, H // 32)),
-        w2_weight_scale=param(scales(E, H, INTER // 32)),
+        w13_weight=param(raw.w13),
+        w2_weight=param(raw.w2),
+        w13_weight_scale=param(raw.s13),
+        w2_weight_scale=param(raw.s2),
     )
     return SimpleNamespace(
+        raw=raw,
         w13=w13,
         w2=w2,
         s13=s13,
@@ -102,25 +112,6 @@ def weights():
         post_norm=torch.randn(H, device=dev, generator=g).mul(0.1).bfloat16(),
         router=torch.randn(ffn.EXPERTS, H, device=dev, generator=g).mul(0.02),
         router_bias=torch.randn(ffn.EXPERTS, device=dev, generator=g).mul(0.01),
-    )
-
-
-def _native_experts(x, w, ids, wts):
-    from aiter import ActivationType, QuantType
-    from aiter.fused_moe import fused_moe
-
-    return fused_moe(
-        x,
-        w.w13,
-        w.w2,
-        wts,
-        ids,
-        activation=ActivationType.Swiglu,
-        quant_type=QuantType.per_1x32,
-        w1_scale=w.s13,
-        w2_scale=w.s2,
-        gate_mode="separated",
-        swiglu_limit=ffn.LIMIT,
     )
 
 
@@ -135,7 +126,7 @@ def _native_route(logits, bias):
 
 
 def _clear_choices(logits, bias, margin):
-    """Rows whose 4th and 5th biased scores differ by more than ``margin``."""
+    """Rows whose 4th and 5th biased scores differ by more than `margin`."""
     top = (logits.sigmoid() + bias).topk(ffn.TOPK + 1, dim=-1).values
     return (top[:, ffn.TOPK - 1] - top[:, ffn.TOPK]) > margin
 
@@ -203,7 +194,7 @@ def _run(weights, s, seed=1, inputs=None, slots=None):
 @pytest.mark.parametrize("s", [1, 3, 16])
 def test_ffn_stages_match_native(weights, s):
     """Seam residual (exact), Gemma norm, FP32 router, top-4 and the shared +
-    routed A16W4 experts, each against its native op."""
+    routed A16W4 experts, each against its native op or an FP32 reference."""
     r = _run(weights, s)
     want_x, want_res = gemma_fused_add_rmsnorm(
         r.part, r.residual, weights.post_norm, ffn.EPS
@@ -231,7 +222,7 @@ def test_ffn_stages_match_native(weights, s):
     shared = torch.full((s, 1), ffn.SHARED, dtype=torch.int32, device=r.x.device)
     all_ids = torch.cat([r.ids, shared], 1)
     all_wts = torch.cat([r.wts, torch.ones_like(r.wts[:, :1])], 1)
-    cos, rel = _metrics(r.out, _native_experts(r.x, weights, all_ids, all_wts))
+    cos, rel = _metrics(r.out, reference_experts(r.x, weights.raw, all_ids, all_wts))
     assert cos > 0.9999 and rel < 1e-2
 
 
@@ -369,8 +360,8 @@ def test_fail_stop_sites(weights, build, arm, final, want):
 
 
 def _reset_executor(runner, monkeypatch, agree):
-    """A TP1 FfnExecutor over ``runner`` that resets every 3 output steps, its
-    TP agreement ``agree``."""
+    """A TP1 FfnExecutor over `runner` that resets every 3 output steps, its
+    TP agreement `agree`."""
     from vllm.models.minimax_m3.amd.specialized_decode.runtime import executor as ex
 
     monkeypatch.setattr(ex, "tp_agree", agree)
@@ -467,11 +458,11 @@ def _disassemble(compiled):
 
 
 def test_isa_encodes_the_handoff_contract(weights):
-    """The linked TP4 S=1 kernel has the shapes ``mono/sync.py`` argues from:
+    """The linked TP4 S=1 kernel has the shapes `mono/sync.py` argues from:
     every system-scope access one aligned 64-bit pair or the 32-bit error
     word; no buffer op carries cache bits; every global access (only hand-offs
-    use them) carries ``sc1``, alone for agent scope, and every agent store /
-    load form ``mono/sync.py`` uses is lowered that way; the handshake's
+    use them) carries `sc1`, alone for agent scope, and every agent store /
+    load form `mono/sync.py` uses is lowered that way; the handshake's
     system release is a write-back then a drain, its acquire a drain then an
     invalidate, and (performance policy) no other L2 maintenance remains."""
     dev = torch.device("cuda")
@@ -543,7 +534,7 @@ def _launch_handoff_probe(
 
 
 def test_isa_orders_handoff_data_around_av_none_fences():
-    """The agent ``av none`` release / acquire on gfx950: a completion wait,
+    """The agent `av none` release / acquire on gfx950: a completion wait,
     not an L2 write-back / invalidate, between the data stores and the pair
     store, and between the pair load and the data loads (the data's addresses
     do not depend on the pair, so only the acquire orders them)."""
@@ -582,7 +573,7 @@ XCD_LAUNCHES = int(os.environ.get("MINIMAX_M3_XCD_STRESS_LAUNCHES", "200"))
 
 def test_handoffs_between_xcds():
     """The same-GPU hand-off protocol under the adversarial one-GPU stress
-    (``_xcd_stress.py``): every hand-off between CTAs on different XCDs
+    (`_xcd_stress.py`): every hand-off between CTAs on different XCDs
     delivers the producer's current payload, and no wait times out."""
     _writable_flydsl_cache()
     cus = current_platform.num_compute_units(torch.accelerator.current_device_index())
@@ -701,7 +692,7 @@ def test_peer_handoffs_under_rank_skew():
     """TP4 over XGMI: four ranks replay graphs of three widths, alternating two
     payload sets (half ending in the step-end fault handshake), with random
     per-rank device delays before every launch and the executor's collective
-    epoch reset every ``RESET_EVERY`` launches. Every launch reproduces its
+    epoch reset every `RESET_EVERY` launches. Every launch reproduces its
     first result bit for bit, the reduced output matches across ranks, and no
     wait times out."""
     from vllm.utils.network_utils import get_open_port

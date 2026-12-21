@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import warnings
 from collections.abc import Generator
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import partial_json_parser
@@ -38,6 +40,7 @@ from vllm.entrypoints.generate.base.protocol import (
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
@@ -172,9 +175,9 @@ def fix_tool_call_tokenization(
 def encode_mistral_output(tokenizer: MistralTokenizer, text: str) -> list[int]:
     """Encode generated output with control markers as their special-token ids.
 
-    Real generation emits ``[TOOL_CALLS]``/``[ARGS]`` as single control tokens.
+    Real generation emits `[TOOL_CALLS]`/`[ARGS]` as single control tokens.
     Encoding the marker *strings* can instead glue them to neighbours (e.g.
-    ``}[``) and yield literal text tokens, which the id-based engine never sees.
+    `}[`) and yield literal text tokens, which the id-based engine never sees.
     Split on the markers and insert their special ids so the token stream
     matches real generation.
     """
@@ -1925,6 +1928,28 @@ def test_adjust_request_non_mistral_tokenizer(
     assert result.skip_special_tokens is expected_skip
 
 
+@pytest.mark.parametrize("responses", [True, False])
+def test_adjust_request_mistral_tokenizer_keeps_skip_special_tokens(
+    mistral_tool_parser: MistralToolParser, responses: bool
+) -> None:
+    # MistralTokenizer keeps the parser's markers with skip_special_tokens=True,
+    # and forcing False corrupts byte-fallback text (e.g. Korean).
+    request = (
+        ResponsesRequest(
+            model="m", input="hi", tools=[{"type": "function", "name": "f"}]
+        )
+        if responses
+        else _make_request()
+    )
+    with patch.object(
+        type(mistral_tool_parser.model_tokenizer),
+        "supports_grammar",
+        new_callable=lambda: property(lambda self: False),
+    ):
+        result = mistral_tool_parser.adjust_request(request)
+    assert result.skip_special_tokens is None
+
+
 @pytest.mark.parametrize(
     "so_kwargs",
     [
@@ -2266,6 +2291,59 @@ def test_grammar_from_parser_set_by_adjust_request(
     result = mistral_tool_parser.adjust_request(request)
     assert isinstance(result, ChatCompletionRequest)
     assert result._grammar_from_parser is True
+
+
+@pytest.mark.parametrize("mutated_arguments", [False, True])
+def test_adjust_request_no_pydantic_serialization_warnings(
+    mistral_tool_parser: MistralToolParser,
+    mutated_arguments: bool,
+) -> None:
+    request = _make_request(
+        messages=[
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "wd7bVISaP",
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": '{"city": "Paris"}',
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "wd7bVISaP",
+                "content": "Sunny, 20C",
+            },
+        ]
+    )
+    if mutated_arguments:
+        # Simulate _postprocess_messages mutating function.arguments in place.
+        cast(Any, request.messages[1])["tool_calls"][0]["function"]["arguments"] = {
+            "city": "Paris"
+        }
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = mistral_tool_parser.adjust_request(request)
+
+    pydantic_warnings = [
+        w
+        for w in caught
+        if "Pydantic serializer warnings" in str(w.message)
+        or "PydanticSerializationUnexpectedValue" in str(w.message)
+    ]
+    assert pydantic_warnings == []
+    assert isinstance(result, ChatCompletionRequest)
+    assert result._grammar_from_parser is True
+    assert result.structured_outputs is not None
+    assert isinstance(result.structured_outputs.grammar, str)
+    assert len(result.structured_outputs.grammar) > 0
 
 
 @pytest.mark.parametrize("driver", ["legacy", "engine"])

@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MiniMax M3 lightning indexer over NVFP4 index-K pages on ROCm (gfx950).
 
-Keys score as ``e4m3_rn_satfinite(e2m1 * scale)`` with AITER's init / local
+Keys score as `e4m3_rn_satfinite(e2m1 * scale)` with AITER's init / local
 sentinels; the top-k writes logical block ids for the NVFP4 attend, no page
-table. With ``indexer_decode_cp`` at TP4, decode steps of 4 rows per request
-and at most 256 requests score context-parallel (``ops/index_cp``).
+table. With `indexer_decode_cp` at TP4, decode steps 4/8 rows
+per request (DSpark 3/7) and at most 256 4-row requests score
+context-parallel (`ops/index_cp`).
 """
 
 import torch
@@ -13,6 +14,7 @@ import torch
 from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.models.minimax_m3.amd import akr_attn, akr_config
 from vllm.models.minimax_m3.amd.indexer_msa import (
     MSA_INDEX_HEAD_DIM,
     MSA_SCORE_TYPE,
@@ -22,7 +24,10 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
     MiniMaxM3IndexerMSAMetadata,
     _score_width,
 )
-from vllm.models.minimax_m3.common.indexer import MiniMaxM3IndexerImpl
+from vllm.models.minimax_m3.common.indexer import (
+    MiniMaxM3IndexerDecodeMetadata,
+    MiniMaxM3IndexerImpl,
+)
 from vllm.platforms import current_platform
 from vllm.v1.worker.ubatching import dbo_enabled
 
@@ -30,9 +35,27 @@ logger = init_logger(__name__)
 
 # Index heads per rank (TP4 / TP2 / TP1).
 NUM_INDEX_HEADS = (1, 2, 4)
-# Decode CP: rows per request (DSpark 3) and the request cap.
+# Decode CP: rows per request (DSpark 3); DSpark 7 splits each request in two.
 CP_QUERY_LEN = 4
-CP_MAX_REQS = 256
+# DSpark 7 steps with fewer requests than this score locally: CP's cross-rank
+# hops cost a fixed ~13 us a layer, more than the single-head scorer below it.
+# The batch's context is unknown at CUDA graph capture, so the gate is by count.
+CP_MIN_REQS = 3
+
+
+def _cp_requests(
+    d: MiniMaxM3IndexerDecodeMetadata,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DSpark 7's 8-row requests as 4-row CP requests: two on its block table
+    row, the first 4 tokens shorter, so every row keeps its causal length.
+
+    The scorer takes 8-row requests directly (one page read for both halves);
+    this split form is kept as the reference the tests compare against."""
+    if d.decode_query_len == CP_QUERY_LEN:
+        return d.block_table, d.seq_lens
+    first = (d.seq_lens - CP_QUERY_LEN).clamp_(min=0)  # padding stays 0
+    seq_lens = torch.stack((first, d.seq_lens), dim=1).flatten()
+    return d.block_table.repeat_interleave(2, dim=0), seq_lens
 
 
 def rocm_nvfp4_indexer_unsupported_reason(
@@ -112,6 +135,11 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
         )
         if reason is not None:
             raise ValueError(f"MiniMax M3 NVFP4 indexer on ROCm {reason}")
+        # the prefill top-16 on amd_kernels (route "indexer") unless it says why not
+        self.akr_prefill = akr_config.on("indexer")
+        if self.akr_prefill and (why := akr_attn.index_prefill_blocker(self)):
+            logger.warning_once("amd_kernels prefill indexer stays stock (%s)", why)
+            self.akr_prefill = False
 
     def _new_score(self, rows: int, max_seq_len: int) -> torch.Tensor:
         """Uninitialized: the scorer writes every block the top-k reads."""
@@ -133,9 +161,9 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
             cp is None
             # The push has no back-pressure; under DBO no all-reduce orders it.
             or dbo_enabled()
+            or (query_len == 2 * CP_QUERY_LEN and num_decodes < CP_MIN_REQS)
             or self.num_index_heads != 1
-            or query_len != CP_QUERY_LEN
-            or num_decodes > CP_MAX_REQS
+            or query_len not in (CP_QUERY_LEN, 2 * CP_QUERY_LEN)
             or num_decodes * query_len > cp.max_rows
         ):
             return None
@@ -176,12 +204,19 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
 
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
-        if md.num_decodes > 0:
+        if md.num_decodes > 0 and akr_config.on("indexer"):
+            # run by this layer's sparse decode (akr_attn.decode)
+            akr_attn.index_decode(
+                self, iq[:nd], kv, md.decode, self.init_blocks, self.local_blocks
+            )
+            decode_topk = buf[:, :nd, :]
+        elif md.num_decodes > 0:
             d = md.decode
             assert d is not None
             cp = self._decode_cp(md.num_decodes, d.decode_query_len)
             if cp is not None:
-                # A view of the receive buffer, valid until the next call.
+                # A view of the receive buffer, valid until the next call. An
+                # 8-row (DSpark 7) request scores both 4-row groups per page.
                 score = cp.score_push(
                     iq[:nd, 0],
                     kv,
@@ -190,6 +225,7 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                     self.init_blocks,
                     self.local_blocks,
                     _score_width(d.max_seq_len, self.block_size),
+                    query_len=d.decode_query_len,
                 )
             else:
                 score = self._new_score(nd, d.max_seq_len)
@@ -213,7 +249,14 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 query_len=d.decode_query_len,
             )
 
-        if md.num_prefills > 0:
+        if md.num_prefills > 0 and self.akr_prefill:
+            p = md.prefill
+            assert p is not None and md.prefill_num_valid_pages is not None
+            prefill_topk = buf[:, nd:num_tokens, :]
+            akr_attn.index_prefill(
+                self, iq[nd:], kv, p, md.prefill_num_valid_pages, prefill_topk
+            )
+        elif md.num_prefills > 0:
             p = md.prefill
             assert p is not None and md.prefill_num_valid_pages is not None
             score = self._new_score(num_tokens - nd, p.max_seq_len)

@@ -13,6 +13,7 @@ import torch
 
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
+from vllm.models.minimax_m3.amd import akr_attn, akr_config
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
@@ -27,6 +28,11 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
 class MiniMaxM3SparseRocmNvfp4MetadataBuilder(MiniMaxM3SparseMetadataBuilder):
     """Adds each prefill token's request and absolute position."""
+
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        # The NVFP4 decode kernel scores uniform per-request query rows.
+        return False
 
     def build(
         self,
@@ -112,7 +118,9 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         query: torch.Tensor,
         kv_cache: torch.Tensor,
         output: torch.Tensor,
+        quant_out: tuple[torch.Tensor, torch.Tensor, int] | None = None,
     ) -> torch.Tensor:
+        """`quant_out` (`akr_attn.oproj_quant`): the decode's MXFP8 output."""
         from vllm.models.minimax_m3.amd.ops.nvfp4_prefill.host import (
             minimax_m3_nvfp4_sparse_prefill,
         )
@@ -120,6 +128,8 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
             minimax_m3_nvfp4_sparse_decode_fly,
         )
 
+        if akr_config.on("attention"):  # amd_kernels, the same call contract
+            minimax_m3_nvfp4_sparse_prefill = akr_attn.kernels().sparse_prefill
         attn_metadata = get_forward_context().attn_metadata
         if not isinstance(attn_metadata, dict):
             return output  # profiling run; caches unbound
@@ -135,7 +145,20 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
         k_scale = layer._k_scale  # type: ignore[attr-defined]
         v_scale = layer._v_scale  # type: ignore[attr-defined]
 
-        if md.num_decodes > 0:
+        if md.num_decodes > 0 and akr_config.on("attention"):
+            akr_attn.decode(
+                layer,
+                q[:nd].contiguous(),
+                kv_cache,
+                topk[:, :nd, :],
+                md.decode,
+                self.scale,
+                out[:nd],
+                k_scale,
+                v_scale,
+                quant_out,
+            )
+        elif md.num_decodes > 0:
             d = md.decode
             assert d is not None
             minimax_m3_nvfp4_sparse_decode_fly(
@@ -168,3 +191,43 @@ class MiniMaxM3SparseRocmNvfp4Impl(MiniMaxM3SparseImpl):
                 v_scale=v_scale,
             )
         return output
+
+    def forward_decode_mxfp8(
+        self,
+        layer: AttentionLayer,
+        query: torch.Tensor,
+        kv_cache: torch.Tensor,
+        out_q: torch.Tensor,
+        out_scale: torch.Tensor,
+    ) -> None:
+        """`forward` of a decode-only batch with the output emitted as MXFP8
+        (E4M3 values `out_q` [tokens, H * D], row-major E8M0 scales
+        `out_scale` [tokens, H * D / 32]) for the o_proj that follows, instead
+        of bf16. Equal to `mxfp8_e4m3_quantize` of the bf16 output."""
+        from vllm.models.minimax_m3.amd.ops.nvfp4_sparse_decode.host import (
+            minimax_m3_nvfp4_sparse_decode_fly,
+        )
+
+        md = get_forward_context().attn_metadata[layer.layer_name]  # type: ignore[attr-defined,index]
+        assert isinstance(md, MiniMaxM3SparseMetadata)
+        assert md.num_prefills == 0 and md.num_decodes > 0
+        d = md.decode
+        assert d is not None
+        nd = md.num_decode_tokens
+        topk = layer.topk_indices_buffer  # type: ignore[attr-defined]
+        assert topk is not None
+        q = query[:nd].view(-1, self.num_heads, self.head_size)
+        minimax_m3_nvfp4_sparse_decode_fly(
+            q.contiguous(),
+            kv_cache,
+            topk[:, :nd, :],
+            d.block_table,
+            d.seq_lens,
+            self.scale,
+            None,
+            k_scale=layer._k_scale,  # type: ignore[attr-defined]
+            v_scale=layer._v_scale,  # type: ignore[attr-defined]
+            decode_query_len=d.decode_query_len,
+            out_q=out_q[:nd],
+            out_scale=out_scale[:nd],
+        )
