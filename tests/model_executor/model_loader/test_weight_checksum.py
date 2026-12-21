@@ -7,8 +7,9 @@ import pytest
 import torch
 import torch.nn as nn
 from torch.testing._internal.two_tensor import TwoTensor
+from transformers import LlamaConfig
 
-from vllm.config import ParallelConfig
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
@@ -16,6 +17,7 @@ from vllm.model_executor.model_loader.weight_checksum import (
     has_weight_data,
     zero_weights,
 )
+from vllm.v1.engine import DISTRIBUTED_RESET_CONFLICT_NOTE
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.weight_checker import (
@@ -110,24 +112,43 @@ def _patch_dist_groups(monkeypatch) -> None:
         monkeypatch.setattr(worker_weight_checker, name, lambda: group)
 
 
-def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
+def _draft_spec_config(tmp_path, *, prefill_context_kv_only: bool = False):
+    model_dir = tmp_path / "tiny-llama"
+    if not model_dir.exists():
+        LlamaConfig(
+            architectures=["LlamaForCausalLM"],
+            vocab_size=32,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+        ).save_pretrained(model_dir)
+    model_config = ModelConfig(model=str(model_dir), skip_tokenizer_init=True)
+    spec = SpeculativeConfig(
+        method="draft_model",
+        model=str(model_dir),
+        num_speculative_tokens=1,
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+    )
+    if prefill_context_kv_only:
+        spec.prefill_context_kv_only = True
+    return spec
+
+
+def test_dense_dp_replicas_get_distinct_key_prefixes(tmp_path, monkeypatch):
     _patch_dist_groups(monkeypatch)
     model, draft = nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False)
-    spec = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
+    spec = _draft_spec_config(tmp_path)
     keys = []
     for dp_rank in (0, 1):
         pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
         # Dense DP resets data_parallel_rank to 0 in each engine.
         pc.reconfigure_for_independent_dp_rank()
-        t = compute_worker_weight_checksums(
-            "target", pc, spec, lambda: model, lambda: draft
-        )
-        d = compute_worker_weight_checksums(
-            "draft", pc, spec, lambda: model, lambda: draft
-        )
-        b = compute_worker_weight_checksums(
-            "both", pc, spec, lambda: model, lambda: draft
-        )
+        t = compute_worker_weight_checksums("target", pc, spec, model, draft)
+        d = compute_worker_weight_checksums("draft", pc, spec, model, draft)
+        b = compute_worker_weight_checksums("both", pc, spec, model, draft)
         assert t["status"] == "ok"
         assert d["status"] == "ok"
         assert b["status"] == "ok"
@@ -136,64 +157,73 @@ def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
     assert keys == ["dp0:pp0:pcp0:tp0:weight", "dp1:pp0:pcp0:tp0:weight"]
 
 
-def test_weight_checker_conflict_guards_preserve_weights(monkeypatch):
+def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
     _patch_dist_groups(monkeypatch)
     target, draft = nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False)
     nn.init.ones_(target.weight)
     nn.init.ones_(draft.weight)
     before = (compute_tensor_digests(target), compute_tensor_digests(draft))
     pc = ParallelConfig()
-    spec = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
-    kv_only = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=True)
+    pp2 = ParallelConfig(pipeline_parallel_size=2, nnodes=2)
+    spec = _draft_spec_config(tmp_path)
+    kv_only = _draft_spec_config(tmp_path, prefill_context_kv_only=True)
+    ngram = SpeculativeConfig(method="ngram", num_speculative_tokens=1)
     empty = nn.Module()
     empty.weight = nn.Parameter(torch.empty(0))
     assert not has_weight_data(empty)
 
-    for kw in ({"weight_update_active": True}, {"has_incomplete_weight_update": True}):
-        c = compute_worker_weight_checksums(
-            "target", pc, None, lambda: target, lambda: None, **kw
-        )
-        r = reset_worker_weights(
-            "target", pc, None, lambda: target, lambda: None, lambda: False, **kw
-        )
-        assert c["status"] == "conflict"
-        assert r["status"] == "conflict"
-        assert (
-            "active or incomplete weight update" in c["error"]
-            and "active or incomplete weight update" in r["error"]
-        )
-
-    for sel in ("draft", "both"):
-        c = compute_worker_weight_checksums(
-            sel, pc, kv_only, lambda: target, lambda: draft
-        )
-        r = reset_worker_weights(
-            sel, pc, kv_only, lambda: target, lambda: draft, lambda: True
-        )
-        assert c["status"] == "conflict"
-        assert r["status"] == "conflict"
-        assert "resident speculative draft model" in c["error"]
-
     c = compute_worker_weight_checksums(
-        "draft", pc, spec, lambda: target, lambda: empty
+        "target", pc, None, target, weight_update_in_progress=True
     )
+    r = reset_worker_weights("target", pc, None, target, weight_update_in_progress=True)
+    assert c["status"] == "conflict"
+    assert r["status"] == "conflict"
+    assert (
+        "active or incomplete weight update" in c["error"]
+        and "active or incomplete weight update" in r["error"]
+    )
+
+    for invalid_spec in (None, ngram, kv_only):
+        for sel in ("draft", "both"):
+            c = compute_worker_weight_checksums(sel, pc, invalid_spec, target, draft)
+            r = reset_worker_weights(
+                sel, pc, invalid_spec, target, draft, supports_draft_weight_updates=True
+            )
+            assert c["status"] == "conflict"
+            assert r["status"] == "conflict"
+            assert "resident speculative draft model" in c["error"]
+
+    c = compute_worker_weight_checksums("draft", pc, spec, target, None)
+    assert c["status"] == "conflict" and "Missing resident draft model" in c["error"]
+    r = reset_worker_weights(
+        "draft", pc, spec, target, None, supports_draft_weight_updates=True
+    )
+    assert r["status"] == "conflict" and "Missing resident draft model" in r["error"]
+
+    c = compute_worker_weight_checksums("draft", pc, spec, target, empty)
     assert c["status"] == "conflict" and "nonempty weights" in c["error"]
     r = reset_worker_weights(
-        "draft", pc, spec, lambda: target, lambda: draft, lambda: False
+        "draft", pc, spec, target, draft, supports_draft_weight_updates=False
     )
     assert r["status"] == "conflict" and "supports draft weight updates" in r["error"]
+
+    for sel in ("draft", "both"):
+        r = reset_worker_weights(
+            sel, pp2, spec, target, draft, supports_draft_weight_updates=True
+        )
+        assert r["status"] == "conflict" and "pipeline parallelism" in r["error"]
 
     draft.refresh_derived_weights = lambda: None
     for sel in ("draft", "both"):
         r = reset_worker_weights(
-            sel, pc, spec, lambda: target, lambda: draft, lambda: True
+            sel, pc, spec, target, draft, supports_draft_weight_updates=True
         )
         assert r["status"] == "conflict" and "derived weights" in r["error"]
 
     assert (compute_tensor_digests(target), compute_tensor_digests(draft)) == before
 
 
-def test_engine_core_rejects_weight_checker_while_weights_are_asleep():
+def test_engine_core_weight_checker_conflict_handling():
     core = object.__new__(EngineCore)
     core.model_executor = SimpleNamespace(
         sleeping_tags={"weights"},
@@ -202,9 +232,33 @@ def test_engine_core_rejects_weight_checker_while_weights_are_asleep():
         ),
     )
     c = core.compute_weight_checksums("both")
-    assert len(c) == 1 and c[0]["status"] == "conflict" and "asleep" in c[0]["error"]
+    assert len(c) == 1 and c[0]["status"] == "conflict"
+    assert "asleep" in c[0]["error"]
+    assert DISTRIBUTED_RESET_CONFLICT_NOTE not in c[0]["error"]
     r = core.reset_weights("both")
-    assert r["status"] == "conflict" and "asleep" in r["error"]
+    assert r["status"] == "conflict"
+    assert "asleep" in r["error"]
+    assert DISTRIBUTED_RESET_CONFLICT_NOTE in r["error"]
+
+    core.model_executor = SimpleNamespace(
+        sleeping_tags=set(),
+        collective_rpc=lambda *a, **k: [{"status": "ok"}, {"status": "ok"}],
+    )
+    assert core.reset_weights("both") == {"status": "ok"}
+
+    for worker_replies in (
+        [{"status": "ok"}, {"status": "conflict", "error": "Missing draft"}],
+        [{"status": "conflict", "error": "Missing draft"}, {"status": "ok"}],
+    ):
+        core.model_executor = SimpleNamespace(
+            sleeping_tags=set(),
+            collective_rpc=lambda *a, replies=worker_replies, **k: replies,
+        )
+        r = core.reset_weights("both")
+        assert r == {
+            "status": "conflict",
+            "error": f"Missing draft {DISTRIBUTED_RESET_CONFLICT_NOTE}",
+        }
 
 
 _ACCEL_TYPE = (

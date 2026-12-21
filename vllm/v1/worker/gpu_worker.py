@@ -438,10 +438,11 @@ class Worker(WorkerBase):
             model,
             self.parallel_config,
             self.speculative_config,
-            self.get_model,
-            self.get_draft_model,
-            weight_update_active=self._weight_update_active,
-            has_incomplete_weight_update=self.has_incomplete_weight_update(),
+            self.get_model(),
+            self.get_draft_model(),
+            weight_update_in_progress=(
+                self._weight_update_active or self.has_incomplete_weight_update()
+            ),
         )
 
     def reset_weights(self, model: WeightCheckerModel = "target") -> WeightResetResult:
@@ -449,11 +450,12 @@ class Worker(WorkerBase):
             model,
             self.parallel_config,
             self.speculative_config,
-            self.get_model,
-            self.get_draft_model,
-            self.supports_draft_weight_updates,
-            weight_update_active=self._weight_update_active,
-            has_incomplete_weight_update=self.has_incomplete_weight_update(),
+            self.get_model(),
+            self.get_draft_model(),
+            supports_draft_weight_updates=self.supports_draft_weight_updates(),
+            weight_update_in_progress=(
+                self._weight_update_active or self.has_incomplete_weight_update()
+            ),
         )
         if result["status"] == "ok":
             self.synchronize_device()

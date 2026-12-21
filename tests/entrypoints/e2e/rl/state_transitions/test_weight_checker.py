@@ -10,6 +10,7 @@ import pytest
 import regex as re
 import requests
 import torch
+from prometheus_client.parser import text_string_to_metric_families
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -29,6 +30,8 @@ from tests.entrypoints.e2e.rl.conftest import (
     health,
     ok,
     server,
+    sleep,
+    wake,
 )
 from tests.utils import RemoteOpenAIServer, multi_gpu_test
 from vllm.distributed.weight_transfer import (
@@ -38,6 +41,7 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
 from vllm.platforms import current_platform
+from vllm.v1.engine import DISTRIBUTED_RESET_CONFLICT_NOTE
 
 
 def weight_checker(
@@ -59,6 +63,17 @@ def checksums(url: str, model=None) -> dict[str, str]:
 
 def ranks(keys) -> set[str]:
     return {key.rsplit(":", 1)[0] for key in keys}
+
+
+def spec_decode_num_drafts(url: str) -> float:
+    response = requests.get(f"{url}/metrics", timeout=10)
+    response.raise_for_status()
+    return sum(
+        sample.value
+        for family in text_string_to_metric_families(response.text)
+        for sample in family.samples
+        if sample.name == "vllm:spec_decode_num_drafts_total"
+    )
 
 
 def reset_reload_and_compare(url: str) -> None:
@@ -126,6 +141,9 @@ class TestSingleGPU:
             err = resp.json()["error"]
             assert err["type"] == "Conflict" and err["code"] == 409
             assert "resident speculative draft model" in err["message"]
+            assert (DISTRIBUTED_RESET_CONFLICT_NOTE in err["message"]) == (
+                action == "reset"
+            )
         assert checksums(server_url) == target
 
     def test_checksum_is_stable_and_compare_reports_differences(self, server_url):
@@ -146,6 +164,26 @@ class TestSingleGPU:
 
     def test_reset_changes_weights_and_reload_restores_them(self, server_url):
         reset_reload_and_compare(server_url)
+        assert ok(gen(server_url))
+
+    def test_sleep_rejects_weight_checker_until_wake(self, server_url):
+        baseline = checksums(server_url)
+        assert sleep(server_url, level=1) == 200
+        try:
+            checksum_resp = weight_checker(server_url, "checksum")
+            assert checksum_resp.status_code == 409, checksum_resp.text
+            checksum_msg = checksum_resp.json()["error"]["message"]
+            assert "asleep" in checksum_msg
+            assert DISTRIBUTED_RESET_CONFLICT_NOTE not in checksum_msg
+
+            reset_resp = weight_checker(server_url, "reset")
+            assert reset_resp.status_code == 409, reset_resp.text
+            reset_msg = reset_resp.json()["error"]["message"]
+            assert "asleep" in reset_msg
+            assert DISTRIBUTED_RESET_CONFLICT_NOTE in reset_msg
+        finally:
+            assert wake(server_url) == 200
+        assert checksums(server_url) == baseline
         assert ok(gen(server_url))
 
 
@@ -318,8 +356,11 @@ def paused_eagle_server(eagle_checkpoints, pp_size):
     with RemoteOpenAIServer(str(target_path), args, env_dict=env) as running:
         url = running.url_root
         prompt = "token4 token5 token6"
+        drafts_before = spec_decode_num_drafts(url)
         original = gen(url, prompt)
         assert ok(original)
+        drafts_after_initial = spec_decode_num_drafts(url)
+        assert drafts_after_initial > drafts_before
         requests.post(f"{url}/pause?mode=abort", timeout=30).raise_for_status()
 
         baseline = checksums(url, "both")
@@ -340,6 +381,7 @@ def paused_eagle_server(eagle_checkpoints, pp_size):
         recovered = gen(url, prompt)
         assert ok(recovered)
         assert recovered["choices"][0]["text"] == original["choices"][0]["text"]
+        assert spec_decode_num_drafts(url) > drafts_after_initial
 
 
 def assert_eagle_mismatches(url, baseline, expected):

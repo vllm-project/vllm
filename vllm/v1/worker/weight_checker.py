@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Worker-level weight checker model resolution, digests, and resets."""
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, get_args
+from typing import TYPE_CHECKING, Literal, get_args
 
 import torch.nn as nn
 
@@ -38,12 +37,25 @@ def _rank_prefix(parallel_config: "ParallelConfig") -> str:
 
 
 def _resolve_models(
+    action: Literal["compute weight checksums", "reset weights"],
     model: WeightCheckerModel,
     parallel_config: "ParallelConfig",
     speculative_config: "SpeculativeConfig | None",
-    get_model: Callable[[], nn.Module],
-    get_draft_model: Callable[[], nn.Module | None],
+    target_model: nn.Module,
+    draft_model: nn.Module | None,
+    *,
+    weight_update_in_progress: bool = False,
 ) -> list[tuple[str, nn.Module]] | WeightCheckerConflict:
+    if weight_update_in_progress:
+        return _conflict(
+            f"Cannot {action} during an active or incomplete weight update."
+        )
+    if (
+        action == "reset weights"
+        and model in ("draft", "both")
+        and parallel_config.pipeline_parallel_size > 1
+    ):
+        return _conflict("Cannot reset draft weights with pipeline parallelism.")
     if model not in get_args(WeightCheckerModel):
         return _conflict(f"Invalid Weight Checker model selection: {model!r}")
 
@@ -58,7 +70,7 @@ def _resolve_models(
                 "Weight Checker requires a resident speculative draft model."
             )
         # The draft runs on the last PP stage, including when its own PP size is 1.
-        draft = get_draft_model()
+        draft = draft_model
         if draft is None and get_pp_group().is_last_rank:
             return _conflict(
                 f"Missing resident draft model on {_rank_prefix(parallel_config)}"
@@ -70,7 +82,7 @@ def _resolve_models(
 
     models: list[tuple[str, nn.Module]] = []
     if model in ("target", "both"):
-        models.append(("target", get_model()))
+        models.append(("target", target_model))
     if draft is not None:
         models.append(("draft", draft))
     return models
@@ -80,19 +92,19 @@ def compute_worker_weight_checksums(
     model: WeightCheckerModel,
     parallel_config: "ParallelConfig",
     speculative_config: "SpeculativeConfig | None",
-    get_model: Callable[[], nn.Module],
-    get_draft_model: Callable[[], nn.Module | None],
+    target_model: nn.Module,
+    draft_model: nn.Module | None = None,
     *,
-    weight_update_active: bool = False,
-    has_incomplete_weight_update: bool = False,
+    weight_update_in_progress: bool = False,
 ) -> WeightChecksumsResult:
-    if weight_update_active or has_incomplete_weight_update:
-        return _conflict(
-            "Cannot compute weight checksums during an active or incomplete "
-            "weight update."
-        )
     resolved = _resolve_models(
-        model, parallel_config, speculative_config, get_model, get_draft_model
+        "compute weight checksums",
+        model,
+        parallel_config,
+        speculative_config,
+        target_model,
+        draft_model,
+        weight_update_in_progress=weight_update_in_progress,
     )
     if isinstance(resolved, dict):
         return resolved
@@ -113,23 +125,21 @@ def reset_worker_weights(
     model: WeightCheckerModel,
     parallel_config: "ParallelConfig",
     speculative_config: "SpeculativeConfig | None",
-    get_model: Callable[[], nn.Module],
-    get_draft_model: Callable[[], nn.Module | None],
-    supports_draft_weight_updates: Callable[[], bool],
+    target_model: nn.Module,
+    draft_model: nn.Module | None = None,
     *,
-    weight_update_active: bool = False,
-    has_incomplete_weight_update: bool = False,
+    supports_draft_weight_updates: bool = False,
+    weight_update_in_progress: bool = False,
 ) -> WeightResetResult:
     """Validate the selection and zero the selected models' weights in place."""
-    if weight_update_active or has_incomplete_weight_update:
-        return _conflict(
-            "Cannot reset weights during an active or incomplete weight update."
-        )
-    if model in ("draft", "both") and parallel_config.pipeline_parallel_size > 1:
-        return _conflict("Cannot reset draft weights with pipeline parallelism.")
-
     resolved = _resolve_models(
-        model, parallel_config, speculative_config, get_model, get_draft_model
+        "reset weights",
+        model,
+        parallel_config,
+        speculative_config,
+        target_model,
+        draft_model,
+        weight_update_in_progress=weight_update_in_progress,
     )
     if isinstance(resolved, dict):
         return resolved
@@ -143,7 +153,7 @@ def reset_worker_weights(
                 "Cannot reset draft weights with model-specific derived weights "
                 "that require a target update to refresh."
             )
-        if not supports_draft_weight_updates():
+        if not supports_draft_weight_updates:
             return _conflict(
                 "Draft reset requires a backend that supports draft weight updates."
             )

@@ -6,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
+from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
@@ -208,7 +210,7 @@ def test_draft_weight_update_refreshes_copy(
 @requires_cuda
 @pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
 def test_draft_reset_recovers_quantized_head_without_loading_source(
-    default_vllm_config, dist_init, monkeypatch, quantization
+    default_vllm_config, dist_init, monkeypatch, tmp_path, quantization
 ):
     target, drafter = torch.nn.Module(), torch.nn.Module()
     target.lm_head = _target_head(monkeypatch)
@@ -227,14 +229,31 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
     group = SimpleNamespace(rank_in_group=0, is_last_rank=True)
     for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
         monkeypatch.setattr(worker_weight_checker, name, lambda: group)
-    spec = SimpleNamespace(draft_model_config=object(), prefill_context_kv_only=False)
+    model_dir = tmp_path / "tiny-llama"
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    ).save_pretrained(model_dir)
+    model_config = ModelConfig(model=str(model_dir), skip_tokenizer_init=True)
+    spec = SpeculativeConfig(
+        method="draft_model",
+        model=str(model_dir),
+        num_speculative_tokens=1,
+        target_model_config=model_config,
+        target_parallel_config=ParallelConfig(),
+    )
     assert reset_worker_weights(
         "draft",
         default_vllm_config.parallel_config,
         spec,
-        lambda: target,
-        lambda: drafter,
-        lambda: True,
+        target,
+        drafter,
+        supports_draft_weight_updates=True,
     ) == {"status": "ok"}
     assert (
         compute_tensor_digests(drafter)["lm_head.weight"]
