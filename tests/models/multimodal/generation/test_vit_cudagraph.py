@@ -510,6 +510,28 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             ),
         },
     ),
+    "glm_ocr": VitCudagraphTestConfig(
+        model="zai-org/GLM-OCR",
+        image_prompt=(
+            "[gMASK]<sop><|system|>\nYou are a helpful assistant.<|user|>\n"
+            "<|begin_of_image|><|image|><|end_of_image|>"
+            "What is in this image?<|assistant|>assistant\n"
+        ),
+        video_prompt=(
+            "[gMASK]<sop><|system|>\nYou are a helpful assistant.<|user|>\n"
+            "<|begin_of_video|><|video|><|end_of_video|>"
+            "Describe this video in one sentence<|assistant|>assistant\n"
+        ),
+        needs_video_metadata=True,
+        marks=[pytest.mark.core_model],
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="GlmOcrForConditionalGeneration",
+            ),
+        },
+    ),
     "deepseek_ocr": VitCudagraphTestConfig(
         model="deepseek-ai/DeepSeek-OCR",
         modalities=["image"],
@@ -824,6 +846,36 @@ def test_vit_cudagraph_video(model_id, vllm_runner, video_assets):
         assert isinstance(output_text, str)
 
 
+def _encoder_graph_state(worker):
+    manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+    return manager.is_captured(), manager.get_cumulative_stats()["graph_hits"]
+
+
+@pytest.mark.core_model
+@pytest.mark.parametrize("model_id", ["glm4_1v", "glm_ocr"])
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_torch_sdpa_encoder_stays_eager(
+    model_id, vllm_runner, image_assets, monkeypatch
+):
+    """TORCH_SDPA cannot be captured, so images must go through the eager encoder."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS[model_id]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        limit_mm_per_prompt={"image": 1},
+        mm_encoder_attn_backend="TORCH_SDPA",
+        compilation_config=get_compilation_config(config),
+        **config.vllm_runner_kwargs,
+    ) as vllm_model:
+        vllm_model.generate_greedy(
+            [config.image_prompt], 4, images=[image_assets[0].pil_image]
+        )
+        assert vllm_model.llm.collective_rpc(_encoder_graph_state) == [(False, 0)]
+
+
 def _check_eonly_encoder_outputs(worker, batches):
     """Compare real E-only replay with eager, retaining outputs across replay."""
     import torch
@@ -1035,7 +1087,10 @@ def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
 @pytest.mark.parametrize(
     "model_id",
     params_with_marks(
-        {key: MODEL_CONFIGS[key] for key in ("qwen3_vl", "qwen3_5", "glm4_1v")}
+        {
+            key: MODEL_CONFIGS[key]
+            for key in ("qwen3_vl", "qwen3_5", "glm4_1v", "glm_ocr")
+        }
     ),
 )
 @pytest.mark.skipif(
