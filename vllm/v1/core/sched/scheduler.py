@@ -667,9 +667,9 @@ class Scheduler(SchedulerInterface):
         than the available chunk, intermediate chunks keep
         private running state until they reach the next cacheable position.
 
-        `allow_sub_block` permits that sub-block progress even when the block
-        fits in a fresh step budget, because other running requests have
-        already consumed part of this step's budget.
+        `allow_sub_block` permits that sub-block progress when other non-prefill
+        work has already consumed part of this step's budget. Prefills scheduled
+        after one has used budget defer instead.
         """
         start = (
             request.num_computed_tokens
@@ -866,6 +866,8 @@ class Scheduler(SchedulerInterface):
         drafts_needed = not self.can_skip_drafts
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
+        # Whether any prefill has consumed part of this step's token budget.
+        prefill_used_budget = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
 
@@ -948,7 +950,9 @@ class Scheduler(SchedulerInterface):
                 num_new_tokens = self._mamba_block_aligned_split(
                     request,
                     num_new_tokens,
-                    allow_sub_block=token_budget < initial_token_budget,
+                    allow_sub_block=(
+                        token_budget < initial_token_budget and not prefill_used_budget
+                    ),
                 )
 
             # Schedule encoder inputs.
@@ -1125,6 +1129,7 @@ class Scheduler(SchedulerInterface):
             # Schedule the request.
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
+            prefill_used_budget |= request.is_prefill_chunk
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
@@ -1199,8 +1204,6 @@ class Scheduler(SchedulerInterface):
 
         if self.lora_config and self.ec_connector is not None:
             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
-
-        running_consumed_budget = token_budget < initial_token_budget
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
@@ -1489,6 +1492,7 @@ class Scheduler(SchedulerInterface):
                 # rewriting its cached KV. An async load replays once the KV
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
+                is_prefill = False
 
                 if (
                     load_kv_async
@@ -1528,6 +1532,9 @@ class Scheduler(SchedulerInterface):
                     # `request.num_prompt_tokens` to consider the resumed
                     # requests, which have output tokens.
                     num_new_tokens = request.num_tokens - num_computed_tokens
+                    is_prefill = num_computed_tokens < max(
+                        request.num_prompt_tokens, request.num_tokens - 1
+                    )
 
                     # Pad new decode requests to uniform spec decoding size to
                     # preserve full cudagraph for this step.
@@ -1577,7 +1584,10 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
-                            allow_sub_block=running_consumed_budget,
+                            allow_sub_block=(
+                                token_budget < initial_token_budget
+                                and not prefill_used_budget
+                            ),
                         )
                         if num_new_tokens == 0:
                             break
@@ -1823,6 +1833,7 @@ class Scheduler(SchedulerInterface):
                     request_id
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
+                prefill_used_budget |= is_prefill
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
