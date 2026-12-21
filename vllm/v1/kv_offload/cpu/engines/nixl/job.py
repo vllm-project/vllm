@@ -14,10 +14,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
-from vllm.v1.kv_offload.cpu.engines.nixl.planning import _Request
+from vllm.v1.kv_offload.cpu.engines.nixl.planning import Request
 from vllm.v1.kv_offload.cpu.engines.nixl.types import ComputeFence
 
-TERMINAL_STATES = ("DONE", "ERR")
+TERMINAL_STATES = frozenset({"DONE", "ERR"})
 
 
 class _Handle(NamedTuple):
@@ -39,8 +39,8 @@ class JobSnapshot(NamedTuple):
 
 
 @dataclass(slots=True)
-class _Job:
-    requests: list[_Request]
+class Job:
+    requests: list[Request]
     fence: ComputeFence
     submitted_at: float
     lock: threading.Lock = field(default_factory=threading.Lock)

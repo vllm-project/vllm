@@ -131,12 +131,15 @@ class FakeAgent:
 
 
 class FakeFence:
-    def __init__(self, ready: bool = True) -> None:
+    def __init__(self, ready: bool = True, raise_error: bool = False) -> None:
         self._released = threading.Event()
+        self._raise = raise_error
         if ready:
             self._released.set()
 
     def ready(self) -> bool:
+        if self._raise:
+            raise RuntimeError("fence boom")
         return self._released.is_set()
 
     def release(self) -> None:
@@ -621,7 +624,7 @@ def test_setup_error_is_a_failed_job_and_the_engine_continues() -> None:
     np.testing.assert_array_equal(host, device)
 
 
-def test_state_error_is_retried_then_abandoned() -> None:
+def test_state_error_is_retried_then_fails_the_request() -> None:
     agent = FakeAgent()
     agent.raise_check = True
     device = np.zeros(8, dtype=np.uint8)
@@ -637,18 +640,18 @@ def test_state_error_is_retried_then_abandoned() -> None:
     stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
-    with pytest.raises(CopyShutdownError, match="abandoned"):
-        stream.synchronize()
-    assert agent.removed_agents == ["peer"]
 
-    # The peer stays faulted: a later job fails fast instead of stopping the
-    # engine or waiting for its deadline.
+    # Repeated state errors are the engine's fault, so the peer is not faulted.
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        stream.synchronize()
+    assert agent.removed_agents == []
+    assert agent.released == agent.xfers
+
     agent.raise_check = False
     later = engine.new_stream()
     later.wait_for_compute()
     later.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
-    with pytest.raises(RuntimeError, match="transfer failed"):
-        later.synchronize()
+    later.synchronize()
 
 
 def test_stuck_transfer_faults_its_peer_and_releases() -> None:
@@ -900,8 +903,6 @@ def test_close_during_fence_wait_posts_nothing() -> None:
 
 
 def test_close_keeps_descriptors_until_unresolved_handles_settle() -> None:
-    from vllm.v1.kv_offload.cpu.engines.base import CopyShutdownError
-
     agent = FakeAgent()
     agent.block = threading.Event()
     agent.ignore_faults = True
@@ -930,6 +931,65 @@ def test_close_keeps_descriptors_until_unresolved_handles_settle() -> None:
     engine.close()
     assert len(agent.released_dlists) == 2
     assert agent.released == agent.xfers
+
+
+def test_close_after_a_fatal_reports_it_and_keeps_the_descriptors() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+        fence=FakeFence(ready=False),
+        timeout_s=0.05,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+
+    with pytest.raises(TimeoutError, match="compute fence"):
+        stream.synchronize()
+    # A close must not pass a poster that died on its own error as quiesced.
+    with pytest.raises(CopyShutdownError, match="stopped on an error"):
+        engine.close()
+    assert not agent.released_dlists
+
+    # Nothing was posted, so a retried close releases the descriptor lists.
+    engine.close()
+    assert len(agent.released_dlists) == 2
+
+
+def test_posting_thread_error_fails_the_job_fatally() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+        fence=FakeFence(raise_error=True),
+        timeout_s=0.05,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+
+    with pytest.raises(CopyShutdownError, match="posting failed: RuntimeError"):
+        stream.synchronize()
+    assert len(engine._poster._unresolved) == 1
+    with pytest.raises(CopyShutdownError, match="stopped on an error"):
+        engine.close()
+    assert not agent.released_dlists
+
+    # The fatal is reported once; the job posted nothing, so a retried close
+    # releases the descriptor lists.
+    engine.close()
+    assert len(agent.released_dlists) == 2
 
 
 def test_multi_peer_stall_does_not_block_a_healthy_peer() -> None:
@@ -1086,6 +1146,8 @@ def test_transfer_error_after_a_post_keeps_the_descriptors() -> None:
     # and the prepped descriptor lists.
     with pytest.raises(TimeoutError, match="post state is unknown"):
         stream.synchronize()
+    with pytest.raises(CopyShutdownError, match="stopped on an error"):
+        engine.close()
     with pytest.raises(CopyShutdownError, match="unresolved"):
         engine.close()
     assert not agent.released_dlists

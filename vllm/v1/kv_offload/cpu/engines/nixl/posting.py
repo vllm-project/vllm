@@ -16,19 +16,20 @@ kept for a retryable `close()`.
 
 from __future__ import annotations
 
-import logging
 import threading
 import time
+from collections import deque
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.cpu.engines.base import CopyShutdownError
 from vllm.v1.kv_offload.cpu.engines.nixl.job import (
     TERMINAL_STATES,
-    _Job,
+    Job,
 )
-from vllm.v1.kv_offload.cpu.engines.nixl.planning import _Request
+from vllm.v1.kv_offload.cpu.engines.nixl.planning import Request
 from vllm.v1.kv_offload.cpu.engines.nixl.types import NixlAgent
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 _FENCE_POLL_S = 1e-4
 _COMPLETION_POLL_S = 1e-4
@@ -43,14 +44,18 @@ class Poster:
         self._agent = agent
         self._device_to_cpu = device_to_cpu
         self._timeout_s = timeout_s
-        self._queue: list[_Job] = []
+        self._queue: deque[Job] = deque()
         self._cond = threading.Condition()
         self._thread: threading.Thread | None = None
         self._dead: BaseException | None = None
+        # Set when this object's own close stopped the thread.
+        self._shutdown_requested = False
+        # Set once a close has reported an earlier fatal to its caller.
+        self._fatal_reported = False
         # Jobs finalized while their handles may still be in flight.
-        self._unresolved: list[_Job] = []
+        self._unresolved: list[Job] = []
 
-    def enqueue(self, job: _Job) -> None:
+    def enqueue(self, job: Job) -> None:
         with self._cond:
             if self._dead is not None:
                 raise self._dead
@@ -65,21 +70,42 @@ class Poster:
     def stop(self, error: BaseException) -> None:
         """Stop posting and fail every queued or later job."""
         with self._cond:
-            self._dead = error
-            queued = self._queue
-            self._queue = []
+            # The first error wins: a later close must not mask why the poster
+            # stopped.
+            if self._dead is None:
+                self._dead = error
+            queued = list(self._queue)
+            self._queue.clear()
             self._cond.notify_all()
         for job in queued:
             job.fail(error)
 
     def close(self) -> None:
-        """Stop the posting thread and join it."""
+        """Stop the posting thread and join it.
+
+        The first close after the thread stopped on an error reports it, so a
+        caller cannot read a dead poster as a quiesced one. A retried close
+        succeeds once the caller has dealt with it.
+        """
+        with self._cond:
+            planned = self._dead is None
+            if planned:
+                self._shutdown_requested = True
+            report_fatal = (
+                not planned
+                and not self._shutdown_requested
+                and not self._fatal_reported
+            )
+            if report_fatal:
+                self._fatal_reported = True
         self.stop(CopyShutdownError("NIXL engine closed"))
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(self._timeout_s + _CLOSE_JOIN_MARGIN_S)
             if thread.is_alive():
                 raise CopyShutdownError("NIXL posting thread did not stop")
+        if report_fatal:
+            raise CopyShutdownError("NIXL posting stopped on an error") from self._dead
 
     def release_resolved(self) -> bool:
         """Release terminal handles; return whether every job is resolved."""
@@ -99,7 +125,7 @@ class Poster:
                     if self._dead is not None:
                         return
                     self._cond.wait()
-                job = self._queue.pop(0)
+                job = self._queue.popleft()
             if self._dead is not None:
                 job.fail(self._dead)
                 continue
@@ -111,10 +137,10 @@ class Poster:
                     self._complete_job(job)
             except BaseException as e:  # noqa: BLE001 - the thread must not die
                 logger.exception("NIXL posting thread failed")
-                self._abandon(job, f"NIXL posting failed: {e}")
+                self._abandon(job, f"NIXL posting failed: {type(e).__name__}: {e}")
                 self.stop(e)
 
-    def _post_job(self, job: _Job) -> bool:
+    def _post_job(self, job: Job) -> bool:
         """Post the job's requests. False when a fatal error stopped the engine."""
         deadline = time.monotonic() + self._timeout_s
         while not job.fence.ready():
@@ -153,7 +179,7 @@ class Poster:
             job.mark_posted()
         return True
 
-    def _post(self, request: _Request, job: _Job) -> str | None:
+    def _post(self, request: Request, job: Job) -> str | None:
         try:
             with self._agent.lock:
                 handle = self._agent.agent.make_prepped_xfer(
@@ -185,7 +211,7 @@ class Poster:
             job.set_handle_state(index, state)
         return state
 
-    def _complete_job(self, job: _Job) -> None:
+    def _complete_job(self, job: Job) -> None:
         """Poll the job's requests to a terminal state, then release them."""
         failed = False
         while True:
@@ -218,8 +244,14 @@ class Poster:
                     # Transient failures and unknown states are retried until
                     # the job's deadline rather than stopping the engine.
                     pending = True
-                if current not in TERMINAL_STATES and now - posted_at > self._timeout_s:
-                    stalled = True
+                if now - posted_at > self._timeout_s:
+                    if current is None:
+                        # Repeated state errors on one handle are the engine's
+                        # fault, not the peer's: fail the request, not the peer.
+                        failed = True
+                        job.set_handle_state(index, "ERR")
+                    elif current not in TERMINAL_STATES:
+                        stalled = True
             if stalled:
                 self._resolve_stalled(job)
                 return
@@ -242,7 +274,7 @@ class Poster:
             logger.warning("NIXL check_xfer_state failed", exc_info=True)
             return None
 
-    def _resolve_stalled(self, job: _Job) -> None:
+    def _resolve_stalled(self, job: Job) -> None:
         """Fault the peers whose requests stalled and settle the job's handles."""
         with job.lock:
             peers = {
@@ -268,7 +300,7 @@ class Poster:
                 return
             time.sleep(_COMPLETION_POLL_S)
 
-    def _all_handles_terminal(self, job: _Job) -> bool:
+    def _all_handles_terminal(self, job: Job) -> bool:
         with job.lock:
             handles = list(job.handles)
         all_terminal = True
@@ -282,12 +314,12 @@ class Poster:
                 all_terminal = False
         return all_terminal
 
-    def _track_unresolved(self, job: _Job) -> None:
+    def _track_unresolved(self, job: Job) -> None:
         """Keep a job whose handles may outlive it for a retryable close."""
         with self._cond:
             self._unresolved.append(job)
 
-    def _abandon(self, job: _Job, reason: str) -> None:
+    def _abandon(self, job: Job, reason: str) -> None:
         """Finalize a job whose handles may still be live; keep them.
 
         The result is fatal rather than an ordinary failure: the mechanism gave
@@ -297,17 +329,17 @@ class Poster:
         self._track_unresolved(job)
         job.fail(CopyShutdownError(reason))
 
-    def _finish(self, job: _Job, error: RuntimeError | None) -> None:
+    def _finish(self, job: Job, error: RuntimeError | None) -> None:
         self._release(job)
         job.finalize("ERR" if error is not None else "DONE", error)
 
-    def _release(self, job: _Job) -> None:
+    def _release(self, job: Job) -> None:
         with job.lock:
             handles = [entry.handle for entry in job.handles]
         for handle in handles:
             self._release_handle(handle)
 
-    def _release_terminal_handles(self, job: _Job) -> bool:
+    def _release_terminal_handles(self, job: Job) -> bool:
         """Release handles that reached a terminal state; keep the rest."""
         with job.lock:
             handles = list(job.handles)

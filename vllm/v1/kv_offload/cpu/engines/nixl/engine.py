@@ -17,11 +17,11 @@ Ownership:
 
 from __future__ import annotations
 
-import logging
 import time
 
 import numpy as np
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -29,16 +29,16 @@ from vllm.v1.kv_offload.cpu.engines.base import (
     CopyStream,
 )
 from vllm.v1.kv_offload.cpu.engines.nixl.job import (
-    _Job,
+    Job,
 )
-from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex, _Request
+from vllm.v1.kv_offload.cpu.engines.nixl.planning import RegionIndex, Request
 from vllm.v1.kv_offload.cpu.engines.nixl.posting import Poster
 from vllm.v1.kv_offload.cpu.engines.nixl.types import (
     ComputeFence,
     NixlEngineConfig,
 )
 
-logger = logging.getLogger(__name__)
+logger = init_logger(__name__)
 
 _SYNC_POLL_S = 1e-4
 
@@ -49,7 +49,7 @@ class NixlCopyStream(CopyStream):
     def __init__(self, engine: NixlCopyEngine):
         self._engine = engine
         self._fence: ComputeFence | None = None
-        self._job: _Job | None = None
+        self._job: Job | None = None
         self._state: str | None = None
 
     def wait_for_compute(self) -> None:
@@ -83,7 +83,7 @@ class NixlCopyStream(CopyStream):
             self._job = None
             self._state = None
         assert self._fence is not None, "wait_for_compute must precede submit"
-        self._job = _Job(
+        self._job = Job(
             [] if num_ops == 0 else self._engine.plan(batch, num_ops),
             self._fence,
             time.monotonic(),
@@ -117,7 +117,10 @@ class NixlCopyStream(CopyStream):
 
     def synchronize(self) -> None:
         while not self.done():
-            time.sleep(_SYNC_POLL_S)
+            job = self._job
+            if job is not None:
+                # The poster sets the event; wait on it instead of spinning.
+                job.finished.wait(_SYNC_POLL_S)
 
     def elapsed_seconds(self) -> float | None:
         job = self._job
@@ -141,12 +144,12 @@ class NixlCopyEngine(CopyEngine):
         self._poster = Poster(config.agent, device_to_cpu, config.timeout_s)
         self._closed = False
 
-    def plan(self, batch: CopyBatch, num_ops: int) -> list[_Request]:
+    def plan(self, batch: CopyBatch, num_ops: int) -> list[Request]:
         if self._closed:
             raise CopyShutdownError("NIXL engine closed")
         return self._index.plan(batch, num_ops, self.device_to_cpu)
 
-    def enqueue(self, job: _Job) -> None:
+    def enqueue(self, job: Job) -> None:
         self._poster.enqueue(job)
 
     def new_stream(self) -> CopyStream:
@@ -166,7 +169,7 @@ class NixlCopyEngine(CopyEngine):
             raise CopyShutdownError("NIXL engine has unresolved transfers")
         self._index.close()
 
-    def poll(self, job: _Job) -> bool:
+    def poll(self, job: Job) -> bool:
         """Return the job's completion; raise its failure once terminal."""
         state = job.snapshot()
         if state.fatal is not None:

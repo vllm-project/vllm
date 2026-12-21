@@ -28,18 +28,18 @@ logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
-class _PreppedRegion:
+class PreppedRegion:
     region: NixlRegion
     handle: Any
     local: bool
 
 
 @dataclass(slots=True)
-class _Request:
+class Request:
     """One NIXL request: ops sharing a local and a remote region, within bounds."""
 
-    local: _PreppedRegion
-    remote: _PreppedRegion
+    local: PreppedRegion
+    remote: PreppedRegion
     local_ids: list[int]
     remote_ids: list[int]
     num_bytes: int
@@ -61,8 +61,8 @@ class RegionIndex:
         self._max_request_bytes = max_request_bytes
         self._max_descriptors = max_descriptors
         self._local, self._remote = self._split_regions(regions)
-        self._local_prepped: list[_PreppedRegion] = []
-        self._remote_prepped: list[_PreppedRegion] = []
+        self._local_prepped: list[PreppedRegion] = []
+        self._remote_prepped: list[PreppedRegion] = []
         try:
             self._local_prepped = self._prep(self._local, local=True)
             self._remote_prepped = self._prep(self._remote, local=False)
@@ -109,8 +109,8 @@ class RegionIndex:
             np.array([r.count for r in regions], dtype=np.int64),
         )
 
-    def _prep(self, regions: list[NixlRegion], *, local: bool) -> list[_PreppedRegion]:
-        prepped: list[_PreppedRegion] = []
+    def _prep(self, regions: list[NixlRegion], *, local: bool) -> list[PreppedRegion]:
+        prepped: list[PreppedRegion] = []
         try:
             for region in regions:
                 base = region.base if local else region.remote_base
@@ -124,13 +124,13 @@ class RegionIndex:
                     handle = self._agent.agent.prep_xfer_dlist(
                         _INIT_AGENT if local else region.peer, xfer
                     )
-                prepped.append(_PreppedRegion(region, handle, local))
+                prepped.append(PreppedRegion(region, handle, local))
         except BaseException:
             self._release(prepped)
             raise
         return prepped
 
-    def _release(self, prepped: list[_PreppedRegion]) -> None:
+    def _release(self, prepped: list[PreppedRegion]) -> None:
         for entry in prepped:
             try:
                 with self._agent.lock:
@@ -147,7 +147,7 @@ class RegionIndex:
 
     def plan(
         self, batch: CopyBatch, num_ops: int, device_to_cpu: bool
-    ) -> list[_Request]:
+    ) -> list[Request]:
         """Group ops by (local region, remote region) and by the request bounds."""
         src = batch.src_ptrs[:num_ops]
         dst = batch.dst_ptrs[:num_ops]
@@ -160,7 +160,7 @@ class RegionIndex:
 
     def _plan_per_op(
         self, local: np.ndarray, remote: np.ndarray, sizes: np.ndarray
-    ) -> list[_Request]:
+    ) -> list[Request]:
         """Scalar path: numpy's fixed overhead dominates below a few dozen ops."""
         groups: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
         for local_address, remote_address, size in zip(
@@ -172,7 +172,7 @@ class RegionIndex:
                 (local_id, remote_id, size)
             )
 
-        requests: list[_Request] = []
+        requests: list[Request] = []
         for (local_index, remote_index), ops in groups.items():
             local_region = self._local_prepped[local_index]
             remote_region = self._remote_prepped[remote_index]
@@ -185,7 +185,7 @@ class RegionIndex:
                     or num_bytes + size > self._max_request_bytes
                 ):
                     requests.append(
-                        _Request(
+                        Request(
                             local_region,
                             remote_region,
                             local_ids,
@@ -198,13 +198,13 @@ class RegionIndex:
                 remote_ids.append(remote_id)
                 num_bytes += size
             requests.append(
-                _Request(local_region, remote_region, local_ids, remote_ids, num_bytes)
+                Request(local_region, remote_region, local_ids, remote_ids, num_bytes)
             )
         return requests
 
     def _plan_vectorized(
         self, local: np.ndarray, remote: np.ndarray, sizes: np.ndarray
-    ) -> list[_Request]:
+    ) -> list[Request]:
         local_index, local_id = self._entries(self._local_arrays, local, sizes)
         remote_index, remote_id = self._entries(self._remote_arrays, remote, sizes)
         group = local_index * len(self._remote) + remote_index
@@ -213,7 +213,7 @@ class RegionIndex:
         starts = np.flatnonzero(np.concatenate(([True], grouped[1:] != grouped[:-1])))
         ends = np.concatenate((starts[1:], [len(order)]))
 
-        requests: list[_Request] = []
+        requests: list[Request] = []
         # Groups in the order their first op was submitted.
         for position in np.argsort(order[starts]):
             ops = order[starts[position] : ends[position]]
@@ -241,15 +241,15 @@ class RegionIndex:
 
     def _split(
         self,
-        local: _PreppedRegion,
-        remote: _PreppedRegion,
+        local: PreppedRegion,
+        remote: PreppedRegion,
         local_ids: np.ndarray,
         remote_ids: np.ndarray,
         sizes: np.ndarray,
-    ) -> list[_Request]:
+    ) -> list[Request]:
         """Split one region pair's ops within the descriptor and byte bounds."""
         cumulative = np.cumsum(sizes)
-        requests: list[_Request] = []
+        requests: list[Request] = []
         start = 0
         while start < len(local_ids):
             base_bytes = int(cumulative[start - 1]) if start else 0
@@ -264,7 +264,7 @@ class RegionIndex:
                 len(local_ids),
             )
             requests.append(
-                _Request(
+                Request(
                     local,
                     remote,
                     local_ids[start:stop].tolist(),
