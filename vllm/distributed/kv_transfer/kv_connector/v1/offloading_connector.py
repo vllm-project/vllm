@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -45,8 +46,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -118,7 +120,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
@@ -249,6 +251,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.take_events()
 
     @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
+        return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             # Match HiSparseConnector. Offload copies whole blocks, which works
@@ -260,6 +268,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         super().bind_kv_cache_manager(kv_cache_manager)
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
+            pool = kv_cache_manager.block_pool
+
+            def cached_block_ids(
+                block_hash: BlockHash, group_ids: list[int]
+            ) -> list[int] | None:
+                blocks = pool.get_cached_block(block_hash, group_ids)
+                if not blocks or any(map(pool.is_block_unmaterialized, blocks)):
+                    return None
+                return [block.block_id for block in blocks]
+
+            self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
 
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None
