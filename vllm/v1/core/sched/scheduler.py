@@ -4205,14 +4205,18 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.free(request)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
-            # A schedule-ahead step may already hold this request's queued
-            # output, computed over the KV whose load just failed closed.
-            # Arm the preemption path's stale-output machinery so those
-            # tokens are drained rather than emitted.
-            request.drop_stale_output = True
-            request.num_stale_output_tokens = request.num_in_flight_tokens
-            request.num_output_placeholders = 0
-            request.num_output_placeholder_steps = 0
+            if request.num_in_flight_tokens:
+                # A schedule-ahead step may already hold this request's
+                # queued output, computed over the KV whose load just
+                # failed closed. Arm the preemption path's stale-output
+                # machinery so those tokens are drained rather than
+                # emitted. With no in-flight step there is nothing to
+                # drain, and the deliverable-stale-output behavior
+                # (upstream #65285) stays untouched.
+                request.drop_stale_output = True
+                request.num_stale_output_tokens = request.num_in_flight_tokens
+                request.num_output_placeholders = 0
+                request.num_output_placeholder_steps = 0
         else:
             # Now that the blocks are ready, actually cache them.
             # This will cache the blocks iff caching is enabled.
