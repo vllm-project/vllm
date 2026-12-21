@@ -119,14 +119,20 @@ class AiterFlyDSLMxfp8LinearKernel(Mxfp8LinearKernel):
         return out
 
 
+def get_mxfp8_linear_kernel(linear: torch.nn.Module):
+    """The MXFP8 kernel of `linear`, or None."""
+    # Quark keeps the kernel on the layer's scheme, ModelOpt on the method.
+    kernel = getattr(getattr(linear, "scheme", None), "ocp_mx_linear", None)
+    if kernel is None:
+        kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
+    return kernel
+
+
 def row_major_weight(layer: torch.nn.Module) -> torch.Tensor:
     """`layer`'s fp8 weight as row-major [N, K], for code that reads MXFP8
     linear weights directly: a copy without the (16, 16) shuffle when
     `AiterFlyDSLMxfp8LinearKernel` runs the layer, else the weight itself."""
-    # Quark keeps the kernel on the layer's scheme, ModelOpt on the method.
-    kernel = getattr(getattr(layer, "scheme", None), "ocp_mx_linear", None)
-    if kernel is None:
-        kernel = getattr(getattr(layer, "quant_method", None), "kernel", None)
+    kernel = get_mxfp8_linear_kernel(layer)
     w = layer.weight.data
     if not isinstance(kernel, AiterFlyDSLMxfp8LinearKernel):
         return w
