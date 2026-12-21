@@ -10459,3 +10459,49 @@ def test_local_gpu_prefix_hit_with_lookup_miss_still_stores_prefix(request_runne
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
+    """A prefix cache reset drops the recorded own offload hit and its skip."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
+    )
+    hit_tokens, _ = runner.connector_scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit_tokens == 2 * tokens_per_chunk
+    assert req_status.num_offload_hit_tokens == 2 * tokens_per_chunk
+
+    # The reset evicts every chunk, including the ones the lookup confirmed.
+    runner.connector_scheduler._release_step()
+    runner.connector_scheduler.reset_cache()
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
