@@ -9,8 +9,12 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm import ir
-from vllm.kernels.triton.fused_vit_rope import fused_vit_complex_rope
+from vllm.kernels.triton.fused_vit_rope import (
+    fused_vit_complex_rope,
+    fused_vit_neox_rope,
+)
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.pixtral import (
     _apply_rotary_emb_vit_complex,
     precompute_freqs_cis_2d,
@@ -289,6 +293,44 @@ def test_fused_vit_complex_rope(
 
     ref_q, ref_k = _apply_rotary_emb_vit_complex(q, k, freqs)
     out_q, out_k = fused_vit_complex_rope(q, k, freqs)
+    tol = ir.ops.rotary_embedding.get_tolerance(dtype)
+    torch.testing.assert_close(out_q, ref_q, **tol)
+    torch.testing.assert_close(out_k, ref_k, **tol)
+
+
+@pytest.mark.parametrize(
+    ("batch", "seq_len", "h_q", "h_k", "head_dim", "strided_qkv"),
+    [
+        (1, 1024, 16, 16, 72, True),
+        (2, 48, 16, 16, 80, False),
+        (1, 16, 16, 4, 64, False),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float])
+@torch.inference_mode()
+def test_fused_vit_neox_rope(
+    batch: int,
+    seq_len: int,
+    h_q: int,
+    h_k: int,
+    head_dim: int,
+    strided_qkv: bool,
+    dtype: torch.dtype,
+) -> None:
+    set_random_seed(0)
+    torch.set_default_device(CUDA_DEVICES[0])
+    cos = torch.randn(seq_len, head_dim // 2, dtype=dtype)
+    sin = torch.randn(seq_len, head_dim // 2, dtype=dtype)
+    if strided_qkv:
+        qkv = torch.randn(batch, seq_len, 3, h_q, head_dim, dtype=dtype)
+        q, k = qkv[:, :, 0], qkv[:, :, 1]
+    else:
+        q = torch.randn(batch, seq_len, h_q, head_dim, dtype=dtype)
+        k = torch.randn(batch, seq_len, h_k, head_dim, dtype=dtype)
+
+    ref_q = ApplyRotaryEmb.forward_static(q, cos, sin, is_neox_style=True)
+    ref_k = ApplyRotaryEmb.forward_static(k, cos, sin, is_neox_style=True)
+    out_q, out_k = fused_vit_neox_rope(q, k, cos, sin)
     tol = ir.ops.rotary_embedding.get_tolerance(dtype)
     torch.testing.assert_close(out_q, ref_q, **tol)
     torch.testing.assert_close(out_k, ref_k, **tol)
