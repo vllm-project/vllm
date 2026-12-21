@@ -80,7 +80,9 @@ def unregister_host_range(ptr: int) -> int:
 
 def host_error_text(err: int) -> str:
     """Describe an error code returned by the (un)register helpers."""
-    if err == _XPU_HOST_OP_FAILED:
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
         return "XPU host memory operation failed"
     return f"{_cudart().cudaGetErrorString(ctypes.c_int(err))} (code={err})"
 
