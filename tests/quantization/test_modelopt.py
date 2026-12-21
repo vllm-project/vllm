@@ -2459,6 +2459,8 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
         ("marlin", "NVFP4"),
         (None, "NVFP4"),
         (None, "fp8_per_tensor_dynamic"),
+        (None, "BF16"),
+        (None, "A16"),
     ],
 )
 @torch.inference_mode()
@@ -2475,8 +2477,13 @@ def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace
     ):
         pytest.skip("Requires a Blackwell NVFP4 kernel")
 
-    recipe = {"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": hint}
-    quant = _mixed_precision_config({"proj": recipe})
+    default = "NVFP4" if hint in ("BF16", "A16") else "W4A16_NVFP4"
+    recipe = {"quant_algo": default, "group_size": 16, "input_quant_algo": hint}
+    quant = (
+        ModelOptNvFp4Config.from_config({"quant_method": "modelopt", **recipe})
+        if hint == "A16"
+        else _mixed_precision_config({"proj": recipe})
+    )
     quant.allow_disaggregated_quantization = True
     config = VllmConfig()
     config.kernel_config.linear_backend = backend or (
@@ -2505,7 +2512,7 @@ def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace
             with set_forward_context(None, config, batch_descriptor=desc):
                 result, _ = layer(x)
             ref = x.float()
-            if not marlin and hint == "NVFP4" and prefill_only:
+            if not marlin and (hint if prefill_only else default) == "NVFP4":
                 packed, scales = scaled_fp4_quant(x, torch.tensor(448.0))
                 ref = dequantize_nvfp4_to_dtype(
                     packed, scales, 448, torch.float32, "cuda"
