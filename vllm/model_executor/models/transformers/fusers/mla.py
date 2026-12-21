@@ -150,6 +150,9 @@ class MLAFuser(StackedFuser):
             return {}
         return super().packed_modules_mapping
 
+    def shards_uniformly(self, prefix: str, tp_plan: dict[str, Style]) -> bool:
+        return True  # the merged projection is always replicated
+
     @classmethod
     def match(cls, graph: fx.Graph, module: nn.Module) -> "MLAFuser | None":
         # Find all `rms_norm(linear(placeholder))` chains.
