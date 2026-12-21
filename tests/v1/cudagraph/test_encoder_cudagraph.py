@@ -2453,6 +2453,9 @@ def _make_qwen2_audio_host(device: torch.device, dtype: torch.dtype):
             self.multi_modal_projector = multi_modal_projector
             self.config = config
 
+        def get_max_frames_per_video(self) -> int:
+            raise AssertionError("Qwen2-Audio only supports audio")
+
         def get_mm_lora_token_counts(self, **kwargs: object) -> tuple[int, int | None]:
             raise AssertionError("Encoder CUDA graph tests do not use MM LoRA")
 

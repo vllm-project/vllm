@@ -120,6 +120,7 @@ _AUDIO_CUDAGRAPH_BACKENDS = {
     AttentionBackendEnum.FLASH_ATTN,
     AttentionBackendEnum.TRITON_ATTN,
 }
+# At 25 output tokens per second, 64 tokens cover about 2.56 s of audio.
 _MIN_AUDIO_CUDAGRAPH_BUDGET = 64
 
 
@@ -1075,12 +1076,6 @@ class Qwen2AudioForConditionalGeneration(
             out_hidden_size=self.config.text_config.hidden_size,
             eager_fallback_fast_path=True,
         )
-
-    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
-        return "audio"
-
-    def get_max_frames_per_video(self) -> int:
-        return 1
 
     def get_encoder_cudagraph_budget_range(
         self,
