@@ -19,6 +19,7 @@ from vllm.utils.inflight_d2h import (
     register_inflight_d2h,
 )
 from vllm.utils.platform_utils import is_uva_available
+from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyStream
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.simple_kv_offload import copy_backend as copy_backend_mod
@@ -150,12 +151,17 @@ def test_async_copy_to_np_uva_lease_tracks_views_and_non_aliasing():
 
 
 def test_async_copy_to_np_uva_falls_back_when_uva_unavailable(monkeypatch):
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("_try_uva_sm_copy_to_np should not be called without UVA")
+
     monkeypatch.setattr(async_utils, "is_uva_available", lambda: False)
+    monkeypatch.setattr(async_utils, "_try_uva_sm_copy_to_np", fail_if_called)
     tensor = torch.tensor([[10, 20], [30, 40]], dtype=torch.int64, device="cuda")
     with _active_d2h():
         got = async_copy_to_np(tensor)
     torch.accelerator.synchronize()
     assert got.tolist() == [[10, 20], [30, 40]]
+    assert getattr(got.base, "_slot", None) is None
 
 
 def test_inflight_d2h_concurrent_register_and_drain():
@@ -289,6 +295,9 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
     torch.accelerator.synchronize()
     assert not has_inflight_d2h()
 
+    assert isinstance(offload_stream, TorchCopyStream)
+    readback_done = torch.Event(enable_timing=True)
+
     # Submit the 512 MiB D2H offload through CudaRuntime -> _swap_blocks_batch_d2h.
     offload_stream.submit(batch, n_ops)
     out = AsyncOutput(
@@ -300,15 +309,22 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
         check_ep_fault=False,
         pending_aux_output=None,
     )
+    readback_done.record(copy_stream)
     result = out.get_output()
-    overtook_bulk_d2h = not offload_stream.done()
+    readback_done.synchronize()
     offload_stream.synchronize()
+
+    # Compare GPU completion timestamps directly rather than polling on the host
+    # so host descheduling after `copy_event` cannot mask an overtake: positive
+    # elapsed time means `readback_done` completed before `offload_stream._end`.
+    overtake_margin_ms = readback_done.elapsed_time(offload_stream._end)
 
     # Once the offload completes, the in-flight tracker drains back to idle.
     assert not has_inflight_d2h()
     assert result.sampled_token_ids == [[i] for i in range(32)]
-    assert overtook_bulk_d2h, (
-        "AsyncOutput D2H stalled behind the in-flight bulk D2H Copy Engine transfer"
+    assert overtake_margin_ms > 0.0, (
+        "AsyncOutput D2H stalled behind the in-flight bulk D2H Copy Engine transfer "
+        f"(readback_done -> offload_end = {overtake_margin_ms:.3f} ms)"
     )
 
 
