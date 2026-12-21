@@ -23,10 +23,31 @@ pub struct CudagraphStats {
     pub num_unpadded_tokens: u64,
     /// Padding tokens added to fit a captured size or align DP ranks.
     pub num_paddings: u64,
-    /// `FULL`, `PIECEWISE` or `NONE`.
-    pub runtime_mode: String,
+    pub runtime_mode: CudagraphRuntimeMode,
     /// No prefill rows, apart from one-token prefills that run as decodes.
     pub is_decode: bool,
+}
+
+/// The CUDA graph mode a step ran with. Configured modes such as
+/// `FULL_AND_PIECEWISE` resolve to one of these per step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum CudagraphRuntimeMode {
+    Full,
+    Piecewise,
+    #[default]
+    None,
+    /// A mode this frontend does not know yet; not recorded.
+    #[serde(untagged)]
+    Other(String),
+}
+
+impl CudagraphRuntimeMode {
+    const KNOWN: [(Self, &'static str); 3] = [
+        (Self::Full, "FULL"),
+        (Self::Piecewise, "PIECEWISE"),
+        (Self::None, "NONE"),
+    ];
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -36,8 +57,6 @@ pub struct CudagraphLabels {
     pub runtime_mode: &'static str,
     pub batch: &'static str,
 }
-
-const RUNTIME_MODES: [&str; 3] = ["FULL", "PIECEWISE", "NONE"];
 
 /// Per-step CUDA graph families.
 pub struct CudagraphMetrics {
@@ -73,17 +92,17 @@ impl CudagraphMetrics {
     /// Create the series of every runtime mode and batch kind, as Python does
     /// at startup.
     pub(super) fn resolve(&self, labels: &EngineLabels) -> CudagraphHandles {
-        let mut series = Vec::with_capacity(2 * RUNTIME_MODES.len());
-        for runtime_mode in RUNTIME_MODES {
+        let mut series = Vec::with_capacity(2 * CudagraphRuntimeMode::KNOWN.len());
+        for (runtime_mode, label) in CudagraphRuntimeMode::KNOWN {
             for (is_decode, batch) in [(true, "decode"), (false, "prefill")] {
                 let labels = CudagraphLabels {
                     model_name: labels.model_name.clone(),
                     engine: labels.engine,
-                    runtime_mode,
+                    runtime_mode: label,
                     batch,
                 };
                 series.push(CudagraphSeries {
-                    runtime_mode,
+                    runtime_mode: runtime_mode.clone(),
                     is_decode,
                     step_tokens: self.step_tokens.get_or_create_owned(&labels),
                     padding_tokens: self.padding_tokens.get_or_create_owned(&labels),
@@ -95,7 +114,7 @@ impl CudagraphMetrics {
 }
 
 struct CudagraphSeries {
-    runtime_mode: &'static str,
+    runtime_mode: CudagraphRuntimeMode,
     is_decode: bool,
     step_tokens: HistogramMetric,
     padding_tokens: U64Counter,
@@ -120,7 +139,9 @@ impl CudagraphHandles {
 
 #[cfg(test)]
 mod tests {
-    use super::CudagraphStats;
+    use serde_json::json;
+
+    use super::{CudagraphRuntimeMode, CudagraphStats};
     use crate::{Metrics, SchedulerSeriesConfig};
 
     #[test]
@@ -128,15 +149,27 @@ mod tests {
         let metrics = Metrics::new();
         let handles =
             metrics.scheduler.resolve_handles("model", 0, SchedulerSeriesConfig::default());
-        for (num_unpadded_tokens, num_paddings, runtime_mode, is_decode) in
-            [(30, 2, "FULL", true), (3000, 0, "NONE", false)]
-        {
-            handles.cudagraph.record(&CudagraphStats {
-                num_unpadded_tokens,
-                num_paddings,
-                runtime_mode: runtime_mode.to_string(),
-                is_decode,
-            });
+        for (num_unpadded_tokens, num_paddings, runtime_mode, is_decode) in [
+            (30, 2, "FULL", true),
+            (3000, 0, "NONE", false),
+            (7, 1, "NEW_MODE", true),
+        ] {
+            let encoded = rmp_serde::to_vec_named(&json!({
+                "num_unpadded_tokens": num_unpadded_tokens,
+                "num_padded_tokens": num_unpadded_tokens + num_paddings,
+                "num_paddings": num_paddings,
+                "runtime_mode": runtime_mode,
+                "is_decode": is_decode,
+            }))
+            .unwrap();
+            let stats: CudagraphStats = rmp_serde::from_slice(&encoded).unwrap();
+            if runtime_mode == "NEW_MODE" {
+                assert_eq!(
+                    stats.runtime_mode,
+                    CudagraphRuntimeMode::Other(runtime_mode.into())
+                );
+            }
+            handles.cudagraph.record(&stats);
         }
 
         let rendered = metrics.render().unwrap();
@@ -148,5 +181,6 @@ mod tests {
         ] {
             assert!(rendered.contains(line), "missing {line} in:\n{rendered}");
         }
+        assert!(!rendered.contains("NEW_MODE"));
     }
 }
