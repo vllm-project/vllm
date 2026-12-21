@@ -428,7 +428,30 @@ class KVCacheCoordinator(ABC):
         self.block_pool.free_blocks(self.pop_blocks_for_free(request))
 
     def free_blocks_from(self, request_id: str, start_token: int) -> None:
-        """Free and detach blocks starting at block-aligned `start_token`."""
+        """Free and detach blocks starting at `start_token`.
+
+        `start_token` must be non-negative and aligned to every KV cache
+        group's `block_size` (freeing a partially valid block would discard
+        its valid prefix). Currently only invoked on single-group layouts
+        from `_handle_invalid_blocks`; validated upfront across all groups
+        so a misaligned hybrid call fails before mutating any group.
+        """
+        if start_token < 0:
+            raise ValueError(f"start_token must be non-negative, got {start_token}")
+        for manager in self.single_type_managers:
+            if isinstance(manager, CrossAttentionManager):
+                raise ValueError(
+                    "free_blocks_from is not supported for CrossAttentionManager "
+                    "groups (blocks are indexed by encoder tokens, not decoder "
+                    "start_token)."
+                )
+            if start_token % manager.block_size != 0:
+                raise ValueError(
+                    f"free_blocks_from requires start_token ({start_token}) to be "
+                    f"aligned to every KV cache group's block_size "
+                    f"(group manager {type(manager).__name__} has "
+                    f"block_size={manager.block_size})."
+                )
         for manager in self.single_type_managers:
             manager.free_blocks_from(request_id, start_token)
 

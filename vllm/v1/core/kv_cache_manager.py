@@ -821,7 +821,12 @@ class KVCacheManager:
         self.coordinator.free(request)
 
     def free_blocks_from(self, request_id: str, start_token: int) -> None:
-        """Free and detach blocks starting at block-aligned `start_token`."""
+        """Free and detach blocks starting at `start_token`.
+
+        `start_token` must be non-negative and aligned to every KV cache
+        group's `block_size`. Raises `ValueError` before mutating any group
+        if any group is misaligned or uses encoder-indexed cross-attention.
+        """
         self.coordinator.free_blocks_from(request_id, start_token)
 
     def remove_skipped_blocks(

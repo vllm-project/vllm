@@ -11567,3 +11567,70 @@ def test_failed_async_kv_load_releases_shared_tail_blocks_without_zeroing_live_b
     assert len(r3_blocks) >= 2
     assert r3_blocks[1] in zeroed_step3
     assert r3_blocks[1] not in r2_live_blocks
+
+
+def test_free_blocks_from_rejects_misaligned_hybrid_without_partial_free():
+    """free_blocks_from validates alignment across every KV cache group upfront
+    so a misaligned hybrid call raises ValueError without partially freeing
+    earlier groups."""
+    init_none_hash(sha256)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full_layer"],
+                AttentionSpec(
+                    block_size=16,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa_layer"],
+                AttentionSpec(
+                    block_size=32,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                SlidingWindowManager.config(sliding_window=32),
+            ),
+        ],
+    )
+    manager = KVCacheManager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=128,
+        scheduler_block_size=32,
+        hash_block_size=16,
+        enable_caching=True,
+    )
+    [req] = create_requests(
+        num_requests=1, num_tokens=48, max_tokens=1, block_size=16, req_ids=["r_hyb"]
+    )
+    computed, num_computed, _ = manager.get_computed_blocks(req)
+    assert num_computed == 0
+    assert manager.allocate_slots(req, 48, new_computed_blocks=computed) is not None
+
+    blocks_before = manager.get_block_ids(req.request_id)
+    assert (len(blocks_before[0]), len(blocks_before[1])) == (3, 2)
+    free_before = manager.block_pool.get_num_free_blocks()
+
+    # Aligned to group 0 (16) but not group 1 (32): must fail atomically.
+    with pytest.raises(ValueError, match="block_size"):
+        manager.free_blocks_from(req.request_id, 16)
+    assert manager.get_block_ids(req.request_id) == blocks_before
+    assert manager.block_pool.get_num_free_blocks() == free_before
+
+    with pytest.raises(ValueError, match="non-negative"):
+        manager.free_blocks_from(req.request_id, -16)
+    assert manager.get_block_ids(req.request_id) == blocks_before
+
+    # Aligned to every group (LCM=32): frees tail cleanly in both groups.
+    manager.free_blocks_from(req.request_id, 32)
+    assert manager.get_block_ids(req.request_id) == (
+        blocks_before[0][:2],
+        blocks_before[1][:1],
+    )
+    assert manager.block_pool.get_num_free_blocks() == free_before + 2

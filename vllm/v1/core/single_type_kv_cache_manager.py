@@ -738,8 +738,19 @@ class SingleTypeKVCacheManager(ABC):
         return None
 
     def free_blocks_from(self, request_id: str, start_token: int) -> None:
-        """Free and detach blocks starting at block-aligned `start_token`."""
-        assert start_token % self.block_size == 0
+        """Free and detach blocks starting at block-aligned `start_token`.
+
+        `start_token` must be a non-negative multiple of `self.block_size` so
+        partially valid blocks are never freed. On multi-group (hybrid)
+        layouts, callers must go through `KVCacheCoordinator.free_blocks_from`
+        with `start_token` aligned to every group's `block_size`.
+        """
+        if start_token < 0 or start_token % self.block_size != 0:
+            raise ValueError(
+                f"free_blocks_from requires non-negative block-aligned "
+                f"start_token (got start_token={start_token}, "
+                f"block_size={self.block_size})."
+            )
         blocks = self.req_to_blocks.get(request_id)
         if not blocks:
             return
