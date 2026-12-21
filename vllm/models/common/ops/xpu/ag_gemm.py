@@ -32,11 +32,7 @@ _SCALED_MM_OUT_MIN_ELEMENTS = 1 << 22
 def _can_import_peer_memory() -> bool:
     """Whether symmetric memory can import peer allocations. It uses
     `pidfd_getfd`, which container seccomp profiles block without
-    CAP_SYS_PTRACE.
-
-    TODO: remove once torch-xpu-ops falls back to fd passing over a Unix socket,
-    see https://github.com/intel/torch-xpu-ops/issues/6763.
-    """
+    CAP_SYS_PTRACE."""
     from torch.distributed import _symmetric_memory as symm
 
     from vllm.distributed import get_tp_group
