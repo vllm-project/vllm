@@ -171,6 +171,86 @@ def _register_aiter_profile(experts_per_rank: int, hidden: int, inter: int) -> b
     return True
 
 
+@triton.jit
+def _eplb_place_experts_tile_kernel(
+    topk_ids_ptr,
+    topk_weights_ptr,
+    out_ids_ptr,
+    out_weights_ptr,
+    num_tokens,
+    logical_to_physical,
+    replica_count,
+    num_logical,
+    map_stride,
+    expert_load,
+    num_physical,
+    record_enabled,
+    num_unpadded_tokens,
+    shared_expert_id,
+    TOPK: tl.constexpr,
+    TOPK_P: tl.constexpr,
+    ROUTED_PER_RANK: tl.constexpr,
+    FUSE_SHARED: tl.constexpr,
+    SINGLE_REPLICA: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Same result as `_eplb_place_experts_kernel`, computed on one
+    [BLOCK_M, TOPK_P] tile instead of TOPK column passes. Selected with
+    VLLM_ROCM_AITER_MEGA_MOE_EPLB_PLACE_TILE=1.
+
+    SINGLE_REPLICA: every logical expert has exactly one physical slot (the map
+    is one column wide, i.e. no redundant experts), so the replica count and
+    the token hash are not needed.
+    """
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = tl.arange(0, TOPK_P)
+    mask = (rows < num_tokens)[:, None] & (cols < TOPK)[None, :]
+    in_offs = rows[:, None] * TOPK + cols[None, :]
+
+    e = tl.load(topk_ids_ptr + in_offs, mask=mask, other=-1)
+    valid = mask & (e >= 0) & (e < num_logical)
+    safe_ids = tl.where(valid, e, 0)
+    if SINGLE_REPLICA:
+        p = tl.load(logical_to_physical + safe_ids * map_stride, mask=valid, other=-1)
+    else:
+        replicas = tl.load(replica_count + safe_ids, mask=valid, other=1)
+        # Knuth multiplicative hash of the token index; the low 32 bits fit in
+        # uint32, so the modulo runs in 32 bits instead of 64.
+        hashed = ((rows.to(tl.int64) * 2654435769) & 0xFFFFFFFF).to(tl.uint32)
+        slot = hashed[:, None] % replicas.to(tl.uint32)
+        p = tl.load(
+            logical_to_physical + safe_ids * map_stride + slot.to(tl.int32),
+            mask=valid,
+            other=-1,
+        )
+
+    if tl.load(record_enabled) != 0:
+        record = valid & (p >= 0) & (p < num_physical)
+        if num_unpadded_tokens is not None:
+            record &= (rows < tl.load(num_unpadded_tokens))[:, None]
+        tl.atomic_add(expert_load + tl.where(record, p, 0), 1, mask=record)
+
+    out_k = TOPK + FUSE_SHARED
+    out_offs = rows[:, None] * out_k + cols[None, :]
+    if FUSE_SHARED:
+        p = tl.where(p >= 0, p + p // ROUTED_PER_RANK, p)
+        w = tl.load(topk_weights_ptr + in_offs, mask=mask, other=0.0)
+        tl.store(out_weights_ptr + out_offs, w, mask=mask)
+    tl.store(out_ids_ptr + out_offs, p, mask=mask)
+    if FUSE_SHARED:
+        row_mask = rows < num_tokens
+        tl.store(
+            out_ids_ptr + rows * out_k + TOPK,
+            tl.zeros_like(rows) + shared_expert_id,
+            mask=row_mask,
+        )
+        tl.store(
+            out_weights_ptr + rows * out_k + TOPK,
+            tl.full([BLOCK_M], 1.0, tl.float32),
+            mask=row_mask,
+        )
+
+
 class DeepseekV4AiterMegaMoEExperts(nn.Module):
     # MegaMoEV2 owns large symmetric-heap buffers, so every layer shares one
     # instance and passes its own weights per call.
@@ -508,7 +588,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             out_weights = topk_weights
         if num_tokens:
             block_m = 64
-            _eplb_place_experts_kernel[(triton.cdiv(num_tokens, block_m),)](
+            args = (
                 topk_ids.contiguous(),
                 topk_weights.to(torch.float32).contiguous()
                 if self.fuse_shared_expert
@@ -525,11 +605,26 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 state.should_record_tensor,
                 None if unpadded is None else unpadded[dbo_current_ubatch_id()],
                 self.shared_expert_id,
-                TOPK=self.routed_top_k,
-                ROUTED_PER_RANK=self.num_routed_local_experts,
-                FUSE_SHARED=int(self.fuse_shared_expert),
-                BLOCK_M=block_m,
             )
+            if envs.VLLM_ROCM_AITER_MEGA_MOE_EPLB_PLACE_TILE:
+                _eplb_place_experts_tile_kernel[(triton.cdiv(num_tokens, block_m),)](
+                    *args,
+                    TOPK=self.routed_top_k,
+                    TOPK_P=next_power_of_2(self.routed_top_k),
+                    ROUTED_PER_RANK=self.num_routed_local_experts,
+                    FUSE_SHARED=int(self.fuse_shared_expert),
+                    SINGLE_REPLICA=mapping.shape[1] == 1,
+                    BLOCK_M=block_m,
+                    num_warps=1,
+                )
+            else:
+                _eplb_place_experts_kernel[(triton.cdiv(num_tokens, block_m),)](
+                    *args,
+                    TOPK=self.routed_top_k,
+                    ROUTED_PER_RANK=self.num_routed_local_experts,
+                    FUSE_SHARED=int(self.fuse_shared_expert),
+                    BLOCK_M=block_m,
+                )
         return out_weights, out_ids
 
     @staticmethod
