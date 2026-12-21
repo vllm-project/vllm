@@ -33,7 +33,22 @@ class CPULoadStoreSpec(BlockIDsLoadStoreSpec):
     The inherited block_ids field holds chunk indices into the
     CPU cache (not GPU block IDs). The chunk_ids alias exposes
     the same array under the name used by the tiering layer.
+    ``source_tps`` aligns with those chunks: 0 means this worker's own
+    canonical layout, and a positive value names the TP that wrote the
+    canonical page into the chunk (cross-TP canonical load).
     """
+
+    def __init__(
+        self,
+        block_ids: list[int],
+        source_tps: list[int] | np.ndarray | None = None,
+    ) -> None:
+        super().__init__(block_ids)
+        if source_tps is not None:
+            source_tps = np.asarray(source_tps, dtype=np.int32)
+            if source_tps.shape != self.block_ids.shape:
+                raise ValueError("source_tps must align with block_ids")
+        self.source_tps: np.ndarray | None = source_tps
 
     @property
     def chunk_ids(self) -> np.ndarray:
