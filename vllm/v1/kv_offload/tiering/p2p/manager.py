@@ -846,6 +846,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         the session and the reap's close() sets the event, so every event
         is set on return.
         """
+        # A reset invalidates provenance: DropChunksMsg must not name a peer
+        # for keys fetched before the reset.
+        self._fetched_from.clear()
         if not self.is_ready():
             return
         start = time.monotonic()

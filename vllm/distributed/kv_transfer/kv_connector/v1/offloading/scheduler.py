@@ -2433,10 +2433,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             stride = group.hashes_per_chunk
             for position in positions:
-                # A chunk's key is the hash of its last block.
-                last = (position // stride + 1) * stride - 1
-                if last < len(hashes):
-                    keys.add(make_offload_key(hashes[last], group_id))
+                # A chunk's key is the hash of its last block. An offloaded
+                # partial-tail chunk is keyed by its final (partial) block's
+                # hash.
+                last = min((position // stride + 1) * stride - 1, len(hashes) - 1)
+                keys.add(make_offload_key(hashes[last], group_id))
         logger.warning(
             "Request %s: discarding %d offloaded chunk(s) whose KV checksums failed",
             request.request_id,

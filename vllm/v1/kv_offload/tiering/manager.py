@@ -2311,6 +2311,7 @@ class TieringOffloadingManager(OffloadingManager):
             if tier_idx != exclude_tier_idx:
                 tier.discard(keys)
 
+    @override
     def reset_cache(self) -> None:
         """Reset transfer bookkeeping and primary-tier cache.
 
