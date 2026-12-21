@@ -191,10 +191,7 @@ def unsupported(vllm_config) -> list[str]:
         ),
         # the kernels read the loaded weights in place
         (mc.enable_sleep_mode, "sleep mode"),
-        (
-            oc.uva.cpu_offload_gb > 0 or oc.prefetch.offload_group_size > 0,
-            "CPU weight offload",
-        ),
+        (oc.offloads_weights, "CPU weight offload"),
         (vllm_config.weight_transfer_config is not None, "weight updates"),
         # the kernels serve pure, uniform regular-decode or spec-verify steps
         (

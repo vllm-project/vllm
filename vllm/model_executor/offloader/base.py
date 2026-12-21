@@ -91,6 +91,11 @@ class BaseOffloader(ABC):
         """
         return
 
+    def process_weights_done(self, module: nn.Module) -> None:  # noqa: B027
+        """Called after the quantization method of `module` processed its
+        weights after loading, so that new weight tensors can be offloaded."""
+        pass
+
     def sync_prev_onload(self) -> None:  # noqa: B027
         """Sync previous onload operations. Override in subclasses."""
         pass
@@ -143,8 +148,8 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
     """Create an offloader based on the offload configuration.
 
     Uses the explicit `offload_backend` selector.  When set to `"auto"`,
-    selects prefetch if `offload_group_size > 0`, UVA if
-    `cpu_offload_gb > 0`, otherwise noop.
+    selects prefetch if `offload_group_size > 0`, MoE expert placement if
+    `moe_placement.counts` is set, UVA if `cpu_offload_gb > 0`, otherwise noop.
     """
     from vllm.model_executor.offloader.prefetch import PrefetchOffloader
     from vllm.model_executor.offloader.uva import UVAOffloader
@@ -156,6 +161,8 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
     if backend == "auto":
         if prefetch.offload_group_size > 0:
             backend = "prefetch"
+        elif offload_config.moe_placement.counts is not None:
+            backend = "moe_placement"
         elif uva.cpu_offload_gb > 0:
             backend = "uva"
         else:
@@ -169,6 +176,12 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
             offload_params=prefetch.offload_params,
             mode="cpu",
         )
+    elif backend == "moe_placement":
+        from vllm.model_executor.offloader.expert_placement import (
+            ExpertPlacementOffloader,
+        )
+
+        return ExpertPlacementOffloader(offload_config.moe_placement)
     elif backend == "uva":
         return UVAOffloader(
             cpu_offload_max_bytes=int(uva.cpu_offload_gb * 1024**3),

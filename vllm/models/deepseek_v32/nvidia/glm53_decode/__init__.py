@@ -102,8 +102,7 @@ def use_glm53_specialized_decode(vllm_config: VllmConfig) -> bool:
             vllm_config.lora_config is None
             and not envs.VLLM_BATCH_INVARIANT
             and not model.enable_sleep_mode
-            and not offload.uva.cpu_offload_gb
-            and not offload.prefetch.offload_group_size,
+            and not offload.offloads_weights,
             "LoRA, batch invariance, sleep mode and weight offloading disabled",
         ),
     )

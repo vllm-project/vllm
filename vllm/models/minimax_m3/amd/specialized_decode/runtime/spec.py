@@ -69,8 +69,7 @@ class DecodeConfig:
             reasons.append("does not support sleep mode")
         if config.weight_transfer_config is not None:
             reasons.append("does not support weight transfer or updates")
-        offload = config.offload_config
-        if offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0:
+        if config.offload_config.offloads_weights:
             reasons.append("does not support model weight offloading")
         if config.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             reasons.append("does not support stock torch.compile")

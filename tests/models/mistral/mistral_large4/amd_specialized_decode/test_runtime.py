@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CompilationMode
+from vllm.config import CompilationMode, OffloadConfig
 from vllm.models.mistral.common.layer_spec import get_layer_specs
 from vllm.models.mistral.mistral_large4.amd.specialized_decode.runtime.spec import (
     DECODE_CONFIG,
@@ -53,10 +53,7 @@ def vllm_config(**overrides):
         speculative_config=None,
         model_config=SimpleNamespace(enable_sleep_mode=False, quantization="fp8"),
         weight_transfer_config=None,
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
+        offload_config=OffloadConfig(),
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
         kernel_config=SimpleNamespace(),

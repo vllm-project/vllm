@@ -7,7 +7,7 @@ from __future__ import annotations
 import ctypes
 import itertools
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Any
 
@@ -214,12 +214,40 @@ _malloc.restype = ctypes.c_void_p
 _malloc.argtypes = [ctypes.c_size_t]
 
 
-def uint8_tensor_from_ptr(ptr: int, num_bytes: int, device_index: int) -> torch.Tensor:
-    """Wrap device memory at `ptr` as a uint8 tensor; the caller keeps it mapped.
+_release_callbacks: dict[int, Callable[[], None]] = {}
+
+
+def _run_release_callback(
+    managed: Any,
+    _callbacks: Any = _release_callbacks,
+    _addressof: Any = ctypes.addressof,
+    _is_finalizing: Any = sys.is_finalizing,
+) -> None:
+    # Bound as defaults: module globals may be gone at interpreter exit, when
+    # the process frees its mappings anyway.
+    callback = _callbacks.pop(_addressof(managed.contents))
+    if not _is_finalizing():
+        callback()
+
+
+_RELEASE_DELETER = _DLDeleter(_run_release_callback)
+# Never freed: torch may call it after this module is cleared at exit.
+ctypes.pythonapi.Py_IncRef(ctypes.py_object(_RELEASE_DELETER))
+
+
+def uint8_tensor_from_ptr(
+    ptr: int,
+    num_bytes: int,
+    device_index: int,
+    on_release: Callable[[], None] | None = None,
+) -> torch.Tensor:
+    """Wrap device memory at `ptr` as a uint8 tensor; the caller keeps it mapped
+    until `on_release`, if given, is called when torch frees the tensor.
 
     The DLManagedTensor is malloc'd and never freed: torch reads it when the
     view is destroyed, which can be after this module's globals are cleared at
-    interpreter exit. Its deleter is NULL, so nothing calls back into Python.
+    interpreter exit. Without `on_release` its deleter is NULL, so nothing
+    calls back into Python.
     """
     driver = get_vmm_driver()
     if (tensor := driver.uint8_tensor(ptr, num_bytes, device_index)) is not None:
@@ -240,6 +268,9 @@ def uint8_tensor_from_ptr(ptr: int, num_bytes: int, device_index: int) -> torch.
     managed.dl_tensor.dtype = _DLDataType(_K_DL_UINT, _UINT8_BITS, 1)
     managed.dl_tensor.shape = ctypes.cast(shape_addr, ctypes.POINTER(ctypes.c_int64))
 
+    if on_release is not None:
+        _release_callbacks[addr] = on_release
+        managed.deleter = _RELEASE_DELETER
     capsule = _PyCapsule_New(addr, b"dltensor", None)
     return torch.from_dlpack(capsule)
 

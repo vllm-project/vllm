@@ -54,6 +54,70 @@ def test_optional_type():
     assert optional_type_func("42") == 42
 
 
+@pytest.mark.parametrize(
+    ("flags", "uva_gb", "moe_gb", "gpu_experts"),
+    [
+        (["--cpu-offload-gb", "4"], 4, 0, None),
+        (["--cpu-offload-gb", "4", "--cpu-offload-moe-counts", "c.json"], 0, 4, None),
+        (
+            [
+                "--cpu-offload-moe-counts",
+                "c.json",
+                "--cpu-offload-moe-gpu-experts",
+                "96",
+            ],
+            0,
+            0,
+            96,
+        ),
+    ],
+)
+def test_cpu_offload_gb_budgets_the_selected_offload(
+    flags, uva_gb, moe_gb, gpu_experts
+):
+    """--cpu-offload-gb is the UVA budget, or the MoE expert placement budget
+    when --cpu-offload-moe-counts is given."""
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--model", "dummy", *flags])
+
+    config = EngineArgs.from_cli_args(args).create_offload_config()
+
+    assert config.uva.cpu_offload_gb == uva_gb
+    assert config.moe_placement.cpu_offload_gb == moe_gb
+    assert config.moe_placement.gpu_experts == gpu_experts
+    assert config.offloads_weights
+
+
+@pytest.mark.parametrize(
+    ("flags", "match"),
+    [
+        (["--cpu-offload-moe-counts", "c.json"], "exactly one of"),
+        (
+            ["--cpu-offload-moe-counts", "c.json", "--cpu-offload-gb", "4"]
+            + ["--cpu-offload-moe-gpu-experts", "96"],
+            "exactly one of",
+        ),
+        (["--cpu-offload-moe-gpu-experts", "96"], "needs --cpu-offload-moe-counts"),
+        (
+            ["--cpu-offload-moe-counts", "c.json", "--cpu-offload-gb", "4"]
+            + ["--offload-backend", "uva"],
+            "offload_backend",
+        ),
+        (
+            ["--cpu-offload-moe-counts", "c.json", "--cpu-offload-gb", "4"]
+            + ["--cpu-offload-params", "w2_weight"],
+            "cpu_offload_params",
+        ),
+    ],
+)
+def test_moe_placement_rejects_conflicting_offload_flags(flags, match):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--model", "dummy", *flags])
+
+    with pytest.raises(ValueError, match=match):
+        EngineArgs.from_cli_args(args).create_offload_config()
+
+
 def test_watermark_config_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     args = parser.parse_args(
