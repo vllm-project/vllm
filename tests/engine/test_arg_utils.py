@@ -1249,18 +1249,33 @@ class TestDpDeviceIdSharding:
 
 
 @pytest.mark.parametrize(
-    ("name", "mem_gib", "capability", "expected_api_tokens", "expected_api_seqs"),
+    (
+        "name",
+        "mem_gib",
+        "capability",
+        "expected_llm_tokens",
+        "expected_llm_seqs",
+        "expected_api_tokens",
+        "expected_api_seqs",
+    ),
     [
-        ("nvidia gb10", 121, (12, 1), 2048, 256),
-        ("nvidia h100", 80, (9, 0), 8192, 1024),
-        ("nvidia rtx pro 6000 blackwell", 96, (12, 0), 8192, 1024),
+        ("nvidia gb10", 121, (12, 1), 8192, 256, 8192, 512),
+        ("nvidia h100", 80, (9, 0), 16384, 1024, 8192, 1024),
+        ("nvidia rtx pro 6000 blackwell", 96, (12, 0), 16384, 1024, 8192, 1024),
     ],
 )
-def test_get_batch_defaults_gb10_stays_on_small_tier(
-    monkeypatch, name, mem_gib, capability, expected_api_tokens, expected_api_seqs
+def test_get_batch_defaults_gb10_uses_tuned_tier(
+    monkeypatch,
+    name,
+    mem_gib,
+    capability,
+    expected_llm_tokens,
+    expected_llm_seqs,
+    expected_api_tokens,
+    expected_api_seqs,
 ):
     """GB10 reports >= 70 GiB (unified memory) but not the compute of a
-    large discrete GPU, so it keeps the small-tier defaults."""
+    large discrete GPU, it uses its own tier."""
     from types import SimpleNamespace
 
     from vllm.usage.usage_lib import UsageContext
@@ -1275,5 +1290,7 @@ def test_get_batch_defaults_gb10_stays_on_small_tier(
     )
     monkeypatch.setattr("vllm.engine.arg_utils.current_platform", stub)
     tokens, seqs = EngineArgs.get_batch_defaults(1)
+    assert tokens[UsageContext.LLM_CLASS] == expected_llm_tokens
+    assert seqs[UsageContext.LLM_CLASS] == expected_llm_seqs
     assert tokens[UsageContext.OPENAI_API_SERVER] == expected_api_tokens
     assert seqs[UsageContext.OPENAI_API_SERVER] == expected_api_seqs

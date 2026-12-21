@@ -3126,7 +3126,7 @@ class EngineArgs:
             device_memory = current_platform.get_device_total_memory()
             device_name = current_platform.get_device_name().lower()
             # GB10 (DGX Spark, cc 12.1) has the memory but not the compute of
-            # a large discrete GPU, keep it on the small tier.
+            # a large discrete GPU, give its own tier below.
             is_gb10 = current_platform.is_device_capability((12, 1))
         except Exception:
             # This is only used to set default_max_num_batched_tokens
@@ -3137,7 +3137,16 @@ class EngineArgs:
         # NOTE(Kuntai): Setting large `max_num_batched_tokens` for A100 reduces
         # throughput, see PR #17885 for more details.
         # So here we do an extra device name check to prevent such regression.
-        if device_memory >= 160 * GiB_bytes:
+        if is_gb10:
+            default_max_num_batched_tokens = {
+                UsageContext.LLM_CLASS: 8192,
+                UsageContext.OPENAI_API_SERVER: 8192,
+            }
+            default_max_num_seqs = {
+                UsageContext.LLM_CLASS: 256,
+                UsageContext.OPENAI_API_SERVER: 512,
+            }
+        elif device_memory >= 160 * GiB_bytes:
             # for GPUs like B200/B300 with >= 160GB memory, use the largest defaults
             default_max_num_batched_tokens = {
                 UsageContext.LLM_CLASS: 16384,
@@ -3147,11 +3156,7 @@ class EngineArgs:
                 UsageContext.LLM_CLASS: 1024,
                 UsageContext.OPENAI_API_SERVER: 1024,
             }
-        elif (
-            device_memory >= 70 * GiB_bytes
-            and "a100" not in device_name
-            and not is_gb10
-        ):
+        elif device_memory >= 70 * GiB_bytes and "a100" not in device_name:
             # For GPUs like H100 and H200, use larger offline defaults.
             default_max_num_batched_tokens = {
                 UsageContext.LLM_CLASS: 16384,
