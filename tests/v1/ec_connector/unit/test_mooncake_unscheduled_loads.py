@@ -139,10 +139,12 @@ class _Env:
         )
         return record
 
-    def push(self, transfer_id, mm_hash):
+    def push(self, transfer_id, mm_hash, value=None):
         """An encoder reserves a slot, writes the embedding, and says so."""
         record = self.reserve(transfer_id, mm_hash)
         assert record is not None, "receive buffer full"
+        if value is not None:
+            record.allocation.tensor.fill_(value)
         self.worker._reservations.complete(transfer_id, record.reservation_id)
         assert self.sched._store_pushed_spec(
             {
@@ -318,6 +320,85 @@ def test_scheduled_request_is_left_to_the_engine(ec):
     assert not ec.sched.ensure_cache_available(again, 0)
     ec.step()
     assert ec.sched.ensure_cache_available(again, 0)
+
+
+def _full(value):
+    return torch.full(SHAPE, value, dtype=torch.bfloat16)
+
+
+def _schedule_and_finish(ec, request_id, *images):
+    req = _request(request_id, *((h, f"t-{h}") for h, _ in images))
+    for mm_hash, value in images:
+        ec.push(f"t-{mm_hash}", mm_hash, value)
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0)
+    for index in range(len(images)):
+        ec.sched.update_state_after_alloc(req, index)
+    ec.sched.request_finished(req)
+
+
+def test_images_the_engine_keeps_give_back_their_slots(ec):
+    _schedule_and_finish(ec, "r1", ("h1", 1))
+    _schedule_and_finish(ec, "r2", ("h2", 2))
+    ec.step()
+
+    ec.push("t3", "h3", 3)
+    ec.push("t4", "h4", 4)
+    assert ec.encoder_cache.keys() == {"h1", "h2"}
+    for i in (1, 2):
+        assert torch.equal(ec.encoder_cache[f"h{i}"], _full(i))
+
+
+def test_image_whose_slot_was_reused_is_pushed_again(ec):
+    _schedule_and_finish(ec, "r1", ("h1", 1))
+    ec.step()
+    _schedule_and_finish(ec, "r2", ("h2", 2), ("h3", 3))
+    ec.step(freed=["h1"])
+
+    again = _request("r3", ("h1", "t5"))
+    assert not ec.sched.ensure_cache_available(again, 0)
+    ec.step()
+    assert not ec.sched.ensure_cache_available(again, 0)
+    ec.push("t5", "h1", 5)
+    assert not ec.sched.ensure_cache_available(again, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(again, 0)
+    assert torch.equal(ec.encoder_cache["h1"], _full(5))
+    assert not ec.sched.take_unavailable_requests()
+
+
+def test_kept_images_skip_entries_the_receive_buffer_does_not_own(ec):
+    req = _request("r", ("h1", "t1"), ("h2", "t2"))
+    ec.push("t1", "h1")
+    ec.push("t2", "h2")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    for index in (0, 1):
+        ec.sched.update_state_after_alloc(req, index)
+    ec.sched.request_finished(req)
+    local = _full(7)
+    ec.encoder_cache["h2"] = local
+
+    ec.step(freed=["h1"])
+    assert ec.encoder_cache == {"h2": local}
+    assert ec.encoder_cache["h2"] is local
+
+
+def test_keep_from_before_a_cache_reset_does_not_copy_a_new_load(ec):
+    _schedule_and_finish(ec, "r1", ("h1", 1))
+    ec.sched.reset()
+    ec.worker.reset()
+    ec.encoder_cache.clear()
+
+    again = _request("r2", ("h1", "t2"))
+    ec.push("t2", "h1", 2)
+    assert not ec.sched.ensure_cache_available(again, 0)
+    ec.step()
+    assert "h1" in ec.encoder_cache
+    ec.sched.request_finished(again)
+    ec.step()
+    assert ec.encoder_cache == {}
 
 
 def test_worker_keeps_an_entry_the_receive_buffer_does_not_own(ec):

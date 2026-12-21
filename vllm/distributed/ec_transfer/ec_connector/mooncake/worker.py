@@ -654,15 +654,21 @@ class ECMooncakeWorker:
                 self._completed_loads.add(spec.transfer_id)
 
         # After the loads, so one dispatched before the finish is dropped too.
-        dropped = []
+        retired = []
         for mm_hash in metadata.dropped:
             tensor = encoder_cache.get(mm_hash)
             resident = self._consumer_memory.resident_tensor(mm_hash)
             if tensor is not None and tensor is resident:
                 del encoder_cache[mm_hash]
-                dropped.append(mm_hash)
-        if dropped:
-            self._reservations.retire_stale(encoder_cache, dropped)
+                retired.append(mm_hash)
+        for mm_hash in metadata.kept:
+            tensor = encoder_cache.get(mm_hash)
+            resident = self._consumer_memory.resident_tensor(mm_hash)
+            if tensor is not None and tensor is resident:
+                encoder_cache[mm_hash] = tensor.clone()
+                retired.append(mm_hash)
+        if retired:
+            self._reservations.retire_stale(encoder_cache, retired)
 
     def _push_batch(self, pushes: list[ProducerPushRecord]) -> None:
         started_at = time.monotonic()

@@ -118,6 +118,7 @@ class ECMooncakeScheduler:
         self._needed_by: dict[str, set[str]] = {}
         self._needs: dict[str, set[str]] = {}
         self._dropped: list[str] = []
+        self._kept: list[str] = []
 
     def _cancel_remote(self, consumer_zmq: str, transfer_id: str) -> bool:
         pending = None
@@ -503,8 +504,10 @@ class ECMooncakeScheduler:
         for transfer_id in self._transfers.drain_orphaned():
             self._queue_cancel(transfer_id)
         meta = ECMooncakeConnectorMetadata(
-            freed=scheduler_output.free_encoder_mm_hashes
+            freed=scheduler_output.free_encoder_mm_hashes,
+            kept=[mm_hash for mm_hash in self._kept if mm_hash in self._local_cache],
         )
+        self._kept.clear()
         # Held while a live request needs the hash again.
         held: dict[str, None] = {}
         for mm_hash in self._dropped:
@@ -547,7 +550,7 @@ class ECMooncakeScheduler:
         return self._scheduler_pending_work
 
     def _unneeded_loads(self, request: Any) -> list[str]:
-        """Its images no live request needs and the engine never allocated.
+        """Its images no live request needs.
 
         Not filtered by transfer state: a cancel or timeout can end a record
         while its load still lands. The worker drops only entries its receive
@@ -561,8 +564,6 @@ class ECMooncakeScheduler:
                 if users:
                     continue
                 del self._needed_by[mm_hash]
-            if mm_hash in self._local_cache:
-                continue
             unneeded.append(mm_hash)
         return unneeded
 
@@ -581,8 +582,11 @@ class ECMooncakeScheduler:
                 )
         now = time.monotonic()
         for mm_hash in unneeded:
-            self._transfers.expire_loaded(mm_hash, now)
-        self._dropped.extend(unneeded)
+            if mm_hash not in self._local_cache:
+                self._transfers.expire_loaded(mm_hash, now)
+                self._dropped.append(mm_hash)
+            elif not self._is_producer:
+                self._kept.append(mm_hash)
         if self._is_producer and self._prepared_push_transfer_ids:
             for index in range(len(request.mm_features)):
                 transfer_id = self._request_transfer_id(request, index)
