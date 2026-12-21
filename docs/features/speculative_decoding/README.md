@@ -225,7 +225,9 @@ draft. See the
     acceptance distribution vLLM already reports, either
     `metrics.speculative_decoding.acceptance_histogram` (see
     [acceptance metrics](acceptance_metrics.md)) or the `Per-position acceptance
-    rate` field in a server log.
+    rate` field in a server log. The log field works only when every draft runs
+    to `num_speculative_tokens`. Under dynamic speculative decoding or
+    `draft_early_exit`, use the histogram.
 
 !!! note
     Gemma 4 assistant checkpoints are handled as Gemma 4 MTP speculators, not

@@ -10,8 +10,12 @@ the measured shape instead.
 Input is either `acceptance_histogram` from
 `--per-request-spec-decode-metrics summary` (index `j` counts steps accepting
 exactly `j` draft tokens, so the survival function is a suffix sum), or the
-`Per-position acceptance rate` field in a server log, which is already the
-unconditional survival function `synthetic_acceptance_rates` expects.
+`Per-position acceptance rate` field in a server log. The log divides by the
+drafts that reached each position, so it equals the unconditional survival
+function `synthetic_acceptance_rates` expects only when every draft runs to
+`num_speculative_tokens`. Log mode refuses a log in which any counted window has
+shorter drafts (dynamic speculative decoding or draft early exit); use the
+histogram for those.
 
 Usage:
     python spec_acceptance_rates.py --log server.log
@@ -20,15 +24,19 @@ Usage:
 
 import argparse
 import json
+import math
 import statistics
 import sys
 
 import regex as re
 
 # Matches the SpecDecoding metrics line emitted by SpecDecodingLogging.log().
+# A position no draft reached logs as nan.
+_RATE = r"(?:[\d.]+|nan)"
 _LINE = re.compile(
     r"Mean acceptance length:\s*([\d.]+).*?"
-    r"Per-position acceptance rate:\s*([0-9.,\s]+?),\s*Avg Draft acceptance rate"
+    rf"Per-position acceptance rate:\s*({_RATE}(?:,\s*{_RATE})*),"
+    r"\s*Avg Draft acceptance rate"
 )
 
 
@@ -70,10 +78,23 @@ def rates_from_log(text: str, skip: int) -> list[float]:
             "no 'SpecDecoding metrics' lines found; run the server at INFO "
             "logging with stats enabled (do not pass --disable-log-stats)"
         )
-    windows = [
-        [float(x) for x in r.split(",") if x.strip()] for _, r in hits[skip:] or hits
-    ]
+    hits = hits[skip:] or hits
+    windows = [[float(x) for x in r.split(",")] for _, r in hits]
     k = len(windows[0])
+    # Over full-length drafts each rate is accepted / num_drafts, so the rates
+    # sum to the mean acceptance length minus the bonus token. Rates over
+    # shorter drafts sum to more. The tolerance covers the %.2f and %.3f
+    # rounding in the log.
+    tolerance = 0.005 + 0.0005 * k
+    if any(
+        any(math.isnan(x) for x in w) or sum(w) - (float(mal) - 1) > tolerance
+        for (mal, _), w in zip(hits, windows)
+    ):
+        raise ValueError(
+            "some drafts are shorter than num_speculative_tokens, so the logged "
+            "per-position rates are conditional on reaching each position; "
+            "use --histogram instead"
+        )
     pooled = [statistics.fmean([w[i] for w in windows]) for i in range(k)]
     # Averaging across windows can introduce a tiny inversion; the validator
     # requires a non-increasing vector.
