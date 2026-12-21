@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
-from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
+from vllm.lora.lora_model import LoRAModel
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
@@ -75,8 +75,8 @@ def test_moe_lora_ep_requires_contiguous_expert_placement(
 
 
 def _expected_lora_modules() -> set[str]:
-    """Replicate the set ``WorkerLoRAManager._load_adapter`` would build
-    from this model's ``packed_modules_mapping``."""
+    """Replicate the set `WorkerLoRAManager._load_adapter` would build
+    from this model's `packed_modules_mapping`."""
     expected: set[str] = set(NON_EXPERT_MODULES)
     for expert in range(GLOBAL_NUM_EXPERTS):
         for proj in EXPERT_PROJECTIONS:
@@ -114,11 +114,7 @@ def test_moe_lora_ep2_real_qwen3moe(qwen3moe_lora_files, ep_rank):
     assert len(ground_truth.loras) == expected_baseline
 
     # Sliced load: only this rank's experts; non-expert LoRA is untouched.
-    spec = MoEEPLoadSpec(
-        ep_rank=ep_rank,
-        local_num_experts=LOCAL_NUM_EXPERTS,
-        global_num_experts=GLOBAL_NUM_EXPERTS,
-    )
+    spec = range(ep_rank * LOCAL_NUM_EXPERTS, (ep_rank + 1) * LOCAL_NUM_EXPERTS)
     sliced = _load(
         qwen3moe_lora_files,
         peft_helper,

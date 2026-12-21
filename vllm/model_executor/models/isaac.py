@@ -124,7 +124,6 @@ class Siglip2VariableSequenceEmbeddings(nn.Module):
         antialias = True
         for spatial_shape in spatial_shapes:
             height, width = int(spatial_shape[0]), int(spatial_shape[1])
-            # Guard to ensure height and width are positive for torch.compile
             if height > 0 and width > 0:
                 resized_pos_embed = F.interpolate(
                     positional_embeddings,
@@ -203,10 +202,7 @@ def create_pixel_shuffle_index_map(
         raise ValueError("`scale_factor` must be ≥ 2")
 
     # Safety: all spatial dims must be divisible by r
-    # Cannot run under torch compile fullgraph mode hence
-    if not torch.compiler.is_compiling() and not (
-        (token_grids[:, 0] % r == 0).all() and (token_grids[:, 1] % r == 0).all()
-    ):
+    if not ((token_grids[:, 0] % r == 0).all() and (token_grids[:, 1] % r == 0).all()):
         raise AssertionError(
             "Every (H,W) in `token_grids` must be divisible by "
             f"scale_factor={r}, got {token_grids.tolist()}"
@@ -844,17 +840,15 @@ class IsaacForConditionalGeneration(
             else config
         )
 
-        rope_scaling = getattr(target_cfg, "rope_scaling", None)
-        if rope_scaling is None and target_cfg is config:
-            rope_scaling = getattr(config, "_rope_scaling", None)
+        rp = getattr(target_cfg, "rope_parameters", None)
+        if rp is None and target_cfg is config:
+            rp = getattr(config, "_rope_scaling", None)
 
         patch_rope_parameters(target_cfg)
         rope_parameters = target_cfg.rope_parameters
         rope_parameters["mrope_section"] = calculated_mrope_section
-        if rope_scaling is not None and "mrope_interleaved" in rope_scaling:
-            rope_parameters.setdefault(
-                "mrope_interleaved", rope_scaling["mrope_interleaved"]
-            )
+        if rp is not None and "mrope_interleaved" in rp:
+            rope_parameters.setdefault("mrope_interleaved", rp["mrope_interleaved"])
         target_cfg.rope_parameters = rope_parameters
 
         with self._mark_language_model(vllm_config):

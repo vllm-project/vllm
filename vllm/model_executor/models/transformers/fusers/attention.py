@@ -15,6 +15,7 @@ from torch import fx, nn
 
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.models.transformers.fusers.base import BaseFuser
+from vllm.model_executor.models.transformers.utils import Style
 from vllm.model_executor.utils import set_weight_attrs
 
 if TYPE_CHECKING:
@@ -118,7 +119,12 @@ class AttentionFuser(BaseFuser):
         return getattr(config, "_attn_implementation", None) in vllm_attn_impls
 
     def fuse(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
     ) -> nn.Module:
         if (sinks := self.sinks(module)) is not None:
             assert isinstance(self.s_aux_expr, ast.Attribute)
@@ -130,10 +136,12 @@ class AttentionFuser(BaseFuser):
             setattr(module, self.s_aux_expr.attr, sinks_param)
         return module
 
-    def layer_index(self, module: nn.Module) -> int | None:
-        """The layer `module` computes attention for, if it declares one."""
-        layer_idx = getattr(module, "layer_idx", None)
-        return layer_idx if isinstance(layer_idx, int) else None
+    def layer_index(self, module: nn.Module, prefix: str) -> int | None:
+        """The module's `layer_idx`, else the only index in `prefix`."""
+        if isinstance(layer_idx := getattr(module, "layer_idx", None), int):
+            return layer_idx
+        indices = [int(part) for part in prefix.split(".") if part.isdigit()]
+        return indices[0] if len(indices) == 1 else None
 
     def scale(self, module: nn.Module) -> float | None:
         """The softmax scale `module` passes to the interface, or `None`."""

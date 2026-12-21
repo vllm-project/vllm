@@ -86,6 +86,41 @@ media rather than mixing raw and metadata-only inputs.
 This does not add `/v1/audio/transcriptions` or realtime routes to the example
 proxy.
 
+### Token-level HTTP handoff
+
+Enable `--enable-scale-out` on every worker. Call the proxy's
+`/inference/v1/generate` with unexpanded media markers in `token_ids` and
+`content_parts` in marker order. A media part has a `type` such as `image_url`,
+a `url`, and an optional `uuid`. For inline audio, use `type: "input_audio"`
+with `input_audio: {"data": "...", "format": "wav"}`. Workers that handle raw
+media accept `mm_processor_kwargs` (including supported `use_audio_in_video`)
+and `media_io_kwargs` when started with `--trust-request-mm-kwargs`.
+
+With `return_prompt_features`, E returns the expanded tokens and layout-only
+`features`. The proxy forwards them with EC parameters to P/PD and sends
+P's KV parameters with the same layout to a KV-only D. With Mooncake EC
+and separate P/D, advertise P's control address via dynamic registration.
+
+Transferred KV must cover all media embedding positions. D recomputes at least
+the last prompt token. Use E+PD for prompt logprobs or requests that skip
+prefix-cache reads.
+
+Opt a modality into fan-out with `--image-fanout-token-id`,
+`--audio-fanout-token-id`, or `--video-fanout-token-id`. Use matching models
+and settings on all E instances and verify that the modality expands
+identically in isolation and in the full prompt. Examples are Qwen3-VL image
+`151655` and Qwen2.5-Omni audio `151646` or video `151656`. The proxy batches
+images per E, sends each audio clip or video intact, and reassembles results
+in input order. Mixed media and per-item option lists use a single E.
+
+The proxy falls back to raw media at P/PD when no E publishes a usable NIXL
+encoding. It attempts to cancel known Mooncake reservations for discarded fragments.
+
+`--decode-retries` can rerun the worker stages after a decode HTTP 500 before
+streaming starts, using fresh transfer handles. It applies to requests without
+externally prepared features or handles. `--no-rewrite` forwards raw media to
+P/PD for debugging.
+
 ---
 
 ## 3  Test Script
@@ -95,7 +130,43 @@ see [Cross-encoder output reuse](cross_encoder_cache.md).
 
 Please refer to the directories `tests/v1/ec_connector`
 
-## 4  Development
+## 4  Encoder cache events
+
+Encoder cache (EC) events mirror [KV cache events](kv_offloading_usage.md) so a
+router or cache-aware orchestrator can tell which instances already hold the
+encoder output for a given multimodal input. Events are keyed by the multimodal
+hash (`mm_hash`) and use the same ZMQ publisher and replay buffer as KV events.
+
+Enable them on the scheduler with `--ec-events-config`:
+
+```bash
+vllm serve <model> \
+  --ec-events-config '{"enable_ec_cache_events": true, "publisher": "zmq", "topic": "ec-events"}'
+```
+
+The default endpoint is `tcp://*:6558`. Like KV events, the port is shifted up
+by the data-parallel rank; the block starts 1000 ports above the 5557/5558 KV
+events block, so both streams can be enabled at once on hosts with up to 1000
+DP ranks without an explicit `endpoint`.
+
+The event types are `ECStored(mm_hashes, medium)`, `ECRemoved(mm_hashes,
+medium)` and `AllECCleared()`, delivered in an `ECEventBatch`. The GPUs of the
+scheduler's own encoder cache report `medium="GPU"`; a connector that offloads
+encoder outputs adds its own events through `ECConnectorBase.take_events()`.
+Local GPU cache events are published even when no EC connector is configured.
+`ECCPUConnector` reports its CPU region with `medium="CPU"`: `ECStored` once
+an offloaded or fetched output can be loaded, and `ECRemoved` when it is
+evicted. Resetting the encoder cache also clears this region, and the one
+`AllECCleared` covers both tiers: CPU events queued before the reset are
+dropped, and transfers still in flight at the reset report no `ECStored`.
+
+Events are off by default and use the `null` publisher when disabled. Subscribe
+the same way as for KV events, decoding `ECEventBatch` from
+`vllm.distributed.ec_transfer.ec_events`; see
+[kv_events_subscriber.py](../../examples/features/kv_events/kv_events_subscriber.py)
+for the ZMQ client loop.
+
+## 5  Development
 
 Disaggregated encoding is implemented by running two parts:
 
