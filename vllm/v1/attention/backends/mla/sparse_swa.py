@@ -265,6 +265,10 @@ class DeepseekSparseSWAMetadata:
     flashinfer_sparse_index_cache: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(
         default_factory=dict
     )
+    # ShardQ: this cache's exchange view, and the compact top-k layout start.
+    # -1 means the full-batch layout (after the decode rows).
+    shardq: object | None = None
+    topk_start: int = -1
 
     def get_prefill_chunk_plan(
         self,
@@ -799,7 +803,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
             tile_sched_c128a=tile_sched[_LAYER_TYPE_C128A],
             tile_sched_c1a=tile_sched[_LAYER_TYPE_C1A],
             tile_sched_c2a=tile_sched[_LAYER_TYPE_C2A],
-            **deepseek_v4_fields,  # type: ignore[arg-type]
+            **deepseek_v4_fields,  # ty: ignore[invalid-argument-type]
         )
 
     def _build_image_visibility(

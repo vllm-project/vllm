@@ -93,6 +93,7 @@ from vllm.utils.torch_utils import (
     async_tensor_h2d,
     current_stream,
 )
+from vllm.v1.attention.ops.shardq import release_shardq_buffers
 from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
@@ -2747,6 +2748,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (kv_cache := getattr(self, "extensible_kv_cache", None)) is not None:
             kv_cache.free()
             self.extensible_kv_cache = None
+        # The ShardQ exchange workspace is process-wide and its peer pointers
+        # belong to this engine's TP group, so a later engine allocates its own.
+        release_shardq_buffers()
 
         gc.collect()
         # cuBLAS workspaces created during capture would keep the graph pool alive.
