@@ -72,31 +72,17 @@ def compute_q_tile_layout(
 ) -> tuple[int, int, int]:
     """Return total rows, tile count and valid rows in the final query tile.
 
-    ``num_heads`` is the positive head count per query, ``seq_len_q`` is the
-    positive query length, and ``m_tile`` is the positive MMA row capacity.
+    `num_heads` is the positive head count per query, `seq_len_q` is the
+    positive query length, and `m_tile` is the positive MMA row capacity.
     Heads must fit within one MMA tile. Following FlashInfer PR #4178,
-    consecutive rows represent ``query_token * num_heads + head`` and may
-    cross query boundaries. The returned tail is in ``[1, m_tile]``.
+    consecutive rows represent `query_token * num_heads + head` and may
+    cross query boundaries. The returned tail is in `[1, m_tile]`.
     """
     if min(num_heads, seq_len_q, m_tile) <= 0 or num_heads > m_tile:
         raise ValueError("Require positive H, Sq and M, with H <= M")
     total_rows = num_heads * seq_len_q
     num_tiles = (total_rows + m_tile - 1) // m_tile
     return total_rows, num_tiles, total_rows - (num_tiles - 1) * m_tile
-
-
-def get_mla_decode_fold_sq_factor(
-    num_heads: int, seq_len_q: int, mma_m_tile: int = 128
-) -> int:
-    """Return the largest query-token fold factor that exactly divides seq_len_q."""
-    if num_heads <= 0 or seq_len_q <= 0 or mma_m_tile <= 0:
-        return 1
-
-    max_fold = min(seq_len_q, mma_m_tile // num_heads)
-    for candidate in range(max_fold, 1, -1):
-        if seq_len_q % candidate == 0:
-            return candidate
-    return 1
 
 
 class MLAStaticTileSchedulerParams:
@@ -365,9 +351,9 @@ def create_mla_static_tile_scheduler(
 
 class MLAWorkListTileScheduler:
     """Persistent tile scheduler over a device work list (added for the Kimi K3
-    KV-balanced MLA decode). CTA ``i`` of the grid walks clusters ``i // cluster``,
-    then every ``grid / cluster`` further; entry ``c`` of the list is
-    ``(q_tile * B + batch) << 8 | split``, or < 0. The valid entries are a prefix
+    KV-balanced MLA decode). CTA `i` of the grid walks clusters `i // cluster`,
+    then every `grid / cluster` further; entry `c` of the list is
+    `(q_tile * B + batch) << 8 | split`, or < 0. The valid entries are a prefix
     followed by at least one wave of negative entries, so every walk ends inside
     the list."""
 

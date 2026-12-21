@@ -28,7 +28,7 @@ import gc
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -53,6 +53,7 @@ from vllm.distributed.utils import (
     cpu_all_reduce_,
     create_tcp_store,
     get_cached_tcp_store_client,
+    stateless_destroy_torch_distributed_process_group,
 )
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -66,7 +67,7 @@ if TYPE_CHECKING:
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
-@dataclass
+@dataclass(slots=True)
 class GraphCaptureContext:
     stream: torch.cuda.Stream
 
@@ -85,13 +86,13 @@ class Handle(Protocol):
 class _RetainedHandle:
     """Handle that retains source tensors until all posted work completes.
 
-    Used by ``isend_object`` to keep the serialized CPU tensors alive while
-    gloo copies them in the background; ``wait`` drops the refs once drained.
+    Used by `isend_object` to keep the serialized CPU tensors alive while
+    gloo copies them in the background; `wait` drops the refs once drained.
 
-    ``wait`` must be idempotent: gloo ``Work.wait()`` is single-shot for
+    `wait` must be idempotent: gloo `Work.wait()` is single-shot for
     point-to-point operations — calling it a second time on an already
-    completed send blocks forever (verified empirically). Both the worker's
-    top-of-step drain of ``_pp_send_work`` and ``_reap_completed_isends``
+    completed send blocks forever (verified empirically). Both the NCCL PP
+    transport's `wait_sends` and `_reap_completed_isends`
     may wait the same entry's metadata handle, so the second caller must
     not re-wait the underlying works.
     """
@@ -160,6 +161,19 @@ def _get_unique_name(name: str) -> str:
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 
 
+def _uses_nccl_symm_mem(device: torch.device, group: ProcessGroup | None) -> bool:
+    """Whether this process selected PyTorch's NCCL symmetric-memory backend."""
+    from vllm.distributed.device_communicators.symm_mem import (
+        uses_nccl_symm_mem_backend,
+    )
+
+    return (
+        group is not None
+        and uses_nccl_symm_mem_backend(device)
+        and "nccl" in str(torch.distributed.get_backend(group))
+    )
+
+
 def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
@@ -167,10 +181,10 @@ def _register_group(group: "GroupCoordinator") -> None:
 def _apply_to_device_comms(
     action: Callable[[DeviceCommunicatorBase], None],
 ) -> None:
-    """Apply ``action`` to every group's device communicator.
+    """Apply `action` to every group's device communicator.
 
     Walks the registered parallel groups and skips those without a device
-    communicator (absent at ``world_size == 1``).
+    communicator (absent at `world_size == 1`).
     """
     comms = []
     for group_ref in _groups.values():
@@ -297,9 +311,9 @@ def patched_fused_scaled_matmul_reduce_scatter_fake(
 
 
 def _platform_device_type() -> str:
-    """Return the device-type string (e.g. ``"cuda"``, ``"xpu"``, ``"cpu"``)
+    """Return the device-type string (e.g. `"cuda"`, `"xpu"`, `"cpu"`)
     for the current platform, in the form expected by
-    ``torch.distributed.init_process_group(backend=...)``.
+    `torch.distributed.init_process_group(backend=...)`.
     """
     from vllm.platforms import current_platform
 
@@ -314,11 +328,11 @@ def _platform_device_type() -> str:
 
 
 def _device_backend_str(torch_distributed_backend: str | Backend) -> str:
-    """Normalize ``torch_distributed_backend`` to the ``"<device>:<backend>"``
-    format required by ``split_group``'s ``backend`` argument.
+    """Normalize `torch_distributed_backend` to the `"<device>:<backend>"`
+    format required by `split_group`'s `backend` argument.
 
-    Accepts either a bare backend name (e.g. ``"nccl"``) or an already-prefixed
-    string (e.g. ``"cuda:nccl"``).
+    Accepts either a bare backend name (e.g. `"nccl"`) or an already-prefixed
+    string (e.g. `"cuda:nccl"`).
     """
     backend_str = str(torch_distributed_backend)
     if ":" in backend_str:
@@ -331,11 +345,11 @@ def _create_subgroups_split_group(
     group_name: str,
     torch_distributed_backend: str | Backend,
 ) -> tuple[ProcessGroup, ProcessGroup]:
-    """Create the device + CPU subgroups for ``GroupCoordinator`` via
-    ``torch.distributed.split_group``.
+    """Create the device + CPU subgroups for `GroupCoordinator` via
+    `torch.distributed.split_group`.
 
-    ``split_group`` is collective on the parent group, so every parent rank
-    must enter with the same ``split_ranks`` definition. Each rank receives
+    `split_group` is collective on the parent group, so every parent rank
+    must enter with the same `split_ranks` definition. Each rank receives
     the subgroup it belongs to.
     """
     from vllm.distributed.utils import (
@@ -422,6 +436,23 @@ direct_register_custom_op(
     op_func=patched_fused_scaled_matmul_reduce_scatter,
     fake_impl=patched_fused_scaled_matmul_reduce_scatter_fake,
 )
+
+
+class _RetiredDeviceGroup(ProcessGroup):
+    """Placeholder rejecting access to a retired device process group."""
+
+    def __init__(self, original: ProcessGroup, unique_name: str):
+        super().__init__(original.rank(), original.size())
+        self._retired_message = (  # unref: ignore[unused-attribute]
+            f"Device collectives for {unique_name!r} are retired"
+        )
+
+    def __getattribute__(self, name: str) -> Any:
+        raise RuntimeError(super().__getattribute__("_retired_message"))
+
+    def __hash__(self) -> int:
+        # PyTorch looks up rank mappings before invoking some collectives.
+        raise RuntimeError(super().__getattribute__("_retired_message"))
 
 
 class GroupCoordinator:
@@ -521,9 +552,6 @@ class GroupCoordinator:
         assert self_cpu_group is not None
         assert self_device_group is not None
 
-        self.group_ranks = group_ranks
-        self.torch_distributed_backend = torch_distributed_backend
-
         self.cpu_group = self_cpu_group
         self.device_group = self_device_group
 
@@ -551,6 +579,12 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
+        if self.world_size > 1 and _uses_nccl_symm_mem(self.device, self.device_group):
+            # The NCCL symmetric-memory backend rendezvouses through the group's
+            # NCCL communicator, which PyTorch creates on the first collective.
+            torch.distributed.barrier(
+                group=self.device_group, device_ids=[self.device.index]
+            )
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
@@ -591,28 +625,6 @@ class GroupCoordinator:
         # attribute init because some subclasses replicate ``__init__``
         # without calling ``super().__init__``.
         self._pending_isends: deque[tuple[list[Handle], list[torch.Tensor]]] = deque()
-
-    def make_sibling_device_group(self, group_desc: str | None = None) -> ProcessGroup:
-        """Create a new device-side ProcessGroup with the same per-rank membership
-        as this coordinator's `device_group`, but backed by a distinct communicator.
-        This is a collective call: every world rank must invoke it. Used where we
-        want to issue ops that can run concurrently with ops on `device_group`.
-        """
-        from vllm.distributed.utils import get_distributed_timeout_or_none
-
-        device_timeout = get_distributed_timeout_or_none()
-        sibling: ProcessGroup | None = None
-        for ranks in self.group_ranks:
-            pg = torch.distributed.new_group(
-                ranks,
-                backend=self.torch_distributed_backend,
-                group_desc=group_desc,
-                timeout=device_timeout,
-            )
-            if self.rank in ranks:
-                sibling = pg
-        assert sibling is not None
-        return sibling
 
     def create_mq_broadcaster(
         self, writer_rank=0, external_writer_handle=None, blocking=True
@@ -702,7 +714,7 @@ class GroupCoordinator:
             )
             ca_comm = self.device_communicator.ca_comm
             if ca_comm is not None:
-                maybe_ca_context = ca_comm.capture()  # type: ignore
+                maybe_ca_context = ca_comm.capture()
             if isinstance(self.device_communicator, CudaCommunicator):
                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
                 if fi_pcie_ipc_ar_comm is not None:
@@ -711,7 +723,7 @@ class GroupCoordinator:
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
             if aiter_ar_comm is not None:
-                maybe_aiter_ar_context = aiter_ar_comm.capture()  # type: ignore
+                maybe_aiter_ar_context = aiter_ar_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -753,7 +765,22 @@ class GroupCoordinator:
     def _all_reduce_out_place(self, input_: torch.Tensor) -> torch.Tensor:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
-        return self.device_communicator.all_reduce(input_)
+        if self is not _TP:
+            return self.device_communicator.all_reduce(input_)
+        # all-reduce-overlap: each TP all-reduce is a hand-off and runs on the comm
+        # stream while the other microbatch computes. Under the vllm.all_reduce
+        # custom op, so compiled graphs reach it too; no-ops outside a microbatch.
+        from vllm.v1.worker.ubatching import (
+            dbo_switch_to_comm_sync,
+            dbo_yield_and_switch_from_comm_to_compute,
+        )
+
+        # Launch before yielding: the comm stream then waits on a compute event
+        # recorded after every read of whichever freed block the output reuses.
+        dbo_switch_to_comm_sync("all-reduce-overlap")
+        out = self.device_communicator.all_reduce(input_)
+        dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+        return out
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         world_size = self.world_size
@@ -962,9 +989,9 @@ class GroupCoordinator:
         return obj
 
     def isend_object(self, obj: Any, dst: int) -> Handle:
-        """Non-blocking ``send_object``: isend size + pickled object on the
+        """Non-blocking `send_object`: isend size + pickled object on the
         CPU group. Returns a handle that retains the serialized source
-        tensors until ``wait`` drains both sends.
+        tensors until `wait` drains both sends.
         """
         assert dst < self.world_size, f"Invalid dst rank ({dst})"
         assert dst != self.rank_in_group, (
@@ -1129,22 +1156,22 @@ class GroupCoordinator:
         return None
 
     def _reap_completed_isends(self) -> None:
-        """Lazily drop self-retained ``isend_tensor_dict`` entries that have
+        """Lazily drop self-retained `isend_tensor_dict` entries that have
         completed, oldest first (FIFO).
 
-        gloo ``Work.is_completed()`` is unreliable (it can report completion
+        gloo `Work.is_completed()` is unreliable (it can report completion
         before the background copy of the source buffer finishes), so the
-        metadata handle (``handles[0]``, a gloo-backed ``_RetainedHandle``) is
+        metadata handle (`handles[0]`, a gloo-backed `_RetainedHandle`) is
         never used as the completion gate. Instead we gate on the tensor-send
-        handles (``handles[1:]``), which run on the device backend where
-        ``is_completed()`` is reliable. Once all tensor sends are done the
+        handles (`handles[1:]`), which run on the device backend where
+        `is_completed()` is reliable. Once all tensor sends are done the
         peer must already have posted the matching tensor recvs — and since
         the receiver ingests metadata before tensors, the gloo metadata send
-        is then guaranteed complete, so ``wait()`` on it is ~instant and only
+        is then guaranteed complete, so `wait()` on it is ~instant and only
         serves to drop the retained refs.
 
-        Metadata-only entries (``handles[1:]`` empty, e.g. an empty
-        ``IntermediateTensors``) have no reliable completion signal; drop them
+        Metadata-only entries (`handles[1:]` empty, e.g. an empty
+        `IntermediateTensors`) have no reliable completion signal; drop them
         best-effort without blocking on the gloo metadata wait.
         """
         pending = getattr(self, "_pending_isends", None)
@@ -1175,11 +1202,11 @@ class GroupCoordinator:
         """Send the input tensor dictionary asynchronously.
 
         The returned handles are additionally self-retained in
-        ``self._pending_isends`` (together with the sent source tensors) and
+        `self._pending_isends` (together with the sent source tensors) and
         reaped lazily on subsequent calls, so fire-and-forget callers that
         drop the handles cannot free or overwrite the send buffers while the
         sends are still in flight. Callers that do keep the handles may
-        ``wait()`` them as before; the retention entry is dropped on reap
+        `wait()` them as before; the retention entry is dropped on reap
         either way.
         """
         if self.world_size <= 1:
@@ -1193,9 +1220,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            self.device_communicator.send_tensor_dict(  # type: ignore
-                tensor_dict, dst
-            )
+            self.device_communicator.send_tensor_dict(tensor_dict, dst)
             return []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1308,9 +1333,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            sync_tensor_dict = self.device_communicator.recv_tensor_dict(  # type: ignore
-                src
-            )
+            sync_tensor_dict = self.device_communicator.recv_tensor_dict(src)
             return sync_tensor_dict, [], []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1402,6 +1425,30 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.recv(size, dtype, src)
 
+    def retire_device_collectives(self) -> Callable[[], None] | None:
+        """Retire device collectives and return a task to destroy old resources."""
+        device_group = self.device_group
+        if isinstance(device_group, _RetiredDeviceGroup):
+            return None
+        replacement = _RetiredDeviceGroup(device_group, self.unique_name)
+        communicator = self.device_communicator
+        if communicator is not None:
+            self.device_communicator = communicator.retire_device_collectives()
+        self.device_group = replacement
+
+        def cleanup() -> None:
+            from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+            if communicator is not None:
+                communicator.destroy()
+            device_group.abort()
+            if isinstance(self, StatelessGroupCoordinator):
+                stateless_destroy_torch_distributed_process_group(device_group)
+            else:
+                torch.distributed.destroy_process_group(device_group)
+
+        return cleanup
+
     def destroy(self):
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
@@ -1409,7 +1456,9 @@ class GroupCoordinator:
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if hasattr(self, "device_group"):
-            torch.distributed.destroy_process_group(self.device_group)
+            device_group = self.device_group
+            if not isinstance(device_group, _RetiredDeviceGroup):
+                torch.distributed.destroy_process_group(device_group)
             del self.device_group
         if hasattr(self, "cpu_group"):
             torch.distributed.destroy_process_group(self.cpu_group)
@@ -1579,7 +1628,7 @@ def _replace_active_groups(
     """Replace the active groups and return the groups they replaced.
 
     The caller must destroy the returned DP, EP, WORLD, and EPLB groups
-    collectively and in that order. Pass all-``None`` to remove the active
+    collectively and in that order. Pass all-`None` to remove the active
     groups without replacement.
     """
     global _WORLD, _DP, _EP, _EPLB, _NODE_COUNT
@@ -1635,7 +1684,7 @@ def get_dcp_group() -> GroupCoordinator:
 
 
 def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
-    """Return ``(world_size, rank)`` in the DCP group, or ``(1, 0)`` when disabled
+    """Return `(world_size, rank)` in the DCP group, or `(1, 0)` when disabled
     (e.g. a replicated draft cache) or the group is uninitialized (unit tests)."""
     if not enabled or _DCP is None:
         return 1, 0
@@ -1643,11 +1692,50 @@ def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
 
 
 _PP: GroupCoordinator | None = None
+# This rank alone as a PP group, created when PP > 1 for `single_pp_stage()`.
+_PP_SINGLE_STAGE: GroupCoordinator | None = None
+# The PP group's ranks on a separate communicator, created when PP > 1, so the
+# last rank's per-step broadcasts do not serialize with the inter-stage p2p ops.
+_PP_BROADCAST: GroupCoordinator | None = None
 
 
 def get_pp_group() -> GroupCoordinator:
     assert _PP is not None, "pipeline model parallel group is not initialized"
     return _PP
+
+
+def get_pp_broadcast_group() -> GroupCoordinator:
+    assert _PP_BROADCAST is not None, "PP broadcast group is not initialized"
+    return _PP_BROADCAST
+
+
+@contextmanager
+def single_pp_stage() -> Generator[None]:
+    """Run models on this rank as the only pipeline stage.
+
+    Within the context, `get_pp_group()` returns a PP group that contains only
+    this rank. Speculative decoding runs the draft model whole on the last PP
+    rank: built and run in this context, model code that reads its stage from
+    the PP group, or communicates over it, behaves as at PP=1. Code in the
+    context that needs the target model's pipeline topology must not read it
+    from `get_pp_group()`. Without a PP group of more than one rank (PP=1, unit
+    tests), the context does nothing.
+    """
+    global _PP
+    if _PP_SINGLE_STAGE is None or _PP is _PP_SINGLE_STAGE:
+        yield
+        return
+    pp_group, _PP = _PP, _PP_SINGLE_STAGE
+    try:
+        yield
+    finally:
+        _PP = pp_group
+
+
+def in_single_pp_stage() -> bool:
+    """Whether `single_pp_stage()` is active on a PP group of more than one
+    rank, i.e. the other pipeline stages do not run the current model."""
+    return _PP_SINGLE_STAGE is not None and _PP is _PP_SINGLE_STAGE
 
 
 _DP: GroupCoordinator | None = None
@@ -1676,8 +1764,9 @@ _EPLB: GroupCoordinator | None = None
 def get_eplb_group() -> GroupCoordinator:
     assert _EPLB is not None, (
         "EPLB group is not initialized. "
-        "EPLB group is only created for MoE models when EPLB is enabled. "
-        "Ensure parallel_config.enable_eplb is True."
+        "EPLB group is only created for MoE models when EPLB is enabled and "
+        "rebalances. Ensure parallel_config.enable_eplb is True and "
+        "eplb_config.rebalance is not False."
     )
     return _EPLB
 
@@ -1708,7 +1797,7 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
     the graph capture is running on a separate stream from the default stream,
     in order to explicitly distinguish the kernels to capture
     from other kernels possibly launched on background in the default stream.
-    A given ``stream`` is reused instead, so graphs captured on it share the
+    A given `stream` is reused instead, so graphs captured on it share the
     caching allocator's free blocks of the graph pool.
     """
     from vllm.device_allocator.alloc_conf import non_expandable_allocations
@@ -1753,9 +1842,9 @@ def _init_process_group_for_split_group(
     timeout: timedelta | None,
 ) -> None:
     """Initialize the default PG with both CPU (gloo) and device (e.g. nccl)
-    backends and an eager ``device_id`` binding so that subgroups can be
-    created via ``split_group`` (which requires the parent communicator to
-    be eagerly initialized). Falls back to ``gloo`` on CPU-only systems.
+    backends and an eager `device_id` binding so that subgroups can be
+    created via `split_group` (which requires the parent communicator to
+    be eagerly initialized). Falls back to `gloo` on CPU-only systems.
     """
     if torch.accelerator.is_available() and backend != "gloo":
         init_backend = "cpu:gloo,cuda:nccl"
@@ -1780,10 +1869,10 @@ def _init_process_group_for_split_group(
 
 
 def _validate_default_pg_for_split_group() -> None:
-    """When an external launcher (e.g. ``torchrun``) initialized the default
-    PG, ``GroupCoordinator`` cannot patch in additional backends or change
-    the eager-init behavior — ``split_group`` only selects subsets of an
-    existing parent. Validate that the parent has both ``device_id`` and a
+    """When an external launcher (e.g. `torchrun`) initialized the default
+    PG, `GroupCoordinator` cannot patch in additional backends or change
+    the eager-init behavior — `split_group` only selects subsets of an
+    existing parent. Validate that the parent has both `device_id` and a
     CPU (gloo) backend, and emit a descriptive error pointing at the exact
     init call to update otherwise.
     """
@@ -2120,6 +2209,7 @@ def initialize_model_parallel(
     assert torch.distributed.is_initialized()
 
     from vllm.config import get_current_vllm_config
+    from vllm.config.engram import is_ple_engram_model
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2216,7 +2306,16 @@ def initialize_model_parallel(
     if (
         engram_config is not None
         and config.model_config is not None
-        and config.model_config.architecture == "DeepseekV41ForCausalLM"
+        and (
+            config.model_config.architecture == "DeepseekV41ForCausalLM"
+            # Qwen4Exp only shares its PLE table over this group. embedding_across_dp
+            # spreads the table's vocab over the DP ranks, so they hold different rows.
+            or (
+                is_ple_engram_model(config.model_config)
+                and engram_config.dp_shared_memory
+                and not engram_config.embedding_across_dp
+            )
+        )
         and not enable_elastic_ep
     ):
         if (
@@ -2260,7 +2359,10 @@ def initialize_model_parallel(
         # DCP spans PCP first, then TP for full TP x PCP groups.
         dcp_ranks = dcp_ranks.transpose(-1, -2)
     group_ranks = dcp_ranks.reshape(-1, dcp_size).unbind(0)
-    group_ranks = [x.tolist() for x in group_ranks]
+    # torch.distributed orders group members by sorted global rank, so a
+    # full TP x PCP group's members must be listed in that order too, or
+    # rank_in_group disagrees with the collectives' output order.
+    group_ranks = [sorted(x.tolist()) for x in group_ranks]
     _DCP = init_model_parallel_group(
         group_ranks,
         get_world_group().local_rank,
@@ -2305,6 +2407,25 @@ def initialize_model_parallel(
     _PP = init_model_parallel_group(
         group_ranks, get_world_group().local_rank, backend, group_name="pp"
     )
+
+    # Build one PP group per rank for `single_pp_stage()`.
+    global _PP_SINGLE_STAGE, _PP_BROADCAST
+    assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
+    assert _PP_BROADCAST is None, "PP broadcast group is already initialized"
+    if pipeline_model_parallel_size > 1:
+        _PP_SINGLE_STAGE = init_model_parallel_group(
+            [[rank] for ranks in group_ranks for rank in ranks],
+            get_world_group().local_rank,
+            backend,
+            group_name="pp_single_stage",
+        )
+        _PP_BROADCAST = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="pp_broadcast",
+            use_device_communicator=False,
+        )
 
     global _DP
     assert _DP is None, "data parallel group is already initialized"
@@ -2368,7 +2489,11 @@ def initialize_model_parallel(
         # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        if config.parallel_config.enable_eplb:
+        # A static placement (rebalance=False) never moves expert weights.
+        if (
+            config.parallel_config.enable_eplb
+            and config.parallel_config.eplb_config.rebalance
+        ):
             if enable_elastic_ep:
                 with _elastic_join_warmup_ctx():
                     _EPLB = _init_stateless_group(
@@ -2379,11 +2504,15 @@ def initialize_model_parallel(
                         coord_store=coord_store,
                     )
             else:
+                # Only the pynccl EPLB communicator uses the device communicator;
+                # building it unused allocates NCCL buffers on every rank.
+                eplb_comm = config.parallel_config.eplb_config.communicator
                 _EPLB = init_model_parallel_group(
                     group_ranks,
                     get_world_group().local_rank,
                     backend,
                     group_name="eplb",
+                    use_device_communicator=eplb_comm == "pynccl",
                 )
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None
@@ -2518,10 +2647,16 @@ def destroy_model_parallel():
         _PCP.destroy()
     _PCP = None
 
-    global _PP
+    global _PP, _PP_SINGLE_STAGE, _PP_BROADCAST
     if _PP:
         _PP.destroy()
     _PP = None
+    if _PP_SINGLE_STAGE:
+        _PP_SINGLE_STAGE.destroy()
+    _PP_SINGLE_STAGE = None
+    if _PP_BROADCAST:
+        _PP_BROADCAST.destroy()
+    _PP_BROADCAST = None
 
     global _DP, _ENGRAM_DP
     if _ENGRAM_DP and _ENGRAM_DP is not _DP:
@@ -2586,16 +2721,11 @@ def cleanup_dist_env_and_memory(shutdown_ray: bool = False):
         from vllm.triton_utils import HAS_TRITON
 
         if HAS_TRITON:
-            from vllm.v1.sample.ops.topk_topp_triton import reset_buffer_cache
+            from vllm.v1.worker.gpu.sample.topk_topp_triton import reset_buffer_cache
 
             reset_buffer_cache()
         torch.accelerator.empty_cache()
-        try:
-            torch.accelerator.empty_host_cache()
-        except AttributeError:
-            logger.warning(
-                "torch.accelerator.empty_host_cache() only available in Pytorch >=2.9"
-            )
+        torch.accelerator.empty_host_cache()
 
     logger.debug_once("[shutdown] Distributed: cleanup complete")
 

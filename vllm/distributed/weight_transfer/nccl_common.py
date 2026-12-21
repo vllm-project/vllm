@@ -9,10 +9,10 @@ sparse engine does not have to subclass the dense one.
 """
 
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pybase64 as base64
 import torch
@@ -25,10 +25,11 @@ if TYPE_CHECKING:
 from vllm.distributed.device_communicators.pynccl_wrapper import (
     NCCL_UNIQUE_ID_BYTES,
 )
-from vllm.distributed.weight_transfer.base import WeightTransferInitInfo
+from vllm.distributed.weight_transfer.base import ParamMeta, WeightTransferInitInfo
 from vllm.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     DEFAULT_PACKED_NUM_BUFFERS,
+    dtype_name,
 )
 from vllm.platforms import current_platform
 from vllm.utils.nccl import unpinned_nccl_env
@@ -83,18 +84,18 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
 
     Provide exactly one rendezvous mode:
 
-    * ``master_address`` + ``master_port`` -- TCPStore / ``StatelessProcessGroup``
+    * `master_address` + `master_port` -- TCPStore / `StatelessProcessGroup`
       rendezvous (requires torch on every rank, including the trainer), or
-    * ``nccl_unique_id_b64`` -- standard (RFC 4648, *not* URL-safe) base64 of the
-      128 raw bytes from ``ncclGetUniqueId``, for torch-free trainers (e.g. JAX)
+    * `nccl_unique_id_b64` -- standard (RFC 4648, *not* URL-safe) base64 of the
+      128 raw bytes from `ncclGetUniqueId`, for torch-free trainers (e.g. JAX)
       that mint the unique id out of band and share it (over HTTP, etc.). Note a
-      JAX peer must use ``base64.b64encode``, not ``urlsafe_b64encode``.
+      JAX peer must use `base64.b64encode`, not `urlsafe_b64encode`.
 
     On the unique-id path all ranks must enter init concurrently (there is no
     store barrier), and every peer must honor the warm-up handshake: the
-    worker's communicator issues a one-element ``all_reduce`` immediately after
-    ``ncclCommInitRank`` (see ``PyNcclCommunicator.from_unique_id_bytes``), so a
-    foreign peer must issue a matching one-element ``all_reduce`` before any
+    worker's communicator issues a one-element `all_reduce` immediately after
+    `ncclCommInitRank` (see `PyNcclCommunicator.from_unique_id_bytes`), so a
+    foreign peer must issue a matching one-element `all_reduce` before any
     other collective or all ranks deadlock.
     """
 
@@ -106,6 +107,16 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
     packed: bool = False
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS
+    use_load_plan: bool = False
+    """Write received tensors or sparse patches of the target model through a
+    load plan built from `metadata` at the first weight update (see
+    `NCCLTrainerInitInfo.use_load_plan` and
+    `SparseNCCLTrainerInitInfo.use_load_plan`). The server must reload directly
+    (the default with weight updates) and run without EPLB; init refuses
+    otherwise."""
+    metadata: list[tuple[str, str, list[int]]] | None = None
+    """(name, dtype name, shape) of every tensor the trainer sends; required
+    with `use_load_plan`."""
 
     def __post_init__(self) -> None:
         _ = self.nccl_unique_id_bytes
@@ -118,6 +129,48 @@ class NCCLWeightTransferInitInfo(WeightTransferInitInfo):
             nccl_unique_id_b64=self.nccl_unique_id_b64,
             ctx="NCCLWeightTransferInitInfo",
         )
+
+
+# name -> (dtype, shape) of the tensors a load plan is built for
+Manifest = Mapping[str, tuple[torch.dtype, tuple[int, ...]]]
+
+
+def build_manifest(metadata: Iterable[ParamMeta]) -> Manifest:
+    return {m.name: (m.dtype, tuple(m.shape)) for m in metadata}
+
+
+def check_manifest(
+    manifest: Manifest, sent: Iterable[tuple[str, torch.dtype, Sequence[int]]]
+) -> None:
+    """Every sent (name, dtype, shape) must be in the manifest sent at init; a
+    subset is fine. The trainer checks before an update; the worker checks
+    again for trainers that drive it out of band."""
+    for name, dtype, shape in sent:
+        declared = manifest.get(name)
+        if declared == (dtype, tuple(shape)):
+            continue
+        if declared is None:
+            problem = "was not declared in the metadata sent at init"
+        else:
+            problem = f"was declared at init as ({declared[0]}, {list(declared[1])})"
+        raise ValueError(
+            f"NCCL weight transfer: {name!r} sent as ({dtype}, {list(shape)}) "
+            f"{problem}; with use_load_plan, re-init the engine to re-plan"
+        )
+
+
+def metadata_payload(
+    metadata: Iterable[ParamMeta],
+) -> list[tuple[str, str, list[int]]]:
+    return [(m.name, dtype_name(m.dtype), list(m.shape)) for m in metadata]
+
+
+def parse_metadata(payload: Iterable[Sequence[Any]]) -> list[ParamMeta]:
+    """Inverse of `metadata_payload`."""
+    return [
+        ParamMeta(name, getattr(torch, dtype), tuple(shape))
+        for name, dtype, shape in payload
+    ]
 
 
 def worker_init_payload(init_info: NCCLWeightTransferInitInfo) -> dict:
@@ -134,6 +187,8 @@ def build_worker_init_payload(
     packed: bool = False,
     packed_buffer_size_bytes: int = DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     packed_num_buffers: int = DEFAULT_PACKED_NUM_BUFFERS,
+    use_load_plan: bool = False,
+    metadata: list[tuple[str, str, list[int]]] | None = None,
 ) -> dict:
     # Workers sit at rank_offset 1, after the single trainer sender rank 0.
     worker_init_info = NCCLWeightTransferInitInfo(
@@ -144,6 +199,8 @@ def build_worker_init_payload(
         packed=packed,
         packed_buffer_size_bytes=packed_buffer_size_bytes,
         packed_num_buffers=packed_num_buffers,
+        use_load_plan=use_load_plan,
+        metadata=metadata,
     )
     return worker_init_payload(worker_init_info)
 
@@ -231,7 +288,7 @@ def uid_init_process_group(
     world_size: int,
     device,
 ) -> "PyNcclCommunicator":
-    """Join the NCCL group from pre-shared ``ncclUniqueId`` bytes.
+    """Join the NCCL group from pre-shared `ncclUniqueId` bytes.
 
     The torch-free rendezvous alternative to `stateless_init_process_group`: no
     TCPStore, and therefore no barrier -- every rank must enter concurrently.

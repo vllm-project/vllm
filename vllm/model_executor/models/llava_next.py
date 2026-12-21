@@ -14,6 +14,7 @@ from transformers.models.llava_next.modeling_llava_next import (
 )
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItem
 from vllm.multimodal.parse import ImageSize
@@ -233,6 +234,7 @@ class LlavaNextForConditionalGeneration(
     nn.Module, SupportsLoRA, SupportsMultiModal, SupportsPP
 ):
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -289,6 +291,9 @@ class LlavaNextForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.vision_tower = init_vision_tower_for_llava(
                 config,
                 quant_config=quant_config,
@@ -356,7 +361,7 @@ class LlavaNextForConditionalGeneration(
         # NOTE: we skip the step to select the vision feature layer since
         # this is already done inside the vision tower
         return vision_tower(
-            pixel_values,
+            self.input_norm(pixel_values, vision_tower.dtype),
             select_layers=self.select_layers,
             feature_select_strategy=self.config.vision_feature_select_strategy,
         )
@@ -534,7 +539,7 @@ class LlavaNextForConditionalGeneration(
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        """Run forward pass for LlaVA-NeXT.
+        r"""Run forward pass for LlaVA-NeXT.
 
         One key thing to understand is the `input_ids` already accounts for the
         positions of the to-be-inserted image embeddings.
@@ -543,7 +548,7 @@ class LlavaNextForConditionalGeneration(
         `"A chat between a curious human and an artificial intelligence
         assistant. The assistant gives helpful, detailed, and polite answers to
         the human's questions.
-        USER: <image>\\nWhat is shown in this image? ASSISTANT:"`.
+        USER: <image>\nWhat is shown in this image? ASSISTANT:"`.
 
         Tokenizer outputs:
         `[1, 319, 13563, 1546, 263, 12758, 5199, 322, 385, 23116, 21082, 20255,

@@ -7,20 +7,24 @@ weight loader maps them to rank-local runtime parameters, including TP shards an
 packed parameters.
 """
 
-from collections.abc import Iterable
+import math
+import traceback
+from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import torch
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+    from vllm.model_executor.model_loader.reload import SparsePlan
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
+    ParamMeta,
     TrainerInitInfo,
     TrainerWeightTransferEngine,
     VLLMWeightSyncClient,
@@ -29,8 +33,13 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
+    Manifest,
     NCCLWeightTransferInitInfo,
+    build_manifest,
     build_worker_init_payload,
+    check_manifest,
+    metadata_payload,
+    parse_metadata,
     run_trainer_rendezvous,
     worker_init_process_group,
 )
@@ -40,6 +49,7 @@ from vllm.distributed.weight_transfer.nccl_common import (
 from vllm.model_executor.model_loader.checkpoint_weight_patch import (
     CheckpointWeightPatch,
     load_checkpoint_weight_patches,
+    validate_sparse_batch,
 )
 
 __all__ = [
@@ -49,6 +59,8 @@ __all__ = [
     "SparseNCCLWeightTransferEngine",
     "SparseNCCLTrainerWeightTransferEngine",
 ]
+
+_WIRE_BATCH_BYTES = 512 << 20
 
 
 @dataclass
@@ -67,14 +79,20 @@ class SparseNCCLTrainerInitInfo(TrainerInitInfo):
     """Trainer-side init info for the sparse NCCL weight transfer backend.
 
     Same rendezvous shape as the dense NCCL backend (the sender opens its
-    endpoint as NCCL rank 0), but with no packed wire params: sparse transfers
-    are never packed. `backend` is the factory dispatch key."""
+    endpoint as NCCL rank 0), but with no packed wire params: each update carries
+    its own batch size. `backend` is the factory dispatch key."""
 
     backend: ClassVar[str] = "sparse_nccl"
 
     master_address: str
     master_port: int
     world_size: int
+    use_load_plan: bool = False
+    """Scatter patches straight into live weights through a load plan instead of
+    NaN staging through `load_weights`; requires `metadata`."""
+    metadata: Sequence[ParamMeta] | None = None
+    """Checkpoint parameter metadata `(name, dtype, shape)` sent to the workers
+    at init when `use_load_plan` is enabled."""
 
 
 @dataclass
@@ -85,7 +103,9 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
     dtype_names: list[str]
     shapes: list[list[int]]
     num_updates_list: list[int]
-    """Number of sparse entries to receive for each parameter in ``names``."""
+    """Number of sparse entries to receive for each parameter in `names`."""
+    wire_batch_bytes: int
+    """Set by the trainer, so both ends cut the update at the same patches."""
 
     def __post_init__(self) -> None:
         num_params = len(self.names)
@@ -108,6 +128,26 @@ class SparseNCCLWeightTransferUpdateInfo(WeightTransferUpdateInfo):
             )
         if any(num_updates < 0 for num_updates in self.num_updates_list):
             raise ValueError("Sparse `num_updates_list` entries must be non-negative")
+
+    def batches(self) -> Iterator[slice]:
+        """Split the patches into consecutive batches of at most `wire_batch_bytes`.
+
+        A patch larger than the limit is a batch by itself.
+        """
+        start = 0
+        batch_bytes = 0
+        for i, (dtype_name, num_updates) in enumerate(
+            zip(self.dtype_names, self.num_updates_list, strict=True)
+        ):
+            patch_bytes = num_updates * (
+                torch.int32.itemsize + getattr(torch, dtype_name).itemsize
+            )
+            if i > start and batch_bytes + patch_bytes > self.wire_batch_bytes:
+                yield slice(start, i)
+                start = i
+                batch_bytes = 0
+            batch_bytes += patch_bytes
+        yield slice(start, len(self.names))
 
 
 class SparseNCCLWeightTransferEngine(
@@ -133,24 +173,71 @@ class SparseNCCLWeightTransferEngine(
     ) -> None:
         super().__init__(config, vllm_config, device, model)
         self.model_update_group: PyNcclCommunicator | None = None
+        # With `use_load_plan`: the trainer's metadata from init, and the plan
+        # built from it at the first update.
+        self._plan_manifest: Manifest | None = None
+        self._plan_metadata: list[ParamMeta] | None = None
+        self._plan: SparsePlan | None = None
+
+    def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
+        return worker_init_process_group(init_info, self.parallel_config)
 
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize the NCCL process group with the trainer."""
-        self.model_update_group = worker_init_process_group(
-            init_info, self.parallel_config
-        )
+        from vllm.model_executor.model_loader.reload import check_sparse_plannable
+
+        self.shutdown()
+        self.model_update_group = self._init_process_group(init_info)
+        # After the group forms, so these errors reach the trainer; destroy the
+        # group on refusal, so a retry starts clean.
+        if init_info.use_load_plan:
+            try:
+                if not init_info.metadata:
+                    raise ValueError(
+                        "Sparse NCCL weight transfer: use_load_plan needs the "
+                        "trainer's metadata in the init info"
+                    )
+                check_sparse_plannable(self._default_model)
+                self._plan_metadata = parse_metadata(init_info.metadata)
+            except Exception:
+                self.shutdown()
+                raise
+            self._plan_manifest = build_manifest(self._plan_metadata)
 
     def start_weight_update(self) -> None:
-        """No-op: sparse patches are applied in place, no layerwise reload."""
-        pass
+        """Plan on the first target update; sparse patches change live tensors
+        in place, so no reload lifecycle starts."""
+        from vllm.model_executor.model_loader.reload import maybe_unwrap_lora
+
+        maybe_unwrap_lora(self.model)
+        if (
+            self._plan_metadata is not None
+            and self._plan is None
+            and self.model is self._default_model
+        ):
+            from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
+
+            try:
+                plan = plan_loads(self.model, self._plan_metadata, in_place=True)
+                self._plan = SparsePlan(plan)
+            except Exception as e:
+                self._plan_metadata = self._plan_manifest = None
+                e.add_note(
+                    "Sparse NCCL weight transfer: load planning failed; "
+                    "later updates fall back to load_checkpoint_weight_patches; "
+                    "re-init the engine to retry planning"
+                )
+                raise
 
     def finish_weight_update(self) -> None:
         """No layerwise reload; rebuild model-level derived state once."""
+        from vllm.model_executor.model_loader.reload import maybe_rewrap_lora
         from vllm.model_executor.model_loader.weight_utils import (
             finalize_model_weights,
         )
 
         finalize_model_weights(self.model)
+        maybe_rewrap_lora(self.model)
 
     def receive_weights(self, update_info: SparseNCCLWeightTransferUpdateInfo) -> None:
         """Receive sparse flat-index patches from the trainer and apply them."""
@@ -160,39 +247,93 @@ class SparseNCCLWeightTransferEngine(
                 "Call init_transfer_engine() first."
             )
 
+        plan = self._plan if self.model is self._default_model else None
+        if plan is not None:
+            assert self._plan_manifest is not None
+            # Like the dense engine, before receiving: a trainer driving the
+            # engine out of band with an undeclared name is not drained.
+            check_manifest(
+                self._plan_manifest,
+                (
+                    (name, getattr(torch, dtype_name), shape)
+                    for name, dtype_name, shape in zip(
+                        update_info.names,
+                        update_info.dtype_names,
+                        update_info.shapes,
+                        strict=True,
+                    )
+                ),
+            )
+
+        failure: Exception | None = None
         # Receive on the communicator's device rather than relying on the
         # ambient current device in the RPC thread.
         device = self.model_update_group.device
         with torch.accelerator.device_index(device.index):
-            stream = torch.cuda.current_stream(device=device)
-            patches = []
-            for name, dtype_name, shape, num_updates in zip(
-                update_info.names,
-                update_info.dtype_names,
-                update_info.shapes,
-                update_info.num_updates_list,
-                strict=True,
-            ):
-                dtype = getattr(torch, dtype_name)
-                indices = torch.empty(num_updates, dtype=torch.int32, device=device)
-                values = torch.empty(num_updates, dtype=dtype, device=device)
+            stream = torch.accelerator.current_stream(device)
+            for batch in update_info.batches():
+                dtypes = [
+                    getattr(torch, name) for name in update_info.dtype_names[batch]
+                ]
+                counts = update_info.num_updates_list[batch]
+                indices = torch.empty(sum(counts), dtype=torch.int32, device=device)
                 self.model_update_group.broadcast(indices, src=0, stream=stream)
-                self.model_update_group.broadcast(values, src=0, stream=stream)
-                patches.append(
-                    CheckpointWeightPatch(
-                        name=name,
-                        shape=tuple(shape),
-                        dtype=dtype,
-                        values=values,
-                        indices=indices,
-                    )
-                )
-            load_checkpoint_weight_patches(self.model, patches)
+                # One run of values per dtype, in order of first appearance.
+                values_by_dtype: dict[torch.dtype, Iterator[torch.Tensor]] = {}
+                received: list[torch.Tensor] = []
+                for dtype in dict.fromkeys(dtypes):
+                    sizes = [
+                        count
+                        for count, patch_dtype in zip(counts, dtypes, strict=True)
+                        if patch_dtype == dtype
+                    ]
+                    values = torch.empty(sum(sizes), dtype=dtype, device=device)
+                    self.model_update_group.broadcast(values, src=0, stream=stream)
+                    values_by_dtype[dtype] = iter(values.split(sizes))
+                    received.append(values)
+                # After a failure, keep receiving so every broadcast is matched.
+                if failure is not None:
+                    del indices, values, values_by_dtype, received
+                    continue
+                try:
+                    patches = [
+                        CheckpointWeightPatch(
+                            name=name,
+                            shape=tuple(shape),
+                            dtype=dtype,
+                            values=next(values_by_dtype[dtype]),
+                            indices=patch_indices,
+                        )
+                        for name, shape, dtype, patch_indices in zip(
+                            update_info.names[batch],
+                            update_info.shapes[batch],
+                            dtypes,
+                            indices.split(counts),
+                            strict=True,
+                        )
+                    ]
+                    if plan is None:
+                        load_checkpoint_weight_patches(self.model, patches)
+                    else:
+                        numels = [math.prod(p.shape) for p in patches]
+                        validate_sparse_batch(indices, received, counts, numels)
+                        plan.apply(self.model, patches)
+                except Exception as e:
+                    # Otherwise the traceback keeps the batch's tensors alive.
+                    traceback.clear_frames(e.__traceback__)
+                    failure = e
+                finally:
+                    # Drop the batch's views before the next broadcast allocates.
+                    patches = []
+                    del indices, values, values_by_dtype, received
+        if failure is not None:
+            raise failure
 
     def shutdown(self) -> None:
         if self.model_update_group is not None:
             self.model_update_group.destroy()
             self.model_update_group = None
+        self._plan = self._plan_metadata = self._plan_manifest = None
 
 
 class SparseNCCLTrainerWeightTransferEngine(
@@ -233,10 +374,23 @@ class SparseNCCLTrainerWeightTransferEngine(
             )
         super().__init__(client=client, source=source, is_sender=is_sender)
         self.model_update_group: PyNcclCommunicator | None = None
+        # With `use_load_plan`: the metadata the workers plan from, sent at init.
+        self._plan_manifest: Manifest | None = None
 
     @classmethod
     def _build_worker_init_payload(cls, init_info: SparseNCCLTrainerInitInfo) -> dict:
-        return build_worker_init_payload(init_info)
+        if not init_info.use_load_plan:
+            return build_worker_init_payload(init_info)
+        assert init_info.metadata is not None
+        return build_worker_init_payload(
+            init_info,
+            use_load_plan=True,
+            metadata=metadata_payload(init_info.metadata),
+        )
+
+    @staticmethod
+    def _open_trainer_endpoint(init_info: SparseNCCLTrainerInitInfo) -> Any:
+        return open_trainer_endpoint(init_info)
 
     @classmethod
     def trainer_init(
@@ -246,17 +400,35 @@ class SparseNCCLTrainerWeightTransferEngine(
         client: VLLMWeightSyncClient,
         source: WeightSource | None = None,
     ) -> Self:
+        if init_info.use_load_plan and not init_info.metadata:
+            raise ValueError(
+                "Sparse NCCL weight transfer: use_load_plan requires metadata "
+                "on SparseNCCLTrainerInitInfo"
+            )
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
+        engine._apply_pause_config(init_info)
+        if init_info.use_load_plan:
+            assert init_info.metadata is not None
+            engine._plan_manifest = build_manifest(init_info.metadata)
         if not engine.is_sender:
             return engine
 
         payload = cls._build_worker_init_payload(init_info)
-        run_trainer_rendezvous(
-            init_worker=lambda: engine.client.init_weight_transfer_engine(payload),
-            init_trainer=lambda: setattr(
-                engine, "model_update_group", open_trainer_endpoint(init_info)
-            ),
-        )
+        try:
+            with engine._pause_for_init():
+                run_trainer_rendezvous(
+                    init_worker=lambda: engine.client.init_weight_transfer_engine(
+                        payload
+                    ),
+                    init_trainer=lambda: setattr(
+                        engine,
+                        "model_update_group",
+                        cls._open_trainer_endpoint(init_info),
+                    ),
+                )
+        except BaseException:
+            engine.shutdown()  # init failed (e.g. the workers refused): free the group
+            raise
 
         return engine
 
@@ -266,9 +438,10 @@ class SparseNCCLTrainerWeightTransferEngine(
         if not patches:
             return
 
-        self.client.start_weight_update()
-        self._broadcast_chunk(patches)
-        self.client.finish_weight_update()
+        with self._pause_for_update():
+            self.client.start_weight_update()
+            self._broadcast_chunk(patches)
+            self.client.finish_weight_update()
 
     def send_weight_chunk(
         self, patches: Iterable[SparseWeightPatch] | None = None
@@ -292,6 +465,14 @@ class SparseNCCLTrainerWeightTransferEngine(
             raise RuntimeError("trainer_init() must be called before sending weights.")
         for patch in prepared:
             self._validate_patch(patch)
+        if self._plan_manifest is not None:
+            check_manifest(
+                self._plan_manifest,
+                (
+                    (patch.name, patch.values.dtype, patch.full_shape)
+                    for patch in prepared
+                ),
+            )
         return prepared
 
     def _broadcast_chunk(self, patches: list[SparseWeightPatch]) -> None:
@@ -310,6 +491,7 @@ class SparseNCCLTrainerWeightTransferEngine(
                 ],
                 shapes=[list(patch.full_shape) for patch in patches],
                 num_updates_list=[patch.indices.numel() for patch in patches],
+                wire_batch_bytes=_WIRE_BATCH_BYTES,
             )
 
             # update_weights (workers receive) must run concurrently with the
@@ -323,14 +505,26 @@ class SparseNCCLTrainerWeightTransferEngine(
                 # than broadcasting to a peer that will never receive.
                 if future.done():
                     future.result()
-                stream = torch.cuda.current_stream()
-                for patch in patches:
+                stream = torch.accelerator.current_stream()
+                for batch in update_info.batches():
                     self.model_update_group.broadcast(
-                        patch.indices, src=0, stream=stream
+                        torch.cat([patch.indices for patch in patches[batch]]),
+                        src=0,
+                        stream=stream,
                     )
-                    self.model_update_group.broadcast(
-                        patch.values, src=0, stream=stream
-                    )
+                    dtypes = (patch.values.dtype for patch in patches[batch])
+                    for dtype in dict.fromkeys(dtypes):
+                        self.model_update_group.broadcast(
+                            torch.cat(
+                                [
+                                    patch.values
+                                    for patch in patches[batch]
+                                    if patch.values.dtype == dtype
+                                ]
+                            ),
+                            src=0,
+                            stream=stream,
+                        )
                 future.result()  # surface inference-side errors
             finally:
                 # A failed broadcast can leave the RPC blocked in the matching
