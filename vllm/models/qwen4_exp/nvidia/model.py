@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inference-only Qwen4Exp model."""
 
+import sys
 from collections.abc import Iterable
 from itertools import islice
 
@@ -11,7 +12,7 @@ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm import envs
 from vllm.config import VllmConfig
-from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS, QWEN4_MEGA_MOE
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
@@ -202,6 +203,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
             )
             self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
+            # qwen4_mega_moe leaves the shared expert idle SMs at every size.
+            self._shared_stream_max_tokens = (
+                sys.maxsize
+                if vllm_config.kernel_config.moe_backend == QWEN4_MEGA_MOE
+                and not envs.is_set("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD")
+                else envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            )
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
             # SP then slices the result to avoid summing shared outputs again via RS.
@@ -211,14 +219,18 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
 
     def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
         # TP1 only: at larger TP the MoE runner all-reduces the routed and
-        # shared partial sums together.
+        # shared partial sums together. With DP or EP only for qwen4_mega_moe,
+        # as other backends may overlap the shared expert with their all2all.
+        parallel_config = vllm_config.parallel_config
         self.defer_shared_add = (
             self.tp_size == 1
-            and self.ep_size == 1
+            and (
+                (self.ep_size == 1 and parallel_config.data_parallel_size == 1)
+                or vllm_config.kernel_config.moe_backend == QWEN4_MEGA_MOE
+            )
             and not self.is_sequence_parallel
-            and vllm_config.parallel_config.data_parallel_size == 1
             # One event pair; the MoE runner keeps one per DBO ubatch.
-            and not vllm_config.parallel_config.use_ubatching
+            and not parallel_config.use_ubatching
             and not is_hc_sequence_parallel_enabled(vllm_config)
             and vllm_config.model_config.hf_text_config.shared_expert_intermediate_size
             > 0
@@ -245,7 +257,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             return super().forward(hidden_states, already_sequence_parallel)
 
         stream = self._shared_stream
-        if hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
+        if hidden_states.shape[0] > self._shared_stream_max_tokens:
             stream = None
         if stream is not None:
             main = current_stream()

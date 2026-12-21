@@ -2398,7 +2398,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # We found out that for large batch sizes, the separate stream
     # execution is not beneficial (most likely because of the input clone)
     # TODO(alexm-redhat): Tune to be more dynamic based on GPU type
-    # If unset, a MoE experts kernel may use its own limit.
     "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD": lambda: int(
         int(os.getenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256))
     ),

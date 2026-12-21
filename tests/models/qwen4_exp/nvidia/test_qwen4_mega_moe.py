@@ -69,10 +69,6 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     select_nvfp4_moe_backend,
 )
-from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
-    SharedExperts,
-    SharedExpertsOrder,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4DynamicToken,
@@ -180,31 +176,6 @@ def test_layer_unsupported_reasons(overrides, reason):
     pass-through all2all and the expert features of the model."""
     reasons = qwen4_mega_moe_unsupported_reasons(_moe_config(**overrides))
     assert reasons == (() if reason is None else (reason,))
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs the aux stream")
-@pytest.mark.parametrize(
-    ("env", "order"),
-    [
-        (None, SharedExpertsOrder.MULTI_STREAM_OVERLAPPED),
-        ("256", SharedExpertsOrder.NO_OVERLAP),
-    ],
-)
-def test_shared_experts_overlap_at_any_size(monkeypatch, env, order):
-    """The shared experts run on the aux stream next to the megakernel at any
-    size, unless VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD is set."""
-    if env is not None:
-        monkeypatch.setenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", env)
-    shared = SharedExperts(
-        torch.nn.Identity(),
-        moe_config=_moe_config(),
-        enable_dbo=False,
-        mk_can_overlap_shared_experts=lambda: False,
-        mk_stream_token_threshold=(
-            Qwen4MegaMoEExperts.shared_experts_stream_token_threshold
-        ),
-    )
-    assert shared._determine_shared_experts_order(torch.empty(16384, 1)) == order
 
 
 @requires_sm100

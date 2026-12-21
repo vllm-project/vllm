@@ -55,15 +55,6 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             self.moe_kernel is not None and self.moe_kernel.can_overlap_shared_experts
         )
 
-    @property
-    def mk_shared_experts_stream_token_threshold(self) -> int:
-        experts = (
-            mk.FusedMoEExperts
-            if self.moe_kernel is None
-            else self.moe_kernel.fused_experts
-        )
-        return experts.shared_experts_stream_token_threshold()
-
     @abstractmethod
     def create_weights(
         self,
