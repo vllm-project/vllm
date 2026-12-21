@@ -5126,7 +5126,7 @@ class Scheduler(SchedulerInterface):
         written by the transport -- is released here. Returns the parked
         blocks."""
         req_id = request.request_id
-        blocks = self.kv_cache_manager.pop_blocks_for_free(request)
+        blocks = list(reversed(self.kv_cache_manager.pop_blocks_for_free(request)))
         if req_id in self._parked_async_claims:
             # Already parked: this table is not the claim the transport may
             # still write (the request was admitted again since).
