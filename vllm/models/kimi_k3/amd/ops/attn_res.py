@@ -10,6 +10,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.quantization.utils.quant_utils import get_fp8_min_max
 from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, triton
@@ -52,16 +53,15 @@ def _attn_res_kernel(
     tl.assume(stride_block_m > 0)
     tl.assume(stride_block_r > 0)
     tl.assume(stride_output_m > 0)
-    # delta is absent on some launches and then has stride 0. Only the live
-    # path is strictly positive.
     if HAS_DELTA:
         tl.assume(stride_delta_m > 0)
     d_offsets = tl.max_contiguous(
         tl.multiple_of(tl.arange(0, BLOCK_D), BLOCK_D), BLOCK_D
     )
     d_mask = d_offsets < hidden_size
-    # STREAM marks the single-use streams (delta, block sources, output) as
-    # non-temporal, which keeps a large launch from evicting the prefix rows.
+    # .cg / .cs make the buffer loads and stores non-temporal. STREAM enables this
+    # for the data a launch uses once (delta, block sources, output); it is set
+    # only for gfx950 prefill launches, where it pays off.
     cm_in: tl.constexpr = ".cg" if STREAM else ""
     cm_out: tl.constexpr = ".cs" if STREAM else ""
 
@@ -220,9 +220,10 @@ def attn_res(
 
     # Decode covers every source (num_blocks + the prefix) in one tile, so the
     # online softmax is a single pass. Prefill keeps one-source tiles and
-    # software-pipelines the source loop instead.
+    # software-pipelines the source loop instead. Batch invariance needs one
+    # tiling for every batch size.
     is_prefill = num_tokens >= 256
-    if is_prefill:
+    if is_prefill or envs.VLLM_BATCH_INVARIANT:
         block_l, num_warps, loop_stages = 1, 4, 2
     else:
         block_l, num_warps, loop_stages = (
