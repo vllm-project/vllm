@@ -5599,7 +5599,7 @@ dependencies = [
 
 [[package]]
 name = "vllm-proto"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -5614,6 +5614,7 @@ name = "vllm-remote-llm"
 version = "0.1.0"
 dependencies = [
  "asynk-strim-attr",
+ "expect-test",
  "futures",
  "serde_json",
  "thiserror-ext",
