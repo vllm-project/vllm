@@ -225,12 +225,7 @@ class SparseDiskWeightTransferEngine(
     def finish_weight_update(self) -> None:
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(
-            self.model,
-            self.model_config,
-            self.device,
-            allow_partial=self.config.allow_partial_updates,
-        )
+        finish_reload(self.model, self.model_config, self.device)
 
     def receive_weights(self, update_info: SparseDiskWeightTransferUpdateInfo) -> None:
         """Bring the host copy to the version, then load it into the model."""

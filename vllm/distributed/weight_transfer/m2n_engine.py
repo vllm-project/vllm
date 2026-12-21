@@ -507,12 +507,7 @@ class M2NWeightTransferEngine(
         try:
             if self._next_parameter_index != len(self._metas):
                 raise RuntimeError("did not load the complete nccl_m2n update")
-            finish_reload(
-                self.model,
-                self.model_config,
-                self.device,
-                allow_partial=self.config.allow_partial_updates,
-            )
+            finish_reload(self.model, self.model_config, self.device)
         finally:
             self._staging = {}
 
