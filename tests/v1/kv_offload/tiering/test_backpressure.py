@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import positions_for
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -290,10 +291,16 @@ class TestBackpressure:
 
     def _store_blocks(self, keys, ctx=_CTX):
         self._start_request(ctx)
-        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        result = self.manager.prepare_store(
+            keys, positions_for(keys), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         self.manager.complete_store(
-            keys, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys,
+            positions_for(keys),
+            ctx,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
         )
 
     def _simulate_on_schedule_end(self):
@@ -447,7 +454,7 @@ class TestBackpressure:
             self._store_blocks(keys)
             # Pressure is on, so the cascade was skipped. Force-submit
             # a store job manually to get a completion to feed the EMA.
-            job_meta = self.manager._claim(keys, _CTX, 0).job
+            job_meta = self.manager._claim(keys, {}, _CTX, 0).job
             assert job_meta is not None
             job_meta.submit_time = time.monotonic() - 0.001
             self.tier.submit_store(job_meta)
@@ -487,9 +494,11 @@ class TestBackpressure:
         keys2 = to_keys(range(10, 12))
         # Force-submit since pressure is on (cascade would skip).
         for k in keys2:
-            self.primary.prepare_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
-            self.primary.complete_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
-        job_meta = self.manager._claim(keys2, _CTX, 0).job
+            self.primary.prepare_store([k], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.primary.complete_store(
+                [k], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+        job_meta = self.manager._claim(keys2, {}, _CTX, 0).job
         assert job_meta is not None
         job_meta.submit_time = time.monotonic() - mid_latency_s(len(keys2))
         self.tier.submit_store(job_meta)
@@ -602,7 +611,7 @@ class TestBackpressure:
         new = to_keys(range(10, 12))
         all_keys = existing + new
         result = self.manager.prepare_store(
-            all_keys, ctx, trigger=StoreTrigger.ON_COMPUTE
+            all_keys, positions_for(all_keys), ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
 
@@ -625,7 +634,7 @@ class TestBackpressure:
         for b in blocks:
             result = self.manager.lookup(b, _CTX)
             assert result is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits(blocks, _CTX) is not None
+        assert self.manager.commit_hits(blocks, positions_for(blocks), _CTX) is not None
         assert self.manager._inflight_promotion_keys == set(blocks)
 
     def _store_and_complete(self, keys):

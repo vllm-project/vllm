@@ -364,6 +364,10 @@ leave room for it with `--kv-cache-memory-bytes`. `draft_lm_head` sets
 `"fp8"` for `fp8_per_channel` and `"nvfp4"` for `nvfp4_weight_only`; set only
 one of them.
 
+On NVIDIA GPUs without FP8 GEMMs (SM80/SM86, e.g. A100 or RTX 3090),
+`fp8_per_channel` raises an error. Use the weight-only
+`{"weight": "fp8_per_channel_static", "activation": null}` instead.
+
 ### Separate Schemes for Dense and MoE Layers
 
 You can apply different quantization schemes to dense linear layers and MoE expert layers via the `linear` and `moe` fields. Each accepts either a full spec dict, or a bare string naming an online shorthand (e.g. `"fp8_per_block"`) or weight format (e.g. `"fp8_per_block_static"`); fields not set fall back to the shorthand defaults.
