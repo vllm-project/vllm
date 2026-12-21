@@ -1048,13 +1048,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
                 # Pre-size shared workspace for Triton split-K partials before
                 # WorkspaceManager.lock() so runtime calls never grow or fragment.
-                max_rows = max(
-                    cfg.scheduler_config.max_num_batched_tokens,
-                    max(
-                        cfg.compilation_config.cudagraph_capture_sizes or (),
-                        default=0,
-                    ),
-                )
+                max_rows = cfg.scheduler_config.max_num_batched_tokens
                 width = self.indexer.output_width
                 if self.impl.use_nvfp4_triton:
                     max_partial_rows = max_nvfp4_splitk_partial_rows(
@@ -1062,7 +1056,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     )
                 elif not self.impl.is_nvfp4:
                     max_partial_rows = max_qsa_splitk_partial_rows(
-                        max_rows, self.num_kv_heads, width, self.kv_cache_torch_dtype
+                        max_rows,
+                        self.num_kv_heads,
+                        width,
+                        self.q_dtype,
+                        physical_indices=self.impl.index_group is not None,
                     )
                 else:
                     max_partial_rows = 0

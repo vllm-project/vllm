@@ -312,6 +312,7 @@ def _launch_config(
     )
 
 
+@functools.lru_cache(maxsize=16)
 def max_nvfp4_splitk_partial_rows(
     max_rows: int, num_kv_heads: int, selection_width: int
 ) -> int:
