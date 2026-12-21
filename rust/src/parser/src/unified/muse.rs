@@ -39,6 +39,9 @@
 //! segment and starts the next. It sometimes omits the last
 //! `</atem:parameter>` too, so a parameter value can also end where its invoke
 //! closes.
+//!
+//! The output grammar, in [`grammar`], generates only the strict shape: one
+//! invoke per call message, and no tolerated header.
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,6 +58,7 @@ use super::{
     Phase, Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput,
     token_id,
 };
+use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::schema::{JsonType, OptionSource, SchemaRoot};
 use crate::tool::{JsonStyle, OpenToolCall, Tool};
 use crate::unified::parsing_failed;
@@ -62,6 +66,8 @@ use crate::utils::{
     MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker,
     take_until_marker_mul,
 };
+
+mod grammar;
 
 const START: &str = "<|start|>";
 const MESSAGE: &str = "<|message|>";
@@ -223,15 +229,24 @@ pub struct MuseUnifiedParser {
     /// The phase of the visible text emitted last, unless reasoning or a call
     /// followed it: the next visible segment of that phase joins it.
     text_phase: Option<Phase>,
+    /// Token IDs of the markers the output grammar writes.
+    markers: grammar::MarkerIds,
+    /// Token IDs of `<|eom|>` and `<|eot|>`, which end a message.
+    message_end_ids: [u32; 2],
+    /// Whether the prompt ended after a message rather than with the
+    /// generation prompt `<|start|>assistant`.
+    prompt_ended_message: bool,
 }
 
 impl MuseUnifiedParser {
     /// Create a Muse parser.
     pub fn new(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
-        token_id(tokenizer.as_ref(), START)?;
-        token_id(tokenizer.as_ref(), MESSAGE)?;
-        token_id(tokenizer.as_ref(), EOM)?;
-        token_id(tokenizer.as_ref(), EOT)?;
+        let markers = grammar::MarkerIds {
+            start: token_id(tokenizer.as_ref(), START)?,
+            message: token_id(tokenizer.as_ref(), MESSAGE)?,
+            eom: token_id(tokenizer.as_ref(), EOM)?,
+        };
+        let message_end_ids = [markers.eom, token_id(tokenizer.as_ref(), EOT)?];
 
         Ok(Self {
             buffer: DecodedText::default(),
@@ -243,6 +258,9 @@ impl MuseUnifiedParser {
                 .collect(),
             emitted_call_count: 0,
             text_phase: None,
+            markers,
+            message_end_ids,
+            prompt_ended_message: false,
         })
     }
 
@@ -376,11 +394,17 @@ impl MuseUnifiedParser {
 }
 
 impl UnifiedParser for MuseUnifiedParser {
-    fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
-        // The generation prompt always ends with `<|start|>assistant`, so the
+    fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
+        // The generation prompt ends with `<|start|>assistant`, so the
         // completion starts with the bare ` to=RECIPIENT<|message|>` header
-        // continuation; no prefill channel detection is needed.
+        // continuation. A prompt without it ends after a message, and the
+        // model opens its own with `<|start|>assistant`, which the header
+        // accepts too.
         self.reset();
+        let last_boundary = prompt_token_ids
+            .iter()
+            .rfind(|&&id| id == self.markers.start || self.message_end_ids.contains(&id));
+        self.prompt_ended_message = last_boundary.is_some_and(|&id| id != self.markers.start);
         Ok(())
     }
 
@@ -388,9 +412,12 @@ impl UnifiedParser for MuseUnifiedParser {
         true
     }
 
-    // TODO: add a `structural_tag_builder` covering the full output envelope
-    // (self/commentary/user recipients and ATEM tool calls) for strict tool
-    // calling and JSON response formats.
+    fn build_output_grammar(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
+        grammar::build_output_grammar(ctx, &self.markers, self.prompt_ended_message)
+    }
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         self.buffer.append(delta);
@@ -1892,42 +1919,40 @@ mod tests {
     }
 
     #[test]
-    fn answer_with_calls_is_refused_without_a_tool_grammar() {
+    fn grammar_opens_the_first_message_only_after_a_prompt_that_ended_one() {
         use xgrammar_structural_tag::ToolChoice;
         use xgrammar_structural_tag::format::Format;
 
-        use crate::output_grammar::{OutputGrammarContext, OutputGrammarError};
+        use crate::output_grammar::OutputGrammarContext;
 
-        let tools = [Tool {
-            name: "get_weather".to_string(),
-            description: None,
-            parameters: json!({"type": "object"}),
-            strict: None,
-            defer_loading: None,
-        }];
         let answer = Format::json_schema(json!({"type": "object"}));
-        let parser = MuseUnifiedParser::new(&tools, Arc::new(tokenizer())).unwrap();
-        let build = |tool_choice: &ToolChoice, answer: Option<&Format>| {
-            parser.build_output_grammar(&OutputGrammarContext {
-                tools: &tools,
-                tool_choice,
-                tool_strict_level: Default::default(),
-                parallel_tool_calls: true,
-                answer,
-                commentary: None,
-            })
+        let mut parser = MuseUnifiedParser::new(&[], Arc::new(tokenizer())).unwrap();
+        let mut opens_message = |prompt: &[u32]| {
+            parser.initialize(prompt).unwrap();
+            let grammar = parser
+                .build_output_grammar(&OutputGrammarContext {
+                    tools: &[],
+                    tool_choice: &ToolChoice::none(),
+                    tool_strict_level: Default::default(),
+                    parallel_tool_calls: true,
+                    answer: Some(&answer),
+                    commentary: None,
+                })
+                .unwrap()
+                .unwrap();
+            let Format::Sequence(sequence) = grammar.format else {
+                panic!("{:?}", grammar.format);
+            };
+            sequence.elements[0]
+                == Format::sequence(vec![
+                    Format::token(200022),
+                    Format::const_string("assistant"),
+                ])
         };
-        for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {
-            assert!(
-                matches!(
-                    build(&tool_choice, Some(&answer)),
-                    Err(OutputGrammarError::UnsupportedRequest(_))
-                ),
-                "{tool_choice:?}"
-            );
-            assert!(build(&tool_choice, None).unwrap().is_none());
-        }
-        // Without calls the request keeps its own constraint.
-        assert!(build(&ToolChoice::none(), Some(&answer)).unwrap().is_none());
+        let assistant = u32::from(b'a');
+        // `<|start|>system ... <|eot|><|start|>assistant`
+        assert!(!opens_message(&[200022, 1, 200008, 200022, assistant]));
+        // `... <|eot|>`, without the generation prompt.
+        assert!(opens_message(&[200022, 1, 200008]));
     }
 }

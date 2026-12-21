@@ -174,7 +174,14 @@ enum ToolCallMixVariant {
     /// `auto` with a JSON schema, answered with schema-valid content and then
     /// tool calls: the content is a preamble, which the schema governs.
     AutoSchemaContentThenCalls,
+    /// `auto` with a JSON schema on a route that labels commentary, answered
+    /// with commentary and then tool calls.
+    AutoSchemaCommentaryCalls,
 }
+
+/// The content of the `auto` variant, and the commentary of the variant that
+/// labels it.
+const CONTENT: &str = "I will call the tools.";
 
 /// The schema-valid content of the schema variants answered with content.
 const SCHEMA_CONTENT: &str = r#"{"answer":"sunny"}"#;
@@ -186,6 +193,17 @@ impl ToolCallMixVariant {
         Self::AutoSchemaContent,
         Self::AutoSchemaCalls,
     ];
+    /// Every schema variant, including the one on a route that labels
+    /// commentary, for formats whose message header names it.
+    const WITH_SCHEMA_AND_COMMENTARY: &[Self] = &[
+        Self::NoneSchema,
+        Self::AutoSchemaContent,
+        Self::AutoSchemaCalls,
+        Self::AutoSchemaSingleCall,
+        Self::RequiredSchema,
+        Self::AutoSchemaContentThenCalls,
+        Self::AutoSchemaCommentaryCalls,
+    ];
 
     fn tool_choice(self) -> ChatToolChoice {
         match self {
@@ -193,13 +211,18 @@ impl ToolCallMixVariant {
             | Self::AutoSchemaContent
             | Self::AutoSchemaCalls
             | Self::AutoSchemaSingleCall
-            | Self::AutoSchemaContentThenCalls => ChatToolChoice::Auto,
+            | Self::AutoSchemaContentThenCalls
+            | Self::AutoSchemaCommentaryCalls => ChatToolChoice::Auto,
             Self::Required | Self::RequiredSchema => ChatToolChoice::Required,
             Self::Named => ChatToolChoice::Function {
                 name: "get_weather".to_string(),
             },
             Self::NoneSchema => ChatToolChoice::None,
         }
+    }
+
+    fn label_commentary(self) -> bool {
+        self == Self::AutoSchemaCommentaryCalls
     }
 
     fn parallel_tool_calls(self) -> bool {
@@ -216,14 +239,15 @@ impl ToolCallMixVariant {
         })
     }
 
-    /// The expected text content and number of tool calls.
-    fn expected(self) -> (Option<&'static str>, usize) {
+    /// The expected text content, with its phase, and number of tool calls.
+    fn expected(self) -> (Option<(&'static str, Option<Phase>)>, usize) {
         match self {
-            Self::Auto => (Some("I will call the tools."), 2),
+            Self::Auto => (Some((CONTENT, None)), 2),
             Self::Required | Self::AutoSchemaCalls | Self::RequiredSchema => (None, 2),
             Self::Named | Self::AutoSchemaSingleCall => (None, 1),
-            Self::NoneSchema | Self::AutoSchemaContent => (Some(SCHEMA_CONTENT), 0),
-            Self::AutoSchemaContentThenCalls => (Some(SCHEMA_CONTENT), 2),
+            Self::NoneSchema | Self::AutoSchemaContent => (Some((SCHEMA_CONTENT, None)), 0),
+            Self::AutoSchemaContentThenCalls => (Some((SCHEMA_CONTENT, None)), 2),
+            Self::AutoSchemaCommentaryCalls => (Some((CONTENT, Some(Phase::Commentary))), 2),
         }
     }
 }
@@ -462,9 +486,7 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
-            with_schema: &[ToolCallMixVariant::NoneSchema],
+            with_schema: ToolCallMixVariant::WITH_SCHEMA_AND_COMMENTARY,
         }
     }
 
@@ -481,9 +503,24 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so `auto` with a schema
-            // is refused.
             with_schema: &[ToolCallMixVariant::NoneSchema],
+        }
+    }
+
+    /// Muse Glimmer 1.5 writes the Muse Spark template's messages, including
+    /// `commentary`, with its own chat template.
+    fn muse_glimmer_15() -> Self {
+        Self {
+            model_id: "meta-models/Muse-Glimmer-1.5-30B",
+            assistant_stop_suffix: "<|eot|>",
+            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            // The template has no thinking switch; `reasoning_effort` only
+            // tunes the strength hint.
+            thinking_behavior: ThinkingBehavior::Always { value: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA_AND_COMMENTARY,
         }
     }
 
@@ -698,8 +735,10 @@ roundtrip_tests! {
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
     hy_v4 => [reasoning_and_content, tool_call_mix],
-    muse_spark => [reasoning_and_content, tool_call_mix],
+    // Muse Spark's grammar replay would duplicate Muse Glimmer 1.5's.
+    muse_spark => [reasoning_and_content, tool_call_mix_without_replay],
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
+    muse_glimmer_15 => [reasoning_and_content, tool_call_mix],
     // Harmony strips reasoning in history if there's no tool call.
     gpt_oss => [tool_call_mix, phased_commentary],
     inkling => [reasoning_and_content, tool_call_mix],
@@ -827,6 +866,23 @@ async fn run_roundtrip_tool_call_mix(
     case: &RoundtripCase,
     backends: &vllm_chat::LoadedModelBackends,
 ) -> Result<()> {
+    let results = run_roundtrip_tool_call_mix_variants(case, backends).await?;
+    check_grammar_replay_file(case, backends, results)
+}
+
+/// Run the tool-call fixture without snapshotting its grammar replay file.
+async fn run_roundtrip_tool_call_mix_without_replay(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<()> {
+    run_roundtrip_tool_call_mix_variants(case, backends).await?;
+    Ok(())
+}
+
+async fn run_roundtrip_tool_call_mix_variants(
+    case: &RoundtripCase,
+    backends: &vllm_chat::LoadedModelBackends,
+) -> Result<Vec<(ToolCallMixVariant, RoundtripResult)>> {
     let mut results = Vec::new();
     for &variant in ToolCallMixVariant::WITHOUT_SCHEMA.iter().chain(case.with_schema) {
         let result = run_roundtrip_tool_call_mix_inner(case, backends, variant)
@@ -834,7 +890,7 @@ async fn run_roundtrip_tool_call_mix(
             .with_context(|| format!("variant {}", serde_json::to_value(variant).unwrap()))?;
         results.push((variant, result));
     }
-    check_grammar_replay_file(case, backends, results)
+    Ok(results)
 }
 
 async fn run_roundtrip_tool_call_mix_inner(
@@ -855,16 +911,19 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     request.sampling_params.structured_outputs = variant.structured_outputs();
     request.tool_context.parallel_tool_calls = variant.parallel_tool_calls();
+    request.label_commentary = variant.label_commentary();
     let expected_reasoning = "Need call the weather and add tools.";
     let (expected_text, tool_call_count) = variant.expected();
 
     let mut content = vec![AssistantContentBlock::Reasoning {
         text: expected_reasoning.to_string(),
     }];
-    content.extend(expected_text.map(|text| AssistantContentBlock::Text {
-        text: text.to_string(),
-        phase: None,
-    }));
+    content.extend(
+        expected_text.map(|(text, phase)| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        }),
+    );
     let tool_calls = [
         AssistantContentBlock::ToolCall(AssistantToolCall {
             id: "functions.get_weather:0".to_string(),
@@ -891,7 +950,7 @@ async fn run_roundtrip_tool_call_mix_inner(
     );
     assert_eq!(
         result.parsed_message.text(),
-        expected_text.unwrap_or_default()
+        expected_text.map_or("", |(text, _)| text)
     );
 
     let tool_calls = result.parsed_message.tool_calls().collect::<Vec<_>>();
