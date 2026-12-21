@@ -298,7 +298,7 @@ def test_e1_divergent_uncertified_reports_rollback_collapses_to_zero():
     scheduler.add_request(r1)
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         (3072, False) if req is r1 else (0, False)
     )
@@ -375,7 +375,7 @@ def test_e2_divergent_incomplete_attestations_rollback_collapses_to_zero():
     scheduler.add_request(r1)
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         (3072, False) if req is r1 else (0, False)
     )

@@ -824,6 +824,7 @@ class KVConnectorBase_V1(ABC):
         `get_block_ids_with_load_errors` contract.
         """
         raise NotImplementedError
+
     def note_transfer_attempt(
         self, request: "Request", transfer_generation: int
     ) -> None:

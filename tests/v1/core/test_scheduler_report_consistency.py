@@ -87,7 +87,7 @@ def _admit_sync_external_hits(scheduler, requests, num_tokens):
 
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     wanted = set(requests)
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         (num_tokens, False) if req in wanted else (0, False)

@@ -223,7 +223,7 @@ def test_two_requests_independent_failures_isolated():
     scheduler.add_request(r2)
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         3072,
         False,

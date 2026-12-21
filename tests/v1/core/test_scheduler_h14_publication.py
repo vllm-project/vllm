@@ -1006,10 +1006,12 @@ def test_shared_local_prefix_survives_peers_flat_failure():
 # ---------------------------------------------------------------------------
 
 
-def test_recompute_policy_flat_failure_keeps_upstream_truncation():
+def test_recompute_policy_flat_failure_keeps_upstream_fallback():
     """Off the repair policy the flat channel's semantics are untouched:
-    truncation to the failed block (not the fail-closed rollback 0),
-    exactly the pre-H14 behavior (Part IV compatibility)."""
+    the current-main path preempts the running request and recomputes it
+    from scratch (upstream _restart_after_failed_sync_load), without the
+    fail-closed repair refusal's untrusted-source marking (Part IV
+    compatibility)."""
     scheduler = make_scheduler(
         kv_load_failure_policy="recompute", enable_prefix_caching=False
     )
@@ -1022,7 +1024,8 @@ def test_recompute_policy_flat_failure_keeps_upstream_truncation():
     output = create_model_runner_output(reqs=[r1], use_eos=False)
     output.kv_connector_output = KVConnectorOutput(invalid_block_ids={block_ids[96]})
     scheduler.update_from_output(out1, output)
-    assert r1.num_computed_tokens == 96 * BS
+    assert r1.status == RequestStatus.PREEMPTED
+    assert r1.num_computed_tokens == 0
     assert r1.request_id not in scheduler._untrusted_external_reqs
 
 

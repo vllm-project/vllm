@@ -218,7 +218,7 @@ def test_child_exception_propagates_mixed_children():
     """A child raising in its report getter propagates even when another
     child has evidence: the partial list would look healthy to the
     scheduler and could let a pending failure be silently ignored."""
-    report = report_for("r1")
+    report = report_for("r1", 42)
     children = [
         FakeChild("c0", reports=[report]),
         FakeChild("c1", attestations=[attestation_for("r1", 42)], raise_reports=True),
@@ -232,7 +232,9 @@ def test_attestation_getter_exception_propagates():
     """A child raising in its attestation getter propagates: a partial
     attestation list would look like complete TP-rank evidence."""
     children = [
-        FakeChild("c0", attestations=[attestation_for("r1", 42)], raise_attestations=True),
+        FakeChild(
+            "c0", attestations=[attestation_for("r1", 42)], raise_attestations=True
+        ),
         FakeChild("c1", attestations=[attestation_for("r2", 43)]),
     ]
     multi = make_multi(children)
@@ -271,6 +273,7 @@ def test_report_getter_exception_propagates_before_attestations():
     multi = make_multi([broken, healthy])
     with pytest.raises(RuntimeError, match="c0 report getter exploded"):
         multi.get_load_failure_reports()
+
 
 def test_evidence_lists_are_copies():
     """The wrapper must not hand out a child's internal list (a caller

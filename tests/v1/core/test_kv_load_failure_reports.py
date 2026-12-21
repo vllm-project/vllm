@@ -753,6 +753,9 @@ class _FakeWorkerConnector:
     def get_load_failure_reports(self):
         return list(self._reports)
 
+    def get_load_attestations(self):
+        return []
+
     def get_kv_connector_stats(self):
         return None
 

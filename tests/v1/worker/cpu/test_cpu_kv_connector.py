@@ -67,6 +67,9 @@ class FakeKVTransferBackend:
     def get_load_failure_reports(self) -> list[Any]:
         return []
 
+    def get_load_attestations(self) -> list[Any]:
+        return []
+
     def get_kv_connector_stats(self) -> None:
         return None
 

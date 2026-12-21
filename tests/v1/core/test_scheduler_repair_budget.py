@@ -74,7 +74,7 @@ def admit_async_external_hit(
     """One connector Mock answering a full-prompt async external hit."""
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         (num_tokens, True) if req is request else (0, False)
     )
@@ -89,7 +89,7 @@ def admit_sync_external_hit(
     admitted RUNNING with the external tokens committed as computed."""
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
     scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
         (num_tokens, False) if req is request else (0, False)
     )
