@@ -601,13 +601,11 @@ class DecodeBenchConnectorWorker:
 
             kv_cache = self.kv_caches[layer_name]
 
-            # Attention layers store KV as a single block-indexed tensor whose
-            # first dim is num_blocks; fill the requested block rows. Hybrid /
-            # linear-attention layers (e.g. Mamba, Kimi Delta Attention) store
-            # their state as a list/tuple of tensors that are NOT block-indexed
-            # — each tensor is a single state buffer with no num_blocks
-            # dimension — so fill each tensor in its entirety with the same
-            # dummy values.
+            # Attention layers store KV as one block-indexed tensor. Hybrid /
+            # linear-attention layers (e.g. Mamba, Kimi Delta Attention) store a
+            # list/tuple of `[num_blocks, *shape]` state tensors. Either way only
+            # the request's block rows are filled: the other rows hold the state
+            # of other in-flight requests.
             if isinstance(kv_cache, torch.Tensor):
                 fill_dtype = self._fp8_dtypes.get(layer_name, kv_cache.dtype)
                 self._fill_block_tensor(
@@ -617,8 +615,12 @@ class DecodeBenchConnectorWorker:
                 isinstance(t, torch.Tensor) for t in kv_cache
             ):
                 for state_tensor in kv_cache:
-                    self._fill_tensor(
-                        state_tensor, fill_mean, fill_std, state_tensor.dtype
+                    self._fill_block_tensor(
+                        state_tensor,
+                        block_ids,
+                        fill_mean,
+                        fill_std,
+                        state_tensor.dtype,
                     )
             else:
                 logger.warning_once(
@@ -722,12 +724,7 @@ class DecodeBenchConnectorWorker:
         fill_std: float,
         fill_dtype: torch.dtype,
     ):
-        """Fill an entire tensor in place with dummy values.
-
-        Used for startup fills, and for hybrid / linear-attention layers (e.g.
-        Mamba, Kimi Delta Attention) whose per-layer state tensors are filled
-        in their entirety with the same constant or random values used for
-        block fills, rather than selected block rows.
+        """Fill an entire tensor in place with dummy values, for startup fills.
 
         Args:
             kv_cache: A tensor to fill in its entirety.
