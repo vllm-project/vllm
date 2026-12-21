@@ -137,11 +137,11 @@ class SnapshotCache:
         if key in self.lru:
             self._evict_first[key] = self.lru.pop(key)
 
-    def evict_in_order(self, pool: SnapshotBlockPool) -> Iterator[BlockHash]:
-        """Yield each evicted prefix after its blocks return to their pools."""
+    def evict_until_free(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
+        """Evict snapshots until the requesting pool can satisfy the allocation."""
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
-        while self._evict_first or self.lru:
+        while pool.free_block_queue.num_free_blocks < num_blocks:
             queue = self._evict_first or self.lru
             key, _ = queue.popitem(last=False)
             first_pass = remaining > 0
@@ -161,7 +161,6 @@ class SnapshotCache:
                 self.lru[key] = None
             else:
                 self._evict(key)
-                yield key
 
     def touch(self, key: BlockHash) -> None:
         """Refresh only the matched snapshot."""
@@ -228,6 +227,7 @@ class SnapshotCache:
         """Preview blocks near eviction for lazy offloading. Consume before mutation."""
         pending: set[BlockHash] = set()
         for queued in islice(chain(self._evict_first, self.lru), limit):
+            inherited = []
             key: BlockHash | None = queued
             while key is not None:
                 node = self.nodes[key]
@@ -235,19 +235,23 @@ class SnapshotCache:
                     break
 
                 # Tail-first immediately evicts each newly exposed parent.
-                if not self.has_fixed_window or not node.children or key in pending:
+                if not self.has_fixed_window:
                     yield from chain.from_iterable(node.blocks)
-                    key = node.parent
-                    continue
+                elif node.children and key not in pending:
+                    # A parent evicted first releases only blocks outside the window.
+                    pending.add(key)
+                    if key == queued:
+                        (child,) = node.children
+                        groups = self._released_groups(node, self.nodes[child])
+                        yield from chain.from_iterable(groups)
+                    break
+                else:
+                    inherited.append(node.blocks)
+                key = node.parent
 
-                # Shared history waits for both parent and child. If the parent
-                # came first, it can already release blocks outside the child's window.
-                pending.add(key)
-                if key == queued:
-                    (child,) = node.children
-                    groups = self._released_groups(node, self.nodes[child])
-                    yield from chain.from_iterable(groups)
-                break
+            # Eviction prepends inherited blocks within each group.
+            for group in zip(*reversed(inherited)):
+                yield from chain.from_iterable(group)
 
     def clear(self) -> None:
         for node in self.nodes.values():

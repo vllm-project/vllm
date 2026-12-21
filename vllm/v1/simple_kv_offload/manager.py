@@ -634,36 +634,30 @@ class SimpleCPUOffloadScheduler:
             self._num_free_at_last_scan = None
             return [], [], [], None
 
+        target = self._target_free
         snapshots = self.vllm_config.cache_config.enable_snapshot_cache
         if snapshots:
             # Steps draining transfers during reset must not pin more blocks.
             if self._abandoned_store_event_to_blocks or self._abandoned_reqs_to_load:
                 return [], [], [], None
 
-            target = self._target_free
             num_gpu_free = gpu_pool.get_num_free_blocks()
             if (
                 scheduler_output.scheduled_new_reqs
                 or scheduler_output.finished_req_ids
                 or self._reqs_to_load
             ):
-                # One eviction can release a whole attention prefix. Look ahead
-                # by another prefix only while the CPU has unused capacity.
-                prefix_blocks = cdiv(gpu_pool.max_snapshot_tokens, self.fa_block_size)
-                spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
-                target = max(target, prefix_blocks + spare)
+                # A single eviction can release a full attention prefix.
+                target = max(
+                    target, cdiv(gpu_pool.max_snapshot_tokens, self.fa_block_size)
+                )
             elif self._num_free_at_last_scan == num_gpu_free and not any(
                 scheduler_output.scheduled_cached_reqs.new_block_ids
             ):
-                # Decode reused its blocks and released no old context.
                 return [], [], [], None
-            candidates = gpu_pool.get_offload_candidates(target)
-        else:
-            # Stop walking the free queue as soon as CPU capacity is reached.
-            candidates = islice(gpu_pool.free_block_queue, self._target_free)
 
         gpu_ids: list[int] = []
-        for node in candidates:
+        for node in gpu_pool.get_offload_candidates(target):
             if len(gpu_ids) >= num_cpu_free:
                 break
             bhash = node.block_hash
@@ -672,8 +666,8 @@ class SimpleCPUOffloadScheduler:
             cached = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
             if cached is None:
                 gpu_ids.append(node.block_id)
-            elif snapshots:
-                # Keep the CPU copy as its GPU block approaches eviction.
+            elif snapshots and len(self.prefix_cacheable_group_ids) > 1:
+                # Keep CPU copies together as other groups approach eviction.
                 cpu_pool.free_block_queue.move_to_end(cached)
 
         if snapshots:

@@ -8560,7 +8560,9 @@ def test_evict_full_attention_from_tail_of_oldest_prefix():
         assert manager.get_computed_blocks(newer)[1] == 64
 
 
-@pytest.mark.parametrize("reuse_parent,target", [(False, 4), (True, 4), (True, 6)])
+@pytest.mark.parametrize(
+    "reuse_parent,target", [(False, 2), (False, 4), (True, 4), (True, 6)]
+)
 def test_lazy_offload_previews_inherited_blocks(reuse_parent, target):
     manager = _make_hybrid_manager(["full", "sliding_window"])
     request = make_request("prompt", list(range(32)), 16, sha256)
