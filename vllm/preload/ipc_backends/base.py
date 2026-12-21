@@ -10,7 +10,7 @@ from typing import Literal, Protocol
 
 import torch
 
-TensorKind = Literal["param", "buffer"]
+TensorKind = Literal["param", "deferrable_param", "buffer"]
 
 
 @dataclass(slots=True)
