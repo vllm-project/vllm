@@ -21,9 +21,10 @@ use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{AudioClip, VideoClip};
 use llm_multimodal::{
     AudioPreProcessor, EncoderFieldLayouts, FieldLayout, FrameSampling, MediaConnector,
-    MediaConnectorConfig, MediaContentPart, MediaItemInfo, Modality, ModelMetadata,
-    ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
-    Tokenizer as TokenResolver, TransparencyPolicy, VisionPreProcessor, VisionPreprocessingContext,
+    MediaConnectorConfig, MediaContentPart, MediaFetchRetryConfig, MediaItemInfo, Modality,
+    ModelMetadata, ModelProcessorSpec, PreProcessorConfig, PreprocessedEncoderInputs,
+    PromptReplacement, Tokenizer as TokenResolver, TransparencyPolicy, VisionPreProcessor,
+    VisionPreprocessingContext,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -123,7 +124,7 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
     }
 }
 
-/// Which media sources a request may name besides inline data.
+/// How a request may access media besides inline data.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct MediaAccess {
     /// Hosts media URLs may name, every redirect hop included, private or
@@ -132,6 +133,8 @@ pub struct MediaAccess {
     /// Directory whose files `file:` URLs may name; `None` refuses every
     /// `file:` URL.
     pub allowed_local_media_path: Option<PathBuf>,
+    /// Additional attempts after a transient HTTP fetch failure.
+    pub fetch_max_retries: u32,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -727,6 +730,10 @@ impl MultimodalModelInfo {
             allow_private_hosts: allowed_domains.is_some(),
             allowed_domains,
             allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            fetch_retry: MediaFetchRetryConfig {
+                max_retries: media_access.fetch_max_retries,
+                ..Default::default()
+            },
             ..MediaConnectorConfig::default()
         })?);
 

@@ -813,7 +813,7 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     export VLLM_IMAGE_FETCH_TIMEOUT=<timeout>
     ```
 
-    For synchronous media fetching, vLLM limits response-body streaming and
+    For synchronous media fetching, the Python frontend limits response-body streaming and
     retries to twice the configured per-read timeout. This prevents a server
     that continuously sends a few response-body bytes from occupying a
     renderer worker indefinitely. The same limit applies to audio and video
@@ -824,8 +824,12 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 !!! note
     If an image, video or audio URL cannot be fetched, the request fails with HTTP 422 (`UnprocessableEntityError`).
     This covers 4xx responses from the media host, malformed URLs, and DNS failures, connection errors, timeouts
-    and 5xx responses that persist after `VLLM_MEDIA_FETCH_MAX_RETRIES` attempts (default `3`).
-    The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) returns the same status after a single fetch attempt.
+    and 5xx responses that persist after retries.
+
+    `VLLM_MEDIA_FETCH_MAX_RETRIES` counts the initial attempt. Python defaults to three attempts
+    and the Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) defaults to one. In Rust, each attempt
+    has its own timeout. With the value set to `3`, a slow media host can take up to three
+    fetch timeouts plus the backoff delays between attempts.
 
 ### Video Inputs
 
