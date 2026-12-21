@@ -33,6 +33,11 @@ def _mamba2_output_only(dstate, L, is_blackwell):
     return 16, 1, _dstate_tile(dstate, 64), _dstate_tile(dstate, 128), 2
 
 
+# On H200, vector reductions are faster for two-token windows.
+MAMBA2_VERIFY_MMA_MIN_TOKENS = 3
+# Windows of 9–16 tokens use two eight-wide MMA chunks.
+MAMBA2_VERIFY_MMA_MAX_TOKENS = 16
+
 # H200, 16-bit checkpoints: short windows favor vector reductions once
 # the grid fills. Limits are inclusive and count requests x local heads.
 _MAMBA2_MMA_MAX_HEADS = {3: 256, 4: 1536}
@@ -45,7 +50,10 @@ MAMBA2_VERIFY_TIERS = {
 
 
 def _mamba2_verify(num_state_heads, query_len, state_fp32, can_mma):
-    use_mma = can_mma and 3 <= query_len <= 8
+    use_mma = (
+        can_mma
+        and MAMBA2_VERIFY_MMA_MIN_TOKENS <= query_len <= MAMBA2_VERIFY_MMA_MAX_TOKENS
+    )
     if use_mma and not state_fp32 and query_len in _MAMBA2_MMA_MAX_HEADS:
         use_mma = num_state_heads <= _MAMBA2_MMA_MAX_HEADS[query_len]
 
