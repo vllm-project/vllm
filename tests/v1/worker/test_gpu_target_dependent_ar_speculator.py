@@ -3,12 +3,14 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from transformers import LlamaConfig
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.model_executor.models import llama_eagle3 as llama_eagle3_module
 from vllm.model_executor.models import supports_multimodal_embeddings
 from vllm.model_executor.models.exaone4_5_mtp import Exaone4_5_MTP
 from vllm.model_executor.models.llama4_eagle import EagleLlama4ForCausalLM
@@ -18,6 +20,7 @@ from vllm.model_executor.models.mistral_large_3_eagle import (
     EagleMistralLarge3ForCausalLM,
 )
 from vllm.models.nemotron_h.common.mtp import NemotronHMTP
+from vllm.transformers_utils.configs.eagle import EAGLEConfig
 from vllm.v1.attention.backends import flash_attn as flash_attn_module
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -485,6 +488,182 @@ def test_nemotron_h_mtp_merges_multimodal_embeddings():
 
     with pytest.raises(ValueError, match="is_multimodal"):
         NemotronHMTP.embed_input_ids(drafter, input_ids, mm_embeds)
+
+
+@pytest.mark.parametrize(
+    ("llama_kwargs", "expected"),
+    [
+        ({}, False),
+        ({"eagle_config": {"use_multimodal_embeddings": True}}, True),
+        ({"use_multimodal_embeddings": True}, True),
+        (
+            {
+                "eagle_config": {"use_multimodal_embeddings": False},
+                "use_multimodal_embeddings": True,
+            },
+            False,
+        ),
+        (
+            {
+                "eagle_config": {"use_multimodal_embeddings": None},
+                "use_multimodal_embeddings": True,
+            },
+            True,
+        ),
+    ],
+)
+def test_eagle3_llama_multimodal_embedding_config(llama_kwargs, expected):
+    base_config = LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=32,
+        intermediate_size=64,
+        num_attention_heads=4,
+        num_hidden_layers=1,
+        vocab_size=128,
+        **llama_kwargs,
+    )
+    eagle_hf_config = EAGLEConfig(base_config, method="eagle3", model_type="eagle")
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=eagle_hf_config)
+        ),
+        model_config=SimpleNamespace(
+            get_total_num_hidden_layers=lambda: 2,
+            get_vocab_size=lambda: 128,
+        ),
+    )
+
+    with (
+        patch.object(llama_eagle3_module, "LlamaModel"),
+        patch.object(llama_eagle3_module, "ParallelLMHead"),
+        patch.object(llama_eagle3_module, "LogitsProcessor"),
+        patch.object(llama_eagle3_module, "get_draft_quant_config", return_value=None),
+    ):
+        drafter = Eagle3LlamaForCausalLM(vllm_config=vllm_config)
+
+    assert supports_multimodal_embeddings(drafter) is expected
+    assert supports_multimodal_embeddings(Eagle3LlamaForCausalLM) is False
+
+
+def test_eagle3_llama_embed_input_ids_multimodal_merge():
+    table = torch.arange(8, dtype=torch.float32).repeat(3, 1).T  # [8, 3]
+    input_ids = torch.tensor([1, 5, 6, 2])
+    mm_embeds = [torch.full((2, 3), -1.0)]
+    is_multimodal = torch.tensor([False, True, True, False])
+
+    drafter = object.__new__(Eagle3LlamaForCausalLM)
+    drafter.model = SimpleNamespace(embed_input_ids=lambda ids: table[ids])
+
+    drafter.supports_multimodal_embeddings = False
+    ignored = Eagle3LlamaForCausalLM.embed_input_ids(
+        drafter, input_ids, mm_embeds, is_multimodal=is_multimodal
+    )
+    assert torch.equal(ignored, table[input_ids])
+
+    drafter.supports_multimodal_embeddings = True
+    assert torch.equal(
+        Eagle3LlamaForCausalLM.embed_input_ids(drafter, input_ids),
+        table[input_ids],
+    )
+    assert torch.equal(
+        Eagle3LlamaForCausalLM.embed_input_ids(drafter, input_ids, []),
+        table[input_ids],
+    )
+
+    merged = Eagle3LlamaForCausalLM.embed_input_ids(
+        drafter, input_ids, mm_embeds, is_multimodal=is_multimodal
+    )
+    assert torch.equal(merged[[0, 3]], table[[1, 2]])
+    assert torch.equal(merged[[1, 2]], mm_embeds[0])
+
+    with pytest.raises(ValueError, match="is_multimodal"):
+        Eagle3LlamaForCausalLM.embed_input_ids(drafter, input_ids, mm_embeds)
+
+
+@pytest.mark.parametrize("use_mm_embeds", [False, True])
+def test_speculator_load_and_run_model_eagle3_mm_opt_in(monkeypatch, use_mm_embeds):
+    table = torch.arange(8, dtype=torch.float32).repeat(3, 1).T  # [8, 3]
+    captured = {}
+
+    class _StubInnerModel:
+        def embed_input_ids(self, input_ids):
+            return table[input_ids]
+
+        def __call__(self, input_ids, positions, hidden_states, inputs_embeds=None):
+            captured["inputs_embeds"] = (
+                None if inputs_embeds is None else inputs_embeds.clone()
+            )
+            return hidden_states, hidden_states
+
+    draft_model = object.__new__(Eagle3LlamaForCausalLM)
+    torch.nn.Module.__init__(draft_model)
+    draft_model.supports_multimodal_embeddings = use_mm_embeds
+    draft_model.model = _StubInnerModel()
+
+    speculator = object.__new__(_TestSpeculator)
+    speculator.supports_mm_inputs = False
+    speculator.inputs_embeds = None
+    speculator.use_acceptance_estimator = False
+    speculator.use_draft_logits = False
+    speculator.pcp_manager = None
+    speculator.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(supports_multimodal_inputs=True)
+    )
+    speculator.max_num_tokens = 4
+    speculator.hidden_size = 3
+    speculator.dtype = torch.float32
+    speculator.device = torch.device("cpu")
+    speculator.input_buffers = SimpleNamespace(
+        input_ids=torch.tensor([1, 5, 6, 2]),
+        positions=torch.arange(4),
+    )
+    speculator.hidden_states = torch.zeros(4, 3)
+    speculator.test_draft_model = draft_model
+
+    warning_messages = []
+    _mock_base_model_load(monkeypatch)
+    monkeypatch.setattr(
+        base_spec_module.logger,
+        "warning_once",
+        lambda message, *args: warning_messages.append(message % args),
+    )
+    monkeypatch.setattr(
+        spec_module,
+        "set_forward_context",
+        lambda *args, **kwargs: nullcontext(),
+    )
+
+    speculator.load_model(torch.nn.Module())
+
+    mm_embeds = [torch.full((2, 3), -1.0)]
+    is_multimodal = torch.tensor([False, True, True, False])
+    speculator._run_model(
+        4,
+        attn_metadata=None,
+        slot_mappings=None,
+        num_tokens_across_dp=None,
+        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+        mm_inputs=(mm_embeds, is_multimodal),
+    )
+
+    if use_mm_embeds:
+        assert speculator.supports_mm_inputs is True
+        assert speculator.inputs_embeds is not None
+        assert warning_messages == []
+        assert captured["inputs_embeds"] is not None
+        assert torch.equal(captured["inputs_embeds"][[0, 3]], table[[1, 2]])
+        assert torch.equal(captured["inputs_embeds"][[1, 2]], mm_embeds[0])
+    else:
+        assert speculator.supports_mm_inputs is False
+        assert speculator.inputs_embeds is None
+        assert warning_messages == [
+            (
+                "Draft model Eagle3LlamaForCausalLM does not support external "
+                "multimodal embeddings. Embeddings from the target model will not "
+                "be passed to the drafter; using text-only draft inputs instead."
+            )
+        ]
+        assert captured["inputs_embeds"] is None
 
 
 def test_run_model_unpacks_tuple_return_for_mtp(monkeypatch):

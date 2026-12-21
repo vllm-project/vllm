@@ -64,9 +64,12 @@ _ROPE_HF_OVERRIDE_KEYS = frozenset(
         "partial_rotary_factor",
     }
 )
-# Dict ``hf_overrides`` keys forwarded to the draft config: rope parameters
-# plus draft-consumed auxiliary hidden state source selection.
-_DRAFT_HF_OVERRIDE_KEYS = _ROPE_HF_OVERRIDE_KEYS | frozenset({"aux_hidden_state"})
+# Dict ``hf_overrides`` keys forwarded to the draft config: rope parameters,
+# draft-consumed auxiliary hidden state source selection, and multimodal
+# embedding merging opt-in.
+_DRAFT_HF_OVERRIDE_KEYS = _ROPE_HF_OVERRIDE_KEYS | frozenset(
+    {"aux_hidden_state", "use_multimodal_embeddings"}
+)
 # Nested HF configs that commonly wrap those rope fields (VL / hybrid).
 _NESTED_HF_CONFIG_KEYS = frozenset(
     {

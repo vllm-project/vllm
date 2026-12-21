@@ -83,6 +83,33 @@ def test_aux_hidden_state_dict_override_is_forwarded_to_draft(
 
 
 @pytest.mark.cpu_test
+def test_use_multimodal_embeddings_dict_override_is_forwarded_to_draft():
+    """Draft-consumed `use_multimodal_embeddings` override reaches the draft config."""
+    from transformers import LlamaConfig
+
+    from vllm.transformers_utils.configs.eagle import EAGLEConfig
+
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"use_multimodal_embeddings": True, "num_hidden_layers": 1}
+    )
+    hf_config = composed(
+        LlamaConfig(
+            architectures=["LlamaForCausalLMEagle3"],
+            hidden_size=32,
+            intermediate_size=64,
+            num_attention_heads=4,
+            num_hidden_layers=2,
+            vocab_size=128,
+        )
+    )
+    assert getattr(hf_config, "use_multimodal_embeddings", None) is True
+    assert hf_config.num_hidden_layers == 2
+
+    wrapped = EAGLEConfig(hf_config, method="eagle3", model_type="eagle")
+    assert getattr(wrapped, "use_multimodal_embeddings", None) is True
+
+
+@pytest.mark.cpu_test
 def test_none_overrides_fall_back_to_arch_mapping():
     composed = SpeculativeConfig.compose_draft_hf_overrides(None)
     hf_config = composed(_make_hf_config(model_type="deepseek_v3"))
