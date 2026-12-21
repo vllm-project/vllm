@@ -560,8 +560,10 @@ def _try_uva_sm_copy_to_np(
     if dev_idx in _UVA_D2H_UNSUPPORTED_DEVICES:
         return None
 
-    pool = _get_uva_d2h_pool(dev_idx, nbytes)
     if dev_idx == cur_dev:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        pool = _get_uva_d2h_pool(dev_idx, nbytes)
         try:
             slot = pool.acquire()
         except (RuntimeError, ValueError, NotImplementedError):
@@ -573,6 +575,9 @@ def _try_uva_sm_copy_to_np(
         slot.ready_event.record()
     else:
         with torch.accelerator.device_index(dev_idx):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            pool = _get_uva_d2h_pool(dev_idx, nbytes)
             try:
                 slot = pool.acquire()
             except (RuntimeError, ValueError, NotImplementedError):
@@ -598,10 +603,7 @@ def async_copy_to_np(x: torch.Tensor) -> np.ndarray:
             nbytes = x.nbytes
             if nbytes == 0:
                 return np.empty(x.shape, dtype=np_dtype)
-            if (
-                nbytes <= _UVA_D2H_MAX_BYTES
-                and not torch.cuda.is_current_stream_capturing()
-            ):
+            if nbytes <= _UVA_D2H_MAX_BYTES:
                 arr = _try_uva_sm_copy_to_np(x, nbytes, np_dtype)
                 if arr is not None:
                     return arr

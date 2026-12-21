@@ -576,3 +576,48 @@ def test_dma_copy_backend_releases_queued_store_handles_on_set_device_error(
     finally:
         release_set_device.set()
         backend.shutdown()
+
+
+def test_async_copy_to_np_uva_checks_capture_on_tensor_device(monkeypatch):
+    """Stream capture must be checked with `x.device` current so a tensor on a
+    capturing device never writes into a reusable UVA pool slot when another
+    device is currently selected."""
+    tensor = torch.tensor([1, 2, 3, 4], dtype=torch.int64, device="cuda")
+    tensor_dev = tensor.device.index
+    assert tensor_dev is not None
+    other_dev = tensor_dev + 1
+
+    active_dev = other_dev
+    checked_devices: list[int] = []
+
+    @contextlib.contextmanager
+    def fake_device_index(dev_idx: int):
+        nonlocal active_dev
+        prev = active_dev
+        active_dev = dev_idx
+        try:
+            yield
+        finally:
+            active_dev = prev
+
+    def fake_is_capturing() -> bool:
+        checked_devices.append(active_dev)
+        return active_dev == tensor_dev
+
+    def fail_if_pool_used(*args, **kwargs):
+        raise AssertionError(
+            "UVA pool must not be used when tensor device is capturing"
+        )
+
+    with monkeypatch.context() as mp, _active_d2h():
+        mp.setattr(torch.accelerator, "current_device_index", lambda: active_dev)
+        mp.setattr(torch.accelerator, "device_index", fake_device_index)
+        mp.setattr(torch.cuda, "is_current_stream_capturing", fake_is_capturing)
+        mp.setattr(async_utils, "_get_uva_d2h_pool", fail_if_pool_used)
+        got = async_copy_to_np(tensor)
+    torch.accelerator.synchronize()
+
+    assert checked_devices == [tensor_dev]
+    assert active_dev == other_dev
+    assert got.tolist() == [1, 2, 3, 4]
+    assert getattr(got.base, "_slot", None) is None
