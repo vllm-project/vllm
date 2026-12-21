@@ -22,8 +22,10 @@ import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
+    make_gdn_offloading_spec,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
+    run_gdn_cross_tp_promotion,
 )
 from vllm.v1.kv_offload.base import (
     Locality,
@@ -1701,3 +1703,94 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
             shared_objects[tiers[0]._file_mapper.get_file_name(k)]
             == row.numpy().tobytes()
         )
+
+
+@pytest.mark.parametrize("writer_tp,reader_tp", [(2, 4), (4, 2)])
+def test_gdn_canonical_obj_cross_tp_promotion(manager_lock, writer_tp, reader_tp):
+    """GDN canonical pages stored in object storage at one TP are promoted at
+    another TP with the writer TP attached to the promoted chunk."""
+    chunk_bytes = make_gdn_offloading_spec(writer_tp).kv_bytes_per_chunk
+    shared_objects: dict[str, bytes] = {}
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 251) + 11).to(torch.uint8)
+    tiers: list[ObjectStoreSecondaryTierManager] = []
+
+    def make_obj_tier(spec, view, lock):
+        tier, _ = _make_tier(
+            offloading_spec=spec,
+            primary_kv_view=view,
+            lock=lock,
+            shared_objects=shared_objects,
+        )
+        tiers.append(tier)
+        return tier
+
+    run_gdn_cross_tp_promotion(
+        make_tier_fn=make_obj_tier,
+        alloc_tensor_fn=lambda n, size: torch.zeros((n, size), dtype=torch.uint8),
+        writer_tp=writer_tp,
+        reader_tp=reader_tp,
+        manager_lock=manager_lock,
+        target_keys=[key(80), key(81)],
+        expected=expected,
+    )
+    assert tiers[0]._file_mapper.base_path == tiers[1]._file_mapper.base_path
+
+
+def test_gdn_canonical_obj_reports_writer_tp():
+    """The object store tier reports the writer TP of a promoted rank-major
+    page, and a TP4 engine's own store takes precedence over the TP2 page."""
+    writer_spec = make_gdn_offloading_spec(2)
+    reader_spec = make_gdn_offloading_spec(4)
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
+    payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    payload = ((payload % 247) + 5).to(torch.uint8)
+    keys = [key(90), key(91)]
+    shared_objects: dict[str, bytes] = {}
+
+    writer_tensor = torch.zeros((2, chunk_bytes), dtype=torch.uint8)
+    writer_tensor[:] = payload
+    writer, _ = _make_tier(
+        offloading_spec=writer_spec,
+        primary_kv_view=memoryview(writer_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    try:
+        writer.submit_store(make_job(1, keys, [0, 1]))
+        (result,) = drain(writer)
+        assert result.success
+        tp2_objects = [writer._file_mapper.get_file_name(k) for k in keys]
+        assert all("_tp2/" in name for name in tp2_objects)
+    finally:
+        writer.shutdown()
+
+    reader_tensor = torch.zeros((2, chunk_bytes), dtype=torch.uint8)
+    reader, _ = _make_tier(
+        offloading_spec=reader_spec,
+        primary_kv_view=memoryview(reader_tensor.numpy()),
+        shared_objects=shared_objects,
+    )
+    try:
+        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+        reader.submit_load(make_job(2, keys, [1, 0]))
+        (result,) = drain(reader)
+        assert result.success
+        assert result.source_tps == {k: 2 for k in keys}
+        assert torch.equal(reader_tensor[[1, 0]], payload)
+
+        # The TP4 engine stores the same block in its own layout; the next load
+        # reads that page and no longer reports a foreign writer TP.
+        reader.submit_store(make_job(3, keys, [0, 1]))
+        (store_result,) = drain(reader)
+        assert store_result.success
+        tp4_objects = [reader._file_mapper.get_file_name(k) for k in keys]
+        assert all("_tp4/" in name for name in tp4_objects)
+        assert set(tp4_objects).isdisjoint(tp2_objects)
+
+        reader.submit_load(make_job(4, keys, [0, 1]))
+        (result,) = drain(reader)
+        assert result.success
+        assert result.source_tps is None
+    finally:
+        reader.shutdown()
