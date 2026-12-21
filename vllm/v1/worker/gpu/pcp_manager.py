@@ -21,6 +21,7 @@ from vllm.v1.worker.gpu.input_batch import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
@@ -28,14 +29,20 @@ logger = init_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class PCPBatchMetadata:
-    """Per-step metadata of a PCP rank-local batch."""
+    """Per-step metadata of a PCP-partitioned batch.
+
+    Presence on `InputBatch.pcp` marks the batch as PCP-partitioned (see
+    `CommonAttentionMetadata.pcp_partitioned`). Global-batch fields are
+    populated by `partition_batch` and left `None` on unsharded capture/dummy
+    batches.
+    """
 
     # Unpadded token count before PCP partitioning. Under adaptive verification,
     # this can be smaller than the sum of global_query_lens_np.
-    global_num_tokens: int
+    global_num_tokens: int | None = None
     # [num_reqs], aligned with local request segments; requests may repeat.
-    global_query_lens_np: np.ndarray
-    global_seq_lens_cpu_upper_bound_np: np.ndarray
+    global_query_lens_np: np.ndarray | None = None
+    global_seq_lens_cpu_upper_bound_np: np.ndarray | None = None
     # [num_reqs_after_padding], set only under PCP+DCP.
     dcp_local_seq_lens_cpu_upper_bound: torch.Tensor | None = None
 
@@ -81,6 +88,7 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self.moe_gathers_tokens = moe_gathers_tokens
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -627,21 +635,6 @@ class PCPManager:
                 gathered.ravel(), out=self._moe_is_padding[: gathered.size]
             )
 
-        total_num_logits = num_local_reqs if num_local_tokens > 0 else 0
-        if total_num_logits > 0:
-            cu_num_logits_np = np.arange(num_local_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.arange(
-                num_local_reqs + 1, device=self.device, dtype=torch.int32
-            )
-        else:
-            cu_num_logits_np = np.zeros(num_local_reqs + 1, dtype=np.int32)
-            cu_num_logits = torch.zeros(
-                num_local_reqs + 1, device=self.device, dtype=torch.int32
-            )
-        # Local logits are never sampled. The complete hidden-state tensor is
-        # restored first and sampled with the untouched global InputBatch.
-        logits_indices = local_query_start_loc[1:] - 1
-
         local_prefill_len_np = global_batch.prefill_len_np[
             local_to_global_batch_req_idx_np
         ]
@@ -678,6 +671,7 @@ class PCPManager:
                 real_dcp_local_seq_lens_cpu_upper_bound
             )
 
+        # Sampling uses the global batch after the hidden states are restored.
         self._local_batch = replace(
             input_batch,
             req_ids=local_req_ids,
@@ -685,13 +679,9 @@ class PCPManager:
             num_reqs_after_padding=num_reqs_after_padding,
             idx_mapping=local_to_global_req_idx,
             idx_mapping_np=local_to_global_req_idx_np,
-            expanded_idx_mapping=local_to_global_req_idx,
-            expanded_local_pos=input_batch.expanded_local_pos.new_zeros(num_local_reqs),
             num_scheduled_tokens=local_num_scheduled_tokens,
             num_tokens=num_local_tokens,
             num_tokens_after_padding=num_local_tokens_padded,
-            num_draft_tokens=0,
-            num_draft_tokens_per_req=None,
             query_start_loc=local_query_start_loc,
             query_start_loc_np=local_query_start_loc_np[: num_reqs_after_padding + 1],
             seq_lens=seq_lens,
@@ -718,22 +708,48 @@ class PCPManager:
             input_ids=input_buffers.input_ids[:num_local_tokens_padded],
             positions=input_buffers.positions[:num_local_tokens_padded],
             is_padding=is_padding,
-            logits_indices=logits_indices,
-            cu_num_logits=cu_num_logits,
-            cu_num_logits_np=cu_num_logits_np,
             prompt_lens=None,
         )
         return self._local_batch
 
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        """Profile a rank-local prefill only when MoE keeps tokens local."""
+        return is_profile and not self.moe_gathers_tokens
+
     def prepare_inputs_for_capture_or_profile(
-        self, input_batch: InputBatch
-    ) -> InputBatch:
-        """Stage a capture or dummy batch in persistent PCP input buffers."""
+        self,
+        input_batch: InputBatch,
+        batch_desc: "BatchExecutionDescriptor | None" = None,
+        dp_sync_state: "DPSyncState | None" = None,
+    ) -> tuple[InputBatch, "DPSyncState | None"]:
+        """Shard fresh profile prefills and stage all other dummy batches in full.
+
+        Unsharded batches are still marked partitioned: their slot mappings
+        come from `get_dummy_slot_mappings`, which covers every PCP rank's rows.
+        """
+        if input_batch.has_prefill:
+            assert batch_desc is not None
+            input_batch = self.partition_batch(input_batch, batch_desc)
+            if dp_sync_state is not None:
+                # Each DP rank runs the same padded PCP shard size. The forward
+                # context and drafter must see that size and prefill semantics.
+                dp_sync_state = replace(
+                    dp_sync_state,
+                    num_tokens_across_dp=torch.full_like(
+                        dp_sync_state.num_tokens_across_dp,
+                        input_batch.num_tokens_after_padding,
+                    ),
+                    uniform_token_count=None,
+                    max_query_len=None,
+                )
+            return input_batch, dp_sync_state
+
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
         input_batch = replace(
             input_batch,
+            pcp=PCPBatchMetadata(),
             input_ids=input_buffers.input_ids[:num_tokens].copy_(input_batch.input_ids),
             positions=input_buffers.positions[:num_tokens].copy_(input_batch.positions),
             is_padding=self.moe_is_padding(
@@ -744,7 +760,7 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
-        return input_batch
+        return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
         """Expand a capture/dummy padding mask, identical on every PCP rank, to
