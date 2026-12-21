@@ -188,7 +188,6 @@ def _multi_group_report(r1, shared_block_ids):
     )
 
 
-
 def deliver(scheduler, out, reqs, reports=(), finished_recving=None):
     output = create_model_runner_output(reqs=list(reqs), use_eos=False)
     output.kv_connector_output = KVConnectorOutput(
@@ -342,9 +341,9 @@ def test_shared_consumers_same_step_outputs_suppressed():
                 for o in ec.outputs
                 if o.request_id == c.request_id
             ]
-            assert not c_outputs or all(
-                not o.new_token_ids for o in c_outputs
-            ), f"{c.request_id} emitted over failed KV"
+            assert not c_outputs or all(not o.new_token_ids for o in c_outputs), (
+                f"{c.request_id} emitted over failed KV"
+            )
             assert c.num_output_tokens == 0, (
                 f"{c.request_id} appended a token over failed KV"
             )
@@ -499,10 +498,7 @@ def test_multi_group_shared_block_report_rejects_step(policy):
     scheduler, r1, r2, out, shared = make_multi_group_shared_pair(policy)
     _, results = deliver(scheduler, out, [r1, r2])
     emitted = {
-        o.request_id
-        for ec in results.values()
-        for o in ec.outputs
-        if o.new_token_ids
+        o.request_id for ec in results.values() for o in ec.outputs if o.new_token_ids
     }
     assert emitted == {r1.request_id, r2.request_id}
     assert r1.num_output_tokens == 2
@@ -606,30 +602,19 @@ def test_multi_group_report_rejects_step_with_queued_async_output(policy):
     out3 = scheduler.schedule()
     _, results2 = deliver(scheduler, out2, [r1, r2])
     emitted2 = {
-        o.request_id
-        for ec in results2.values()
-        for o in ec.outputs
-        if o.new_token_ids
+        o.request_id for ec in results2.values() for o in ec.outputs if o.new_token_ids
     }
     assert emitted2 == {r1.request_id, r2.request_id}
     assert r1.num_output_tokens == 2
     assert r2.num_output_tokens == 1
     _, results3 = deliver(scheduler, out3, [r1, r2])
     emitted3 = {
-        o.request_id
-        for ec in results3.values()
-        for o in ec.outputs
-        if o.new_token_ids
+        o.request_id for ec in results3.values() for o in ec.outputs if o.new_token_ids
     }
     assert emitted3 == {r1.request_id, r2.request_id}
     assert r1.num_output_tokens == 3
     assert r2.num_output_tokens == 2
     assert not r1.drop_stale_output and not r2.drop_stale_output
-
-
-
-
-
 
 
 def test_multi_group_legacy_flat_channel_guard_unchanged():

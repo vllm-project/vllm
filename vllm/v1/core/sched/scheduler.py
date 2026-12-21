@@ -4480,9 +4480,7 @@ class Scheduler(SchedulerInterface):
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         ] + list(self.running)
         for req in candidates:
-            req_block_ids_groups = self.kv_cache_manager.get_block_ids(
-                req.request_id
-            )
+            req_block_ids_groups = self.kv_cache_manager.get_block_ids(req.request_id)
             # Hybrid layouts cannot be walked per-group here; their hash
             # entries were already cleared by the caller's eviction.
             if len(req_block_ids_groups) != 1:
@@ -4504,9 +4502,7 @@ class Scheduler(SchedulerInterface):
         # Drain the consumers' queued stale outputs (upstream #65159's
         # preemption machinery) so their in-flight results publish nothing.
         timestamp = time.monotonic()
-        preempt_reqs = [
-            req for req in self.running if req.request_id in set(affected)
-        ]
+        preempt_reqs = [req for req in self.running if req.request_id in set(affected)]
         self.running = [
             req for req in self.running if req.request_id not in set(affected)
         ]
