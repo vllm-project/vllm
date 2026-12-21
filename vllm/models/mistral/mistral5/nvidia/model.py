@@ -881,6 +881,9 @@ class Mistral5ForCausalLM(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
         for idx, spec in enumerate(self.model.layer_specs):
@@ -1005,6 +1008,9 @@ class Mistral5ForConditionalGeneration(
             num_physical_experts, num_local_physical_experts
         )
         self._sync_moe_metadata_from_language_model()
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(self._trainer_vision_mapper.apply(weights))
