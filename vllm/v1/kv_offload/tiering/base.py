@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -80,6 +80,7 @@ class TieringOffloadingMetrics:
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
+    TIER_READY = "vllm:kv_offload_tiering_tier_ready"
 
 
 class TransferJob(ABC):
@@ -87,10 +88,19 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+    def __init__(
+        self,
+        job_id: JobId,
+        req_context: ReqContext,
+        is_promotion: bool,
+        positions: Mapping[OffloadKey, int],
+    ):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
+        # End-token positions may include extra keys or omit some job keys.
+        # Look up each of the job's keys with positions.get(key).
+        self.positions = positions
         self.submit_time = time.monotonic()
 
     @abstractmethod
@@ -200,8 +210,9 @@ class ParentManager(ABC):
 
     Steps 2-3 may be interleaved. Step 4 must be called even if no
     chunks were found, to avoid leaking async lookup state (e.g. in
-    the fs tier's AsyncLookupManager). A caller that wants a secondary
-    copy promoted claims it through `claim_hits()`.
+    the fs tier's AsyncLookupManager). `lookup()` never promotes, so a
+    caller that wants a secondary copy promoted claims it through
+    `claim_hits()`.
     """
 
     @abstractmethod
@@ -223,9 +234,9 @@ class ParentManager(ABC):
         `HIT` keys are pinned and included in the job. `HIT_PENDING` keys are
         reported pending. With `promote`, a key held only by a secondary tier
         is queued for promotion and reported pending (its primary slot is
-        claimed when the promotion materializes), or rejected once the
-        request's promotion budget is spent; without `promote`, such a key is
-        missing. A `RETRY` key is reported pending for a later claim.
+        claimed when the promotion materializes), or rejected when the primary
+        tier has no room for it; without `promote`, such a key is missing. A
+        `RETRY` key is reported pending for a later claim.
 
         A caller does not claim again a key its earlier claim still pins.
 
@@ -242,6 +253,13 @@ class ParentManager(ABC):
         ...
 
     @abstractmethod
+    def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
+        """Whether `key` is on its way into the primary tier: a promotion of
+        it is queued or running, or a write into the primary is in flight. A
+        `HIT_PENDING` key that is not landing needs another claim."""
+        ...
+
+    @abstractmethod
     def on_request_finished(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
@@ -250,6 +268,15 @@ class ParentManager(ABC):
 
         Call it while the keys are pinned: when the demand arrives, or from
         report_demand().
+        """
+
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Enqueue a refresh request for this request.
+
+        Called under the manager's lock. Enqueue-only: it runs no connector
+        code on the caller's thread; the manager decides when to ask the
+        connector to refresh the lookup.
         """
 
 
@@ -359,6 +386,9 @@ class SecondaryTierManager(ABC):
             key: Offload key to look up.
             req_context: per-request context (e.g. kv_transfer_params).
 
+        May run on the tier-poll thread under the manager's lock; it must not
+        block.
+
         Returns:
             HIT if the chunk is present and ready,
             HIT_PENDING if it is present but not yet readable,
@@ -417,6 +447,10 @@ class SecondaryTierManager(ABC):
         primary-tier slots identified by `chunk_ids`.
 
         Report completion via `get_finished_jobs()`.
+
+        If this method raises, it must not retain the job or write into the
+        materialized primary slots: the framework fails the primary write and
+        releases those slots.
 
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
@@ -545,11 +579,19 @@ class SecondaryTierManager(ABC):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        """Return Prometheus metric definitions emitted by this tier."""
+        """Return Prometheus metric definitions emitted by this tier.
+
+        TieringOffloadingSpec adds TIER_LABEL as the first label name of each
+        metric, so a tier must not declare it.
+        """
         return {}
 
     def get_stats(self) -> "OffloadingConnectorStats | None":
-        """Return and reset metric observations collected by this tier."""
+        """Return and reset metric observations collected by this tier.
+
+        TieringOffloadingManager adds the TIER_LABEL value as the first label
+        value of each observation.
+        """
         return None
 
     @classmethod
