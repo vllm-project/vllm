@@ -143,12 +143,14 @@ from vllm.preload.utils import (
     exported_weight_bytes,
     format_daemon_role,
     is_draft_model_cacheable,
+    warmup_runner,
 )
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.seed import WEIGHT_COPY_LEASE_TIMEOUT_S
 from vllm.preload.weight_seed.utils import build_manifest
+from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -224,15 +226,17 @@ class WeightCacheDaemon:
         self.state: WeightCacheState | None = None
         # Engine watch connections, held open for the daemon's lifetime.
         self._watchers: list[socket.socket] = []
+        self._warmup_cache_stores = warmup_cache_stores
+        self._compile_cache = CompileArtifactWarmupCache(
+            warmup_cache_stores,
+            vllm_config=self.vllm_config,
+            global_rank=global_rank,
+            device_index=self.device_index,
+            is_draft=is_draft,
+        )
         self.warmup_caches: list[WarmupCache] = [
             FlashInferWarmupCache(warmup_cache_stores, vllm_config=self.vllm_config),
-            CompileArtifactWarmupCache(
-                warmup_cache_stores,
-                vllm_config=self.vllm_config,
-                global_rank=global_rank,
-                device_index=self.device_index,
-                is_draft=is_draft,
-            ),
+            self._compile_cache,
         ]
         # Fingerprint before loading: process_weights_after_loading may
         # mutate hf_config.quantization_config.
@@ -245,15 +249,48 @@ class WeightCacheDaemon:
             device_index=self.device_index,
             is_draft=is_draft,
             ipc_backend=self.backend,
-            extra_seedables=self.warmup_caches,
+            warmup_caches=self.warmup_caches,
         )
         self.cache_key = self.model_share.cache_key
         self.d2d = self.model_share.transport
 
     def warmup(self) -> None:
-        """Run each warmup cache's pass (adopting remote caches via D2D)."""
-        for cache in self.warmup_caches:
-            cache.warmup(self, self.d2d)
+        """Pull warmup caches, run daemon kernel warmups, and push caches."""
+        assert self.model is not None
+        self.model_share.pull_warmup_caches(self.model)
+        vllm_config = self.vllm_config
+        not_draft = not is_draft_model_cacheable(vllm_config.speculative_config)
+        run_flashinfer = (
+            not_draft
+            and vllm_config.kernel_config.enable_flashinfer_autotune
+            and has_flashinfer()
+            and current_platform.has_device_capability(90)
+        )
+        run_aiter = (
+            not_draft
+            and bool(self._warmup_cache_stores)
+            and "triton-cache" in self._compile_cache.roots
+            and vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
+        )
+        if run_flashinfer or run_aiter:
+            from vllm.model_executor.warmup.kernel_warmup import (
+                flashinfer_autotune,
+                rocm_aiter_gemm_warmup,
+            )
+
+            with warmup_runner(self) as runner:
+                if run_flashinfer:
+                    # The runner requires skip_attn when no KV cache exists.
+                    flashinfer_autotune(runner, skip_attn=True)
+                    logger.info(
+                        "Weight cache %s daemon rank %d tuned FlashInfer; the tuned "
+                        "configs are in the on-disk autotune cache",
+                        self.role,
+                        self.global_rank,
+                    )
+                if run_aiter:
+                    rocm_aiter_gemm_warmup(runner, skip_attn=True)
+        self.model_share.push_warmup_caches(self.model)
 
     def load_model(self) -> None:
         torch.accelerator.set_device_index(self.device_index)
@@ -272,8 +309,7 @@ class WeightCacheDaemon:
             with set_current_vllm_config(self.vllm_config):
                 ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             return
-        for cache in self.warmup_caches:
-            cache.adopt(self.d2d)
+        self.model_share.pull_warmup_caches()
         with set_current_vllm_config(self.vllm_config):
             ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             with single_pp_stage() if self.is_draft else contextlib.nullcontext():

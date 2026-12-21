@@ -23,7 +23,7 @@ from vllm.preload.artifact_store import (
     DiskArtifactStore,
     artifact_key,
 )
-from vllm.preload.utils import is_draft_model_cacheable, warmup_runner
+from vllm.preload.utils import is_draft_model_cacheable
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.utils.flashinfer import has_flashinfer
 
@@ -31,7 +31,6 @@ if TYPE_CHECKING:
     import torch
 
     from vllm.config import VllmConfig
-    from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.transport import SeedTransport
 
 logger = init_logger(__name__)
@@ -104,23 +103,6 @@ class FlashInferWarmupCache(WarmupCache):
         if model is None or not self._store_names or not self._supports_v1_cache():
             return
         self._publish_autotune_table(model)
-
-    def warmup(self, daemon: "WeightCacheDaemon", transport: "SeedTransport") -> None:
-        if not self._is_enabled():
-            return
-        from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
-
-        with warmup_runner(daemon) as runner:
-            self.adopt(transport, model=runner.get_model())
-            # The runner requires skip_attn when no KV cache exists
-            flashinfer_autotune(runner, skip_attn=True)
-            logger.info(
-                "Weight cache %s daemon rank %d tuned FlashInfer; the tuned "
-                "configs are in the on-disk autotune cache",
-                daemon.role,
-                daemon.global_rank,
-            )
-            self.publish(model=runner.get_model())
 
     def request_params(self, model: "torch.nn.Module") -> dict[str, Any]:
         assert self._vllm_config is not None

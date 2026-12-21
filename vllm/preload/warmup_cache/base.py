@@ -9,7 +9,6 @@ from vllm.preload.transport import Seedable
 if TYPE_CHECKING:
     import torch
 
-    from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.transport import SeedTransport
 
 
@@ -26,6 +25,3 @@ class WarmupCache(Seedable):
 
     def publish(self, *, model: "torch.nn.Module | None" = None) -> None:
         """Publish warmed-up artifacts to shared stores."""
-
-    def warmup(self, daemon: "WeightCacheDaemon", transport: "SeedTransport") -> None:
-        """Daemon-only: adopt, run local kernel warmup, and publish."""

@@ -17,7 +17,6 @@ from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.preload.artifact_store import STORE_BACKENDS, ArtifactStore, artifact_key
-from vllm.preload.utils import is_draft_model_cacheable, warmup_runner
 from vllm.preload.warmup_cache.base import WarmupCache
 from vllm.preload.warmup_cache.common import (
     BUNDLE_LIMIT,
@@ -27,7 +26,6 @@ from vllm.preload.warmup_cache.common import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.transport import SeedTransport
 
 logger = init_logger(__name__)
@@ -106,7 +104,12 @@ class CompileArtifactWarmupCache(WarmupCache):
         *,
         model: torch.nn.Module | None = None,
     ) -> None:
-        if not self.roots or not self.store_sources or self._vllm_config is None:
+        if (
+            self._key is not None
+            or not self.roots
+            or not self.store_sources
+            or self._vllm_config is None
+        ):
             return
         # Named before loading/warmup: loading and warmup mutate the config.
         self._key = self.bundle_key()
@@ -199,32 +202,6 @@ class CompileArtifactWarmupCache(WarmupCache):
             self._key = self.bundle_key()
         if self._key is not None and self._payload is None:
             self.prepare(self._key)
-
-    def warmup(self, daemon: "WeightCacheDaemon", transport: "SeedTransport") -> None:
-        if self._key is None:
-            return
-        # Every rank runs the warmup, adopted or not: its forwards are
-        # collective. Over an adopted bundle they hit the cache.
-        self._compile(daemon)
-        self.publish()
-
-    def _compile(self, daemon: "WeightCacheDaemon") -> None:
-        """Run the kernel warmups that compile into the cache roots.
-
-        FlashInfer's outputs come from the preceding FlashInfer warmup.
-        """
-        vllm_config = daemon.vllm_config
-        if (
-            "triton-cache" not in self.roots
-            or not vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
-            or is_draft_model_cacheable(vllm_config.speculative_config)
-        ):
-            return
-        from vllm.model_executor.warmup.kernel_warmup import rocm_aiter_gemm_warmup
-
-        with warmup_runner(daemon) as runner:
-            # The runner requires skip_attn when no KV cache exists
-            rocm_aiter_gemm_warmup(runner, skip_attn=True)
 
     def prepare(self, key: str) -> None:
         """Bundle the cache roots and publish them under `key`."""

@@ -18,7 +18,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
 from vllm.preload.protocol import WeightCacheState, check_weight_cache_loader_support
-from vllm.preload.transport import Seedable, SeedConfig, SeedTransport
+from vllm.preload.transport import SeedConfig, SeedTransport
 from vllm.preload.utils import (
     build_weight_cache_key,
     collect_tensors,
@@ -65,7 +65,6 @@ class ModelShareEngine:
         device_index: int | None = None,
         is_draft: bool = False,
         ipc_backend: IPCBackendBase | None = None,
-        extra_seedables: Iterable[Seedable] = (),
         warmup_caches: Iterable[WarmupCache] = (),
     ) -> None:
         self.vllm_config = vllm_config
@@ -83,9 +82,7 @@ class ModelShareEngine:
             device_index=device_index,
             ipc_backend=ipc_backend,
         )
-        self.transport = SeedTransport(
-            [*extra_seedables, *self._warmup_caches, self.seed], seed_config
-        )
+        self.transport = SeedTransport([*self._warmup_caches, self.seed], seed_config)
         self.seed.transport = self.transport
 
     @classmethod
@@ -143,7 +140,7 @@ class ModelShareEngine:
             warmup_caches=warmup_caches,
         )
 
-    def pull_warmup_caches(self, model: torch.nn.Module) -> None:
+    def pull_warmup_caches(self, model: torch.nn.Module | None = None) -> None:
         """Pull warmup caches from shared stores or the configured peer."""
         for cache in self._warmup_caches:
             cache.adopt(self.transport, model=model)
