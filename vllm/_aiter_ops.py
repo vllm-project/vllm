@@ -299,6 +299,26 @@ def _triton_gemm_config_is_tuned(
     return get_gemm_config(config_name, m, N, K, **batch)[1]
 
 
+# Batch sizes probed when asking whether a blockscale GEMM shape is tuned.
+_BLOCKSCALE_SAMPLE_M = (
+    32768,
+    8192,
+    4096,
+    2048,
+    1024,
+    512,
+    256,
+    128,
+    64,
+    32,
+    16,
+    8,
+    4,
+    2,
+    1,
+)
+
+
 def _ck_gemm_shape_is_tuned(
     N: int, K: int, q_dtype_w: torch.dtype, csv_attr: str
 ) -> bool:
@@ -5604,6 +5624,36 @@ class rocm_aiter_ops:
     @functools.cache
     def is_per_token_w8a8_gemm_tuned(N: int, K: int, q_dtype_w: torch.dtype) -> bool:
         return _ck_gemm_shape_is_tuned(N, K, q_dtype_w, "AITER_CONFIG_GEMM_A8W8_FILE")
+
+    @staticmethod
+    @functools.cache
+    def blockscale_tuned_m_count(n: int, k: int, preshuffled: bool) -> int:
+        """Count tuned batch sizes using AITER's own padding and table lookup."""
+        from aiter.jit.core import AITER_CONFIGS
+        from aiter.ops.gemm_op_a8w8 import get_CKGEMM_config
+
+        config_file = (
+            AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE_FILE
+            if preshuffled
+            else AITER_CONFIGS.AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_FILE
+        )
+        try:
+            return sum(
+                get_CKGEMM_config(m, n, k, config_file) is not None
+                for m in _BLOCKSCALE_SAMPLE_M
+            )
+        except OSError:
+            logger.warning_once(
+                "Could not read AITER blockscale GEMM configs from %s.", config_file
+            )
+            return 0
+
+    @staticmethod
+    def prefers_plain_blockscale(n: int, k: int) -> bool:
+        """Keep the checkpoint layout on ties, including two untuned shapes."""
+        plain = rocm_aiter_ops.blockscale_tuned_m_count(n, k, preshuffled=False)
+        shuffled = rocm_aiter_ops.blockscale_tuned_m_count(n, k, preshuffled=True)
+        return plain >= shuffled
 
     @staticmethod
     def shuffle_weight(
