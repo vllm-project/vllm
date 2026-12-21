@@ -2573,6 +2573,53 @@ def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
     req = SimpleNamespace(num_prompt_tokens=64)
     assert sched._local_hit_skip_blocks(req, blocks, [[10, 11, 12, 13], [30]]) == [3, 0]
 
+
+@pytest.mark.parametrize(
+    "reach,window",
+    [
+        # Window starts at (127 - 40) // 16 = 5. From block 0, the skip
+        # would be 0: P writes a block D holds.
+        (40, [0, 0, 0, 0, 0, 25, 26, 27]),
+        # Window starts at (127 - 72) // 16 = 3. From block 0, the skip
+        # would be 4: P skips blocks 24-26, which D does not hold.
+        (72, [0, 0, 0, 23, 24, 25, 26, 27]),
+    ],
+)
+def test_mamba_write_window_skip_counts_from_the_window_start(reach, window):
+    """A Mamba hybrid notifies a sliding-window group from its window start
+    (_prompt_window_blocks), so D's skip counts from there, not from block 0,
+    where the leading null slots would count too."""
+    window_group = SimpleNamespace(
+        manager_cls=SlidingWindowManager,
+        manager_config=SimpleNamespace(params=None),
+        block_size=16,
+        dcp_sharded=False,
+        sliding_window_reach=reach,
+    )
+    sched = _FakeScheduler(
+        mode=MoRIIOMode.WRITE,
+        _has_mamba=True,
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+    )
+    sched.kv_cache_config.transfer_groups = (
+        _attn_group(),
+        window_group,
+        _mamba_group(),
+    )
+    # 128-token prompt, D computes 127. D's prefix cache holds the first
+    # window block only.
+    full = list(range(10, 18))
+    blocks = KVCacheBlocks(
+        (_hit_blocks(full, 6), _hit_blocks(window, 1), _hit_blocks([30], 1))
+    )
+    req = SimpleNamespace(num_prompt_tokens=128)
+    notified = list(sched._clamp_to_prompt_blocks(req, blocks.get_block_ids()))
+    assert notified == [full, [b for b in window if b], [30]]
+    assert sched._local_hit_skip_blocks(req, blocks, notified) == [6, 1, 0]
+
+
 @pytest.mark.parametrize(
     "attrs,transferred,expected",
     [

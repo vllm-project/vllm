@@ -1593,6 +1593,13 @@ class MoRIIOConnectorScheduler:
         if self._has_mamba:
             groups = config.transfer_groups
             held = list(config.select_transfer_block_ids(held))
+            # Sliding-window groups start at the window (_prompt_window_blocks).
+            starts = [
+                self._prompt_window_span(req, g)[0]
+                if issubclass(g.manager_cls, SlidingWindowManager)
+                else 0
+                for g in groups
+            ]
         else:
             if len(held) != len(self.blocks_per_sw) and len(held) == len(
                 config.kv_cache_groups
@@ -1685,9 +1692,9 @@ class MoRIIOConnectorScheduler:
                 changed = True
         return clamped if changed else block_ids
 
-    def _prompt_window_blocks(
-        self, request: "Request", group: KVCacheGroup, blocks: list[int]
-    ) -> list[int]:
+    def _prompt_window_span(
+        self, request: "Request", group: KVCacheGroup
+    ) -> tuple[int, int]:
         computed = request.num_prompt_tokens
         if not self.is_producer:
             computed = max(1, computed - 1)
@@ -1695,7 +1702,13 @@ class MoRIIOConnectorScheduler:
             group, self.vllm_config.parallel_config.decode_context_parallel_size
         )
         start = max(0, computed - group.sliding_window_reach) // block_size
-        return blocks[start : cdiv(computed, block_size)]
+        return start, cdiv(computed, block_size)
+
+    def _prompt_window_blocks(
+        self, request: "Request", group: KVCacheGroup, blocks: list[int]
+    ) -> list[int]:
+        start, end = self._prompt_window_span(request, group)
+        return blocks[start:end]
 
     def _write_prompt_tokens(self, req: "Request") -> int:
         """Prompt tokens a non-Mamba WRITE transfers: all of them, or all
