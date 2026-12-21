@@ -10418,3 +10418,44 @@ def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_local_gpu_prefix_hit_with_lookup_miss_still_stores_prefix(request_runner):
+    """A local GPU prefix hit without an own offload hit stores from chunk 0."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # Two prompt chunks are in the local GPU prefix cache only; the
+    # connector's own lookup starts after them and misses.
+    runner.manager.lookup.return_value = LookupResult.MISS
+    assert runner.connector_scheduler.get_num_new_matched_tokens(
+        req, 2 * tokens_per_chunk
+    ) == (0, False)
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
