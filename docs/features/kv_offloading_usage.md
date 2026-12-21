@@ -194,6 +194,8 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `default_retention_ttl_s` | no | `300` | both | Lease TTL in seconds of a `cpu.retain` hint without `ttl_s`. Must be > 0 and at most `3600`. See [CPU hint retention](#cpu-hint-retention). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
+| `touch_keepalive_s` | no | `0` | both | Keep-alive grace period in seconds for the `lru` policy: a CPU-tier chunk that is already resident when a request's hit is recorded is protected from eviction for this long, so an idle but recently-hit prefix survives concurrent requests re-ranking their own histories above it. `0` keeps plain LRU behavior; rejected for other policies. |
+| `touch_keepalive_max_fraction` | no | `0.25` | both | Upper bound on the fraction of the CPU tier that may be keep-alive-protected at any time (`lru` policy only). Oldest protections are released first when the bound is exceeded; eviction never stalls: if no unprotected victim is available, chunks are still evicted in plain order. |
 | `async_init` | no | `false` | both | Prepare the CPU tier in the background; with Tiering, register P2P and object storage memory after every worker is ready. See [Background initialization](#background-initialization). CUDA and XPU only. |
 | `async_init_pin_pace` | no | `2.0` | both | Pause after each background pin call, as a multiple of its duration. |
 | `secondary_tiers` | no | `[]` | multi-tier | List of secondary tier configs (see below). |

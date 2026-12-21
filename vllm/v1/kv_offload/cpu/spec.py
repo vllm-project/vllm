@@ -79,6 +79,8 @@ class CPUOffloadingSpec(OffloadingSpec):
         "eviction_policy",
         "max_tracker_size",
         "store_threshold",
+        "touch_keepalive_max_fraction",
+        "touch_keepalive_s",
     }
 
     @staticmethod
@@ -314,6 +316,18 @@ class CPUOffloadingSpec(OffloadingSpec):
                 f"max_tracker_size must be >= 1 when store_threshold >= 2, "
                 f"got {self.max_tracker_size}"
             )
+        # Touch keep-alive (LRU only): a CPU-tier chunk that is already
+        # resident when a request's hit is recorded is protected from
+        # eviction for this many seconds. 0 / unset disables the feature.
+        touch_keepalive_s_raw = self.extra_config.get("touch_keepalive_s", 0.0)
+        self.touch_keepalive_s: float | None = (
+            float(touch_keepalive_s_raw) if touch_keepalive_s_raw else None
+        )
+        # Upper bound on the fraction of the tier that may be pinned at
+        # once; oldest pins are released first when the cap is exceeded.
+        self.touch_keepalive_max_fraction: float = float(
+            self.extra_config.get("touch_keepalive_max_fraction", 0.25)
+        )
 
     @classmethod
     @override
@@ -331,6 +345,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             "max_tracker_size": self.max_tracker_size,
             "info": self.cpu_info,
             "default_retention_ttl_s": self.default_retention_ttl_s,
+            "touch_keepalive_s": self.touch_keepalive_s,
+            "touch_keepalive_max_fraction": self.touch_keepalive_max_fraction,
         }
 
     @override

@@ -42,6 +42,7 @@ from vllm.v1.kv_offload.cpu.hints import (
 )
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -99,6 +100,8 @@ class CPUOffloadingManager(OffloadingManager):
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
         default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
+        touch_keepalive_s: float | None = None,
+        touch_keepalive_max_fraction: float = 0.25,
     ):
         self.medium: Medium = Medium.CPU
         self._num_chunks: int = num_chunks
@@ -111,7 +114,19 @@ class CPUOffloadingManager(OffloadingManager):
         policy_cls = CachePolicyFactory.get_cache_policy_cls(
             cache_policy, cache_policy_module_path
         )
-        self._policy: CachePolicy = policy_cls(cache_capacity=num_chunks)
+        if touch_keepalive_s and cache_policy != "lru":
+            raise ValueError(
+                "touch_keepalive_s is only supported with the 'lru' "
+                f"eviction policy, got {cache_policy!r}"
+            )
+        if touch_keepalive_s:
+            self._policy: CachePolicy = LRUCachePolicy(
+                cache_capacity=num_chunks,
+                touch_keepalive_s=touch_keepalive_s,
+                touch_keepalive_max_fraction=touch_keepalive_max_fraction,
+            )
+        else:
+            self._policy = policy_cls(cache_capacity=num_chunks)
         # Track the number of chunks in the cache that are evictable. i.e. ref_cnt 0.
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
@@ -142,6 +157,14 @@ class CPUOffloadingManager(OffloadingManager):
         self.counts: OrderedDict[OffloadKey, int] | None = (
             OrderedDict() if store_threshold >= 2 else None
         )
+
+    @property
+    def num_pinned_blocks(self) -> int:
+        """Number of chunks currently protected by a touch keep-alive pin.
+
+        Only meaningful for the LRU policy; other policies report 0.
+        """
+        return getattr(self._policy, "num_pinned", 0)
 
     # --- chunk pool ---
 
@@ -453,6 +476,16 @@ class CPUOffloadingManager(OffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
         self._drop_refs(keys)
+
+    def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
+        """Observe a hit on already-resident keys.
+
+        With touch keep-alive enabled (LRU only), resident keys are pinned
+        against eviction for touch_keepalive_s seconds; the policy's rank
+        refresh is applied regardless, exactly as without the feature.
+        """
+        del req_context
+        self._policy.touch(keys)
 
     def _drop_refs(self, keys: Iterable[OffloadKey]) -> None:
         """Drop one reference per chunk; a chunk left with none is evictable,

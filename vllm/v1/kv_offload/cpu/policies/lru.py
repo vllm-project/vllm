@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 
 from typing_extensions import override
@@ -14,6 +16,10 @@ from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 _Rank = tuple[int, int]
 _IndexEntry = tuple[_Rank, OffloadKey]
+
+# Clock source for touch keep-alive pin expiry. Module-level so tests can
+# drive expiry deterministically with a fake clock.
+_now: Callable[[], float] = time.monotonic
 
 
 class LRUCachePolicy(CachePolicy):
@@ -33,9 +39,25 @@ class LRUCachePolicy(CachePolicy):
 
     Each evictable chunk is indexed exactly once, under its current retention
     class and rank. Updates avoid full rebuilds of the eviction order.
+
+    Optionally supports "touch keep-alive": when touch() is called for a
+    chunk that is already resident (a real hit), the chunk is pinned against
+    eviction for `touch_keepalive_s` seconds. This protects an idle but
+    recently-hit prefix from being evicted solely because other requests
+    keep re-ranking their own histories above it. The total number of pins
+    is capped at `touch_keepalive_max_fraction` of the cache capacity
+    (oldest pins released first), and eviction never stalls: when fewer
+    than the requested number of unpinned victims exist, evict() falls
+    back to the plain order. Rank refresh (move-to-MRU on touch) is
+    unchanged by this feature.
     """
 
-    def __init__(self, cache_capacity: int):
+    def __init__(
+        self,
+        cache_capacity: int,
+        touch_keepalive_s: float | None = None,
+        touch_keepalive_max_fraction: float = 0.25,
+    ):
         super().__init__(cache_capacity)
         self.chunks: dict[OffloadKey, ChunkStatus] = {}
         self._ranks: dict[OffloadKey, _Rank] = {}
@@ -48,6 +70,26 @@ class LRUCachePolicy(CachePolicy):
         self._next_rank = 0
         # Provisional rank of each unfinished request, by req_id.
         self._request_ranks: dict[str, int] = {}
+        # --- touch keep-alive (opt-in; disabled unless touch_keepalive_s > 0)
+        self._touch_keepalive_s: float | None = (
+            touch_keepalive_s
+            if touch_keepalive_s is not None and touch_keepalive_s > 0
+            else None
+        )
+        self._touch_keepalive_max_fraction: float = touch_keepalive_max_fraction
+        # key -> pin expiry timestamp, ordered oldest pin first.
+        # Always empty when keep-alive is disabled.
+        self._pins: OrderedDict[OffloadKey, float] = OrderedDict()
+        self._max_pinned: int = (
+            max(1, int(cache_capacity * self._touch_keepalive_max_fraction))
+            if self._touch_keepalive_s is not None
+            else 0
+        )
+
+    @property
+    def num_pinned(self) -> int:
+        """Number of chunks currently protected by an active keep-alive pin."""
+        return len(self._pins)
 
     def _get_request_rank(self, req_context: ReqContext) -> int:
         rank = self._request_ranks.get(req_context.req_id)
@@ -110,7 +152,27 @@ class LRUCachePolicy(CachePolicy):
     def remove(self, key: OffloadKey) -> None:
         del self.chunks[key]
         self._ranks.pop(key, None)
+        self._pins.pop(key, None)
         self._unindex(key)
+
+    @override
+    def touch(self, keys: Iterable[OffloadKey]) -> None:
+        """Observe a policy-level hit on resident keys.
+
+        With keep-alive enabled, a real hit on an already-resident chunk
+        (re)arms its keep-alive pin; re-pinning refreshes the expiry and
+        moves the pin to the newest position (released last under the cap).
+        The rank refresh below is unchanged by the keep-alive feature.
+        """
+        keys = list(keys)
+        if self._touch_keepalive_s is not None:
+            now = _now()
+            for key in reversed(keys):
+                if key in self.chunks:
+                    self._pins[key] = now + self._touch_keepalive_s
+                    self._pins.move_to_end(key)
+            self._enforce_pin_cap(now)
+        self._update_recency(reversed(keys))
 
     @override
     def on_request_access(
@@ -159,6 +221,7 @@ class LRUCachePolicy(CachePolicy):
             index.clear()
         self._next_rank = 0
         self._request_ranks.clear()
+        self._pins.clear()
 
     @override
     def evict(
@@ -167,15 +230,14 @@ class LRUCachePolicy(CachePolicy):
         if n <= 0:
             return []
 
-        selected: list[OffloadKey] = []
-        for _, key in self._iter_evictable():
-            if key in protected:
-                continue
-            assert self.chunks[key].ref_cnt == 0
-            selected.append(key)
-            if len(selected) == n:
-                break
-        if len(selected) < n:
+        now = _now() if self._touch_keepalive_s is not None else 0.0
+        self._prune_expired_pins(now)
+        selected = self._select_victims(n, protected, now)
+        if selected is None and self._pins:
+            # Keep-alive pins leave fewer than n unpinned victims. Fall back
+            # to the plain order so eviction never stalls.
+            selected = self._select_victims(n, protected, None)
+        if selected is None:
             return None
 
         candidates: list[tuple[OffloadKey, ChunkStatus]] = []
@@ -184,8 +246,26 @@ class LRUCachePolicy(CachePolicy):
             self._unindex(key)
             del self.chunks[key]
             del self._ranks[key]
+            self._pins.pop(key, None)
             candidates.append((key, chunk))
         return candidates
+
+    def _select_victims(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        now: float | None,
+    ) -> list[OffloadKey] | None:
+        selected: list[OffloadKey] = []
+        for _, key in self._iter_evictable():
+            if key in protected:
+                continue
+            if now is not None and self._is_pinned(key, now):
+                continue
+            selected.append(key)
+            if len(selected) == n:
+                return selected
+        return None
 
     @override
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
@@ -210,3 +290,21 @@ class LRUCachePolicy(CachePolicy):
         # key must have been evictable before it was pinned.
         retained = self._evictable.pop(key)
         self._indexes[retained].discard(key)
+
+    def _is_pinned(self, key: OffloadKey, now: float) -> bool:
+        expiry = self._pins.get(key)
+        return expiry is not None and expiry > now
+
+    def _prune_expired_pins(self, now: float) -> None:
+        # _pins is ordered by expiry ascending, so expired pins sit at the
+        # front and can be popped until the first unexpired one.
+        while self._pins:
+            key, expiry = next(iter(self._pins.items()))
+            if expiry > now:
+                break
+            del self._pins[key]
+
+    def _enforce_pin_cap(self, now: float) -> None:
+        self._prune_expired_pins(now)
+        while len(self._pins) > self._max_pinned:
+            self._pins.popitem(last=False)  # release the oldest pin first
