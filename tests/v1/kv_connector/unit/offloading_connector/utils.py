@@ -20,6 +20,7 @@ from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
     KVTransferConfig,
+    VllmConfig,
     set_current_vllm_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
@@ -75,6 +76,11 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    REGION_SEGMENTS,
+    SharedOffloadRegion,
+)
+from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.worker.utils import allocate_kv_cache
@@ -232,6 +238,7 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
         else:
             manager.complete_store(
                 transfer.keys,
+                transfer.positions,
                 transfer.req_context,
                 trigger=transfer.trigger,
                 success=transfer.success,
@@ -251,7 +258,9 @@ class MockOffloadingSpec(OffloadingSpec):
         self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
+        self.manager.prepare_load = lambda keys, positions, req_context: (
+            MockLoadStoreSpec(keys)
+        )
         self.manager.lookup.return_value = LookupResult.MISS
         self.manager.commit_hits.return_value = {}
         self.manager.prepare_store.return_value.keys_to_retry = []
@@ -689,6 +698,7 @@ class RequestRunner:
                 reqs=self.scheduler.running,
                 finished_sending=transfer_results.finished_sending,
                 finished_recving=transfer_results.finished_recving,
+                invalid_block_ids=self.worker_connector.get_block_ids_with_load_errors(),
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
                 failed_recving=transfer_results.failed_recving,
@@ -865,6 +875,50 @@ def request_runner():
         return runner
 
     yield runner_factory  # pass factory to the test
+
+
+def create_worker_offload_region(
+    vllm_config: VllmConfig,
+    kv_cache_config: KVCacheConfig,
+) -> SharedOffloadRegion:
+    """Map the shared file a join-only tiering scheduler opens.
+
+    The scheduler refuses to create that file. A test that builds no worker
+    maps it first. `unlink_owner` stays false: the scheduler joins the file
+    and unlinks it.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+        build_offloading_config,
+    )
+
+    spec = TieringOffloadingSpec(
+        build_offloading_config(vllm_config, as_single_stage(kv_cache_config))
+    )
+    assert spec._scheduler_maps_region
+    # Rank 0 is this process's only worker. No barrier: nothing else joins.
+    return SharedOffloadRegion(
+        engine_id=spec.config.engine_id,
+        num_chunks=spec.num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+        cpu_page_size=spec.cpu_page_size_per_worker,
+        unlink_owner=False,
+        num_segments=REGION_SEGMENTS,
+        populate=False,
+    )
+
+
+def release_worker_region_on_shutdown(scheduler, region: SharedOffloadRegion) -> None:
+    """Release `region` when `scheduler.shutdown` runs."""
+    close_scheduler = scheduler.shutdown
+
+    def shutdown() -> None:
+        try:
+            close_scheduler()
+        finally:
+            region.cleanup()
+
+    scheduler.shutdown = shutdown  # type: ignore[method-assign]
 
 
 def generate_store_output(keys: Iterable[OffloadKey]):

@@ -46,8 +46,8 @@ _B12X_MOE_MODES: dict[
     **{(codec, None): ("w4a16", codec, "w31") for codec in _B12X_A16_CODECS},
     ("mxfp4", "mxfp8"): ("w4a8_mx", "fp4_e8m0_k32", "w31"),
     ("mxfp4", None): ("w4a16", "fp4_e8m0_k32", "w31"),
-    ("nvfp4", "nvfp4"): ("nvfp4", "modelopt_nvfp4", "w31"),
-    ("nvfp4", "mxfp8"): ("w4a8_nvfp4", "modelopt_nvfp4", "w31"),
+    ("nvfp4", "nvfp4"): ("nvfp4", "modelopt_nvfp4", "w13"),
+    ("nvfp4", "mxfp8"): ("w4a8_nvfp4", "modelopt_nvfp4", "w13"),
     ("nvfp4", None): ("w4a16", "modelopt_nvfp4", "w13"),
 }
 
@@ -303,11 +303,8 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             raise ValueError(
                 f"unsupported b12x MoE quantization scheme {scheme}"
             ) from exc
-        # Keep NVFP4 block scales CSF-compressed; b12x expands them per call
-        # and needs the FC1 halves in up/gate order.
+        # Keep NVFP4 block scales CSF-compressed; b12x expands them per call.
         self._csf_scales = csf_scales
-        if csf_scales:
-            self._w13_layout = "w13"
         self._prepared_experts: Any | None = None
         self._native_experts: Any | None = None
         self._preparation_session: Any | None = None
