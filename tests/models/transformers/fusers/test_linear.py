@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.activations import ACT2CLS
 from transformers.utils.deprecation import deprecate_kwarg
 
 from vllm.model_executor.models.transformers.fuser import Fusers, get_fuser, get_fusers
@@ -22,11 +23,25 @@ from vllm.model_executor.models.transformers.fusers import (
     packed_qkv,
     qkv,
 )
-from vllm.model_executor.models.transformers.fusers.glu import ActAndMulQuant
+from vllm.model_executor.models.transformers.fusers.glu import CLS2ACT, ActAndMulQuant
 from vllm.model_executor.models.transformers.fx_utils import (
     bypass_existence_guard,
     trace,
 )
+from vllm.model_executor.models.transformers.moe import _fusable_shared_expert
+
+
+class ActAndMulStub(nn.Module):
+    """Stand-in for vLLM's `...AndMul` (no vLLM config required)."""
+
+    def __init__(self, act: nn.Module, softcap: nn.Module):
+        super().__init__()
+        self.act = act
+        self.softcap = softcap
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        d = x.shape[-1] // 2
+        return self.act(x[..., :d]) * self.softcap(x[..., d:])
 
 
 class NoDownGLU(nn.Module):
@@ -60,54 +75,55 @@ class ReversedGLUMLP(GLUMLP):
         return self.down_proj(self.up_proj(x) * self.act_fn(self.gate_proj(x)))
 
 
-class Softcap(nn.Module):
-    """`softcap * tanh(x / softcap)`."""
+class SoftcapActivation(nn.Module):
+    """Transformers' `softcap`, which it has from 5.28 on."""
 
-    def __init__(self, softcap: float):
+    def __init__(self, beta: float):
         super().__init__()
-        self.softcap = softcap
+        self.beta = beta
 
     def forward(self, x):
-        return torch.tanh(x / self.softcap) * self.softcap
+        return torch.tanh(x / self.beta) * self.beta
 
 
-class SoftcappedSwiGLU(nn.Module):
-    """Two-input SiTU activation `act(gate, up)`, like Inkling2's and ERNIE 5.5's
-    `SoftcappedSwiGLU`, with small softcaps so both apply to the test's inputs."""
+class SiTUActivation(SoftcapActivation):
+    """Transformers' `situ`, which it has from 5.28 on."""
 
-    def __init__(self):
-        super().__init__()
-        self.gate_softcap = Softcap(0.5)
-        self.up_softcap = Softcap(0.25)
+    def forward(self, x):
+        return super().forward(x) * torch.sigmoid(x)
 
-    def forward(self, gate, up):
-        return self.gate_softcap(gate) * torch.sigmoid(gate) * self.up_softcap(up)
+
+SITU = ACT2CLS.get("situ", SiTUActivation)
+SOFTCAP = ACT2CLS.get("softcap", SoftcapActivation)
+
+
+@pytest.fixture(autouse=True)
+def situ_activations(monkeypatch):
+    monkeypatch.setitem(CLS2ACT, SITU, ["situ"])
+    monkeypatch.setitem(CLS2ACT, SOFTCAP, ["softcap"])
 
 
 class SoftcappedGLUMLP(GLUMLP):
-    """`down(act(gate(x), up(x)))` with a two-input activation."""
+    """`down(situ(gate(x)) * softcap(up(x)))`, with small softcaps so both apply to
+    the test's inputs."""
 
     def __init__(self, hidden: int = 16, inter: int = 32, bias: bool = False):
         super().__init__(hidden, inter, bias)
-        self.act_fn = SoftcappedSwiGLU()
+        self.act_fn = SITU(beta=0.5)
+        self.up_softcap = SOFTCAP(beta=0.25)
 
     def forward(self, x):
-        return self.down_proj(self.act_fn(self.gate_proj(x), self.up_proj(x)))
+        return self.down_proj(
+            self.act_fn(self.gate_proj(x)) * self.up_softcap(self.up_proj(x))
+        )
 
 
-class ClampedSoftcappedSwiGLU(SoftcappedSwiGLU):
-    """The same softcaps, but SiTU only for gates below 2 -> no `SituAndMul`."""
-
-    def forward(self, gate, up):
-        return super().forward(gate.clamp(max=2.0), up)
-
-
-class ClampedSoftcappedGLUMLP(SoftcappedGLUMLP):
-    """`down(act(gate(x), up(x)))` with an activation that is not SiTU."""
+class SoftcappedSiluGLUMLP(SoftcappedGLUMLP):
+    """`down(silu(gate(x)) * softcap(up(x)))` -> no AndMul equivalent."""
 
     def __init__(self):
         super().__init__()
-        self.act_fn = ClampedSoftcappedSwiGLU()
+        self.act_fn = nn.SiLU()
 
 
 class NotAnMLP(nn.Module):
@@ -976,7 +992,7 @@ def _clear_fuser_cache():
 
 
 def _apply_glu_fuser_with_stubs(module: nn.Module, fuser: GLUFuser):
-    """Apply a fuser using a plain merged `nn.Linear` and the fused activation."""
+    """Apply a fuser using plain stand-ins (merged `nn.Linear` + AndMul)."""
     gate = module.get_submodule(fuser.gate_name)
     up = module.get_submodule(fuser.up_name)
     merged = nn.Linear(
@@ -989,7 +1005,10 @@ def _apply_glu_fuser_with_stubs(module: nn.Module, fuser: GLUFuser):
         if gate.bias is not None:
             merged.bias.copy_(torch.cat([gate.bias, up.bias], dim=0))
     setattr(module, fuser.merged_name, merged)
-    act = GLUFuser._get_act_and_mul(module.get_submodule(fuser.act_name))
+    act = ActAndMulStub(
+        module.get_submodule(fuser.act_name),
+        getattr(module, "up_softcap", nn.Identity()),
+    )
     setattr(
         module, fuser.act_name, ActAndMulQuant(act) if fuser.fuses_act_quant else act
     )
@@ -1034,12 +1053,11 @@ def _apply_packed_qkv_fuser_with_stubs(module: nn.Module, fuser: PackedQKVFuser)
 
 @pytest.mark.parametrize("mlp_cls", [GLUMLP, ReversedGLUMLP, SoftcappedGLUMLP])
 @pytest.mark.parametrize("bias", [False, True])
-def test_detects_and_rewrites_glu(mlp_cls, bias, default_vllm_config):
+def test_detects_and_rewrites_glu(mlp_cls, bias):
     with torch.device("meta"):
         meta = mlp_cls(bias=bias)
-        fuser = get_fuser(meta, GLUFuser)
-        assert isinstance(fuser, GLUFuser)
-        assert fuser.validate(meta, default_vllm_config)
+    fuser = get_fuser(meta, GLUFuser)
+    assert isinstance(fuser, GLUFuser)
     assert (
         fuser.gate_name,
         fuser.up_name,
@@ -1068,7 +1086,7 @@ def test_detects_and_rewrites_glu(mlp_cls, bias, default_vllm_config):
     torch.testing.assert_close(fused(x), expected, atol=1e-5, rtol=1e-5)
 
 
-def test_glu_fuses_alongside_unrelated_projections(default_vllm_config):
+def test_glu_fuses_alongside_unrelated_projections():
     """Sibling linears the GLU does not consume must not block the fusion."""
     with torch.device("meta"):
         fuser = get_fuser(ExtraProjGLU(), GLUFuser)
@@ -1614,14 +1632,14 @@ def test_fuser_is_cached_per_class_and_structure():
     assert any(key[0] is GLUMLP for key in get_fusers.cache)
 
 
-@pytest.mark.parametrize("cls", [NotAnMLP, UntraceableMLP, ClampedSoftcappedGLUMLP])
+@pytest.mark.parametrize("cls", [NotAnMLP, UntraceableMLP])
 def test_non_matching_modules_return_none(cls):
     with torch.device("meta"):
         module = cls()
     assert get_fuser(module, GLUFuser) is None
 
 
-def test_untraceable_tail_still_fuses(default_vllm_config):
+def test_untraceable_tail_still_fuses():
     with torch.device("meta"):
         meta = UntraceableTailGLUMLP()
     fuser = get_fuser(meta, GLUFuser)
@@ -1693,7 +1711,9 @@ def test_weight_mappings_are_scoped_to_fused_prefixes():
     }
 
 
-@pytest.mark.parametrize("cls", [NotAnMLP, NotAnActGLUMLP, BroadcastGLU])
+@pytest.mark.parametrize(
+    "cls", [NotAnMLP, NotAnActGLUMLP, BroadcastGLU, SoftcappedSiluGLUMLP]
+)
 def test_unfusable_modules_are_not_fused(cls, default_vllm_config):
     with torch.device("meta"):
         module = cls()
@@ -1703,10 +1723,21 @@ def test_unfusable_modules_are_not_fused(cls, default_vllm_config):
     assert fuser is None or not fuser.validate(module, default_vllm_config)
 
 
+def test_softcapped_shared_expert_stays_unfused():
+    """The plain SiLU routed experts it would run as have no softcap."""
+    with torch.device("meta"):
+        shared = SoftcappedSiluGLUMLP()
+    assert not _fusable_shared_expert(shared, 32, num_shared_experts=1)
+
+
 def test_act_and_mul_derived_from_module(default_vllm_config):
     from transformers.activations import GELUTanh, SiLUActivation
 
-    from vllm.model_executor.layers.activation import GeluAndMul, SiluAndMul
+    from vllm.model_executor.layers.activation import (
+        GeluAndMul,
+        SiluAndMul,
+        SituAndMul,
+    )
 
     assert isinstance(GLUFuser._get_act_and_mul(nn.SiLU()), SiluAndMul)
     assert isinstance(GLUFuser._get_act_and_mul(SiLUActivation()), SiluAndMul)
@@ -1714,6 +1745,15 @@ def test_act_and_mul_derived_from_module(default_vllm_config):
     assert isinstance(gelu_tanh, GeluAndMul) and gelu_tanh.approximate == "tanh"
     gelu = GLUFuser._get_act_and_mul(nn.GELU())
     assert isinstance(gelu, GeluAndMul) and gelu.approximate == "none"
+    glu = SoftcappedGLUMLP()
+    situ = GLUFuser._get_act_and_mul(glu.act_fn, glu.up_softcap)
+    assert isinstance(situ, SituAndMul)
+    gate, up = torch.randn(2, 4, 32)
+    torch.testing.assert_close(
+        situ.forward_native(torch.cat([gate, up], dim=-1)),
+        glu.act_fn(gate) * glu.up_softcap(up),
+    )
+    assert GLUFuser._get_act_and_mul(glu.act_fn).linear_beta is None
     # Not activations at all -> no fusion
     assert GLUFuser._get_act_and_mul_name(nn.Dropout()) is None
     assert GLUFuser._get_act_and_mul_name(nn.LayerNorm(8)) is None
