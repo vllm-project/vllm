@@ -81,6 +81,11 @@ def _flashinfer_nvcc_path() -> str | None:
     return shutil.which(os.path.join(cuda_home, "bin", "nvcc"))
 
 
+def has_flashinfer_jit_toolchain() -> bool:
+    """Return whether FlashInfer's JIT finds nvcc and `ninja` (from PATH)."""
+    return _flashinfer_nvcc_path() is not None and shutil.which("ninja") is not None
+
+
 @functools.cache
 def has_flashinfer_cubin() -> bool:
     """Return `True` if flashinfer-cubin package is available."""
@@ -100,10 +105,7 @@ def has_flashinfer() -> bool:
     if importlib.util.find_spec("flashinfer") is None:
         logger.debug_once("FlashInfer unavailable since package was not found")
         return False
-    # FlashInfer's JIT runs nvcc and `ninja` (from PATH).
-    if not has_flashinfer_cubin() and (
-        _flashinfer_nvcc_path() is None or shutil.which("ninja") is None
-    ):
+    if not has_flashinfer_cubin() and not has_flashinfer_jit_toolchain():
         logger.warning_once(
             "FlashInfer kernels are disabled: flashinfer-cubin is not installed "
             "and nvcc (CUDA_HOME, CUDA_PATH, PATH or /usr/local/cuda) or ninja "
@@ -1579,5 +1581,6 @@ __all__ = [
     "is_flashinfer_fp8_blockscale_gemm_supported",
     "is_flashinfer_cudnn_fp8_prefill_attn_supported",
     "has_flashinfer_jit_cache_wheels",
+    "has_flashinfer_jit_toolchain",
     "warn_if_flashinfer_kernels_missing",
 ]
