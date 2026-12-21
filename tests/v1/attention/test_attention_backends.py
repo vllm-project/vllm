@@ -1019,11 +1019,13 @@ def test_flashinfer_xqa_bmm1_scale_matches_decode_q_dtype():
     [("fp8", False), ("fp8", True), ("auto", False)],
 )
 @pytest.mark.parametrize("batch_spec_name", ["small_decode", "small_prefill"])
-def test_flashinfer_bf16_query_ignores_q_scale(
+def test_flashinfer_bf16_query_applies_scales_once(
     default_vllm_config, batch_spec_name, kv_cache_dtype, use_trtllm_attention
 ):
     """A BF16 query was never quantized with the layer's q_scale, so FlashInfer
-    prefill and decode must not descale it."""
+    prefill and decode must not descale it, and an FP8 KV cache's k/v scales
+    must be applied exactly once (TRTLLM prefill dequantizes them already)."""
+    fp8_kv = kv_cache_dtype == "fp8"
 
     def causal_mask_mod(b, h, q_idx, kv_idx, *, context_len):
         return (q_idx + context_len) >= kv_idx
@@ -1040,6 +1042,8 @@ def test_flashinfer_bf16_query_ignores_q_scale(
         [AttentionBackendEnum.FLASHINFER],
         causal_mask_mod,
         kv_cache_dtype=kv_cache_dtype,
+        layer_k_scale=0.5 if fp8_kv else 1.0,
+        layer_v_scale=2.0 if fp8_kv else 1.0,
         layer_q_scale=0.25,
         attention_config=attention_config,
     )
@@ -2222,53 +2226,6 @@ def test_flashinfer_native_prefill_with_sinks(default_vllm_config):
         causal_mask_mod,
         use_sinks=True,
     )
-
-
-@pytest.mark.skipif(
-    AttentionBackendEnum.FLASHINFER not in BACKENDS_TO_TEST,
-    reason="FlashInfer is not available.",
-)
-def test_flashinfer_trtllm_prefill_bf16_query_fp8_kv_scales(default_vllm_config):
-    """TRTLLM prefill with a BF16 query dequantizes the FP8 KV cache with
-    k_scale / v_scale, so the kernel must not apply them a second time, nor
-    the q_scale of a query that was never quantized."""
-    import unittest.mock
-
-    from vllm.utils.flashinfer import supports_trtllm_attention
-    from vllm.v1.attention.backends import flashinfer as fi
-
-    if not supports_trtllm_attention(is_prefill=True):
-        pytest.skip("TRTLLM prefill requires SM100.")
-
-    def causal_mask_mod(
-        b: torch.Tensor,
-        h: torch.Tensor,
-        q_idx: torch.Tensor,
-        kv_idx: torch.Tensor,
-        *,
-        context_len: int,
-    ):
-        return (q_idx + context_len) >= kv_idx
-
-    # The builder reads the current config, the impl the one passed below.
-    attention_config = AttentionConfig(
-        use_trtllm_attention=True, disable_flashinfer_q_quantization=True
-    )
-    default_vllm_config.attention_config = attention_config
-    name = "trtllm_prefill_attn_kvfp8_dequant"
-    with unittest.mock.patch.object(fi, name, wraps=getattr(fi, name)) as dequant:
-        _test_backend_correctness(
-            BATCH_SPECS["small_prefill"],
-            "Qwen/Qwen3-0.6B",
-            [AttentionBackendEnum.FLASHINFER],
-            causal_mask_mod,
-            kv_cache_dtype="fp8",
-            layer_k_scale=0.5,
-            layer_v_scale=2.0,
-            layer_q_scale=0.25,
-            attention_config=attention_config,
-        )
-    assert dequant.called
 
 
 @pytest.mark.skipif(
