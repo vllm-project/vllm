@@ -38,9 +38,20 @@ requires_fa4 = pytest.mark.skipif(
     not _fa4_available(), reason="FA4 mm_prefix mask_mod requires FA4"
 )
 
-# Imported conditionally because these pull in CuTe / FA4 build artifacts that
-# are absent wherever requires_fa4 skips.
-if _fa4_available():
+
+def _rocm_aiter_available() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm._aiter_ops import is_aiter_found_and_supported
+
+    return is_aiter_found_and_supported()
+
+
+requires_rocm_aiter = pytest.mark.skipif(
+    not _rocm_aiter_available(), reason="needs ROCm with AITER"
+)
+
+if _fa4_available() or _rocm_aiter_available():
     from types import MethodType
 
     from tests.v1.attention.test_attention_backends import (
@@ -54,13 +65,17 @@ if _fa4_available():
         create_vllm_config,
     )
     from vllm.config import set_current_vllm_config
+    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
+
+# Imported conditionally because these pull in CuTe / FA4 build artifacts that
+# are absent wherever requires_fa4 skips.
+if _fa4_available():
     from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
     from vllm.v1.attention.backends.flash_attn import (
         FlashAttentionImpl,
         FlashAttentionMetadataBuilder,
         _make_mm_prefix_mask_mod,
     )
-    from vllm.v1.kv_cache_interface import AttentionSpec, get_kv_quant_mode
     from vllm.vllm_flash_attn.flash_attn_interface import flash_attn_varlen_func
 
 DEVICE = torch.device("cuda:0")
@@ -633,6 +648,152 @@ def test_mm_prefix_kv_cache_path(head_size: int):
     assert not torch.allclose(expected, causal_only, atol=2e-2, rtol=2e-2), (
         "test batch does not actually exercise the mm_prefix branch"
     )
+
+
+@requires_rocm_aiter
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+@pytest.mark.parametrize(
+    "mm_ranges,clamp_matters",
+    [
+        pytest.param(PAGED_MM_RANGES, False, id="narrow_ranges"),
+        # Wider than the window: only the clamp keeps it inside the window.
+        pytest.param({0: [(0, 351)]}, True, id="range_wider_than_window"),
+    ],
+)
+@pytest.mark.parametrize(
+    "head_size,sliding_window,use_mm_prefix",
+    [
+        # Gemma4 sliding layer: image block, clamped to the window.
+        pytest.param(256, SLIDING_WINDOW, True, id="sliding_256"),
+        # Gemma4 full layer: does not use the image mask, so it stays causal.
+        pytest.param(512, None, False, id="full_512"),
+    ],
+)
+def test_aiter_unified_attention_image_mask(
+    head_size, sliding_window, use_mm_prefix, mm_ranges, clamp_matters, kv_cache_dtype
+):
+    """The causal-only AITER kernel must not drop image masks on opted-in layers.
+
+    A prefill chunk with image ranges has to match the dense reference with the
+    bidirectional block on layers that use it (sliding), and stay plain causal on
+    layers that do not (full), through the real builder, impl and paged cache.
+    """
+    torch.manual_seed(0)
+    from vllm.v1.attention.backends.rocm_aiter_unified_attn import (
+        RocmAiterUnifiedAttentionBackend,
+        RocmAiterUnifiedAttentionImpl,
+        RocmAiterUnifiedAttentionMetadataBuilder,
+    )
+
+    fp8 = kv_cache_dtype == "fp8"
+    layout = RocmAiterUnifiedAttentionBackend.supported_kv_cache_layouts()[0]
+    vllm_config = create_vllm_config(
+        model_name=MODEL,
+        max_model_len=max(PAGED_SEQ_LENS),
+        block_size=BLOCK_SIZE,
+        num_gpu_blocks=2048,
+    )
+    vllm_config.cache_config.cache_dtype = kv_cache_dtype
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    mc = vllm_config.model_config
+    num_heads = mc.get_num_attention_heads(vllm_config.parallel_config)
+    num_kv_heads = mc.get_num_kv_heads(vllm_config.parallel_config)
+    scale = head_size**-0.5
+
+    batch = BatchSpec(
+        seq_lens=PAGED_SEQ_LENS, query_lens=PAGED_QUERY_LENS, name="mm_prefix_mixed"
+    )
+    kv_cache_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=mc.dtype,
+        kv_quant_mode=get_kv_quant_mode(kv_cache_dtype),
+    )
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, DEVICE)
+    common.mm_req_doc_ranges = mm_ranges
+
+    kv_dtype = current_platform.fp8_dtype() if fp8 else DTYPE
+    qs, new_ks, new_vs, k_fulls, v_fulls, k_ctxs, v_ctxs = [], [], [], [], [], [], []
+    for q_len, s_len in zip(PAGED_QUERY_LENS, PAGED_SEQ_LENS):
+        ctx = s_len - q_len
+        qs.append(torch.randn(q_len, num_heads, head_size, dtype=DTYPE, device=DEVICE))
+        # The reference reads the same fp8-rounded values the cache stores.
+        k_full, v_full = (
+            torch.randn(s_len, num_kv_heads, head_size, dtype=DTYPE, device=DEVICE)
+            .to(kv_dtype)
+            .to(DTYPE)
+            for _ in range(2)
+        )
+        k_fulls.append(k_full)
+        v_fulls.append(v_full)
+        k_ctxs.append(k_full[:ctx])
+        v_ctxs.append(v_full[:ctx])
+        new_ks.append(k_full[ctx:])
+        new_vs.append(v_full[ctx:])
+
+    query = torch.cat(qs)
+    kv_cache = create_and_prepopulate_kv_cache(
+        k_contexts=k_ctxs,
+        v_contexts=v_ctxs,
+        block_size=BLOCK_SIZE,
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        dtype=DTYPE,
+        device=DEVICE,
+        num_blocks=2048,
+        common_attn_metadata=common,
+        layout=layout,
+        randomize_blocks=True,
+        kv_cache_dtype=kv_cache_dtype,
+    )
+
+    class SlidingClampLayer(MockAttentionLayer):
+        mm_prefix_clamp_sliding_window = sliding_window is not None
+
+    layer = SlidingClampLayer(DEVICE)
+    layer.use_mm_prefix = use_mm_prefix
+    with set_current_vllm_config(vllm_config):
+        builder = RocmAiterUnifiedAttentionMetadataBuilder(
+            kv_cache_spec, ["model.layers.0.self_attn.attn"], vllm_config, DEVICE
+        )
+        attn_metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)
+        impl = RocmAiterUnifiedAttentionImpl(
+            num_heads=num_heads,
+            head_size=head_size,
+            scale=scale,
+            num_kv_heads=num_kv_heads,
+            alibi_slopes=None,
+            sliding_window=sliding_window,
+            kv_cache_dtype=kv_cache_dtype,
+        )
+        assert attn_metadata.mm_prefix_range_tensor is not None
+
+        query_in = query.to(kv_dtype) if fp8 else query
+        output = torch.empty_like(query)
+        key, value = torch.cat(new_ks), torch.cat(new_vs)
+        impl.do_kv_cache_update(layer, key, value, kv_cache, common.slot_mapping)
+        actual = impl.forward(
+            layer, query_in, key, value, kv_cache, attn_metadata, output=output
+        )
+
+    clamp = sliding_window or 0
+    q_ref = query.to(kv_dtype).to(DTYPE) if fp8 else query
+    ref_args = (q_ref, k_fulls, v_fulls, PAGED_QUERY_LENS, PAGED_SEQ_LENS)
+    masked = mm_ranges if use_mm_prefix else {}
+    expected = _dense_reference(
+        *ref_args, masked, sliding_window, scale, mm_clamp_sw=clamp
+    )
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+    # The batch must make the image mask (and its clamp) change the result, or
+    # a kernel that ignored them would pass as well.
+    if use_mm_prefix:
+        causal = _dense_reference(*ref_args, {}, sliding_window, scale)
+        assert not torch.allclose(expected, causal, atol=2e-2, rtol=2e-2)
+    if use_mm_prefix and clamp_matters:
+        unclamped = _dense_reference(*ref_args, masked, sliding_window, scale)
+        assert not torch.allclose(expected, unclamped, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.parametrize(

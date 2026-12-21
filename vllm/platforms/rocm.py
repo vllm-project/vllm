@@ -769,6 +769,14 @@ class RocmPlatform(Platform):
             )
         is_turboquant_run = _uses_turboquant(vllm_config)
         is_ultraquant_run = _uses_ultraquant(vllm_config)
+        # Image-mask batches take the Triton kernel here: keep this opt-in
+        # (--attention-backend), not a new default for multimodal prefix-LMs.
+        if attn_selector_config.use_mm_prefix:
+            backend_priorities = [
+                b
+                for b in backend_priorities
+                if b != AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN
+            ]
         for priority, backend in enumerate(backend_priorities):
             try:
                 invalid_reasons_i = _get_invalid_reasons(

@@ -28,7 +28,10 @@ from vllm.v1.attention.backends.rocm_attn import (
     RocmAttentionMetadata,
     RocmAttentionMetadataBuilder,
 )
-from vllm.v1.attention.backends.utils import set_triton_ptr_range
+from vllm.v1.attention.backends.utils import (
+    compute_mm_prefix_range_tensor,
+    set_triton_ptr_range,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -54,6 +57,24 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
         pass
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> RocmAttentionMetadata:
+        attn_metadata = super().build(
+            common_prefix_len, common_attn_metadata, fast_build
+        )
+        mm_ranges = common_attn_metadata.mm_req_doc_ranges
+        if mm_ranges is not None:
+            attn_metadata.mm_prefix_range_tensor = compute_mm_prefix_range_tensor(
+                mm_ranges,
+                common_attn_metadata.num_reqs,
+                common_attn_metadata.seq_lens.device,
+            )
+        return attn_metadata
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
@@ -102,8 +123,7 @@ class RocmAiterUnifiedAttentionBackend(RocmAttentionBackend):
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
-        # Not implemented
-        return False
+        return True
 
     @classmethod
     def supports_sink(cls) -> bool:
@@ -314,7 +334,22 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         max_seqlen_k = attn_metadata.max_seq_len
         block_table = attn_metadata.block_table
 
-        if attn_metadata.causal:
+        mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+        # Decode-only batches are exactly causal and keep the AITER kernel.
+        if mm_prefix_range_tensor is not None and (
+            max_seqlen_q <= 1 or not layer.use_mm_prefix
+        ):
+            mm_prefix_range_tensor = None
+
+        if mm_prefix_range_tensor is not None:
+            logger.info_once(
+                "ROCM_AITER_UNIFIED_ATTN: routing attention layers whose batch carries "
+                "multimodal prefix ranges to the vLLM Triton kernel (the AITER kernel "
+                "has no bidirectional image mask); other batches use AITER.",
+                scope="global",
+            )
+
+        if attn_metadata.causal and mm_prefix_range_tensor is None:
             self.unified_attention(
                 q=query[:num_actual_tokens],
                 k=key_cache,
@@ -338,9 +373,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 shuffled_kv_cache=self._use_shuffle_kv,
             )
         else:
-            # The aiter kernel is causal-only. Non-causal cross-attention
-            # (ENCODER_DECODER, e.g. Whisper) falls back to the vLLM Triton
-            # unified kernel, which shares this layout and honors the flag.
+            # The aiter kernel is causal-only with no multimodal prefix mask, so
+            # non-causal attention (e.g. Whisper) and layers with multimodal prefix
+            # ranges use the vLLM Triton unified kernel, which shares this layout.
             from vllm.v1.attention.ops.triton_unified_attention import (
                 unified_attention as triton_unified_attention,
             )
@@ -367,6 +402,11 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 v_descale=layer._v_scale.expand(descale_shape),
                 sinks=self.sinks,
                 output_scale=output_scale,
+                mm_prefix_range=mm_prefix_range_tensor,
+                kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+                mm_prefix_clamp_sliding_window=getattr(
+                    layer, "mm_prefix_clamp_sliding_window", False
+                ),
             )
 
         return output
