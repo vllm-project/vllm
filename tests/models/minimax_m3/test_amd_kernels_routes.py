@@ -110,6 +110,56 @@ def test_akr_gemm_binds_locally_without_global_registry(routes, monkeypatch):
     assert not layer.scheme.ocp_mx_linear.supports_quantized_input(layer)
 
 
+def test_akr_gemm_backs_off_under_monokernel(routes, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.kernels.linear.mxfp8.Mxfp8LinearKernel import (
+        Mxfp8LinearLayerConfig,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
+        RocmDotScaledMxfp8LinearKernel,
+    )
+    from vllm.models.minimax_m3.amd import akr_gemm
+
+    routes(enabled=True)
+    monkeypatch.setattr(
+        RocmDotScaledMxfp8LinearKernel,
+        "is_supported",
+        classmethod(lambda cls, compute_capability=None: (True, None)),
+    )
+    monkeypatch.setattr(
+        akr_gemm.AkrMxfp8LinearKernel,
+        "can_implement",
+        classmethod(lambda cls, c: (c.weight_shape == (2560, 6144), None)),
+    )
+
+    cfg = Mxfp8LinearLayerConfig(weight_shape=(2560, 6144))
+    mono_cfg = VllmConfig(kernel_config=KernelConfig(monokernel=True))
+    with set_current_vllm_config(mono_cfg):
+        ok, reason = akr_gemm.AkrMxfp8LinearKernel.is_supported()
+        assert not ok
+        assert reason is not None and "monokernel" in reason
+        stock = RocmDotScaledMxfp8LinearKernel(cfg)
+        layer = torch.nn.Module()
+        layer.scheme = SimpleNamespace(ocp_mx_linear=stock)
+        assert not akr_gemm.mark_akr_linear(layer)
+        assert layer.scheme.ocp_mx_linear is stock
+        assert not akr_gemm.is_akr_layer(layer)
+
+    stock_cfg = VllmConfig(kernel_config=KernelConfig(monokernel=False))
+    with set_current_vllm_config(stock_cfg):
+        ok, reason = akr_gemm.AkrMxfp8LinearKernel.is_supported()
+        assert ok, reason
+        assert reason is None
+        layer = torch.nn.Module()
+        layer.scheme = SimpleNamespace(
+            ocp_mx_linear=RocmDotScaledMxfp8LinearKernel(cfg)
+        )
+        assert akr_gemm.mark_akr_linear(layer)
+        assert isinstance(layer.scheme.ocp_mx_linear, akr_gemm.AkrMxfp8LinearKernel)
+        assert akr_gemm.is_akr_layer(layer)
+
+
 @pytest.mark.skipif(
     not (
         current_platform.is_rocm()

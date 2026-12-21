@@ -85,6 +85,11 @@ class AkrMxfp8LinearKernel(RocmDotScaledMxfp8LinearKernel):
     ) -> tuple[bool, str | None]:
         if not akr_config.on("gemm"):
             return False, "the amd_kernels gemm route is off"
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        if cfg is not None and cfg.kernel_config.monokernel:
+            return False, "the mono decode path (--monokernel) owns the layers"
         return super().is_supported(compute_capability)
 
     @classmethod
