@@ -32,6 +32,10 @@ class Ordering:
 
     refreshes_queues: bool = False
     """Whether `refresh_queues` does anything."""
+    running_prefills_first: bool = True
+    """Whether every running prefill chunk takes the token budget before any
+    waiting request. Otherwise `chunk_goes_first` decides between the next
+    chunk and the next waiting request. Running decodes go before both."""
 
     def __init__(self, context: OrderingContext) -> None:
         self.context = context
@@ -46,8 +50,15 @@ class Ordering:
         `key` must still hand out requests in an order consistent with it."""
         return (request.arrival_time,)
 
+    def chunk_goes_first(self, chunk: Request, request: Request) -> bool:
+        """Whether a running prefill chunk takes the token budget before the
+        waiting request next to be admitted. Not called if
+        `running_prefills_first`."""
+        return self.key(chunk) <= self.key(request)
+
     def create_queue(self) -> RequestQueue:
-        """A waiting queue that hands out requests in `key` order."""
+        """A queue that hands out requests in `key` order. The scheduler
+        creates one for each of its waiting queues."""
         return KeyedRequestQueue(self.key)
 
     def refresh_queues(

@@ -2505,6 +2505,102 @@ def test_running_prefills_keep_their_order_across_steps():
     assert list(scheduler.running_prefills) == requests[2:]
 
 
+class _ArrivalOrdering(Ordering):
+    """Running prefill chunks and waiting requests take the token budget in
+    arrival order; the request that arrived first is preempted."""
+
+    running_prefills_first = False
+
+    def pick_victim(self, running):
+        return min(running, key=self.key)
+
+
+def _prefilling_on_tight_kv(monkeypatch, ordering=_ArrivalOrdering, **kwargs):
+    """A 400-token request that has prefilled 128 tokens and left 2 KV blocks
+    free, enough for its next chunk once another request is queued."""
+    monkeypatch.setitem(OrderingFactory._registry, "fcfs", lambda: ordering)
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=32,
+        num_blocks=11,
+        block_size=16,
+        scheduler_reserve_full_isl=False,
+        **kwargs,
+    )
+    long_req = create_requests(1, num_tokens=400, req_ids=["long"])[0]
+    scheduler.add_request(long_req)
+    for _ in range(2):
+        assert _step(scheduler) == {"long": 64}
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 2
+    return scheduler, long_req
+
+
+def _add_earlier_request(scheduler, running: Request, num_tokens: int) -> Request:
+    request = create_requests(1, num_tokens=num_tokens, req_ids=["short"])[0]
+    request.arrival_time = running.arrival_time - 1
+    scheduler.add_request(request)
+    return request
+
+
+def test_waiting_request_out_of_kv_blocks_leaves_budget_to_running_chunk(monkeypatch):
+    """A waiting request ordered ahead of a running prefill chunk but short of
+    KV blocks does not hold the token budget back from the chunk."""
+    scheduler, long_req = _prefilling_on_tight_kv(monkeypatch)
+    scheduler.scheduler_reserve_full_isl = True
+    _add_earlier_request(scheduler, long_req, num_tokens=60)
+
+    assert _step(scheduler) == {"long": 32}
+    assert scheduler.running == [long_req]
+
+
+def test_prefill_chunk_does_not_preempt_request_admitted_in_same_step(monkeypatch):
+    """A running prefill chunk left without KV blocks by a request admitted
+    ahead of it in the same step waits, rather than preempt that request."""
+
+    class NewestVictim(_ArrivalOrdering):
+        pick_victim = Ordering.pick_victim
+
+    scheduler, long_req = _prefilling_on_tight_kv(monkeypatch, NewestVictim)
+    short_req = _add_earlier_request(scheduler, long_req, num_tokens=30)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"short": 30}
+    assert not output.preempted_req_ids
+    assert scheduler.running == [long_req, short_req]
+
+
+def test_prefill_chunk_does_not_roll_back_blocks_shared_in_same_step(monkeypatch):
+    """A request admitted in a step can share the blocks a chunk scheduled
+    before it writes in that step. A later chunk out of KV blocks then waits,
+    rather than roll back the chunk that has yet to write them."""
+    monkeypatch.setitem(OrderingFactory._registry, "fcfs", lambda: _ArrivalOrdering)
+    scheduler = create_scheduler(
+        max_num_batched_tokens=96,
+        long_prefill_token_threshold=32,
+        num_blocks=13,
+        block_size=16,
+        scheduler_reserve_full_isl=False,
+        enable_prefix_caching=True,
+    )
+    writer, chunk = create_requests(2, num_tokens=160, req_ids=["writer", "chunk"])
+    (sharer,) = create_requests(1, num_tokens=160, req_ids=["sharer"])
+    assert sharer.prompt_token_ids == writer.prompt_token_ids
+    for i, request in enumerate((writer, sharer, chunk)):
+        request.arrival_time = float(i)
+    scheduler.add_request(writer)
+    scheduler.add_request(chunk)
+    for _ in range(2):
+        assert _step(scheduler) == {"writer": 32, "chunk": 32}
+
+    scheduler.add_request(sharer)
+    output = scheduler.schedule()
+    # The sharer adopts the 96 tokens the writer has scheduled, 32 of them in
+    # this step, and takes the last free blocks.
+    assert output.num_scheduled_tokens == {"writer": 32, "sharer": 32}
+    assert sharer.num_computed_tokens == 128
+    assert not output.preempted_req_ids
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()

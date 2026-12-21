@@ -853,6 +853,8 @@ class Scheduler(SchedulerInterface):
         prefill_scheduled = False
         # Whether any scheduled request has a synchronous connector KV load.
         has_sync_kv_loads = False
+        # Whether a waiting request was given KV blocks in this step.
+        waiting_given_blocks = False
 
         # For logging.
         scheduled_timestamp = time.monotonic()
@@ -1017,6 +1019,15 @@ class Scheduler(SchedulerInterface):
                     # The request cannot be scheduled.
                     # Preempt the request the scheduling policy picks.
                     preempted_req = self.ordering.pick_victim(self.running)
+
+                    # A waiting request given blocks in this step may share
+                    # full blocks that a request scheduled before it has yet
+                    # to write, so that request can no longer be rolled back.
+                    if (
+                        waiting_given_blocks
+                        and preempted_req.request_id in num_scheduled_tokens
+                    ):
+                        break
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -1202,25 +1213,22 @@ class Scheduler(SchedulerInterface):
                 # Otherwise it preempted itself, and `req_index` already points
                 # at the next request.
                 req_index += 1
-        if schedule_prefills:
-            # A chunk drops out of the queue when it is preempted.
-            while running_prefills and token_budget > 0 and input_budget > draft_slots:
-                request = running_prefills.pop_request()
-                processed_prefills.append(request)
-                if not schedule_prefill_chunk(request):
-                    break
 
-        # Record the LoRAs of all running requests, including those not
-        # scheduled in this step, which can join a later batch.
-        scheduled_loras: set[int] = set()
-        if self.lora_config:
-            scheduled_loras = set(
-                req.lora_request.lora_int_id
-                for req in self.running
-                if req.lora_request and req.lora_request.lora_int_id > 0
+        # Next, the running prefill chunks and the WAITING requests take the
+        # budget the decodes leave, in the order of the scheduling policy.
+        chunks_first = self.ordering.running_prefills_first
+
+        def chunk_ready() -> bool:
+            """Whether a running prefill chunk can still be scheduled. A chunk
+            drops out of the queue when it is preempted."""
+            return (
+                schedule_prefills
+                and bool(running_prefills)
+                and token_budget > 0
+                and input_budget > draft_slots
             )
-            assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        scheduled_loras: set[int] = set()
         max_loras = self.lora_config.max_loras if self.lora_config else 0
 
         def waiting_lora_blocked(request: Request) -> bool:
@@ -1230,11 +1238,15 @@ class Scheduler(SchedulerInterface):
                 and request.lora_request.lora_int_id not in scheduled_loras
             )
 
-        if self.lora_config and self.ec_connector is not None:
-            self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
-
-        # Next, schedule the WAITING requests.
-        stopped_on_kv = bool(preempted_reqs)
+        # Whether the waiting requests are being scheduled: None until the
+        # step first looks for one, False once it can schedule no more.
+        waiting_open: bool | None = None
+        # Cleared by a chunk that found the KV cache exhausted, if the policy
+        # lets waiting requests go before chunks.
+        admit_waiting = True
+        loads_only = False
+        stopped_on_kv = False
+        capacity_bound: bool | None = None
         step_skipped_waiting: deque[Request] = deque()
         step_skipped_kv_holding: deque[Request] = deque()
         step_skipped_async_kv: deque[Request] = deque()
@@ -1266,7 +1278,7 @@ class Scheduler(SchedulerInterface):
         ) -> bool:
             """Try to schedule the head of a waiting queue. Returns False to
             stop scheduling the waiting requests in this step."""
-            nonlocal encoder_compute_budget, stopped_on_kv
+            nonlocal encoder_compute_budget, stopped_on_kv, waiting_given_blocks
             nonlocal num_async_kv_loads, take_async_kv, has_sync_kv_loads
             request = request_queue.peek_request()
             request_id = request.request_id
@@ -1534,7 +1546,7 @@ class Scheduler(SchedulerInterface):
                     (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
                     and self.num_sampled_tokens_per_step > 0
                     and num_new_tokens == 1
-                    and not prefill_scheduled
+                    and not (prefill_scheduled or chunk_ready())
                     and (scheduled_running_reqs or num_computed_tokens > 0)
                 ):
                     padded_num_tokens = 1 + self.num_spec_tokens
@@ -1702,6 +1714,7 @@ class Scheduler(SchedulerInterface):
                     self.encoder_cache_manager.free(request)
                 stopped_on_kv = True
                 return False
+            waiting_given_blocks = True
 
             # KVTransfer: the connector uses this info to determine
             # if a load is needed. Note that
@@ -1848,9 +1861,27 @@ class Scheduler(SchedulerInterface):
                 )
             return True
 
-        if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
+        def open_waiting() -> None:
+            nonlocal waiting_open
+            # Record the LoRAs of all running requests, including those not
+            # scheduled in this step, which can join a later batch.
+            if self.lora_config:
+                scheduled_loras.update(
+                    req.lora_request.lora_int_id
+                    for req in self.running
+                    if req.lora_request and req.lora_request.lora_int_id > 0
+                )
+                assert len(scheduled_loras) <= self.lora_config.max_loras
+                if self.ec_connector is not None:
+                    self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
+            waiting_open = (
+                admit_waiting
+                and not preempted_reqs
+                and self._pause_state != PauseState.PAUSED_ALL
+            )
             if (
-                self.ordering.refreshes_queues
+                waiting_open
+                and self.ordering.refreshes_queues
                 and not defer_prefills
                 and token_budget > 0
                 and len(self.running) + self.num_waiting_for_streaming_input
@@ -1860,36 +1891,9 @@ class Scheduler(SchedulerInterface):
                     self.waiting, self.async_kv_waiting, self.kv_holding_waiting
                 )
 
-            while True:
-                # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-                # in `running` but still hold a model-runner request slot.
-                num_running = len(self.running) + self.num_waiting_for_streaming_input
-                loads_only = (
-                    num_running >= self.max_num_active_reqs or token_budget <= 0
-                )
-                if not loads_only:
-                    # Requests holding KV blocks are always drained first, and are
-                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
-                    request_queue = self.kv_holding_waiting
-                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
-                        request_queue = self._next_waiting_queue(take_async_kv)
-                elif (
-                    take_async_kv
-                    and self.scheduler_config.max_num_inflight_kv_loads
-                    and self._pause_state == PauseState.UNPAUSED
-                ):
-                    # No running slot or token budget left: start async KV loads
-                    # only, which take neither until their KV has arrived.
-                    request_queue = self.async_kv_waiting
-                else:
-                    break
-                if not request_queue or (
-                    not loads_only and input_budget <= draft_slots
-                ):
-                    break
-                if not schedule_waiting_request(request_queue, loads_only):
-                    break
-
+        def finish_waiting() -> None:
+            nonlocal waiting_open, capacity_bound
+            waiting_open = False
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
@@ -1904,9 +1908,79 @@ class Scheduler(SchedulerInterface):
             # record whether it was capacity-bound.
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
-                self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+                capacity_bound = num_waiting > len(self.deferred_waiting)
+
+        def next_waiting_queue() -> RequestQueue | None:
+            """The waiting queue whose head is tried next, setting `loads_only`
+            for it. None once the step can schedule no more waiting requests."""
+            nonlocal loads_only
+            if waiting_open is None:
+                open_waiting()
+            if not waiting_open:
+                return None
+            # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+            # in `running` but still hold a model-runner request slot.
+            num_running = len(self.running) + self.num_waiting_for_streaming_input
+            loads_only = num_running >= self.max_num_active_reqs or token_budget <= 0
+            request_queue = None
+            if not loads_only:
+                if input_budget > draft_slots:
+                    # Requests holding KV blocks are always drained first, and are
+                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                    request_queue = self.kv_holding_waiting
+                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
+                        request_queue = self._next_waiting_queue(take_async_kv)
+            elif (
+                take_async_kv
+                and self.scheduler_config.max_num_inflight_kv_loads
+                and self._pause_state == PauseState.UNPAUSED
+            ):
+                # No running slot or token budget left: start async KV loads
+                # only, which take neither until their KV has arrived.
+                request_queue = self.async_kv_waiting
+            if not request_queue:
+                finish_waiting()
+                return None
+            return request_queue
+
+        while True:
+            chunk = chunk_ready()
+            request_queue = None
+            if not (chunk and (chunks_first or waiting_open is False)):
+                request_queue = next_waiting_queue()
+            if request_queue is None:
+                if not chunk:
+                    break
+            elif not (
+                chunk
+                # With no running slot free, the waiting requests can only
+                # start async KV loads, which a chunk does not wait for.
+                and (
+                    loads_only
+                    or self.ordering.chunk_goes_first(
+                        running_prefills.peek_request(), request_queue.peek_request()
+                    )
+                )
+            ):
+                if not schedule_waiting_request(request_queue, loads_only):
+                    finish_waiting()
+                continue
+
+            request = running_prefills.pop_request()
+            processed_prefills.append(request)
+            if not schedule_prefill_chunk(request):
+                schedule_prefills = False
+                if not chunks_first:
+                    # Out of KV blocks for a running request: admit no more.
+                    stopped_on_kv = True
+                    admit_waiting = False
+            if waiting_open and (preempted_reqs or not admit_waiting):
+                finish_waiting()
+
         if not defer_prefills:
-            self.prefill_kv_stopped = stopped_on_kv
+            if capacity_bound is not None and not preempted_reqs:
+                self.prefill_capacity_bound = capacity_bound
+            self.prefill_kv_stopped = stopped_on_kv or bool(preempted_reqs)
 
         self.encoder_cache_manager.restore_unused_evictions(
             {
