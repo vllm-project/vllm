@@ -48,7 +48,8 @@ fn dry_run_supports_loadable_model() {
     let model = model_without_tokenizer();
     check(
         model.path(),
-        json!({"skip_tokenizer_init": true}),
+        // A no-op argument logs a warning, which stays off stdout.
+        json!({"skip_tokenizer_init": true, "api_server_count": 2}),
         expect![[r#"
             {"supported":true}
         "#]],
