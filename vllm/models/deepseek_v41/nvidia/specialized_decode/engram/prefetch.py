@@ -41,6 +41,10 @@ def prefetchable(engram: Engram) -> bool:
         and engram.embed_tokens.dp_size == 1
         and not engram.use_sequence_parallel
         and isinstance(kernel, FlashInferCutedslMxfp8LinearKernel)
+        # The sharded gate keeps a column slice of wkv and its post kernel
+        # needs the rank exchange, so the full-width prefetch buffer (and the
+        # post kernel re-launch below) does not apply.
+        and getattr(engram, "kv_shards", 1) == 1
     )
 
 
