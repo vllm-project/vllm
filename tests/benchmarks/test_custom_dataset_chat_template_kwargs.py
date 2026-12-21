@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from vllm.benchmarks.datasets import get_samples
+from vllm.benchmarks.serve import _add_chat_template_kwargs
 
 
 class _RecordingTokenizer:
@@ -117,8 +118,6 @@ def test_completion_backends_keep_client_side_template(
 def test_server_chat_backends_send_chat_template_kwargs(backend: str) -> None:
     """Chat backends skip the client-side render, so --chat-template-kwargs must
     reach the server in the request body instead of being dropped."""
-    from vllm.benchmarks.serve import _add_chat_template_kwargs
-
     body = _add_chat_template_kwargs(
         {"temperature": 0.0}, backend, {"enable_thinking": False}
     )
@@ -131,8 +130,6 @@ def test_server_chat_backends_send_chat_template_kwargs(backend: str) -> None:
 
 @pytest.mark.benchmark
 def test_extra_body_chat_template_kwargs_take_precedence() -> None:
-    from vllm.benchmarks.serve import _add_chat_template_kwargs
-
     body = _add_chat_template_kwargs(
         {"chat_template_kwargs": {"enable_thinking": True}},
         "openai-chat",
@@ -150,8 +147,6 @@ def test_extra_body_chat_template_kwargs_take_precedence() -> None:
 def test_completion_backends_do_not_send_chat_template_kwargs(backend: str) -> None:
     """Completion backends render the template client-side; the server must not
     receive the kwargs a second time."""
-    from vllm.benchmarks.serve import _add_chat_template_kwargs
-
     body = _add_chat_template_kwargs({}, backend, {"enable_thinking": False})
 
     assert body == {}
@@ -159,8 +154,6 @@ def test_completion_backends_do_not_send_chat_template_kwargs(backend: str) -> N
 
 @pytest.mark.benchmark
 def test_chat_backend_without_server_kwargs_warns() -> None:
-    from vllm.benchmarks.serve import _add_chat_template_kwargs
-
     with pytest.warns(UserWarning, match="not applied"):
         body = _add_chat_template_kwargs(
             {}, "openai-decisions", {"enable_thinking": False}
