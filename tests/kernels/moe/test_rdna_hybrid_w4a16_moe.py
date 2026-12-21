@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for RDNAHybridW4A16Experts (HIP decode + Triton prefill).
+"""Tests for RDNAHybridW4A16Experts (HIP decode + FlyDSL or Triton prefill).
 
-Compares both paths against torch_experts on dequantized symmetric int4
+Compares all paths against torch_experts on dequantized symmetric int4
 weights, loaded through the same repack as compressed-tensors checkpoints.
 """
 
@@ -12,13 +12,14 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.kernels.utils import torch_experts
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import int4_w4a16_moe_quant_config
 from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
     RDNAHybridW4A16Experts,
     _process_weights_rdna_hybrid,
+    flydsl_available,
     rdna_hybrid_w4a16_moe_kernel_available,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize import (
@@ -59,7 +60,14 @@ def _run(
     group_size: int,
     dtype: torch.dtype = torch.float16,
     apply_router_weight_on_input: bool = False,
+    prefill: str = "triton",
+    activation: MoEActivation = MoEActivation.SILU,
+    unrouted: bool = False,
 ):
+    if prefill == "flydsl" and m <= RDNAHybridW4A16Experts.MAX_SKINNY_BATCH_SIZE:
+        pytest.skip("decode does not use the prefill kernels")
+    if prefill == "flydsl" and not flydsl_available():
+        pytest.skip("FlyDSL is not installed or does not support this GPU")
     torch.manual_seed(1)
     w1, w1_scale, w1_ref = _make_weights(e, k, 2 * n, group_size, dtype)
     w2, w2_scale, w2_ref = _make_weights(e, n, k, group_size, dtype)
@@ -70,6 +78,16 @@ def _run(
     hidden = torch.randn(m, k, device="cuda", dtype=dtype) / 10
     scores = torch.randn(m, e, device="cuda", dtype=dtype)
     topk_weights, topk_ids, _ = fused_topk(hidden, scores, topk, False)
+    ref_weights, ref_ids = topk_weights, topk_ids
+    if unrouted:
+        # Routes with expert -1 (padding of CUDA graph batches) add nothing,
+        # even with a weight that is not finite.
+        topk_ids = topk_ids.clone()
+        topk_ids[::2, -1] = -1
+        topk_weights = topk_weights.clone()
+        topk_weights[::2, -1] = float("nan")
+        ref_ids = topk_ids.clamp(min=0)
+        ref_weights = topk_weights.masked_fill(topk_ids < 0, 0)
 
     quant_config = int4_w4a16_moe_quant_config(
         w1_scale=w1_scale,
@@ -85,20 +103,24 @@ def _run(
         intermediate_size=n,
         in_dtype=dtype,
     )
-    kernel = mk.FusedMoEKernel(
-        MoEPrepareAndFinalizeNoDPEPModular(),
-        RDNAHybridW4A16Experts(moe_config=moe_config, quant_config=quant_config),
+    vllm_config = VllmConfig(
+        kernel_config=KernelConfig(rdna_hybrid_w4a16_moe_prefill=prefill)
     )
-
-    with set_current_vllm_config(VllmConfig()):
+    with set_current_vllm_config(vllm_config):
+        experts = RDNAHybridW4A16Experts(
+            moe_config=moe_config, quant_config=quant_config
+        )
+        assert experts._flydsl == (prefill == "flydsl")
+        kernel = mk.FusedMoEKernel(MoEPrepareAndFinalizeNoDPEPModular(), experts)
         ref = torch_experts(
             hidden,
             w1_ref,
             w2_ref,
-            topk_weight=topk_weights,
-            topk_ids=topk_ids,
+            topk_weight=ref_weights,
+            topk_ids=ref_ids,
             global_num_experts=e,
             apply_router_weights_on_input=apply_router_weight_on_input,
+            activation=activation,
         )
         out = kernel.apply(
             hidden_states=hidden,
@@ -106,7 +128,7 @@ def _run(
             w2=w2,
             topk_weights=topk_weights,
             topk_ids=topk_ids,
-            activation=MoEActivation.SILU,
+            activation=activation,
             global_num_experts=e,
             expert_map=None,
             apply_router_weight_on_input=apply_router_weight_on_input,
@@ -122,7 +144,7 @@ def _run(
     not rdna_hybrid_w4a16_moe_kernel_available(),
     reason="RDNA hybrid W4A16 MoE kernel is not available",
 )
-@pytest.mark.parametrize("m", [1, 4, 16, 64])
+@pytest.mark.parametrize("m", [1, 4, 6, 16, 64])
 @pytest.mark.parametrize(
     "n,k",
     [
@@ -131,13 +153,16 @@ def _run(
         # Qwen3.5-A3B gate_up (K=2048) and down (K=512): tuned decode paths.
         (1024, 2048),
         (2048, 512),
+        # 2048 B weight rows, padded by one cache line.
+        (256, 4096),
     ],
 )
 @pytest.mark.parametrize("e,topk", [(8, 1), (8, 2), (16, 4)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, workspace_init):
-    """HIP for decode (m <= 5), Triton for prefill."""
-    _run(m, n, k, e, topk, 128, dtype)
+@pytest.mark.parametrize("prefill", ["triton", "flydsl"])
+def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, prefill, workspace_init):
+    """HIP for decode (m <= 5), FlyDSL or Triton for prefill."""
+    _run(m, n, k, e, topk, 128, dtype, prefill=prefill)
 
 
 @pytest.mark.skipif(
@@ -145,9 +170,56 @@ def test_rdna_hybrid_w4a16_moe(m, n, k, e, topk, dtype, workspace_init):
     reason="RDNA hybrid W4A16 MoE kernel is not available",
 )
 @pytest.mark.parametrize("m", [1, 4, 16, 64])
-def test_rdna_hybrid_w4a16_moe_router_weight_on_input(m, workspace_init):
-    """Router weight is applied once (topk == 1 only): HIP and Triton."""
-    _run(m, 256, 256, 8, 1, 128, apply_router_weight_on_input=True)
+@pytest.mark.parametrize("prefill", ["triton", "flydsl"])
+def test_rdna_hybrid_w4a16_moe_router_weight_on_input(m, prefill, workspace_init):
+    """Router weight is applied once (topk == 1 only)."""
+    _run(m, 256, 256, 8, 1, 128, apply_router_weight_on_input=True, prefill=prefill)
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("apply_router_weight_on_input", [False, True])
+@pytest.mark.parametrize("prefill", ["triton", "flydsl"])
+def test_rdna_hybrid_w4a16_moe_prefill_unrouted(
+    apply_router_weight_on_input, prefill, workspace_init
+):
+    """Prefill drops routes with expert -1."""
+    _run(
+        16,
+        256,
+        256,
+        # The router weight is applied to the input only for top_k == 1.
+        8 if apply_router_weight_on_input else 64,
+        1 if apply_router_weight_on_input else 8,
+        128,
+        apply_router_weight_on_input=apply_router_weight_on_input,
+        prefill=prefill,
+        unrouted=True,
+    )
+
+
+@pytest.mark.skipif(
+    not rdna_hybrid_w4a16_moe_kernel_available(),
+    reason="RDNA hybrid W4A16 MoE kernel is not available",
+)
+@pytest.mark.parametrize("m", [16, 64])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_rdna_hybrid_w4a16_moe_flydsl_gelu_unrouted(m, dtype, workspace_init):
+    """FlyDSL prefill without the fused SiLU, and with routes of expert -1."""
+    _run(
+        m,
+        512,
+        2048,
+        16,
+        4,
+        128,
+        dtype,
+        prefill="flydsl",
+        activation=MoEActivation.GELU,
+        unrouted=True,
+    )
 
 
 @pytest.mark.skipif(
