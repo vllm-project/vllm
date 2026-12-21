@@ -1078,6 +1078,44 @@ def test_rdna3_nvfp4_weight_load_width():
         assert uneven.weight_groups_per_load(64, 4096) == 1
 
 
+def test_rdna35_nvfp4_prefill_schedules():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4WmmaConfig,
+        select_schedule,
+    )
+
+    def select(m, n, k, *, aligned=True, bf16=True, rdna35=True):
+        return select_schedule(
+            m, n, k, 20, is_rdna35=rdna35, aligned=aligned, bf16=bf16
+        ).config
+
+    register_tile = NvFp4WmmaConfig(
+        group_tile_m=128, waves_per_group_m=4, waves_per_group_n=1
+    )
+    for shape in [(207, 6656, 19968), (256, 6144, 6656), (512, 16384, 5120)]:
+        assert select(*shape) == register_tile
+
+    # Preserve the old schedules for evenly filled grids, deep K aligned to
+    # 1024, and other activation formats and architectures.
+    assert select(256, 5120, 6656).group_tile_m == 256
+    assert select(256, 5120, 17408).group_tile_m == 256
+    assert select(64, 34816, 5120).group_tile_n == 32
+    assert select(288, 4608, 6656).group_tile_m == 64
+    assert select(320, 16384, 5120).group_tile_m == 64
+    assert select(768, 6656, 19968).stage_k == 32
+    assert select(768, 6656, 33280).group_tile_m == 256
+    shape = (207, 6656, 19968)
+    assert select(*shape, aligned=False) != register_tile
+    assert select(*shape, bf16=False) != register_tile
+    assert select(*shape, rdna35=False) != register_tile
+
+    for m, rows, splits in [(208, 16, 8), (209, 16, 4), (288, 32, 4)]:
+        config = select(m, 96, 5120)
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert (config.group_tile_m, config.workgroup_split_k) == (rows, splits)
+        assert config.split_k == 1 and config.palette_in_lds
+
+
 def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4DotConfig,
@@ -1363,6 +1401,24 @@ def test_rdna_nvfp4_lds_reuse(k, unroll, left_in_registers):
 @pytest.mark.parametrize(
     ("checkpoint_format", "use_a16", "dtype", "n", "k", "rows"),
     [
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            96,
+            5120,
+            207,
+            id="rdna35-prefill-local-reduction",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            6144,
+            6656,
+            207,
+            id="rdna35-prefill-register-tile",
+        ),
         pytest.param(
             "compressed-tensors",
             True,

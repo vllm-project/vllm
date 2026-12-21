@@ -94,6 +94,10 @@ def select_config(
 ) -> NvFp4GemmConfig | NvFp4RowSplitConfig | None:
     """Pick a dot or WMMA schedule, or decode once for narrow, long prefill."""
     if bf16_aligned:
+        if not rdna3_fallback:
+            prefill = _select_rdna35_prefill(m, n, k, num_cu)
+            if prefill is not None:
+                return prefill
         narrow_prefill = _select_narrow_prefill(m, n, k, num_cu)
         if narrow_prefill is not None:
             if (
@@ -217,6 +221,72 @@ def select_config(
     ):
         return replace(config, palette_in_lds=True)
     return config
+
+
+def _select_rdna35_prefill(
+    m: int, n: int, k: int, num_cu: int
+) -> NvFp4WmmaConfig | None:
+    # On very narrow projections, reduce K in LDS instead of launching
+    # global split-K with a partial buffer and per-thread counters.
+    if 4 * num_cu <= n <= 5 * num_cu and n % 16 == 0 and k == 5120 and 144 < m < 384:
+        tiles = cdiv(m, 16) * (n // 16)
+        return NvFp4WmmaConfig(
+            group_tile_m=16 if m <= 256 else 32,
+            group_tile_n=16,
+            waves_per_group_n=1,
+            workgroup_split_k=8 if tiles <= 4 * num_cu else 4,
+            palette_in_lds=True,
+        )
+
+    if n % 512 or k % 512:
+        return None
+    column_tiles = n // 64
+    medium = 3 * num_cu <= column_tiles <= 6 * num_cu
+    wide = 11 * num_cu <= column_tiles <= 13 * num_cu and 4608 <= k <= 5632
+    even_grid = (n // 128) % num_cu == 0
+    # Five 64-row tiles avoid padding the last block out to 384 rows.
+    short_tail = (
+        272 < m <= 320
+        and not even_grid
+        and (
+            (medium and (k == 4096 or (k == 6656 and column_tiles <= 4 * num_cu)))
+            or wide
+        )
+    )
+    if short_tail or (m == 64 and column_tiles >= 24 * num_cu and 4608 <= k <= 5632):
+        return NvFp4WmmaConfig(
+            group_tile_m=64, group_tile_n=32, waves_per_group_m=2, waves_per_group_n=1
+        )
+
+    # Preserve the separate tail launch just above multiples of 256.
+    if not 192 < m <= 1024 or 0 < m % 256 <= 16:
+        return None
+    # Keep 128-column tiles when they already distribute evenly over CUs.
+    if even_grid:
+        return None
+
+    # Keeping A in registers reduces LDS from 54 KiB per 256x128 tile to
+    # 9 KiB per 128x64 tile. Deep K aligned to 1024 favors the wider tile.
+    mid_grid = medium and (
+        (6144 <= k <= 33792 and k % 1024 == 512)
+        or (k == 4096 and (m <= 256 or m > 512))
+    )
+    if mid_grid or (wide and m <= 512):
+        tile = NvFp4WmmaConfig(
+            group_tile_m=128,
+            waves_per_group_m=4,
+            waves_per_group_n=1,
+        )
+        # With six row tiles the wider schedule fills three full rows.
+        # For intermediate K a shallower stage still wins on LDS usage.
+        if 640 < m <= 768 and k >= 16384:
+            if k >= 32768:
+                return None
+            return replace(
+                tile, stage_k=32, k_unroll=4, lds_mode="swizzle", palette_in_lds=True
+            )
+        return tile
+    return None
 
 
 def _select_short_prefill(
