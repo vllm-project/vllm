@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import OrderedDict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -72,15 +71,18 @@ class ExpectedPrepareStoreOutput:
     evicted_keys: list[int]
 
 
-class _CountingOrderedDict(OrderedDict):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+class _CountingEvictionIndex:
+    def __init__(self, wrapped):
+        self._wrapped = wrapped
         self.items_yielded = 0
 
-    def items(self):
-        for item in super().items():
+    def __iter__(self):
+        for item in self._wrapped:
             self.items_yielded += 1
             yield item
+
+    def __getattr__(self, name: str):
+        return getattr(self._wrapped, name)
 
 
 def to_key(int_hash: int) -> OffloadKey:
@@ -214,6 +216,34 @@ def test_on_step_end_reports_the_stored_events_and_stats():
     assert result.stats is not None
     assert not result.pending
     assert manager.on_step_end(StepEndContext()).events == []
+
+
+def test_on_step_end_quarantines_a_fatal_store():
+    manager = make_cpu_manager(num_chunks=4)
+    stored = to_keys([1])
+    manager.prepare_store(stored, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    stored_chunk_id = manager._policy.get(stored[0]).chunk_id
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(
+                    stored,
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                    fatal=True,
+                )
+            ]
+        )
+    )
+
+    # The failed write left the index but its chunk stays out of the pool.
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert stored_chunk_id in manager._quarantined_chunk_ids
+    assert stored_chunk_id not in manager._free_list
+    with pytest.raises(AssertionError, match="quarantined chunks"):
+        manager.reset_cache()
 
 
 def test_on_step_end_completes_loads_and_failed_stores():
@@ -357,6 +387,90 @@ def test_drain_store_does_not_evict_the_requests_own_prefix():
     assert output is not None
     assert output.evicted_keys == to_keys([1])
     assert manager.lookup(to_key(1), ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("reused_by", ["prepare_load", "prepare_store"])
+def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
+    """A drained request's prefix may be chunks it reused from the cache, by
+    loading them or by offering chunks another request stored, as well as
+    chunks it stored. The drain keeps both, but not another request's reused
+    chunk, and retries what does not fit."""
+    manager = make_cpu_manager(num_chunks=5, cache_policy="lru")
+    for req_id, stored in (("writer", [1, 2]), ("other", [9])):
+        writer = make_req_context(req_id)
+        manager.prepare_store(to_keys(stored), writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.complete_store(to_keys(stored), writer, trigger=StoreTrigger.ON_COMPUTE)
+        manager.on_request_finished(writer)
+    # A live request reuses chunk 9; that does not protect it from this drain.
+    reader = make_req_context("reader")
+    manager.prepare_load(to_keys([9]), reader)
+    manager.complete_load(to_keys([9]), reader)
+
+    # The request reuses chunks 1 and 2, then stores chunk 3 itself.
+    ctx = make_req_context("drain")
+    if reused_by == "prepare_load":
+        manager.prepare_load(to_keys([1, 2]), ctx)
+        manager.complete_load(to_keys([1, 2]), ctx)
+    else:
+        output = manager.prepare_store(
+            to_keys([1, 2]), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert output is not None
+        assert output.keys_to_store == []
+    manager.prepare_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    manager.complete_store(to_keys([3]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # One chunk is free and four are evictable, but only chunk 9 is not the
+    # request's prefix, so two of the three offered chunks fit.
+    output = manager.prepare_store(
+        to_keys([4, 5, 6]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == to_keys([4, 5])
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == to_keys([9])
+    manager.complete_store(to_keys([4, 5]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+    # Nothing is free and every evictable chunk is the request's prefix.
+    output = manager.prepare_store(
+        to_keys([6]), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+    )
+    assert output is not None
+    assert output.keys_to_store == []
+    assert output.keys_to_retry == to_keys([6])
+    assert output.evicted_keys == []
+    for key in to_keys([1, 2, 3, 4, 5]):
+        assert manager.lookup(key, ctx) is LookupResult.HIT
+
+    # Outside a drain the same store may evict the reused prefix.
+    output = manager.prepare_store(to_keys([6]), ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == to_keys([6])
+    assert output.evicted_keys == to_keys([2])
+    assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("eviction_policy", ["lru", "arc"])
+def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=eviction_policy)
+    prefix, suffix, other = to_keys([1, 2, 9])
+    writer = make_req_context("writer")
+    unrelated = make_req_context("other")
+    ctx = make_req_context("drain")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([prefix], writer, trigger=trigger)
+    manager.prepare_store([other], unrelated, trigger=trigger)
+
+    offer = manager.prepare_store([prefix, suffix], ctx, trigger=trigger)
+    assert offer is not None and offer.keys_to_retry == [suffix]
+    manager.complete_store([prefix], writer, trigger=trigger)
+    manager.complete_store([other], unrelated, trigger=trigger)
+
+    drain = manager.prepare_store(offer.keys_to_retry, ctx, trigger=trigger, drain=True)
+    assert drain is not None and drain.evicted_keys == [other]
+    manager.complete_store(drain.keys_to_store, ctx, trigger=trigger)
+    assert manager.lookup(prefix, ctx) is LookupResult.HIT
+    assert manager.lookup(suffix, ctx) is LookupResult.HIT
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
@@ -1268,14 +1382,11 @@ class TestARCPolicy:
         arc_policy.target_t1_size = 64
 
         protected = {keys[0], keys[2], keys[255]}
-        arc_policy.t1[keys[1]].ref_cnt = 1
-        arc_policy.t2[keys[254]].ref_cnt = 1
+        cpu_manager.prepare_load([keys[1], keys[254]], _EMPTY_REQ_CTX)
 
         num_evictions = 124
         num_t1_evictions = len(arc_policy.t1) - int(arc_policy.target_t1_size) + 1
         num_t2_evictions = num_evictions - num_t1_evictions
-        t1_order = list(arc_policy.t1)
-        t2_order = list(arc_policy.t2)
         expected_t1 = [
             key
             for key, chunk in arc_policy.t1.items()
@@ -1286,13 +1397,17 @@ class TestARCPolicy:
             for key, chunk in arc_policy.t2.items()
             if chunk.ref_cnt == 0 and key not in protected
         ][:num_t2_evictions]
-        expected_t1_scans = t1_order.index(expected_t1[-1]) + 1
-        expected_t2_scans = t2_order.index(expected_t2[-1]) + 1
+        # Pinned keys are absent from the evictable indexes; only protected
+        # evictable keys preceding the last selected key are skipped.
+        expected_t1_scans = num_t1_evictions + 2
+        expected_t2_scans = num_t2_evictions + 1
 
-        counting_t1 = _CountingOrderedDict(arc_policy.t1)
-        counting_t2 = _CountingOrderedDict(arc_policy.t2)
-        arc_policy.t1 = counting_t1
-        arc_policy.t2 = counting_t2
+        counting_t1 = _CountingEvictionIndex(arc_policy._indexes[False][False])
+        counting_t2 = _CountingEvictionIndex(arc_policy._indexes[True][False])
+        arc_policy._indexes = (
+            (counting_t1, arc_policy._indexes[False][True]),
+            (counting_t2, arc_policy._indexes[True][True]),
+        )
 
         evicted = arc_policy.evict(num_evictions, protected)
 
@@ -1316,8 +1431,7 @@ class TestARCPolicy:
         t1_order = list(arc_policy.t1)
         t2_order = list(arc_policy.t2)
         protected = set(t1_order[1:3])
-        for key in t1_order[3:]:
-            arc_policy.t1[key].ref_cnt = 1
+        cpu_manager.prepare_load(t1_order[3:], _EMPTY_REQ_CTX)
 
         # Selecting the sole eligible T1 entry leaves virtual_t1_size above
         # the target, so each remaining selection must retry T1 then use T2.
@@ -1329,16 +1443,20 @@ class TestARCPolicy:
         assert eligible_t1 == t1_order[:1]
         assert len(t1_order) - 1 >= int(arc_policy.target_t1_size)
 
-        counting_t1 = _CountingOrderedDict(arc_policy.t1)
-        counting_t2 = _CountingOrderedDict(arc_policy.t2)
-        arc_policy.t1 = counting_t1
-        arc_policy.t2 = counting_t2
+        counting_t1 = _CountingEvictionIndex(arc_policy._indexes[False][False])
+        counting_t2 = _CountingEvictionIndex(arc_policy._indexes[True][False])
+        arc_policy._indexes = (
+            (counting_t1, arc_policy._indexes[False][True]),
+            (counting_t2, arc_policy._indexes[True][True]),
+        )
 
         evicted = arc_policy.evict(3, protected)
 
         assert evicted is not None
         assert [key for key, _ in evicted] == [t1_order[0], *t2_order]
-        assert counting_t1.items_yielded == len(t1_order)
+        # Only the 3 evictable T1 entries are indexed; the 3 pinned entries are
+        # never scanned.
+        assert counting_t1.items_yielded == 3
         assert counting_t2.items_yielded == len(t2_order)
 
     @pytest.mark.parametrize(
@@ -1377,19 +1495,21 @@ class TestARCPolicy:
         assert list(policy.t2) == to_keys([6, 5])
         manager.prepare_load(to_keys(pinned), _EMPTY_REQ_CTX)
 
-        counting_t1 = _CountingOrderedDict(policy.t1)
-        counting_t2 = _CountingOrderedDict(policy.t2)
-        policy.t1 = counting_t1
-        policy.t2 = counting_t2
-        before = [list(q.items()) for q in (policy.t1, policy.t2, policy.b1, policy.b2)]
-        counting_t1.items_yielded = counting_t2.items_yielded = 0
+        counting_t1 = _CountingEvictionIndex(policy._indexes[False][False])
+        counting_t2 = _CountingEvictionIndex(policy._indexes[True][False])
+        policy._indexes = (
+            (counting_t1, policy._indexes[False][True]),
+            (counting_t2, policy._indexes[True][True]),
+        )
+        t1_evictable_before = len(counting_t1.tail) + len(counting_t1.sorted_ranks)
+        t2_evictable_before = len(counting_t2.tail) + len(counting_t2.sorted_ranks)
         output = manager.prepare_store(
             to_keys(protected + new_keys),
             _EMPTY_REQ_CTX,
             trigger=StoreTrigger.ON_COMPUTE,
         )
-        assert counting_t1.items_yielded <= len(before[0])
-        assert counting_t2.items_yielded <= len(before[1])
+        assert counting_t1.items_yielded <= t1_evictable_before
+        assert counting_t2.items_yielded <= t2_evictable_before
 
         # Each eviction makes room for one new key. The rest is not consumed.
         stored_keys = new_keys[: len(expected_evicted)]
@@ -1848,6 +1968,61 @@ def test_store_threshold_counts_again_for_a_reused_request_id():
     )
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+def test_reset_cache_preserves_store_threshold_counts_and_deduplicates_live_request():
+    """Admission history survives reset_cache, while a live request spanning the
+    reset still counts each key at most once."""
+    manager = make_cpu_manager(num_chunks=4, store_threshold=2)
+    key = to_key(1)
+    live_req = make_req_context("req-1")
+
+    first = manager.prepare_store([key], live_req, trigger=StoreTrigger.ON_COMPUTE)
+    assert first is not None
+    assert first.keys_to_store == []
+    assert manager.counts == {key: 1}
+
+    manager.reset_cache()
+    assert manager.counts == {key: 1}
+
+    # Re-offering from the same in-flight request must not double-count.
+    same_req_after_reset = manager.prepare_store(
+        [key], live_req, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert same_req_after_reset is not None
+    assert same_req_after_reset.keys_to_store == []
+    assert manager.counts == {key: 1}
+    stats = manager.get_stats()
+    assert stats is not None
+    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+
+    # A distinct request after reset still benefits from the preserved history.
+    other_req_after_reset = manager.prepare_store(
+        [key], make_req_context("req-2"), trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert other_req_after_reset is not None
+    assert other_req_after_reset.keys_to_store == [key]
+    assert manager.counts == {key: 2}
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_request_with_only_counted_keys_can_finish_after_reset(cache_policy: str):
+    manager = make_cpu_manager(
+        num_chunks=2, cache_policy=cache_policy, store_threshold=2
+    )
+    ctx = make_req_context("req")
+    key = to_key(1)
+
+    output = manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == []
+    assert manager.counts == {key: 1}
+
+    manager.reset_cache()
+    manager.on_request_finished(ctx)
+
+    assert manager.counts == {key: 1}
+    assert ctx.req_id not in manager._request_accesses
 
 
 @pytest.mark.parametrize("restarted", [False, True])
