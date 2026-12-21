@@ -1762,15 +1762,18 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "Qwen4Exp PLE/QSA does not support dual-batch overlap or microbatching"
             )
         spec_config = vllm_config.speculative_config
-        if spec_config is not None and spec_config.method not in {
-            "mtp",
-            "ngram",
-            "ngram_gpu",
-        }:
-            raise NotImplementedError(
-                "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+        if spec_config is not None:
+            supports_aux_spec = (
+                current_platform.is_cuda_alike() or current_platform.is_out_of_tree()
             )
+            supported_methods = {"mtp", "ngram", "ngram_gpu"}
+            if supports_aux_spec:
+                supported_methods.update({"dflash", "dspark", "extract_hidden_states"})
+            if spec_config.method not in supported_methods:
+                raise NotImplementedError(
+                    "Qwen4Exp supports only the following speculative decoding "
+                    f"methods on this platform: {sorted(supported_methods)}"
+                )
         if current_platform.is_cpu():
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 
@@ -2087,8 +2090,8 @@ class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
         model_config.hf_config.embedding_size = model_config.hf_config.num_labels
 
 
-class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
-    """Model config verification for vLLM-native Mistral Large 5."""
+class Mistral5ForCausalLMConfig(VerifyAndUpdateConfig):
+    """Model config verification for vLLM-native Mistral 5."""
 
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2099,7 +2102,7 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         if config_utils.is_runtime_default(kernel_config.enable_flashinfer_autotune):
             kernel_config.enable_flashinfer_autotune = False
             logger.info_once(
-                "MistralLarge5: FlashInfer autotuning disabled (pinned MoE tactics)."
+                "Mistral5: FlashInfer autotuning disabled (pinned MoE tactics)."
             )
 
         model_config = vllm_config.model_config
@@ -2109,12 +2112,12 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
         cache_config = vllm_config.cache_config
         if getattr(text_config, "index_topk", None):
             _set_deepseek_indexer_logits_dtype(vllm_config)
-            # Default to fp8_ds_mla KV cache for MistralLarge5 DSA layers to
+            # Default to fp8_ds_mla KV cache for Mistral5 DSA layers to
             # halve KV-cache footprint with matching accuracy; pass
             # --kv-cache-dtype to override.
             if cache_config.cache_dtype == "auto":
                 cache_config.cache_dtype = "fp8_ds_mla"
-                logger.info_once("Using fp8_ds_mla kv-cache for MistralLarge5 DSA")
+                logger.info_once("Using fp8_ds_mla kv-cache for Mistral5 DSA")
             if not cache_config.user_specified_block_size:
                 cache_config.block_size = 64
 
@@ -2127,7 +2130,23 @@ class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
             from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
             mm_config.mm_encoder_attn_backend = AttentionBackendEnum.TORCH_SDPA
-            logger.info_once("MistralLarge5: using TORCH_SDPA for ViT on Blackwell.")
+            logger.info_once("Mistral5: using TORCH_SDPA for ViT on Blackwell.")
+
+
+class Qwen3VLNemotronEmbedModelConfig(VerifyAndUpdateConfig):
+    """Force bidirectional attention for NVIDIA Nemotron Colembed VL models.
+
+    Official HF `Qwen3VLNemotronEmbedTextModel` sets `is_causal=False` on every
+    text layer. The checkpoint `config.json` omits `is_causal`, so without this
+    hook vLLM would run the retrieval model as a causal decoder.
+    """
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # `hf_text_config` is the text sub-config for VL models and the config
+        # itself otherwise; set both so the check in `Qwen3DecoderLayer` sees it.
+        model_config.hf_config.is_causal = False
+        model_config.hf_text_config.is_causal = False
 
 
 class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2264,6 +2283,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
 
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
+    "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
@@ -2308,8 +2328,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
-    "MistralLarge5ForCausalLM": MistralLarge5ForCausalLMConfig,
-    "MistralLarge5ForConditionalGeneration": MistralLarge5ForCausalLMConfig,
+    "Mistral5ForCausalLM": Mistral5ForCausalLMConfig,
+    "Mistral5ForConditionalGeneration": Mistral5ForCausalLMConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,
@@ -2332,6 +2352,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
+    "Qwen3VLNemotronEmbedModel": Qwen3VLNemotronEmbedModelConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
     "Qwen3_5ForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen3_5ForSlotDecision": Qwen3_5ForSlotDecisionConfig,
@@ -2339,6 +2360,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Clef2ForJointSchema": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
