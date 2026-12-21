@@ -134,6 +134,18 @@ def test_auto_discovered_protected_routes_require_auth(task_routes):
             f"[{task}] {test_method} {test_path} should accept valid token"
         )
 
+        resp = client.request(
+            test_method,
+            test_path,
+            headers=[
+                ("Authorization", "Bearer 3rd-party-token"),
+                ("Authorization", "Bearer valid-token"),
+            ],
+        )
+        assert resp.status_code == 200, (
+            f"[{task}] {test_method} {test_path} should accept valid token"
+        )
+
 
 def test_auto_discovered_unprotected_routes_no_auth(task_routes):
     """For every auto-discovered route that does NOT start with a guarded
