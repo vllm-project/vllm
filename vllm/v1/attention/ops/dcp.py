@@ -1007,7 +1007,17 @@ def _dcp_a2a_unpack_combine(
     return_lse: bool,
     is_lse_base_on_e: bool,
 ) -> DispatchSpec:
-    world_size, num_tokens, h_per_rank, _ = recv_buffer.shape
+    if recv_buffer.ndim != 4:
+        raise ValueError(
+            "recv_buffer must be 4-D [N, B, H, D + pack], "
+            f"got {tuple(recv_buffer.shape)}"
+        )
+    world_size, num_tokens, h_per_rank, recv_last_dim = recv_buffer.shape
+    if recv_last_dim != head_dim + lse_pack_dim:
+        raise ValueError(
+            "recv_buffer last dimension must be head_dim + lse_pack_dim "
+            f"({head_dim + lse_pack_dim}), got {recv_last_dim}"
+        )
     grid = (num_tokens, h_per_rank, 1)
     return grid, dict(
         recv_ptr=recv_buffer,

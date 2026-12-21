@@ -433,6 +433,104 @@ class TestPackedA2AKernels:
     @pytest.mark.skipif(
         torch.accelerator.device_count() < 1, reason="CUDA is required."
     )
+    @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16", "float32"])
+    def test_pack_unpack_combine_honors_strided_recv_buffer(self, dtype_name: str):
+        from vllm.v1.attention.ops.dcp import (
+            _dcp_a2a_lse_pack_dim,
+            _dcp_a2a_pack_send,
+            _dcp_a2a_unpack_combine,
+        )
+
+        torch.manual_seed(0)
+        dtype = _dtype_from_name(dtype_name)
+        device = torch.device("cuda")
+        world_size, B, h_per_rank, D = 4, 7, 2, 32
+        H = world_size * h_per_rank
+        cp_attn_out = torch.randn(B, H, D, device=device, dtype=dtype)
+        cp_attn_lse = torch.randn(B, H, device=device, dtype=dtype)
+        lse_pack_dim = _dcp_a2a_lse_pack_dim(dtype)
+        send_buffer = torch.empty(
+            (world_size, B, h_per_rank, D + lse_pack_dim),
+            device=device,
+            dtype=dtype,
+        )
+        _dcp_a2a_pack_send(
+            cp_attn_out,
+            cp_attn_lse,
+            send_buffer,
+            None,
+            None,
+            has_mask=False,
+            world_size=world_size,
+            h_per_rank=h_per_rank,
+            head_dim=D,
+            lse_pack_dim=lse_pack_dim,
+        )
+        backing = torch.empty(
+            (world_size, B, h_per_rank, 2 * (D + lse_pack_dim)),
+            device=device,
+            dtype=dtype,
+        )
+        backing[..., 0::2] = send_buffer
+        strided_recv = backing[..., 0::2]
+        assert strided_recv.stride(3) == 2
+
+        out = torch.empty((B, h_per_rank, D), device=device, dtype=dtype)
+        out_lse = torch.empty((B, h_per_rank), device=device, dtype=torch.float32)
+        _dcp_a2a_unpack_combine(
+            strided_recv,
+            out,
+            out_lse,
+            head_dim=D,
+            lse_pack_dim=lse_pack_dim,
+            return_lse=True,
+            is_lse_base_on_e=True,
+        )
+        expected_out, expected_lse = _packed_a2a_reference(
+            cp_attn_out, cp_attn_lse, world_size, h_per_rank, True
+        )
+        _assert_packed_a2a_close(out, expected_out, dtype)
+        torch.testing.assert_close(out_lse, expected_lse, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.skipif(
+        torch.accelerator.device_count() < 1, reason="CUDA is required."
+    )
+    def test_unpack_combine_rejects_truncated_recv_buffer(self):
+        from vllm.v1.attention.ops.dcp import (
+            _dcp_a2a_lse_pack_dim,
+            _dcp_a2a_unpack_combine,
+        )
+
+        dtype = torch.bfloat16
+        device = torch.device("cuda")
+        world_size, num_tokens, h_per_rank, head_dim = 2, 3, 1, 16
+        lse_pack_dim = _dcp_a2a_lse_pack_dim(dtype)
+        backing = torch.zeros(
+            (world_size, num_tokens, h_per_rank, 2 * (head_dim + lse_pack_dim)),
+            device=device,
+            dtype=dtype,
+        )
+        recv_view = backing[..., 0::2][..., :head_dim]
+        out = torch.empty(
+            (num_tokens, h_per_rank, head_dim), device=device, dtype=dtype
+        )
+        out_lse = torch.empty(
+            (num_tokens, h_per_rank), device=device, dtype=torch.float32
+        )
+        with pytest.raises(ValueError, match="last dimension"):
+            _dcp_a2a_unpack_combine(
+                recv_view,
+                out,
+                out_lse,
+                head_dim=head_dim,
+                lse_pack_dim=lse_pack_dim,
+                return_lse=True,
+                is_lse_base_on_e=True,
+            )
+
+    @pytest.mark.skipif(
+        torch.accelerator.device_count() < 1, reason="CUDA is required."
+    )
     def test_empty_seq_lens_ignore_undefined_output(self):
         from vllm.v1.attention.ops.dcp import (
             _dcp_a2a_lse_pack_dim,
