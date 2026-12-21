@@ -6,6 +6,9 @@ Run `pytest tests/kernels/quantization/test_cutlass_scaled_mm.py`.
 """
 
 import random
+import subprocess
+import sys
+import textwrap
 
 import pytest
 import torch
@@ -55,6 +58,60 @@ UNALIGNED_MNK_FACTORS = [
 CUDA_DEVICES = [
     f"cuda:{i}" for i in range(1 if torch.accelerator.device_count() == 1 else 2)
 ]
+
+EMPTY_BATCH_CASES = {
+    "fp8": """
+        import torch
+        from vllm import _custom_ops as ops
+
+        a = torch.empty((0, 128), device="cuda", dtype=torch.float8_e4m3fn)
+        b = torch.empty((128, 128), device="cuda", dtype=torch.float8_e4m3fn).t()
+        scale = torch.ones((1, 1), device="cuda", dtype=torch.float32)
+        out = ops.cutlass_scaled_mm(a, b, scale, scale, torch.bfloat16)
+        assert out.shape == (0, 128), out.shape
+        assert out.dtype == torch.bfloat16, out.dtype
+    """,
+    "int8": """
+        import torch
+        from vllm import _custom_ops as ops
+
+        a = torch.empty((0, 128), device="cuda", dtype=torch.int8)
+        b = torch.empty((128, 128), device="cuda", dtype=torch.int8).t()
+        scale = torch.ones((1, 1), device="cuda", dtype=torch.float32)
+        out = ops.cutlass_scaled_mm(a, b, scale, scale, torch.bfloat16)
+        assert out.shape == (0, 128), out.shape
+    """,
+    "int8_azp_per_tensor": """
+        import torch
+        from vllm import _custom_ops as ops
+
+        a = torch.empty((0, 128), device="cuda", dtype=torch.int8)
+        b = torch.empty((128, 128), device="cuda", dtype=torch.int8).t()
+        scale_a = torch.ones((1, 1), device="cuda", dtype=torch.float32)
+        scale_b = torch.ones((1, 128), device="cuda", dtype=torch.float32)
+        azp_adj = torch.ones((1, 128), device="cuda", dtype=torch.int32)
+        bias = torch.zeros((128,), device="cuda", dtype=torch.bfloat16)
+        out = ops.cutlass_scaled_mm_azp(
+            a, b, scale_a, scale_b, torch.bfloat16, azp_adj, None, bias
+        )
+        assert out.shape == (0, 128), out.shape
+    """,
+    "int8_azp_per_token": """
+        import torch
+        from vllm import _custom_ops as ops
+
+        a = torch.empty((0, 128), device="cuda", dtype=torch.int8)
+        b = torch.empty((128, 128), device="cuda", dtype=torch.int8).t()
+        scale_a = torch.empty((0, 1), device="cuda", dtype=torch.float32)
+        scale_b = torch.ones((1, 128), device="cuda", dtype=torch.float32)
+        azp_adj = torch.ones((1, 128), device="cuda", dtype=torch.int32)
+        azp = torch.empty((0, 1), device="cuda", dtype=torch.int32)
+        out = ops.cutlass_scaled_mm_azp(
+            a, b, scale_a, scale_b, torch.bfloat16, azp_adj, azp, None
+        )
+        assert out.shape == (0, 128), out.shape
+    """,
+}
 
 # -1 means full extent in that dimension
 TENSORWISE_GROUP_SHAPE = (-1, -1)
@@ -145,6 +202,34 @@ def cutlass_int8_gemm_helper(
     torch.testing.assert_close(out, baseline, rtol=1e-1, atol=1e0)
 
     opcheck(torch.ops._C.cutlass_scaled_mm, (out, a, b, scale_a, scale_b, bias))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            "fp8",
+            marks=pytest.mark.skipif(
+                not current_platform.has_device_capability(89),
+                reason="FP8 is not supported on this GPU type.",
+            ),
+        ),
+        "int8",
+        "int8_azp_per_tensor",
+        "int8_azp_per_token",
+    ],
+)
+def test_cutlass_scaled_mm_empty_batch(case: str):
+    result = subprocess.run(
+        [sys.executable, "-c", textwrap.dedent(EMPTY_BATCH_CASES[case])],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, (
+        f"empty batch exited with {result.returncode}\n"
+        f"stdout:\n{result.stdout[-2000:]}\nstderr:\n{result.stderr[-2000:]}"
+    )
 
 
 @pytest.mark.parametrize("m,n,k", MNK_FACTORS)
