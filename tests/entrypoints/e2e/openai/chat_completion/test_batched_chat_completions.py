@@ -32,7 +32,10 @@ def default_server_args():
 
 @pytest.fixture(scope="module")
 def server(default_server_args):
-    env = {"VLLM_MAX_COMPLETION_PROMPTS": str(MAX_BATCH_CONVERSATIONS)}
+    env = {
+        "VLLM_MAX_COMPLETION_PROMPTS": str(MAX_BATCH_CONVERSATIONS),
+        "VLLM_MAX_BATCH_CHAT_SHARED_ITEMS": "128",
+    }
     with RemoteOpenAIServer(
         MODEL_NAME, default_server_args, env_dict=env
     ) as remote_server:
@@ -145,6 +148,25 @@ async def test_batched_chat_completions_rejects_too_many_conversations(
     error = response.json()["error"]
     assert error["param"] == "body.messages"
     assert f"at most {MAX_BATCH_CONVERSATIONS} items" in error["message"]
+
+
+@pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")
+@pytest.mark.asyncio
+async def test_batch_rejects_excess_shared_items(server: RemoteOpenAIServer) -> None:
+    conversation = [{"role": "user", "content": "Hello"}]
+    async with httpx.AsyncClient() as http_client:
+        response = await http_client.post(
+            server.url_for("v1/chat/completions/batch"),
+            json={
+                "model": MODEL_NAME,
+                "messages": [conversation] * 2,
+                "chat_template_kwargs": {"options": list(range(64))},
+            },
+            timeout=60,
+        )
+
+    assert response.status_code == 400, response.text
+    assert "shared items" in response.json()["error"]["message"]
 
 
 @pytest.mark.skip_rust_frontend("does not serve /v1/chat/completions/batch")

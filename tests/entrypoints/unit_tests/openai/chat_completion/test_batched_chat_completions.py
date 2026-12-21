@@ -258,6 +258,26 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
 
 
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"logit_bias": {"1": 0.5, "2": 1.0}},
+        {"structured_outputs": {"json": {"type": "object"}}},
+        {"response_format": {"type": "json_object"}, "temperature": 0},
+        {"extra_field": [[{}]]},
+    ],
+)
+def test_batch_shared_item_limit(monkeypatch, fields):
+    monkeypatch.setenv("VLLM_MAX_BATCH_CHAT_SHARED_ITEMS", "6")
+    conversation = [{"role": "user", "content": "Hello"}]
+    request = BatchChatCompletionRequest(messages=[conversation] * 2, **fields)
+    assert len(request.messages) == 2
+
+    with pytest.raises(VLLMValidationError, match="shared items"):
+        BatchChatCompletionRequest(messages=[conversation] * 3, **fields)
+
+
+@pytest.mark.skip_global_cleanup
 def test_batch_rejects_kv_transfer_prompt_token_ids():
     """One pre-tokenized prompt cannot stand in for every conversation."""
     with pytest.raises(
