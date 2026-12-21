@@ -586,7 +586,9 @@ def test_kimi_image_pcp_matches_unpartitioned(vllm_runner, image_assets, archite
     ),
     reason="This test uses FA3 on SM90 or FA4 on SM100-family GPUs",
 )
-@pytest.mark.parametrize("case", ["diffkv", "helix", "helix_mha", "unused_q_proj"])
+@pytest.mark.parametrize(
+    "case", ["diffkv", "helix", "helix_mha", "unused_q_proj", "draft"]
+)
 @multi_gpu_test(num_gpus=2)
 def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
     """DCP matches TP whether the model uses a separate Q projection group or not."""
@@ -606,8 +608,17 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
         max_position_embeddings=128,
     )
     backend = "FLASH_ATTN"
+    speculative_config = None
     if case in ("helix", "helix_mha"):
         config = Qwen3Config(**common, num_key_value_heads=2, head_dim=64)
+    elif case == "draft":
+        config = Qwen3Config(**common, num_key_value_heads=1, head_dim=64)
+        speculative_config = {
+            "method": "draft_model",
+            "model": str(tmp_path),
+            "num_speculative_tokens": 2,
+            "draft_decode_context_parallel_size": 1,
+        }
     elif case == "unused_q_proj":
         config = Gemma2Config(
             **common, num_key_value_heads=1, head_dim=64, layer_types=["full_attention"]
@@ -645,6 +656,7 @@ def test_flash_attention_dcp_matches_tp(vllm_runner, tmp_path, case):
             tensor_parallel_size=2,
             tensor_parallel_group_sizes=tp_groups,
             decode_context_parallel_size=dcp_size,
+            speculative_config=speculative_config,
             distributed_executor_backend="mp",
             attention_config={"backend": backend},
             max_model_len=128,

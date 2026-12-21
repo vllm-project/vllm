@@ -2267,8 +2267,12 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
-        if self.model_config is not None and hasattr(
-            self.model_config.hf_text_config, "index_topk"
+        # Draft loaders can rebuild this config with the target's model_config.
+        spec = self.speculative_config
+        if (
+            self.model_config is not None
+            and hasattr(self.model_config.hf_text_config, "index_topk")
+            and (spec is None or self.parallel_config is spec.target_parallel_config)
         ):
             self.attention_config.set_shardq_defaults(self.parallel_config)
 

@@ -1652,6 +1652,18 @@ _DCP_BY_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
 _QUERIED_GROUPS: set[GroupCoordinator] = set()
 
 
+@contextmanager
+def without_parallel_group_overrides() -> Generator[None]:
+    """Build draft layers with the model-wide process groups."""
+    global _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP
+    saved = _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP
+    _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP = {}, {}, {}
+    try:
+        yield
+    finally:
+        _TP_BY_GROUP, _PCP_BY_GROUP, _DCP_BY_GROUP = saved
+
+
 def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
     """The TP group of the layers in `parallel_group`, by default the model's."""
     assert _TP is not None, "tensor model parallel group is not initialized"
