@@ -24,7 +24,6 @@ import pytest
 import torch
 import zmq.asyncio
 from huggingface_hub.utils import httpx
-
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
@@ -3367,14 +3366,14 @@ def test_layerwise_explicit_start_preserves_final_tail(
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("token_start", [None, 64])
 def test_layerwise_suffix_progress_waits_for_complete_blocks(token_start):
-    kwargs = dict(
-        source=tuple(range(10, 20)),
-        destination=(100, 101, 102, 103, 104, 105),
-        token_start=token_start,
-        token_end=159,
-        block_size=16,
-        final=False,
-    )
+    kwargs = {
+        "source": tuple(range(10, 20)),
+        "destination": (100, 101, 102, 103, 104, 105),
+        "token_start": token_start,
+        "token_end": 159,
+        "block_size": 16,
+        "final": False,
+    }
     assert _build_pending_block_slice(**kwargs, available=79, sent=None) is None
     first = _build_pending_block_slice(**kwargs, available=80, sent=None)
     assert first is not None
@@ -3503,6 +3502,227 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
     _, payload = sock.send_multipart.call_args[0][0]
     response = worker._xfer_resp_decoder.decode(payload)
     assert response.status == MooncakeXferResponseStatus.LAYOUT_MISS
+
+
+def test_peer_layout_id_change_invalidates_transfer_backend_peer():
+    """A new layout_id on the same peer session invalidates cached peer handles."""
+    worker = _packed_mla_worker([0])
+    req_blocks = {"d": ("xfer", [[1]])}
+    invalidated: list[str] = []
+    worker.transfer_backend.invalidate_peer = invalidated.append  # type: ignore[method-assign]
+
+    def handshake(layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
+            remote_hostname="peer",
+            remote_port=9,
+            layout_id=layout_id,
+        )
+
+    assert worker._prepare_push_plan(handshake(1)) is not None
+    assert invalidated == []
+    # Repeating the same layout_id does not invalidate.
+    assert worker._prepare_push_plan(handshake(1)) is not None
+    assert invalidated == []
+    # A new layout_id for the same peer session invalidates once.
+    assert worker._prepare_push_plan(handshake(3)) is not None
+    assert invalidated == ["peer:9"]
+
+
+def test_peer_layout_lookup_refreshes_layout_id_lru_and_eviction_invalidates_peer(
+    monkeypatch,
+):
+    """Short handshakes refresh _peer_layout_ids LRU and evictions invalidate."""
+    monkeypatch.setattr(mooncake_connector, "_MAX_PEER_LAYOUTS", 2)
+    worker = _packed_mla_worker([0])
+    req_blocks = {"d": ("xfer", [[1]])}
+    invalidated: list[str] = []
+    worker.transfer_backend.invalidate_peer = invalidated.append  # type: ignore[method-assign]
+
+    def full_handshake(host: str, layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
+            remote_hostname=host,
+            remote_port=9,
+            layout_id=layout_id,
+        )
+
+    def short_handshake(host: str, layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            _short_xfer_meta(worker, layout_id, req_blocks),
+            remote_hostname=host,
+        )
+
+    assert worker._prepare_push_plan(full_handshake("peer-1", 1)) is not None
+    assert worker._prepare_push_plan(full_handshake("peer-2", 1)) is not None
+    # Refresh peer-1 via a steady-state short handshake so peer-2 becomes LRU.
+    assert worker._lookup_peer_layout(short_handshake("peer-1", 1)) is not None
+    assert worker._prepare_push_plan(full_handshake("peer-3", 1)) is not None
+    assert invalidated == ["peer-2:9"]
+    assert list(worker._peer_layout_ids.keys()) == ["peer-1:9", "peer-3:9"]
+    # Evicted peer's old layout is rejected before sending, and reconnecting
+    # with a full handshake defensively invalidates any previously cached handle.
+    assert worker._is_stale_peer_layout("peer-2:9", 1)
+    assert not worker._is_stale_peer_layout("peer-1:9", 1)
+    assert worker._prepare_push_plan(full_handshake("peer-2", 2)) is not None
+    assert invalidated == ["peer-2:9", "peer-2:9", "peer-1:9"]
+
+
+def test_stale_peer_layout_rejected_before_sending():
+    """Requests whose peer layout_id was superseded must not call _send_blocks."""
+    worker = _packed_mla_worker([0])
+    req_blocks = {"d": ("xfer", [[1]])}
+    send_mock = MagicMock(return_value=None)
+    worker._send_blocks = send_mock  # type: ignore[method-assign]
+
+    def handshake(layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
+            remote_hostname="peer",
+            remote_port=9,
+            layout_id=layout_id,
+        )
+
+    assert worker._prepare_push_plan(handshake(1)) is not None
+    assert worker._prepare_push_plan(handshake(2)) is not None
+
+    arr = np.asarray([0x1000], dtype=np.uint64)
+    err = worker._send_blocks_for_layout("peer:9", arr, arr, arr, 1)
+    assert err is not None and "no longer current" in err
+    send_mock.assert_not_called()
+
+    assert worker._send_blocks_for_layout("peer:9", arr, arr, arr, 2) is None
+    send_mock.assert_called_once_with("peer:9", arr, arr, arr)
+
+
+def test_delayed_superseded_handshake_cannot_overwrite_current_layout():
+    """Out-of-order full handshakes for an older layout are rejected (3 -> 5 -> 3)."""
+    worker = _packed_mla_worker([0])
+    req_blocks = {"d": ("xfer", [[1]])}
+    invalidated: list[str] = []
+    worker.transfer_backend.invalidate_peer = invalidated.append  # type: ignore[method-assign]
+
+    def handshake(layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
+            remote_hostname="peer",
+            remote_port=9,
+            layout_id=layout_id,
+        )
+
+    assert worker._prepare_push_plan(handshake(3)) is not None
+    assert worker._prepare_push_plan(handshake(5)) is not None
+    assert invalidated == ["peer:9"]
+
+    # Delayed arrival of superseded layout 3 must be rejected without
+    # reactivating 3 or invalidating current layout 5.
+    with pytest.raises(ValueError, match="no longer current"):
+        worker._prepare_push_plan(handshake(3))
+    assert worker._peer_layout_ids["peer:9"] == 5
+    assert invalidated == ["peer:9"]
+    assert not worker._is_stale_peer_layout("peer:9", 5)
+    assert worker._is_stale_peer_layout("peer:9", 3)
+
+
+def test_evicted_peer_remembers_last_layout_for_superseded_rejection(monkeypatch):
+    """Evicting a peer preserves its last layout_id to reject 3 -> evict -> 5 -> 3."""
+    monkeypatch.setattr(mooncake_connector, "_MAX_PEER_LAYOUTS", 1)
+    worker = _packed_mla_worker([0])
+    req_blocks = {"d": ("xfer", [[1]])}
+
+    def handshake(host: str, layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
+            remote_hostname=host,
+            remote_port=9,
+            layout_id=layout_id,
+        )
+
+    assert worker._prepare_push_plan(handshake("peer-1", 3)) is not None
+    # Evict peer-1 via peer-2, then allow healthy live peer-1 to recover with 3.
+    assert worker._prepare_push_plan(handshake("peer-2", 1)) is not None
+    assert worker._prepare_push_plan(handshake("peer-1", 3)) is not None
+    # Evict peer-1 again, reconnect with new layout 5, then reject delayed 3.
+    assert worker._prepare_push_plan(handshake("peer-2", 1)) is not None
+    assert worker._prepare_push_plan(handshake("peer-1", 5)) is not None
+    with pytest.raises(ValueError, match="no longer current"):
+        worker._prepare_push_plan(handshake("peer-1", 3))
+    assert worker._peer_layout_ids["peer-1:9"] == 5
+
+
+@pytest.mark.asyncio
+async def test_layerwise_presubmit_stale_layout_sends_error_ack_and_clears_pending():
+    """Stale layout before layerwise DMA sends an error ACK and clears pending."""
+    from concurrent.futures import Future
+
+    worker = _packed_mla_worker([0])
+    req_blocks = {"d": ("xfer", [[1]])}
+    send_mock = MagicMock(return_value=None)
+    worker._send_blocks = send_mock  # type: ignore[method-assign]
+
+    def handshake(layout_id: int) -> MooncakeXferMetadata:
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
+            remote_hostname="peer",
+            remote_port=9,
+            layout_id=layout_id,
+        )
+
+    old_meta = handshake(1)
+    assert worker._prepare_push_plan(old_meta) is not None
+
+    state = mooncake_connector.RequestState("xfer")
+    worker.requests_to_send = {"xfer": state}
+
+    layout = mooncake_connector.PeerLayout(
+        layers={
+            "model.layers.0.mla_attn": mooncake_connector.LayerTransfer(
+                remote_group=0,
+                split=1,
+                copies=[BlockCopy(0x1000, 0x2000, 64, 64, 64)],
+            )
+        },
+        remote_kv_cache_names={0: ["model.layers.0.mla_attn"]},
+        covered_layers=["model.layers.0.mla_attn"],
+        expected_workers=frozenset(),
+    )
+    dest = mooncake_connector.Destination(
+        "d", old_meta, layout, ("model.layers.0.mla_attn",)
+    )
+    task = mooncake_connector.SendTask(
+        "xfer",
+        dest,
+        "model.layers.0.mla_attn",
+        mooncake_connector._BlockSlice(source=(1,), destination=(1,), end_tokens=16),
+    )
+
+    class _LayoutSwitchingEvent:
+        def synchronize(self) -> None:
+            # Peer switches to layout 2 while _send_batch waits on GPU event.
+            assert worker._prepare_push_plan(handshake(2)) is not None
+
+    result = worker._send_batch("peer:9", (task,), _LayoutSwitchingEvent())  # type: ignore[arg-type]
+    assert result.stale_error is not None
+    assert "no longer current" in result.stale_error
+    send_mock.assert_not_called()
+
+    fut: Future[mooncake_connector.SendResult] = Future()
+    fut.set_result(result)
+    worker._pending_sends = [((task,), fut)]
+
+    # Must not raise fatal DMA-unconfirmed error, and must drain _pending_sends.
+    worker._finish_pending_send(wait=True)
+    assert worker._pending_sends == []
+    assert state.error == result.stale_error
+    assert state.sent_tokens == {}
+
+    # A completion ACK awaiting the same future must fail rather than report ok.
+    handler = mooncake_connector.MooncakeLayerwiseRequestHandler(worker)
+    handler._send_completion_ack = AsyncMock()  # type: ignore[method-assign]
+    await handler._complete_after_sends("xfer", old_meta.worker_key, None, (fut,), None)
+    handler._send_completion_ack.assert_awaited_once_with(
+        "xfer", old_meta.worker_key, result.stale_error
+    )
 
 
 @pytest.mark.asyncio
