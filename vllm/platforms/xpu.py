@@ -813,10 +813,15 @@ class ZesXPUPlatform(XPUPlatformBase):
                     idx = cls.device_control_id_to_physical_device_id(token)
                     visible_entries.append(physical_entries[idx])
 
-        # Match PyTorch/SYCL: cards are numbered in ascending physical order,
-        # whatever their order in the mask.
+        # Match PyTorch/SYCL: devices are numbered in ascending physical order
+        # (card, then tile), whatever their order in the mask.
         root_pos = {id(gpu.handle): i for i, gpu in enumerate(root_gpus)}
-        visible_entries.sort(key=lambda e: root_pos[id(e.handle)])
+        visible_entries.sort(
+            key=lambda e: (
+                root_pos[id(e.handle)],
+                -1 if e.subdevice_id is None else e.subdevice_id,
+            )
+        )
 
         # Match PyTorch/SYCL: discrete GPUs take priority when any are visible.
         dgpu_devices = [
