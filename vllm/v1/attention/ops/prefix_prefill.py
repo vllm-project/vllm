@@ -999,6 +999,9 @@ def context_attention_fwd(
         )
         return
 
+    if sinks is not None:
+        assert sinks.shape[0] == head, "Sinks must be num_query_heads size"
+
     max_seq_len = 0 if max_seq_len is None else max_seq_len
     extra_kargs: dict[str, Any] = {}
     if current_platform.is_rocm():
