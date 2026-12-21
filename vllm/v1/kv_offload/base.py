@@ -346,6 +346,7 @@ class OffloadingKVEventsConfig:
     # OffloadingConnector opt-in for self-describing BlockStored payloads.
     # Effective only when enable_kv_cache_events is true.
     self_describing_kv_events: bool
+    primary_removal_expected: bool = True
 
 
 # The labels of one info metric series: a label name mapped to its value.

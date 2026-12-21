@@ -569,11 +569,19 @@ class SecondaryTierManager(ABC):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        """Return Prometheus metric definitions emitted by this tier."""
+        """Return Prometheus metric definitions emitted by this tier.
+
+        TieringOffloadingSpec adds TIER_LABEL as the first label name of each
+        metric, so a tier must not declare it.
+        """
         return {}
 
     def get_stats(self) -> "OffloadingConnectorStats | None":
-        """Return and reset metric observations collected by this tier."""
+        """Return and reset metric observations collected by this tier.
+
+        TieringOffloadingManager adds the TIER_LABEL value as the first label
+        value of each observation.
+        """
         return None
 
     @classmethod
