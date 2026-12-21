@@ -592,13 +592,24 @@ def recompute_w_u_fwd(
     BK = 64
     BV = 64
 
+    # The kernel reads operands at flat offsets and needs a non-null gate.
+    k = k.contiguous()
+    v = v.contiguous()
+    beta = beta.contiguous()
+    A = A.contiguous()
+    has_gk = gk is not None
+    gk = gk.contiguous() if has_gk else torch.zeros_like(k)
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.contiguous()
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
+    if chunk_indices is not None:
+        chunk_indices = chunk_indices.contiguous()
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     w = torch.empty_like(k)
     u = torch.empty_like(v)
-    kg = torch.empty_like(k) if gk is not None else None
+    kg = torch.empty_like(k) if has_gk else None
     recompute_w_u_fwd_kernel[(NT, B * H)](
         q=q,
         k=k,
