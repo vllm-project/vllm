@@ -188,7 +188,10 @@ class ToolParser:
             return None
         if not envs.VLLM_ENFORCE_STRICT_TOOL_CALLING:
             return None
-        from vllm.tool_parsers.structural_tag_registry import get_model_structural_tag
+        from vllm.tool_parsers.structural_tag_registry import (
+            get_model_structural_tag,
+            supports_token_markers,
+        )
 
         return get_model_structural_tag(
             model=self.structural_tag_model,
@@ -196,6 +199,9 @@ class ToolParser:
             tool_choice=request.tool_choice,
             reasoning=reasoning,
             strict_level=strict_level,
+            token_markers=supports_token_markers(
+                self.structural_tag_model, self.model_tokenizer
+            ),
         )
 
     def extract_tool_calls(

@@ -3,7 +3,7 @@
 
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, TypeAlias
 
 from openai.types.responses import CustomTool, FunctionTool, ToolChoiceCustom
@@ -198,6 +198,26 @@ def resolve_tool_strictness(
     ]
 
 
+# xgrammar's builtin Qwen structural tags declare these control markers as
+# tokens. Binding them keeps a grammar-forced call from spelling a marker with
+# ordinary tokens, which the streaming Qwen parser treats as content.
+_QWEN_TOKEN_MARKERS = (" thinking", "</think>", "<tool_call>", "</tool_call>")
+_TOKEN_MARKER_MODELS = frozenset({"qwen_3", "qwen_3_5", "qwen_3_coder"})
+
+
+def supports_token_markers(model: str, tokenizer: Any) -> bool:
+    """Whether xgrammar can bind *model*'s markers to *tokenizer*'s tokens."""
+    if model not in _TOKEN_MARKER_MODELS or tokenizer is None:
+        return False
+    try:
+        vocab = tokenizer.get_vocab()
+    except (AttributeError, NotImplementedError):
+        return False
+    return isinstance(vocab, Mapping) and all(
+        marker in vocab for marker in _QWEN_TOKEN_MARKERS
+    )
+
+
 def get_model_structural_tag(
     model: str,
     tools: Sequence[ChatCompletionToolsParam | ResponsesTool] | None,
@@ -205,6 +225,7 @@ def get_model_structural_tag(
     reasoning: bool,
     token_suffix: str = "",
     strict_level: ToolStrictLevel = ToolStrictLevel.AUTO,
+    token_markers: bool = False,
 ) -> StructuralTag | None:
     """Build a structural tag with xgrammar's builtin model templates."""
     if not tools or tool_choice == "none":
@@ -248,6 +269,7 @@ def get_model_structural_tag(
         tools=dumped_tools,
         tool_choice=dumped_tool_choice,
         reasoning=reasoning,
+        token_markers=token_markers,
     )
 
 

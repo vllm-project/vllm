@@ -56,6 +56,7 @@ from vllm.tool_parsers.mimo_tool_parser import MiMoToolParser
 from vllm.tool_parsers.minimax_m2_tool_parser import MinimaxM2ToolParser
 from vllm.tool_parsers.plamo3_engine_tool_parser import Plamo3EngineToolParser
 from vllm.tool_parsers.qwen3_engine_tool_parser import Qwen3EngineToolParser
+from vllm.tool_parsers.qwen4_engine_tool_parser import Qwen4EngineToolParser
 from vllm.tool_parsers.step3p5_tool_parser import Step3p5ToolParser
 from vllm.tool_parsers.structural_tag_registry import (
     SUPPORTED_STRUCTURAL_TAG_MODELS,
@@ -823,6 +824,53 @@ def test_glm_4_7_forced_custom_tool_uses_function_shim():
 def test_tool_parsers_declare_matching_xgrammar_builtin_model(parser_cls, model):
     assert parser_cls.structural_tag_model == model
     assert not parser_cls.supports_required_and_named
+
+
+def test_qwen4_grammar_binds_control_markers_to_tokens(sample_tools):
+    tokenizer = MagicMock()
+    markers = [" thinking", "</think>", "<tool_call>", "</tool_call>"]
+    tokenizer.get_vocab.return_value = {m: i for i, m in enumerate(markers)}
+    tokenizer.all_special_tokens = []
+    tokenizer.all_special_ids = []
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[],
+        tools=[t.model_dump() for t in sample_tools],
+        tool_choice="required",
+    )
+
+    tag = Qwen4EngineToolParser(tokenizer, tools=sample_tools).get_structural_tag(
+        request, reasoning=False
+    )
+
+    assert tag is not None
+    fmt = tag.model_dump()["format"]
+    assert fmt["type"] == "token_triggered_tags"
+    assert fmt["trigger_tokens"] == ["<tool_call>"]
+    assert fmt["tags"][0]["begin"] == {"type": "token", "token": "<tool_call>"}
+    assert fmt["tags"][0]["end"] == {"type": "token", "token": "</tool_call>"}
+
+
+def test_qwen4_grammar_keeps_text_markers_when_tokens_are_missing(sample_tools):
+    tokenizer = MagicMock()
+    tokenizer.get_vocab.return_value = {"x": 0}
+    tokenizer.all_special_tokens = []
+    tokenizer.all_special_ids = []
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[],
+        tools=[t.model_dump() for t in sample_tools],
+        tool_choice="required",
+    )
+
+    tag = Qwen4EngineToolParser(tokenizer, tools=sample_tools).get_structural_tag(
+        request, reasoning=False
+    )
+
+    assert tag is not None
+    fmt = tag.model_dump()["format"]
+    assert fmt["type"] == "triggered_tags"
+    assert fmt["triggers"] == ["<tool_call>\n<function="]
 
 
 @pytest.mark.parametrize(
