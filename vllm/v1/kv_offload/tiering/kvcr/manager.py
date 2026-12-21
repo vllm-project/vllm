@@ -615,7 +615,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 (
                     pos
                     for key in job.keys
-                    if (pos := ctx.get_offload_key_position(key)) is not None
+                    if (pos := job.positions.get(key)) is not None
                 ),
                 default=-1,
             )
@@ -638,6 +638,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         for contexts, end_token in completed_prefixes:
             # Include earlier resident keys, even when only the tail transferred.
+            # TODO(#68678): Get prefix keys without ReqContext's key index.
             if len(contexts) == 1:
                 keys = contexts[0].get_prefix_keys(end_token)
             else:
