@@ -200,9 +200,9 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
 
         # Call the image processor directly because the remote processor's
         # `__call__` is incompatible with Transformers v5.23.
+        merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
         result = BatchFeature()
         if images := hf_data.get("images"):
-            merged_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(hf_kwargs)
             images_kwargs = merged_kwargs.get("images_kwargs", {})
             result.update(
                 image_processor(
@@ -221,7 +221,7 @@ class BailingMoeV3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessin
             )
         metadata = mm_items.get_items("video", VideoProcessorItems).metadata
         video_kwargs = dict(
-            cast(Mapping[str, object], hf_kwargs.get("videos_kwargs", {}))
+            cast(Mapping[str, object], merged_kwargs.get("videos_kwargs", {}))
         )
         pixels, grids, prompts = [], [], []
         assert isinstance(videos, list)

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Bailing prompt expansion tests without downloading a checkpoint."""
 
+from typing import TypedDict
+
 import numpy as np
 import pytest
 import torch
@@ -304,3 +306,166 @@ def test_video_timestamp_metadata_changes_cache_key(processor):
         inputs = ProcessorInputs(prompt=[], mm_data_items=items)
         hashes.append(inputs.get_mm_hashes("bailing", "sha256")["video"][0])
     assert hashes[0] != hashes[1]
+
+
+def test_video_processing_uses_resolved_mm_processor_kwargs(tmp_path, monkeypatch):
+    """Video preprocessing must resolve flat and configured kwargs like images."""
+
+    class _TextKwargs(TypedDict, total=False):
+        padding: bool
+
+    class _VisionKwargs(TypedDict, total=False):
+        min_pixels: int
+        max_pixels: int
+        size: dict[str, int]
+
+    class _ValidProcessorKwargs(TypedDict, total=False):
+        text_kwargs: _TextKwargs
+        images_kwargs: _VisionKwargs
+        videos_kwargs: _VisionKwargs
+
+    class _RecordingImageProcessor:
+        valid_kwargs = _VisionKwargs
+        use_interleaved_frame_timestamp = True
+        temporal_patch_size = 2
+
+        def __init__(self):
+            self.calls: list[dict[str, object]] = []
+
+        def __call__(
+            self,
+            *,
+            images,
+            videos,
+            return_tensors,
+            videos_timestamps_seconds=None,
+            **kwargs,
+        ):
+            self.calls.append({"images": images, "videos": videos, "kwargs": kwargs})
+            if images is not None:
+                return {
+                    "pixel_values": torch.zeros((4, 12), dtype=torch.float32),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                }
+            return {
+                "pixel_values_videos": torch.zeros((8, 12), dtype=torch.float32),
+                "video_grid_thw": torch.tensor([[2, 2, 2]]),
+            }
+
+    class _RecordingHFProcessor:
+        valid_processor_kwargs = _ValidProcessorKwargs
+
+        def __init__(self, tokenizer):
+            self.tokenizer = tokenizer
+            self.image_processor = _RecordingImageProcessor()
+
+        def _expand_video_tokens(self, texts, data):
+            return [f"<|video_start|>{VIDEO_TOKEN * 2}<|video_end|>" for _ in texts]
+
+    vocab = {
+        token: index
+        for index, token in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))
+    }
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(
+        add_prefix_space=False, use_regex=False
+    )
+    backend.decoder = decoders.ByteLevel()
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        additional_special_tokens=[
+            "<|vision_start|>",
+            IMAGE_TOKEN,
+            "<|vision_end|>",
+            "<|video_start|>",
+            VIDEO_TOKEN,
+            "<|video_end|>",
+        ],
+        clean_up_tokenization_spaces=False,
+    )
+    BailingMoeV3VLConfig().save_pretrained(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        dtype="float32",
+        max_model_len=128,
+        skip_tokenizer_init=True,
+        mm_processor_kwargs={"min_pixels": 3136, "max_pixels": 65536},
+    )
+    context = InputProcessingContext(model_config, tokenizer)
+    hf_processor = _RecordingHFProcessor(tokenizer)
+    monkeypatch.setattr(
+        InputProcessingContext,
+        "get_hf_processor",
+        lambda self, **kwargs: hf_processor,
+    )
+    info = BailingMoeV3VLProcessingInfo(context)
+    proc = BailingMoeV3VLMultiModalProcessor(
+        info, BailingMoeV3VLDummyInputsBuilder(info)
+    )
+
+    video_frames = np.zeros((4, 32, 32, 3), dtype=np.uint8)
+    video_items = MultiModalDataItems({"video": VideoProcessorItems([video_frames])})
+
+    # 1. Video-only with engine defaults + flat per-request override.
+    proc._apply_hf_processor_main(video_items, {"max_pixels": 12544})
+    assert hf_processor.image_processor.calls[-1]["kwargs"] == {
+        "min_pixels": 3136,
+        "max_pixels": 12544,
+        "size": {"longest_edge": 12544},
+    }
+
+    # 2. Scoped videos_kwargs overrides flat kwargs, while keeping engine defaults.
+    proc._apply_hf_processor_main(
+        video_items,
+        {"max_pixels": 12544, "videos_kwargs": {"max_pixels": 25088}},
+    )
+    assert hf_processor.image_processor.calls[-1]["kwargs"] == {
+        "min_pixels": 3136,
+        "max_pixels": 25088,
+        "size": {"longest_edge": 25088},
+    }
+
+    # 3. Mixed image + video request resolves kwargs identically for both modalities.
+    mixed_items = MultiModalDataItems(
+        {
+            "image": ImageProcessorItems([Image.new("RGB", (32, 32))]),
+            "video": VideoProcessorItems([video_frames]),
+        }
+    )
+    hf_processor.image_processor.calls.clear()
+    proc._apply_hf_processor_main(mixed_items, {"size": {"longest_edge": 10000}})
+    assert len(hf_processor.image_processor.calls) == 2
+    assert hf_processor.image_processor.calls[0]["images"] is not None
+    assert hf_processor.image_processor.calls[1]["videos"] is not None
+    assert (
+        hf_processor.image_processor.calls[0]["kwargs"]
+        == hf_processor.image_processor.calls[1]["kwargs"]
+        == {
+            "min_pixels": 3136,
+            "max_pixels": 10000,
+            "size": {"longest_edge": 10000},
+        }
+    )
+
+    # 4. Distinct images_kwargs and videos_kwargs stay isolated per modality.
+    hf_processor.image_processor.calls.clear()
+    proc._apply_hf_processor_main(
+        mixed_items,
+        {
+            "images_kwargs": {"max_pixels": 12544},
+            "videos_kwargs": {"max_pixels": 25088},
+        },
+    )
+    assert len(hf_processor.image_processor.calls) == 2
+    assert hf_processor.image_processor.calls[0]["images"] is not None
+    assert hf_processor.image_processor.calls[0]["kwargs"] == {
+        "min_pixels": 3136,
+        "max_pixels": 12544,
+        "size": {"longest_edge": 12544},
+    }
+    assert hf_processor.image_processor.calls[1]["videos"] is not None
+    assert hf_processor.image_processor.calls[1]["kwargs"] == {
+        "min_pixels": 3136,
+        "max_pixels": 25088,
+        "size": {"longest_edge": 25088},
+    }
