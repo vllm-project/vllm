@@ -20,7 +20,6 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     get_block_hash,
     resolve_block_hashes,
-    trim_null_head,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
@@ -717,34 +716,26 @@ class SingleTypeKVCacheManager(ABC):
         return None
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without yet
-        returning them to the block pool. The caller is responsible for
-        eventually passing the returned blocks to `block_pool.free_blocks`,
-        freeing them in reverse order (so that tail blocks are evicted first).
+        """Detach the request's block table without releasing its references.
 
         Args:
             request_id: The request ID.
 
         Returns:
-            The request's blocks in allocation order, without the leading
-            null blocks (e.g. a sliding-window table's skipped prefix).
+            The request's block table: block `i` covers tokens
+            `[i * block_size, (i + 1) * block_size)`; skipped blocks are
+            null.
 
         """
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
-        return trim_null_head(req_blocks)
+        return req_blocks
 
-    def free(self, request_id: str) -> None:
-        """Free the blocks for the request.
-
-        Args:
-            request_id: The request ID.
-
-        """
-        # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache blocks retained until the request stops computing."""
+        return None
 
     def cache_blocks_on_free(self, request: Request) -> None:
         """Cache blocks that are only retained once the request is freed."""
@@ -2899,9 +2890,8 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return idx
 
-    def cache_blocks_on_free(self, request: Request) -> None:
-        """Cache the held latest decode-crossed boundary state and deprioritize
-        superseded states."""
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state."""
         if self.keep_decode_resume_state:
             blocks = self.req_to_blocks.get(request.request_id, [])
             idx = self._decode_resume_block_idx(
@@ -2929,6 +2919,11 @@ class MambaManager(SingleTypeKVCacheManager):
                     materialized=True,
                 )
                 self._record_tip(request.request_id, blocks[idx])
+
+    def cache_blocks_on_free(self, request: Request) -> None:
+        """Cache the held latest decode-crossed boundary state and deprioritize
+        superseded states."""
+        self.cache_retained_blocks(request)
         if self.enable_caching:
             self._deprioritize_superseded_state(request)
 
@@ -3578,7 +3573,7 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         blocks = self.get_residency_row(request_id)
         self.residency_changes.pop(request_id, None)
         super().pop_blocks_for_free(request_id)
-        return trim_null_head(blocks)
+        return blocks
 
     def revive_device_pages(
         self,
