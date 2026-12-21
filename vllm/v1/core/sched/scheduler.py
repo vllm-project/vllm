@@ -87,6 +87,8 @@ from vllm.v1.metrics.stats import (
     KV_FETCH_IN_PROGRESS,
     KV_FETCH_STAGES,
     KV_FETCH_WAITING_TO_START,
+    MAX_TIMEOUT_PRIORITY_KEYS,
+    OTHER_PRIORITY_LABEL,
     PrefixCacheStats,
     RequestSpecDecodeMetrics,
     SchedulerStats,
@@ -271,7 +273,7 @@ class Scheduler(SchedulerInterface):
         # Deadline aborts since the last stats, by the priority waited at.
         # Written only when the deadline fires, so an engine that does not
         # set the variable never touches it.
-        self._queue_timeouts_by_priority: Counter[int] = Counter()
+        self._queue_timeouts_by_priority: Counter[str] = Counter()
 
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
@@ -535,6 +537,8 @@ class Scheduler(SchedulerInterface):
         self.return_sampling_mask = vllm_config.model_config.return_sampling_mask
 
         self._pause_state: PauseState = PauseState.UNPAUSED
+        # When the current pause began, to discount it from waiting time.
+        self._paused_since: float | None = None
 
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
@@ -2040,6 +2044,12 @@ class Scheduler(SchedulerInterface):
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
+        # A new chunk starts a new wait. The session was not queued for a
+        # slot while it waited on the caller, and a long-lived one would
+        # otherwise carry its first stamp and expire the moment it
+        # returned. A request that has run keeps its stamp - the deadline
+        # spares it on num_computed_tokens anyway.
+        session.waiting_since = None
         self._refresh_queued_workload(session)
 
         if self.collect_stats:
@@ -3028,11 +3038,14 @@ class Scheduler(SchedulerInterface):
         # Without this the client waits for an answer that never comes.
         self._expired_waiting_reqs.extend(expired)
         if self.collect_stats:
-            # make_stats() drains this, and returns early without
-            # collect_stats, so counting then would leak a key per
-            # priority that ever expires.
+            # Cumulative: make_stats() has callers that discard what they
+            # get, so a delta handed to one of those would be lost.
+            counts = self._queue_timeouts_by_priority
             for request in expired:
-                self._queue_timeouts_by_priority[request.priority] += 1
+                key = str(request.priority)
+                if key not in counts and len(counts) >= MAX_TIMEOUT_PRIORITY_KEYS:
+                    key = OTHER_PRIORITY_LABEL
+                counts[key] += 1
 
     def take_expired_waiting_requests(self) -> list[Request]:
         """Hand over the requests the deadline aborted, and forget them.
@@ -3470,6 +3483,25 @@ class Scheduler(SchedulerInterface):
 
     def set_pause_state(self, pause_state: PauseState) -> None:
         logger.info("setting pause state to %s", pause_state.name)
+        was_paused = self._pause_state != PauseState.UNPAUSED
+        now_paused = pause_state != PauseState.UNPAUSED
+        if not was_paused and now_paused:
+            self._paused_since = time.monotonic()
+        elif was_paused and not now_paused and self._paused_since is not None:
+            # Time the engine spent paused is not time the request spent
+            # waiting for a slot. Without this, a pause longer than the
+            # deadline - an RL weight sync, say - refuses the whole queue
+            # the moment it resumes.
+            paused_for = time.monotonic() - self._paused_since
+            for queue in (
+                self.waiting,
+                self.kv_holding_waiting,
+                self.async_kv_waiting,
+            ):
+                for request in queue.unordered():
+                    if request.waiting_since is not None:
+                        request.waiting_since += paused_for
+            self._paused_since = None
         self._pause_state = pause_state
 
     def _request_blocks_can_be_freed(self, request: Request) -> bool:
@@ -3710,7 +3742,6 @@ class Scheduler(SchedulerInterface):
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
         queue_timeouts = dict(self._queue_timeouts_by_priority)
-        self._queue_timeouts_by_priority.clear()
         queued_workload = None
         if self.queued_workload_tally is not None:
             queued_workload = self.queued_workload_tally.summary()

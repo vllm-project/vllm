@@ -92,7 +92,11 @@ from vllm.v1.metrics.iteration_workload import (
     QueuedWorkload,
     ScheduledWorkload,
 )
-from vllm.v1.metrics.stats import SchedulerIterationDetails
+from vllm.v1.metrics.stats import (
+    MAX_TIMEOUT_PRIORITY_KEYS,
+    OTHER_PRIORITY_LABEL,
+    SchedulerIterationDetails,
+)
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     DraftTokenIds,
@@ -4803,6 +4807,7 @@ def create_scheduler_with_priority(
     num_speculative_tokens: int | None = None,
     use_ec_connector: bool = False,
     ec_role: str | None = None,
+    collect_stats: bool = True,
 ) -> Scheduler:
     """Create scheduler with priority policy enabled.
 
@@ -4893,7 +4898,7 @@ def create_scheduler_with_priority(
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        collect_stats=True,
+        collect_stats=collect_stats,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
         hash_block_size=block_size,
@@ -10225,9 +10230,10 @@ def test_waiting_queue_timeout_counts_the_priority_it_aborted(monkeypatch):
 
     scheduler.schedule()
 
-    assert scheduler.make_stats().num_queue_timeouts_by_priority == {5: 2}
-    # Reported once: the counter is fed deltas, not a running total.
-    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {"5": 2}
+    # A running total, not a delta: make_stats() has callers that discard
+    # what they get, so reading must not consume the counts.
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {"5": 2}
 
 
 def test_waiting_queue_timeout_counts_nothing_when_disabled():
@@ -10292,15 +10298,15 @@ def test_waiting_queue_timeout_survives_a_wall_clock_step(monkeypatch):
     assert scheduler.take_expired_waiting_requests() == []
 
 
-def test_waiting_queue_timeout_counts_do_not_leak_without_stats(monkeypatch):
-    """With stats off the counter is never drained, so it must not fill.
+def test_waiting_queue_timeout_counts_nothing_without_stats(monkeypatch):
+    """With stats off nothing is counted, so nothing can accumulate.
 
-    make_stats() returns early without collect_stats, and that is where
-    the per-priority counts are handed over and cleared.
+    Built with collect_stats=False rather than having the attribute set
+    afterwards: the scheduler derives state from it at construction, so a
+    flipped attribute tests a configuration the engine never reaches.
     """
     monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
-    scheduler = create_scheduler_with_priority(max_num_seqs=1)
-    scheduler.collect_stats = False
+    scheduler = create_scheduler_with_priority(max_num_seqs=1, collect_stats=False)
     requests = create_requests_with_priority(
         num_requests=3,
         priorities=[0, 5, 9],
@@ -10329,3 +10335,37 @@ def test_scheduler_interface_default_expires_nothing():
     from vllm.v1.core.sched.interface import SchedulerInterface
 
     assert SchedulerInterface.take_expired_waiting_requests(object()) == []
+
+
+def test_waiting_queue_timeout_counts_are_capped_and_cumulative(monkeypatch):
+    """Counts accumulate and the key set stays bounded.
+
+    make_stats() has callers that discard the result, so the counts are
+    cumulative rather than a delta. That makes them long-lived, so a
+    client must not be able to grow the dict by choosing priorities.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    n = MAX_TIMEOUT_PRIORITY_KEYS + 5
+    requests = create_requests_with_priority(
+        num_requests=n,
+        priorities=list(range(n)),
+        arrival_times=[float(i) for i in range(n)],
+        num_tokens=8,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    for request in requests:
+        request.waiting_since = time.monotonic() - 31
+
+    scheduler.schedule()
+
+    counts = scheduler.make_stats().num_queue_timeouts_by_priority
+    assert len(counts) <= MAX_TIMEOUT_PRIORITY_KEYS + 1
+    assert OTHER_PRIORITY_LABEL in counts
+    # Nothing is lost to the cap, and reading does not reset.
+    assert sum(counts.values()) == sum(
+        1 for r in requests if r.status == RequestStatus.FINISHED_ABORTED
+    )
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == counts

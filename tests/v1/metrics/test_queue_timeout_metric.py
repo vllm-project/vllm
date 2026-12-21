@@ -51,50 +51,45 @@ def test_no_series_until_the_deadline_fires():
     assert counts_by_priority() == {}
 
 
-def test_counts_accumulate_per_priority():
+def test_counts_track_the_running_totals():
+    """The scheduler reports totals; the metric takes the difference."""
     logger = PrometheusStatLogger(build_config())
     logger.record(
-        SchedulerStats(num_queue_timeouts_by_priority={0: 1, 5: 3}),
+        SchedulerStats(num_queue_timeouts_by_priority={"0": 1, "5": 3}),
         iteration_stats=None,
         engine_idx=0,
     )
     assert counts_by_priority() == {"0": 1.0, "5": 3.0}
 
-    # Counters accumulate; a priority absent this round keeps its total.
+    # Totals grow; the counter moves by the difference, not the total.
     logger.record(
-        SchedulerStats(num_queue_timeouts_by_priority={5: 2}),
+        SchedulerStats(num_queue_timeouts_by_priority={"0": 1, "5": 5}),
+        iteration_stats=None,
+        engine_idx=0,
+    )
+    assert counts_by_priority() == {"0": 1.0, "5": 5.0}
+
+    # The same totals again must not double-count.
+    logger.record(
+        SchedulerStats(num_queue_timeouts_by_priority={"0": 1, "5": 5}),
         iteration_stats=None,
         engine_idx=0,
     )
     assert counts_by_priority() == {"0": 1.0, "5": 5.0}
 
 
-def test_caps_the_series_but_keeps_the_total():
-    """A client cannot grow the scrape by timing out at many priorities.
+def test_other_bucket_is_reported_like_any_priority():
+    """The scheduler caps the key set; "other" is just another label."""
+    from vllm.v1.metrics.stats import OTHER_PRIORITY_LABEL
 
-    Past the cap the counts go to an "other" bucket rather than being
-    dropped, so the metric never undercounts the aborts it exists to
-    report.
-    """
-    from vllm.v1.metrics.loggers import (
-        MAX_TIMEOUT_PRIORITY_SERIES,
-        OTHER_PRIORITY_LABEL,
-    )
-
-    extra = 10
     logger = PrometheusStatLogger(build_config())
     logger.record(
         SchedulerStats(
-            num_queue_timeouts_by_priority={
-                priority: 1 for priority in range(MAX_TIMEOUT_PRIORITY_SERIES + extra)
-            }
+            num_queue_timeouts_by_priority={"0": 2, OTHER_PRIORITY_LABEL: 7}
         ),
         iteration_stats=None,
         engine_idx=0,
     )
     counts = counts_by_priority()
-    # One series per priority up to the cap, plus the one overflow bucket.
-    assert len(counts) == MAX_TIMEOUT_PRIORITY_SERIES + 1
-    assert counts[OTHER_PRIORITY_LABEL] == extra
-    # Nothing was lost.
-    assert sum(counts.values()) == MAX_TIMEOUT_PRIORITY_SERIES + extra
+    assert counts == {"0": 2.0, OTHER_PRIORITY_LABEL: 7.0}
+    assert sum(counts.values()) == 9
