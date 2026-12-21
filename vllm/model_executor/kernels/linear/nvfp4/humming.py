@@ -28,6 +28,8 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class HummingNvFp4LinearKernel(NvFp4LinearKernel):
     """Humming GEMM Kernel for NVFP4."""
 
+    backend = "humming"
+
     allow_input_schema_fallback = True
     # Reuse the CT loader for packed FP4 weights and tensor scales.
     weight_quant_config = {
