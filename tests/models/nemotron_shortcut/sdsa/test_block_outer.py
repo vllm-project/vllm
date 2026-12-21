@@ -10,13 +10,14 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, mamba_layer
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, set_current_vllm_config
 from vllm.models.nemotron_shortcut.nvidia.gdp import gdp_state_dtype, gdp_state_shape
 from vllm.models.nemotron_shortcut.nvidia.model import (
     NemotronShortcutForCausalLM,
     check_supported,
 )
-from vllm.models.nemotron_shortcut.nvidia.sdsa import backend
+from vllm.models.nemotron_shortcut.nvidia.sdsa import SdsaConfig, backend
+from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import SdsaIndexerCache
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.kv_cache_interface import (
@@ -26,7 +27,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     get_kv_quant_mode,
 )
-from vllm.v1.worker.utils import customize_attention_spec
+from vllm.v1.worker.utils import customize_attention_spec, customize_layer_config
 
 from ..utils import make_config
 
@@ -224,13 +225,14 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
     hook = NemotronShortcutForCausalLM.get_packed_hybrid_block_size
     fields = dict(cache_dtype="nvfp4", draft_cache_dtype="fp8")
     config = vllm_config(**fields, indexer_cache_dtype="auto")
-    auto = hook(config, CORE_BYTES, 1 << 20, 64)
+    core_bytes = core_spec(1, "nvfp4").page_size_bytes
+    auto = hook(config, core_bytes, 1 << 20, 64)
     block = {
         dtype: hook(
             vllm_config(
                 **fields, indexer_cache_dtype="auto", mtp_indexer_cache_dtype=dtype
             ),
-            CORE_BYTES,
+            core_bytes,
             1 << 20,
             64,
         )
@@ -240,3 +242,17 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
     assert auto is not None and auto == block["fp8"]
     assert block["bf16"] is not None and block["nvfp4"] is not None
     assert block["bf16"] < auto < block["nvfp4"]
+
+    # The draft has its own cache config before the worker aligns the blocks.
+    draft = CacheConfig(block_size=64, cache_dtype="fp8")
+    with set_current_vllm_config(config):
+        cache = SdsaIndexerCache(SdsaConfig(indexer_dtype="fp8"), "mtp.indexer", draft)
+    config.cache_config.block_size = auto
+    index = customize_layer_config(
+        cache.get_attn_backend(), cache.get_kv_cache_config(config), cache.prefix
+    )
+    assert index.spec.block_size == auto
+    assert index.spec.page_size_bytes == auto * 128
+    layers = {"mtp.core": full_layer(core_spec(auto, "fp8")), cache.prefix: index}
+    (group,) = get_kv_cache_groups(config, layers)
+    assert set(group.layer_names) == set(layers)
