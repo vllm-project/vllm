@@ -730,7 +730,7 @@ def _k1_lds(key: MonoBuild):
 
     # the split plan's q half stages a row of q in `xl` (`front.stage_q_k1`)
     q_words = Q_RANK if _k1_split(key) is not None else 0
-    return SeamLds, mb_front.front_lds(s, Dims(key.tp), q_words)
+    return SeamLds, mb_front.front_lds(s, Dims(key.tp), q_words, key.tuned_front)
 
 
 @_reread_cached
