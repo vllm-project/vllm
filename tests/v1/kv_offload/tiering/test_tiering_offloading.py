@@ -1056,6 +1056,47 @@ class TestTieringOffloadingManager:
             self.secondary_tier2.lookup(c, _CTX) is LookupResult.HIT for c in chunks
         )
 
+    def test_failed_secondary_store_releases_pin_and_finalizes_request(
+        self, manager_setup, monkeypatch
+    ):
+        """A store reported as failed still releases its primary pin and lets
+        the request finalize."""
+        chunks = to_keys(range(3))
+        self._start_request()
+        assert (
+            self.manager.prepare_store(
+                chunks, [16, 32, 48], _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
+            is not None
+        )
+        self.manager.on_request_finished(_CTX)
+
+        def submit_store_reporting_failure(job_metadata):
+            self.secondary_tier1.completed_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+
+        monkeypatch.setattr(
+            self.secondary_tier1, "submit_store", submit_store_reporting_failure
+        )
+        self.manager.complete_store(
+            chunks,
+            [16, 32, 48],
+            _CTX,
+            trigger=StoreTrigger.ON_COMPUTE,
+            success=True,
+        )
+
+        assert _CTX.req_id not in self.manager._req_state
+        assert not any(self.primary_tier.is_evictable(key) for key in chunks)
+
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+
+        assert self.manager._jobs == {}
+        assert all(self.primary_tier.is_evictable(key) for key in chunks)
+        self.manager.reset_cache()
+
     def test_read_only_tier_is_never_stored_to(self, manager_setup, monkeypatch):
         """A tier that cannot write gets no store job, so no primary chunk is
         pinned for a transfer that would never complete."""
