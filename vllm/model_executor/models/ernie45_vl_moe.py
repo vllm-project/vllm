@@ -261,6 +261,40 @@ def split_tokens_by_modality(
     )
 
 
+def _visual_token_mask(
+    token_indices: ModalityTokenIndices | None, hidden_states: torch.Tensor
+) -> torch.Tensor:
+    """The tokens routed to the vision experts, for the next pipeline stage."""
+    mask = torch.zeros(
+        (hidden_states.shape[0], 1), dtype=torch.uint8, device=hidden_states.device
+    )
+    if token_indices is not None:
+        mask[token_indices.vision[: token_indices.num_patches]] = 1
+        mask[token_indices.boundary] = token_indices.boundary_is_vision.to(mask.dtype)
+    return mask
+
+
+def _split_tokens_by_mask(
+    visual_token_mask: torch.Tensor,
+) -> ModalityTokenIndices | None:
+    """Routing indices on a later pipeline stage, which only has the mask."""
+    mask = visual_token_mask.view(-1).bool()
+    # Needed on the host to size the per-modality batches; read once per step.
+    with gpu_sync_allowed():
+        num_vision_tokens = int(mask.sum())
+    if num_vision_tokens == 0:
+        return None
+    vision = torch.nonzero_static(mask, size=num_vision_tokens).view(-1)
+    text = torch.nonzero_static(~mask, size=mask.numel() - num_vision_tokens).view(-1)
+    return ModalityTokenIndices(
+        text=text,
+        vision=vision,
+        num_patches=num_vision_tokens,
+        boundary=vision[:0],
+        boundary_is_vision=mask.new_zeros((0, 1)),
+    )
+
+
 class Ernie4_5_VLMoeMoE(nn.Module):
     def __init__(
         self,
@@ -627,32 +661,28 @@ class Ernie4_5_VLMoeModel(nn.Module):
         token_indices: ModalityTokenIndices | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        if get_pp_group().is_first_rank:
+        pp_group = get_pp_group()
+        if pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
             residual = None
+            if not pp_group.is_last_rank:
+                visual_token_mask = _visual_token_mask(token_indices, hidden_states)
         else:
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
             residual = intermediate_tensors["residual"]
-            visual_token_mask = intermediate_tensors["visual_token_mask"].bool()
+            visual_token_mask = intermediate_tensors["visual_token_mask"]
+            token_indices = _split_tokens_by_mask(visual_token_mask)
 
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             hidden_states, residual = layer(
                 positions, hidden_states, residual, token_indices, **kwargs
             )
 
-        if not get_pp_group().is_last_rank:
-            if visual_token_mask is None:
-                visual_token_mask = torch.zeros(
-                    (hidden_states.shape[0], 1),
-                    dtype=torch.uint8,
-                    device=hidden_states.device,
-                )
-            else:
-                visual_token_mask = visual_token_mask.to(torch.uint8)
+        if not pp_group.is_last_rank:
             return IntermediateTensors(
                 {
                     "hidden_states": hidden_states,
