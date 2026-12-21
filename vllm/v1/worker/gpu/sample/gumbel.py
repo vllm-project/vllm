@@ -45,12 +45,52 @@ def _temperature_kernel(
     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
 
 
+def _check_slot_bounds(
+    name: str,
+    slots: torch.Tensor,
+    num_slots: int,
+    *,
+    allow_negative: bool,
+) -> None:
+    """Reject request-slot indices that the kernels would index out of bounds."""
+    if slots.numel() == 0:
+        return
+    min_slot = int(slots.min().item())
+    max_slot = int(slots.max().item())
+    if allow_negative:
+        if max_slot >= num_slots:
+            raise ValueError(
+                f"{name} contains request slot {max_slot}, but only "
+                f"{num_slots} request states are available"
+            )
+    elif min_slot < 0 or max_slot >= num_slots:
+        offending = min_slot if min_slot < 0 else max_slot
+        raise ValueError(
+            f"{name} contains request slot {offending}, but only "
+            f"{num_slots} request states are available"
+        )
+
+
 def apply_temperature(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
     temperature: torch.Tensor,
 ) -> None:
     num_tokens, vocab_size = logits.shape
+    # Enforce contiguity on non-strided input tensors
+    expanded_idx_mapping = expanded_idx_mapping.contiguous()
+    temperature = temperature.contiguous()
+    if expanded_idx_mapping.numel() != num_tokens:
+        raise ValueError(
+            f"expanded_idx_mapping must have {num_tokens} entries, got "
+            f"{expanded_idx_mapping.numel()}"
+        )
+    _check_slot_bounds(
+        "expanded_idx_mapping",
+        expanded_idx_mapping,
+        temperature.numel(),
+        allow_negative=False,
+    )
     BLOCK_SIZE = 8192
     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
     _temperature_kernel[(num_tokens, num_blocks)](
@@ -408,9 +448,33 @@ def gumbel_sample(
     # Enforce contiguity on non-strided input tensors
     expanded_idx_mapping = expanded_idx_mapping.contiguous()
     pos = pos.contiguous()
+    temperature = temperature.contiguous()
+    seed = seed.contiguous()
     if logits_cache_col is not None:
         logits_cache_col = logits_cache_col.contiguous()
     num_tokens, vocab_size = logits.shape
+    if expanded_idx_mapping.numel() != num_tokens:
+        raise ValueError(
+            f"expanded_idx_mapping must have {num_tokens} entries, got "
+            f"{expanded_idx_mapping.numel()}"
+        )
+    if pos.numel() != num_tokens:
+        raise ValueError(
+            f"pos must have {num_tokens} entries, got {pos.numel()}"
+        )
+    _check_slot_bounds(
+        "expanded_idx_mapping",
+        expanded_idx_mapping,
+        temperature.numel(),
+        allow_negative=True,
+    )
+    _check_slot_bounds(
+        "expanded_idx_mapping",
+        expanded_idx_mapping,
+        seed.numel(),
+        allow_negative=True,
+    )
+    per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
     # With a bias, the kernel caches the biased logits it samples from.
     assert bias is None or logits_cache_source is None
     if logits_cache is not None:
@@ -434,6 +498,40 @@ def gumbel_sample(
             f"than the sampled logits ({vocab_size}). Cached logits would be "
             "truncated."
         )
+        if logits_cache_col is None:
+            raise ValueError("logits_cache_col is required when logits_cache is set")
+        if per_token_col and logits_cache_col.shape != (num_tokens,):
+            raise ValueError(
+                f"logits_cache_col must be a scalar or a tensor of shape "
+                f"({num_tokens},), got shape {tuple(logits_cache_col.shape)}"
+            )
+        _check_slot_bounds(
+            "logits_cache_col",
+            logits_cache_col,
+            logits_cache.size(1),
+            allow_negative=False,
+        )
+        if logits_cache_row_mapping is not None:
+            logits_cache_row_mapping = logits_cache_row_mapping.contiguous()
+            _check_slot_bounds(
+                "logits_cache_row_mapping",
+                logits_cache_row_mapping,
+                logits_cache.size(0),
+                allow_negative=True,
+            )
+            _check_slot_bounds(
+                "expanded_idx_mapping",
+                expanded_idx_mapping,
+                logits_cache_row_mapping.numel(),
+                allow_negative=True,
+            )
+        else:
+            _check_slot_bounds(
+                "expanded_idx_mapping",
+                expanded_idx_mapping,
+                logits_cache.size(0),
+                allow_negative=True,
+            )
     elif logits_cache_source is not None:
         raise ValueError("logits_cache_source requires logits_cache")
     if logits_cache_source is not None and logits_cache_source.stride(-1) != 1:
@@ -443,7 +541,6 @@ def gumbel_sample(
     local_argmax = logits.new_empty(num_tokens, num_blocks, dtype=torch.int64)
     local_max_dtype = torch.float64 if use_fp64 else torch.float32
     local_max = logits.new_empty(num_tokens, num_blocks, dtype=local_max_dtype)
-    per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
     if bias is not None:
         # The sum is rounded to the logits dtype: same dtype only.
         assert bias.dtype == logits.dtype and bias.stride(-1) == 1
