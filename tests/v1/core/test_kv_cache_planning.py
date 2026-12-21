@@ -1473,9 +1473,10 @@ def test_packed_groups_glm5_like_hybrid(conv_dim):
     for i in range(34):
         kv_cache_spec[f"layers.{i}.kda"] = mamba_layer(
             MambaSpec(
-                shapes=((3, conv_dim), (16, 128, 128)),
-                dtypes=(torch.bfloat16, torch.float32),
+                shapes=((3, conv_dim), (16, 128, 128), (2,)),
+                dtypes=(torch.bfloat16, torch.float32, torch.int32),
                 block_size=block_size,
+                page_size_padded=block_size * 576 * 2,
             ),
             num_speculative_blocks=0,
         )
@@ -1486,10 +1487,14 @@ def test_packed_groups_glm5_like_hybrid(conv_dim):
     mamba = [g for g in groups if g.manager_cls is MambaManager]
     assert len(attn) == 1 and len(attn[0].layer_names) == 22
     assert len(rings) == 1 and len(rings[0].layer_names) == 11
-    # 11 * (1.18 MB MLA + 34 KB indexer) per block fits 12 KDA states of 1.09 MB,
-    # or 11 of 1.12 MB plus one that widens the block and saves a Mamba group.
+    # 11 * (1.18 MB MLA + 34 KB indexer) per block fits 11 fp32-SSM KDA states
+    # padded to the MLA page, and 12 or 11 unpadded. Both take 12, so three groups.
+    # The ReplaySSM trackers end a state 8 bytes past a multiple of 16.
     assert len(mamba) == 3
     assert sum(len(g.layer_names) for g in mamba) == 34
+    state = 3 * conv_dim * 2 + 16 * 128 * 128 * 4
+    pages = {s.page_size_bytes for g in mamba for s in g.kv_cache_specs.values()}
+    assert pages == {state + 16}
 
     kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=16

@@ -998,8 +998,6 @@ class Platform:
         #   cache_config.sibling_page_size_padded = shared_page
         if cache_config.mamba_page_size_padded is not None:
             cache_config.mamba_page_size_padded = shared_page
-        if cache_config.packed_attn_page_size is not None:
-            cache_config.packed_attn_page_size = shared_page
 
     @classmethod
     def _align_hybrid_block_size(
@@ -1008,28 +1006,18 @@ class Platform:
         backend_cls: "type[AttentionBackend]",
     ) -> None:
         """For hybrid attention/mamba models, ensure that the attention page
-        size is >= the mamba page size, and pad the mamba page size to match
-        unless the backends only support block-outermost layouts.
+        size is >= the mamba page size, and pad the mamba page size to match.
         """
         from math import lcm
 
-        from vllm.config.vllm import (
-            get_layers_from_vllm_config,
-            set_current_vllm_config,
-        )
-        from vllm.model_executor.layers.attention_layer_base import (
-            AttentionLayerBase,
-        )
+        from vllm.config.vllm import set_current_vllm_config
         from vllm.model_executor.layers.mamba.abstract import (
-            MambaBase,
             get_mamba_prefill_checkpoint_alignment,
         )
         from vllm.model_executor.models import ModelRegistry
         from vllm.utils.math_utils import cdiv
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
         from vllm.v1.attention.backend import MultipleOf
-        from vllm.v1.attention.backends.utils import get_supported_kv_cache_layouts
-        from vllm.v1.core.kv_cache_planning import packed_mamba_group_size
         from vllm.v1.kv_cache_interface import (
             AttentionSpec,
             MambaSpec,
@@ -1047,7 +1035,6 @@ class Platform:
             kv_cache_dtype = STR_DTYPE_TO_TORCH_DTYPE[cache_config.cache_dtype]
 
         kv_quant_mode = get_kv_quant_mode(cache_config.cache_dtype)
-        pad_mamba = narrow_row = False
 
         # Compute attention page size for 1 token
         if model_config.use_mla:
@@ -1074,40 +1061,6 @@ class Platform:
                 attn_page_size_1_token = backend_cls.customize_spec(
                     mla_spec
                 ).page_size_bytes
-            # The layer's backend sets the packed row (e.g. 528-byte fp8_ds_mla
-            # rows on SM120), so size the block for the page an MLA layer
-            # allocates. Platforms that register no layers keep the estimate.
-            # The larger block a narrower row needs only pays when requests hold
-            # draft-token Mamba states; without draft tokens keep the padded
-            # estimate. A P/D prefill peer that skips draft verification holds no
-            # such states, but needs its decode peer's plan.
-            mla_layer = next(
-                (
-                    layer
-                    for layer in get_layers_from_vllm_config(
-                        vllm_config,
-                        AttentionLayerBase,  # type: ignore[type-abstract]
-                    ).values()
-                    if layer.get_attn_backend().is_mla()
-                ),
-                None,
-            )
-            if (
-                mla_layer is not None
-                and (mla_config := mla_layer.get_kv_cache_config(vllm_config))
-                is not None
-                and isinstance(mla_config.spec, AttentionSpec)
-            ):
-                with set_current_vllm_config(vllm_config):
-                    layer_spec = mla_layer.get_attn_backend().customize_spec(
-                        mla_config.spec
-                    )
-                row = layer_spec.real_page_size_bytes // layer_spec.block_size
-                narrow_row = row < attn_page_size_1_token
-                if narrow_row and not vllm_config.num_speculative_tokens:
-                    pad_mamba = True
-                else:
-                    attn_page_size_1_token = row
         elif (
             cache_config.cache_dtype.startswith("turboquant_")
             or cache_config.cache_dtype == "ultraquant_4bit"
@@ -1219,8 +1172,6 @@ class Platform:
 
         # Get kernel block alignment from the backend's supported sizes
         with set_current_vllm_config(vllm_config):
-            backends = cls._find_non_ssm_backends(vllm_config)
-            layouts = get_supported_kv_cache_layouts(backends)
             kernel_block_alignment_size = max(
                 min(
                     s.base if isinstance(s, MultipleOf) else s
@@ -1232,7 +1183,7 @@ class Platform:
             backend_block_alignment = lcm(
                 *(
                     min(s.base if isinstance(s, MultipleOf) else s for s in sizes)
-                    for b in backends
+                    for b in cls._find_non_ssm_backends(vllm_config)
                     if (sizes := b.get_supported_kernel_block_sizes())
                 )
             )
@@ -1267,37 +1218,10 @@ class Platform:
         else:
             # Use minimum block size that satisfies both backend alignment and
             # mamba page size compatibility
-            steps = cdiv(
-                mamba_page_size, kernel_block_alignment_size * attn_page_size_1_token
+            attn_block_size = kernel_block_alignment_size * cdiv(
+                mamba_page_size,
+                kernel_block_alignment_size * attn_page_size_1_token,
             )
-            if (
-                narrow_row
-                and not pad_mamba
-                # A pipeline stage sees only its own layers.
-                and parallel_config.pipeline_parallel_size == 1
-                and all(layout.is_block_outermost for layout in layouts)
-            ):
-                # Round down instead if the MLA pages one step lower still hold the
-                # packed planner's Mamba group.
-                cache_config.block_size = kernel_block_alignment_size
-                layers = get_layers_from_vllm_config(
-                    vllm_config,
-                    AttentionLayerBase,  # type: ignore[type-abstract]
-                ).values()
-                specs = [
-                    config.spec
-                    for layer in layers
-                    if not isinstance(layer, MambaBase)
-                    and (config := layer.get_kv_cache_config(vllm_config)) is not None
-                    and isinstance(config.spec, MLAAttentionSpec)
-                ]
-                down = kernel_block_alignment_size * (steps - 1)
-                pages = sum(s.page_size_bytes * down // s.block_size for s in specs)
-                num_mamba = sum(isinstance(layer, MambaBase) for layer in layers)
-                group = packed_mamba_group_size(num_mamba, pages // mamba_page_size)
-                if group * mamba_page_size <= pages:
-                    steps -= 1
-            attn_block_size = kernel_block_alignment_size * steps
             attn_block_size = backend_block_alignment * cdiv(
                 attn_block_size, backend_block_alignment
             )
@@ -1305,7 +1229,8 @@ class Platform:
         if cache_config.block_size < attn_block_size:
             cache_config.block_size = attn_block_size
             logger.info(
-                "Setting attention block size to %d tokens to fit the mamba states.",
+                "Setting attention block size to %d tokens "
+                "to ensure that attention page size is >= mamba page size.",
                 attn_block_size,
             )
 
@@ -1316,14 +1241,11 @@ class Platform:
             return
 
         # Pad mamba page size to exactly match attention page size
-        # unless block-outermost layouts pack the Mamba states at their own size.
         attn_page_size = cache_config.block_size * attn_page_size_1_token
+        assert attn_page_size >= mamba_page_size
+
         if attn_page_size == mamba_page_size:
             return
-        if not pad_mamba and all(layout.is_block_outermost for layout in layouts):
-            cache_config.packed_attn_page_size = attn_page_size
-            return
-        assert attn_page_size >= mamba_page_size
 
         if (
             cache_config.mamba_page_size_padded is None
@@ -1334,9 +1256,8 @@ class Platform:
                 100 * (attn_page_size - mamba_page_size) / mamba_page_size
             )
             logger.info(
-                "Padding mamba page size by %.2f%% to ensure "
-                "that mamba page size and attention page size are "
-                "exactly equal.",
+                "Padding mamba page size by %.2f%% to match the attention page "
+                "size. Packed block-outermost groups drop this padding.",
                 mamba_padding_pct,
             )
 

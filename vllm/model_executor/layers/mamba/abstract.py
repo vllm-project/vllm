@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import replace
 from math import lcm
 from typing import NamedTuple, Self
 
@@ -10,7 +9,6 @@ import torch
 
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.selector import get_mamba_attn_backend
@@ -130,7 +128,7 @@ class MambaBase(AttentionLayerBase):
         """
         mamba_block_size = vllm_config.cache_config.mamba_block_size
         assert mamba_block_size is not None
-        spec = MambaSpec(
+        return MambaSpec(
             shapes=tuple(self.get_state_shape()),
             dtypes=self.get_state_dtype(),
             block_size=mamba_block_size,
@@ -141,12 +139,6 @@ class MambaBase(AttentionLayerBase):
             mamba_type=self.mamba_type,
             tp_replicated=self.is_kv_cache_tp_replicated,
         )
-        # Block-outermost layouts put a block's unpadded pages back to back, and
-        # the state kernels need each one 16-byte aligned (e.g. scatter_states).
-        page_size = round_up(spec.page_size_bytes, 16)
-        if page_size != spec.page_size_bytes:
-            spec = replace(spec, page_size_padded=page_size)
-        return spec
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
         spec = self.get_kv_cache_spec(vllm_config)

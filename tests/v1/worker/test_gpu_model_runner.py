@@ -10,20 +10,15 @@ import torch
 from torch import nn
 
 import vllm.model_executor.model_loader.reload.inplace as reload_inplace_module
-from vllm.config import CacheConfig, VllmConfig, set_current_vllm_config
 from vllm.config.load import LoadConfig
 from vllm.lora.layers import LoRAMappingType
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.attention import Attention
-from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
-from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.model_loader.base_loader import (
     BaseModelLoader,
     bind_model_loader,
 )
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-from vllm.model_executor.models import ModelRegistry
-from vllm.models.glm5next.common.attention import Glm5NextTailCache
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -32,10 +27,7 @@ from vllm.multimodal.inputs import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.attention.backends.mla.indexer import (
-    DeepseekV32IndexerBackend,
-    KpoolTailBackend,
-)
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
     ROCMAiterMLASparseBackend,
 )
@@ -45,7 +37,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVCacheSpec,
-    MLAAttentionSpec,
     get_block_table_width,
 )
 from vllm.v1.worker.gpu.lora_utils import LoraState
@@ -460,82 +451,6 @@ def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     )
     with pytest.raises(ValueError, match="MOCK_EXACT"):
         XPUPlatform.update_block_size_for_backend(vllm_config)
-
-
-@pytest.mark.parametrize(
-    ("backends", "num_spec_tokens", "num_mla", "pp_size", "block_size", "padded"),
-    [
-        # Without draft tokens the 528-byte row keeps the padded 656-byte estimate.
-        ([_mock_backend([64])], 0, 1, 1, 3328, True),
-        ([_mock_backend([64]), KpoolTailBackend], 0, 1, 1, 3328, True),
-        # KPOOL_TAIL supports only BLHNC, which packs Mamba states unpadded.
-        ([_mock_backend([64]), KpoolTailBackend], 13, 1, 1, 4224, False),
-        # 13 rows of 4096 tokens hold 12 of the 34 states, a group of three.
-        ([_mock_backend([64]), KpoolTailBackend], 13, 13, 1, 4096, False),
-        ([_mock_backend([64]), KpoolTailBackend], 13, 13, 2, 4224, False),
-    ],
-)
-def test_hybrid_mla_block_alignment(
-    monkeypatch, backends, num_spec_tokens, num_mla, pp_size, block_size, padded
-):
-    monkeypatch.setattr(
-        Platform, "_find_non_ssm_backends", classmethod(lambda cls, c: backends)
-    )
-    model_cls = SimpleNamespace(
-        get_mamba_state_shape_from_config=lambda c: ((3, 12288), (32, 128, 128)),
-        get_mamba_state_dtype_from_config=lambda c: (torch.bfloat16, torch.float32),
-    )
-    monkeypatch.setattr(
-        ModelRegistry, "resolve_model_cls", lambda *args, **kwargs: (model_cls, None)
-    )
-    vllm_config = VllmConfig(
-        cache_config=CacheConfig(
-            block_size=16, cache_dtype="fp8_ds_mla", enable_prefix_caching=False
-        )
-    )
-    vllm_config.model_config = SimpleNamespace(
-        use_mla=True,
-        architecture=None,
-        get_num_kv_heads=lambda parallel_config: 1,
-        get_head_size=lambda: 512,
-    )
-    mla_layer = Mock(spec=AttentionLayerBase)
-    mla_layer.get_attn_backend.return_value.is_mla.return_value = True
-    mla_layer.get_attn_backend.return_value.customize_spec = lambda spec: spec
-    mla_layer.get_kv_cache_config.return_value.spec = MLAAttentionSpec(
-        block_size=64,
-        num_kv_heads=1,
-        head_size=512,
-        dtype=torch.uint8,
-        state_content_bytes=528,
-    )
-    layers = vllm_config.compilation_config.static_forward_context
-    layers.update({f"mla.{i}": mla_layer for i in range(num_mla)})
-    layers.update({f"kda.{i}": Mock(spec=MambaBase) for i in range(34)})
-    # Its ring of 32 slots does not fit the user's block of 16.
-    with set_current_vllm_config(vllm_config):
-        Glm5NextTailCache(
-            head_dim=128,
-            dtype=torch.bfloat16,
-            prefix="tail",
-            cache_config=vllm_config.cache_config,
-            index_kpool=4,
-        )
-    # A P/D prefill peer holds no draft-token states, but needs the decode plan.
-    vllm_config.speculative_config = SimpleNamespace(
-        num_speculative_tokens=num_spec_tokens, prefill_skip_draft_verification=True
-    )
-    vllm_config.parallel_config.pipeline_parallel_size = pp_size
-
-    Platform._align_hybrid_block_size(vllm_config, backends[0])
-
-    assert vllm_config.cache_config.block_size == block_size
-    assert vllm_config.cache_config.mamba_page_size_padded == (
-        block_size * 656 if padded else None
-    )
-    assert vllm_config.cache_config.packed_attn_page_size == (
-        None if padded else block_size * 528
-    )
 
 
 def test_set_active_mm_loras_builds_tower_and_connector_mappings():

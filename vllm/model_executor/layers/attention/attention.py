@@ -729,10 +729,7 @@ class Attention(nn.Module, AttentionLayerBase):
             sw_per_token = kv_cache_spec.real_page_size_bytes
             if (
                 self.is_draft_layer
-                and (
-                    hybrid_page := vllm_config.cache_config.mamba_page_size_padded
-                    or vllm_config.cache_config.packed_attn_page_size
-                )
+                and (hybrid_page := vllm_config.cache_config.mamba_page_size_padded)
                 is not None
                 and sw_per_token * block_size > hybrid_page
             ):

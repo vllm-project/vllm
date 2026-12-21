@@ -5,9 +5,7 @@ read a packed cache."""
 
 import contextlib
 import types
-from functools import partial
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 import torch
@@ -97,7 +95,6 @@ def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
     )
     config = types.SimpleNamespace(
         cache_config=cache,
-        compilation_config=types.SimpleNamespace(static_forward_context={}),
         parallel_config=None,
         model_config=types.SimpleNamespace(
             dtype=torch.bfloat16,
@@ -110,7 +107,6 @@ def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
     backend = types.SimpleNamespace(
         get_supported_kernel_block_sizes=lambda: [64],
         customize_spec=lambda spec: spec,
-        supported_kv_cache_layouts=lambda: None,
     )
     monkeypatch.setattr(
         Platform, "_find_non_ssm_backends", classmethod(lambda cls, _: [backend])
@@ -123,10 +119,9 @@ def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
     assert cache.mamba_page_size_padded == layer_page
 
 
-@pytest.mark.parametrize("registered", [False, True])
 @pytest.mark.parametrize("cache_dtype", ["int4_per_token_head", "fp8_per_token_head"])
 def test_hybrid_mla_block_size_honors_backend_customize_spec(
-    monkeypatch, cache_dtype: str, registered: bool
+    monkeypatch, cache_dtype: str
 ):
     """Hybrid MLA alignment applies backend customize_spec so per-token-head
     and backend-packed MLA rows match the layer's customized page."""
@@ -135,7 +130,6 @@ def test_hybrid_mla_block_size_honors_backend_customize_spec(
         MLAAttention,
         MLACommonBackend,
     )
-    from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.model_executor.models import ModelRegistry
     from vllm.platforms.interface import Platform
 
@@ -186,6 +180,8 @@ def test_hybrid_mla_block_size_honors_backend_customize_spec(
         classmethod(lambda cls, _: [_TestMLABackend]),
     )
 
+    Platform._align_hybrid_block_size(config, _TestMLABackend)
+
     layer = types.SimpleNamespace(
         kv_cache_dtype=cache_dtype,
         head_size=head_size,
@@ -196,15 +192,6 @@ def test_hybrid_mla_block_size_honors_backend_customize_spec(
         attn_backend=_TestMLABackend,
         _uses_flat_kv_cache=lambda: False,
     )
-    mla_layer = Mock(spec=AttentionLayerBase)
-    mla_layer.get_attn_backend.return_value = _TestMLABackend
-    mla_layer.get_kv_cache_config = partial(MLAAttention.get_kv_cache_config, layer)
-    config.compilation_config = types.SimpleNamespace(
-        static_forward_context={"mla": mla_layer} if registered else {}
-    )
-
-    Platform._align_hybrid_block_size(config, _TestMLABackend)
-
     raw_spec = MLAAttention.get_kv_cache_config(layer, config).spec
     layer_page = _TestMLABackend.customize_spec(raw_spec).page_size_bytes
     assert layer_page >= mamba_page
