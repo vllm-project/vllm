@@ -814,6 +814,73 @@ def test_flashinfer_batch_invariant_swigluoai_and_uint8_mxfp8_scales():
     )
     assert w1_sf.dtype == torch.uint8 and w2_sf.dtype == torch.uint8
 
+    # SWIGLUOAI + TP intermediate padding (`valid < padded`): de-interleave must
+    # run BEFORE `_zero_gated_padding` so valid rows `[valid : 2*valid]` are kept
+    # while trailing `[2*valid : 2*padded]` garbage is zeroed.
+    valid = 192
+    pad_cfg = _make_moe_config(e, topk, k, n, activation=MoEActivation.SWIGLUOAI)
+    pad_cfg.intermediate_size_per_partition_unpadded = valid
+    w13_valid = w13[:, : 2 * valid, :].contiguous()
+    w2_valid = w2[:, :, :valid].contiguous()
+    valid_cfg = _make_moe_config(e, topk, k, valid, activation=MoEActivation.SWIGLUOAI)
+    pad_ref = _reference(valid_cfg, a, w13_valid, w2_valid, topk_weights, topk_ids)
+    w13_dirty = w13.clone()
+    w2_dirty = w2.clone()
+    w13_dirty[:, 2 * valid :] = 3.0
+    w2_dirty[:, :, valid:] = 3.0
+    torch.testing.assert_close(
+        _Kernel(pad_cfg, w13_dirty, w2_dirty)(a, topk_weights, topk_ids).float(),
+        pad_ref,
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    for scheme, tol in (
+        ("mxfp8", 1e-1),
+        ("nvfp4_per_token", 2.5e-1),
+        ("mxfp4_mxfp8", 2.5e-1),
+    ):
+        # Zero the reference padding first so quantization scales match `w13_valid`,
+        # then inject non-zero bytes into the padded checkpoint rows `[2*valid:]`
+        # before `convert_*` to prove `_zero_gated_padding` runs after de-interleave.
+        w13_clean = w13.clone()
+        w2_clean = w2.clone()
+        w13_clean[:, 2 * valid :] = 0
+        w2_clean[:, :, valid:] = 0
+        kern_pad, lyr_pad = _build_quant_kernel(scheme, pad_cfg, w13_clean, w2_clean)
+        torch.testing.assert_close(
+            _run_kernel(kern_pad, lyr_pad, a, topk_weights, topk_ids).float(),
+            pad_ref,
+            atol=tol,
+            rtol=tol,
+        )
+
+    # SWIGLUOAI + 128x128 block-FP8 scales must be rejected cleanly.
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEActivationFormat,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kFp8Dynamic128Sym,
+        kFp8Static128BlockSym,
+    )
+
+    ok, reason = FlashInferBatchInvariantExperts.is_supported_config(
+        FlashInferBatchInvariantExperts,
+        oai_cfg,
+        kFp8Static128BlockSym,
+        kFp8Dynamic128Sym,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert not ok and reason is not None and "SWIGLUOAI" in reason
+    bare_oai = _BareLayer(oai_cfg)
+    s1_blk = torch.ones(
+        (e, (2 * n) // 128, k // 128), dtype=torch.float32, device="cuda"
+    )
+    s2_blk = torch.ones((e, k // 128, n // 128), dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="SWIGLUOAI requires per-row FP8 scales"):
+        FlashInferBatchInvariantExperts.prepare_fp8_weights(
+            bare_oai, w13_fp8, w2_fp8, s1_blk, s2_blk, None, None
+        )
+
 
 @pytest.mark.parametrize("kind", ["nvfp4", "mxfp4"])
 @torch.inference_mode()

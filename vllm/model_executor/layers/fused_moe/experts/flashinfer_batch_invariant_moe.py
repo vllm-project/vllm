@@ -309,15 +309,23 @@ def _zero_gated_padding(
     padded = moe_config.intermediate_size_per_partition
     if valid >= padded:
         return
+    w13_d = w13.data
+    w2_d = w2.data
     if moe_config.is_act_and_mul:
-        w13[:, valid:padded].zero_()
-        w13[:, padded + valid :].zero_()
+        w13_d[:, valid:padded].zero_()
+        w13_d[:, padded + valid :].zero_()
     else:
-        w13[:, valid:padded].zero_()
-    if w2.dtype == torch.uint8 and w2.shape[2] * 2 == padded:
-        w2[:, :, valid // 2 :].zero_()
+        w13_d[:, valid:padded].zero_()
+    if (
+        not w2_d.is_floating_point()
+        and w2_d.element_size() == 1
+        and w2_d.shape[2] * 2 == padded
+    ):
+        if valid % 2 == 1:
+            w2_d.view(torch.uint8)[:, :, valid // 2] &= 0x0F
+        w2_d[:, :, (valid + 1) // 2 :].zero_()
     else:
-        w2[:, :, valid:].zero_()
+        w2_d[:, :, valid:].zero_()
 
 
 def _interleave_w13_up_gate_inplace(w13: torch.Tensor) -> torch.Tensor:
@@ -361,11 +369,11 @@ def prepare_nvfp4_moe_layer_for_flashinfer_bi(
     )
 
     num_experts = w13.shape[0]
-    _zero_gated_padding(layer.moe_config, w13, w2)
     enable_eplb = layer.moe_config.moe_parallel_config.enable_eplb
     if layer.activation == MoEActivation.SWIGLUOAI:
         w13 = torch.cat([w13[:, 0::2], w13[:, 1::2]], dim=1)
         w13_scale = torch.cat([w13_scale[:, 0::2], w13_scale[:, 1::2]], dim=1)
+    _zero_gated_padding(layer.moe_config, w13, w2)
     w13_u8 = w13.data.view(torch.uint8)
     w13_s = w13_scale.data
     if is_act_and_mul:
@@ -580,12 +588,18 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
         from flashinfer.fused_moe.batch_invariant.api import interleave_fc1
 
         moe_cfg = layer.moe_config
-        _zero_gated_padding(moe_cfg, w13, w2)
         gated = moe_cfg.is_act_and_mul
         if moe_cfg.activation == MoEActivation.SWIGLUOAI:
             w13 = torch.cat([w13[:, 0::2], w13[:, 1::2]], dim=1)
             if w13_scale.ndim == 3:
+                if w13_scale.shape[1] != w13.shape[1]:
+                    raise ValueError(
+                        "SWIGLUOAI requires per-row FP8 scales along N "
+                        f"(got scale shape {tuple(w13_scale.shape)} for w13 "
+                        f"shape {tuple(w13.shape)})"
+                    )
                 w13_scale = torch.cat([w13_scale[:, 0::2], w13_scale[:, 1::2]], dim=1)
+        _zero_gated_padding(moe_cfg, w13, w2)
         w13 = w13.data.contiguous()
         w2 = w2.data.contiguous()
         block_size = getattr(layer, "weight_block_size", None)
@@ -691,13 +705,13 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
             else getattr(layer, "activation", MoEActivation.SILU)
         )
         gated = activation.is_gated
-        if moe_cfg is not None:
-            _zero_gated_padding(moe_cfg, w13_weight, w2_weight)
         if activation == MoEActivation.SWIGLUOAI:
             w13_weight = torch.cat([w13_weight[:, 0::2], w13_weight[:, 1::2]], dim=1)
             w13_weight_scale = torch.cat(
                 [w13_weight_scale[:, 0::2], w13_weight_scale[:, 1::2]], dim=1
             )
+        if moe_cfg is not None:
+            _zero_gated_padding(moe_cfg, w13_weight, w2_weight)
         w13_u8 = w13_weight.data.view(torch.uint8)
         s1_u8 = w13_weight_scale.data.view(torch.uint8)
         if gated:
@@ -747,6 +761,14 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
             return False, "kernel requires VLLM_BATCH_INVARIANT=1"
         if moe_config.in_dtype != torch.bfloat16:
             return False, f"kernel does not support {moe_config.in_dtype} activations"
+        if (
+            moe_config.activation == MoEActivation.SWIGLUOAI
+            and weight_key == kFp8Static128BlockSym
+        ):
+            return (
+                False,
+                "SWIGLUOAI interleaved rows cannot share 128x128 block-FP8 scales",
+            )
         if (weight_key, activation_key) != (
             None,
             None,
