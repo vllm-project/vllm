@@ -3826,7 +3826,12 @@ class Scheduler(SchedulerInterface):
                 request = self.running.pop()
                 self._preempt_request(request, timestamp, drop_stale_output=True)
 
-        reset_successful = self.kv_cache_manager.reset_prefix_cache()
+        deferred_blocks = [
+            block for _, blocks in self.deferred_frees for block in blocks
+        ]
+        reset_successful = self.kv_cache_manager.reset_prefix_cache(
+            deferred_blocks=deferred_blocks
+        )
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
