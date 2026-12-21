@@ -15167,10 +15167,10 @@ async fn kv_connector_rpc_route_rejects_invalid_connector_without_engine_calls()
     }
     expect_test::expect![[r#"
         [
-            ": 400 Bad Request {\"error\":{\"message\":\"connector is required with MultiConnector: pass one of [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")] or \\\"*\\\".\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?connector=C: 400 Bad Request {\"error\":{\"message\":\"connector \\\"C\\\" is unknown among MultiConnector children [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?connector=A: 400 Bad Request {\"error\":{\"message\":\"connector \\\"A\\\" is ambiguous among MultiConnector children [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?connector=x%27: 400 Bad Request {\"error\":{\"message\":\"connector \\\"x'\\\" is unknown among MultiConnector children [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            ": 400 Bad Request {\"error\":{\"message\":\"connector is required with MultiConnector: pass one of [\\\"A\\\", \\\"B\\\", \\\"A\\\", \\\"it's\\\"] or \\\"*\\\".\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=C: 400 Bad Request {\"error\":{\"message\":\"connector \\\"C\\\" is unknown among MultiConnector children [\\\"A\\\", \\\"B\\\", \\\"A\\\", \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=A: 400 Bad Request {\"error\":{\"message\":\"connector \\\"A\\\" is ambiguous among MultiConnector children [\\\"A\\\", \\\"B\\\", \\\"A\\\", \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=x%27: 400 Bad Request {\"error\":{\"message\":\"connector \\\"x'\\\" is unknown among MultiConnector children [\\\"A\\\", \\\"B\\\", \\\"A\\\", \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
         ]
     "#]].assert_debug_eq(&responses);
     engine_task.abort_and_join().await;

@@ -66,18 +66,13 @@ impl KvTransferConfig {
             }
             return Ok(());
         }
-        let names: Vec<Option<&str>> = self
-            .kv_connector_extra_config
-            .connectors
-            .iter()
-            .map(|child| child.kv_connector.as_deref())
-            .collect();
+        let names = self.rpc_child_names();
         let Some(connector) = connector else {
             return Err(format!(
                 "connector is required with MultiConnector: pass one of {names:?} or {RPC_FANOUT:?}."
             ));
         };
-        let matches = names.iter().filter(|name| **name == Some(connector)).count();
+        let matches = names.iter().filter(|name| **name == connector).count();
         if connector != RPC_FANOUT && matches != 1 {
             let reason = if matches > 1 {
                 "is ambiguous"
@@ -89,6 +84,20 @@ impl KvTransferConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Python `MultiConnector._rpc_child_names`: each child's `kv_connector`,
+    /// in config order.
+    ///
+    /// A child without `kv_connector` cannot be targeted and renders as
+    /// `None`, as in Python, so the names are plain strings rather than
+    /// `Option`s and error messages stay readable.
+    fn rpc_child_names(&self) -> Vec<&str> {
+        self.kv_connector_extra_config
+            .connectors
+            .iter()
+            .map(|child| child.kv_connector.as_deref().unwrap_or("None"))
+            .collect()
     }
 }
 

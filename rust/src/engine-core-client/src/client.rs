@@ -26,9 +26,7 @@ use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;
-use crate::protocol::utility::{
-    CheckpointState, PauseMode, PyBytes, SleepLevel, StagingStatus,
-};
+use crate::protocol::utility::{CheckpointState, PauseMode, PyBytes, SleepLevel, StagingStatus};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
