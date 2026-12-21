@@ -70,6 +70,7 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+from .qsa import Qwen4ExpQSAAttention
 
 
 def _remap_ignored_layers(
@@ -419,10 +420,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if (
             spec_step_idx == 0
             and self.num_mtp_layers == 1
+            and is_forward_context_available()
             and self._can_slice_prefill
             and self._prefill_rows is not None
             and not torch.cuda.is_current_stream_capturing()
-            and is_forward_context_available()
         ):
             fwd_ctx = get_forward_context()
             attn_meta = fwd_ctx.attn_metadata
@@ -432,6 +433,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             if (
                 fwd_ctx.cudagraph_runtime_mode == CUDAGraphMode.NONE
                 and layer0.layer_type == "indexed_attention"
+                and isinstance(layer0.self_attn, Qwen4ExpQSAAttention)
                 and isinstance(attn_meta, dict)
             ):
                 layer_attn = layer0.self_attn

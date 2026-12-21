@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Numerical parity tests for QSA prefill row slicing."""
 
+from itertools import accumulate
+
 import pytest
 import torch
 
@@ -15,12 +17,16 @@ from vllm.platforms import current_platform
 def test_qsa_select_paged_decode_sliced_matches_full_batch():
     """Verify sliced last-token paged selection matches gathering the same
     rows from full-batch prefill selection."""
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import qsa_select_paged_decode
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+        init_gvr2,
+        qsa_select_paged_decode,
+        qsa_select_paged_prefill,
+    )
 
     torch.manual_seed(0)
     device = torch.device("cuda")
     num_reqs = 3
-    seq_lens = [2560, 3072, 3584]
+    seq_lens = [2560, 3073, 3586]
     num_tokens = sum(seq_lens)
     compress_ratio = 4
     token_topk = 2048
@@ -47,36 +53,30 @@ def test_qsa_select_paged_decode_sliced_matches_full_batch():
     )
     visible_blocks = torch.cat(
         [
-            (
-                torch.arange(1, s + 1, dtype=torch.int32, device=device)
-                + compress_ratio
-                - 1
-            )
-            // compress_ratio
+            torch.arange(1, s + 1, dtype=torch.int32, device=device) // compress_ratio
             for s in seq_lens
         ]
     )
-    select_rows = torch.tensor(
-        [seq_lens[0] - 1, seq_lens[0] + seq_lens[1] - 1, num_tokens - 1],
-        dtype=torch.int32,
-        device=device,
+    query_start_loc = torch.tensor(
+        [0, *accumulate(seq_lens)], dtype=torch.int32, device=device
     )
 
     out_full = torch.empty(num_tokens, block_topk, dtype=torch.int32, device=device)
-    full_table = block_table.index_select(0, token_to_req.long())
-    qsa_select_paged_decode(
+    init_gvr2(num_tokens)
+    qsa_select_paged_prefill(
         q,
         k_cache,
-        full_table,
+        block_table,
+        query_start_loc,
         visible_blocks,
         token_topk,
         compress_ratio,
-        1,
+        max(seq_lens),
         out_full,
-        "auto",
+        max_seq_len=max(seq_lens),
     )
 
-    sel = select_rows.long()
+    sel = query_start_loc[1:].long() - 1
     out_sel = torch.empty(num_reqs, block_topk, dtype=torch.int32, device=device)
     sel_table = block_table.index_select(0, token_to_req.index_select(0, sel).long())
     qsa_select_paged_decode(

@@ -419,12 +419,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type == "indexed_attention":
-            attn_out = self.self_attn(
-                hidden_states=block_input,
-                positions=positions,
-                select_rows=select_rows,
-            )
-            if select_rows is not None:
+            if select_rows is None:
+                attn_out = self.self_attn(
+                    hidden_states=block_input, positions=positions
+                )
+            else:
+                assert isinstance(self.self_attn, Qwen4ExpQSAAttention)
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                    select_rows=select_rows,
+                )
                 sel = select_rows.long()
                 hidden_states = hidden_states.index_select(0, sel)
                 if injection is not None:
