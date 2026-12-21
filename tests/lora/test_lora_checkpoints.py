@@ -330,75 +330,24 @@ def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Muse Spark NVIDIA LoRA")
-def test_muse_spark_rejects_expert_lora(tmp_path, dist_init, subtests):
-    from transformers import MuseSparkConfig
-
-    from vllm.config import LoRAConfig, ModelConfig, VllmConfig, set_current_vllm_config
-    from vllm.lora.worker_manager import WorkerLoRAManager
-    from vllm.models.muse_spark.nvidia.model import MuseSparkForCausalLM
-
-    hf = MuseSparkConfig(
-        architectures=["MuseSparkForConditionalGeneration"],
-        text_config=dict(
-            vocab_size=128,
-            hidden_size=128,
-            num_hidden_layers=1,
-            head_dim=64,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-            intermediate_size=256,
-            num_local_experts=8,
-            num_shared_experts=0,
-            moe_hidden_size=128,
-            moe_intermediate_size=128,
-            num_experts_per_tok=2,
-            layer_types=["full_attention"],
-            layer_rope_theta=[0],
-            mlp_layer_types=["sparse"],
-        ),
-        audio_config=dict(out_hidden_size=128),
-    )
-    hf.to_json_file(tmp_path / "config.json", use_diff=False)
-    config = ModelConfig(
-        model=str(tmp_path),
-        skip_tokenizer_init=True,
-        dtype="bfloat16",
-        max_model_len=64,
-    )
-    config.hf_config = config.hf_text_config
-    vllm_config = VllmConfig(
-        model_config=config,
-        lora_config=LoRAConfig(
-            max_loras=4, max_lora_rank=8, target_modules=["qkv_proj"]
-        ),
-    )
-    with set_current_vllm_config(vllm_config), torch.device("cuda"):
-        model = MuseSparkForCausalLM(vllm_config=vllm_config)
-        manager = WorkerLoRAManager(
-            vllm_config, torch.device("cuda"), model.embedding_modules
-        )
-        manager.create_lora_manager(model, vllm_config)
-
-    (tmp_path / "adapter_config.json").write_text(
-        json.dumps({"r": 8, "lora_alpha": 8, "target_modules": ["q_proj"]})
+def test_muse_spark_lora_targets():
+    from vllm.config import LoRAConfig
+    from vllm.models.muse_spark.nvidia.multimodal import (
+        MuseSparkForConditionalGeneration,
     )
 
-    def weights(module):
-        prefix = f"base_model.model.model.layers.0.{module}"
-        return {
-            f"{prefix}.lora_A.weight": torch.ones(8, 128),
-            f"{prefix}.lora_B.weight": torch.ones(128, 8),
-        }
+    model = MuseSparkForConditionalGeneration
+    config = LoRAConfig()
+    model._configure_lora_targets(config)
+    assert config.target_modules == ["qkv_proj", "o_proj"]
 
-    path = tmp_path / "adapter_model.safetensors"
-    attention = weights("self_attn.q_proj")
-    for uid, expert in enumerate(
-        ("experts", "experts.0.gate_proj", "experts.base_layer"), 1
-    ):
-        with subtests.test(expert=expert):
-            save_file(attention | weights(f"feed_forward.{expert}"), path)
-            with pytest.raises(ValueError, match=r"feed_forward\.experts"):
-                manager.add_adapter(LoRARequest(expert, uid, str(tmp_path)))
-            assert uid not in manager.list_adapters()
-    save_file(attention, path)
-    assert manager.add_adapter(LoRARequest("attention", 4, str(tmp_path)))
+    config = LoRAConfig(target_modules=["o_proj"])
+    model._configure_lora_targets(config)
+    assert config.target_modules == ["o_proj"]
+
+    with pytest.raises(ValueError, match="routed expert LoRA"):
+        model._configure_lora_targets(LoRAConfig(target_modules=["experts"]))
+
+    mapper = model.hf_to_vllm_mapper.get_rename_mapper()
+    with pytest.raises(ValueError, match="routed expert LoRA"):
+        parse_fine_tuned_lora_name("model.layers.0.mlp.experts.lora_A.weight", mapper)
