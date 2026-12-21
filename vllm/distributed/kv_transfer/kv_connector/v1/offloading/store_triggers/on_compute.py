@@ -140,26 +140,22 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_id)
         if next_idxs is None:
             next_idxs = [0] * len(req_status.group_states)
-            # Tokens loaded by a sibling connector (e.g. the decode side of
-            # PD) were already stored by their producer, so chunk-level offload
-            # starts after them. A local GPU prefix hit alone is unaffected.
-            prefill_stats = req_status.req.prefill_stats
-            external_tokens = getattr(prefill_stats, "num_external_cached_tokens", 0)
+            # The chunks this admission's own lookup confirmed are readable
+            # from the offload tiers need not be stored again. This also
+            # covers a sibling connector (e.g. the decode side of PD) loading
+            # the prefix into the GPU cache instead of this connector. A local
+            # GPU prefix hit alone leaves the lookup at 0 and stores as before.
+            offload_hit_tokens = req_status.num_offload_hit_tokens
             if (
                 req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and isinstance(external_tokens, int)
-                and external_tokens > 0
+                and offload_hit_tokens > 0
             ):
-                computed_offloadable_tokens = req_status.num_offloadable_tokens(
-                    req_status.req.num_computed_tokens
+                num_cached_tokens = (
+                    req_status.num_locally_computed_tokens + offload_hit_tokens
                 )
                 next_idxs = [
-                    req_status.storable_chunks(
-                        group_config, group_state, computed_offloadable_tokens
-                    )
-                    for group_config, group_state in zip(
-                        self._config.kv_group_configs, req_status.group_states
-                    )
+                    num_cached_tokens // group_config.tokens_per_chunk
+                    for group_config in self._config.kv_group_configs
                 ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
