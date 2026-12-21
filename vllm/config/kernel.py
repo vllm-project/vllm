@@ -536,14 +536,15 @@ class KernelConfig:
       where MXFP4 checkpoints are requantized to NVFP4 at load, or SM107,
       where MXFP4 runs with MXFP8 activations), or with block-FP8 (128x128)
       or MXFP4 weights on Hopper; requires expert parallelism and NVSHMEM
-    - "qwen4_mega_moe": Use vLLM's CuTeDSL MoE megakernel (dispatch, NVFP4
-      experts and combine in one backend) for the routed experts of
-      Qwen3.8-Flash-Next NVFP4 (hidden size 2560, intermediate size 640, 512
-      experts, top-10); requires SM100/SM103, data parallel size 2, 4 or 8
-      with expert parallelism and tensor and pipeline parallel size 1 (e.g.
-      `-dp 4 -tp 1 --enable-expert-parallel`). The default for Qwen4Exp on
-      such deployments; an explicit request on another deployment fails at
-      startup with every unmet requirement
+    - "qwen4_mega_moe": Use vLLM's CuTeDSL MoE megakernel (routing, dispatch,
+      NVFP4 experts and combine in one backend; with EPLB it takes vLLM's
+      top-k) for the routed experts of Qwen3.8-Flash-Next NVFP4 (hidden size
+      2560, intermediate size 640, 512 experts, top-10); requires SM100/SM103,
+      data parallel size 2, 4 or 8 with expert parallelism and tensor and
+      pipeline parallel size 1 (e.g. `-dp 4 -tp 1 --enable-expert-parallel`).
+      The default for Qwen4Exp on such deployments; an explicit request on
+      another deployment fails at startup with every unmet requirement. Not
+      bitwise reproducible from run to run (bf16 atomics)
     - "flashinfer_b12x": Use FlashInfer CuteDSL fused MoE for SM12x
       (RTX Pro 6000 / DGX Spark)
     - "b12x": Use b12x FP4 MoE kernels on SM12x
