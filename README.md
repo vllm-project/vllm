@@ -1,7 +1,7 @@
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
-       <source media="(prefers-color-scheme: dark)" srcset="https://vllm.ai">
+       <source media="(prefers-color-scheme: dark)"srcset="https://vllm.ai">
     <img alt="vLLM" src="https://vllm.ai" width=55%>
   </picture>
 </p>
