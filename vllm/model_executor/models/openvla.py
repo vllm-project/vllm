@@ -126,10 +126,9 @@ class PrismaticVisionBackbone(nn.Module):
             )
 
         self.image_size = image_sizes[0]
-        self.use_fused_vision_backbone = use_fused_vision_backbone
         self.device_normalize = device_normalize
 
-        self.embed_dim = 2176 if use_fused_vision_backbone else 1024
+        self.embed_dim = 2176
 
         try:
             import timm
@@ -146,16 +145,12 @@ class PrismaticVisionBackbone(nn.Module):
             img_size=self.image_size,
             act_layer=timm_override_act_layers[0],
         )
-        self.siglip_featurizer = (
-            timm.create_model(
-                timm_model_ids[1],
-                pretrained=False,
-                num_classes=0,
-                img_size=self.image_size,
-                act_layer=timm_override_act_layers[1],
-            )
-            if use_fused_vision_backbone
-            else None
+        self.siglip_featurizer = timm.create_model(
+            timm_model_ids[1],
+            pretrained=False,
+            num_classes=0,
+            img_size=self.image_size,
+            act_layer=timm_override_act_layers[1],
         )
         self.dinov2_input_norm = (
             FusedMMInputNorm(
@@ -179,11 +174,6 @@ class PrismaticVisionBackbone(nn.Module):
         )
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        if self.dinov2_featurizer is None:
-            raise RuntimeError("OpenVLA vision backbone is not initialized.")
-        if self.siglip_featurizer is None:
-            raise RuntimeError("OpenVLA fused vision backbone is not initialized.")
-
         if self.device_normalize:
             assert self.dinov2_input_norm is not None
             assert self.siglip_input_norm is not None
@@ -502,9 +492,6 @@ class OpenVLAForActionPrediction(nn.Module, SupportsMultiModal, SupportsPP):
         self,
         image_input: OpenVLAImagePixelInputs,
     ) -> torch.Tensor:
-        if self.vision_backbone.dinov2_featurizer is None:
-            raise RuntimeError("OpenVLA vision backbone is not initialized.")
-
         vision_features = self.vision_backbone(image_input["data"])
         return self.projector(vision_features)
 
