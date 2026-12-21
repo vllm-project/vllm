@@ -101,13 +101,18 @@ sequence
 or
   sequence
     star
-      or
+      sequence
+        tag `<|channel|>analysis<|message|>` text `<|end|>`
+        `<|start|>assistant`
+    optional
+      sequence
         sequence
-          tag `<|channel|>analysis<|message|>` text `<|end|>`
+          tag `<|channel|>commentary<|message|>` json({ answer: string }) `<|end|>`
           `<|start|>assistant`
-        sequence
-          tag `<|channel|>commentary<|message|>` text `<|end|>`
-          `<|start|>assistant`
+        star
+          sequence
+            tag `<|channel|>analysis<|message|>` text `<|end|>`
+            `<|start|>assistant`
     or
       tag ` to=functions.get_weather<|channel|>commentary json<|message|>` json({ location: string }) `<|end|>` | ``
       tag ` to=functions.get_weather<|channel|>analysis json<|message|>` json({ location: string }) `<|end|>` | ``
