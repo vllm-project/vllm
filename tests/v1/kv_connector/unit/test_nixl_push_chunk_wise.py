@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import MagicMock, patch
 
 import msgspec
@@ -529,7 +530,7 @@ def test_failed_handshake_abandons_the_push():
     p.step()
     assert not p.w._finished_pushes
     assert p.writes == []
-    p.w._log_failure.assert_called_once()
+    cast(MagicMock, p.w._log_failure).assert_called_once()
     # D was never reached, so it cannot be told either.
     p.w.nixl_wrapper.send_notif.assert_not_called()
     p.put(FINISHED)

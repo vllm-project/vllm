@@ -437,7 +437,9 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             scheduled = scheduler_output.num_scheduled_tokens[req_id]
             if block_ids is not None:
                 block_ids = self.kv_cache_config.select_transfer_block_ids(block_ids)
-            transfer_id = get_transfer_id(request.kv_transfer_params)
+            params = request.kv_transfer_params
+            assert params is not None
+            transfer_id = get_transfer_id(params)
             assert transfer_id is not None
             # The scheduler hasn't advanced the token count for this step yet.
             meta.push_chunks[req_id] = PushChunkMeta(

@@ -169,20 +169,20 @@ PUSH_REG:<msgpack-encoded dict>
 
 Fields in the dict:
 
-| Field                | Set by | Meaning                                                                |
-|----------------------|--------|------------------------------------------------------------------------|
-| ``request_id``       | D      | D's own vLLM request id, echoed in the completion notif                |
-| ``transfer_id``      | router | per-dispatch id from the router; P's match key                         |
-| ``decode_engine_id`` | D      | D's engine id (P uses this for the reverse handshake)                  |
-| ``decode_host``      | D      | D's NIXL side-channel host                                             |
-| ``decode_port``      | D      | D's NIXL side-channel port                                             |
-| ``decode_tp_size``   | D      | D's tensor-parallel size                                               |
-| ``local_block_ids``  | D      | per-group lists of D's *logical* block ids (preallocated)              |
-| ``local_block_offsets`` | D | per-group first uncached logical block index for full-attention groups; `None` for clipped state groups |
-| ``remote_engine_id`` | D      | P's engine id (for the existing P-side handshake)                      |
-| ``remote_host``      | D      | P's NIXL side-channel host                                             |
-| ``remote_port``      | D      | P's NIXL side-channel port                                             |
-| ``remote_tp_size``   | D      | P's tensor-parallel size                                               |
+| Field                   | Set by   | Meaning                                                                                                 |
+| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------- |
+| ``request_id``          | D        | D's own vLLM request id, echoed in the completion notif                                                 |
+| ``transfer_id``         | router   | per-dispatch id from the router; P's match key                                                          |
+| ``decode_engine_id``    | D        | D's engine id (P uses this for the reverse handshake)                                                   |
+| ``decode_host``         | D        | D's NIXL side-channel host                                                                              |
+| ``decode_port``         | D        | D's NIXL side-channel port                                                                              |
+| ``decode_tp_size``      | D        | D's tensor-parallel size                                                                                |
+| ``local_block_ids``     | D        | per-group lists of D's *logical* block ids (preallocated)                                               |
+| ``local_block_offsets`` | D        | per-group first uncached logical block index for full-attention groups; `None` for clipped state groups |
+| ``remote_engine_id``    | D        | P's engine id (for the existing P-side handshake)                                                       |
+| ``remote_host``         | D        | P's NIXL side-channel host                                                                              |
+| ``remote_port``         | D        | P's NIXL side-channel port                                                                              |
+| ``remote_tp_size``      | D        | P's tensor-parallel size                                                                                |
 
 D ships **logical** block ids; P expands them to physical block ids at
 WRITE-submission time using the ratio learned during the NIXL

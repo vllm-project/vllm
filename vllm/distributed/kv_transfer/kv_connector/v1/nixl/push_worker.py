@@ -26,7 +26,7 @@ import queue
 import threading
 import time
 from collections import deque
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -161,7 +161,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         self._queued_push_items: deque[
             tuple[
                 torch.Event | None,
-                dict[ReqId, _PushItem],
+                Mapping[ReqId, _PushItem],
             ]
         ] = deque()
         # Main thread → writer: cancellations, and req_ids whose lease has

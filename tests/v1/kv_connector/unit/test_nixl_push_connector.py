@@ -418,6 +418,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
     the matching/notif logic without bringing up NIXL or torch."""
 
     writes: list[str]
+    write_calls: list[tuple[str, list[list[int]], str]]
 
     @classmethod
     def fresh(cls) -> Self:
