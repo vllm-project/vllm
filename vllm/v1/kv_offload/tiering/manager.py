@@ -24,6 +24,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -128,6 +129,19 @@ PrimaryAllocFn = Callable[
 ]
 
 
+class JobKind(Enum):
+    """What a tiering transfer job does with its chunks."""
+
+    PROMOTION = auto()
+    """Load chunks from a secondary tier into the primary tier."""
+
+    STORE = auto()
+    """Store primary chunks to a secondary tier."""
+
+    SERVE = auto()
+    """Pin primary chunks that a secondary tier serves, e.g. to a peer."""
+
+
 class TieringTransferJob(TransferJob):
     """TransferJob whose keys/chunk_ids are memoized in `_keys_chunks`.
 
@@ -142,7 +156,7 @@ class TieringTransferJob(TransferJob):
         job_id: JobId,
         req_context: ReqContext,
         keys: Collection[OffloadKey],
-        is_promotion: bool,
+        kind: JobKind,
         alloc_fn: PrimaryAllocFn | None = None,
         chunk_ids: np.ndarray | None = None,
         positions: Mapping[OffloadKey, int] | None = None,
@@ -150,16 +164,17 @@ class TieringTransferJob(TransferJob):
         super().__init__(
             job_id,
             req_context,
-            is_promotion=is_promotion,
+            is_promotion=kind is JobKind.PROMOTION,
             positions={} if positions is None else positions,
         )
+        self.kind = kind
         self.requested_keys = keys
         self._alloc_fn = alloc_fn
         self._is_alloc_failed = False
         self._is_cancelled = False
         self._keys_chunks: tuple[Collection[OffloadKey], np.ndarray] | None = None
 
-        if is_promotion:
+        if self.is_promotion:
             assert alloc_fn is not None and chunk_ids is None, (
                 "Promotion jobs materialize lazily"
             )
@@ -222,8 +237,6 @@ class TieringTransferJob(TransferJob):
 class JobMetadata(NamedTuple):
     transfer_job: TieringTransferJob
     tier_idx: int
-    # A store the manager submitted, as opposed to a tier's serve claim.
-    is_store: bool = False
 
 
 class _SecondaryCopy(NamedTuple):
@@ -406,7 +419,9 @@ class _SecondaryTierFacingParent(ParentManager):
         # Settle finished jobs first, as lookup does.
         self._m._maybe_process_finished_jobs()
         # A peer's claim has no positions for the keys.
-        return self._m._claim(keys, {}, req_context, self._origin_idx, promote=promote)
+        return self._m._claim(
+            keys, {}, req_context, self._origin_idx, kind=JobKind.SERVE, promote=promote
+        )
 
     def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
         return self._m._is_landing(key, req_context)
@@ -720,10 +735,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._job_id_counter += 1
         return job_id
 
-    def _register_job(
-        self, transfer_job: TieringTransferJob, tier_idx: int, is_store: bool = False
-    ) -> None:
-        job_metadata = JobMetadata(transfer_job, tier_idx, is_store)
+    def _register_job(self, transfer_job: TieringTransferJob, tier_idx: int) -> None:
+        job_metadata = JobMetadata(transfer_job, tier_idx)
         self._jobs[transfer_job.job_id] = job_metadata
         if transfer_job.is_promotion:
             state = self._req_state[transfer_job.req_context.req_id]
@@ -879,7 +892,7 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
-                    if job_metadata.is_store:
+                    if transfer_job.kind is JobKind.STORE:
                         self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
@@ -918,15 +931,12 @@ class TieringOffloadingManager(OffloadingManager):
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
-        tier = self.secondary_tiers[tier_idx]
-        if not self._should_store_to_tier(tier, len(keys)):
-            return
         claim = self._claim(
-            keys, positions, req_context, tier_idx, promote=False, store=True
+            keys, positions, req_context, tier_idx, kind=JobKind.STORE, promote=False
         )
         assert not claim.pending_keys and not claim.missing_keys
         if claim.job is not None:
-            tier.submit_store(claim.job)
+            self.secondary_tiers[tier_idx].submit_store(claim.job)
 
     def _update_backpressure(
         self,
@@ -1494,7 +1504,7 @@ class TieringOffloadingManager(OffloadingManager):
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             job_id = self._next_job_id()
             job_metadata = TieringTransferJob(
-                is_promotion=True,
+                kind=JobKind.PROMOTION,
                 job_id=job_id,
                 req_context=entry.req_context,
                 keys=entry.keys,
@@ -1764,7 +1774,9 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         for tier_idx in request_level_tiers:
-            self._store_to_tier(tier_idx, ready_keys, positions, req_context)
+            tier = self.secondary_tiers[tier_idx]
+            if self._should_store_to_tier(tier, len(ready_keys)):
+                self._store_to_tier(tier_idx, ready_keys, positions, req_context)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -1833,10 +1845,15 @@ class TieringOffloadingManager(OffloadingManager):
         if success and stored:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
-            position_of = key_positions(keys, positions)
-            for tier_idx in range(len(self.secondary_tiers)):
-                if skip_tiers is None or tier_idx not in skip_tiers:
-                    self._store_to_tier(tier_idx, stored, position_of, req_context)
+            position_of = None
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if skip_tiers is not None and tier_idx in skip_tiers:
+                    continue
+                if not self._should_store_to_tier(tier, len(stored)):
+                    continue
+                if position_of is None:
+                    position_of = key_positions(keys, positions)
+                self._store_to_tier(tier_idx, stored, position_of, req_context)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
@@ -1862,8 +1879,8 @@ class TieringOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         tier_idx: int,
         *,
+        kind: JobKind,
         promote: bool = True,
-        store: bool = False,
     ) -> ClaimResult:
         """Shared claim path. `tier_idx` is excluded from promotion discovery."""
         keys = list(dict.fromkeys(keys))
@@ -1896,14 +1913,14 @@ class TieringOffloadingManager(OffloadingManager):
             primary_chunks_spec = self.primary_tier.prepare_read(resident, req_context)
             assert isinstance(primary_chunks_spec, CPULoadStoreSpec)
             job = TieringTransferJob(
-                is_promotion=False,
+                kind=kind,
                 job_id=self._next_job_id(),
                 req_context=req_context,
                 keys=resident,
                 chunk_ids=primary_chunks_spec.chunk_ids,
                 positions=positions,
             )
-            self._register_job(job, tier_idx, is_store=store)
+            self._register_job(job, tier_idx)
 
         rejected: list[OffloadKey] = []
         # A key the primary tier cannot fit is rejected.

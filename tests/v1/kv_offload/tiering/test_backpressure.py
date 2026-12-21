@@ -41,6 +41,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
 )
 
@@ -132,6 +133,17 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         if self._request_policy is not None:
             return SecondaryTierRequestContext(policy=self._request_policy)
         return SecondaryTierRequestContext()
+
+    def report_demand(self, parent):
+        self._parent = parent
+
+    def serve(self, keys, req_context, success=True):
+        """Claim `keys` for a peer, and hold the claim until release_jobs()."""
+        self._parent.on_new_request(req_context)
+        claim = self._parent.claim_hits(keys, req_context, promote=False)
+        self._parent.on_request_finished(req_context)
+        assert claim.job is not None
+        self._held_jobs.append(JobResult(job_id=claim.job.job_id, success=success))
 
     def drain_jobs(self):
         self.release_jobs()
@@ -426,17 +438,11 @@ class TestBackpressure:
             self._simulate_on_schedule_end()
         ema = bp.store_latency_ema
 
-        parent = self.manager._tier_parents[self.tier]
         for i in range(_BP_FAILURE_THRESHOLD):
             peer = ReqContext(req_id=f"peer-{i}")
-            parent.on_new_request(peer)
-            claim = parent.claim_hits(to_keys([200 + i]), peer, promote=False)
-            parent.on_request_finished(peer)
-            assert claim.job is not None
+            self.tier.serve(to_keys([200 + i]), peer, success)
             self._backdate_held_jobs(5.0)
-            self.tier._released_jobs.append(
-                JobResult(job_id=claim.job.job_id, success=success)
-            )
+            self.tier.release_jobs()
             self._simulate_on_schedule_end()
 
         assert not self.manager._jobs
@@ -483,7 +489,7 @@ class TestBackpressure:
             self._store_blocks(keys)
             # Pressure is on, so the cascade was skipped. Force-submit
             # a store job manually to get a completion to feed the EMA.
-            job_meta = self.manager._claim(keys, {}, _CTX, 0).job
+            job_meta = self.manager._claim(keys, {}, _CTX, 0, kind=JobKind.STORE).job
             assert job_meta is not None
             job_meta.submit_time = time.monotonic() - 0.001
             self.tier.submit_store(job_meta)
@@ -527,7 +533,7 @@ class TestBackpressure:
             self.primary.complete_store(
                 [k], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
             )
-        job_meta = self.manager._claim(keys2, {}, _CTX, 0).job
+        job_meta = self.manager._claim(keys2, {}, _CTX, 0, kind=JobKind.STORE).job
         assert job_meta is not None
         job_meta.submit_time = time.monotonic() - mid_latency_s(len(keys2))
         self.tier.submit_store(job_meta)
