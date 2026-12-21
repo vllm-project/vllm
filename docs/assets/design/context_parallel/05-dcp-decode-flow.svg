@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1264 556" width="1264" height="556">
+<rect x="0" y="0" width="1264" height="556" fill="#ffffff" />
+<g transform="translate(32.0, 32.0)">
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="22" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="600.0" y="18.0">DCP Decode Execution &amp; LSE Merge Backends</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="600.0" y="42.7">Typical Full-Context Sharded MLA Decode  ·  Exchange Small Queries &amp; Partial Outputs, Keep KV Local</tspan></text>
+<rect x="20.0" y="84.0" width="232.0" height="340.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="136.0" y="108.3">1. Query Prep</tspan></text>
+<rect x="40.0" y="146.0" width="192.0" height="74.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#1971c2" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="136.0" y="174.3">Standard Path</tspan><tspan x="136.0" y="191.8">DCP all_gather Q</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#495057" opacity="1" text-anchor="middle"><tspan x="136.0" y="244.7">— or —</tspan></text>
+<rect x="40.0" y="268.0" width="192.0" height="74.0" rx="12.0" ry="12.0" fill="#e6fcf5" stroke="#0ca678" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="14" font-weight="500" fill="#0ca678" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="136.0" y="296.3">Optional (MLA)</tspan><tspan x="136.0" y="313.8">Replicated Q Proj</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#0ca678" opacity="1" text-anchor="middle"><tspan x="136.0" y="363.8">Skip Q Collective</tspan></text>
+<path d="M 254.0 254.0 L 285.5 254.0" fill="none" stroke="#1e1e1e" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="292.0,254.0 283.0,259.5 283.0,248.5" fill="#1e1e1e" opacity="1" />
+<rect x="296.0" y="84.0" width="260.0" height="340.0" rx="12.0" ry="12.0" fill="#f8f9fa" stroke="#ced4da" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#1e1e1e" opacity="1" text-anchor="middle"><tspan x="426.0" y="108.3">2. Local Sharded Attn</tspan></text>
+<rect x="316.0" y="134.0" width="220.0" height="68.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="426.0" y="159.9">DCP Rank 0</tspan><tspan x="426.0" y="176.1">Local KV → (O₀, LSE₀)</tspan></text>
+<rect x="316.0" y="228.0" width="220.0" height="68.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="426.0" y="253.9">DCP Rank 1</tspan><tspan x="426.0" y="270.1">Local KV → (O₁, LSE₁)</tspan></text>
+<rect x="316.0" y="322.0" width="220.0" height="68.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="426.0" y="347.9">DCP Rank r</tspan><tspan x="426.0" y="364.1">Local KV → (Oᵣ, LSEᵣ)</tspan></text>
+<rect x="20.0" y="444.0" width="232.0" height="48.0" rx="12.0" ry="12.0" fill="#f1f3f5" stroke="#868e96" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#495057" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="136.0" y="460.5">Model / Backend Defaults:</tspan><tspan x="136.0" y="475.5">May Override to or Fix A2A</tspan></text>
+<rect x="296.0" y="444.0" width="260.0" height="48.0" rx="12.0" ry="12.0" fill="#fff5f5" stroke="#e03131" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#e03131" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="426.0" y="460.5">Empty Shard Guard:</tspan><tspan x="426.0" y="475.5">LSE = -inf,  contrib = 0</tspan></text>
+<rect x="606.0" y="444.0" width="574.0" height="48.0" rx="12.0" ry="12.0" fill="#e7f5ff" stroke="#1971c2" stroke-width="2" stroke-dasharray="8 6" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#1971c2" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="893.0" y="460.5">Two-Stage Backends (FlashAttention GQA): DCP Merge on History Only</tspan><tspan x="893.0" y="475.5">Fuse with Local Current-Token Attn  ·  Fully Local When No History</tspan></text>
+<path d="M 558.0 198.0 L 596.8 169.8" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="602.0,166.0 598.0,175.7 591.5,166.8" fill="#6741d9" opacity="1" />
+<path d="M 558.0 308.0 L 596.8 336.2" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="602.0,340.0 591.5,339.2 598.0,330.3" fill="#e8590c" opacity="1" />
+<rect x="606.0" y="84.0" width="384.0" height="158.0" rx="12.0" ry="12.0" fill="#f3f0ff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#6741d9" opacity="1" text-anchor="start"><tspan x="622.0" y="108.3">3a. ag_rs Backend  (General-Path Default)</tspan></text>
+<rect x="622.0" y="134.0" width="96.0" height="56.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="670.0" y="153.9">AG</tspan><tspan x="670.0" y="170.1">LSE</tspan></text>
+<path d="M 720.0 162.0 L 737.5 162.0" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="744.0,162.0 735.0,167.5 735.0,156.5" fill="#6741d9" opacity="1" />
+<rect x="748.0" y="134.0" width="102.0" height="56.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="799.0" y="153.9">Local</tspan><tspan x="799.0" y="170.1">Rescale</tspan></text>
+<path d="M 852.0 162.0 L 869.5 162.0" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="876.0,162.0 867.0,167.5 867.0,156.5" fill="#6741d9" opacity="1" />
+<rect x="880.0" y="134.0" width="96.0" height="56.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#6741d9" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="928.0" y="153.9">RS</tspan><tspan x="928.0" y="170.1">Output</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#6741d9" opacity="1" text-anchor="middle"><tspan x="799.0" y="215.8">2 Collectives  ·  PCP + DCP via all_reduce</tspan></text>
+<rect x="606.0" y="266.0" width="384.0" height="158.0" rx="12.0" ry="12.0" fill="#fff4e6" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#e8590c" opacity="1" text-anchor="start"><tspan x="622.0" y="290.3">3b. a2a Family  (Low-Latency Path)</tspan></text>
+<rect x="622.0" y="316.0" width="102.0" height="56.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="673.0" y="335.9">Pack</tspan><tspan x="673.0" y="352.1">(O, LSE)</tspan></text>
+<path d="M 726.0 344.0 L 741.5 344.0" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="748.0,344.0 739.0,349.5 739.0,338.5" fill="#e8590c" opacity="1" />
+<rect x="752.0" y="316.0" width="94.0" height="56.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#e8590c" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="799.0" y="335.9">DCP</tspan><tspan x="799.0" y="352.1">A2A</tspan></text>
+<path d="M 848.0 344.0 L 863.5 344.0" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="870.0,344.0 861.0,349.5 861.0,338.5" fill="#e8590c" opacity="1" />
+<rect x="874.0" y="316.0" width="102.0" height="56.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#e8590c" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#1e1e1e" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="925.0" y="335.9">Local</tspan><tspan x="925.0" y="352.1">Merge</tspan></text>
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="12" font-weight="500" fill="#e8590c" opacity="1" text-anchor="middle"><tspan x="799.0" y="397.8">1 Merge Collective  ·  a2a / flashinfer_a2a_fused</tspan></text>
+<path d="M 992.0 166.0 L 1032.4 226.6" fill="none" stroke="#6741d9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="1036.0,232.0 1026.4,227.6 1035.6,221.5" fill="#6741d9" opacity="1" />
+<path d="M 992.0 340.0 L 1032.3 281.3" fill="none" stroke="#e8590c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="1" />
+<polygon points="1036.0,276.0 1035.4,286.5 1026.4,280.3" fill="#e8590c" opacity="1" />
+<rect x="1040.0" y="174.0" width="140.0" height="160.0" rx="12.0" ry="12.0" fill="#ebfbee" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="15" font-weight="700" fill="#2f9e44" opacity="1" text-anchor="middle"><tspan x="1110.0" y="198.3">4. Output</tspan></text>
+<rect x="1054.0" y="222.0" width="112.0" height="90.0" rx="12.0" ry="12.0" fill="#ffffff" stroke="#2f9e44" stroke-width="2" opacity="1" />
+<text font-family="&apos;Inter&apos;, &apos;Helvetica Neue&apos;, &apos;Helvetica&apos;, &apos;Arial&apos;, sans-serif" font-size="13" font-weight="500" fill="#2f9e44" opacity="1" text-anchor="middle" dominant-baseline="central"><tspan x="1110.0" y="250.8">TP-Local</tspan><tspan x="1110.0" y="267.0">Merged Out</tspan><tspan x="1110.0" y="283.3">→ O Proj</tspan></text>
+</g>
+</svg>

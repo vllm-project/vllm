@@ -45,9 +45,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     MooncakeBootstrapServer,
 )
 from vllm.utils.network_utils import get_open_port, make_zmq_path
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheViews
 
-from .utils import create_vllm_config, kv_cache_views, make_kv_cache_group
+from .utils import allocate_kv_caches, create_vllm_config, make_kv_cache_group
 
 BASE_WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
 LAYER = "model.layers.0.self_attn"
@@ -249,9 +249,21 @@ def transfer_engine(worker: MooncakePullConnectorWorker) -> FakeCopyEngine:
     return cast(Any, worker.transfer_backend).engine
 
 
-def make_kv_tensor(num_blocks: int, block_bytes: int) -> torch.Tensor:
-    """A KV cache whose block stride is exactly one page."""
-    return torch.zeros((num_blocks, block_bytes), dtype=torch.int8)
+def allocate_layer(
+    vllm_config, kv_cache_config: KVCacheConfig, num_blocks: int
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """`kv_cache_config`'s groups placed as the engine core does and allocated
+    on the CPU, each page one block apart."""
+    vllm_config.cache_config.kv_cache_layout = "LBHNC"
+    return allocate_kv_caches(
+        vllm_config, list(kv_cache_config.kv_cache_groups), num_blocks, device="cpu"
+    )
+
+
+def layer_pages(kv_caches: KVCacheViews, num_blocks: int) -> torch.Tensor:
+    """`LAYER`'s pages as `[num_blocks, page bytes]`."""
+    (span,) = kv_caches.memory.layer_spans[LAYER]
+    return kv_caches.memory.span_view(span, num_blocks)
 
 
 def run_on(loop: asyncio.AbstractEventLoop, coro) -> asyncio.Future:
@@ -467,9 +479,6 @@ def pair_factory(
     """Build a registered producer/decoder pair and tear every worker down."""
     producer_page = page_bytes(producer_kv_heads, producer_block_size)
     decoder_page = page_bytes(decoder_kv_heads, decoder_block_size)
-    producer_storage = producer_page
-    if producer_page_size_padded is not None:
-        producer_storage = producer_page_size_padded
 
     producer_config = create_vllm_config(
         kv_connector="MooncakePullConnector",
@@ -482,29 +491,32 @@ def pair_factory(
         block_size=decoder_block_size,
     )
 
-    producer_cache_config = make_kv_cache_config(
-        block_size=producer_block_size,
-        num_kv_heads=producer_kv_heads,
-        page_size_padded=producer_page_size_padded,
+    producer_cache_config, producer_caches = allocate_layer(
+        producer_config,
+        make_kv_cache_config(
+            block_size=producer_block_size,
+            num_kv_heads=producer_kv_heads,
+            page_size_padded=producer_page_size_padded,
+        ),
+        num_producer_blocks,
     )
-    decoder_cache_config = make_kv_cache_config(
-        block_size=decoder_block_size,
-        num_kv_heads=decoder_kv_heads,
+    decoder_cache_config, decoder_caches = allocate_layer(
+        decoder_config,
+        make_kv_cache_config(
+            block_size=decoder_block_size, num_kv_heads=decoder_kv_heads
+        ),
+        num_decoder_blocks,
     )
 
     with patch_pull_worker_dependencies(producer_tp_size, producer_tp_ranks):
         producer = make_worker(producer_config, producer_cache_config)
-        producer_kv = make_kv_tensor(num_producer_blocks, producer_storage)
-        producer.register_kv_caches(
-            kv_cache_views(producer.kv_cache_config, {LAYER: producer_kv})
-        )
+        producer.register_kv_caches(producer_caches)
+        producer_kv = layer_pages(producer_caches, num_producer_blocks)
 
     with patch_pull_worker_dependencies():
         decoder = make_worker(decoder_config, decoder_cache_config)
-        decoder_kv = make_kv_tensor(num_decoder_blocks, decoder_page)
-        decoder.register_kv_caches(
-            kv_cache_views(decoder.kv_cache_config, {LAYER: decoder_kv})
-        )
+        decoder.register_kv_caches(decoder_caches)
+        decoder_kv = layer_pages(decoder_caches, num_decoder_blocks)
 
     try:
         yield Pair(
