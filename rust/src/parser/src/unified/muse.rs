@@ -243,7 +243,7 @@ impl MuseUnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            MuseEvent::Text => output.push_text(piece.text),
+            MuseEvent::Text => output.push_text(piece),
             MuseEvent::Reasoning => output.push_reasoning(piece),
             MuseEvent::Skip => {}
             MuseEvent::SegmentHeader { recipient } => {
@@ -379,7 +379,7 @@ impl UnifiedParser for MuseUnifiedParser {
             // visible text, matching how other unified parsers treat
             // incomplete output.
             MuseMode::Header { .. } | MuseMode::Text => {
-                output.push_text(self.buffer.take().text);
+                output.push_text(self.buffer.take());
             }
             MuseMode::Reasoning => output.push_reasoning(self.buffer.take()),
             MuseMode::Skip | MuseMode::Done => self.buffer.clear(),
@@ -392,10 +392,10 @@ impl UnifiedParser for MuseUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.mode = MuseMode::default();
         self.emitted_call_count = 0;
-        self.buffer.take().text
+        self.buffer.take()
     }
 }
 
@@ -774,7 +774,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -784,7 +784,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
                     _ => None,
                 })
                 .collect()
@@ -1507,7 +1507,7 @@ mod tests {
 
         let raw = parser.reset();
 
-        assert_eq!(raw, "<|eo");
+        assert_eq!(raw.text, "<|eo");
 
         output = parser.parse_chunk(&format!(" to=user{MESSAGE}again")).unwrap();
         output.append(parser.finish().unwrap());
@@ -1601,7 +1601,10 @@ mod tests {
                     },
                 ),
                 Text(
-                    "Checking. ",
+                    DecodedText {
+                        text: "Checking. ",
+                        attributions: [],
+                    },
                 ),
                 ToolCall(
                     ToolCallDelta {
@@ -1619,7 +1622,10 @@ mod tests {
                     },
                 ),
                 Text(
-                    "Done.",
+                    DecodedText {
+                        text: "Done.",
+                        attributions: [],
+                    },
                 ),
             ]
         "#]]
