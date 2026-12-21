@@ -480,6 +480,12 @@ def _get_priority_backends_for_gpt_oss() -> list[Mxfp4MoeBackend]:
             _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.BATCHED_MARLIN) + 1,
             Mxfp4MoeBackend.TRITON,
         )
+    if current_platform.is_cuda() and current_platform.is_device_capability_family(120):
+        _AVAILABLE_BACKENDS.remove(Mxfp4MoeBackend.HUMMING)
+        _AVAILABLE_BACKENDS.insert(
+            _AVAILABLE_BACKENDS.index(Mxfp4MoeBackend.MARLIN),
+            Mxfp4MoeBackend.HUMMING,
+        )
     return prioritize_humming(_AVAILABLE_BACKENDS)
 
 
