@@ -37,16 +37,21 @@ def _mamba2_output_only(dstate, L, is_blackwell):
 # the grid fills. Limits are inclusive and count requests x local heads.
 _MAMBA2_MMA_MAX_HEADS = {3: 256, 4: 1536}
 
+# Keyed by use_mma: (max requests x local heads, (tile_m, num_warps)).
+MAMBA2_VERIFY_TIERS = {
+    True: ((128, (16, 2)), (None, (16, 1))),
+    False: ((128, (8, 1)), (None, (16, 1))),
+}
+
 
 def _mamba2_verify(num_state_heads, query_len, state_fp32, can_mma):
     use_mma = can_mma and 3 <= query_len <= 8
     if use_mma and not state_fp32 and query_len in _MAMBA2_MMA_MAX_HEADS:
         use_mma = num_state_heads <= _MAMBA2_MMA_MAX_HEADS[query_len]
 
-    small = num_state_heads <= 128
-    if use_mma:
-        return (4 if query_len <= 4 else 8), 16, (2 if small else 1)
-    return 0, (8 if small else 16), 1
+    tile_m, num_warps = _tier(MAMBA2_VERIFY_TIERS[use_mma], num_state_heads)
+    mma_width = (4 if query_len <= 4 else 8) if use_mma else 0
+    return mma_width, tile_m, num_warps
 
 
 # Longer GDN rings spill registers and replay more than the skipped state
