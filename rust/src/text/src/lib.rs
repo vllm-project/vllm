@@ -120,17 +120,18 @@ impl TextRequestProcessor {
         let (mut prompt_token_ids, special_tokens_mask) = match prompt {
             // Truncation keeps the special tokens the tokenizer adds.
             Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
-                tokenizer.encode_with_special_tokens_mask(&text)?
+                let (token_ids, mask) = tokenizer.encode_with_special_tokens_mask(&text)?;
+                (token_ids, Some(mask))
             }
-            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, Vec::new()),
+            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => (token_ids, Vec::new()),
+            Prompt::TokenIds(token_ids) => (token_ids, None),
         };
         if let Some(prompt_truncation) = prompt_truncation {
             prompt_truncation.apply(
                 &mut prompt_token_ids,
-                &special_tokens_mask,
+                special_tokens_mask.as_deref(),
                 self.max_model_len,
             )?;
         }
