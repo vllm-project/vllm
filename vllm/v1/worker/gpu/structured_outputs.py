@@ -51,6 +51,8 @@ class StructuredOutputsWorker:
             bitmask,
             bitmask.stride(0),
             vocab_size,
+            input_batch.cu_num_logits.numel() - 1,
+            logits.shape[0],
             MASK_STRIDE=self.mask_stride,
         )
 
@@ -67,6 +69,8 @@ def _apply_grammar_bitmask_kernel(
     bitmask_ptr,
     bitmask_stride,
     vocab_size,
+    num_reqs,
+    num_logits,
     MASK_STRIDE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -74,10 +78,19 @@ def _apply_grammar_bitmask_kernel(
     mapping_idx = tl.load(logits_indices_ptr + bitmask_idx)
     req_idx = mapping_idx // MASK_STRIDE
     position_idx = mapping_idx % MASK_STRIDE
-    logits_idx = tl.load(cu_num_logits_ptr + req_idx)
-    num_req_logits = tl.load(cu_num_logits_ptr + req_idx + 1) - logits_idx
+    mapping_valid = (mapping_idx >= 0) & (req_idx < num_reqs)
+    logits_idx = tl.load(cu_num_logits_ptr + req_idx, mask=mapping_valid, other=0)
+    num_req_logits = (
+        tl.load(cu_num_logits_ptr + req_idx + 1, mask=mapping_valid, other=0)
+        - logits_idx
+    )
     logits_idx += position_idx
-    position_is_active = position_idx < num_req_logits
+    position_is_active = (
+        mapping_valid
+        & (position_idx < num_req_logits)
+        & (logits_idx >= 0)
+        & (logits_idx < num_logits)
+    )
 
     # Load the bitmask.
     block_id = tl.program_id(1)
