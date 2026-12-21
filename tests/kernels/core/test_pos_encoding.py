@@ -319,8 +319,9 @@ def test_fused_vit_neox_rope(
 ) -> None:
     set_random_seed(0)
     torch.set_default_device(CUDA_DEVICES[0])
-    cos = torch.randn(seq_len, head_dim // 2, dtype=dtype)
-    sin = torch.randn(seq_len, head_dim // 2, dtype=dtype)
+    angles = torch.randn(seq_len, head_dim // 2, dtype=torch.float32)
+    cos = torch.cos(angles).to(dtype)
+    sin = torch.sin(angles).to(dtype)
     if strided_qkv:
         qkv = torch.randn(batch, seq_len, 3, h_q, head_dim, dtype=dtype)
         q, k = qkv[:, :, 0], qkv[:, :, 1]
@@ -328,9 +329,51 @@ def test_fused_vit_neox_rope(
         q = torch.randn(batch, seq_len, h_q, head_dim, dtype=dtype)
         k = torch.randn(batch, seq_len, h_k, head_dim, dtype=dtype)
 
-    ref_q = ApplyRotaryEmb.forward_static(q, cos, sin, is_neox_style=True)
-    ref_k = ApplyRotaryEmb.forward_static(k, cos, sin, is_neox_style=True)
+    ref_q = ApplyRotaryEmb.forward_static(
+        q, cos, sin, is_neox_style=True, enable_fp32_compute=True
+    )
+    ref_k = ApplyRotaryEmb.forward_static(
+        k, cos, sin, is_neox_style=True, enable_fp32_compute=True
+    )
     out_q, out_k = fused_vit_neox_rope(q, k, cos, sin)
     tol = ir.ops.rotary_embedding.get_tolerance(dtype)
     torch.testing.assert_close(out_q, ref_q, **tol)
     torch.testing.assert_close(out_k, ref_k, **tol)
+
+
+@torch.inference_mode()
+def test_fused_vit_neox_rope_cudagraph() -> None:
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    dtype = torch.bfloat16
+    batch, seq_len, num_heads, head_dim = 1, 1024, 16, 72
+    qkv = torch.randn(
+        batch, seq_len, 3, num_heads, head_dim, device=device, dtype=dtype
+    )
+    angles = torch.randn(seq_len, head_dim // 2, device=device, dtype=torch.float32)
+    cos = torch.cos(angles).to(dtype)
+    sin = torch.sin(angles).to(dtype)
+
+    # Warmup on side stream before CUDA graph capture
+    s = torch.cuda.Stream(device=device)
+    s.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(s):
+        fused_vit_neox_rope(qkv[:, :, 0], qkv[:, :, 1], cos, sin)
+    torch.cuda.current_stream(device=device).wait_stream(s)
+    torch.accelerator.synchronize()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        cg_q, cg_k = fused_vit_neox_rope(qkv[:, :, 0], qkv[:, :, 1], cos, sin)
+    g.replay()
+    torch.accelerator.synchronize()
+
+    ref_q = ApplyRotaryEmb.forward_static(
+        qkv[:, :, 0], cos, sin, is_neox_style=True, enable_fp32_compute=True
+    )
+    ref_k = ApplyRotaryEmb.forward_static(
+        qkv[:, :, 1], cos, sin, is_neox_style=True, enable_fp32_compute=True
+    )
+    tol = ir.ops.rotary_embedding.get_tolerance(dtype)
+    torch.testing.assert_close(cg_q, ref_q, **tol)
+    torch.testing.assert_close(cg_k, ref_k, **tol)
