@@ -165,12 +165,14 @@ def _bias_kernel(
     num_allowed_token_ids_ptr,
     allowed_token_ids_ptr,
     allowed_token_ids_stride,
+    allowed_token_ids_extent,
     # Logit bias.
     num_logit_bias_ptr,
     bias_token_ids_ptr,
     bias_token_ids_stride,
     bias_ptr,
     bias_stride,
+    bias_extent,
     # Min tokens.
     pos_ptr,
     min_lens_ptr,
@@ -178,6 +180,7 @@ def _bias_kernel(
     restore_when_all_masked_ptr,
     stop_token_ids_ptr,
     stop_token_ids_stride,
+    stop_token_ids_extent,
     BLOCK_SIZE: tl.constexpr,
     LOGITS_BLOCK_SIZE: tl.constexpr,
     CHECK_ALL_MASKED_ROWS: tl.constexpr,
@@ -188,7 +191,10 @@ def _bias_kernel(
     block = tl.arange(0, BLOCK_SIZE)
 
     # Allowed token IDs.
-    num_allowed_token_ids = tl.load(num_allowed_token_ids_ptr + req_state_idx)
+    num_allowed_token_ids = tl.minimum(
+        tl.load(num_allowed_token_ids_ptr + req_state_idx),
+        allowed_token_ids_extent,
+    )
     if num_allowed_token_ids > 0:
         block = tl.arange(0, BLOCK_SIZE)
         mask = block < num_allowed_token_ids
@@ -223,7 +229,9 @@ def _bias_kernel(
         )
 
     # Logit bias.
-    num_logit_bias = tl.load(num_logit_bias_ptr + req_state_idx)
+    num_logit_bias = tl.minimum(
+        tl.load(num_logit_bias_ptr + req_state_idx), bias_extent
+    )
     if num_logit_bias > 0:
         mask = block < num_logit_bias
         token_ids = tl.load(
@@ -236,7 +244,9 @@ def _bias_kernel(
         tl.store(logits_ptr + token_idx * logits_stride + token_ids, logits, mask=mask)
 
     # Apply min tokens.
-    num_stop_token_ids = tl.load(num_stop_token_ids_ptr + req_state_idx)
+    num_stop_token_ids = tl.minimum(
+        tl.load(num_stop_token_ids_ptr + req_state_idx), stop_token_ids_extent
+    )
     pos = tl.load(pos_ptr + token_idx)
     min_len = tl.load(min_lens_ptr + req_state_idx)
     if num_stop_token_ids > 0 and pos + 1 < min_len:
@@ -300,6 +310,60 @@ def _bias_kernel(
             )
 
 
+def _validate_tensor_extents(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    pos: torch.Tensor,
+    num_allowed_token_ids: torch.Tensor,
+    allowed_token_ids: torch.Tensor,
+    num_logit_bias: torch.Tensor,
+    logit_bias_token_ids: torch.Tensor,
+    logit_bias: torch.Tensor,
+    min_lens: torch.Tensor,
+    num_stop_token_ids: torch.Tensor,
+    restore_when_all_masked: torch.Tensor,
+    stop_token_ids: torch.Tensor,
+) -> None:
+    """The kernel reads metadata with flat offsets, so rows, lengths, and
+    widths must agree across the metadata tensors it indexes together."""
+    num_tokens = logits.shape[0]
+    num_reqs = allowed_token_ids.shape[0]
+    for name, table in (
+        ("allowed_token_ids", allowed_token_ids),
+        ("logit_bias_token_ids", logit_bias_token_ids),
+        ("logit_bias", logit_bias),
+        ("stop_token_ids", stop_token_ids),
+    ):
+        if table.ndim != 2 or table.shape[0] != num_reqs:
+            raise ValueError(
+                f"{name} must be 2-D with {num_reqs} rows, got {tuple(table.shape)}"
+            )
+    if logit_bias_token_ids.shape != logit_bias.shape:
+        raise ValueError(
+            "logit_bias_token_ids and logit_bias must have the same shape, got "
+            f"{tuple(logit_bias_token_ids.shape)} and {tuple(logit_bias.shape)}"
+        )
+    for name, tensor in (
+        ("expanded_idx_mapping", expanded_idx_mapping),
+        ("pos", pos),
+    ):
+        if tensor.numel() != num_tokens:
+            raise ValueError(
+                f"{name} must have {num_tokens} entries, got {tensor.numel()}"
+            )
+    for name, tensor in (
+        ("num_allowed_token_ids", num_allowed_token_ids),
+        ("num_logit_bias", num_logit_bias),
+        ("min_lens", min_lens),
+        ("num_stop_token_ids", num_stop_token_ids),
+        ("restore_when_all_masked", restore_when_all_masked),
+    ):
+        if tensor.numel() != num_reqs:
+            raise ValueError(
+                f"{name} must have {num_reqs} entries, got {tensor.numel()}"
+            )
+
+
 def apply_logit_bias(
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
@@ -316,6 +380,33 @@ def apply_logit_bias(
     check_all_masked_rows: bool = False,
 ) -> None:
     num_tokens, vocab_size = logits.shape
+    _validate_tensor_extents(
+        logits,
+        expanded_idx_mapping,
+        pos,
+        num_allowed_token_ids,
+        allowed_token_ids,
+        num_logit_bias,
+        logit_bias_token_ids,
+        logit_bias,
+        min_lens,
+        num_stop_token_ids,
+        restore_when_all_masked,
+        stop_token_ids,
+    )
+    # The kernel assumes contiguous columns and flat offsets for metadata.
+    logits_contig = logits if logits.stride(1) == 1 else logits.contiguous()
+    expanded_idx_mapping = expanded_idx_mapping.contiguous()
+    pos = pos.contiguous()
+    num_allowed_token_ids = num_allowed_token_ids.contiguous()
+    allowed_token_ids = allowed_token_ids.contiguous()
+    num_logit_bias = num_logit_bias.contiguous()
+    logit_bias_token_ids = logit_bias_token_ids.contiguous()
+    logit_bias = logit_bias.contiguous()
+    min_lens = min_lens.contiguous()
+    num_stop_token_ids = num_stop_token_ids.contiguous()
+    restore_when_all_masked = restore_when_all_masked.contiguous()
+    stop_token_ids = stop_token_ids.contiguous()
     BLOCK_SIZE = triton.next_power_of_2(
         max(
             allowed_token_ids.shape[-1],
@@ -325,25 +416,30 @@ def apply_logit_bias(
     )
     LOGITS_BLOCK_SIZE = 8192
     _bias_kernel[(num_tokens,)](
-        logits,
-        logits.stride(0),
+        logits_contig,
+        logits_contig.stride(0),
         vocab_size,
         expanded_idx_mapping,
         num_allowed_token_ids,
         allowed_token_ids,
         allowed_token_ids.stride(0),
+        allowed_token_ids.shape[-1],
         num_logit_bias,
         logit_bias_token_ids,
         logit_bias_token_ids.stride(0),
         logit_bias,
         logit_bias.stride(0),
+        logit_bias_token_ids.shape[-1],
         pos,
         min_lens,
         num_stop_token_ids,
         restore_when_all_masked,
         stop_token_ids,
         stop_token_ids.stride(0),
+        stop_token_ids.shape[-1],
         BLOCK_SIZE=BLOCK_SIZE,
         LOGITS_BLOCK_SIZE=LOGITS_BLOCK_SIZE,
         CHECK_ALL_MASKED_ROWS=check_all_masked_rows,
     )
+    if logits_contig is not logits:
+        logits.copy_(logits_contig)
