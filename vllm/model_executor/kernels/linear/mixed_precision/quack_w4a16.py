@@ -17,7 +17,6 @@ import os
 import torch
 
 import vllm.envs as envs
-from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     unpack_quantized_values_into_int32,
 )
@@ -28,8 +27,6 @@ from vllm.utils.platform_utils import get_device_name_as_file_name
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
-
-logger = init_logger(__name__)
 
 _GROUP_SIZE = 128
 # quack-kernels 0.6.5 caches the split-k workspace per exact M and never frees
@@ -201,7 +198,7 @@ class QuackW4A16LinearKernel(MPLinearKernel):
         return 90
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_cuda():
             return False, "QuACK W4A16 is CUDA only"
         if envs.VLLM_BATCH_INVARIANT:
@@ -212,15 +209,15 @@ class QuackW4A16LinearKernel(MPLinearKernel):
             return False, "QuACK W4A16 is tuned for compute capability 90 only"
         if not _quack_w4a16_available():
             return False, "quack-kernels with gemm_w4a16 (int4awq) not installed"
-        if c.weight_type != scalar_types.uint4 or not c.zero_points:
+        if config.weight_type != scalar_types.uint4 or not config.zero_points:
             return False, "QuACK W4A16 supports uint4 weights with zero points"
-        if c.group_size != _GROUP_SIZE:
+        if config.group_size != _GROUP_SIZE:
             return False, f"QuACK W4A16 supports group size {_GROUP_SIZE} only"
-        if c.act_type != torch.bfloat16:
+        if config.act_type != torch.bfloat16:
             return False, "QuACK W4A16 needs bfloat16 activations"
-        if c.out_type not in (None, torch.bfloat16):
+        if config.out_type not in (None, torch.bfloat16):
             return False, "QuACK W4A16 produces bfloat16 output only"
-        k, n = c.partition_weight_shape
+        k, n = config.partition_weight_shape
         if n % 128 != 0 or k % 128 != 0:
             return False, "QuACK W4A16 needs N and K divisible by 128"
         if get_quack_w4a16_configs(n, k) is None:
