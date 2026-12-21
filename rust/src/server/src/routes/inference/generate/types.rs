@@ -75,10 +75,23 @@ pub struct GenerateRequest {
     /// placeholders. With `features`, these placeholders must follow the last
     /// `features` range, which is left as is.
     pub content_parts: Option<Vec<MediaContentPart>>,
+    /// Processor overrides for raw `content_parts`, gated by
+    /// `--trust-request-mm-kwargs` in Python. Not supported.
+    pub mm_processor_kwargs: Option<HashMap<String, Value>>,
+    /// Per-modality media loading overrides for raw `content_parts`, gated by
+    /// `--trust-request-mm-kwargs` in Python. Not supported.
+    pub media_io_kwargs: Option<HashMap<String, Value>>,
     /// Multimodal items already preprocessed by render, aligned with the
     /// expanded placeholders in `token_ids`.
     pub features: Option<MultiModalFeatures>,
     pub return_token_ids: Option<bool>,
+    /// Whether a non-streaming request with raw `content_parts` returns the
+    /// expanded prompt token IDs and metadata-only features for an EC
+    /// consumer, as in Python. Not supported.
+    pub return_prompt_features: Option<bool>,
+    /// Modality of a marker-only fragment supplied by a fan-out coordinator,
+    /// as in Python. Not supported.
+    pub encode_media_fragment: Option<String>,
     pub output_mode: Option<GenerateOutputMode>,
     /// Whether reasoning has ended before the first generated token, as
     /// resolved by `/render`. `true` applies structured outputs from the first

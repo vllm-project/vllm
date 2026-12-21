@@ -165,8 +165,12 @@ fn lower_render_request(
         kv_transfer_params,
         ec_transfer_params,
         content_parts: None,
+        mm_processor_kwargs: None,
+        media_io_kwargs: None,
         features,
         return_token_ids,
+        return_prompt_features: None,
+        encode_media_fragment: None,
         output_mode: None,
         // Carry what the chat route would pass to the engine, so the engine
         // gates structured outputs the same way on `/inference/v1/generate`.

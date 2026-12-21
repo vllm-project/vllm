@@ -12958,6 +12958,41 @@ async fn raw_generate_rejects_invalid_parallel_sampling() {
     }
 }
 
+/// Python gates or implements these options for raw `content_parts`. The route
+/// does neither, so it rejects them instead of dropping them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn raw_generate_rejects_unsupported_multimodal_options() {
+    let (mut app, _engine_task) = test_app().await;
+
+    let mut errors = Vec::new();
+    for (field, value) in [
+        ("mm_processor_kwargs", json!({"do_resize": true})),
+        ("media_io_kwargs", json!({"video": {"num_frames": 2}})),
+        ("return_prompt_features", json!(true)),
+        ("encode_media_fragment", json!("video")),
+    ] {
+        let (status, json) = post_json(
+            &mut app,
+            "/inference/v1/generate",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "token_ids": [11, 22],
+                "sampling_params": {},
+                field: value,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {json}");
+        errors.push(json.to_string());
+    }
+    expect_test::expect![[r#"
+        {"error":{"message":"mm_processor_kwargs is not supported.","type":"BadRequestError","param":"mm_processor_kwargs","code":400}}
+        {"error":{"message":"media_io_kwargs is not supported.","type":"BadRequestError","param":"media_io_kwargs","code":400}}
+        {"error":{"message":"return_prompt_features is not supported.","type":"BadRequestError","param":"return_prompt_features","code":400}}
+        {"error":{"message":"encode_media_fragment is not supported.","type":"BadRequestError","param":"encode_media_fragment","code":400}}"#]].assert_eq(&errors.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn raw_generate_n_returns_one_choice_per_sample() {

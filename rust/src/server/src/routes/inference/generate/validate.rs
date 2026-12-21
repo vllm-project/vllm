@@ -110,6 +110,30 @@ fn reject_unsupported_fields(request: &GenerateRequest) -> Result<(), ApiError> 
             "trace_decode_token_ids is not supported."
         );
     }
+    if request.mm_processor_kwargs.is_some() {
+        bail_invalid_request!(
+            param = "mm_processor_kwargs",
+            "mm_processor_kwargs is not supported."
+        );
+    }
+    if request.media_io_kwargs.is_some() {
+        bail_invalid_request!(
+            param = "media_io_kwargs",
+            "media_io_kwargs is not supported."
+        );
+    }
+    if request.return_prompt_features == Some(true) {
+        bail_invalid_request!(
+            param = "return_prompt_features",
+            "return_prompt_features is not supported."
+        );
+    }
+    if request.encode_media_fragment.is_some() {
+        bail_invalid_request!(
+            param = "encode_media_fragment",
+            "encode_media_fragment is not supported."
+        );
+    }
 
     Ok(())
 }
@@ -190,6 +214,39 @@ mod tests {
                 validate_request(&request).is_ok(),
                 accepted,
                 "{trace_decode_token_ids}"
+            );
+        }
+    }
+
+    /// Python gates or implements these options for raw `content_parts`; the
+    /// route does neither, so only their defaults are accepted.
+    #[test]
+    fn validate_request_rejects_unsupported_multimodal_options() {
+        for (field, value, accepted) in [
+            ("mm_processor_kwargs", json!(null), true),
+            ("mm_processor_kwargs", json!({"do_resize": true}), false),
+            ("media_io_kwargs", json!(null), true),
+            (
+                "media_io_kwargs",
+                json!({"video": {"num_frames": 2}}),
+                false,
+            ),
+            ("return_prompt_features", json!(null), true),
+            ("return_prompt_features", json!(false), true),
+            ("return_prompt_features", json!(true), false),
+            ("encode_media_fragment", json!(null), true),
+            ("encode_media_fragment", json!("video"), false),
+        ] {
+            let request: GenerateRequest = serde_json::from_value(json!({
+                "token_ids": [11, 22],
+                "sampling_params": {},
+                field: value,
+            }))
+            .expect("parse request");
+            assert_eq!(
+                validate_request(&request).is_ok(),
+                accepted,
+                "{field} {value}"
             );
         }
     }
