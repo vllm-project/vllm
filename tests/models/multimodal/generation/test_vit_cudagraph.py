@@ -2173,6 +2173,7 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             assert last_model.get_encoder_cudagraph_config().modalities == []
 
 
+@pytest.mark.core_model
 def test_bagel_position_grid():
     """The graph grid must preserve the full table stride for smaller images."""
     import torch
@@ -2295,13 +2296,19 @@ def test_bagel_encoder_cudagraph(dist_init, tmp_path):
         )
 
     with torch.inference_mode():
-        for pv in (pixels(1, 1), pixels(2, 2)):
+        for pv in (
+            pixels(1, 1),
+            pixels(2, 2),
+            pixels(2, 3).unflatten(0, (1, 2)),
+            pixels(2, 4).unflatten(0, (2, 1)),
+        ):
             eager = model.embed_multimodal(pixel_values=pv)
             before = mgr.get_cumulative_stats()
             cg_out = mgr.execute({"pixel_values": pv})
             after = mgr.get_cumulative_stats()
-            assert after["graph_hits"] - before["graph_hits"] == pv.shape[0]
+            assert after["graph_hits"] - before["graph_hits"] == len(eager)
             assert after["graph_misses"] - before["graph_misses"] == 0
+            assert len(cg_out) == len(eager) == pv.numel() // (3 * 32 * 32)
             for actual, ref in zip(cg_out, eager):
                 assert actual.device == device and torch.isfinite(actual).all()
                 torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
@@ -2314,6 +2321,7 @@ def test_bagel_encoder_cudagraph(dist_init, tmp_path):
         after = mgr.get_cumulative_stats()
         assert after["graph_hits"] == before["graph_hits"]
         assert after["graph_misses"] - before["graph_misses"] == 3
+        assert len(cg_out) == len(eager) == 3
         for actual, ref in zip(cg_out, eager):
             torch.testing.assert_close(actual, ref, rtol=1e-2, atol=1e-2)
 
