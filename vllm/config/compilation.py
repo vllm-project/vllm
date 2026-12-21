@@ -492,8 +492,8 @@ class RuntimeCUDAGraphConfig:
 
     enabled: bool = False
     """Enable runtime CUDA graph capture. CUDA only; not supported with data
-    parallelism, elastic EP, EPLB, HiSparse, sleep mode or adaptive
-    verification."""
+    parallelism, elastic EP, EPLB, HiSparse, sleep mode, adaptive verification
+    or specialized decode (monokernel)."""
 
     policy: str = "cap"
     """Capture policy: `"cap"` (capture recurring shapes until `max_graphs`, in

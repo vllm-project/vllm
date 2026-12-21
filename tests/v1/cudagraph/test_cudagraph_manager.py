@@ -129,6 +129,11 @@ def test_full_capture_sets_graph_pool_id_before_cuda_graph(monkeypatch):
         patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
         patch.object(gpu_cudagraph_utils, "current_stream", return_value=MagicMock()),
         patch.object(gpu_cudagraph_utils, "get_offloader", lambda: fake_offloader),
+        patch.object(
+            gpu_cudagraph_utils,
+            "get_world_group",
+            lambda: SimpleNamespace(cpu_group=None),
+        ),
         patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
         patch.object(
             gpu_cudagraph_utils.torch.cuda,
@@ -1606,6 +1611,44 @@ def test_nothing_to_probe_turns_runtime_capture_off(monkeypatch, max_graphs):
     assert manager.runtime_actions() == []
 
 
+def test_probe_counts_state_its_size_keeps(monkeypatch):
+    """The probed cost is the graph pool's growth plus what preparing its size
+    keeps outside the pool, but not one-time state the first forward creates."""
+    manager = _make_sized_runtime_manager(monkeypatch, None)
+    mem = {"allocated": 0, "reserved": 0}
+
+    def alloc(nbytes):
+        mem["allocated"] += nbytes
+        mem["reserved"] += nbytes
+
+    accelerator = gpu_cudagraph_utils.torch.accelerator
+    monkeypatch.setattr(accelerator, "memory_allocated", lambda: mem["allocated"])
+    monkeypatch.setattr(accelerator, "memory_reserved", lambda: mem["reserved"])
+    monkeypatch.setattr(accelerator, "empty_cache", Mock())
+    monkeypatch.setattr(accelerator, "synchronize", Mock())
+    prepared, warmed = set(), []
+
+    def create_forward_fn(desc):
+        if desc not in prepared:
+            prepared.add(desc)
+            alloc(3 << 20)  # per-size backend state
+
+        def forward_fn(mode):
+            if not warmed:
+                alloc(5 << 20)  # one-time, e.g. the stream's cuBLAS workspace
+            warmed.append(desc)
+            if mode == CUDAGraphMode.FULL:
+                mem["reserved"] += 7 << 20  # graph pool growth
+
+        return forward_fn
+
+    with _fake_graph_capture(monkeypatch, []):
+        cost = manager._probe_runtime_graph(create_forward_fn)
+    probe = manager._runtime_probe_desc()
+    assert len(prepared) == 2 and warmed[-1] == probe
+    assert cost == (3 + 7) << 20
+
+
 @pytest.mark.parametrize(
     ("capture_sizes", "max_num_seqs", "schedule", "misleading", "expected"),
     [
@@ -1715,7 +1758,8 @@ def test_runtime_graph_replaces_padding_until_evicted(monkeypatch):
 @pytest.mark.parametrize("policy", ["cap", "frequency"])
 def test_failed_runtime_capture_keeps_graphs_and_is_not_retried(monkeypatch, policy):
     """A capture that produces no graph never evicts a live graph, is not
-    retried (each attempt costs a device sync), and does not block other sizes."""
+    retried (each attempt costs a device sync), and does not block other sizes.
+    Under `cap` it uses up a slot: per-size backend state it created stays."""
     kwargs = {"evict_interval": 0} if policy == "frequency" else {}
     manager = _make_runtime_manager(monkeypatch, policy, **kwargs)
     capture = partial(_fake_capture, manager)
@@ -1725,12 +1769,13 @@ def test_failed_runtime_capture_keeps_graphs_and_is_not_retried(monkeypatch, pol
     (live,) = manager._runtime_descs
     graph = manager.graphs[live]
     if policy == "cap":
-        manager.runtime_policy.max_graphs = 2
+        manager.runtime_policy.max_graphs = 3
     for _ in range(4):
         _dispatch(manager, 3)
     syncs = torch.accelerator.synchronize.call_count
     manager.apply_runtime_actions(lambda desc: None)
     assert torch.accelerator.synchronize.call_count == syncs + 1
+    assert manager.runtime_policy.max_graphs == (2 if policy == "cap" else 1)
     assert manager._runtime_descs == {live}
     graph.reset.assert_not_called()
     for _ in range(4):
@@ -1742,3 +1787,128 @@ def test_failed_runtime_capture_keeps_graphs_and_is_not_retried(monkeypatch, pol
         _dispatch(manager, 7)
     manager.apply_runtime_actions(capture)
     assert _dispatch(manager, 7).num_reqs == 7
+
+
+@contextmanager
+def _fake_graph_capture(monkeypatch, calls: list):
+    """Run `CudaGraphManager.capture` without a GPU, recording each capture."""
+    monkeypatch.setattr(gpu_cudagraph_utils.current_platform, "is_cuda", lambda: False)
+
+    @contextmanager
+    def fake_graph_capture(device, stream=None):
+        yield SimpleNamespace(stream=stream or MagicMock())
+
+    with (
+        patch.object(gpu_cudagraph_utils, "graph_capture", fake_graph_capture),
+        patch.object(
+            gpu_cudagraph_utils, "capture_pool", lambda pool, _: nullcontext(pool)
+        ),
+        patch.object(gpu_cudagraph_utils, "current_stream", MagicMock),
+        patch.object(gpu_cudagraph_utils, "get_offloader", MagicMock),
+        patch.object(gpu_cudagraph_utils.current_platform, "graph_pool_handle", object),
+        patch.object(
+            gpu_cudagraph_utils,
+            "get_world_group",
+            lambda: SimpleNamespace(cpu_group=None),
+        ),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "CUDAGraph"),
+        patch.object(gpu_cudagraph_utils.torch.cuda, "graph") as cuda_graph,
+    ):
+        cuda_graph.return_value.__enter__.side_effect = lambda: calls.append("capture")
+        cuda_graph.return_value.__exit__.return_value = False
+        yield
+
+
+def _recording_forward_fn(calls: list, raise_at: str | None = None):
+    """A `create_forward_fn` that records each step and can raise at one."""
+    prepared = defaultdict(int)
+
+    def step(name, desc):
+        calls.append((name, desc.num_reqs))
+        if name == raise_at:
+            raise RuntimeError(f"{name} failed")
+
+    def create_forward_fn(desc):
+        prepared[desc] += 1
+        step("prepare" if prepared[desc] == 1 else "reprepare", desc)
+        return lambda mode: step(mode.name, desc)
+
+    return create_forward_fn
+
+
+def test_runtime_capture_warms_up_at_its_exact_size(monkeypatch):
+    """Each runtime graph runs eagerly at exactly its size before capture, where
+    backends (e.g. the FlashInfer PCIe IPC all-reduce, b12x MoE) finish their
+    per-size setup."""
+    manager = _make_runtime_manager(monkeypatch, "cap")
+    manager.runtime_policy.max_graphs = 2
+    calls: list = []
+    create_forward_fn = _recording_forward_fn(calls)
+    for _ in range(2):
+        _dispatch(manager, 5)
+        _dispatch(manager, 3)
+    with _fake_graph_capture(monkeypatch, calls):
+        for _ in range(2):  # one capture per step
+            manager.apply_runtime_actions(
+                lambda desc: manager.capture(create_forward_fn, runtime_descs=[desc])
+            )
+    sizes = [desc.num_reqs for desc in manager.graphs]
+    assert sorted(sizes) == [3, 5]
+    steps = ["prepare", "NONE", "reprepare", "capture", "FULL"]
+    assert calls == [
+        step if step == "capture" else (step, n) for n in sizes for step in steps
+    ]
+
+
+@pytest.mark.parametrize("raise_at", ["prepare", "NONE", "reprepare"])
+def test_failed_runtime_capture_prep_is_skipped(monkeypatch, raise_at):
+    """A runtime size whose preparation or warmup raises gets no graph, evicts
+    nothing and is not retried; serving continues."""
+    manager = _make_runtime_manager(monkeypatch, "frequency", evict_interval=0)
+    for _ in range(2):
+        _dispatch(manager, 5)
+    manager.apply_runtime_actions(partial(_fake_capture, manager))
+    (live,) = manager._runtime_descs
+    graph = manager.graphs[live]
+    calls: list = []
+    create_forward_fn = _recording_forward_fn(calls, raise_at)
+    with (
+        _fake_graph_capture(monkeypatch, calls),
+        patch.object(manager.runtime_policy, "forget") as forget,
+        patch.object(gpu_cudagraph_utils.logger, "warning") as warning,
+    ):
+        for _ in range(3):
+            for _ in range(4):
+                _dispatch(manager, 3)
+            manager.apply_runtime_actions(
+                lambda desc: manager.capture(create_forward_fn, runtime_descs=[desc])
+            )
+    (failed,) = manager._uncapturable
+    assert failed.num_reqs == 3 and failed not in manager.graphs
+    forget.assert_called_once_with(failed)
+    assert "Preparing runtime CUDA graph" in warning.call_args_list[0].args[0]
+    assert "capture" not in calls and calls[-1] == (raise_at, 3)
+    assert manager._runtime_descs == {live}
+    graph.reset.assert_not_called()
+    assert _dispatch(manager, 5) == live
+
+
+@pytest.mark.parametrize(("runtime", "raise_at"), [(False, "NONE"), (True, "FULL")])
+def test_capture_errors_propagate(monkeypatch, runtime, raise_at):
+    """A failed warmup at startup, or a failure inside capture, still raises."""
+    manager = _make_runtime_manager(monkeypatch, "cap")
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 3, 3, uniform_token_count=1)
+    if not runtime:
+        manager._capture_descs = {
+            CUDAGraphMode.FULL: [replace(desc, num_tokens=4, num_reqs=4)]
+        }
+    calls: list = []
+    with (
+        _fake_graph_capture(monkeypatch, calls),
+        pytest.raises(RuntimeError, match=f"{raise_at} failed"),
+    ):
+        manager.capture(
+            _recording_forward_fn(calls, raise_at),
+            runtime_descs=[desc] if runtime else None,
+        )
+    assert not manager.graphs

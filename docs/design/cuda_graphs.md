@@ -238,7 +238,8 @@ Things to expect:
 
 * Capture is synchronous at a step boundary. Each new graph costs one device sync plus tens of milliseconds, on the step that triggers it.
 * Graphs are only ever narrower than the startup graph they replace. Batches wider than the startup sizing still run eager. Without a startup FULL decode graph of at least two requests (e.g. with `cudagraph_mode=PIECEWISE`), runtime capture turns itself off with a warning.
-* CUDA only. Not supported with data parallelism, elastic EP, EPLB, HiSparse, varlen decode (adaptive verification) or sleep mode. Enabling it there is an error.
+* CUDA only. Not supported with data parallelism, elastic EP, EPLB, HiSparse, varlen decode (adaptive verification), sleep mode or explicitly enabled specialized decode (`--monokernel` or `decode_backend=latency_specialized`). Enabling it there is an error.
+* The probed per-graph cost includes state a backend keeps per batch size (e.g. FlashInfer decode wrappers). `frequency` does not free that state when it evicts a graph; `cap` tries at most `max_graphs` sizes (a size that fails to capture uses up a slot), so its reserve covers it.
 * Captures and evictions are logged at INFO (`Captured runtime CUDA graph ...`).
 
 ### Piecewise compilation and full graph custom passes (attention fusion)

@@ -3768,11 +3768,12 @@ class VllmConfig:
             or self.attention_config.hisparse_config is not None
             or (self.model_config is not None and self.model_config.enable_sleep_mode)
             or (spec is not None and spec.enable_adaptive_verification)
+            or self.kernel_config.monokernel
         ):
             raise ValueError(
                 "Runtime CUDA graph capture is CUDA only, and does not support data "
-                "parallelism, elastic EP, EPLB, HiSparse, sleep mode or adaptive "
-                "verification."
+                "parallelism, elastic EP, EPLB, HiSparse, sleep mode, adaptive "
+                "verification or specialized decode (monokernel)."
             )
         from vllm.v1.worker.gpu.cudagraph_policy import make_runtime_graph_policy
 

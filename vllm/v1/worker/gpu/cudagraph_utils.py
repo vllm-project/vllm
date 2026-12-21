@@ -579,13 +579,22 @@ class CudaGraphManager:
 
     def _probe_runtime_graph(self, create_forward_fn: CreateForwardFn) -> int:
         """Capture the probe decode graph into a private pool, free it, and
-        return what it allocated (0 if there is none to probe)."""
+        return what it allocated plus what preparing its size keeps (e.g.
+        attention backend state per batch size); 0 if there is none to probe."""
         probe = self._runtime_probe_desc()
         if probe is None:
             return 0
+        assert probe.num_reqs is not None and probe.uniform_token_count is not None
+        # Run the startup size first, so one-time state (e.g. the capture
+        # stream's cuBLAS workspace) is not counted.
+        n = probe.num_reqs + 1
+        wider = replace(probe, num_reqs=n, num_tokens=n * probe.uniform_token_count)
+        self._warmup_for_capture(create_forward_fn(wider))
+        allocated = torch.accelerator.memory_allocated()
         forward_fn = create_forward_fn(probe)
         self._warmup_for_capture(forward_fn)
         forward_fn = create_forward_fn(probe)
+        kept = torch.accelerator.memory_allocated() - allocated
         graph = torch.cuda.CUDAGraph()
         # torch.cuda.graph empties the cache on entry; do it first so the delta
         # is the pool's growth only.
@@ -601,7 +610,7 @@ class CudaGraphManager:
             forward_fn(CUDAGraphMode.FULL)
             get_offloader().join_after_forward()
         torch.accelerator.synchronize()
-        cost = torch.accelerator.memory_reserved() - before
+        cost = torch.accelerator.memory_reserved() - before + kept
         graph.reset()
         del graph
         return cost
@@ -632,6 +641,9 @@ class CudaGraphManager:
                     self._uncapturable.add(desc)
                     assert self.runtime_policy is not None
                     self.runtime_policy.forget(desc)
+                    if not self.runtime_policy.may_evict:
+                        # Its per-size backend state stays; count it as a graph.
+                        self.runtime_policy.max_graphs -= 1
                     return
             for action in actions:
                 if isinstance(action, Evict):
@@ -741,13 +753,32 @@ class CudaGraphManager:
                 if is_global_first_rank() and runtime_descs is None:
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
-                    # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc)
-                    if desc in to_warm:
-                        self._warmup_for_capture(forward_fn)
-                        if desc.cg_mode == CUDAGraphMode.FULL or self.use_breakable_cg:
-                            # The eager forward consumed the prepared state.
-                            forward_fn = create_forward_fn(desc)
+                    failed = False
+                    try:
+                        forward_fn = create_forward_fn(desc)
+                        if desc in to_warm:
+                            self._warmup_for_capture(forward_fn)
+                            if (
+                                desc.cg_mode == CUDAGraphMode.FULL
+                                or self.use_breakable_cg
+                            ):
+                                # The eager forward consumed the prepared state.
+                                forward_fn = create_forward_fn(desc)
+                    except Exception:
+                        if runtime_descs is None:
+                            raise
+                        logger.warning(
+                            "Preparing runtime CUDA graph %s failed",
+                            desc,
+                            exc_info=True,
+                        )
+                        failed = True
+                    # Not captured, so this size is never tried again. Ranks
+                    # capture in lockstep, so all skip it if any failed.
+                    if runtime_descs is not None and all_reduce_int(
+                        get_world_group().cpu_group, failed, ReduceOp.MAX
+                    ):
+                        continue
 
                     # Capture
                     logger.debug(

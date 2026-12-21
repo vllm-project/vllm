@@ -1565,6 +1565,25 @@ def test_runtime_cudagraph_rejects_bad_policy(monkeypatch, runtime):
         )
 
 
+@pytest.mark.parametrize(
+    "specialized",
+    [
+        {"kernel_config": KernelConfig(monokernel=True)},
+        {"additional_config": {"decode_backend": "latency_specialized"}},
+    ],
+)
+def test_runtime_cudagraph_rejects_specialized_decode(monkeypatch, specialized):
+    """Specialized decode prepares only the startup sizes."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    with pytest.raises(ValueError, match=r"specialized decode \(monokernel\)"):
+        VllmConfig(
+            compilation_config=CompilationConfig(
+                runtime_cudagraph_config=RuntimeCUDAGraphConfig(enabled=True)
+            ),
+            **specialized,
+        )
+
+
 def test_rocm_breakable_cudagraph_architecture_defaults(monkeypatch):
     """ROCm enables breakable cudagraphs for supported DSA architectures
     while keeping DeepseekV32ForCausalLM excluded by default."""
