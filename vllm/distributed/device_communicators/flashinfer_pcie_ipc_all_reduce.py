@@ -45,12 +45,7 @@ except ImportError:
 
 
 class FlashInferPcieIpcAllReduce:
-    """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce.
-
-    Enabled only where supported: every unmet condition declines and dispatch
-    falls through. Eligibility is agreed across the world group and P2P across
-    the TP group before any IPC allocation, so every rank takes the same branch.
-    """
+    """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce."""
 
     max_size: int | None = None
 
@@ -75,6 +70,11 @@ class FlashInferPcieIpcAllReduce:
             get_world_group,
         )
 
+        if not current_platform.is_cuda():
+            logger.debug_once(
+                "FlashInfer PCIe IPC all-reduce requires the CUDA platform."
+            )
+            return
         # Under elastic EP, scale-up builds TP communicators only on joining
         # workers, so the world-group collectives below would be asymmetric.
         vllm_config = get_current_vllm_config_or_none()
@@ -91,44 +91,50 @@ class FlashInferPcieIpcAllReduce:
                 _SUPPORTED_WORLD_SIZES,
             )
             return
-        capability = current_platform.get_device_capability(self.device.index)
-        capability_str = capability.as_version_str() if capability else "unknown"
-        limits = FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES.get(capability_str, {})
-        self.max_size = limits.get(self.world_size)
-        # in_the_same_node_as is a TP-group collective; call it unconditionally
-        # (never inside the short-circuiting `and` below).
-        same_node = all(in_the_same_node_as(tune_group, source_rank=0))
-        # gpu_p2p_access_check barriers on the world group the first time it
-        # runs, so every world rank must agree to reach it or the eligible ranks
-        # hang there. These preconditions are rank-local and can differ across
-        # the world (heterogeneous GPUs or FlashInfer builds across PP stages, a
-        # TP group split across nodes in only some groups), so vote on them over
-        # the world group first. env=0 never builds this backend, so never votes.
-        eligible = (
+        device_index = 0 if self.device.index is None else self.device.index
+        capability = current_platform.get_device_capability(device_index)
+        self.max_size = (
+            FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES.get(
+                (capability.to_int(), self.world_size)
+            )
+            if capability is not None
+            else None
+        )
+        # gpu_p2p_access_check barriers on the world group on first use, so all
+        # world ranks must agree on eligibility first. Vote on local
+        # preconditions before in_the_same_node_as so non-SM120 hosts skip it.
+        world_cpu_group = get_world_group().cpu_group
+        local_eligible = (
             _pcie_ipc_available
-            and current_platform.is_cuda()
             and self.max_size is not None
             and _ENABLE_CUSTOM_ALL_REDUCE
-            and same_node
         )
-        if not _all_ranks_true(get_world_group().cpu_group, eligible):
+        if not _all_ranks_true(world_cpu_group, local_eligible):
             logger.debug_once(
                 "FlashInfer PCIe IPC all-reduce is disabled: not all ranks meet "
-                "its preconditions (single-node PCIe, custom all-reduce, compute "
-                "capability %s at world_size=%d).",
-                capability_str,
+                "its preconditions (flashinfer=%s, custom_all_reduce=%s, "
+                "compute capability %s at world_size=%d).",
+                _pcie_ipc_available,
+                _ENABLE_CUSTOM_ALL_REDUCE,
+                capability.as_version_str() if capability is not None else "unknown",
                 self.world_size,
             )
             return
+        same_node = all(in_the_same_node_as(tune_group, source_rank=0))
+        if not _all_ranks_true(world_cpu_group, same_node):
+            logger.debug_once(
+                "FlashInfer PCIe IPC all-reduce is disabled: not all TP groups "
+                "are within a single node."
+            )
+            return
 
-        # The IPC workspace maps every peer's buffer, so all ranks need P2P.
-        # Probe the TP group's own local devices, not TP ranks: the P2P cache
-        # keys on logical local device indices, which differ from TP ranks when
-        # a node holds more than one TP group (e.g. PP>1). The functional check
-        # runs even under VLLM_SKIP_P2P_CHECK: drivers can report P2P that drops
-        # peer writes. Agreed across ranks so every rank takes the same branch.
+        # gpu_p2p_access_check is keyed by logical local device indices
+        # (0..num_dev-1), not TP ranks or visible ordinals. Always run the
+        # functional probe even under VLLM_SKIP_P2P_CHECK since drivers can
+        # report P2P that silently drops writes.
+        local_rank = get_world_group().local_rank
         devices = [0] * self.world_size
-        dist.all_gather_object(devices, self.device.index, group=tune_group)
+        dist.all_gather_object(devices, local_rank, group=tune_group)
         logger.debug(
             "FlashInfer PCIe IPC all-reduce (TP%d) probing P2P among devices %s.",
             self.world_size,
@@ -136,7 +142,7 @@ class FlashInferPcieIpcAllReduce:
         )
         tune_rank = dist.get_rank(tune_group)
         can_p2p = all(
-            gpu_p2p_access_check(self.device.index, device)
+            gpu_p2p_access_check(local_rank, device)
             for peer, device in enumerate(devices)
             if peer != tune_rank
         )
@@ -175,9 +181,13 @@ class FlashInferPcieIpcAllReduce:
             )
             return
 
-        sizes = {int(size) for size in capture_sizes if size > 0}
-        # Size the workspace, and so the tuned set, to the batches under the
-        # limit; supports() rejects larger inputs, which fall through.
+        # FlashInfer requires whole 16-byte packs; filter capture sizes to those
+        # that are aligned and within the per-capability size limit.
+        sizes = {
+            int(size)
+            for size in capture_sizes
+            if size > 0 and int(size) * int(hidden_dim) * dtype.itemsize % 16 == 0
+        }
         if self.max_size is not None:
             max_tokens = self.max_size // (hidden_dim * dtype.itemsize)
             sizes = {size for size in sizes if size <= max_tokens}
@@ -185,23 +195,12 @@ class FlashInferPcieIpcAllReduce:
         if not batches:
             self.disabled = True
             logger.info_once(
-                "FlashInfer PCIe IPC all-reduce has no CUDA Graph capture sizes "
-                "to prepare within its size limit; falling back to another "
+                "FlashInfer PCIe IPC all-reduce has no supported CUDA Graph "
+                "capture sizes within its size limit; falling back to another "
                 "all-reduce backend."
             )
             return
         max_numel = batches[-1] * int(hidden_dim)
-        # FlashInfer rejects a capacity that is not whole 16-byte packs.
-        if max_numel * dtype.itemsize % 16:
-            self.disabled = True
-            logger.info_once(
-                "FlashInfer PCIe IPC all-reduce does not support hidden_dim=%d "
-                "with %d tokens in %s; falling back to another all-reduce backend.",
-                hidden_dim,
-                batches[-1],
-                dtype,
-            )
-            return
 
         self.hidden_dim = int(hidden_dim)
         self.dtype = dtype
