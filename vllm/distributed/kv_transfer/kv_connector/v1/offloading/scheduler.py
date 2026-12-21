@@ -29,6 +29,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
+    describes_group,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -384,6 +385,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for group in self.config.kv_group_configs
             },
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+            placeholder_chunk_tokens={
+                group.group_idx: group.tokens_per_chunk
+                for group in self.config.kv_group_configs
+                if not describes_group(group)
+            },
         )
 
         handler_classes: list[type[StoreTriggerHandler]] = []

@@ -180,11 +180,15 @@ class OffloadingEventsTracker:
         group_specs: dict[int, OffloadingEventGroupSpec] | None = None,
         num_hash_lookahead_tokens: int = 0,
         max_retired_request_contexts: int = _MAX_RETIRED_REQUEST_CONTEXTS,
+        placeholder_chunk_tokens: dict[int, int] | None = None,
     ):
         self.config = config
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
         # Static classification survives resets and never asserts prefix residency.
         self._group_specs = group_specs or {}
+        # Tokens per offloaded chunk of each windowed group, whose placeholder
+        # carries only the chunk's last hash.
+        self._placeholder_chunk_tokens = placeholder_chunk_tokens or {}
         self.self_describing_enabled = (
             config.enable_kv_cache_events and config.self_describing_kv_events
         )
@@ -407,7 +411,8 @@ class OffloadingEventsTracker:
 
         Complete metadata is available for full-attention and recurrent
         state groups when the tracker is enabled. Windowed attention groups
-        retain the legacy placeholder payload so consumers can ignore them.
+        retain the legacy placeholder payload; with self-describing events its
+        `block_size` is the chunk's token count.
 
         Yields:
             `BlockStored` or `BlockRemoved` events corresponding to
@@ -551,6 +556,11 @@ class OffloadingEventsTracker:
             if self.self_describing_enabled
             else OffloadingEventGroupSpec(None, None)
         )
+        block_size = (
+            self._placeholder_chunk_tokens.get(group_idx, 0)
+            if self.self_describing_enabled
+            else 0
+        )
         return BlockStored(
             block_hashes=[
                 maybe_convert_block_hash(BlockHash(get_offload_block_hash(key)))
@@ -558,7 +568,7 @@ class OffloadingEventsTracker:
             parent_block_hash=None,
             token_ids=[],
             lora_id=None,
-            block_size=0,
+            block_size=block_size,
             medium=_MEDIUM_TO_EVENT_STR[medium],
             lora_name=None,
             group_idx=group_idx,

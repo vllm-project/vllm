@@ -1049,6 +1049,51 @@ def test_handoff_partial_tail_excludes_sliding_window_groups(with_swa_group: boo
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("self_describing", [False, True])
+def test_sliding_window_placeholder_states_chunk_tokens(self_describing: bool):
+    """A sliding-window chunk is stored as one placeholder carrying the chunk's
+    last hash; its block_size says how many tokens that hash stands for."""
+    vllm_config = _make_vllm_config(
+        extra_config={"self_describing_kv_events": self_describing}
+    )
+    vllm_config.cache_config.prefix_match_unit = 16
+    vllm_config.speculative_config = None
+    vllm_config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True, publisher="null"
+    )
+    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+    kv_cache_config.cache_hit_alignment_tokens = 4
+    kv_cache_config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["swa_layer"],
+            sliding_window_layer(
+                block_size=16,
+                num_kv_heads=4,
+                head_size=8,
+                dtype=torch.float16,
+                sliding_window=32,
+            ),
+        )
+    )
+    kv_cache_config = as_single_stage(kv_cache_config)
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+    [swa] = [g for g in scheduler.config.kv_group_configs if g.group_idx == 2]
+    assert swa.sliding_window_size_in_chunks is not None
+
+    keys = [make_offload_key(BlockHash(b"h3"), group_idx) for group_idx in (0, 2)]
+    full, window = scheduler._events_tracker.take_events(
+        [OffloadingEvent(keys=keys, medium=Medium.CPU, removed=False)]
+    )
+    assert isinstance(window, BlockStored)
+    assert window.block_hashes == full.block_hashes
+    assert window.token_ids == []
+    assert window.block_size == (swa.tokens_per_chunk if self_describing else 0)
+    # A full-attention store with no captured metadata still declares nothing.
+    assert full.block_size == 0
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     (
         "blocks_per_chunk",
