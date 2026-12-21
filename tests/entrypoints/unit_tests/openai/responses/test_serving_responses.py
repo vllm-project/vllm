@@ -1992,13 +1992,19 @@ def _make_serving_instance_with_reasoning():
     return _make_serving_instance(reasoning_parser="qwen3")
 
 
-def _identity_increment(event):
+class _IdentityIncrement:
     """Simple identity callable for _increment_sequence_number_and_return."""
-    seq = getattr(_identity_increment, "_counter", 0)
-    if hasattr(event, "sequence_number"):
-        event.sequence_number = seq
-    _identity_increment._counter = seq + 1
-    return event
+
+    _counter = 0
+
+    def __call__(self, event):
+        if hasattr(event, "sequence_number"):
+            event.sequence_number = self._counter
+        self._counter += 1
+        return event
+
+
+_identity_increment = _IdentityIncrement()
 
 
 def _mock_parser_with_reasoning(serving, delta_sequence: list[DeltaMessage]):

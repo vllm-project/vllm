@@ -368,9 +368,10 @@ class TestToolResultContent:
         assert len(follow_up) == 1
         content = follow_up[0]["content"]
         assert isinstance(content, list)
-        image = content[0]
-        assert image["type"] == "image_url"
-        assert image["image_url"]["url"] == "data:image/jpeg;base64,QUFB"
+        assert content[0] == {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64,QUFB"},
+        }
 
     def test_tool_result_with_multiple_images(self):
         request = self._make_tool_result_request(
@@ -400,15 +401,9 @@ class TestToolResultContent:
             if m["role"] == "user" and isinstance(m.get("content"), list)
         ]
         assert len(follow_up) == 1
-        content = follow_up[0]["content"]
-        assert isinstance(content, list)
-        urls = []
-        for part in content:
-            assert part["type"] == "image_url"
-            urls.append(part["image_url"]["url"])
-        assert urls == [
-            "data:image/png;base64,IMG1",
-            "https://example.com/img2.jpg",
+        assert follow_up[0]["content"] == [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,IMG1"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/img2.jpg"}},
         ]
 
     def test_tool_result_with_tool_references(self):

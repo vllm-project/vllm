@@ -297,104 +297,6 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/unit_tests/anthropic/test_anthropic_messages_conversion.py": [
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 27,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 15,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 21,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 24,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 24,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 24,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 24,
-        "endColumn": 30,
-        "lineCount": 1
-      },
-      {
-        "rule": "not-subscriptable",
-        "startColumn": 24,
-        "endColumn": 48,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 40,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 40,
-        "lineCount": 1
-      }
-    ],
     "tests/entrypoints/unit_tests/cohere/test_serving_conversion.py": [
       {
         "rule": "invalid-typed-dict-key",
@@ -607,14 +509,6 @@
         "lineCount": 1
       }
     ],
-    "tests/entrypoints/unit_tests/generate/generative_scoring/test_generative_scoring.py": [
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 36,
-        "endColumn": 54,
-        "lineCount": 1
-      }
-    ],
     "tests/entrypoints/unit_tests/launchers/test_run_batch.py": [
       {
         "rule": "lost-keyword-for-regular-parameter",
@@ -646,70 +540,6 @@
         "rule": "possibly-missing-submodule",
         "startColumn": 16,
         "endColumn": 34,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/unit_tests/openai/responses/test_serving_responses.py": [
-      {
-        "rule": "missing-attribute",
-        "startColumn": 4,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 8,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 8,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 8,
-        "endColumn": 36,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-attribute",
-        "startColumn": 8,
-        "endColumn": 36,
-        "lineCount": 1
-      }
-    ],
-    "tests/entrypoints/unit_tests/pooling/scoring/test_io_processor_unit.py": [
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 50,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-typed-dict-key",
-        "startColumn": 29,
-        "endColumn": 41,
         "lineCount": 1
       }
     ],
