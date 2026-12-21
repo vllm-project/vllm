@@ -9,8 +9,8 @@ kernel lands. The HPC gated-MLA GEMM *is* wired up: it replaces the eager
 output gating when the hpc package is installed, `VLLM_ENABLE_HPC_OPS=1`
 and the elementwise/dtype/alignment constraints hold.
 
-The per-head learnable sink is supported through `.flashmla_sparse`, which
-subclasses the platform's sparse MLA backend to forward `attn_sink`.
+The per-head learnable sink is applied by the sparse MLA backend; `.flashmla_sparse`
+adds HY V4's SM100 decode path to `FLASHMLA_SPARSE`.
 """
 
 from typing import cast
@@ -495,7 +495,6 @@ class HYV4MLAAttention(nn.Module):
             )
             if enable_sink:
                 sinks = self.learnable_sink_param
-                self._force_sparse_mqa()
 
         extra_impl_args = {} if sinks is None else {"sinks": sinks}
         self.mla_attn = MLAAttention(
@@ -552,10 +551,11 @@ class HYV4MLAAttention(nn.Module):
 
         1. If the backend the selector would pick already advertises
            `supports_sink`, keep it — this also honours an explicit
-           `--attention-backend` choice.
-        2. Otherwise fall back to the sink-capable `FLASHMLA_SPARSE` subclass
-           in `.flashmla_sparse`, whose kernels accept `attn_sink`, provided
-           it validates against the current runtime configuration.
+           `--attention-backend` choice. `FLASHMLA_SPARSE` becomes its HY V4
+           subclass in `.flashmla_sparse`.
+        2. Otherwise fall back to that subclass, whose kernels accept
+           `attn_sink`, provided it validates against the current runtime
+           configuration.
         3. Otherwise give up on the bias rather than failing the load.
 
         Args:
@@ -589,15 +589,12 @@ class HYV4MLAAttention(nn.Module):
             )
             return None
 
+        from .flashmla_sparse import HYV4FlashMLASparseBackend
+
+        if selected_cls.get_name() == "FLASHMLA_SPARSE":
+            return HYV4FlashMLASparseBackend
         if selected_cls.supports_sink():
             return selected_cls
-        if selected_cls.get_name() == "FLASHINFER_MLA_SPARSE_SM120":
-            # Capability 12: the same FlashInfer kernel takes a per-head sink.
-            from vllm.models.hy_v4_flash.nvidia.sm120 import FlashSM120SparseBackend
-
-            return FlashSM120SparseBackend
-
-        from .flashmla_sparse import HYV4FlashMLASparseBackend
 
         # Mirror how the selector derives the configuration-dependent inputs so
         # this check accepts exactly what the backend would accept at runtime.
@@ -645,29 +642,6 @@ class HYV4MLAAttention(nn.Module):
             selected_cls.get_name(),
         )
         return HYV4FlashMLASparseBackend
-
-    def _force_sparse_mqa(self) -> None:
-        """Keep every token on the sink-capable sparse MQA path.
-
-        `_resolve_sink_backend` only binds the backend that serves decode.
-        `MLAAttention` additionally routes short prefills to a separate dense
-        MLA prefill backend, and none of those accept `attn_sink`, so prefill
-        would silently drop the sink while decode applies it. Such a partially
-        applied sink is not the trained architecture and corrupts the output, so
-        opt out of the dense split instead.
-
-        Prefills up to `index_topk` keep every token inside the sparse top-k,
-        making the sparse path numerically equivalent to the dense one apart from
-        also applying the sink.
-        """
-        attention_config = get_current_vllm_config().attention_config
-        if attention_config.sparse_mla_force_mqa:
-            return
-        attention_config.sparse_mla_force_mqa = True
-        logger.info_once(
-            "HYV4 learnable sink enabled: forcing sparse MQA for prefill too, "
-            "as the dense MLA prefill backends cannot apply sinks."
-        )
 
     def forward(
         self,

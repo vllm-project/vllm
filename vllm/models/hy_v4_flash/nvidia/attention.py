@@ -176,7 +176,6 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.learnable_sink_param = make_attention_sink(
             self.num_local_heads, torch.float32
         )
-        self._force_sparse_mqa()
         self.mla_attn = HYV4FlashMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,

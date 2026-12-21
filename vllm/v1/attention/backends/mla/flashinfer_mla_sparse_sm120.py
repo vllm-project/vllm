@@ -5,6 +5,7 @@
 from typing import TYPE_CHECKING, cast
 
 import torch
+import torch.nn.functional as F
 
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -23,6 +24,10 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.deepseek_v2 import Indexer
+
+
+# FlashInfer's SM120 prefill has no instantiation below 8 heads (e.g. TP=8).
+_MIN_PREFILL_HEADS = 8
 
 
 def _kv_scale_format_for_model(model_type: str | None) -> str:
@@ -239,12 +244,12 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         kv_cache: torch.Tensor,
         topk_indices_physical: torch.Tensor,
     ) -> torch.Tensor:
-        num_actual_toks = q.shape[0]
-
-        output = q.new_empty(
-            (num_actual_toks, self.num_heads, self.kv_lora_rank),
-            dtype=q.dtype,
-        )
+        sinks = self.sinks
+        if pad := max(0, _MIN_PREFILL_HEADS - self.num_heads):
+            q = F.pad(q, (0, 0, 0, pad))
+            if sinks is not None:
+                sinks = F.pad(sinks, (0, pad))
+        output = q.new_empty((q.shape[0], q.shape[1], self.kv_lora_rank))
 
         if self._workspace_buffer is None:
             self._workspace_buffer = _get_workspace_buffer(q.device)
@@ -269,6 +274,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             bmm2_scale=1.0,
             sparse_mla_top_k=sparse_capacity,
             kv_scale_format=self.kv_scale_format,
-            sinks=self.sinks,
+            sinks=sinks,
         )
-        return out.squeeze(1)
+        out = out.squeeze(1)
+        return out[:, : self.num_heads].contiguous() if pad else out

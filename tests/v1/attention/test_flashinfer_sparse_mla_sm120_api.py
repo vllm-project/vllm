@@ -3,12 +3,14 @@
 """Behavior checks for FlashInfer SM120 sparse MLA backend selection."""
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 import pytest
 import torch
 
-from vllm.config import set_current_vllm_config
+from vllm.config import CacheConfig, set_current_vllm_config
+from vllm.model_executor.layers.attention import mla_attention
+from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     required_sm120_sparse_topk,
 )
@@ -23,9 +25,6 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm120 import (
     FlashInferMLASparseSM120Impl,
 )
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-if TYPE_CHECKING:
-    from vllm.model_executor.layers.linear import ColumnParallelLinear
 
 
 def _fake_vllm_config(model_type: str) -> SimpleNamespace:
@@ -78,7 +77,7 @@ def test_sm120_dense_prefill_requires_rope_tail(monkeypatch) -> None:
                 qk_rope_head_dim=qk_rope_head_dim,
                 qk_head_dim=128 + qk_rope_head_dim,
                 v_head_dim=512,
-                kv_b_proj=cast("ColumnParallelLinear", None),
+                kv_b_proj=cast(ColumnParallelLinear, None),
                 topk_indices_buffer=torch.empty(1, dtype=torch.int32),
             )
 
@@ -233,6 +232,55 @@ def test_sm120_impl_forwards_sinks_to_kernel(monkeypatch) -> None:
     metadata = _sparse_metadata(num_toks)
     impl.forward_mqa(q, kv, metadata, layer=None)  # type: ignore[arg-type]
     assert captured["sinks"] is sinks
+
+
+def test_sm120_pads_below_the_smallest_prefill_kernel(monkeypatch) -> None:
+    captured: dict = {}
+    _patch_forward_deps(monkeypatch, captured)
+
+    impl = _make_sm120_impl(monkeypatch, num_heads=4, sinks=torch.ones(4))
+    q = torch.ones((2, 4, 576), dtype=torch.bfloat16)
+    kv = torch.zeros((4, 64, 656), dtype=torch.uint8)
+    out, _ = impl.forward_mqa(q, kv, _sparse_metadata(2), layer=None)  # type: ignore[arg-type]
+
+    assert out.shape == (2, 4, 512)
+    assert captured["query"].shape == (2, 1, 8, 576)
+    assert captured["sinks"].tolist() == [1.0] * 4 + [0.0] * 4
+
+
+def test_mla_attention_keeps_sinks_off_the_dense_prefill(
+    dist_init, default_vllm_config, monkeypatch
+) -> None:
+    """A layer with sinks asks for a backend that applies them, and its prefills
+    never take the dense-MHA route, which cannot."""
+    monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
+    has_sink = []
+
+    def select(*args, **kwargs):
+        has_sink.append(kwargs.get("has_sink"))
+        return FlashInferMLASparseSM120Backend
+
+    monkeypatch.setattr(mla_attention, "get_attn_backend", select)
+    sinks = torch.zeros(8)
+    layer = mla_attention.MLAAttention(
+        num_heads=8,
+        scale=1.0,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        kv_b_proj=ColumnParallelLinear(512, 8 * 448, bias=False),
+        cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
+        use_sparse=True,
+        topk_indices_buffer=torch.zeros((4, 2048), dtype=torch.int32),
+        sinks=sinks,
+    )
+
+    assert has_sink == [True]
+    assert layer.impl.sinks is sinks
+    assert layer.prefill_backend is None
+    assert default_vllm_config.attention_config.sparse_mla_force_mqa
 
 
 def test_sm120_dsv4_capability_checks_exact_dispatch_shape(monkeypatch) -> None:
