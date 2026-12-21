@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     CUDA_VISIBLE_DEVICES: str | None = None
     VLLM_ENGINE_READY_TIMEOUT_S: int = 600
     VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT: float = 30.0
+    VLLM_POOLING_PREPROCESSING_TIMEOUT_S: float = 0.0
     VLLM_CHAT_TEMPLATE_FUEL: int = 500000
     VLLM_API_KEY: str | None = None
     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
@@ -856,6 +857,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT": lambda: float(
         os.environ.get("VLLM_CHAT_TEMPLATE_RENDER_TIMEOUT", "30")
     ),
+    # Maximum wall-clock seconds for Python pooling API preprocessing, including
+    # time waiting for preprocessing workers. An expired request receives HTTP
+    # 500 before model execution. A running worker can finish after the deadline.
+    # Synchronous IOProcessor plugin hooks finish before the deadline is checked.
+    # Non-positive values disable the timeout (default: 0).
+    "VLLM_POOLING_PREPROCESSING_TIMEOUT_S": lambda: float(
+        os.environ.get("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "0")
+    ),
     # Maximum template instructions (MiniJinja fuel) for rendering a
     # request-supplied chat template (--trust-request-chat-template) in the
     # Rust frontend; the server's own template has no limit. Set to 0 to
@@ -942,7 +951,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
         else True
     ),
-    # Pipeline stage partition strategy
+    # Comma-separated layer counts in pipeline order, one per stage.
+    # For example, "5,6,7,4" splits 22 layers across four stages.
+    # Counts must be nonnegative and sum to the model's layer count.
+    # Ignored when the pipeline parallel size is 1.
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),
     # (CPU backend only) CPU key-value cache space.
     # default is None and will be set as 4 GB
@@ -1174,6 +1186,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
     ),
+    # Deprecated: use --keep-alive-on-engine-death instead.
+    # This environment variable will be removed in v0.36.0.
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
     "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH": lambda: bool(
@@ -2696,6 +2710,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
         "VLLM_MAX_TOKENIZE_TOKENS",
+        "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",
         "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS",
         "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",

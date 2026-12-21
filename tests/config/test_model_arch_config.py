@@ -101,6 +101,45 @@ def test_qwen35_joint_head_selects_clef_flash(tmp_path, has_joint_head, architec
         assert not hasattr(config, "joint_head_config")
 
 
+@pytest.mark.parametrize("has_joint_head", [False, True])
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+    ],
+)
+def test_qwen4_joint_head_selects_clef2(tmp_path, has_joint_head, architecture):
+    """Only a Qwen4 multimodal checkpoint with a joint head selects Clef-2."""
+    from transformers import Qwen4ExpConfig
+
+    head_config = {
+        "hidden_size": 2048,
+        "width": 1024,
+        "routing_layers": 2,
+        "layers": 4,
+        "heads": 16,
+        "feedforward": 4096,
+    }
+    if has_joint_head:
+        (tmp_path / "joint_head_config.json").write_text(json.dumps(head_config))
+    config = Qwen4ExpConfig(architectures=[architecture])
+    config.name_or_path = str(tmp_path)
+    model_config = SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config.text_config,
+        _supports_multimodal_for_mm_prefix=lambda: True,
+    )
+    converted = ModelConfig.get_model_arch_config(model_config)
+    if has_joint_head and architecture != "Qwen4ExpForCausalLM":
+        assert converted.architectures == ["Clef2ForJointSchema"]
+        assert config.joint_head_config == head_config
+    else:
+        assert converted.architectures == [architecture]
+        assert not hasattr(config, "joint_head_config")
+
+
 @pytest.mark.parametrize("has_decision_config", [False, True])
 @pytest.mark.parametrize(
     "architecture", ["Qwen3_5Model", "Qwen3_5ForConditionalGeneration"]
