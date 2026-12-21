@@ -8,7 +8,12 @@ from typing import cast
 import pytest
 import torch
 
-from vllm.config import CacheConfig, set_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    CompilationConfig,
+    ParallelConfig,
+    set_current_vllm_config,
+)
 from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
@@ -33,6 +38,9 @@ def _fake_vllm_config(model_type: str) -> SimpleNamespace:
             hf_text_config=SimpleNamespace(model_type=model_type, index_topk=2048),
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
+        parallel_config=ParallelConfig(),
+        compilation_config=CompilationConfig(),
+        kv_transfer_config=None,
     )
 
 
@@ -248,11 +256,24 @@ def test_sm120_pads_below_the_smallest_prefill_kernel(monkeypatch) -> None:
     assert captured["sinks"].tolist() == [1.0] * 4 + [0.0] * 4
 
 
+def _mla_attention(sinks: torch.Tensor, **kwargs) -> mla_attention.MLAAttention:
+    return mla_attention.MLAAttention(
+        num_heads=8,
+        scale=1.0,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        kv_b_proj=ColumnParallelLinear(512, 8 * 448, bias=False),
+        sinks=sinks,
+        **kwargs,
+    )
+
+
 def test_mla_attention_keeps_sinks_off_the_dense_prefill(
     dist_init, default_vllm_config, monkeypatch
 ) -> None:
-    """A layer with sinks asks for a backend that applies them, and its prefills
-    never take the dense-MHA route, which cannot."""
     monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
     has_sink = []
 
@@ -262,25 +283,22 @@ def test_mla_attention_keeps_sinks_off_the_dense_prefill(
 
     monkeypatch.setattr(mla_attention, "get_attn_backend", select)
     sinks = torch.zeros(8)
-    layer = mla_attention.MLAAttention(
-        num_heads=8,
-        scale=1.0,
-        qk_nope_head_dim=192,
-        qk_rope_head_dim=64,
-        v_head_dim=256,
-        q_lora_rank=None,
-        kv_lora_rank=512,
-        kv_b_proj=ColumnParallelLinear(512, 8 * 448, bias=False),
+    layer = _mla_attention(
+        sinks,
         cache_config=CacheConfig(cache_dtype="fp8_ds_mla"),
         use_sparse=True,
         topk_indices_buffer=torch.zeros((4, 2048), dtype=torch.int32),
-        sinks=sinks,
     )
 
     assert has_sink == [True]
     assert layer.impl.sinks is sinks
     assert layer.prefill_backend is None
-    assert default_vllm_config.attention_config.sparse_mla_force_mqa
+
+
+def test_dense_mla_attention_rejects_sinks(dist_init, default_vllm_config) -> None:
+    """No dense MLA backend applies sinks, so none may take them silently."""
+    with pytest.raises(ValueError, match="attention sinks"):
+        _mla_attention(torch.zeros(8))
 
 
 def test_sm120_dsv4_capability_checks_exact_dispatch_shape(monkeypatch) -> None:

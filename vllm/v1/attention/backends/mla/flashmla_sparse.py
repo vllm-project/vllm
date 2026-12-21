@@ -1569,13 +1569,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 
     def _sinks_for_query(
-        self, q: torch.Tensor, head_dim: int, kernel_heads: int
+        self, query_heads: int, kernel_heads: int
     ) -> torch.Tensor | None:
-        """The sinks for the unpadded heads of `q` (every TP rank's under ShardQ),
-        padded to `kernel_heads` with `-inf`, a no-op sink."""
+        """The sinks of the query's heads (every TP rank's under ShardQ), padded to
+        `kernel_heads` with `-inf`, a no-op sink."""
         if self.sinks is None:
             return None
-        query_heads = q.shape[head_dim]
         sinks = self.sinks if query_heads == self.sinks.shape[0] else self._sinks_full
         if sinks is None or sinks.shape[0] != query_heads:
             raise ValueError(
@@ -1598,7 +1597,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         # q shape: (batch, seq_len, num_heads, head_dim)
         actual_num_heads = q.size(2)
         padded_num_heads = self._compute_fp8_decode_padded_heads(actual_num_heads)
-        attn_sink = self._sinks_for_query(q, 2, padded_num_heads)
+        attn_sink = self._sinks_for_query(actual_num_heads, padded_num_heads)
 
         # Pad query if needed (kernel only supports h_q = 64 or 128)
         if actual_num_heads < padded_num_heads:
@@ -1700,8 +1699,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         )
         use_small_heads = self._should_use_bf16_small_head_kernel(actual_num_heads)
         kernel_heads = actual_num_heads if use_small_heads else padded_num_heads
-        # `q` may already be padded.
-        attn_sink = self._sinks_for_query(q[:, :actual_num_heads], 1, kernel_heads)
+        attn_sink = self._sinks_for_query(actual_num_heads, kernel_heads)
         if use_small_heads:
             q = q[:, :actual_num_heads]
             if out is not None:

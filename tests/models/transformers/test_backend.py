@@ -978,7 +978,7 @@ def test_mla_attention_gets_the_sinks(monkeypatch):
 
     monkeypatch.setattr(base, "MLAAttention", FakeMLAAttention)
     name = "layers.0.self_attn"
-    model = build_model("hy_v4")
+    model = build_model("hy_v4", pad_token_id=0)
     attn = model.get_submodule(name)
     stub = SimpleNamespace(
         text_config=SimpleNamespace(num_hidden_layers=1),

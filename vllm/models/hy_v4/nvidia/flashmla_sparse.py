@@ -34,7 +34,6 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
         self._flashinfer_decode = (
             current_platform.is_device_capability_family(100)
             and has_flashinfer()
-            and self.dcp_world_size == 1
             and self.kv_lora_rank == 512
             and self.qk_rope_head_dim == 64
             and self.qk_nope_head_dim in (128, 192)
@@ -71,10 +70,8 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         # The parent hands decode rows, which lead the batch, to
         # `_bf16_flash_mla_kernel` together with any prefill rows.
-        if (
-            self._flashinfer_decode
-            and not self.need_to_return_lse_for_decode
-            and not isinstance(self.index_group, HiSparseMLAIndexGroup)
+        if self._flashinfer_decode and not isinstance(
+            self.index_group, HiSparseMLAIndexGroup
         ):
             self._decode_rows = attn_metadata.num_decode_tokens
             # Whole pages never cut off a block's rows.
@@ -104,7 +101,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
             actual_num_heads = q.shape[1]
         if topk_length is None:
             topk_length = topk_indices.new_full((q.shape[0],), topk_indices.shape[-1])
-        # No caller reads the LSE without DCP, which this path excludes.
+        # No caller reads the LSE without DCP, which sinks exclude.
         decode_out = self._flashinfer_decode_kernel(
             q[:decode_rows, :actual_num_heads],
             kv_c_and_k_pe_cache,
@@ -152,7 +149,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
         num_tokens, num_heads, _ = q.shape
         heads = trtllm_gen_query_heads(num_heads)
-        attn_sink = self._sinks_for_query(q, head_dim=1, kernel_heads=heads)
+        attn_sink = self._sinks_for_query(num_heads, heads)
         q = _pad_query_heads(q, heads) if heads != num_heads else q.contiguous()
         kv_rows = kv_c_and_k_pe_cache.view(-1, kv_c_and_k_pe_cache.shape[-1])
         page = self._decode_page_rows

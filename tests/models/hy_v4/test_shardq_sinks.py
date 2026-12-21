@@ -187,8 +187,6 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         if current_platform.is_rocm() and not gated:
             with torch.device(device):
                 rocm_check = _rocm_sink_check(layer, rank, world, device)
-        local_query = torch.zeros(2, 1, heads, 576, device=device)
-        full_query = torch.zeros(2, 1, num_heads, 576, device=device)
         graph = None
         for offset in () if gated else (0, 2):
             if offload:
@@ -201,20 +199,20 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
                 rocm_check(checkpoint_sinks)
                 continue
             assert isinstance(impl, HYV4FlashMLASparseImpl)
-            local = impl._sinks_for_query(local_query, 2, 64)
+            local = impl._sinks_for_query(heads, 64)
             assert local is not None
             torch.testing.assert_close(
                 local[:heads], checkpoint_sinks[rank * heads : (rank + 1) * heads]
             )
             assert torch.isneginf(local[heads:]).all()
-            full = impl._sinks_for_query(full_query, 2, 64)
+            full = impl._sinks_for_query(num_heads, 64)
             assert full is not None
             torch.testing.assert_close(full[:num_heads], checkpoint_sinks)
             assert torch.isneginf(full[num_heads:]).all()
             if graph is None:
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph):
-                    graph_sinks = impl._sinks_for_query(full_query, 2, 64)
+                    graph_sinks = impl._sinks_for_query(num_heads, 64)
                     assert graph_sinks is not None
                     captured_sinks = graph_sinks.clone()
             graph.replay()
@@ -223,7 +221,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         if not current_platform.is_rocm():
             assert isinstance(impl, HYV4FlashMLASparseImpl)
             with pytest.raises(ValueError, match="head count must match"):
-                impl._sinks_for_query(full_query[:, :, :3], 2, 64)
+                impl._sinks_for_query(3, 64)
         reset_workspace_manager()
         destroy_model_parallel()
         destroy_distributed_environment()
