@@ -34,11 +34,14 @@ def _replay_ring(
     stride_B_cache_pos,
     stride_B_cache_dstate,
     RING_BUFFER_LEN: tl.constexpr,
-    REPLAY_TILE: tl.constexpr = 0,
+    MAX_WINDOW: tl.constexpr,
 ):
-    if REPLAY_TILE:
-        # Fold one BF16 MMA reduction tile of history into the checkpoint.
-        j = tl.arange(0, REPLAY_TILE)
+    # Replay history in BF16 MMA-sized tiles, independent of the verify width.
+    TILE: tl.constexpr = 16
+    # A single tile needs no runtime loop, even for a partially filled ring.
+    end = TILE if MAX_WINDOW <= TILE else num_tokens
+    for start in range(0, end, TILE):
+        j = start + tl.arange(0, TILE)
         row = (ring_start + j) % RING_BUFFER_LEN
         active = j < num_tokens
         dt = tl.load(
@@ -62,28 +65,17 @@ def _replay_ring(
         g = A * dt
         total = tl.sum(g, axis=0)
         scaled_x = (tl.exp(total - tl.cumsum(g, axis=0)) * dt)[:, None] * x
-        hi = scaled_x.to(tl.bfloat16)
-        lo = (scaled_x - hi.to(tl.float32)).to(tl.bfloat16)
-        return S * tl.exp(total) + tl.dot(tl.trans(hi), B, tl.dot(tl.trans(lo), B))
-
-    else:
-        # Both the start and the replay span fit in the ring, so wrap at most once.
-        for j in range(num_tokens):
-            row = ring_start + j
-            row = tl.where(row >= RING_BUFFER_LEN, row - RING_BUFFER_LEN, row)
-            x = tl.load(
-                x_cache_ptr + row * stride_x_cache_pos + offs_m * stride_x_cache_dim,
-                mask=offs_m < dim,
-                other=0.0,
-            ).to(tl.float32)
-            B = tl.load(
-                B_cache_ptr + row * stride_B_cache_pos + offs_n * stride_B_cache_dstate,
-                mask=offs_n < dstate,
-                other=0.0,
-            ).to(tl.float32)
-            dt = tl.load(dt_cache_ptr + row * stride_dt_cache_pos)
-            S = S * tl.exp(A * dt) + (dt * x)[:, None] * B[None, :]
-        return S
+        if B.dtype == tl.bfloat16:
+            hi = scaled_x.to(tl.bfloat16)
+            lo = (scaled_x - hi.to(tl.float32)).to(tl.bfloat16)
+            update = tl.dot(tl.trans(hi), B, tl.dot(tl.trans(lo), B))
+        else:
+            # Keep FP32 inputs at IEEE precision instead of rounding to TF32.
+            update = tl.dot(
+                tl.trans(scaled_x), B.to(tl.float32), input_precision="ieee"
+            )
+        S = S * tl.exp(total) + update
+    return S
 
 
 @triton.jit
@@ -213,12 +205,6 @@ def _replayssm_spec_kernel(
     C_ptr += group * stride_C_group
     out_ptr += pid_h * stride_out_head
 
-    # Fold history only when the ring window fits one full BF16 MMA K tile.
-    FOLD_HISTORY: tl.constexpr = (
-        MMA_WIDTH > 0
-        and MAX_WINDOW == 16
-        and B_cache_ptr.dtype.element_ty == tl.bfloat16
-    )
     state_ptrs = (
         state_ptr
         + offs_m[:, None] * stride_state_dim
@@ -247,7 +233,7 @@ def _replayssm_spec_kernel(
         stride_B_cache_pos,
         stride_B_cache_dstate,
         RING_BUFFER_LEN,
-        REPLAY_TILE=MAX_WINDOW if FOLD_HISTORY else 0,
+        MAX_WINDOW,
     )
     # Checkpoint when this step's tokens would overflow the replay window; the
     # trackers then restart the ring after the replayed tokens.
@@ -422,7 +408,7 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    mma_width, tile_m, num_warps = get_replayssm_config(
+    mma_width, block_size_m, num_warps = get_replayssm_config(
         "mamba2_verify",
         num_state_heads=batch * nheads,
         query_len=max_seqlen,
@@ -432,7 +418,6 @@ def selective_state_update_replayssm_spec(
             and dstate >= 16
         ),
     )
-    block_size_m = min(triton.next_power_of_2(dim), tile_m)
     # Schedule heads that share a request and its replay length together.
     grid = (triton.cdiv(dim, block_size_m), nheads, batch)
     D_strides = (D.stride(0), D.stride(1)) if D is not None else (0, 0)
@@ -480,7 +465,7 @@ def selective_state_update_replayssm_spec(
             MAX_WINDOW=max_window,
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
-            BLOCK_SIZE_DSTATE=triton.next_power_of_2(dstate),
+            BLOCK_SIZE_DSTATE=max(16, triton.next_power_of_2(dstate)),
             MMA_WIDTH=mma_width,
             num_warps=num_warps,
         )
@@ -488,7 +473,7 @@ def selective_state_update_replayssm_spec(
 
 
 @triton.heuristics(
-    {"BLOCK_SIZE_DSTATE": lambda args: triton.next_power_of_2(args["dstate"])}
+    {"BLOCK_SIZE_DSTATE": lambda args: max(16, triton.next_power_of_2(args["dstate"]))}
 )
 @triton.jit(do_not_specialize=["num_reqs"])
 def _replayssm_materialize_kernel(
@@ -579,6 +564,7 @@ def _replayssm_materialize_kernel(
         stride_B_cache_pos,
         1,
         RING_BUFFER_LEN,
+        MAX_WINDOW=RING_BUFFER_LEN,
     )
     tl.store(state + dst * state_slot_stride + offs_state, S.to(STATE_DTYPE), mask=mask)
 
@@ -625,7 +611,7 @@ def replayssm_materialize(
     num_layers, max_num_reqs = src_slots.shape
     if num_reqs == 0 or num_layers == 0:
         return
-    block_size_m = min(triton.next_power_of_2(dim), 16)
+    block_size_m = 16
     grid = (num_reqs, num_layers, num_heads * triton.cdiv(dim, block_size_m))
     _replayssm_materialize_kernel[grid](
         state_ptrs,

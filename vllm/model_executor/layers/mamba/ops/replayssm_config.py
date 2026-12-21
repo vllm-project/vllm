@@ -38,10 +38,11 @@ MAMBA2_VERIFY_MMA_MIN_TOKENS = 3
 # Verify the entire window in one power-of-two MMA tile.
 MAMBA2_VERIFY_MMA_MAX_TOKENS = 16
 
+# Replay needs 16 rows even when verification uses vector reductions.
 # Keyed by use_mma: (max requests x local heads, (tile_m, num_warps)).
 MAMBA2_VERIFY_TIERS = {
     True: ((128, (16, 2)), (None, (16, 1))),
-    False: ((128, (8, 1)), (None, (16, 1))),
+    False: ((None, (16, 1)),),
 }
 
 
