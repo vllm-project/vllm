@@ -108,7 +108,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
-        self._next_stored_chunk_idxs.clear()
+        for next_idxs in self._next_stored_chunk_idxs.values():
+            next_idxs[:] = [0] * len(next_idxs)
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
@@ -134,11 +135,30 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         return min(next_idxs[config_group_idx], tail_start)
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
-        """The next chunk to offer in each group, created at 0."""
+        """The next chunk to offer in each group."""
         req_id = req_status.req.request_id
         next_idxs = self._next_stored_chunk_idxs.get(req_id)
         if next_idxs is None:
             next_idxs = [0] * len(req_status.group_states)
+            # Tokens beyond a local prefix hit were loaded by a sibling
+            # connector (e.g. the decode side of PD). Their producer already
+            # stored them, so chunk-level offload starts after them.
+            if (
+                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
+                and req_status.req.num_computed_tokens
+                > req_status.num_locally_computed_tokens
+            ):
+                computed_offloadable_tokens = req_status.num_offloadable_tokens(
+                    req_status.req.num_computed_tokens
+                )
+                next_idxs = [
+                    req_status.storable_chunks(
+                        group_config, group_state, computed_offloadable_tokens
+                    )
+                    for group_config, group_state in zip(
+                        self._config.kv_group_configs, req_status.group_states
+                    )
+                ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
 
