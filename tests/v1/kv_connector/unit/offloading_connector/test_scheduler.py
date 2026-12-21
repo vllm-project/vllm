@@ -10286,3 +10286,42 @@ def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
         assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
     finally:
         engine.shutdown()
+
+
+def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
+    """A decode instance does not store a prompt loaded by its sibling."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # The first two prompt chunks were computed on the prefill instance and
+    # loaded here by a sibling connector, not by this connector's lookup.
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    req_status.num_locally_computed_tokens = 0
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(job_id, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [5, 6]
+    assert runner.connector_scheduler._job_statuses[job_id].keys == (
+        group_state.offload_keys[2],
+    )
