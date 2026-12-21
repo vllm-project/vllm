@@ -73,6 +73,11 @@ route and amd-kernels entry.
 | `draft_router` | DSpark draft router (128 experts, top 3) | 1-1024 | |
 | `markov` | DSpark's sequential Markov draft steps in one launch | 1-160 requests | |
 
+With `wq_b_rope` on, `wq_b` and `rope_insert` serve only the calls it declines,
+which by rows are 1-79 and 257-287. `wq_b`'s rows 769-1024 lie inside
+`wq_b_rope`'s, so `wq_b` runs only where `wq_b_rope` declines for another
+reason, such as a KV cache that is not plain fp8.
+
 `fused_ep8` needs EP size 8 and the unfused shared expert; above 1024 rows per
 rank MegaMoE runs. While the MoE-block routes are on, MegaMoE layers run the
 shared expert after the routed experts on one stream.
