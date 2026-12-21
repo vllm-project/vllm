@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 import random
+import time
 
 import pytest
 
@@ -9,7 +10,6 @@ from tests.v1.core.utils import create_requests, create_scheduler
 from tests.v1.kv_connector.unit.utils import MockKVConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _Cost3D, _RankRow
-from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.engine.llm_engine import LLMEngine
 from vllm.v1.executor import Executor
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -28,6 +28,7 @@ ALONE_TRUTH = (20.0, 15.0, 0.0)
 def _row(
     *,
     done: float = 0.0,
+    step_time: float | None = None,
     period: float = 0.0,
     done_tokens: float = 0.0,
     work: float = 0.0,
@@ -35,7 +36,10 @@ def _row(
     decodes: float = 0.0,
     queued: float = 0.0,
 ) -> _RankRow:
-    return _RankRow(done, period, done_tokens, work, x, decodes, queued)
+    """A row of a rank that steps back to back, unless `step_time` is given."""
+    if step_time is None:
+        step_time = period
+    return _RankRow(done, step_time, period, done_tokens, work, x, decodes, queued)
 
 
 def _extra_ms(tokens: list[int], truth: tuple[float, float, float] = TRUTH) -> float:
@@ -67,7 +71,7 @@ def _warm(
     truth: tuple[float, float, float] = TRUTH,
 ) -> None:
     decode_only = [_row(done=1, period=T_DEC, decodes=16)] * RANKS
-    for _ in range(4):  # 1 skipped + 3 cold-start samples for median
+    for _ in range(3):  # cold-start samples for median
         hold.update(decode_only)
     _measure(hold, rng, 100, max_work, truth)
 
@@ -86,7 +90,7 @@ def _alone_step(tokens: int, scale: float = 1.0) -> list[_RankRow]:
 
 def _warm_alone(hold: PrefillHoldPolicy, rng: random.Random) -> None:
     """`_warm` for an engine that steps alone."""
-    for _ in range(4):
+    for _ in range(3):
         hold.update([_row(done=1, period=T_DEC, decodes=16)])
     for _ in range(100):
         hold.update(_alone_step(rng.randint(256, 8192), rng.uniform(0.99, 1.01)))
@@ -105,8 +109,7 @@ def test_cold_start_median_and_stall_recovery():
     rejected, while `_MAX_STALL_REJECTS` consecutive high steps adapt to a true
     regime shift."""
     hold = _policy()
-    # First sync skipped; next 3 samples include a 0.5s compile spike.
-    hold.update([_row(done=1, period=0.02, decodes=16)] * RANKS)
+    # The 3 cold-start samples include a 0.5s compile spike.
     hold.update([_row(done=1, period=0.50, decodes=16)] * RANKS)
     assert hold._t_dec == pytest.approx(0.50)
     # Sample 2 takes min, immediately dropping the compile spike.
@@ -256,6 +259,20 @@ def test_async_released_step_is_not_time_held():
     assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
 
 
+def test_step_lasts_as_long_as_on_its_slowest_rank():
+    """Ranks step together, so a step lasts as long as on the slowest rank that
+    ran requests in it; a rank that ran none reports no step."""
+    hold = _policy()
+    hold.update(
+        [
+            _row(done=1, step_time=0.030, period=0.031, decodes=16),
+            _row(done=1, step_time=0.025, period=0.031, decodes=16),
+            _row(period=0.031),
+        ]
+    )
+    assert hold._t_dec == pytest.approx(0.030)
+
+
 def test_idle_n_avail_and_no_local_decode_boundaries():
     """Covers idle hold, n_avail == 0/1, and no_local_decode piggyback."""
     hold = _policy()
@@ -319,9 +336,7 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
 
 def test_scheduler_updates_the_hold_without_dp():
     """Without DP the scheduler updates the hold from its own row before each
-    step and applies the decision in that step. Once it has no unfinished
-    request (all left, or the engine paused) the hold resets, so the idle gap is
-    not timed as a step."""
+    step and applies the decision in that step."""
     scheduler = create_scheduler(enable_prefill_hold=True)
     hold = scheduler.prefill_hold
     assert hold is not None and hold.local
@@ -336,21 +351,47 @@ def test_scheduler_updates_the_hold_without_dp():
     output = scheduler.schedule()
     assert set(output.num_scheduled_tokens) == {"d"} and hold.hold
     _finish_step(scheduler, output)
-    scheduler.set_pause_state(PauseState.PAUSED_ALL)
-    assert not hold.hold and hold.policy._skip_sample
-    scheduler.set_pause_state(PauseState.UNPAUSED)
     hold.policy.ttft_weight = 1e4
     output = scheduler.schedule()
     assert "n" in output.num_scheduled_tokens and not hold.hold
-    _finish_step(scheduler, output)
 
-    # With nothing queued, a negligible TTFT weight holds idle.
-    hold.policy.ttft_weight = 1e-9
-    _finish_step(scheduler, scheduler.schedule())
-    assert hold.hold
-    scheduler.finish_requests(["d", "n"], RequestStatus.FINISHED_ABORTED)
-    assert not hold.hold and hold.policy._skip_sample
-    assert hold.local_row().done == 0
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_idle_gap_after_eos_is_not_timed_as_a_step(monkeypatch, async_scheduling):
+    """After a request stops on EOS the engine idles until the next one arrives
+    (with async scheduling, once the step still in flight returns). That gap is
+    in no step's duration, so it does not become the decode step time."""
+    scheduler = create_scheduler(
+        enable_prefill_hold=True, async_scheduling=async_scheduling
+    )
+    hold = scheduler.prefill_hold
+    assert hold is not None
+    first, second = create_requests(
+        num_requests=2, num_tokens=8, stop_token_ids=[7], req_ids=["a", "b"]
+    )
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+    def finish(output, token: int, at: float) -> None:
+        now[0] = at
+        scheduler.update_from_output(
+            output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[token]])
+        )
+
+    scheduler.add_request(first)
+    prefill = scheduler.schedule()
+    in_flight = [scheduler.schedule()] if async_scheduling else []
+    finish(prefill, 0, at=0.05)
+    in_flight.append(scheduler.schedule())
+    # 20 ms decode steps: the first samples EOS, with another in flight if async.
+    for i, output in enumerate(in_flight):
+        finish(output, 7 if i == 0 else 0, at=0.07 + 0.02 * i)
+    assert not scheduler.has_unfinished_requests()
+
+    now[0] = 100.0
+    scheduler.add_request(second)
+    scheduler.schedule()
+    assert hold.policy._t_dec == pytest.approx(0.02)
 
 
 def test_zero_2d_fit_learns_a_cost_from_collinear_batches():

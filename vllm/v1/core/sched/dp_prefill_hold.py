@@ -56,6 +56,9 @@ class _RankRow(NamedTuple):
 
     # 1 if a step of this rank finished since its previous row, else 0.
     done: float
+    # Seconds that step took, from its scheduling or the previous step's finish
+    # if later, so that time the rank sat idle is not part of it.
+    step_time: float
     # Seconds since this rank's previous row.
     period: float
     # Prefill tokens that finished step ran, full prefix hits excluded.
@@ -297,20 +300,15 @@ class PrefillHoldPolicy:
         self._held: float | None = None
         self._rent = 0.0
         self._prev_queued = 0.0
-        self._skip_sample = True
         self._reasons: dict[str, int] = {}
         self._logged_at = 0.0
 
-    def _clear_hold(self) -> None:
+    def reset(self) -> None:
+        """Releases the hold; called when all ranks go idle."""
         self.hold = False
         self._held = None
         self._rent = 0.0
         self._prev_queued = 0.0
-
-    def reset(self) -> None:
-        """Called when all ranks go idle."""
-        self._clear_hold()
-        self._skip_sample = True
 
     def prefill_budget(self, decodes: float) -> int:
         """Token budget left for prefill after `decodes` running decode requests."""
@@ -333,7 +331,7 @@ class PrefillHoldPolicy:
         if not rows or any(
             len(r) != ROW_SIZE or any(not math.isfinite(v) for v in r) for r in rows
         ):
-            self._clear_hold()
+            self.reset()
             self._reasons["invalid"] = self._reasons.get("invalid", 0) + 1
             return "invalid"
 
@@ -350,7 +348,7 @@ class PrefillHoldPolicy:
         parsed = [_RankRow(*r) for r in rows]
         period = sum(r.period for r in parsed) / num_ranks
         self._clock += period
-        self._learn(parsed, period)
+        self._learn(parsed)
 
         # With async scheduling a released step runs after the next hold has
         # started; a period that ran prefill on any rank is not time held.
@@ -372,11 +370,11 @@ class PrefillHoldPolicy:
             self._log(reason)
         return reason
 
-    def _learn(self, rows: list[_RankRow], period: float) -> None:
-        if self._skip_sample:
-            self._skip_sample = False
-            return
-        if period <= 0.0 or not any(r.done for r in rows):
+    def _learn(self, rows: list[_RankRow]) -> None:
+        # Ranks step together, so a step lasts as long as on its slowest rank;
+        # a rank that ran no request in it reports none.
+        step = max((r.step_time for r in rows if r.done), default=0.0)
+        if step <= 0.0:
             return
         max_tok = max(r.done_tokens for r in rows)
         if max_tok > 0.0:
@@ -385,18 +383,18 @@ class PrefillHoldPolicy:
             m_ktok = max_tok / 1e3
             s_ktok = sum(r.done_tokens for r in rows) / 1e3
             extra_s = self._cost.predict_ms(m_ktok, s_ktok) / 1e3
-            if self._cost.w < 1.0 or period < _STALL_FACTOR * (self._t_dec + extra_s):
+            if self._cost.w < 1.0 or step < _STALL_FACTOR * (self._t_dec + extra_s):
                 self._mix_rejects = 0
-                self._cost.update(m_ktok, s_ktok, (period - self._t_dec) * 1e3)
+                self._cost.update(m_ktok, s_ktok, (step - self._t_dec) * 1e3)
             else:
                 self._mix_rejects += 1
                 if self._mix_rejects >= _MAX_STALL_REJECTS:
                     self._mix_rejects = 0
-                    self._cost.update(m_ktok, s_ktok, (period - self._t_dec) * 1e3)
+                    self._cost.update(m_ktok, s_ktok, (step - self._t_dec) * 1e3)
             return
 
         if not self._t_dec_warm:
-            self._t_dec_init.append(period)
+            self._t_dec_init.append(step)
             ordered = sorted(self._t_dec_init)
             # Index (n - 1) // 2 takes min on sample 2 (drops compile spike)
             # and median on sample 3.
@@ -405,15 +403,15 @@ class PrefillHoldPolicy:
             if len(self._t_dec_init) >= _DEC_INIT_SAMPLES:
                 self._t_dec_warm = True
                 self._t_dec_init.clear()
-        elif self._t_dec is not None and period < _STALL_FACTOR * self._t_dec:
+        elif self._t_dec is not None and step < _STALL_FACTOR * self._t_dec:
             self._t_dec_rejects = 0
             w = math.exp(-(self._clock - self._t_dec_at) / _DEC_TAU_S)
-            self._t_dec = w * self._t_dec + (1.0 - w) * period
+            self._t_dec = w * self._t_dec + (1.0 - w) * step
             self._t_dec_at = self._clock
         else:
             self._t_dec_rejects += 1
             if self._t_dec_rejects >= _MAX_STALL_REJECTS:
-                self._t_dec = period
+                self._t_dec = step
                 self._t_dec_at = self._clock
                 self._t_dec_rejects = 0
 
@@ -521,15 +519,21 @@ class PrefillHold:
         self.local = scheduler.parallel_config.data_parallel_size == 1
 
         self._last_sync: float | None = None
-        # `(output, prefill_tokens)` of scheduled steps awaiting their output,
-        # and the prefill tokens of the last finished step not yet reported.
-        self._pending: deque[tuple[SchedulerOutput, int]] = deque()
+        # `(output, prefill_tokens, scheduled_at)` of scheduled steps awaiting
+        # their output; when the last step finished; and the prefill tokens and
+        # duration of the last finished step not yet reported.
+        self._pending: deque[tuple[SchedulerOutput, int, float]] = deque()
+        self._last_finish: float | None = None
         self._done_tokens: int | None = None
+        self._done_time = 0.0
 
     def on_scheduled(
-        self, output: "SchedulerOutput", requests: Mapping[str, "Request"]
+        self,
+        output: "SchedulerOutput",
+        requests: Mapping[str, "Request"],
+        scheduled_at: float,
     ) -> None:
-        """Records a scheduled step's prefill tokens.
+        """Records a scheduled step's prefill tokens and when `schedule` began.
 
         Must run before the scheduler advances `num_computed_tokens`, so that
         `is_prefill_chunk` reflects the pre-step state.
@@ -547,15 +551,26 @@ class PrefillHold:
         for req_id in output.scheduled_cached_reqs.req_ids:
             if requests[req_id].is_prefill_chunk:
                 tokens += num_scheduled[req_id]
-        self._pending.append((output, tokens))
+        self._pending.append((output, tokens, scheduled_at))
 
     def on_step_finished(self, output: "SchedulerOutput") -> None:
-        """Marks a step recorded by `on_scheduled` as finished, to time it."""
-        for i, (pending, tokens) in enumerate(self._pending):
+        """Marks a step recorded by `on_scheduled` as finished and times it.
+
+        A step scheduled while the previous one ran starts when that one
+        finishes; any other starts when scheduled, which keeps the time the
+        engine sat idle before it out of its duration.
+        """
+        for i, (pending, tokens, scheduled_at) in enumerate(self._pending):
             if pending is output:
                 for _ in range(i + 1):
                     self._pending.popleft()
+                now = time.monotonic()
+                started = scheduled_at
+                if self._last_finish is not None:
+                    started = max(started, self._last_finish)
+                self._last_finish = now
                 self._done_tokens = tokens
+                self._done_time = now - started
                 return
 
     def local_row(self) -> _RankRow:
@@ -565,10 +580,10 @@ class PrefillHold:
         period = 0.0 if self._last_sync is None else now - self._last_sync
         self._last_sync = now
 
-        done = 0.0
-        done_tokens = 0.0
+        done = step_time = done_tokens = 0.0
         if self._done_tokens is not None:
             done = 1.0
+            step_time = self._done_time
             done_tokens = float(self._done_tokens)
             self._done_tokens = None
 
@@ -579,11 +594,15 @@ class PrefillHold:
         num_running, num_waiting = sched.get_request_counts()
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
-            return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
+            return _RankRow(
+                done, step_time, period, done_tokens, 0.0, 0.0, decodes, 0.0
+            )
 
         budget = self.policy.prefill_budget(decodes)
         if budget <= 0:
-            return _RankRow(done, period, done_tokens, 1.0, 0.0, decodes, 0.0)
+            return _RankRow(
+                done, step_time, period, done_tokens, 1.0, 0.0, decodes, 0.0
+            )
 
         # Per-request prefill token cap for the next step (0 = uncapped).
         cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
@@ -598,7 +617,14 @@ class PrefillHold:
                 x += min(step_cap, budget - x)
             queued += 1
         return _RankRow(
-            done, period, done_tokens, work, float(x), decodes, float(queued)
+            done,
+            step_time,
+            period,
+            done_tokens,
+            work,
+            float(x),
+            decodes,
+            float(queued),
         )
 
     def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int | None]:
@@ -675,8 +701,7 @@ class PrefillHold:
         self.hold = self.policy.hold
 
     def reset(self) -> None:
-        """Called when every rank goes idle, so that the idle gap is not timed
-        as a step."""
+        """Called when every rank goes idle."""
         self.policy.reset()
         self._pending.clear()
         self._done_tokens = None
