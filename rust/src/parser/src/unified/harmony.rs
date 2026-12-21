@@ -320,9 +320,9 @@ impl HarmonyUnifiedParser {
             Segment::Text { started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
                 if first && std::mem::replace(&mut self.text_emitted, true) {
-                    output.push_text("\n");
+                    output.push_text(DecodedText::unattributed("\n"));
                 }
-                output.push_text(piece.text);
+                output.push_text(piece);
             }
             Segment::Reasoning { started } => {
                 let first = !piece.text.is_empty() && !std::mem::replace(started, true);
@@ -369,12 +369,12 @@ impl HarmonyUnifiedParser {
         }
     }
 
-    fn reset_state(&mut self) -> String {
+    fn reset_state(&mut self) -> DecodedText {
         self.mode = HarmonyMode::prefilled_header();
         self.emitted_call_count = 0;
         self.text_emitted = false;
         self.reasoning_emitted = false;
-        self.buffer.take().text
+        self.buffer.take()
     }
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
@@ -435,7 +435,7 @@ impl UnifiedParser for HarmonyUnifiedParser {
             HarmonyMode::Header {
                 role_prefilled: true,
                 ..
-            } => output.push_text(self.buffer.take().text),
+            } => output.push_text(self.buffer.take()),
             HarmonyMode::Header {
                 role_prefilled: false,
                 ..
@@ -452,7 +452,7 @@ impl UnifiedParser for HarmonyUnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         self.reset_state()
     }
 }

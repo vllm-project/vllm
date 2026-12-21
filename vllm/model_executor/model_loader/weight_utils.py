@@ -307,7 +307,9 @@ def get_quant_config(
         assert isinstance(online_args, QuantizationConfigArgs)
         # Activation-only overrides apply to pre-quantized checkpoints; without
         # a weight key, standalone online quantization would silently no-op.
-        specs = [(kind, getattr(online_args, kind)) for kind in ("linear", "moe")]
+        specs = [
+            (kind, getattr(online_args, kind)) for kind in ("linear", "moe", "lm_head")
+        ]
         specs += [(f"targets[{p}]", t) for p, t in (online_args.targets or {}).items()]
         for name, spec in specs:
             if isinstance(spec, QuantSpec) and "weight" not in spec.fields_set:
