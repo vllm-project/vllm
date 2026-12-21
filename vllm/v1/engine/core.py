@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
-import math
 import os
 import queue
 import signal
@@ -33,6 +32,7 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
 )
 from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
+from vllm.distributed.aux_output_connector.object_store import flush_engine_aux_output
 from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
@@ -779,9 +779,6 @@ class EngineCore:
         batch_queue = self.batch_queue
         assert batch_queue is not None
 
-        if drained := getattr(self, "_drained_outputs", None):
-            return drained.popleft(), False
-
         # Try to schedule a new batch if the batch queue is not full, but
         # the scheduler may return an empty batch if all requests are scheduled.
         # Note that this is not blocking.
@@ -980,120 +977,9 @@ class EngineCore:
         # Reset the GPU model runner's encoder cache (physical storage)
         self.model_executor.reset_encoder_cache()
 
-    def _drain_batch_queue_for_flush(self) -> None:
-        """Drain already-queued async steps so their `process_output()` and
-        scheduler `update_from_output()` run before flushing aux objects."""
-        batch_queue = getattr(self, "batch_queue", None)
-        if not batch_queue and getattr(self, "deferred_step", None) is None:
-            return
-        output_queue = getattr(self, "output_queue", None)
-        while batch_queue or getattr(self, "deferred_step", None) is not None:
-            if batch_queue:
-                future, scheduler_output, exec_model_fut = batch_queue.pop()
-                with self.log_error_detail(scheduler_output):
-                    model_output = future.result()
-                    if model_output is None:
-                        exec_model_fut.result()
-                        raise RuntimeError("unexpected error")
-                iteration_details = self._untimed_iteration_details(scheduler_output)
-                self._process_aborts_queue()
-                engine_core_outputs = self.scheduler.update_from_output(
-                    scheduler_output, model_output
-                )
-                self._attach_iteration_details(engine_core_outputs, iteration_details)
-                self._attach_weight_version(engine_core_outputs)
-                if engine_core_outputs:
-                    if output_queue is not None:
-                        for client_index, outputs in engine_core_outputs.items():
-                            output_queue.put_nowait((client_index, outputs))
-                    else:
-                        if not hasattr(self, "_drained_outputs"):
-                            self._drained_outputs = deque()
-                        self._drained_outputs.append(engine_core_outputs)
-            deferred_step = getattr(self, "deferred_step", None)
-            if deferred_step is not None and not any(
-                so.shares_requests_with(deferred_step[0])
-                for _, so, _ in (batch_queue or ())
-            ):
-                deferred_scheduler_output, exec_future = deferred_step
-                self.deferred_step = None
-                if deferred_scheduler_output.has_structured_output_spec_decode:
-                    draft_token_ids = self.model_executor.take_draft_token_ids()
-                    if draft_token_ids is not None:
-                        self.scheduler.update_draft_token_ids_in_output(
-                            draft_token_ids, deferred_scheduler_output
-                        )
-                grammar_output = self.scheduler.get_grammar_bitmask(
-                    deferred_scheduler_output
-                )
-                future = self.model_executor.sample_tokens(
-                    grammar_output, non_block=True
-                )
-                assert batch_queue is not None
-                batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
-
-    @staticmethod
-    def _consume_flush_rpc_results(
-        aux_connector: Any, results: Sequence[Any] | None
-    ) -> bool:
-        """Forward any dropped keys from worker flush RPC replies and return
-        whether all workers completed without timing out."""
-        timed_out = False
-        for item in results or ():
-            if isinstance(item, tuple) and len(item) == 2:
-                worker_timed_out, dropped = item
-                timed_out |= bool(worker_timed_out)
-            else:
-                dropped = item
-            if dropped:
-                aux_connector.objects_dropped(dropped)
-        return not timed_out
-
     def flush_aux_output(self, timeout_s: float | None = None) -> bool:
-        """Flush pending auxiliary-output writes and wait until all queued
-        objects have finished writing to the object store.
-
-        Returns `True` when flushed cleanly, or `False` if `timeout_s` expired.
-        """
-        if timeout_s is not None and (
-            isinstance(timeout_s, bool)
-            or not isinstance(timeout_s, (int, float))
-            or not math.isfinite(timeout_s)
-            or timeout_s < 0
-            or timeout_s > 86400.0
-        ):
-            raise ValueError(
-                "timeout_s must be finite and non-negative (<= 86400s), "
-                f"got {timeout_s!r}"
-            )
-        if (
-            self.vllm_config.aux_output_config.enabled is not True
-            or self.vllm_config.aux_output_config.object_key_prefix is None
-        ):
-            return True
-        if (
-            self._checkpoint_state == CheckpointState.PREPARED
-            or getattr(self.model_executor, "_checkpoint_active", False) is True
-        ):
-            return True
-        aux_connector = self.scheduler.aux_output_connector  # type: ignore
-        if aux_connector is None:
-            return True
-        self._drain_batch_queue_for_flush()
-        metadata = aux_connector.flush_metadata()
-        if metadata is None:
-            return True
-        rpc_timeout = None if timeout_s is None else max(timeout_s + 5.0, 10.0)
-        try:
-            results: list[Any] = self.collective_rpc(
-                "flush_aux_output",
-                timeout=rpc_timeout,
-                args=(metadata,),
-                kwargs={"wait": True, "timeout_s": timeout_s},
-            )
-        except TimeoutError:
-            return False
-        return self._consume_flush_rpc_results(aux_connector, results)
+        """Flush pending auxiliary-output writes and wait for completion."""
+        return flush_engine_aux_output(self, wait=True, timeout_s=timeout_s)
 
     def _set_kv_connector_handshake_metadata(self) -> None:
         # If a KV connector is initialized for scheduler, we want to collect
@@ -1142,8 +1028,6 @@ class EngineCore:
         # engine FAILED instead of serving, as nothing waits on this pause.
         preparing = self._checkpoint_state == CheckpointState.PREPARING
         try:
-            if self.vllm_config.aux_output_config.enabled is True:
-                self._drain_batch_queue_for_flush()
             # A completed pause promises an idle device: nothing else waits on
             # the last dummy batch an idle DP rank launches.
             self.model_executor.collective_rpc("synchronize_device")
@@ -1152,19 +1036,7 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
-            if (
-                self.vllm_config.aux_output_config.enabled is True
-                and self._checkpoint_state != CheckpointState.PREPARED
-                and getattr(self.model_executor, "_checkpoint_active", False)
-                is not True
-            ):
-                aux_connector = self.scheduler.aux_output_connector  # type: ignore
-                if (
-                    aux_connector is not None
-                    and (metadata := aux_connector.flush_metadata()) is not None
-                ):
-                    results = self.collective_rpc("flush_aux_output", args=(metadata,))
-                    self._consume_flush_rpc_results(aux_connector, results)
+            flush_engine_aux_output(self, wait=False)
             if preparing:
                 checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED

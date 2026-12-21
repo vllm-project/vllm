@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
-import math
 import queue
 import sys
 import uuid
@@ -26,6 +25,7 @@ import zmq.asyncio
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.kv_events import KVEventsConfig
+from vllm.distributed.aux_output_connector.object_store import validate_flush_timeout
 from vllm.distributed.elastic_ep.external_elastic_ep import (
     ExternalElasticEPScaleCoordinator,
 )
@@ -84,22 +84,6 @@ AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 EngineIdentity = bytes
-
-_MAX_AUX_FLUSH_TIMEOUT_S = 86400.0
-
-
-def _validate_aux_flush_timeout(timeout_s: float | None) -> None:
-    if timeout_s is not None and (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(timeout_s)
-        or timeout_s < 0
-        or timeout_s > _MAX_AUX_FLUSH_TIMEOUT_S
-    ):
-        raise ValueError(
-            "timeout_s must be finite and non-negative "
-            f"(<= {_MAX_AUX_FLUSH_TIMEOUT_S:g}s), got {timeout_s!r}"
-        )
 
 
 def _raise_if_aux_flush_timed_out(ok: bool, timeout_s: float | None) -> None:
@@ -524,7 +508,7 @@ class InprocClient(EngineCoreClient):
         self.engine_core.reset_encoder_cache()
 
     def flush_aux_output(self, timeout_s: float | None = None) -> None:
-        _validate_aux_flush_timeout(timeout_s)
+        validate_flush_timeout(timeout_s)
         _raise_if_aux_flush_timed_out(
             self.engine_core.flush_aux_output(timeout_s), timeout_s
         )
@@ -1205,7 +1189,7 @@ class SyncMPClient(MPClient):
         self.call_utility("reset_encoder_cache")
 
     def flush_aux_output(self, timeout_s: float | None = None) -> None:
-        _validate_aux_flush_timeout(timeout_s)
+        validate_flush_timeout(timeout_s)
         _raise_if_aux_flush_timed_out(
             self.call_utility("flush_aux_output", timeout_s), timeout_s
         )
@@ -1508,7 +1492,7 @@ class AsyncMPClient(MPClient):
         await self.call_utility_async("reset_encoder_cache")
 
     async def flush_aux_output_async(self, timeout_s: float | None = None) -> None:
-        _validate_aux_flush_timeout(timeout_s)
+        validate_flush_timeout(timeout_s)
         _raise_if_aux_flush_timed_out(
             all(await self.call_utility_all_async("flush_aux_output", timeout_s)),
             timeout_s,

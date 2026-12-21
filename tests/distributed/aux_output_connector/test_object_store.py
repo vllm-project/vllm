@@ -1881,13 +1881,13 @@ def test_flush_aux_output_worker_engine_core_client_and_http_route():
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    from vllm.distributed.aux_output_connector.object_store import (
+        flush_engine_aux_output,
+        validate_flush_timeout,
+    )
     from vllm.entrypoints.serve.dev.cache.api_router import attach_router
     from vllm.v1.engine.core import CheckpointState, EngineCore
-    from vllm.v1.engine.core_client import (
-        AsyncMPClient,
-        InprocClient,
-        _validate_aux_flush_timeout,
-    )
+    from vllm.v1.engine.core_client import AsyncMPClient, InprocClient
     from vllm.v1.worker.worker_base import WorkerBase
 
     # 1. WorkerBase.flush_aux_output catches TimeoutError and returns dropped keys.
@@ -1951,23 +1951,27 @@ def test_flush_aux_output_worker_engine_core_client_and_http_route():
         _checkpoint_state=CheckpointState.RUNNING,
         model_executor=SimpleNamespace(_checkpoint_active=False),
         scheduler=SimpleNamespace(aux_output_connector=_FakeAuxConn()),
-        _drain_batch_queue_for_flush=lambda: rpc_calls.append(("drain",)),
-        _consume_flush_rpc_results=EngineCore._consume_flush_rpc_results,
         collective_rpc=lambda method, timeout=None, args=(), kwargs=None: (
             rpc_calls.append((method, timeout, args, kwargs)) or [(False, ["k1"])]
         ),
     )
     assert EngineCore.flush_aux_output(fake_core, timeout_s=2.0) is True
     assert dropped_seen == [["k1"]]
-    assert rpc_calls[0] == ("drain",)
-    assert rpc_calls[1] == (
-        "flush_aux_output",
-        10.0,
-        ("flush_meta",),
-        {"wait": True, "timeout_s": 2.0},
-    )
+    assert rpc_calls == [
+        (
+            "flush_aux_output",
+            10.0,
+            ("flush_meta",),
+            {"wait": True, "timeout_s": 2.0},
+        )
+    ]
 
-    # Inline-only config (object_key_prefix=None) short-circuits without draining.
+    # Non-waiting pause flush still forwards metadata + dropped keys.
+    rpc_calls.clear()
+    assert flush_engine_aux_output(fake_core, wait=False) is True
+    assert rpc_calls == [("flush_aux_output", None, ("flush_meta",), None)]
+
+    # Inline-only config (object_key_prefix=None) short-circuits without RPC on wait.
     rpc_calls.clear()
     fake_core.vllm_config.aux_output_config.object_key_prefix = None
     assert EngineCore.flush_aux_output(fake_core, timeout_s=2.0) is True
@@ -1978,37 +1982,10 @@ def test_flush_aux_output_worker_engine_core_client_and_http_route():
     assert EngineCore.flush_aux_output(fake_core, timeout_s=0.5) is False
     assert dropped_seen[-1] == ["k2"]
 
-    # 2b. `_drain_batch_queue_for_flush` drains batch_queue without duplicate post_step
-    # and works when `deferred_step` attribute is absent.
-    import contextlib
-    from collections import deque
-    from concurrent.futures import Future
-
-    fut: Future = Future()
-    fut.set_result("model_out")
-    sched_out = SimpleNamespace(total_num_scheduled_tokens=4)
-    post_step_calls: list[bool] = []
-    drain_core = SimpleNamespace(
-        batch_queue=deque([(fut, sched_out, fut)]),
-        log_error_detail=lambda _so: contextlib.nullcontext(),
-        _untimed_iteration_details=lambda _so: None,
-        _process_aborts_queue=lambda: None,
-        scheduler=SimpleNamespace(
-            update_from_output=lambda _so, _mo: {0: "out0"},
-        ),
-        post_step=lambda executed: post_step_calls.append(executed),
-        _attach_iteration_details=lambda _o, _d: None,
-        _attach_weight_version=lambda _o: None,
-    )
-    EngineCore._drain_batch_queue_for_flush(drain_core)
-    assert not drain_core.batch_queue
-    assert post_step_calls == []
-    assert list(drain_core._drained_outputs) == [{0: "out0"}]
-
     # 3. Client timeout validation & TimeoutError propagation.
     for bad_t in (-0.1, float("inf"), float("nan"), 1e20, True):
         with pytest.raises(ValueError, match="timeout_s"):
-            _validate_aux_flush_timeout(bad_t)  # type: ignore[arg-type]
+            validate_flush_timeout(bad_t)  # type: ignore[arg-type]
 
     inproc = SimpleNamespace(
         engine_core=SimpleNamespace(flush_aux_output=lambda t: False)
