@@ -76,7 +76,7 @@ def test_hidden_tensor_roundtrips_through_engine_ipc():
 
 
 def test_prompt_rows_cross_chunks_keep_first_versions_and_reject_missing_rows():
-    processor = OutputProcessor(None, log_stats=True)
+    processor = OutputProcessor(None, collect_stats=True)
     params = SamplingParams(
         detokenize=False,
         max_tokens=1,
@@ -159,7 +159,7 @@ def test_prompt_rows_cross_chunks_keep_first_versions_and_reject_missing_rows():
 
 
 def test_frontend_delivers_window_only_at_completion_and_rejects_missing_rows():
-    processor = OutputProcessor(None, log_stats=False)
+    processor = OutputProcessor(None, collect_stats=False)
     request = EngineCoreRequest(
         request_id="r",
         external_req_id="r",
@@ -258,7 +258,7 @@ def test_engine_output_preserves_existing_wire_positions():
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_missing_hidden_rows_do_not_discard_other_requests(asynchronous):
-    processor = OutputProcessor(None, log_stats=False)
+    processor = OutputProcessor(None, collect_stats=False)
     queues = {}
     for name in ("broken", "healthy"):
         params = SamplingParams(
@@ -308,7 +308,7 @@ def test_missing_hidden_rows_do_not_discard_other_requests(asynchronous):
 
 
 def test_abort_discards_partial_prompt_rows_before_request_id_reuse():
-    processor = OutputProcessor(None, log_stats=False)
+    processor = OutputProcessor(None, collect_stats=False)
     request = EngineCoreRequest(
         request_id="p",
         external_req_id="p",
@@ -356,7 +356,7 @@ def test_abort_discards_partial_prompt_rows_before_request_id_reuse():
 )
 @pytest.mark.parametrize("broken_index", [0, 1])
 def test_parallel_sampling_keeps_missing_hidden_error(output_kind, broken_index):
-    processor = OutputProcessor(None, log_stats=False)
+    processor = OutputProcessor(None, collect_stats=False)
     request = EngineCoreRequest(
         request_id="parent",
         external_req_id="parent",

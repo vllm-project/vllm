@@ -104,6 +104,10 @@ def validate_capture_request(
         raise VLLMValidationError("Unsupported or repeated auxiliary output")
     if not config.aux_output_config.enable_return_hidden_states:
         raise VLLMValidationError("Hidden states require --enable-return-hidden-states")
+    if config.aux_output_config.object_key_prefix is not None:
+        raise VLLMValidationError(
+            "Request-local hidden states require inline auxiliary output delivery"
+        )
     start, end = params.hidden_states_start, params.hidden_states_end
     limit = config.model_config.max_model_len
     if (

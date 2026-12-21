@@ -16,6 +16,11 @@ scheduling is not supported yet; this restriction applies to the whole engine.
 The output APIs are implemented by the Python frontend; the Rust frontend does
 not expose these request or response fields.
 
+Set `AuxOutputConfig.object_key_prefix` only for shared-object delivery. When
+that prefix is set, `enable_return_hidden_states` exports all final hidden
+states through the object-store field registry; request-local `aux_outputs`
+windows are rejected. The inline API described here leaves the prefix unset.
+
 ### Scheduling cost
 
 Enabling hidden-state capture requires synchronous scheduling for the whole

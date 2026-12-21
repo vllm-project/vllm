@@ -1,7 +1,36 @@
 group: Model Executor Intel
 depends_on:
   - image-build-xpu
-steps: []
+steps:
+- label: ":intel: (BMG) Weight Reload Refit"
+  key: weight-reload-refit-intel
+  timeout_in_minutes: 45
+  optional: true
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/distributed/weight_transfer/
+  - vllm/model_executor/
+  - tests/model_executor/model_loader/test_direct_reload.py
+  - tests/model_executor/model_loader/test_load_plan.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
+      export PYTHONFAULTHANDLER=1 &&
+      pytest -v -s
+      tests/model_executor/model_loader/test_direct_reload.py
+      tests/model_executor/model_loader/test_load_plan.py'
+
 # Disabled until the apt packages installation is locked.
 # - label: ":intel: (BMG) Model Executor"
 #   key: model-executor-intel

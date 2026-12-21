@@ -81,6 +81,9 @@ class CompletionOutput:
             single-sequence (`n == 1`) requests.
         weight_versions: Contiguous weight version spans over output-token indexes.
             Set on the final output only.
+        aux_objects: With `AuxOutputConfig.object_key_prefix` set,
+            `(key, start, end)`: positions `[start, end)` are the first rows of
+            object `key`. Final output only.
 
     """
 
@@ -101,6 +104,7 @@ class CompletionOutput:
     prompt_hidden_states: torch.Tensor | None = None
     prompt_hidden_states_start: int | None = None
     prompt_hidden_states_weight_versions: list[WeightVersionSpan] | None = None
+    aux_objects: list[tuple[str, int, int]] | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -223,6 +227,7 @@ class RequestOutput:
             self.error = next_output.error
         self.kv_transfer_params = next_output.kv_transfer_params
         self.ec_transfer_params = next_output.ec_transfer_params
+        self.metrics = next_output.metrics
 
         for next_completion in next_output.outputs:
             for i, completion in enumerate(self.outputs):
@@ -270,6 +275,7 @@ class RequestOutput:
                             completion.hidden_states_start = (
                                 next_completion.hidden_states_start
                             )
+                        completion.aux_objects = next_completion.aux_objects
                         completion.finish_reason = next_completion.finish_reason
                         completion.stop_reason = next_completion.stop_reason
                     else:

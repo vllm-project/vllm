@@ -42,6 +42,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
     weight_amax,
 )
+from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+from vllm.model_executor.offloader import UVAOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
@@ -64,11 +66,17 @@ def _quantize_nvfp4(
         amax.float().reshape(()) / (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX)
     ).clamp(min=1e-12)
     inv_global_scale = (1.0 / global_scale).reshape(())
+    packed, scales = _pack_nvfp4(weight, inv_global_scale, chunk_rows)
+    return packed, scales, global_scale
+
+
+def _pack_nvfp4(
+    weight: torch.Tensor, inv_global_scale: torch.Tensor, chunk_rows: int = 8192
+) -> tuple[torch.Tensor, torch.Tensor]:
     if weight.dtype in (torch.float16, torch.bfloat16) and cutlass_fp4_supported():
-        packed, scales = scaled_fp4_quant(
+        return scaled_fp4_quant(
             weight.contiguous(), inv_global_scale, is_sf_swizzled_layout=False
         )
-        return packed, scales, global_scale
     # E2M1 magnitudes 0, 0.5, ..., 6 doubled to integers, mapped to their codes.
     code_of = torch.zeros(13, dtype=torch.uint8, device=weight.device)
     code_of[torch.tensor([0, 1, 2, 3, 4, 6, 8, 12])] = torch.arange(
@@ -87,7 +95,7 @@ def _quantize_nvfp4(
         codes = code_of[(values.abs() * 2).long()] | ((values < 0).to(torch.uint8) << 3)
         packed[rows] = codes[:, 0::2] | (codes[:, 1::2] << 4)
         scales[rows] = block_scales.to(torch.float8_e4m3fn)
-    return packed, scales, global_scale
+    return packed, scales
 
 
 class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
@@ -100,6 +108,7 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
     """
 
     activation_quant_key: QuantKey | None = None
+    supports_lm_head = True
 
     def create_weights(
         self,
@@ -168,34 +177,44 @@ def _quantize_moe_weight_to_nvfp4(
     matching the ModelOpt NVFP4 checkpoint layout. Returns packed FP4 weights
     `(E, N, K // 2)`, block scales `(E, N, K // 16)`, and the per-expert
     global scale `(E,)` stored as `amax / (fp4_max * fp8_max)`.
+
+    `weight` may be staged on the CPU: experts then move to the accelerator
+    one at a time, where all outputs are returned.
     """
     assert weight.dim() == 3, f"expected 3D expert weights, got {weight.shape}"
-    k = weight.shape[-1]
+    num_experts, n, k = weight.shape
     assert k % 16 == 0, f"last dim must be a multiple of 16, got {k}"
+    device = (
+        torch.accelerator.current_accelerator()
+        if weight.device.type == "cpu"
+        else weight.device
+    )
 
-    amax = weight_amax(weight.flatten(1), dim=-1).to(torch.float32)
-    amax = amax_for_moe_weight_quant(amax, moe_tp_size).clamp_min(1e-8)
-    global_scale = (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX) / amax
-    weight_scale_2 = (1.0 / global_scale).to(torch.float32)
+    global_scale = None
+    if moe_tp_size > 1:
+        # The TP all-reduce needs every expert's amax before any is quantized.
+        amax = weight_amax(weight.flatten(1), dim=-1).to(device, torch.float32)
+        amax = amax_for_moe_weight_quant(amax, moe_tp_size).clamp_min(1e-8)
+        global_scale = (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX) / amax
 
     # Keep the original BF16/FP16 values as the quantizer input. Folding each
     # expert's FP32 global scale into the weight would add a BF16/FP16 rounding
     # before the group-16 scale and E2M1 values are selected.
-    weight = weight.contiguous()
-    quantized_experts = [
-        scaled_fp4_quant(
-            expert_weight,
-            expert_scale,
-            is_sf_swizzled_layout=False,
-        )
-        for expert_weight, expert_scale in zip(
-            weight,
-            global_scale,
-            strict=True,
-        )
-    ]
-    qweight = torch.stack([quantized for quantized, _ in quantized_experts])
-    block_scale = torch.stack([block_scale for _, block_scale in quantized_experts])
+    qweight = torch.empty((num_experts, n, k // 2), dtype=torch.uint8, device=device)
+    block_scale = torch.empty(
+        (num_experts, n, k // 16), dtype=torch.float8_e4m3fn, device=device
+    )
+    weight_scale_2 = torch.empty(num_experts, dtype=torch.float32, device=device)
+    for expert in range(num_experts):
+        expert_weight = weight[expert].to(device).contiguous()
+        if global_scale is None:
+            # On the device, from the copy the quantizer reads anyway.
+            amax = weight_amax(expert_weight).to(torch.float32).clamp_min(1e-8)
+            expert_scale = (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX) / amax
+        else:
+            expert_scale = global_scale[expert]
+        weight_scale_2[expert] = 1.0 / expert_scale
+        qweight[expert], block_scale[expert] = _pack_nvfp4(expert_weight, expert_scale)
     return (
         qweight,
         block_scale,
@@ -206,9 +225,9 @@ def _quantize_moe_weight_to_nvfp4(
 class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     """Online NVFP4 MoE quantization with per-token activation scales.
 
-    Quantizes fp16/bf16 expert weights to NVFP4 at load time; the FlashInfer
-    TRTLLM kernel computes per-token activation scales at runtime. Blackwell
-    (SM100) only.
+    Quantizes fp16/bf16 expert weights to NVFP4 at load time. The selected
+    backend computes per-token activation scales at runtime, natively on
+    Blackwell or with Triton emulation on ROCm.
     """
 
     activation_quant_key = kNvfp4DynamicToken
@@ -218,9 +237,13 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         *,
         moe: FusedMoEConfig,
     ):
-        if not current_platform.is_device_capability_family(100):
+        if not (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_rocm()
+        ):
             raise ValueError(
-                "nvfp4_per_token online quantization requires a Blackwell (SM100) GPU."
+                "nvfp4_per_token online quantization requires a Blackwell (SM100) "
+                "or ROCm GPU."
             )
         super().__init__(moe)
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
@@ -232,6 +255,36 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     @property
     def per_token_activation(self) -> bool:
         return self.activation_quant_key == kNvfp4DynamicToken
+
+    def create_weights(
+        self,
+        layer: Module,
+        num_experts: int,
+        hidden_size: int,
+        intermediate_size_per_partition: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        super().create_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+        # UVA offloading of the experts means device memory is short: stage the
+        # full-precision experts on the CPU and quantize one at a time on the
+        # device.
+        # TODO: move this decision to OnlineMoEMethodBase.create_weights, for
+        # the other online MoE methods, once their quantizers take CPU input.
+        offloader = get_offloader()
+        if (
+            self.requantization_source is None
+            and isinstance(offloader, UVAOffloader)
+            and offloader.targets(f"{layer.layer_name}.w13_weight")
+        ):
+            get_layerwise_info(layer).stage_on_cpu = True
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
