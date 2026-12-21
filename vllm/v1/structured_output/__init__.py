@@ -95,13 +95,16 @@ class StructuredOutputManager:
             self.executor_for_fillmask = ThreadPoolExecutor(max_workers=max_workers)
 
         if not self.vllm_config.model_config.skip_tokenizer_init:
-            # The default max_workers if not specified is the number of
-            # CPUs * 5, which is way too high since these tasks are CPU-bound,
-            # not I/O bound. We also know we would never dominate CPU usage
-            # with just grammar compilation, so we set it to half the number
-            # of CPUs.
-            max_workers = max(1, (multiprocessing.cpu_count() + 1) // 2)
+            # Compilation is CPU-bound: cached constraints favor 1-2 workers,
+            # unique ones ~16-32. Cap the general pool to avoid GIL contention.
+            max_workers = max(1, min(16, multiprocessing.cpu_count()))
             self.executor = ThreadPoolExecutor(max_workers=max_workers)
+            # Each regex compile also spawns a timeout thread; serialize
+            # regex work so a burst cannot create two threads per request.
+            self.regex_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="regex-grammar",
+            )
             self.tokenizer = cached_tokenizer_from_config(
                 model_config=self.vllm_config.model_config
             )
@@ -146,7 +149,16 @@ class StructuredOutputManager:
         grammar: Future[StructuredOutputGrammar] | StructuredOutputGrammar
         try:
             if self._use_async_grammar_compilation:
-                grammar = self.executor.submit(self._create_grammar, request)
+                sampling_params = request.sampling_params
+                assert sampling_params is not None
+                structured_outputs = sampling_params.structured_outputs
+                assert structured_outputs is not None
+                executor = (
+                    self.regex_executor
+                    if structured_outputs.regex is not None
+                    else self.executor
+                )
+                grammar = executor.submit(self._create_grammar, request)
             else:
                 grammar = self._create_grammar(request)
         except Exception as e:
@@ -503,6 +515,7 @@ class StructuredOutputManager:
         # Finish tasks that can still use the backend before releasing it.
         if not self.vllm_config.model_config.skip_tokenizer_init:
             self.executor.shutdown(wait=True, cancel_futures=True)
+            self.regex_executor.shutdown(wait=True, cancel_futures=True)
         if (
             self.fill_bitmask_parallel_threshold
             < self.vllm_config.scheduler_config.max_num_seqs
