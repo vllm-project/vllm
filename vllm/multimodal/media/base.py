@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar, cast
 
 import numpy as np
+from PIL import Image
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -86,6 +87,31 @@ class MediaDecodedBudget:
             self.used = used
 
 
+def image_channels_first(
+    shape: tuple[int, ...], strides: tuple[int, ...], unit: int
+) -> bool:
+    # A permuted interleaved image has adjacent channels on axis zero.
+    return shape[-1] not in (1, 2, 3, 4) or (
+        shape[0] in (1, 2, 3, 4) and strides[0] == unit and strides[2] != unit
+    )
+
+
+def get_image_palette(image: Image.Image) -> tuple[str, bytes] | None:
+    mode = image.palette.mode if image.palette is not None else None
+    if image.mode == "P" and (mode == "RGBA" or "transparency" in image.info):
+        # Pillow can retain alpha even beyond the declared palette length.
+        swatch = image.crop((0, 0, 256, 1))
+        swatch.putdata(range(256))
+        swatch.info.pop("transparency", None)
+        rgba = swatch.convert("RGBA").tobytes()
+        if min(rgba[3::4]) < 255:
+            return "RGBA", rgba
+    if mode is None:
+        return None
+    palette = image.getpalette("RGB" if mode == "RGB" else None)
+    return (mode, bytes(palette)) if palette else None
+
+
 @dataclass
 class MediaWithBytes(Generic[_T]):
     """Wrapper that couples a media object with its original encoded bytes.
@@ -105,6 +131,8 @@ class MediaWithBytes(Generic[_T]):
     io_config: dict[str, Any] | None = None
     """Decode settings that altered the media relative to `original_bytes`
     (e.g. `image_mode` conversion), so they participate in cache hashing."""
+    channels_first: bool | None = field(default=None, kw_only=True)
+    """Image layout, if known. This does not change the decoded pixel values."""
 
     def __array__(self, *args, **kwargs) -> np.ndarray:
         """Allow np.array(obj) to return np.array(obj.media)."""
@@ -118,11 +146,36 @@ class MediaWithBytes(Generic[_T]):
         """Allow obj[i] to index obj.media (e.g. video tuples)."""
         return cast(Any, self.media)[index]
 
+    def __copy__(self):
+        # A shallow copy shares the image and must not restore its palette.
+        result = type(self).__new__(type(self))
+        result.__dict__.update(self.__dict__)
+        return result
+
     def __getstate__(self):
-        return self.__dict__.copy()
+        state = self.__dict__.copy()
+        image = self.media
+        if isinstance(image, Image.Image) and image.mode == "P":
+            # Pillow serializes only the RGB entries of a palette.
+            palette = get_image_palette(image)
+            if palette and palette[0] != "RGB":
+                state["_native_palette"] = palette
+        elif (
+            isinstance(image, np.ndarray)
+            and image.ndim == 3
+            and self.channels_first is None
+        ):
+            # NumPy may serialize a transposed view as a contiguous array.
+            state["channels_first"] = image_channels_first(
+                image.shape, image.strides, image.itemsize
+            )
+        return state
 
     def __setstate__(self, state: dict[str, Any]):
+        palette = state.pop("_native_palette", None)
         self.__dict__.update(state)
+        if palette is not None and isinstance(self.media, Image.Image):
+            self.media.putpalette(palette[1], rawmode=palette[0])
 
     def __getattr__(self, name: str):
         """Delegate attribute access to the underlying media object."""

@@ -206,9 +206,18 @@ Multi-image input can be extended to perform video captioning. We show this with
 
 When loading images with transparency (including RGBA images and PNGs with a tRNS chunk), vLLM converts them to RGB format. By default, transparent pixels are replaced with white background. You can customize this background color using the `rgba_background_color` parameter in `media_io_kwargs`.
 
-Inkling 2 uses the image returned by the shared media loader with or without
-multimodal processor caching. The loader's image mode, background color, and
-EXIF orientation handling apply in both cases.
+With the default Pillow backend, Inkling 2 uses the image returned by the shared
+media loader even when multimodal processor caching is disabled. This preserves
+the loader's image mode, background color, and EXIF orientation handling.
+
+When supplying a custom `MediaWithBytes` image to Inkling 2, use `uint8` for
+raw pixel values. Floating-point pixels in the range [0, 1] are normalized.
+For ambiguous shapes such as `(3, 41, 3)`, set `channels_first=True` for CHW
+or `channels_first=False` for HWC. The TorchCodec loader sets this automatically.
+For older serialized `uint8` tensors shaped `(3, H, W)` with no layout field,
+Inkling 2 assumes TorchCodec's CHW layout when the loader recorded an RGB
+conversion or the width is three. If both layouts are possible and no
+metadata or stride distinguishes them, set the layout explicitly.
 
 ??? code
 

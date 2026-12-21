@@ -106,8 +106,9 @@ def rgba_to_rgb(
 
 
 def _has_transparency(image: Image.Image) -> bool:
-    """Detect whether an image carries transparency data (RGBA, LA, PA,
-    or tRNS chunk in P/L/RGB PNGs)."""
+    """Detect alpha channels, palette alpha and transparency color keys."""
+    if image.mode == "P" and image.palette is not None:
+        return image.has_transparency_data
     if image.mode in ("RGBA", "LA", "PA"):
         return True
     return "transparency" in getattr(image, "info", {})

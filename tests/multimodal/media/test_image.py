@@ -540,6 +540,48 @@ def _encode(image: Image.Image, fmt: str, **save_kwargs) -> bytes:
     return buffer.getvalue()
 
 
+def test_native_palette_alpha_uses_configured_background():
+    image = Image.new("RGBA", (8, 8), (100, 100, 100, 0))
+    palette = ImageMediaIO(image_mode="P")
+    loaded = palette.load_bytes(_encode(image, "PNG"))
+    assert isinstance(loaded.media, Image.Image)
+    encoded = palette.encode_base64(loaded.media, image_format="TGA")
+    loader = ImageMediaIO(rgba_background_color=(10, 20, 30))
+    rgb = loader.load_base64("image/x-tga", encoded)
+    assert rgb.media.getpixel((0, 0)) == (10, 20, 30)
+
+
+def test_palette_conversion_preserves_rgb_transparency():
+    key = (10, 20, 30)
+    image = Image.new("RGB", (8, 8), key)
+    image.putpixel((0, 0), (10, 20, 31))
+    encoded = _encode(image, "PNG", transparency=key)
+    loaded = ImageMediaIO(image_mode="P").load_bytes(encoded)
+    rgba = np.asarray(loaded.media.convert("RGBA"))
+    np.testing.assert_array_equal(rgba[..., 3] == 0, (np.asarray(image) == key).all(-1))
+
+
+@pytest.mark.parametrize("key", [0, 255, 300, 65535])
+def test_palette_conversion_preserves_16bit_transparency(key):
+    values = np.array([[0, 1, 2, 3, 44, 255, 300, 65535]], dtype=np.uint16)
+    encoded = _encode(Image.fromarray(values), "PNG", transparency=key)
+    loaded = ImageMediaIO(image_mode="P").load_bytes(encoded)
+    rgba = np.asarray(loaded.media.convert("RGBA"))
+    np.testing.assert_array_equal(rgba[..., 0], values.clip(max=255))
+    np.testing.assert_array_equal(rgba[..., 3] == 0, values == key)
+
+
+@pytest.mark.parametrize("mode", ["1", "I"])
+@pytest.mark.parametrize("alpha", [0, bytes(8)])
+def test_grayscale_ignores_retained_palette_alpha(mode, alpha):
+    image = Image.new("P", (8, 8), 1)
+    image.putpalette(bytes([255] * 3 + [0] * 21))
+    encoded = _encode(image, "PNG", transparency=alpha)
+    loaded = ImageMediaIO(image_mode=mode).load_bytes(encoded)
+    assert "transparency" not in loaded.media.info
+    assert loaded.media.convert("RGBA").getpixel((0, 0)) == (0, 0, 0, 255)
+
+
 @pytest.mark.parametrize(
     ("mode", "save_kwargs"),
     [("RGB", {}), ("RGB", {"lossless": True}), ("RGBA", {})],
@@ -612,10 +654,13 @@ def test_tiff_rejects_duplicate_directory_entries():
         ImageMediaIO().load_bytes(bytes(data))
 
 
-def _rgb_png_16_bit() -> bytes:
+def _rgb_png_16_bit(key: tuple[int, int, int] | None = None) -> bytes:
     """Pillow can't write 16-bit RGB PNGs, so build one by hand."""
     rng = np.random.default_rng(0)
     pixels = rng.integers(0, 2**16, (8, 8, 3), dtype=np.uint16).astype(">u2")
+    if key is not None:
+        pixels[0, 0] = key
+        pixels[0, 1] = (key[0] ^ 1, key[1], key[2])
     rows = b"".join(b"\x00" + row.tobytes() for row in pixels)
 
     def chunk(kind: bytes, payload: bytes) -> bytes:
@@ -626,9 +671,19 @@ def _rgb_png_16_bit() -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", header)
+        + (chunk(b"tRNS", struct.pack(">3H", *key)) if key is not None else b"")
         + chunk(b"IDAT", zlib.compress(rows))
         + chunk(b"IEND", b"")
     )
+
+
+@pytest.mark.parametrize("key", [(65535, 0, 0), (1, 2, 3)])
+def test_16bit_rgb_keeps_pillow_palette_mapping(key):
+    encoded = _rgb_png_16_bit(key)
+    with Image.open(BytesIO(encoded)) as source:
+        expected = source.convert("P").convert("RGBA")
+    loaded = ImageMediaIO(image_mode="P").load_bytes(encoded)
+    assert loaded.media.convert("RGBA").tobytes() == expected.tobytes()
 
 
 def _noisy_rgb_image(width: int = 48, height: int = 32) -> Image.Image:
@@ -671,6 +726,7 @@ def test_torchcodec_backend_matches_pil(fmt, mode, orientation):
 
     assert isinstance(pil.media, Image.Image)
     assert isinstance(tc.media, torch.Tensor)
+    assert tc.channels_first and not pil.channels_first
     assert tc.media.dtype == torch.uint8 and tc.media.shape[0] == 3
     np.testing.assert_array_equal(_to_hwc(tc.media), _to_hwc(pil.media))
     assert tc.io_config == pil.io_config
