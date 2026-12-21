@@ -237,7 +237,7 @@ Choosing a policy:
 Things to expect:
 
 * Capture is synchronous at a step boundary. Each new graph costs one device sync plus tens of milliseconds, on the step that triggers it.
-* Graphs are only ever narrower than the startup graph they replace. Batches wider than the startup sizing still run eager.
+* Graphs are only ever narrower than the startup graph they replace. Batches wider than the startup sizing still run eager. Without a startup FULL decode graph of at least two requests (e.g. with `cudagraph_mode=PIECEWISE`), runtime capture turns itself off with a warning.
 * CUDA only. Not supported with data parallelism, elastic EP, EPLB, HiSparse, varlen decode (adaptive verification) or sleep mode. Enabling it there is an error.
 * Captures and evictions are logged at INFO (`Captured runtime CUDA graph ...`).
 

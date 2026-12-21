@@ -522,15 +522,31 @@ class CudaGraphManager:
             self._decode_groups[key].remove(desc)
         self._rebuild_decode_table(key)
 
-    def _fit_max_graphs_to_memory(self, total_memory: int) -> None:
-        """Shrink a derived `max_graphs` so its reserve fits the memory budget."""
+    def _size_runtime_graphs(self, cost: int, total_memory: int) -> None:
+        """Reserve `cost` per runtime graph, shrinking a derived `max_graphs` to
+        fit the memory budget. Without a probed cost nothing can be reserved, so
+        runtime capture is turned off."""
         assert self.runtime_policy is not None
-        if self._budget_max_graphs and self._runtime_graph_cost:
+        if cost <= 0:
+            logger.warning_once(
+                "No FULL decode CUDA graph of two or more requests to size "
+                "runtime CUDA graphs by; runtime capture is off."
+            )
+            self.runtime_policy = None
+            return
+        self._runtime_graph_cost = cost
+        if self._budget_max_graphs:
             fit = int(_RUNTIME_GRAPH_MEMORY_FRACTION * total_memory)
-            fit = fit // self._runtime_graph_cost - self.runtime_policy.may_evict
+            fit = fit // cost - self.runtime_policy.may_evict
             self.runtime_policy.max_graphs = max(
                 1, min(self.runtime_policy.max_graphs, fit)
             )
+        logger.info(
+            "Reserving %.2f GiB for %d runtime CUDA graphs (%.0f MiB each)",
+            self.runtime_graph_reserve() / 2**30,
+            self.runtime_policy.max_graphs,
+            cost / 2**20,
+        )
 
     def runtime_graph_reserve(self) -> int:
         """`max_graphs` (plus one an evicting policy captures before evicting)
@@ -539,11 +555,16 @@ class CudaGraphManager:
             return 0
         return (policy.max_graphs + policy.may_evict) * self._runtime_graph_cost
 
-    def _probe_runtime_graph(self, create_forward_fn: CreateForwardFn) -> int:
-        """Capture one runtime-sized decode graph into a private pool, free it,
-        and return what it allocated."""
-        decode = [
-            d
+    def _runtime_probe_desc(self) -> BatchExecutionDescriptor | None:
+        """The widest decode graph runtime capture can add: one request narrower
+        than a startup decode graph, taking the one with the most tokens. None
+        if no runtime graph can be captured."""
+        probes = [
+            replace(
+                d,
+                num_reqs=d.num_reqs - 1,
+                num_tokens=(d.num_reqs - 1) * d.uniform_token_count,
+            )
             for d in self._capture_descs.get(CUDAGraphMode.FULL, [])
             if d.uniform_token_count is not None
             and d.num_ubatches == 1
@@ -551,16 +572,17 @@ class CudaGraphManager:
             and d.num_reqs is not None
             and d.num_reqs > 1
         ]
-        if not decode:
+        # By the probe's own tokens: with dynamic speculative decoding, neither
+        # the startup graph with the most requests nor the one with the most
+        # tokens always leaves the widest probe.
+        return max(probes, key=lambda d: d.num_tokens, default=None)
+
+    def _probe_runtime_graph(self, create_forward_fn: CreateForwardFn) -> int:
+        """Capture the probe decode graph into a private pool, free it, and
+        return what it allocated (0 if there is none to probe)."""
+        probe = self._runtime_probe_desc()
+        if probe is None:
             return 0
-        widest = max(decode, key=lambda d: d.num_reqs or 0)
-        assert widest.num_reqs is not None and widest.uniform_token_count is not None
-        num_reqs = widest.num_reqs - 1
-        probe = replace(
-            widest,
-            num_reqs=num_reqs,
-            num_tokens=num_reqs * widest.uniform_token_count,
-        )
         forward_fn = create_forward_fn(probe)
         self._warmup_for_capture(forward_fn)
         forward_fn = create_forward_fn(probe)
@@ -582,7 +604,7 @@ class CudaGraphManager:
         cost = torch.accelerator.memory_reserved() - before
         graph.reset()
         del graph
-        return max(cost, 0)
+        return cost
 
     def apply_runtime_actions(
         self, capture: Callable[[BatchExecutionDescriptor], None]
@@ -690,14 +712,10 @@ class CudaGraphManager:
                 # Ranks must agree on `max_graphs` to capture in lockstep.
                 group = get_world_group().cpu_group
                 cost = self._probe_runtime_graph(create_forward_fn)
-                self._runtime_graph_cost = all_reduce_int(group, cost, ReduceOp.MAX)
                 memory = torch.cuda.get_device_properties(self.device).total_memory
-                self._fit_max_graphs_to_memory(all_reduce_int(group, memory))
-                logger.info(
-                    "Reserving %.2f GiB for %d runtime CUDA graphs (%.0f MiB each)",
-                    self.runtime_graph_reserve() / 2**30,
-                    self.runtime_policy.max_graphs,
-                    self._runtime_graph_cost / 2**20,
+                self._size_runtime_graphs(
+                    all_reduce_int(group, cost, ReduceOp.MAX),
+                    all_reduce_int(group, memory),
                 )
             # Capture in order: PIECEWISE first, then FULL. FULL graphs no wider
             # than the widest PIECEWISE graph fit in its already allocated

@@ -1546,10 +1546,9 @@ def test_cudagraph_candidates_skip_sizes_exceeding_max_model_len(monkeypatch):
     assert any(desc.num_tokens == 8 for desc in all_descs)
 
 
-@pytest.mark.parametrize("max_graphs", [None, 64])
-def test_derived_max_graphs_fits_memory_budget(monkeypatch, max_graphs):
-    """A derived `max_graphs` shrinks so its reserve fits 5% of device memory;
-    an explicit one is kept."""
+def _make_sized_runtime_manager(
+    monkeypatch, max_graphs, cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+):
     monkeypatch.setattr(
         gpu_cudagraph_utils,
         "get_pp_group",
@@ -1567,18 +1566,93 @@ def test_derived_max_graphs_fits_memory_budget(monkeypatch, max_graphs):
     manager = gpu_cudagraph_utils.CudaGraphManager(
         vllm_config=vllm_config,
         device=torch.device("cpu"),
-        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        cudagraph_mode=cudagraph_mode,
         decode_query_lens=VllmConfig.get_decode_cudagraph_query_lens(vllm_config, 1),
         runtime_capture=True,
     )
     assert manager.runtime_policy is not None
     assert manager.runtime_policy.max_graphs == 64
-    manager._runtime_graph_cost = 146 * 2**20
-    manager._fit_max_graphs_to_memory(48 * 2**30)
+    return manager
+
+
+@pytest.mark.parametrize("max_graphs", [None, 64])
+def test_derived_max_graphs_fits_memory_budget(monkeypatch, max_graphs):
+    """A derived `max_graphs` shrinks so its reserve fits 5% of device memory;
+    an explicit one is kept."""
+    manager = _make_sized_runtime_manager(monkeypatch, max_graphs)
+    manager._size_runtime_graphs(146 * 2**20, 48 * 2**30)
+    assert manager.runtime_policy is not None
     assert manager.runtime_policy.max_graphs == (16 if max_graphs is None else 64)
     assert manager.runtime_graph_reserve() == (
         manager.runtime_policy.max_graphs * 146 * 2**20
     )
+
+
+@pytest.mark.parametrize("max_graphs", [None, 64])
+def test_nothing_to_probe_turns_runtime_capture_off(monkeypatch, max_graphs):
+    """Without a FULL decode graph there is nothing to probe or reserve, so
+    nothing may be captured."""
+    manager = _make_sized_runtime_manager(
+        monkeypatch, max_graphs, CUDAGraphMode.PIECEWISE
+    )
+    assert manager._runtime_probe_desc() is None
+    cost = manager._probe_runtime_graph(MagicMock())
+    assert cost == 0
+    with patch.object(gpu_cudagraph_utils.logger, "warning_once") as warning:
+        manager._size_runtime_graphs(cost, 48 * 2**30)
+    warning.assert_called_once()
+    assert manager.runtime_policy is None
+    assert manager.runtime_graph_reserve() == 0
+    assert manager.runtime_actions() == []
+
+
+@pytest.mark.parametrize(
+    ("capture_sizes", "max_num_seqs", "schedule", "misleading", "expected"),
+    [
+        # Query length 1 runs up to 8 requests (8 tokens), query length 2 up
+        # to 6 (12 tokens).
+        (
+            [2, 4, 6, 8, 12, 16],
+            8,
+            [(1, 2, 3), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
+            "num_reqs",
+            (2, 5, 10),
+        ),
+        # Query length 4 runs up to 2 requests (8 tokens), query length 1 up
+        # to 7 (7 tokens); one request fewer leaves 4 and 6 tokens.
+        ([2, 4, 7, 8], 7, [(1, 2, 3), (3, 7, 0)], "num_tokens", (1, 6, 6)),
+    ],
+)
+def test_runtime_probe_takes_widest_runtime_decode_graph(
+    monkeypatch, capture_sizes, max_num_seqs, schedule, misleading, expected
+):
+    """With dynamic speculative decoding, the probe is the widest decode graph
+    runtime capture can add, which is neither one request narrower than the
+    startup graph with the most requests nor than the one with the most
+    tokens."""
+    manager = _make_spec_decode_manager(
+        monkeypatch,
+        decode_query_len=4,
+        capture_sizes=capture_sizes,
+        num_speculative_tokens=3,
+        dynamic_spec_schedule=schedule,
+        max_num_seqs=max_num_seqs,
+    )
+    decode = [
+        d
+        for d in manager._capture_descs[CUDAGraphMode.FULL]
+        if d.uniform_token_count is not None and d.num_ubatches == 1
+    ]
+    # Guard the premise: the startup graph widest by `misleading` would give
+    # a different probe.
+    widest = max(decode, key=lambda d: getattr(d, misleading))
+    assert (widest.uniform_token_count, widest.num_reqs) != (
+        expected[0],
+        expected[1] + 1,
+    )
+    probe = manager._runtime_probe_desc()
+    assert probe is not None
+    assert (probe.uniform_token_count, probe.num_reqs, probe.num_tokens) == expected
 
 
 def _make_runtime_manager(monkeypatch, policy="frequency", **policy_kwargs):
