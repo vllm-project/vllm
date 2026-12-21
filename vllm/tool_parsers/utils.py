@@ -682,10 +682,7 @@ def handle_single_tool(call: ast.Call) -> ToolCall:
         # surface as a bogus "null" argument key. Reject the call so
         # callers fall back to plain text instead of silently dropping
         # or corrupting the arguments.
-        logger.warning(
-            "Tool call uses positional or unpacked arguments: %s",
-            ast.dump(call),
-        )
+        logger.warning("Tool call uses positional or unpacked arguments")
         raise UnexpectedAstError("Tool call arguments must be named keyword arguments")
     function_name = _ast_callable_dotted_name(call.func)
     arguments = {}
