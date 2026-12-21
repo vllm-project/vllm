@@ -696,9 +696,10 @@ class Worker(WorkerBase):
             )
 
         if not load_dummy_weights and self.vllm_config.model_share_config is not None:
-            engine = ModelShareEngine.from_config(self.vllm_config)
+            export = self.vllm_config.model_share_config.export
+            engine = ModelShareEngine.from_config(self.vllm_config, export=export)
             engine.pull_warmup_caches(self.model_runner.get_model())
-            if self.vllm_config.model_share_config.export:
+            if export:
                 self.model_share_engine = engine
 
         # Preserve parallel weight loading, then use serving's thread count

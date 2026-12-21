@@ -45,113 +45,6 @@ _PENDING_ASYNC_LOADS: WeakKeyDictionary[torch.nn.Module, Callable[[], None]] = (
 )
 
 
-def _resolve_model_share_placement(
-    vllm_config: VllmConfig,
-    model_config: ModelConfig | None = None,
-    *,
-    require_weight_support: bool = True,
-    export: bool = False,
-):
-    config = vllm_config.model_share_config
-    if config is None:
-        raise ValueError("model_share requires `model_share_config`")
-    parallel_config = vllm_config.parallel_config
-    if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
-        raise ValueError("model_share does not support elastic EP or EPLB")
-    target_model_config = model_config or vllm_config.model_config
-    if require_weight_support:
-        check_weight_cache_loader_support(
-            vllm_config, target_model_config, is_draft=False
-        )
-    if export and target_model_config.enable_sleep_mode:
-        raise ValueError("model_share export does not support sleep mode")
-    dp, pp, tp = get_dp_group(), get_pp_group(), get_tp_group()
-    rank = (
-        dp.rank_in_group * pp.world_size + pp.rank_in_group
-    ) * tp.world_size + tp.rank_in_group
-    device_index = torch.accelerator.current_device_index()
-    return config, target_model_config, rank, device_index
-
-
-@instrument(span_name="Load model")
-def _fetch_model(
-    vllm_config: VllmConfig,
-    model_config: ModelConfig,
-    seed_obj: WeightShardSeed,
-    transport: SeedTransport,
-    *,
-    prefix: str = "",
-    is_draft: bool = False,
-) -> torch.nn.Module:
-    from vllm.model_executor.model_loader.utils import (
-        build_model_from_processed_weights,
-    )
-
-    check_weight_cache_loader_support(vllm_config, model_config, is_draft=is_draft)
-    payload = transport.fetch(seed_obj, None)
-    assert payload is not None
-    manifest, seed = payload["manifest"], payload["seed"]
-    device = torch.device(
-        current_platform.device_type, torch.accelerator.current_device_index()
-    )
-    mover = get_mover(seed["backend"])
-    can_overlap = (
-        vllm_config.speculative_config is None
-        and not model_config.word_embeddings_untied_by_checkpoint
-    )
-    with ExitStack() as stack:
-        if can_overlap:
-            tensors, wait_copy = mover.fill_async(manifest, seed, device)
-            stack.callback(acknowledge_lease, transport)
-            stack.callback(wait_copy)
-        else:
-            tensors = mover.fill(manifest, seed, device)
-            acknowledge_lease(transport)
-
-        model = build_model_from_processed_weights(
-            vllm_config,
-            model_config,
-            prefix,
-            tensors,
-            manifest,
-            aliases=dict(payload["aliases"]),
-            attrs=dict(payload["attrs"]),
-            load_config=vllm_config.load_config,
-        )
-        if can_overlap:
-            _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
-    logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
-    return model
-
-
-def load_model_from_peer(
-    vllm_config: VllmConfig,
-    model_config: ModelConfig,
-    prefix: str = "",
-) -> torch.nn.Module:
-    """Fetch this rank's post-processed weights from the configured peer."""
-    config, target_model_config, rank, device_index = _resolve_model_share_placement(
-        vllm_config, model_config
-    )
-    seed_config = SeedConfig(
-        source=config.peer_address(rank, torch.accelerator.device_count()),
-        token=config.resolve_token(),
-    )
-    seed = WeightShardSeed(
-        cache_key=build_weight_cache_key(
-            vllm_config, target_model_config, is_draft=False
-        ),
-        model_name=target_model_config.model,
-        global_rank=rank,
-        device_index=device_index,
-    )
-    transport = SeedTransport([seed], seed_config)
-    seed.transport = transport
-    return _fetch_model(
-        vllm_config, target_model_config, seed, transport, prefix=prefix
-    )
-
-
 def wait_for_async_model_load(model: torch.nn.Module | None) -> None:
     if model is not None and (finish := _PENDING_ASYNC_LOADS.pop(model, None)):
         finish()
@@ -204,19 +97,28 @@ class ModelShareEngine:
         cls,
         vllm_config: VllmConfig,
         model_config: ModelConfig | None = None,
+        *,
+        export: bool = False,
     ) -> "ModelShareEngine":
         """Create a model share engine from `vllm_config.model_share_config`."""
         config = vllm_config.model_share_config
-        export = config is not None and config.export
-        config, target_model_config, rank, device_index = (
-            _resolve_model_share_placement(
-                vllm_config,
-                model_config,
-                require_weight_support=export,
-                export=export,
+        if config is None:
+            raise ValueError("model_share requires `model_share_config`")
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
+            raise ValueError("model_share does not support elastic EP or EPLB")
+        target_model_config = model_config or vllm_config.model_config
+        if export:
+            check_weight_cache_loader_support(
+                vllm_config, target_model_config, is_draft=False
             )
-        )
-        world = get_world_group()
+            if target_model_config.enable_sleep_mode:
+                raise ValueError("model_share export does not support sleep mode")
+        dp, pp, tp = get_dp_group(), get_pp_group(), get_tp_group()
+        rank = (
+            dp.rank_in_group * pp.world_size + pp.rank_in_group
+        ) * tp.world_size + tp.rank_in_group
+        device_index = torch.accelerator.current_device_index()
         source = (
             config.peer_address(rank, torch.accelerator.device_count())
             if config.peers
@@ -236,7 +138,7 @@ class ModelShareEngine:
                 roots=_engine_cache_roots(),
                 overwrite=False,
                 match_key=True,
-                is_node_leader=world.local_rank == 0,
+                is_node_leader=get_world_group().local_rank == 0,
                 adopt_timeout_s=0.0,
             ),
         ]
@@ -259,16 +161,50 @@ class ModelShareEngine:
         for cache in self._warmup_caches:
             cache.publish(model=model)
 
+    @instrument(span_name="Load model")
     def load_model(self, prefix: str = "") -> torch.nn.Module:
         """Fetch this rank's post-processed weights from the configured peer."""
-        return _fetch_model(
-            self.vllm_config,
-            self.model_config,
-            self.seed,
-            self.transport,
-            prefix=prefix,
-            is_draft=self.is_draft,
+        from vllm.model_executor.model_loader.utils import (
+            build_model_from_processed_weights,
         )
+
+        check_weight_cache_loader_support(
+            self.vllm_config, self.model_config, is_draft=self.is_draft
+        )
+        payload = self.transport.fetch(self.seed, None)
+        assert payload is not None
+        manifest, seed = payload["manifest"], payload["seed"]
+        device = torch.device(
+            current_platform.device_type, torch.accelerator.current_device_index()
+        )
+        mover = get_mover(seed["backend"])
+        can_overlap = (
+            self.vllm_config.speculative_config is None
+            and not self.model_config.word_embeddings_untied_by_checkpoint
+        )
+        with ExitStack() as stack:
+            if can_overlap:
+                tensors, wait_copy = mover.fill_async(manifest, seed, device)
+                stack.callback(acknowledge_lease, self.transport)
+                stack.callback(wait_copy)
+            else:
+                tensors = mover.fill(manifest, seed, device)
+                acknowledge_lease(self.transport)
+
+            model = build_model_from_processed_weights(
+                self.vllm_config,
+                self.model_config,
+                prefix,
+                tensors,
+                manifest,
+                aliases=dict(payload["aliases"]),
+                attrs=dict(payload["attrs"]),
+                load_config=self.vllm_config.load_config,
+            )
+            if can_overlap:
+                _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
+        logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
+        return model
 
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:
         """Register post-processed weights and start serving peers."""

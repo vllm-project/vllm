@@ -3117,7 +3117,7 @@ def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
         ),
     )
     with override_parallel_groups(SingleRankGroup()):
-        source_engine = ModelShareEngine.from_config(src_cfg)
+        source_engine = ModelShareEngine.from_config(src_cfg, export=True)
     # Simulate Inductor/DeepGEMM mutating env vars during model load & compile;
     # source_engine must retain the roots bound before load_model().
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "redirected_triton"))
@@ -3156,7 +3156,7 @@ def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
         dummy_model = torch.nn.Linear(2, 2)
         with override_parallel_groups(_NonLeaderGroup()):
             builds_before = store_builds
-            non_leader = ModelShareEngine.from_config(make_dst_cfg())
+            non_leader = ModelShareEngine.from_config(make_dst_cfg(), export=True)
             # Non-leaders still barrier symmetrically without initializing stores.
             non_leader.pull_warmup_caches(dummy_model)
             non_leader.push_warmup_caches(dummy_model)
@@ -3165,7 +3165,7 @@ def test_engine_compile_cache_round_trip(tmp_path, monkeypatch):
         assert store_builds == builds_before
 
         with override_parallel_groups(SingleRankGroup()):
-            target_engine = ModelShareEngine.from_config(make_dst_cfg())
+            target_engine = ModelShareEngine.from_config(make_dst_cfg(), export=True)
 
             # Before source warmup finishes, peer returns a miss and pull is a no-op.
             assert target_engine.transport.request(
@@ -3300,7 +3300,7 @@ def test_engine_flashinfer_warmup_cache_round_trip(tmp_path, monkeypatch):
         ),
     )
     with override_parallel_groups(SingleRankGroup()):
-        source_engine = ModelShareEngine.from_config(src_cfg)
+        source_engine = ModelShareEngine.from_config(src_cfg, export=True)
         source_engine.pull_warmup_caches(model)
         source_engine.share(model)
         assert source_engine.transport._server is not None
