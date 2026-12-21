@@ -229,6 +229,7 @@ class OnlineRenderer:
         self.enable_auto_tools = enable_auto_tools
         self.exclude_tools_when_tool_choice_none = exclude_tools_when_tool_choice_none
         self.use_harmony = model_config.hf_config.model_type == "gpt_oss"
+        self.include_reasoning_tokens_details = bool(reasoning_parser)
         self.parser: type[Parser] | None = ParserManager.get_parser(
             tool_parser_name=tool_parser,
             reasoning_parser_name=reasoning_parser,
@@ -254,12 +255,12 @@ class OnlineRenderer:
     def effective_chat_template_kwargs(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> dict[str, Any]:
-        resolve = (
-            self.renderer.resolve_responses_chat_params
-            if isinstance(request, ResponsesRequest)
-            else self.renderer.resolve_chat_params
+        if self.use_harmony:
+            return {}
+        parser_chat_params = self.renderer.resolve_chat_params(
+            request.build_chat_params()
         )
-        return resolve(request.build_chat_params()).chat_template_kwargs
+        return parser_chat_params.chat_template_kwargs
 
     async def render_chat(
         self,
@@ -863,20 +864,9 @@ class OnlineRenderer:
         )
         if tok_params is None:
             tok_params = request.build_tok_params(self.model_config)
-        resolve = (
-            renderer.resolve_responses_chat_params
-            if isinstance(request, ResponsesRequest)
-            else renderer.resolve_chat_params
-        )
-        chat_params = resolve(
+        chat_params = renderer.resolve_chat_params(
             request.build_chat_params(),
-            template_kwargs={
-                "tools": tool_dicts,
-                "tokenize": (
-                    renderer.is_mistral_tokenizer
-                    or self.model_config.enable_prompt_embeds
-                ),
-            },
+            template_kwargs={"tools": tool_dicts},
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
 
