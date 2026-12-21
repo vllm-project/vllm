@@ -644,6 +644,12 @@ kv_transfer_params = {
 }
 ```
 
+Set `kv_transfer_params["evict_after_load"] = True` to drop newly fetched P2P
+blocks from the consumer's CPU cache after a successful GPU load. Existing local
+blocks and blocks with active retention leases stay cached. In-flight readers
+keep their slots until they finish. The default is `False`, so subsequent requests
+can reuse the local copy without another peer transfer.
+
 Runtime handshake for a P2P (or P/D) pull, once the orchestrator has set the keys above:
 
 1. Both peers already have listener threads on their control sockets (see [Environment Variables](#environment-variables)).

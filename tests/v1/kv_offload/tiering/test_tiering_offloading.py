@@ -1457,6 +1457,46 @@ class TestTieringOffloadingManager:
             chunks, [16, 32, 48], later_context
         ) == dict.fromkeys(chunks, CacheHitSource.HOST)
 
+    @pytest.mark.parametrize(
+        "source,params,success,evicted",
+        [
+            (CacheHitSource.P2P, None, True, False),
+            (CacheHitSource.P2P, {"evict_after_load": False}, True, False),
+            (CacheHitSource.DISK, {"evict_after_load": True}, True, False),
+            (CacheHitSource.P2P, {"evict_after_load": True}, False, False),
+            (CacheHitSource.P2P, {"evict_after_load": True}, True, True),
+        ],
+    )
+    def test_evict_after_load(
+        self, manager_setup, monkeypatch, source, params, success, evicted
+    ):
+        monkeypatch.setattr(ExampleSecondaryTierManager, "cache_hit_source", source)
+        ctx = ReqContext("consumer", kv_transfer_params=params)
+        self._start_request(ctx)
+        local, peer = to_keys([1, 2])
+        self._write_primary([local], ctx)
+        self.secondary_tier1.chunks[peer] = True
+        keys = [local, peer]
+        assert self.manager.commit_hits(keys, [16, 32], ctx) is not None
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        self.manager.prepare_load(keys, [16, 32], ctx)
+        assert count_hits(self.primary_tier, keys) == 2
+
+        # A concurrent reader keeps the slot pinned even after invalidation.
+        reader = ReqContext("reader")
+        self._start_request(reader)
+        self.manager.prepare_load([peer], [16], reader)
+        transfer = CompletedTransfer(keys, [16, 32], ctx, trigger=None, success=success)
+        self.manager.on_step_end(StepEndContext([transfer]))
+        assert self.primary_tier.is_invalidated(peer) is evicted
+        self.manager.complete_load([peer], reader)
+        assert self.primary_tier.lookup(peer, ctx) is (
+            LookupResult.MISS if evicted else LookupResult.HIT
+        )
+        assert not self.primary_tier.is_invalidated(peer)
+        assert self.primary_tier.lookup(local, ctx) is LookupResult.HIT
+
     def test_finished_request_drops_queued_promotion(self, manager_setup):
         """A finished request's already-submitted promotion runs to
         completion, while its queued-but-unsubmitted promotion is dropped
@@ -2090,16 +2130,25 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup(chunks[0], _CTX) is LookupResult.HIT
         assert self.manager.lookup(chunks[1], _CTX) is LookupResult.MISS
 
-    def test_reset_holds_promotions_until_flushed(self, manager_setup):
-        chunk = to_keys(range(1))[0]
-        self._start_request()
+    def test_reset_holds_promotions_until_flushed(self, manager_setup, monkeypatch):
+        monkeypatch.setattr(
+            ExampleSecondaryTierManager, "cache_hit_source", CacheHitSource.P2P
+        )
+        ctx = ReqContext("consumer", kv_transfer_params={"evict_after_load": True})
+        chunk = to_keys([0])[0]
+        self._start_request(ctx)
         self.secondary_tier1.chunks[chunk] = True
+        self._commit_promotion([chunk], ctx)
+        self._simulate_on_schedule_end()
+        state = self.manager._req_state[ctx.req_id]
+        assert state.evict_after_load
 
         self.manager.reset_cache()
-        assert self.manager.lookup(chunk, _CTX) is LookupResult.MISS
+        assert not state.evict_after_load
+        assert self.manager.lookup(chunk, ctx) is LookupResult.MISS
 
         self.manager.on_reset_flushed()
-        assert self.manager.lookup(chunk, _CTX) is not LookupResult.MISS
+        assert self.manager.lookup(chunk, ctx) is not LookupResult.MISS
 
     def test_commit_batches_submit_load_per_request(self, manager_setup, monkeypatch):
         """commit_hits() defers submit_load until on_schedule_end(), one per request.
@@ -4467,7 +4516,8 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     mgr.on_request_finished(rel)
 
     sec.lookup_result = LookupResult.HIT
-    promo = ReqContext("promo")
+    monkeypatch.setattr(sec, "cache_hit_source", CacheHitSource.P2P)
+    promo = ReqContext("promo", kv_transfer_params={"evict_after_load": True})
     mgr.on_new_request(promo)
     assert mgr.lookup(k1, promo) is LookupResult.HIT_PENDING
     assert mgr.commit_hits([k1], [16], promo) is not None
@@ -4476,6 +4526,9 @@ def test_tiering_promotion_restores_lease(monkeypatch, manager_lock):
     assert job.materialize()
     sec.finished_jobs.append(JobResult(job_id=job.job_id, success=True))
     mgr.on_schedule_end(step)
+    mgr.prepare_load([k1], [16], promo)
+    mgr.complete_load([k1], promo)
+    assert mgr.primary_tier.lookup(k1, promo) is LookupResult.HIT
     mgr.on_request_finished(promo)
 
     evict_ctx = ReqContext("evict")

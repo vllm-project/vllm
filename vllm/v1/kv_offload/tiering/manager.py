@@ -52,6 +52,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -117,6 +118,9 @@ class RequestState:
     # Pins held on readable chunks of the committed plan: taken by the commit,
     # or by its promotion as it claims primary slots, and as each key lands.
     commit_pins: set[OffloadKey] = field(default_factory=set)
+
+    # Keep the actual promotion, since the same key can be stored again.
+    evict_after_load: dict[OffloadKey, ChunkStatus] | None = None
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
@@ -275,12 +279,16 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         keys: Collection[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
+        *,
+        record_chunks: dict[OffloadKey, ChunkStatus] | None = None,
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
         Positions may be empty, e.g. for a peer's claim.
         """
-        return self._prepare_store(keys, positions, req_context)
+        return self._prepare_store(
+            keys, positions, req_context, record_chunks=record_chunks
+        )
 
     def complete_write(
         self,
@@ -1186,8 +1194,18 @@ class TieringOffloadingManager(OffloadingManager):
             state = None
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
+        record_chunks = None
+        if (
+            state is not None
+            and req_context.kv_transfer_params
+            and req_context.kv_transfer_params.get("evict_after_load") is True
+            and self.secondary_tiers[tier_idx].cache_hit_source is CacheHitSource.P2P
+        ):
+            if state.evict_after_load is None:
+                state.evict_after_load = {}
+            record_chunks = state.evict_after_load
         primary_write_result = self.primary_tier.prepare_write(
-            offload_keys, positions, req_context
+            offload_keys, positions, req_context, record_chunks=record_chunks
         )
 
         if primary_write_result is None:
@@ -1596,7 +1614,13 @@ class TieringOffloadingManager(OffloadingManager):
         self._release_plan(req_context.req_id)
         return spec
 
-    def complete_load(self, keys: Collection[OffloadKey], req_context: ReqContext):
+    def complete_load(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        success: bool = True,
+    ) -> None:
         """Mark chunks as done loading from primary tier to GPU.
 
         This decrements ref_cnt on the chunks in the primary tier, allowing
@@ -1605,10 +1629,15 @@ class TieringOffloadingManager(OffloadingManager):
         Args:
             keys: Chunks that finished loading.
             req_context: Per-request context.
+            success: Only successful GPU loads consume promoted copies.
 
         """
-        self.primary_tier.complete_load(keys, req_context)
-        self._record_req_context(req_context)
+        state = self._record_req_context(req_context)
+        self.primary_tier.complete_load(
+            keys,
+            req_context,
+            evict=state.evict_after_load if state and success else None,
+        )
 
     @override
     def prepare_store(
@@ -2024,7 +2053,9 @@ class TieringOffloadingManager(OffloadingManager):
                 self._quarantine_store(transfer.keys, transfer.req_context)
                 continue
             if transfer.trigger is None:
-                self.complete_load(transfer.keys, transfer.req_context)
+                self.complete_load(
+                    transfer.keys, transfer.req_context, success=transfer.success
+                )
             else:
                 self.complete_store(
                     transfer.keys,
@@ -2186,6 +2217,7 @@ class TieringOffloadingManager(OffloadingManager):
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()
+            state.evict_after_load = None
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 

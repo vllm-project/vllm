@@ -414,13 +414,21 @@ class CPUOffloadingManager(OffloadingManager):
         return self._get_load_store_spec(keys, chunks)
 
     def complete_load(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        evict: dict[OffloadKey, ChunkStatus] | None = None,
     ) -> None:
+        if evict:
+            self._retention.sweep_expired()
         removed_keys: list[OffloadKey] = []
         for key in keys:
             chunk = self._policy.get(key)
             assert chunk is not None, f"Chunk {key!r} not found"
             assert chunk.ref_cnt > 0, f"Chunk {key!r} ref_cnt is already 0"
+            if evict and evict.pop(key, None) is chunk and not chunk.retained:
+                chunk.invalidated = True
             chunk.ref_cnt -= 1
             if chunk.ref_cnt > 0:
                 continue
@@ -460,6 +468,7 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        record_chunks: dict[OffloadKey, ChunkStatus] | None = None,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
@@ -619,9 +628,10 @@ class CPUOffloadingManager(OffloadingManager):
             self._policy.insert(key, chunk, positions.get(key), req_context)
         self._num_write_pending_chunks += len(keys_to_store)
         state.inserted_keys.update(keys_to_store)
-        # Promotions are not recorded, so a request-scoped invalidate keeps them.
-        if record_stored and state.stored_chunks is not None:
-            state.stored_chunks.update(zip(keys_to_store, chunks))
+        # Request-scoped invalidation and promotion eviction have separate lifetimes.
+        targets = state.stored_chunks if record_stored else record_chunks
+        if targets is not None:
+            targets.update(zip(keys_to_store, chunks))
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)
