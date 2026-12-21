@@ -265,7 +265,6 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     physical_to_logical_map=mapping,
                     migration_batching=False,
                     layer_idx=0,
-                    model_name="model0",
                     expert_weights=[[weight]],
                     expert_buffer=[torch.empty_like(weight)],
                     communicator=TorchDistGlooStagedEplbCommunicator(group.cpu_group),

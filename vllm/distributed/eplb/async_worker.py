@@ -358,7 +358,6 @@ class AsyncEplbRunner:
             physical_to_logical_map=model_state.physical_to_logical_map,
             migration_batching=self._migration_batching,
             layer_idx=layer_idx,
-            model_name=model_state.model_name,
             expert_weights=model_state.model.expert_weights,
             expert_buffer=model_state.expert_buffer,
             communicator=model_state.communicator,
@@ -477,7 +476,6 @@ def transfer_layer_to_buffer(
     physical_to_logical_map: torch.Tensor,
     migration_batching: bool,
     layer_idx: int,
-    model_name: str,
     expert_weights: Sequence[Sequence[torch.Tensor]],
     expert_buffer: Sequence[torch.Tensor],
     communicator: EplbCommunicator | None,
@@ -497,11 +495,10 @@ def transfer_layer_to_buffer(
     """
     # The vote has run before this job. If it failed, the main thread raises and
     # never reads this job.
-    if apply_vote is not None and apply_vote.exception():
+    if apply_vote is not None and (apply_vote.exception() or apply_vote.result()):
         return None
-    stopped = apply_vote is not None and apply_vote.result()
     layer_weights: Sequence[torch.Tensor] = ()
-    if error is None and not stopped:
+    if error is None:
         try:
             assert communicator is not None and main_stream_done is not None
             layer_weights = expert_weights[layer_idx]
@@ -522,14 +519,7 @@ def transfer_layer_to_buffer(
 
     # No rank starts a transfer before every rank's worker has a plan and is
     # not stopped, so no peer is left waiting in the transfer.
-    if stopped or _any_rank_stopped(stop, ep_cpu_group, error):
-        logger.info(
-            "Async EPLB dropped the transfer of layer %d of %s after a reset or "
-            "shutdown (EP rank %d)",
-            layer_idx,
-            model_name,
-            ep_cpu_group.rank(),
-        )
+    if _any_rank_stopped(stop, ep_cpu_group, error):
         return None
     assert plan is not None and communicator is not None
 
