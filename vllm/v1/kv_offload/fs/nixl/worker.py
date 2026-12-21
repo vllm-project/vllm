@@ -122,7 +122,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         device: torch.device,
         kv_caches: CanonicalKVCaches,
         root_dir: str,
-        extra_config: dict[str, Any],
+        extra_config: Mapping[str, Any],
     ):
         super().__init__(file_mapper=file_mapper, blocks_per_file=blocks_per_file)
         nixl_agent = nixl_utils.NixlWrapper
