@@ -478,6 +478,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/attention/dcp_utils/dcp_direct_a2a_lse_reduce.cu"
       "csrc/attention/dcp_utils/dcp_direct_kv_gather.cu"
       "csrc/attention/dcp_utils/dcp_direct_q_gather.cu")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      list(APPEND VLLM_STABLE_EXT_SRC
+        "csrc/uma_rdma_all_reduce.cu")
+    endif()
 
     SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
 
@@ -1103,6 +1107,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # which is currently set to 2.11.
   target_compile_definitions(_C_stable_libtorch PRIVATE
     TORCH_TARGET_VERSION=${VLLM_TORCH_TARGET_VERSION} ${VLLM_STABLE_EXT_DEFINES})
+  if(VLLM_GPU_LANG STREQUAL "CUDA" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(_C_stable_libtorch PRIVATE ${CMAKE_DL_LIBS})
+  endif()
 
   # Needed to use cuda/hip APIs from C-shim
   if(VLLM_GPU_LANG STREQUAL "CUDA")
