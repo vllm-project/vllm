@@ -970,6 +970,9 @@ class MoRIIOConnectorScheduler:
             self.kv_transfer_config, self.mode
         )
         self._allocated_transfer_ids: set[TransferId] = set()
+        # Held transfers: the time after which the prefill stops waiting for
+        # the decode allocation (first hold + defer_timeout).
+        self._admission_deadlines: dict[TransferId, float] = {}
         # Buffer for early ACKs that arrive before request_finished.
         self._pending_sent_acks: dict[ReqId, float] = {}
         self._unfinished_write_sends: set[ReqId] = set()
@@ -1078,12 +1081,31 @@ class MoRIIOConnectorScheduler:
             # on_new_request, before the scheduler looks the request up in the
             # prefix cache.
             params = request.kv_transfer_params or {}
+            transfer_id = params.get("transfer_id")
             if (
                 self._wait_for_decode_alloc
                 and params.get("do_remote_decode")
-                and params.get("transfer_id") not in self._allocated_transfer_ids
+                and transfer_id not in self._allocated_transfer_ids
             ):
-                return None, False
+                now = time.monotonic()
+                deadline = self._admission_deadlines.setdefault(
+                    cast(TransferId, transfer_id), now + self._defer_timeout
+                )
+                if now < deadline:
+                    return None, False
+                # The decode never allocated (it rejected the request before
+                # scheduling it, or it is gone). Prefill anyway so the request
+                # is not held forever; the write then fails after
+                # defer_timeout unless the allocation arrives meanwhile.
+                logger.warning(
+                    "Decode did not allocate blocks for transfer %s within "
+                    "%.0f s; prefilling request %s without waiting further.",
+                    transfer_id,
+                    self._defer_timeout,
+                    request.request_id,
+                )
+            if self._wait_for_decode_alloc:
+                self._admission_deadlines.pop(transfer_id, None)
             return 0, False
 
         num_prompt_tokens = request.num_prompt_tokens
@@ -2048,6 +2070,7 @@ class MoRIIOConnectorScheduler:
         params = request.kv_transfer_params
         if self._wait_for_decode_alloc and params:
             self._allocated_transfer_ids.discard(params.get("transfer_id"))
+            self._admission_deadlines.pop(params.get("transfer_id"), None)
         if (
             self.is_producer
             and request.status == RequestStatus.FINISHED_ABORTED
