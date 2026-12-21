@@ -1884,6 +1884,12 @@ class MuseGlimmerForCausalLM(
         super().__init__()
         config = vllm_config.model_config.hf_config
         text_config = _text_config(config)
+        if current_platform.is_rocm() and vllm_config.quant_config is not None:
+            from vllm.model_executor.models.muse_glimmer_nvfp4 import (
+                with_glimmer_nvfp4,
+            )
+
+            vllm_config = with_glimmer_nvfp4(vllm_config)
         quant_config = vllm_config.quant_config
         self.config = config
         self.text_config = text_config
