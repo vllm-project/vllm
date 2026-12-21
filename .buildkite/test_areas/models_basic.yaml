@@ -457,6 +457,22 @@ steps:
   commands:
   - pytest -v -s tests/models/kimi_k3/test_prefix_cache.py -k "plain and not dspark"
 
+- label: ":nvidia: (2xH200) [Nightly] Kimi K3 cold TTFT"
+  key: kimi-k3-ttft-h200
+  optional: true
+  timeout_in_minutes: 35
+  device: h200
+  num_devices: 2
+  source_file_dependencies:
+  - benchmarks/benchmark_kimi_k3_ttft.py
+  - vllm/benchmarks/serve.py
+  - vllm/models/kimi_k3/
+  - vllm/v1/worker/gpu/pcp_manager.py
+  - vllm/v1/attention/backends/mla/indexer.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - python -m benchmarks.benchmark_kimi_k3_ttft kimi-k3-ttft
+
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
