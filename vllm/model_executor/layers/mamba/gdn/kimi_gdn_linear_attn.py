@@ -17,6 +17,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.gdn.flashkda import (
+    _load_softplus_flashkda,
     flashkda_prefill,
     supports_softplus_flashkda,
 )
@@ -319,9 +320,12 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 raise ValueError("Shared Kimi FlashKDA prefill requires FP32 state")
             if vllm_config.cache_config.enable_prefix_caching:
                 logger.info_once("Shared Kimi FlashKDA uses Triton when APC is enabled")
+            elif not _load_softplus_flashkda():
+                logger.warning_once(
+                    "Shared Kimi FlashKDA softplus is unavailable or uses an "
+                    "incompatible ABI; using Triton prefill"
+                )
             else:
-                import vllm._flashkda_C  # noqa: F401
-
                 scheduler = vllm_config.scheduler_config
                 workspace_size = torch.ops._flashkda_C.get_workspace_size(
                     scheduler.max_num_batched_tokens,
@@ -643,6 +647,7 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
 
                 assert non_spec_state_indices_tensor is not None
+                assert non_spec_query_start_loc is not None
                 assert has_initial_state is not None
                 initial_state = gather_initial_states(
                     recurrent_state,
@@ -653,45 +658,81 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 checkpoint_state, checkpoint_offsets = get_triton_kda_checkpoint_buffer(
                     checkpoint, self._triton_checkpoint_spec, initial_state.shape[0]
                 )
+                prefix_len = q_ns.shape[1] - q_ns.shape[1] % 16
+                use_flashkda = False
                 if (
                     self._flashkda_buffer_specs is not None
-                    and supports_softplus_flashkda(
-                        q_ns,
-                        k_ns,
-                        v_ns,
-                        g1_ns,
-                        beta_ns,
+                    and prefix_len > 0
+                    and non_spec_query_start_loc.numel() == 2
+                    and checkpoint is None
+                ):
+                    prefix_cu_seqlens = (
+                        non_spec_query_start_loc
+                        if prefix_len == q_ns.shape[1]
+                        else non_spec_query_start_loc.new_tensor([0, prefix_len])
+                    )
+                    use_flashkda = supports_softplus_flashkda(
+                        q_ns[:, :prefix_len],
+                        k_ns[:, :prefix_len],
+                        v_ns[:, :prefix_len],
+                        g1_ns[:, :prefix_len],
+                        beta_ns[:, :prefix_len],
                         self.A_log,
                         self.dt_bias,
                         initial_state,
-                        non_spec_query_start_loc,
+                        prefix_cu_seqlens,
                         self.gate_lower_bound,
                         checkpoint,
                     )
-                ):
+                if use_flashkda:
                     final_state, workspace = (
                         current_workspace_manager().get_simultaneous(
                             *self._flashkda_buffer_specs
                         )
                     )
-                    (
-                        core_attn_out_non_spec,
-                        last_recurrent_state,
-                    ) = flashkda_prefill(
-                        q_ns,
-                        k_ns,
-                        v_ns,
-                        g1_ns,
-                        beta_ns,
+                    prefix_out = (
+                        core_attn_out[:, :prefix_len]
+                        if prefix_len == q_ns.shape[1]
+                        else core_attn_out.new_empty(
+                            (1, prefix_len, self.local_num_heads, self.head_dim)
+                        )
+                    )
+                    prefix_out, prefix_state = flashkda_prefill(
+                        q_ns[:, :prefix_len],
+                        k_ns[:, :prefix_len],
+                        v_ns[:, :prefix_len],
+                        g1_ns[:, :prefix_len],
+                        beta_ns[:, :prefix_len],
                         self.A_log,
                         self.dt_bias,
                         self.gate_lower_bound,
                         initial_state,
-                        non_spec_query_start_loc,
-                        core_attn_out[:, : q_ns.shape[1]],
+                        prefix_cu_seqlens,
+                        prefix_out,
                         final_state[: initial_state.shape[0]],
                         workspace,
                     )
+                    if prefix_len == q_ns.shape[1]:
+                        core_attn_out_non_spec = prefix_out
+                        last_recurrent_state = prefix_state
+                    else:
+                        tail_out, last_recurrent_state = chunk_kda_with_fused_gate(
+                            q=q_ns[:, prefix_len:],
+                            k=k_ns[:, prefix_len:],
+                            v=v_ns[:, prefix_len:],
+                            raw_g=g1_ns[:, prefix_len:],
+                            raw_beta=beta_ns[:, prefix_len:],
+                            A_log=self.A_log,
+                            g_bias=self.dt_bias,
+                            lower_bound=self.gate_lower_bound,
+                            initial_state=prefix_state,
+                            output_final_state=True,
+                            use_qk_l2norm_in_kernel=True,
+                            cu_seqlens=None,
+                        )
+                        core_attn_out_non_spec = torch.cat(
+                            (prefix_out, tail_out), dim=1
+                        )
                     logger.info_once(
                         "Shared Kimi FlashKDA softplus prefill executed",
                         scope="process",

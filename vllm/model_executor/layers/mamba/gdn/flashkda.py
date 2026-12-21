@@ -6,6 +6,16 @@ import torch
 from vllm.platforms import current_platform
 
 
+def _load_softplus_flashkda() -> bool:
+    try:
+        import vllm._flashkda_C  # noqa: F401
+
+        schema = str(torch.ops._flashkda_C.fwd.default._schema)
+    except (ImportError, AttributeError, RuntimeError):
+        return False
+    return "float? lower_bound" in schema
+
+
 def supports_softplus_flashkda(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -19,7 +29,11 @@ def supports_softplus_flashkda(
     lower_bound: float | None,
     checkpoint: object | None,
 ) -> bool:
+    if not torch.cuda.is_available():
+        return False
     if torch.cuda.is_current_stream_capturing() or checkpoint is not None:
+        return False
+    if not q.is_cuda:
         return False
     if lower_bound is not None:
         return False
@@ -38,12 +52,17 @@ def supports_softplus_flashkda(
         return False
     if any(t.dtype != torch.bfloat16 for t in (q, k, v, g, beta)):
         return False
-    if initial_state.dtype != torch.float32:
+    if any(
+        t.device != q.device
+        for t in (k, v, g, beta, A_log, dt_bias, initial_state, cu_seqlens)
+    ):
         return False
     return (
         A_log.dtype == torch.float32
         and dt_bias.dtype == torch.float32
+        and initial_state.dtype == torch.float32
         and cu_seqlens.dtype == torch.int32
+        and _load_softplus_flashkda()
     )
 
 
