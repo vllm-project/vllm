@@ -635,7 +635,6 @@ class VllmConfig:
                 if self.kernel_config is not None
                 and self.compilation_config is not None
                 and self.compilation_config.mode == CompilationMode.NONE
-                and not self.compilation_config.compile_mm_encoder
                 else get_factors(self.kernel_config)
             ),
             "kv_transfer": get_factors(self.kv_transfer_config),
@@ -646,16 +645,6 @@ class VllmConfig:
             from vllm import __version__
 
             factors["version"] = __version__
-        # MM encoder compilation also depends on the MM encoder factors.
-        if (
-            self.model_config is not None
-            and self.model_config.multimodal_config is not None
-            and self.compilation_config is not None
-            and self.compilation_config.compile_mm_encoder
-        ):
-            factors["multimodal"] = (
-                self.model_config.multimodal_config.compile_factors()
-            )
         if isinstance(self.additional_config, SupportsCompileFactors):
             factors["additional"] = self.additional_config.compile_factors()
         elif self.additional_config:
