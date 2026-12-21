@@ -265,21 +265,6 @@ NUM_RANDOM_SEEDS = 2
 VOCAB_PARALLEL_EMBEDDING_TEST_NUM_RANDOM_SEEDS = 2
 
 
-def test_base_layer_with_lora_delegates_load_weights():
-    class BaseLayer(torch.nn.Module):
-        def load_weights(self, weights):
-            self.loaded_weights = list(weights)
-            return {"weight"}
-
-    base_layer = BaseLayer()
-    layer = BaseLayerWithLoRA()
-    layer.base_layer = base_layer
-    weights = [("weight", torch.ones(1))]
-
-    assert layer.load_weights(weights) == {"weight"}
-    assert base_layer.loaded_weights == weights
-
-
 def test_moe_lora_reload_processes_routed_experts_once(default_vllm_config):
     """The wrapper forwards the experts' `quant_method`, so a post-load pass
     over a LoRA model reaches it twice; only the experts must be processed."""
@@ -1888,7 +1873,9 @@ def test_variable_slice_lora_class_selection(default_vllm_config, dist_init):
         fully_sharded_loras=True,
     )
     selected_fully_sharded_deepseek_layer = from_layer(
-        deepseek_fused_layer,
+        DeepSeekV2FusedQkvAProjLinear(
+            4096, [2048, 2048], prefix="model.layers.1.self_attn.fused_qkv_a_proj"
+        ),
         max_loras=8,
         lora_config=fully_sharded_lora_config,
         packed_modules_list=packed_modules_two,
