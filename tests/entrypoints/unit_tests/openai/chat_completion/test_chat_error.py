@@ -19,7 +19,11 @@ from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.scale_out.render.serving import ServingRender
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-from vllm.exceptions import GenerationError, VLLMValidationError
+from vllm.exceptions import (
+    GenerationError,
+    RetryableRequestError,
+    VLLMValidationError,
+)
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -402,6 +406,80 @@ async def test_chat_error_stream_first_chunk(
         f"Expected error message in chunks: {chunks}"
     )
     assert chunks[-1] == "data: [DONE]\n\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "code", "err_type"),
+    [
+        (RetryableRequestError(), 503, "ServiceUnavailableError"),
+        (GenerationError(), 500, "InternalServerError"),
+    ],
+)
+async def test_chat_stream_error_type_follows_exception(
+    error: GenerationError,
+    code: int,
+    err_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An engine error raised mid-stream keeps its status and error type."""
+    mock_engine = MagicMock(spec=AsyncLLM)
+    mock_engine.errored = False
+    mock_engine.model_config = MockModelConfig()
+    mock_engine.input_processor = MagicMock()
+    mock_engine.renderer = _build_renderer(mock_engine.model_config)
+
+    serving_chat = _build_serving_chat(mock_engine, monkeypatch)
+
+    request_output = RequestOutput(
+        request_id="test-id",
+        prompt="Test prompt",
+        prompt_token_ids=[1, 2, 3],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="Hello",
+                token_ids=[100],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason=None,
+            )
+        ],
+        finished=False,
+        metrics=None,
+        lora_request=None,
+        encoder_prompt=None,
+        encoder_prompt_token_ids=None,
+    )
+
+    async def mock_generate(*args, **kwargs):
+        yield request_output
+        raise error
+
+    mock_engine.generate = MagicMock(side_effect=mock_generate)
+
+    request = ChatCompletionRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Test prompt"}],
+        max_tokens=10,
+        stream=True,
+    )
+
+    response = await serving_chat.create_chat_completion(request)
+
+    assert isinstance(response, AsyncGenerator)
+    chunks = [chunk async for chunk in response]
+
+    assert chunks[-1] == "data: [DONE]\n\n"
+    payloads = [json.loads(chunk.removeprefix("data: ")) for chunk in chunks[:-1]]
+    errors = [payload["error"] for payload in payloads if "error" in payload]
+    assert [(e["code"], e["type"]) for e in errors] == [(code, err_type)]
+    assert any(
+        choice["delta"].get("content") == "Hello"
+        for payload in payloads
+        for choice in payload.get("choices", [])
+    )
 
 
 @pytest.mark.parametrize(
