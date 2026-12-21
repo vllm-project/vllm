@@ -886,7 +886,6 @@ class AttentionImplBase(ABC, Generic[T]):
         model_dtype: torch.dtype,
         *,
         is_mm_prefix_lm: bool = False,
-        rswa_window: int | None = None,
     ) -> None:
         """Fail-closed capability check for speculative tree verification.
 

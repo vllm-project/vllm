@@ -1397,7 +1397,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             self.lora_config, self
                         ),
                         pp_handler=self.pp_handler,
-                        spec_tree_inputs=getattr(self, "spec_tree_inputs", None),
+                        spec_tree_inputs=self.spec_tree_inputs,
                     )
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
@@ -1997,15 +1997,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output: SamplerOutput | None
         if (
             self.spec_tree_inputs is not None
-            and self.tree_rejection_sampler is not None
             and input_batch.spec_tree_parents is not None
             and input_batch.num_draft_tokens > 0
         ):
-            if grammar_output is not None:
-                raise ValueError(
-                    "Structured outputs are not yet supported with speculative "
-                    "tree verification."
-                )
+            assert self.tree_rejection_sampler is not None
             sampler_output = self.tree_rejection_sampler(logits, input_batch)
         elif input_batch.num_reqs == 0:
             # This rank owns no requests this step. It contributes an
@@ -2168,12 +2163,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             skip_compiled = True
 
         num_draft_tokens_np = (
-            getattr(batch_req_state, "num_draft_tokens_np", None)
-            if batch_req_state is not None
-            else None
+            batch_req_state.num_draft_tokens_np if batch_req_state is not None else None
         )
         use_tree_verify = (
-            isinstance(self.spec_tree_inputs, SpecTreeInputs)
+            self.spec_tree_inputs is not None
             and not dummy_run
             and num_draft_tokens_np is not None
             and bool(np.any(num_draft_tokens_np > 0))
@@ -2696,6 +2689,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and input_batch.spec_tree_path_len is not None
             and block_tables is not None
         ):
+            assert self.speculator is not None
             commit_accepted_tree_states(
                 self._tree_attn_layers,
                 input_batch,
@@ -2705,9 +2699,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 draft_hidden_states=draft_hidden_states,
                 spec_hidden_states=spec_hidden_states,
                 aux_hidden_states=aux_hidden_states,
-                drafter_consumes_only_aux=bool(
-                    self.speculator is not None
-                    and self.speculator.consumes_only_aux_hidden_states
+                drafter_consumes_only_aux=(
+                    self.speculator.consumes_only_aux_hidden_states
                 ),
             )
 
@@ -2841,7 +2834,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             if self.spec_tree_inputs is not None and num_spec_tokens > 0:
-                tree_parents = getattr(self.speculator, "tree_parents_out", None)
+                tree_parents = self.speculator.tree_parents_out
                 if get_tp_group().world_size > 1:
                     tp_group = get_tp_group()
                     draft_tokens = draft_tokens.contiguous()

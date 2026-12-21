@@ -167,6 +167,8 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
         num_speculative_tokens=7,
     )
     setattr(spec, field, value)
@@ -212,6 +214,8 @@ def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
             lm_head="fp8_per_channel"
         ).lm_head,
         target_lm_head_quantization="fp8",
+        dspark_tree_num_drafts=None,
+        dspark_tree_beam_widths=None,
         num_speculative_tokens=7,
     )
     refusal = pytest.raises(ValueError, match="target_lm_head_quantization")
@@ -451,6 +455,7 @@ def _sampling_replay_config(
             method=speculative_method,
             enable_adaptive_verification=adaptive,
             rejection_sample_method=rejection_sample_method,
+            tree_num_drafts=None,
         )
     return SimpleNamespace(
         model_config=SimpleNamespace(

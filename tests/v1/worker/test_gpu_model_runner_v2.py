@@ -61,9 +61,15 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        spec_tree_inputs=None,
     )
     runner.gather_batch_req_state.return_value = (
-        SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
+        SimpleNamespace(
+            num_tokens=8,
+            has_prefill=True,
+            decode_graph_eligible=eligible,
+            num_draft_tokens_np=None,
+        ),
         None,
     )
     scheduler_output = SchedulerOutput.make_empty()
@@ -89,6 +95,7 @@ def _build_dummy_batch(
         lora_config=None,
         is_encoder_decoder=False,
         pcp_manager=None,
+        spec_tree_inputs=None,
         max_model_len=max_model_len,
         max_num_reqs=max_num_reqs,
         _dummy_is_padding=None,
@@ -554,6 +561,7 @@ def _make_capture_runner(
     runner.lora_config = None
     monkeypatch.setattr(runner, "maybe_setup_dummy_loras", _no_dummy_loras)
     runner.speculator = None
+    runner.spec_tree_inputs = None
     runner.adaptive_verification = None
     runner.extensible_kv_cache = None
     runner.model = None

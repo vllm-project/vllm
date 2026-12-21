@@ -1012,7 +1012,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             )
 
         # Hybrid tree verification: allocate 3D split-KV softmax scratch ONLY
-        # when speculative tree verification is enabled on CUDA unquantized KV.
+        # when speculative tree verification is enabled.
         self._tree_seq_threshold_3D: int = 0
         self._tree_num_par_softmax_segments: int = 0
         self._tree_max_seqs_64_segments: int = 0
@@ -1021,11 +1021,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         self._tree_softmax_segm_expsum: torch.Tensor | None = None
         speculative_config = vllm_config.speculative_config
         if (
-            current_platform.is_cuda()
-            and self.dcp_world_size == 1
-            and speculative_config is not None
+            speculative_config is not None
             and speculative_config.tree_num_drafts is not None
-            and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
         ):
             (
                 self._tree_seq_threshold_3D,
@@ -1088,21 +1085,21 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             and not is_tree_verify
         )
 
-        if self.aot_sliding_window is None:
+        if aot_schedule and self.aot_sliding_window is None:
             self.aot_sliding_window = (-1, -1)
             # For the AOT scheduler we need the sliding window value to be
             # constant for all layers to. We have to populate this on the first
-            # build() call so the layers are constructed (cannot populate)
-            # in __init__.
-            if aot_schedule:
-                sliding_window_configs = _get_sliding_window_configs(self.vllm_config)
-                if len(sliding_window_configs) == 1:
-                    sliding_window_config = sliding_window_configs.pop()
-                    if sliding_window_config is not None:
-                        self.aot_sliding_window = sliding_window_config
-                elif len(sliding_window_configs) > 1:
-                    self.aot_schedule = False
-                    aot_schedule = False
+            # AOT build() call so the layers are constructed (cannot populate
+            # in __init__) and a preceding hybrid tree-verify capture never
+            # locks sliding window to (-1, -1).
+            sliding_window_configs = _get_sliding_window_configs(self.vllm_config)
+            if len(sliding_window_configs) == 1:
+                sliding_window_config = sliding_window_configs.pop()
+                if sliding_window_config is not None:
+                    self.aot_sliding_window = sliding_window_config
+            elif len(sliding_window_configs) > 1:
+                self.aot_schedule = False
+                aot_schedule = False
 
         max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
         if (
@@ -1277,11 +1274,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             attn_metadata.spec_tree_ancestor_masks = (
                 common_attn_metadata.spec_tree_ancestor_masks
             )
-            if (
-                self._tree_softmax_segm_output is not None
-                and self._tree_softmax_segm_max is not None
-                and self._tree_softmax_segm_expsum is not None
-            ):
+            if self._tree_softmax_segm_output is not None:
+                assert self._tree_softmax_segm_max is not None
+                assert self._tree_softmax_segm_expsum is not None
                 (
                     num_segments,
                     segm_out,
@@ -1347,11 +1342,7 @@ class FlashAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
     ) -> tuple[tuple[bool, str], ...]:
         return (
             (not current_platform.is_cuda(), "non-CUDA FlashAttention platforms"),
-            (self.dcp_world_size > 1, f"DCP (dcp_world_size={self.dcp_world_size})"),
-            (
-                getattr(layer, "kv_cache_update_bypass", False),
-                "kv_cache_update_bypass",
-            ),
+            (layer.kv_cache_update_bypass, "kv_cache_update_bypass"),
         )
 
     def __init__(
@@ -1588,7 +1579,6 @@ class FlashAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
                 value_cache=value_cache,
                 output=output,
                 attn_metadata=attn_metadata,
-                output_scale=output_scale,
             )
 
         if is_quantized_kv_cache(self.kv_cache_dtype):
