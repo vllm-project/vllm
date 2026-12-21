@@ -49,10 +49,6 @@ from vllm.model_executor.layers.fused_moe.eep_reconfigure import (
     make_eep_staged_quant_method,
 )
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    UnsupportedQuantForIPCError,
-    check_ipc_quant_support,
-)
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.utils import weights_already_processed, weights_from_peers
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
@@ -60,6 +56,10 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
 )
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.platforms import current_platform
+from vllm.preload.protocol import (
+    UnsupportedQuantForIPCError,
+    check_ipc_quant_support,
+)
 from vllm.utils import is_moe_layer
 from vllm.v1.engine import ReconfigureDistributedRequest, ReconfigureRankType
 from vllm.v1.worker.dp_utils import skip_dp_coordination
