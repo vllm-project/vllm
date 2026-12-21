@@ -1628,6 +1628,7 @@ package_data = {
         # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
         "model_executor/layers/mamba/ops/*.ll",
         "kernels/helion/configs/*/*.json",
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/*.json",
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
