@@ -20,10 +20,10 @@ from vllm.utils.watch_dog import (
 @pytest.fixture(autouse=True)
 def _reset_global_watch_dog():
     original_singleton = watch_dog_module._watch_dog
-    original_handler = ThreadedWatchDog.handler
+    original_handlers = list(ThreadedWatchDog.handlers)
     yield
     watch_dog_module._watch_dog = original_singleton
-    ThreadedWatchDog.handler = original_handler
+    ThreadedWatchDog.handlers = original_handlers
 
 
 def _make_watch_dog(dump_dir, **kwargs) -> ThreadedWatchDog:
@@ -43,10 +43,23 @@ def _run_check_loop(wd: ThreadedWatchDog, ticks: int) -> int:
 
 def test_check_loop_dumps_once_per_stall(tmp_path):
     wd = _make_watch_dog(tmp_path)
-    wd.timeout = 0
+    # Use a negative timeout so the elapsed-time comparison is true regardless
+    # of the monotonic clock resolution.
+    wd.timeout = -2
+    wd.last_feed_time = time.monotonic() - 1
     assert _run_check_loop(wd, ticks=3) == 1
-    # A new feed followed by another stall dumps again.
+    # Without a new feed the same stall must not dump again.
+    assert _run_check_loop(wd, ticks=3) == 0
+
+
+def test_check_loop_dumps_again_after_new_feed(tmp_path):
+    wd = _make_watch_dog(tmp_path)
+    wd.timeout = -2
+    wd.last_feed_time = time.monotonic() - 1
+    assert _run_check_loop(wd, ticks=3) == 1
+    # A feed after the previous dump opens a fresh timeout window.
     wd.feed()
+    wd.last_timeout_log = wd.last_feed_time - 1
     assert _run_check_loop(wd, ticks=3) == 1
 
 
@@ -62,6 +75,39 @@ def test_disable_suspends_detection_and_restarts_window(tmp_path):
     with wd.disable():
         assert _run_check_loop(wd, ticks=3) == 0
     assert _run_check_loop(wd, ticks=3) == 0
+
+
+def test_wait_overrides_timeout_then_restores_configured_value(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=60)
+    with wd.wait(5):
+        assert wd.timeout == 5
+    assert wd.timeout == 60
+
+
+def test_wait_starts_fresh_budget_on_entry_and_exit(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=60)
+    # A stale feed must not eat into the budget granted by the context.
+    wd.last_feed_time = time.monotonic() - 3600
+    with wd.wait(600):
+        assert _run_check_loop(wd, ticks=1) == 0
+        # Simulate a long body that outlives the configured timeout.
+        wd.last_feed_time = time.monotonic() - 3600
+    # Exiting restarts the window too, so detection does not fire immediately.
+    assert _run_check_loop(wd, ticks=1) == 0
+
+
+def test_wait_restores_timeout_when_body_raises(tmp_path):
+    wd = _make_watch_dog(tmp_path, timeout=60)
+    with pytest.raises(RuntimeError, match="boom"), wd.wait(5):
+        assert wd.timeout == 5
+        raise RuntimeError("boom")
+    assert wd.timeout == 60
+
+
+def test_noop_watch_dog_wait_is_a_noop_context():
+    wd = NoopWatchDog()
+    with wd.wait(5) as value:
+        assert value is None
 
 
 def test_handle_failure_appends_numbered_dumps(tmp_path):
@@ -97,21 +143,45 @@ def test_handle_failure_does_not_raise_on_error(tmp_path):
     logger.warning.assert_called_once()
 
 
-def test_start_watch_dog_without_dump_dir_stays_noop():
-    logger = MagicMock()
-    wd = start_watch_dog("engine_0", WatchdogConfig(), logger)
-    assert isinstance(wd, NoopWatchDog)
-    assert wd is get_watch_dog()
-    logger.info.assert_not_called()
-
-
-def test_start_watch_dog_with_dump_dir(tmp_path):
-    config = WatchdogConfig(dump_dir=str(tmp_path))
+def test_start_watch_dog_disabled_leaves_singleton_untouched():
     with patch("faulthandler.enable") as enable:
-        wd = start_watch_dog("worker_1", config, MagicMock())
-    assert isinstance(wd, ThreadedWatchDog)
+        assert start_watch_dog("engine_0", WatchdogConfig(), MagicMock()) is None
+    assert not isinstance(get_watch_dog(), ThreadedWatchDog)
+    enable.assert_not_called()
+
+
+def test_start_watch_dog_without_dump_dir_starts_threaded():
+    # Detection is enabled independently of stack dumping.
+    config = WatchdogConfig(enable=True)
+    logger = MagicMock()
+    with patch("faulthandler.enable") as enable:
+        start_watch_dog("engine_0", config, logger)
+    wd = get_watch_dog()
     try:
-        assert wd is get_watch_dog()
+        assert isinstance(wd, ThreadedWatchDog)
+        assert wd.dump_dir == ""
+        assert not hasattr(wd, "dump_file")
+        assert wd.thread is not None and wd.thread.is_alive()
+        enable.assert_not_called()
+        # The first log call reports the effective config; start() adds a
+        # second "Started thread" line.
+        assert logger.info.call_args_list[0].args == (
+            "[Watchdog]Start with config: %s",
+            config,
+        )
+    finally:
+        wd.stop()
+
+
+def test_start_watch_dog_with_dump_dir_and_dump_on_termination(tmp_path):
+    config = WatchdogConfig(
+        enable=True, dump_dir=str(tmp_path), dump_on_termination=True
+    )
+    with patch("faulthandler.enable") as enable:
+        start_watch_dog("worker_1", config, MagicMock())
+    wd = get_watch_dog()
+    try:
+        assert isinstance(wd, ThreadedWatchDog)
         enable.assert_called_once_with(all_threads=True)
         assert wd.thread is not None
         assert wd.thread.is_alive() and wd.thread.daemon
@@ -119,6 +189,20 @@ def test_start_watch_dog_with_dump_dir(tmp_path):
         assert os.path.exists(
             tmp_path / f"VLLM_STACK_DUMP_for_worker_1_{os.getpid()}.log"
         )
+    finally:
+        wd.stop()
+
+
+def test_start_watch_dog_without_dump_on_termination_keeps_faulthandler_off(
+    tmp_path,
+):
+    config = WatchdogConfig(enable=True, dump_dir=str(tmp_path))
+    with patch("faulthandler.enable") as enable:
+        start_watch_dog("worker_1", config, MagicMock())
+    wd = get_watch_dog()
+    try:
+        assert isinstance(wd, ThreadedWatchDog)
+        enable.assert_not_called()
     finally:
         wd.stop()
 
@@ -137,7 +221,7 @@ def test_dump_stack_writes_threads_in_reverse_order(tmp_path, monkeypatch):
     assert tids == [33, 22, 11]
 
 
-def test_set_handler_is_classmethod_shared_across_instances(tmp_path):
+def test_register_handler_is_classmethod_shared_across_instances(tmp_path):
     calls = []
 
     def handler(reason):
@@ -145,38 +229,48 @@ def test_set_handler_is_classmethod_shared_across_instances(tmp_path):
 
     wd_a = _make_watch_dog(tmp_path / "a")
     wd_b = _make_watch_dog(tmp_path / "b")
-    # Install via the classmethod; the handler is shared on the class.
-    # Use `type(wd_b).handler` to bypass the function descriptor, which would
-    # otherwise auto-bind a plain function into a fresh bound method.
-    wd_a.set_handler(handler)
-    assert ThreadedWatchDog.handler is handler
-    assert type(wd_b).handler is handler
+    # Handlers live on the class, so two independent instances share them.
+    wd_a.register_handler(handler)
+    assert handler in ThreadedWatchDog.handlers
+    assert wd_b.handlers is ThreadedWatchDog.handlers
 
     wd_a.handle_failure("reason-a")
     wd_b.handle_failure("reason-b")
     assert calls == ["reason-a", "reason-b"]
 
 
-def test_handle_failure_invokes_class_installed_handler(tmp_path):
-    handler = MagicMock()
-    ThreadedWatchDog.set_handler(handler)
+def test_register_handler_accumulates_multiple_handlers_in_order(tmp_path):
+    calls = []
+    ThreadedWatchDog.register_handler(lambda reason: calls.append(("a", reason)))
+    ThreadedWatchDog.register_handler(lambda reason: calls.append(("b", reason)))
     wd = _make_watch_dog(tmp_path)
     wd.handle_failure("feed timeout")
-    handler.assert_called_once_with("feed timeout")
+    assert calls == [("a", "feed timeout"), ("b", "feed timeout")]
+
+
+def test_handle_failure_invokes_all_registered_handlers(tmp_path):
+    first = MagicMock()
+    second = MagicMock()
+    ThreadedWatchDog.register_handler(first)
+    ThreadedWatchDog.register_handler(second)
+    wd = _make_watch_dog(tmp_path)
+    wd.handle_failure("feed timeout")
+    first.assert_called_once_with("feed timeout")
+    second.assert_called_once_with("feed timeout")
     assert os.path.exists(wd.dump_file)
 
 
 def test_handle_failure_invokes_plain_function_handler(tmp_path):
-    # Regression: installing a plain `def` (or lambda) on `cls.handler` must
-    # not be auto-bound by the function descriptor into a bound method, which
-    # would make `handler(reason)` become `handler(self, reason)` and raise
-    # TypeError. See vllm/utils/watch_dog.py::handle_failure.
+    # Regression: a plain `def` (or lambda) registered on the class must not be
+    # auto-bound by the function descriptor, which would make `handler(reason)`
+    # become `handler(self, reason)` and raise TypeError. See
+    # vllm/utils/watch_dog.py::handle_failure.
     calls = []
 
     def handler(reason):
         calls.append(reason)
 
-    ThreadedWatchDog.set_handler(handler)
+    ThreadedWatchDog.register_handler(handler)
     wd = _make_watch_dog(tmp_path)
     wd.handle_failure("feed timeout")
     assert calls == ["feed timeout"]
@@ -187,7 +281,7 @@ def test_handle_failure_invokes_lambda_handler(tmp_path):
     # test_handle_failure_invokes_plain_function_handler, exercised through
     # a lambda since lambdas are a common real-world handler.
     calls = []
-    ThreadedWatchDog.set_handler(lambda reason: calls.append(reason))
+    ThreadedWatchDog.register_handler(lambda reason: calls.append(reason))
     wd = _make_watch_dog(tmp_path)
     wd.handle_failure("feed timeout")
     assert calls == ["feed timeout"]
