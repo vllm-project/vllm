@@ -599,6 +599,7 @@ class EngineArgs:
     gpu_memory_utilization: float | None = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     enable_extensible_kv_cache: bool | None = CacheConfig.enable_extensible_kv_cache
+    kv_cache_host_pinned: bool = CacheConfig.kv_cache_host_pinned
     max_num_batched_tokens: int | None = None
     max_num_scheduled_tokens: int | None = None
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
@@ -606,6 +607,7 @@ class EngineArgs:
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
+    enable_prefill_progress: bool = SchedulerConfig.enable_prefill_progress
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
     max_num_inflight_kv_loads: int | None = SchedulerConfig.max_num_inflight_kv_loads
@@ -1448,6 +1450,9 @@ class EngineArgs:
             "--enable-extensible-kv-cache",
             **cache_kwargs["enable_extensible_kv_cache"],
         )
+        cache_group.add_argument(
+            "--kv-cache-host-pinned", **cache_kwargs["kv_cache_host_pinned"]
+        )
         cache_group.add_argument("--kv-cache-dtype", **cache_kwargs["cache_dtype"])
         cache_group.add_argument(
             "--num-gpu-blocks-override", **cache_kwargs["num_gpu_blocks_override"]
@@ -1841,6 +1846,10 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--pp-microbatch-min-tokens",
             **scheduler_kwargs["pp_microbatch_min_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--enable-prefill-progress",
+            **scheduler_kwargs["enable_prefill_progress"],
         )
         # multi-step scheduling has been removed; corresponding arguments
         # are no longer supported.
@@ -2436,6 +2445,7 @@ class EngineArgs:
             gpu_memory_utilization=self.gpu_memory_utilization,
             kv_cache_memory_bytes=self.kv_cache_memory_bytes,
             enable_extensible_kv_cache=self.enable_extensible_kv_cache,  # type: ignore[arg-type]
+            kv_cache_host_pinned=self.kv_cache_host_pinned,
             cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
             is_attention_free=model_config.is_attention_free,
             num_gpu_blocks_override=self.num_gpu_blocks_override,
@@ -2819,6 +2829,7 @@ class EngineArgs:
                 self.long_prefill_token_threshold_adaptive
             ),
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
+            enable_prefill_progress=self.enable_prefill_progress,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
