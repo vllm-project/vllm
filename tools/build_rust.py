@@ -103,7 +103,8 @@ def stamp_version(binary: Path, version: str) -> None:
     embed the version: ~130 s -> ~1 s per commit.
     """
     payload = version.encode()
-    if len(payload) > VERSION_SLOT_LEN:
+    # Keep a NUL terminator, which `vllm-build-info` reads up to.
+    if len(payload) >= VERSION_SLOT_LEN:
         raise ValueError(f"Version does not fit the version slot: {version!r}")
     data = bytearray(binary.read_bytes())
     count = data.count(VERSION_SLOT_MAGIC)
@@ -122,8 +123,9 @@ def main() -> None:
     if sys.argv[1:2] == ["--stamp"]:
         if version is None:
             sys.exit("No vLLM version to stamp: no Git metadata found")
-        for binary in sys.argv[2:]:
-            stamp_version(Path(binary), version)
+        if len(sys.argv) != 3:
+            sys.exit("Usage: build_rust.py --stamp <binary>")
+        stamp_version(Path(sys.argv[2]), version)
         return
     build_binary(sys.argv[1:])
 
