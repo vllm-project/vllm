@@ -25,8 +25,10 @@ from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     _backend_incompatibility_reason,
     _convert_moe_wna16_humming_tensors,
+    _prefer_humming_on_sm12x,
     convert_to_wna16_moe_kernel_format,
     map_wna16_backend,
+    select_wna16_moe_backend,
 )
 from vllm.model_executor.layers.quantization import moe_wna16
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
@@ -35,11 +37,101 @@ from vllm.model_executor.layers.quantization.moe_wna16 import (
     MoeWNA16Config,
     MoeWNA16Method,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kInt4Static
 from vllm.platforms import current_platform
 
 
 def test_map_wna16_backend_supports_triton():
     assert map_wna16_backend("triton") == WNA16MoEBackend.TRITON
+
+
+def _sm12x_quant_config(name):
+    return {
+        "awq": lambda: AutoAWQConfig(4, 128, True, False),
+        "awq_symmetric": lambda: AutoAWQConfig(4, 128, False, False),
+        "awq_g64": lambda: AutoAWQConfig(4, 64, True, False),
+        "gptq": lambda: AutoGPTQConfig.from_config(
+            {"bits": 4, "group_size": 128, "desc_act": False, "sym": True}
+        ),
+        "compressed_tensors_asymmetric": lambda: QuantizationArgs(
+            num_bits=4, symmetric=False, group_size=128
+        ),
+        "moe_wna16_gptq": lambda: MoeWNA16Config.from_config(
+            {"quant_method": "gptq", "bits": 4, "group_size": 128, "sym": False}
+        ),
+    }[name]()
+
+
+_CUDA_ORDER = [
+    WNA16MoEBackend.FLASHINFER_TRTLLM,
+    WNA16MoEBackend.MARLIN,
+    WNA16MoEBackend.BATCHED_MARLIN,
+    WNA16MoEBackend.TRITON,
+    WNA16MoEBackend.HUMMING,
+    WNA16MoEBackend.EMULATION,
+]
+_HUMMING_FIRST_ORDER = [
+    WNA16MoEBackend.FLASHINFER_TRTLLM,
+    WNA16MoEBackend.HUMMING,
+    WNA16MoEBackend.MARLIN,
+    WNA16MoEBackend.BATCHED_MARLIN,
+    WNA16MoEBackend.TRITON,
+    WNA16MoEBackend.EMULATION,
+]
+
+
+@pytest.mark.parametrize(
+    ("capability", "quant", "dtype", "use_ep", "expected"),
+    [
+        (120, "awq", torch.bfloat16, False, _HUMMING_FIRST_ORDER),
+        (121, "awq", torch.bfloat16, False, _HUMMING_FIRST_ORDER),
+        (100, "awq", torch.bfloat16, False, _CUDA_ORDER),
+        (90, "awq", torch.bfloat16, False, _CUDA_ORDER),
+        (120, "awq", torch.float16, False, _CUDA_ORDER),
+        (120, "awq", torch.bfloat16, True, _CUDA_ORDER),
+        (120, "awq_symmetric", torch.bfloat16, False, _CUDA_ORDER),
+        (120, "awq_g64", torch.bfloat16, False, _CUDA_ORDER),
+        (120, "gptq", torch.bfloat16, False, _CUDA_ORDER),
+        (120, "compressed_tensors_asymmetric", torch.bfloat16, False, _CUDA_ORDER),
+        (120, "moe_wna16_gptq", torch.bfloat16, False, _CUDA_ORDER),
+    ],
+)
+def test_wna16_prefers_humming_for_awq_on_sm12x(
+    capability, quant, dtype, use_ep, expected
+):
+    """On SM12x Humming moves directly ahead of Marlin only for AWQ int4
+    group-128 experts with zero points, bfloat16 activations and no expert
+    parallelism; every other case keeps the order it was given."""
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    config = make_dummy_moe_config(in_dtype=dtype)
+    config.moe_parallel_config.use_ep = use_ep
+    backends = list(_CUDA_ORDER)
+    assert (
+        _prefer_humming_on_sm12x(
+            backends, config, _sm12x_quant_config(quant), capability
+        )
+        == expected
+    )
+    assert backends == _CUDA_ORDER
+
+
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda() and current_platform.is_device_capability_family(120)
+    ),
+    reason="Humming is preferred for AWQ MoE only on SM12x",
+)
+def test_select_wna16_moe_backend_picks_humming_for_awq_on_sm12x():
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    config = make_dummy_moe_config(
+        num_experts=8, hidden_dim=1024, intermediate_size=1024
+    )
+    backend, _ = select_wna16_moe_backend(
+        config, kInt4Static, AutoAWQConfig(4, 128, True, False), True, False
+    )
+    assert backend == WNA16MoEBackend.HUMMING
 
 
 @pytest.mark.parametrize(
