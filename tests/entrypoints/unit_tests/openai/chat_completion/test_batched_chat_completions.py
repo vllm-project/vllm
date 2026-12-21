@@ -71,22 +71,33 @@ async def _generator(
     yield _make_request_output(prompt_idx, text, prompt_token_ids)
 
 
+@pytest.fixture
+def serving() -> OpenAIServingChatBatch:
+    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    engine = MagicMock(spec=AsyncLLM)
+    engine.model_config = config.model_config
+    engine.input_processor = None
+    engine.renderer = HfRenderer(config, tokenizer=None)
+    return OpenAIServingChatBatch(
+        engine,
+        OpenAIServingModels(engine, BASE_MODEL_PATHS),
+        response_role="assistant",
+        online_renderer=OnlineRenderer(
+            engine.model_config, engine.renderer, request_logger=None
+        ),
+        request_logger=None,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_batched_echo_does_not_prepend_user_prompt() -> None:
+async def test_batched_echo_does_not_prepend_user_prompt(serving) -> None:
     """Echo must only echo the assistant turn, never the user's prompt.
 
     With `add_generation_prompt` (the default) the response role is `assistant`
     while the last conversation message is the user's, so there is nothing to
     echo; without the role check the user prompt leaks into the answer.
     """
-    serving = OpenAIServingChatBatch.__new__(OpenAIServingChatBatch)
-    serving.response_role = "assistant"
-    serving.system_fingerprint = None
-    serving.enable_prompt_tokens_details = False
-    serving._include_reasoning_tokens_details = False
-    serving.enable_log_outputs = False
-
     conversations = [[{"role": "user", "content": "USER PROMPT"}]]
     request = BatchChatCompletionRequest(
         model="test-model",
@@ -110,15 +121,8 @@ async def test_batched_echo_does_not_prepend_user_prompt() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_batched_echo_prepends_matching_assistant_prefix() -> None:
+async def test_batched_echo_prepends_matching_assistant_prefix(serving) -> None:
     """A trailing assistant turn is a real prefix and must still be echoed."""
-    serving = OpenAIServingChatBatch.__new__(OpenAIServingChatBatch)
-    serving.response_role = "assistant"
-    serving.system_fingerprint = None
-    serving.enable_prompt_tokens_details = False
-    serving._include_reasoning_tokens_details = False
-    serving.enable_log_outputs = False
-
     conversations = [
         [
             {"role": "user", "content": "USER PROMPT"},
@@ -271,11 +275,12 @@ def test_batch_rejects_kv_transfer_prompt_token_ids():
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
-async def test_batched_parser_receives_each_prompt_prefix() -> None:
+async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
     prefixes = []
 
     class RecordingParser:
-        def __init__(self, *args, **kwargs):
+        def __init__(self, *args, model_config, **kwargs):
+            assert model_config is serving.model_config
             self.prompt_token_ids = None
 
         def set_prompt_token_ids(self, prompt_token_ids):
@@ -288,17 +293,7 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
         def count_reasoning_tokens(self, token_ids):
             return 0
 
-    serving = OpenAIServingChatBatch.__new__(OpenAIServingChatBatch)
-    serving.response_role = "assistant"
-    serving.system_fingerprint = None
-    serving.enable_prompt_tokens_details = False
-    serving._include_reasoning_tokens_details = False
-    serving.enable_log_outputs = False
-    serving.online_renderer = MagicMock()
-    serving.renderer = HfRenderer(
-        MockVllmConfig(MockModelConfig(), parallel_config=MockParallelConfig()),
-        tokenizer=None,
-    )
+    serving.parser_cls = RecordingParser
 
     request = BatchChatCompletionRequest(
         model="test-model",
@@ -315,7 +310,6 @@ async def test_batched_parser_receives_each_prompt_prefix() -> None:
         all_conversations=request.messages,
         tokenizer=object(),
         request_metadata=RequestResponseMetadata(request_id="req-prefix"),
-        parser_cls=RecordingParser,
     )
 
     assert prefixes == [[1], [2]]
