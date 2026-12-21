@@ -55,7 +55,6 @@ def test_sm120_backend_uses_dedicated_backend_name() -> None:
 def test_sm120_dense_prefill_requires_rope_tail(monkeypatch) -> None:
     monkeypatch.setattr(fi_utils, "has_flashinfer_sparse_mla_sm120", lambda: True)
     vllm_config = _fake_vllm_config("deepseek_v32")
-    vllm_config.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
 
     def build_impl(qk_rope_head_dim: int):
         def fake_common_init(self, *args, **kwargs) -> None:
