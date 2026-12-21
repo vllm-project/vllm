@@ -915,6 +915,8 @@ def _cache_inputs_kernel(
     last_token_indices_ptr,
     num_cached_tokens_ptr,
     query_start_loc_ptr,
+    max_num_reqs,
+    num_tokens,
     num_speculative_steps,
     hidden_size,
     BLOCK_SIZE: tl.constexpr,
@@ -926,12 +928,18 @@ def _cache_inputs_kernel(
     mask = block < hidden_size
 
     req_state_idx = tl.load(idx_mapping_ptr + req_idx)
-    if req_state_idx < 0:
-        # Skip cudagraph padded requests.
+    if req_state_idx < 0 or req_state_idx >= max_num_reqs:
+        # Skip cudagraph padded requests and out-of-range request rows.
         return
 
     query_start = tl.load(query_start_loc_ptr + req_idx)
     last_token_index = tl.load(last_token_indices_ptr + req_idx)
+    if (
+        query_start < 0
+        or last_token_index < query_start
+        or last_token_index >= num_tokens
+    ):
+        return
 
     # Snapshot the last num_speculative_steps - 1 input draft token ids/hidden
     # states and embeddings (for MM models), indexed by request state. These
@@ -1006,6 +1014,20 @@ def cache_inputs(
 ) -> None:
     hidden_size = draft_input_hidden_states.shape[-1]
     hidden_block_size = 1024
+    max_num_reqs = min(
+        cached_draft_input_ids.shape[0],
+        cached_target_hidden_states.shape[0],
+        num_cached_tokens.shape[0],
+    )
+    num_tokens = min(
+        input_buffers.input_ids.numel(),
+        draft_input_hidden_states.shape[0],
+    )
+    if use_input_embeds:
+        assert draft_input_embeds is not None
+        assert cached_draft_input_embeds is not None
+        num_tokens = min(num_tokens, draft_input_embeds.shape[0])
+        max_num_reqs = min(max_num_reqs, cached_draft_input_embeds.shape[0])
     _cache_inputs_kernel[(num_reqs, triton.cdiv(hidden_size, hidden_block_size))](
         input_buffers.input_ids,
         draft_input_embeds,
@@ -1028,6 +1050,8 @@ def cache_inputs(
         last_token_indices,
         num_cached_tokens,
         input_buffers.query_start_loc,
+        max_num_reqs,
+        num_tokens,
         num_speculative_steps,
         hidden_size,
         BLOCK_SIZE=hidden_block_size,
