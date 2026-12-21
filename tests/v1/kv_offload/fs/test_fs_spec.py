@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for FSOffloadingSpec's access_mode configuration."""
 
+import dataclasses
+
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
 
 
@@ -41,6 +44,25 @@ def test_access_mode_sets_direction(tmp_path, access_mode, can_read, can_write):
     assert spec.access_mode.can_write is can_write
 
 
+def test_rejects_canonical_layout(tmp_path):
+    """FS workers write local per-rank pages, so a canonical namespace shared
+    by all TP ranks would let ranks load each other's KV; fail at startup."""
+    config = dataclasses.replace(
+        make_offloading_config(
+            spec_name="FSOffloadingSpec",
+            cpu_bytes_to_use=None,
+            rank=1,
+            world_size=2,
+            canonical_layout=True,
+            is_parallelism_agnostic=True,
+            extra_config={"root_dir": str(tmp_path)},
+        ),
+        kv_cache_layout="LBHNC",
+    )
+    with pytest.raises(ValueError, match="canonical_layout is not supported"):
+        OffloadingSpecFactory.create_spec(config)
+
+
 @pytest.mark.parametrize("access_mode", ["both", "ro", ""])
 def test_invalid_access_mode_raises_at_construction(tmp_path, access_mode):
     with pytest.raises(ValueError, match="Invalid access_mode"):
@@ -52,7 +74,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     job for a manager that cannot write. The manager keeps no direction state
     of its own, so it still accepts a store if called directly."""
     spec = _make_spec(tmp_path, access_mode="read")
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(

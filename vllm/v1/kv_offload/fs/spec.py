@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Spec for direct device <-> filesystem offloading."""
 
+from collections.abc import Mapping
+from typing import Any
+
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     OffloadingManager,
+    OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
 )
@@ -19,6 +23,18 @@ from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManage
 class FSOffloadingSpec(OffloadingSpec):
     """Offloads KV directly between device memory and files, with the worker
     backend picked by the fs_backend key (see FSWorkerFactory)."""
+
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"root_dir", "fs_index_size"}
+
+    @classmethod
+    @override
+    def get_extra_config_keys(cls, extra_config: Mapping[str, Any]) -> frozenset[str]:
+        worker_cls = FSWorkerFactory.get_worker_cls(extra_config)
+        return (
+            cls.extra_config_keys
+            | FSWorkerFactory.extra_config_keys
+            | worker_cls.extra_config_keys
+        )
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
@@ -44,7 +60,9 @@ class FSOffloadingSpec(OffloadingSpec):
         self._worker: OffloadingWorker | None = None
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         if self._manager is None:
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,

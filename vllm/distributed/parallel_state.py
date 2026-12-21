@@ -28,8 +28,8 @@ import gc
 import pickle
 import weakref
 from collections import deque, namedtuple
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from math import gcd
@@ -53,6 +53,7 @@ from vllm.distributed.utils import (
     cpu_all_reduce_,
     create_tcp_store,
     get_cached_tcp_store_client,
+    stateless_destroy_torch_distributed_process_group,
 )
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -63,6 +64,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config.parallel import ParallelGroup
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -90,8 +92,8 @@ class _RetainedHandle:
 
     `wait` must be idempotent: gloo `Work.wait()` is single-shot for
     point-to-point operations — calling it a second time on an already
-    completed send blocks forever (verified empirically). Both the worker's
-    top-of-step drain of `_pp_send_work` and `_reap_completed_isends`
+    completed send blocks forever (verified empirically). Both the NCCL PP
+    transport's `wait_sends` and `_reap_completed_isends`
     may wait the same entry's metadata handle, so the second caller must
     not re-wait the underlying works.
     """
@@ -160,6 +162,19 @@ def _get_unique_name(name: str) -> str:
 _groups: dict[str, Callable[[], "GroupCoordinator | None"]] = {}
 
 
+def _uses_nccl_symm_mem(device: torch.device, group: ProcessGroup | None) -> bool:
+    """Whether this process selected PyTorch's NCCL symmetric-memory backend."""
+    from vllm.distributed.device_communicators.symm_mem import (
+        uses_nccl_symm_mem_backend,
+    )
+
+    return (
+        group is not None
+        and uses_nccl_symm_mem_backend(device)
+        and "nccl" in str(torch.distributed.get_backend(group))
+    )
+
+
 def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
@@ -204,14 +219,6 @@ def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return group._all_reduce_out_place(tensor)
 
 
-def vocab_all_to_all(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
-    """Exchange equal-sized row blocks without tracing into the communicator."""
-    group = _groups[group_name]()
-    if group is None or group.device_communicator is None:
-        raise ValueError(f"No device communicator for {group_name}")
-    return group.device_communicator.all_to_all_single(tensor)
-
-
 def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
     return torch.empty_like(tensor)
 
@@ -250,6 +257,18 @@ def all_gather_fake(
     new_shape = list(tensor.shape)
     new_shape[dim] = tensor.shape[dim] * world_size
     return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
+
+
+def all_to_all_single(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    assert group_name in _groups, f"Group {group_name} is not found."
+    group = _groups[group_name]()
+    if group is None:
+        raise ValueError(f"Group {group_name} is destroyed.")
+    return group._all_to_all_single_out_place(tensor, None, None)
+
+
+def all_to_all_single_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    return torch.empty_like(tensor)
 
 
 def patched_fused_scaled_matmul_reduce_scatter_fake(
@@ -411,12 +430,6 @@ direct_register_custom_op(
 )
 
 direct_register_custom_op(
-    op_name="vocab_all_to_all",
-    op_func=vocab_all_to_all,
-    fake_impl=all_reduce_fake,
-)
-
-direct_register_custom_op(
     op_name="reduce_scatter",
     op_func=reduce_scatter,
     fake_impl=reduce_scatter_fake,
@@ -428,6 +441,12 @@ direct_register_custom_op(
     fake_impl=all_gather_fake,
 )
 
+direct_register_custom_op(
+    op_name="all_to_all_single",
+    op_func=all_to_all_single,
+    fake_impl=all_to_all_single_fake,
+)
+
 # TODO: Remove this once the pytorch fix
 # (https://github.com/pytorch/pytorch/pull/165086) gets released,
 # in either 2.9.1 or 2.10
@@ -436,6 +455,23 @@ direct_register_custom_op(
     op_func=patched_fused_scaled_matmul_reduce_scatter,
     fake_impl=patched_fused_scaled_matmul_reduce_scatter_fake,
 )
+
+
+class _RetiredDeviceGroup(ProcessGroup):
+    """Placeholder rejecting access to a retired device process group."""
+
+    def __init__(self, original: ProcessGroup, unique_name: str):
+        super().__init__(original.rank(), original.size())
+        self._retired_message = (  # unref: ignore[unused-attribute]
+            f"Device collectives for {unique_name!r} are retired"
+        )
+
+    def __getattribute__(self, name: str) -> Any:
+        raise RuntimeError(super().__getattribute__("_retired_message"))
+
+    def __hash__(self) -> int:
+        # PyTorch looks up rank mappings before invoking some collectives.
+        raise RuntimeError(super().__getattribute__("_retired_message"))
 
 
 class GroupCoordinator:
@@ -535,9 +571,6 @@ class GroupCoordinator:
         assert self_cpu_group is not None
         assert self_device_group is not None
 
-        self.group_ranks = group_ranks
-        self.torch_distributed_backend = torch_distributed_backend
-
         self.cpu_group = self_cpu_group
         self.device_group = self_device_group
 
@@ -565,6 +598,12 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
+        if self.world_size > 1 and _uses_nccl_symm_mem(self.device, self.device_group):
+            # The NCCL symmetric-memory backend rendezvouses through the group's
+            # NCCL communicator, which PyTorch creates on the first collective.
+            torch.distributed.barrier(
+                group=self.device_group, device_ids=[self.device.index]
+            )
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
@@ -605,28 +644,6 @@ class GroupCoordinator:
         # attribute init because some subclasses replicate ``__init__``
         # without calling ``super().__init__``.
         self._pending_isends: deque[tuple[list[Handle], list[torch.Tensor]]] = deque()
-
-    def make_sibling_device_group(self, group_desc: str | None = None) -> ProcessGroup:
-        """Create a new device-side ProcessGroup with the same per-rank membership
-        as this coordinator's `device_group`, but backed by a distinct communicator.
-        This is a collective call: every world rank must invoke it. Used where we
-        want to issue ops that can run concurrently with ops on `device_group`.
-        """
-        from vllm.distributed.utils import get_distributed_timeout_or_none
-
-        device_timeout = get_distributed_timeout_or_none()
-        sibling: ProcessGroup | None = None
-        for ranks in self.group_ranks:
-            pg = torch.distributed.new_group(
-                ranks,
-                backend=self.torch_distributed_backend,
-                group_desc=group_desc,
-                timeout=device_timeout,
-            )
-            if self.rank in ranks:
-                sibling = pg
-        assert sibling is not None
-        return sibling
 
     def create_mq_broadcaster(
         self, writer_rank=0, external_writer_handle=None, blocking=True
@@ -716,7 +733,7 @@ class GroupCoordinator:
             )
             ca_comm = self.device_communicator.ca_comm
             if ca_comm is not None:
-                maybe_ca_context = ca_comm.capture()  # type: ignore
+                maybe_ca_context = ca_comm.capture()
             if isinstance(self.device_communicator, CudaCommunicator):
                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
                 if fi_pcie_ipc_ar_comm is not None:
@@ -725,7 +742,7 @@ class GroupCoordinator:
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
             if aiter_ar_comm is not None:
-                maybe_aiter_ar_context = aiter_ar_comm.capture()  # type: ignore
+                maybe_aiter_ar_context = aiter_ar_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -855,6 +872,36 @@ class GroupCoordinator:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.reduce_scatter(input_, dim)
+
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        if (
+            self.use_custom_op_call
+            and output_split_sizes is None
+            and input_split_sizes is None
+        ):
+            return torch.ops.vllm.all_to_all_single(input_, group_name=self.unique_name)
+        return self._all_to_all_single_out_place(
+            input_, output_split_sizes, input_split_sizes
+        )
+
+    def _all_to_all_single_out_place(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        return self.device_communicator.all_to_all_single(
+            input_, output_split_sizes, input_split_sizes
+        )
 
     def gather(
         self, input_: torch.Tensor, dst: int = 0, dim: int = -1
@@ -1222,9 +1269,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            self.device_communicator.send_tensor_dict(  # type: ignore
-                tensor_dict, dst
-            )
+            self.device_communicator.send_tensor_dict(tensor_dict, dst)
             return []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1337,9 +1382,7 @@ class GroupCoordinator:
             if self.device_communicator is None:
                 raise ValueError("No device communicator found")
             # custom device communicator path is synchronous
-            sync_tensor_dict = self.device_communicator.recv_tensor_dict(  # type: ignore
-                src
-            )
+            sync_tensor_dict = self.device_communicator.recv_tensor_dict(src)
             return sync_tensor_dict, [], []
 
         all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
@@ -1431,6 +1474,30 @@ class GroupCoordinator:
             raise ValueError("No device communicator found")
         return self.device_communicator.recv(size, dtype, src)
 
+    def retire_device_collectives(self) -> Callable[[], None] | None:
+        """Retire device collectives and return a task to destroy old resources."""
+        device_group = self.device_group
+        if isinstance(device_group, _RetiredDeviceGroup):
+            return None
+        replacement = _RetiredDeviceGroup(device_group, self.unique_name)
+        communicator = self.device_communicator
+        if communicator is not None:
+            self.device_communicator = communicator.retire_device_collectives()
+        self.device_group = replacement
+
+        def cleanup() -> None:
+            from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
+
+            if communicator is not None:
+                communicator.destroy()
+            device_group.abort()
+            if isinstance(self, StatelessGroupCoordinator):
+                stateless_destroy_torch_distributed_process_group(device_group)
+            else:
+                torch.distributed.destroy_process_group(device_group)
+
+        return cleanup
+
     def destroy(self):
         # Device communicators can own collective workspaces whose teardown
         # uses these process groups (for example FlashInfer PCIe IPC barriers).
@@ -1438,7 +1505,9 @@ class GroupCoordinator:
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if hasattr(self, "device_group"):
-            torch.distributed.destroy_process_group(self.device_group)
+            device_group = self.device_group
+            if not isinstance(device_group, _RetiredDeviceGroup):
+                torch.distributed.destroy_process_group(device_group)
             del self.device_group
         if hasattr(self, "cpu_group"):
             torch.distributed.destroy_process_group(self.cpu_group)
@@ -1622,11 +1691,58 @@ def _replace_active_groups(
 
 
 _TP: GroupCoordinator | None = None
+_TP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_TOKEN_GROUP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_DP_BY_PARALLEL_GROUP: dict["ParallelGroup | None", GroupCoordinator] = {}
+_PCP_TP_GROUP: GroupCoordinator | None = None
+_QUERIED_GROUPS: set[GroupCoordinator] = set()
 
 
-def get_tp_group() -> GroupCoordinator:
+def get_tp_group(parallel_group: "ParallelGroup | None" = None) -> GroupCoordinator:
+    """The TP group of the layers in `parallel_group`, by default the model's."""
     assert _TP is not None, "tensor model parallel group is not initialized"
-    return _TP
+    group = _TP_BY_PARALLEL_GROUP.get(parallel_group)
+    if group is None:
+        return _TP
+    _QUERIED_GROUPS.add(group)
+    return group
+
+
+def peek_tp_group_for_parallel_group(
+    parallel_group: "ParallelGroup | None",
+) -> GroupCoordinator | None:
+    """Return `parallel_group`'s dedicated TP group without marking it queried."""
+    return _TP_BY_PARALLEL_GROUP.get(parallel_group)
+
+
+def get_token_group(
+    parallel_group: "ParallelGroup | None",
+) -> GroupCoordinator | None:
+    """Return the token-sharded peer group (`PCP` x `FG_DP`) for `parallel_group`."""
+    return _TOKEN_GROUP_BY_PARALLEL_GROUP.get(parallel_group)
+
+
+def get_dp_subgroup(
+    parallel_group: "ParallelGroup | None",
+) -> GroupCoordinator | None:
+    """Return the `FG_DP` subgroup for `parallel_group`, if it spans DP ranks."""
+    return _DP_BY_PARALLEL_GROUP.get(parallel_group)
+
+
+def get_pcp_tp_group() -> GroupCoordinator | None:
+    """Return the intra-DP `PCP x TP` group when cross-DP LM head sharding is active."""
+    return _PCP_TP_GROUP
+
+
+def warn_unqueried_parallel_groups() -> None:
+    """Warn about each parallelism group sized unlike the rest of the model
+    that no layer of the model has asked for."""
+    for group in set(_TP_BY_PARALLEL_GROUP.values()) - _QUERIED_GROUPS:
+        logger.warning(
+            "No layer of the model uses the parallelism group %s; its size has "
+            "no effect.",
+            group.unique_name.partition(":")[0],
+        )
 
 
 _ETP: GroupCoordinator | None = None
@@ -1674,6 +1790,9 @@ def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
 _PP: GroupCoordinator | None = None
 # This rank alone as a PP group, created when PP > 1 for `single_pp_stage()`.
 _PP_SINGLE_STAGE: GroupCoordinator | None = None
+# The PP group's ranks on a separate communicator, created when PP > 1, so the
+# last rank's per-step broadcasts do not serialize with the inter-stage p2p ops.
+_PP_BROADCAST: GroupCoordinator | None = None
 
 
 def get_pp_group() -> GroupCoordinator:
@@ -1681,8 +1800,13 @@ def get_pp_group() -> GroupCoordinator:
     return _PP
 
 
+def get_pp_broadcast_group() -> GroupCoordinator:
+    assert _PP_BROADCAST is not None, "PP broadcast group is not initialized"
+    return _PP_BROADCAST
+
+
 @contextmanager
-def single_pp_stage() -> Iterator[None]:
+def single_pp_stage() -> Generator[None]:
     """Run models on this rank as the only pipeline stage.
 
     Within the context, `get_pp_group()` returns a PP group that contains only
@@ -1711,12 +1835,6 @@ def in_single_pp_stage() -> bool:
 
 
 _DP: GroupCoordinator | None = None
-_VOCAB_GROUPS: dict[int, GroupCoordinator] = {}
-
-
-def get_vocab_exchange_group(size: int) -> GroupCoordinator:
-    """DP-axis group exchanging independent token rows for a vocabulary layer."""
-    return _VOCAB_GROUPS[size]
 
 
 def get_dp_group() -> GroupCoordinator:
@@ -1742,8 +1860,9 @@ _EPLB: GroupCoordinator | None = None
 def get_eplb_group() -> GroupCoordinator:
     assert _EPLB is not None, (
         "EPLB group is not initialized. "
-        "EPLB group is only created for MoE models when EPLB is enabled. "
-        "Ensure parallel_config.enable_eplb is True."
+        "EPLB group is only created for MoE models when EPLB is enabled and "
+        "rebalances. Ensure parallel_config.enable_eplb is True and "
+        "eplb_config.rebalance is not False."
     )
     return _EPLB
 
@@ -1794,11 +1913,7 @@ def graph_capture(device: torch.device, stream: torch.cuda.Stream | None = None)
         tp.graph_capture(context),
         pp.graph_capture(context),
         dp.graph_capture(context),
-        ExitStack() as stack,
     ):
-        for group in _VOCAB_GROUPS.values():
-            if group is not dp:
-                stack.enter_context(group.graph_capture(context))
         yield context
 
 
@@ -2292,7 +2407,11 @@ def initialize_model_parallel(
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (
                 config.model_config.architecture
-                in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+                in (
+                    "Qwen4ExpForCausalLM",
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                )
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp
             )
@@ -2390,14 +2509,22 @@ def initialize_model_parallel(
     )
 
     # Build one PP group per rank for `single_pp_stage()`.
-    global _PP_SINGLE_STAGE
+    global _PP_SINGLE_STAGE, _PP_BROADCAST
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
+    assert _PP_BROADCAST is None, "PP broadcast group is already initialized"
     if pipeline_model_parallel_size > 1:
         _PP_SINGLE_STAGE = init_model_parallel_group(
             [[rank] for ranks in group_ranks for rank in ranks],
             get_world_group().local_rank,
             backend,
             group_name="pp_single_stage",
+        )
+        _PP_BROADCAST = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="pp_broadcast",
+            use_device_communicator=False,
         )
 
     global _DP
@@ -2417,27 +2544,6 @@ def initialize_model_parallel(
         _DP = init_model_parallel_group(
             group_ranks, get_world_group().local_rank, backend, group_name="dp"
         )
-    for size in sorted(
-        {
-            parallel_config.embedding_tensor_parallel_size,
-            parallel_config.lmhead_tensor_parallel_size,
-        }
-        - {1}
-    ):
-        if size == data_parallel_size:
-            _VOCAB_GROUPS[size] = _DP
-        else:
-            chunks = [
-                ranks[start : start + size]
-                for ranks in group_ranks
-                for start in range(0, data_parallel_size, size)
-            ]
-            _VOCAB_GROUPS[size] = init_model_parallel_group(
-                chunks,
-                get_world_group().local_rank,
-                backend,
-                group_name=f"vocab_dp_{size}",
-            )
     if 1 < engram_dp_size == data_parallel_size:
         # Same ranks as the DP group: reuse its communicators.
         _ENGRAM_DP = _DP
@@ -2483,7 +2589,11 @@ def initialize_model_parallel(
         # using torch.distributed in execution with torch.distributed in EPLB.
         global _EPLB
         assert _EPLB is None, "EPLB group is already initialized"
-        if config.parallel_config.enable_eplb:
+        # A static placement (rebalance=False) never moves expert weights.
+        if (
+            config.parallel_config.enable_eplb
+            and config.parallel_config.eplb_config.rebalance
+        ):
             if enable_elastic_ep:
                 with _elastic_join_warmup_ctx():
                     _EPLB = _init_stateless_group(
@@ -2494,14 +2604,98 @@ def initialize_model_parallel(
                         coord_store=coord_store,
                     )
             else:
+                # Only the pynccl EPLB communicator uses the device communicator;
+                # building it unused allocates NCCL buffers on every rank.
+                eplb_comm = config.parallel_config.eplb_config.communicator
                 _EPLB = init_model_parallel_group(
                     group_ranks,
                     get_world_group().local_rank,
                     backend,
                     group_name="eplb",
+                    use_device_communicator=eplb_comm == "pynccl",
                 )
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None
+
+    global _PCP_TP_GROUP
+    assert not _TP_BY_PARALLEL_GROUP
+    assert not _TOKEN_GROUP_BY_PARALLEL_GROUP
+    assert not _DP_BY_PARALLEL_GROUP
+    assert _PCP_TP_GROUP is None
+    if not enable_elastic_ep and parallel_config.tensor_parallel_group_sizes:
+        from vllm.config.parallel import ParallelGroup
+
+        # ExternalDP x PP x DP x PCP x TP (strictly ascending global ranks).
+        ordered_ranks = all_ranks.transpose(1, 2)
+        pcp_tp = prefill_context_model_parallel_size * tensor_model_parallel_size
+        dp_subgroup_cache: dict[int, GroupCoordinator] = {}
+
+        for group, size in parallel_config.tensor_parallel_group_sizes.items():
+            if size <= tensor_model_parallel_size:
+                continue
+            _TP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                ordered_ranks.reshape(-1, size).tolist(),
+                get_world_group().local_rank,
+                backend,
+                group_name=f"tp.{group}",
+            )
+            if group is ParallelGroup.EMBED_TOKENS:
+                token_split = size // tensor_model_parallel_size
+                if token_split == prefill_context_model_parallel_size:
+                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = _PCP
+                elif (
+                    prefill_context_model_parallel_size == 1
+                    and token_split == data_parallel_size
+                ):
+                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = _DP
+                elif (
+                    tensor_model_parallel_size == 1
+                    and token_split
+                    == data_parallel_size * prefill_context_model_parallel_size
+                    and _EP is not None
+                ):
+                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = _EP
+                else:
+                    _TOKEN_GROUP_BY_PARALLEL_GROUP[group] = init_model_parallel_group(
+                        ordered_ranks.movedim(-1, 2).reshape(-1, token_split).tolist(),
+                        get_world_group().local_rank,
+                        backend,
+                        group_name=f"token.{group}",
+                    )
+            if size > pcp_tp:
+                sub_dp = size // pcp_tp
+                if sub_dp == data_parallel_size:
+                    dp_pg = _DP
+                elif sub_dp in dp_subgroup_cache:
+                    dp_pg = dp_subgroup_cache[sub_dp]
+                else:
+                    dp_sub_ranks = (
+                        ordered_ranks.reshape(
+                            -1, data_parallel_size // sub_dp, sub_dp, pcp_tp
+                        )
+                        .transpose(2, 3)
+                        .reshape(-1, sub_dp)
+                    )
+                    dp_pg = init_model_parallel_group(
+                        dp_sub_ranks.tolist(),
+                        get_world_group().local_rank,
+                        backend,
+                        group_name=f"dp.{group}",
+                    )
+                    dp_subgroup_cache[sub_dp] = dp_pg
+                _DP_BY_PARALLEL_GROUP[group] = dp_pg
+                if _PCP_TP_GROUP is None and pcp_tp > 1:
+                    if prefill_context_model_parallel_size == 1:
+                        _PCP_TP_GROUP = _TP
+                    elif tensor_model_parallel_size == 1:
+                        _PCP_TP_GROUP = _PCP
+                    else:
+                        _PCP_TP_GROUP = init_model_parallel_group(
+                            ordered_ranks.reshape(-1, pcp_tp).tolist(),
+                            get_world_group().local_rank,
+                            backend,
+                            group_name="pcp_tp",
+                        )
 
     logger.info_once(
         "rank %s in world size %s is assigned as "
@@ -2613,7 +2807,34 @@ def get_node_count() -> int:
 
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
-    global _TP, _ETP
+    global _TP, _ETP, _DCP, _PCP, _PP, _PP_SINGLE_STAGE, _PP_BROADCAST
+    global _DP, _ENGRAM_DP, _EP, _EPLB, _PCP_TP_GROUP
+    shared_groups = {
+        _TP,
+        _ETP,
+        _DCP,
+        _PCP,
+        _PP,
+        _PP_SINGLE_STAGE,
+        _DP,
+        _ENGRAM_DP,
+        _EP,
+        _EPLB,
+    }
+    extra_groups = {
+        *_TP_BY_PARALLEL_GROUP.values(),
+        *_TOKEN_GROUP_BY_PARALLEL_GROUP.values(),
+        *_DP_BY_PARALLEL_GROUP.values(),
+        _PCP_TP_GROUP,
+    }
+    for group in extra_groups:
+        if group is not None and group not in shared_groups:
+            group.destroy()
+    _TP_BY_PARALLEL_GROUP.clear()
+    _TOKEN_GROUP_BY_PARALLEL_GROUP.clear()
+    _DP_BY_PARALLEL_GROUP.clear()
+    _PCP_TP_GROUP = None
+    _QUERIED_GROUPS.clear()
 
     if _ETP and _ETP is not _TP:
         _ETP.destroy()
@@ -2623,29 +2844,24 @@ def destroy_model_parallel():
         _TP.destroy()
     _TP = None
 
-    global _DCP
     if _DCP:
         _DCP.destroy()
     _DCP = None
 
-    global _PCP
     if _PCP:
         _PCP.destroy()
     _PCP = None
 
-    global _PP, _PP_SINGLE_STAGE
     if _PP:
         _PP.destroy()
     _PP = None
     if _PP_SINGLE_STAGE:
         _PP_SINGLE_STAGE.destroy()
     _PP_SINGLE_STAGE = None
+    if _PP_BROADCAST:
+        _PP_BROADCAST.destroy()
+    _PP_BROADCAST = None
 
-    global _DP, _ENGRAM_DP
-    for group in _VOCAB_GROUPS.values():
-        if group is not _DP:
-            group.destroy()
-    _VOCAB_GROUPS.clear()
     if _ENGRAM_DP and _ENGRAM_DP is not _DP:
         _ENGRAM_DP.destroy()
     _ENGRAM_DP = None
@@ -2653,12 +2869,10 @@ def destroy_model_parallel():
         _DP.destroy()
     _DP = None
 
-    global _EP
     if _EP:
         _EP.destroy()
     _EP = None
 
-    global _EPLB
     if _EPLB:
         _EPLB.destroy()
     _EPLB = None

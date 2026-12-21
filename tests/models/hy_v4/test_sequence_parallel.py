@@ -97,7 +97,7 @@ def test_ihc_shards_rows_and_preserves_generation(
         num_experts_per_tok=2,
         index_n_heads=32,
         indexer_types=["full", "shared"],
-        layer_types=["deepseek_sparse_attention"] * 2,
+        layer_types=["indexed_attention"] * 2,
         max_position_embeddings=4096,
         num_nextn_predict_layers=0,
     )
@@ -129,6 +129,7 @@ def test_ihc_shards_rows_and_preserves_generation(
                 "backend": backend,
                 "sparse_mla_shard_q": use_shardq,
                 "sparse_mla_shard_q_min_tokens": 64,
+                "sparse_mla_shard_q_min_avg_context": 1,
             },
             gpu_memory_utilization=0.1,
         ) as runner:

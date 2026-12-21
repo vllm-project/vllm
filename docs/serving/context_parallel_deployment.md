@@ -55,6 +55,13 @@ For a model with `H` kv-heads, a request with `T` tokens in the context needs to
 
 Theoretically, it is possible to extend the dcp size beyond `tp_size / H` to further shard the KV cache and accelerate the decoding phase. However, since the number of query tokens is limited in decoding, it's unclear what should we do for the remaining `dcp_size - tp_size / H` GPUs for non-attention layers. For the sake of simplicity, dcp size is upper bounded by `tp_size / H`. If you want to further accelerate the decoding phase, you can consider increasing the `tp_size` first, and then increasing the dcp size.
 
+For an out-of-tree GQA model, set `supports_multi_kv_head_dcp = True` on the
+model class if its attention kernels and KV cache layout support DCP across
+multiple KV heads on every participating layer. Without PCP, the wider DCP
+size must divide TP and be a multiple of the number of TP replicas per KV
+head. For example, TP=16 and eight KV heads give two replicas per head. A
+model with this capability can also use DCP=4 or DCP=8.
+
 Note that kv cache can grow during decoding, and the sharding strategy needs to be carefully implemented. We use an interleaving strategy to shard the KV cache along the `T` dimension, so that kv cache for future tokens can be naturally sharded along the `T` dimension. This is proposed by [Chao Hong from Moonshot](https://github.com/youzhedian), and also explained in details in [this paper](http://arxiv.org/abs/2507.07120).
 
 Case study:
@@ -68,6 +75,22 @@ For Qwen3-235B-A22B, we have 4 kv-heads. When we deploy it with `-tp 8`, the KV 
 In short, for decode context parallel, try to increase `-tp` size until you get satisfactory performance, and then add `-dcp` to reduce the KV cache duplication.
 
 Decode context parallel is supported in vLLM, for both MLA and GQA models. Some attention backends also support the combination of decode context parallel and MTP (multi-token prediction) to further accelerate the decoding phase.
+
+The `FLASH_ATTN_DIFFKV` backend supports DCP with unequal Q/K and V head
+dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
+`--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
+constraints described above.
+
+### Parallelism Groups
+
+Some layers can use a TP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to `-tp` (`--tensor-parallel-size`): `-tp.<group> N`. Groups are nested, and a group without a size of its own uses its parent's. When a group flag is passed, the server logs each group's resolved sizes at startup, and each worker warns about a group size that no layer of the model uses.
+
+| Group | Layers | Example |
+| ----- | ------ | ------- |
+| `embed_tokens` | The token embedding. Its TP size can span the PCP ranks and then a divisor of the DP ranks, which exchange their tokens' IDs and partial embeddings. | `-tp 1 -pcp 4 -dp 2 -tp.embed_tokens 8` holds an eighth of the embedding per rank instead of all of it. |
+| `lm_head` | The LM head. Its TP size can span the PCP ranks and then a divisor of the DP ranks. | `-tp 2 -pcp 2 -dp 2 -tp.lm_head 8` holds an eighth of the LM head per rank instead of half. |
+
+`-tp.embed_tokens` and `-tp.lm_head` must equal `tp_size` or `tp_size * pcp_size * d` where `d` divides `dp_size`; with tied word embeddings they must match. Spanning the DP ranks (`d > 1`) requires an MoE model, whose DP ranks step together, without multimodal or prompt-embedding inputs. When `-tp.lm_head` spans DP ranks, prompt logprobs, local argmax/top-k vocabulary reductions, and async-scheduled pipeline parallelism are not supported (`PCP`-only and embedding-only DP sharding keep sampling DP-local and retain support for prompt logprobs and local argmax/top-k reductions). Neither group above `tp_size` supports speculative decoding, LoRA, batch-sharded sampling, microbatching, or elastic EP.
 
 ## Technical Discussions
 

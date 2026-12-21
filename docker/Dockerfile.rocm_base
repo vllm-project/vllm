@@ -1,15 +1,15 @@
 ARG BASE_IMAGE=ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401
 # Bump to rebuild the stack (changes its key and busts every layer); upstream drift alone never does.
-ARG REFRESH=2026-10-12
+ARG REFRESH=2026-12-03
 ARG PYTHON_VERSION=3.14
-ARG TORCH_VERSION=2.13.0+rocm10.1.0
-ARG TORCHVISION_VERSION=0.28.0+rocm10.1.0
-ARG TORCHAUDIO_VERSION=2.11.0.3+rocm10.1.0
+ARG TORCH_VERSION=2.14.0+rocm10.1.0
+ARG TORCHVISION_VERSION=0.29.2+rocm10.1.0
+ARG TORCHAUDIO_VERSION=2.11.1+rocm10.1.0
 ARG TRITON_BRANCH="669b31ac" # release/internal/3.8.x as of 09/29/2026
 ARG TRITON_VERSION=3.8.0+git669b31ac.rocm10.1.0
 ARG FA_BRANCH="4a948e9c"
 ARG FA_REPO="https://github.com/Dao-AILab/flash-attention.git"
-ARG AITER_BRANCH="v0.1.29.post1"
+ARG AITER_BRANCH="v0.1.31.post1"
 ARG AITER_REPO="https://github.com/ROCm/aiter.git"
 ARG MORI_BRANCH="v1.2.4"
 ARG MORI_REPO="https://github.com/ROCm/mori.git"
@@ -95,38 +95,24 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     "rocm[libraries,devel]${ROCM_SDK_VERSION:+==${ROCM_SDK_VERSION}}" \
     && rocm-sdk init
 
-# Install PyTorch wheels, with the triton TheRock's torch pins
+SHELL ["/bin/bash", "-c"]
+# Install PyTorch wheels, with the triton TheRock's torch pins, together with the
+# AMD-compiled device code for every arch in PYTORCH_ROCM_ARCH:
+# gfx90a (MI210/250), gfx942 (MI300), gfx950 (MI350), gfx1100 (7900XTX),
+# gfx1101 (7800XT), gfx1200 (9070XT), gfx1201 (9070), gfx1150/1151 (Strix APU)
 ARG TORCH_VERSION
 ARG TORCHAUDIO_VERSION
 ARG TORCHVISION_VERSION
 ARG TRITON_VERSION
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install \
+    EXTRAS=$(echo "${PYTORCH_ROCM_ARCH}" | tr ';' '\n' | sed 's/^/device-/' | paste -sd, -) \
+    && pip install \
     --index-url ${ROCM_RELEASE_WHEELS_MULTIARCH_URL} \
-    "torch==${TORCH_VERSION}" \
+    "torch[${EXTRAS}]==${TORCH_VERSION}" \
     "torchaudio==${TORCHAUDIO_VERSION}" \
-    "torchvision==${TORCHVISION_VERSION}" \
-    "triton==${TRITON_VERSION}"
-
-# Install the AMD-compiled device kernels corresponding to PYTORCH_ROCM_ARCH:
-
-# Possible values that can be in PYTORCH_ROCM_ARCH:
-#
-# gfx90a (MI210/250), gfx942 (MI300), gfx950 (MI350), gfx1100 (7900XTX),
-# gfx1101 (7800XT), gfx1200 (9070XT), gfx1201 (9070), gfx1150/1151 (Strix APU)
-
-# For each arch in PYTORCH_ROCM_ARCH, install the precompiled GPU code that
-# PyTorch needs to run on that specific chip.
-SHELL ["/bin/bash", "-c"]
-RUN --mount=type=cache,target=/root/.cache/pip \
-    TORCH_VER=$(python3 -c "import torch; print(torch.__version__)") \
-    && for arch in $(echo "${PYTORCH_ROCM_ARCH}" | tr ';' ' '); do \
-        echo "Installing device packages for ${arch}" \
-        && pip install --index-url ${ROCM_RELEASE_WHEELS_MULTIARCH_URL} \
-            "torch[device-${arch}]==${TORCH_VER}" \
-            "torchvision[device-${arch}]==${TORCHVISION_VERSION}" \
-            "rocm[device-${arch}]==${ROCM_SDK_VERSION}"; \
-    done
+    "torchvision[${EXTRAS}]==${TORCHVISION_VERSION}" \
+    "triton==${TRITON_VERSION}" \
+    "rocm[${EXTRAS}]==${ROCM_SDK_VERSION}"
 
 # Remove gfx90a xnack kpacks (ASAN artifacts that cause hipErrorInvalidImage on MI250)
 RUN rm -f "${SITE_PACKAGES}/torch/.kpack/torch_gfx90a:xnack+.kpack" \

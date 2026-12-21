@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-
 import torch
 from torch.distributed import ProcessGroup
 
@@ -101,7 +100,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         from vllm.distributed.device_communicators.quick_all_reduce import (
             QuickAllReduce,
         )
-        from vllm.distributed.device_communicators.symm_mem import SymmMemCommunicator
+        from vllm.distributed.device_communicators.symm_mem import (
+            SymmMemCommunicator,
+            uses_nccl_symm_mem_backend,
+        )
 
         self.pynccl_comm: PyNcclCommunicator | None = None
         if self.world_size > 1:
@@ -125,10 +127,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
         config = get_current_vllm_config_or_none()
         register = config is None or not config.use_cumem_cudagraph_pool
 
+        # PyTorch's NCCL symmetric-memory backend rendezvouses through the
+        # group's NCCL communicator, so it needs the device group, not Gloo's.
+        symm_mem_group = (
+            self.device_group
+            if self.device_group is not None and uses_nccl_symm_mem_backend(self.device)
+            else None
+        )
         if use_torch_symm_mem and current_platform.is_cuda():
             self.symm_mem_comm = SymmMemCommunicator(
                 group=self.cpu_group,
                 device=self.device,
+                symm_mem_group=symm_mem_group,
             )
 
         if self.use_flashinfer_allreduce and self.world_size > 1:
@@ -164,6 +174,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                     self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
                 ),
                 register_graph_buffers=register,
+                symm_mem_group=symm_mem_group,
             )
 
         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
@@ -392,6 +403,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scope="global",
         )
 
+    @property
+    def supports_sharded_sequential_sampling(self) -> bool:
+        return self.pynccl_comm is not None and not self.pynccl_comm.disabled
+
     def all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
@@ -521,6 +536,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             output_size, dtype=input_.dtype, device=input_.device
         )
         pynccl_comm.all_gather(output_tensor, input_.contiguous())
+        if dim == 0:
+            # NCCL writes rank shards in the order needed for a dim-0 gather.
+            return output_tensor
         output_tensor = output_tensor.reshape((self.world_size,) + input_size)
         output_tensor = output_tensor.movedim(0, dim)
         return output_tensor.reshape(
@@ -548,7 +566,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if row * input_.element_size() % 16 != 0:
                 return None
             input_ = input_.view(-1, row)
-        output = aiter_comm.all_gather_unreg(input_, dim=0 if dim == 0 else -1)
+        # While a graph is captured this reads the input in place, so the graph
+        # records no copy into the registered buffer; otherwise it is the
+        # copy-in all-gather.
+        output = aiter_comm.custom_all_gather(input_, dim=0 if dim == 0 else -1)
+        if output is None:
+            return None
         return output.view(
             input_size[:dim]
             + (self.world_size * input_size[dim],)
@@ -575,14 +598,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
             from vllm.model_executor.determinism.batch_invariant import (
                 reduce_scatter_batch_invariant,
             )
 
-            output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
+            output = reduce_scatter_batch_invariant(
+                input_tensor,
+                self.device_group,
+                pynccl_comm=pynccl_comm if current_platform.is_cuda() else None,
+            )
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
         else:
@@ -827,6 +854,47 @@ class CudaCommunicator(DeviceCommunicatorBase):
         output = self._get_symm_scratch(role, shape, dtype, device)
         return output if is_symmetric_memory_tensor(output) else None
 
+    def all_to_all_single(
+        self,
+        input_: torch.Tensor,
+        output_split_sizes: list[int] | None = None,
+        input_split_sizes: list[int] | None = None,
+    ) -> torch.Tensor:
+        if self.world_size == 1:
+            return input_
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return super().all_to_all_single(
+                input_, output_split_sizes, input_split_sizes
+            )
+        input_ = input_.contiguous()
+        if input_split_sizes is None:
+            if input_.shape[0] % self.world_size != 0:
+                raise ValueError(
+                    f"Input dim 0 ({input_.shape[0]}) must be divisible by "
+                    f"world_size ({self.world_size}) when input_split_sizes is None."
+                )
+            in_splits = [input_.shape[0] // self.world_size] * self.world_size
+        else:
+            in_splits = input_split_sizes
+        if output_split_sizes is None:
+            if input_.shape[0] % self.world_size != 0:
+                raise ValueError(
+                    f"Input dim 0 ({input_.shape[0]}) must be divisible by "
+                    f"world_size ({self.world_size}) when output_split_sizes is None."
+                )
+            out_splits = [input_.shape[0] // self.world_size] * self.world_size
+            output = torch.empty_like(input_)
+        else:
+            out_splits = output_split_sizes
+            output = torch.empty(
+                (sum(out_splits), *input_.shape[1:]),
+                dtype=input_.dtype,
+                device=input_.device,
+            )
+        pynccl_comm.all_to_all_single(output, input_, out_splits, in_splits)
+        return output
+
     def send(self, tensor: torch.Tensor, dst: int | None = None) -> None:
         """Sends a tensor to the destination rank in a blocking way."""
         """NOTE: `dst` is the local rank of the destination rank."""
@@ -873,6 +941,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
+        # Under PyTorch's NCCL symmetric-memory backend this buffer is
+        # deregistered through the device group's NCCL communicator.
+        self.symm_mem_comm = None
         if self.aiter_ar_comm is not None:
             self.aiter_ar_comm.close()
             self.aiter_ar_comm = None

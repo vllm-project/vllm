@@ -4,37 +4,6 @@ vLLM supports Data Parallel deployment, where model weights are replicated acros
 
 This will work with both dense and MoE models.
 
-### Sharding token embeddings and the LM head across DP replicas
-
-For MoE generation, `--embedding-tensor-parallel-size` and
-`--lmhead-tensor-parallel-size` independently shard vocabulary weights along
-the DP axis. Both default to 1 and must divide the DP size. For example,
-`--data-parallel-size 4 --tensor-parallel-size 2 --embedding-tensor-parallel-size 2 --lmhead-tensor-parallel-size 4`
-places one quarter of the padded embedding table and one eighth of the padded
-LM head on each device. Tied weights require equal factors.
-
-These are upstream engine options, including when running with a hardware
-plugin. Offline, pass `embedding_tensor_parallel_size` and
-`lmhead_tensor_parallel_size` directly to `LLM(...)`. For vLLM Ascend builds
-integrating this feature, remove both keys from
-`additional_config.finegrained_tp_config`: the legacy keys are rejected, even
-with values `0` or `1`. Use the upstream options only; no downstream config
-synchronization is needed.
-
-Embedding gathers token IDs, looks up the local vocabulary shard and
-reduce-scatters the vectors to their request owners. The LM head gathers
-sampled hidden states and exchanges projected vocabulary columns by all-to-all.
-Standard TP then completes the embedding sum or logits gather. Idle DP ranks
-participate. Each exchange pads to a common capacity, so the additional
-communication and temporary storage depend on the configured batch limits.
-
-Use a static DP group and a single pipeline stage. Cross-DP vocabulary sharding
-currently excludes LoRA. LM head sharding also excludes prompt logprobs,
-batch-sharded sampling and LiLiCorr. Custom model
-implementations must route input lookup and output projection through the
-vocabulary-parallel layers. A token embedding constructed without a standard
-token-embedding prefix can identify itself with `is_token_embedding=True`.
-
 For MoE models, particularly those like DeepSeek that employ MLA (Multi-head Latent Attention), it can be advantageous to use data parallel for the attention layers and expert or tensor parallel (EP or TP) for the expert layers.
 
 In these cases, the data parallel ranks are not completely independent. Forward passes must be aligned, and expert layers across all ranks are required to synchronize during every forward pass, even when there are fewer requests to be processed than DP ranks.
@@ -179,3 +148,32 @@ The coordinator process also runs in this scenario, co-located with the DP rank 
 </figure>
 
 In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
+
+## Cross-DP Prefill Hold
+
+In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding how long each hold lasts.
+
+Disabled by default. Enable it with `--enable-prefill-hold`:
+
+```bash
+vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
+                  --enable-prefill-hold
+```
+
+`--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
+
+`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
+
+Tuning:
+
+- **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
+- **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
+- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
+
+Notes and limitations:
+
+- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
+- Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
+- The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
+- Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
+- Has no effect on prefill-only or decode-only instances of disaggregated serving.

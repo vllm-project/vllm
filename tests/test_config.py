@@ -52,8 +52,9 @@ from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
+from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
-from vllm.config.utils import get_field, hash_config
+from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -86,6 +87,11 @@ from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.xpress.config import XPressSpeculatorConfig
 
 DEVICE_TYPE = current_platform.device_type
+
+
+def validate_mamba_cached_kernel(config: VllmConfig) -> None:
+    # mypy sees the @model_validator as a descriptor proxy, not a callable
+    VllmConfig.validate_mamba_cached_kernel(config)  # type: ignore[operator]
 
 
 def test_nested_rope_validation_patch_preserves_flat_rope_parameters(monkeypatch):
@@ -157,6 +163,7 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
         ),
         target_model_config=SimpleNamespace(hf_config=hf_config, architectures=[]),
         dspark_draft_topk=None,
+        use_confidence_head=None,
         quantization=None,
         draft_lm_head_quantization=None,
         num_speculative_tokens=7,
@@ -207,9 +214,9 @@ def test_flashinfer_replayssm_validates_config(
     )
     if error:
         with pytest.raises(ValueError, match=error):
-            VllmConfig.validate_mamba_cached_kernel(config)
+            validate_mamba_cached_kernel(config)
     else:
-        VllmConfig.validate_mamba_cached_kernel(config)
+        validate_mamba_cached_kernel(config)
 
 
 @pytest.mark.parametrize(
@@ -248,9 +255,9 @@ def test_triton_replayssm_spec_decode_validates_config(
     )
     if error:
         with pytest.raises(ValueError, match=error):
-            VllmConfig.validate_mamba_cached_kernel(config)
+            validate_mamba_cached_kernel(config)
     else:
-        VllmConfig.validate_mamba_cached_kernel(config)
+        validate_mamba_cached_kernel(config)
 
 
 @pytest.mark.parametrize(
@@ -264,7 +271,8 @@ def test_triton_replayssm_spec_decode_validates_config(
     ),
     [
         (0, MambaBackendEnum.TRITON, False, 32, 1.0, None),
-        (2, MambaBackendEnum.TRITON, False, 16, 1.0, "speculative decoding"),
+        (3, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (8, MambaBackendEnum.TRITON, False, 16, 1.0, "at most 8 tokens"),
         (0, MambaBackendEnum.FLASHINFER, False, 16, 1.0, "--mamba-backend triton"),
         (0, MambaBackendEnum.TRITON, True, 16, 1.0, "stochastic-rounding"),
         (0, MambaBackendEnum.TRITON, False, 64, 1.0, "--replayssm-buffer-len <= 32"),
@@ -273,6 +281,7 @@ def test_triton_replayssm_spec_decode_validates_config(
     ids=[
         "stp",
         "spec",
+        "spec-window",
         "flashinfer",
         "stochastic-rounding",
         "long-buffer",
@@ -489,30 +498,30 @@ def test_kda_recoverssm_derivation_is_revalidated():
         kv_transfer_config=None,
     )
 
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
     assert config.cache_config.use_replayssm
     assert config.cache_config.use_kda_recoverssm
 
     config.cache_config.enable_prefix_caching = True
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
     config.cache_config.enable_prefix_caching = False
 
     config.model_config.architecture = "NemotronHForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.FLASHINFER
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
     assert not config.cache_config.use_kda_recoverssm
 
     config.model_config.architecture = "KimiLinearForCausalLM"
     config.mamba_config.backend = MambaBackendEnum.TRITON
     config.parallel_config.pipeline_parallel_size = 2
     with pytest.raises(ValueError, match="pipeline_parallel_size=1"):
-        VllmConfig.validate_mamba_cached_kernel(config)
+        validate_mamba_cached_kernel(config)
 
     # Ordinary Triton ReplaySSM keeps its pre-existing PP support surface.
     config.model_config.architecture = "NemotronHForCausalLM"
     config.num_speculative_tokens = 0
     config.cache_config.use_kda_recoverssm = False
-    VllmConfig.validate_mamba_cached_kernel(config)
+    validate_mamba_cached_kernel(config)
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -551,6 +560,44 @@ def test_lora_allowed_for_drafter_without_lora_support():
     lora_config = LoRAConfig()
     lora_config.verify_with_model_config(draft_config)
     assert lora_config.lora_dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("enable_tower_connector_lora", [False, True])
+@pytest.mark.parametrize("cudagraph_mm_encoder", [False, True])
+def test_lora_tower_connector_incompatible_with_cudagraph_mm_encoder(
+    enable_tower_connector_lora: bool,
+    cudagraph_mm_encoder: bool,
+):
+    """Tower/connector LoRA is incompatible with encoder CUDA graphs and must
+    be rejected during config validation."""
+    lora_config = LoRAConfig(enable_tower_connector_lora=enable_tower_connector_lora)
+    compilation_config = CompilationConfig(cudagraph_mm_encoder=cudagraph_mm_encoder)
+    if enable_tower_connector_lora and cudagraph_mm_encoder:
+        match = (
+            "`enable_tower_connector_lora` is incompatible with "
+            "`cudagraph_mm_encoder=True`"
+        )
+        with pytest.raises(ValueError, match=match):
+            lora_config.verify_with_compilation_config(compilation_config)
+        with pytest.raises(ValueError, match=match):
+            VllmConfig(
+                lora_config=lora_config,
+                compilation_config=compilation_config,
+            )
+    else:
+        lora_config.verify_with_compilation_config(compilation_config)
+        vllm_config = VllmConfig(
+            lora_config=lora_config,
+            compilation_config=compilation_config,
+        )
+        assert vllm_config.lora_config is not None
+        assert (
+            vllm_config.lora_config.enable_tower_connector_lora
+            is enable_tower_connector_lora
+        )
+        assert (
+            vllm_config.compilation_config.cudagraph_mm_encoder is cudagraph_mm_encoder
+        )
 
 
 @pytest.mark.parametrize(
@@ -641,6 +688,27 @@ def test_nixl_connector_aliases(nixl_kv_transfer_config, connector_name):
     assert nixl_kv_transfer_config.has_connector(connector_name) == (
         connector_name != "NixlPushConnector"
     )
+
+
+def test_connector_names():
+    assert KVTransferConfig().connector_names() == []
+    assert KVTransferConfig(
+        kv_connector="NixlConnector", kv_role="kv_both"
+    ).connector_names() == ["NixlConnector"]
+    multi_connector_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
+            ]
+        },
+    )
+    assert multi_connector_config.connector_names() == [
+        "NixlConnector",
+        "OffloadingConnector",
+    ]
 
 
 @pytest.mark.parametrize("explicit_interleave", [None, 1, 8, 3, 32])
@@ -862,6 +930,7 @@ def test_monokernel_and_decode_backend_are_one_switch(monokernel, extra):
         additional_config=dict(extra),
     )
     assert config.kernel_config.monokernel
+    assert isinstance(config.additional_config, dict)
     assert config.additional_config["decode_backend"] == "latency_specialized"
     assert (
         config.compile_factors()
@@ -872,6 +941,7 @@ def test_monokernel_and_decode_backend_are_one_switch(monokernel, extra):
 def test_default_config_enables_neither_switch():
     config = VllmConfig()
     assert not config.kernel_config.monokernel
+    assert isinstance(config.additional_config, dict)
     assert "decode_backend" not in config.additional_config
 
 
@@ -1035,7 +1105,9 @@ def test_hisparse_requires_hisparse_connector(
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    with pytest.raises(ValueError, match="requires a KV transfer config"):
+    with pytest.raises(
+        ValueError, match="requires hisparse_config.auto_total_host_mem_gib"
+    ):
         VllmConfig(
             attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
             cache_config=CacheConfig(kv_offloading_size=kv_offloading_size),
@@ -1105,6 +1177,135 @@ def test_hisparse_connector_implies_attention_config(monkeypatch, kv_transfer_co
     assert isinstance(config.attention_config.hisparse_config, HiSparseConfig)
 
 
+def _hisparse_vllm_config(monkeypatch, **kwargs) -> VllmConfig:
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    return VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+            disable_hybrid_kv_cache_manager=False,
+        ),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "enable_prefix_caching,connectors",
+    [
+        (True, ["HiSparseConnector", "OffloadingConnector"]),
+        (False, ["HiSparseConnector"]),
+    ],
+)
+def test_hisparse_auto_total_host_mem_gib_builds_connectors(
+    monkeypatch, enable_prefix_caching, connectors
+):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
+    )
+
+    built = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert [c["kv_connector"] for c in built] == connectors
+    assert built[0]["kv_connector_extra_config"] == {"host_pool_gib": 64}
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"backends": ["UCX"]},
+        ),
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "NixlConnector",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"backends": ["UCX"]},
+                    }
+                ]
+            },
+        ),
+    ],
+    ids=["single", "multi-connector"],
+)
+def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
+    monkeypatch, kv_transfer_config
+):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        kv_transfer_config=kv_transfer_config,
+    )
+
+    kv_transfer_config = config.kv_transfer_config
+    built = kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert kv_transfer_config.kv_connector == "MultiConnector"
+    assert kv_transfer_config.kv_connector_module_path is None
+    assert kv_transfer_config.kv_role == "kv_consumer"
+    assert [c["kv_connector"] for c in built] == [
+        "NixlConnector",
+        "HiSparseConnector",
+        "OffloadingConnector",
+    ]
+    assert built[0]["kv_role"] == "kv_consumer"
+    assert built[0]["kv_connector_extra_config"] == {"backends": ["UCX"]}
+
+
+@pytest.mark.parametrize(
+    "kv_connector,extra_config",
+    [
+        ("HiSparseConnector", {"host_pool_gib": 128}),
+        ("OffloadingConnector", {"cpu_bytes_to_use": 1 << 30}),
+    ],
+)
+def test_hisparse_auto_total_host_mem_gib_rejects_configured_hisparse_or_offload(
+    monkeypatch, kv_connector, extra_config
+):
+    with pytest.raises(ValueError, match="adds HiSparse's connectors itself"):
+        _hisparse_vllm_config(
+            monkeypatch,
+            attention_config=AttentionConfig(
+                hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+            ),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector=kv_connector,
+                kv_role="kv_both",
+                kv_connector_extra_config=extra_config,
+            ),
+        )
+
+
+def test_hisparse_explicit_config_without_indexer_offload_warns(
+    monkeypatch, caplog_vllm
+):
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": 128},
+    )
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        config = _hisparse_vllm_config(
+            monkeypatch, kv_transfer_config=kv_transfer_config
+        )
+
+    assert config.kv_transfer_config.kv_connector == "HiSparseConnector"
+    assert "nothing offloads its indexer cache" in caplog_vllm.text
+
+
 def test_hisparse_connector_preserves_explicit_attention_config(monkeypatch):
     monkeypatch.setattr(
         current_platform,
@@ -1126,6 +1327,7 @@ def test_hisparse_connector_preserves_explicit_attention_config(monkeypatch):
             disable_hybrid_kv_cache_manager=False,
         ),
     )
+    assert config.attention_config.hisparse_config is not None
     assert config.attention_config.hisparse_config.device_buffer_size == 512
 
 
@@ -1151,9 +1353,9 @@ def test_no_hisparse_connector_keeps_attention_config_unset(monkeypatch):
     assert config.attention_config.hisparse_config is None
 
 
-def test_rocm_keeps_compiled_deepseek_defaults(monkeypatch):
-    """ROCm keeps the DSA models (DeepSeek V3.2/V4, GLM-5.2) on their compiled
-    paths and off breakable cudagraphs by default."""
+def test_rocm_breakable_cudagraph_architecture_defaults(monkeypatch):
+    """ROCm enables breakable cudagraphs for supported DSA architectures
+    while keeping DeepseekV32ForCausalLM excluded by default."""
     from vllm.config.vllm import default_breakable_cudagraph_architectures
     from vllm.platforms import current_platform
 
@@ -1163,8 +1365,8 @@ def test_rocm_keeps_compiled_deepseek_defaults(monkeypatch):
     try:
         breakable_architectures = default_breakable_cudagraph_architectures()
         assert "DeepseekV32ForCausalLM" not in breakable_architectures
-        assert "DeepseekV32MTPModel" not in breakable_architectures
-        assert "GlmMoeDsaForCausalLM" not in breakable_architectures
+        assert "DeepseekV32MTPModel" in breakable_architectures
+        assert "GlmMoeDsaForCausalLM" in breakable_architectures
         # V4.1 cannot torch.compile and the ROCm sparse SWA backend only
         # supports uniform-batch CUDA graphs, so it must opt in or the
         # default FULL_AND_PIECEWISE serve path cannot start.
@@ -1233,15 +1435,20 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32ForCausalLM", False, True),
         ("DeepseekV32ForCausalLM", True, False),
         ("DeepseekV32MTPModel", False, True),
-        ("DeepseekV32MTPModel", True, False),
+        ("DeepseekV32MTPModel", True, True),
         ("GlmMoeDsaForCausalLM", False, True),
-        ("GlmMoeDsaForCausalLM", True, False),
+        ("GlmMoeDsaForCausalLM", True, True),
+        ("Glm5NextForCausalLM", False, True),
+        ("Glm5NextForConditionalGeneration", False, True),
+        ("Glm5NextMTPModel", False, True),
         ("Qwen4ExpForCausalLM", False, True),
-        ("Qwen4ExpForCausalLM", True, False),
+        ("Qwen4ExpForCausalLM", True, True),
         ("Qwen4ExpForConditionalGeneration", False, True),
-        ("Qwen4ExpForConditionalGeneration", True, False),
+        ("Qwen4ExpForConditionalGeneration", True, True),
+        ("Qwen4MoeForConditionalGeneration", False, True),
+        ("Qwen4MoeForConditionalGeneration", True, True),
         ("Qwen4ExpMTP", False, True),
-        ("Qwen4ExpMTP", True, False),
+        ("Qwen4ExpMTP", True, True),
         ("Qwen3_5ForConditionalGeneration", True, True),
     ],
 )
@@ -1281,7 +1488,14 @@ def test_breakable_cudagraph_platform_default(
         ("eager", 2048, (16, 8), 6144, 1, False),
         ("fp16", 2048, (16, 8), 6144, 1, False),
         ("quantized", 2048, (16, 8), 6144, 1, False),
+        ("mxfp4", 2048, (16, 8), 6144, 1, False),
+        ("gpt_oss_mxfp4", 2048, (16, 8), 6144, 1, True),
+        ("qcfg-linear", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-linear-args", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
+        ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
+        ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
         ("no-table", 2048, None, 6144, 1, False),
@@ -1301,11 +1515,12 @@ def test_batch_invariant_breakable_cudagraph(
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     table = None if case == "no-table" else {(12288, 2048): None, (6144, 4096): None}
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: "test")
+    family = "hopper" if case == "hopper-untuned" else "test"
+    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: family)
     monkeypatch.setattr(
         bi_configs,
         "_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS",
-        {"test": table} if table else {},
+        {family: table} if table else {},
     )
     default_breakable_cudagraph_architectures.cache_clear()
     config = object.__new__(VllmConfig)
@@ -1313,7 +1528,17 @@ def test_batch_invariant_breakable_cudagraph(
         architectures=["Qwen3ForCausalLM"],
         enforce_eager=case == "eager",
         dtype=torch.float16 if case == "fp16" else torch.bfloat16,
-        quantization="fp8" if case == "quantized" else None,
+        quantization={
+            "quantized": "fp8",
+            "mxfp4": "mxfp4",
+            "gpt_oss_mxfp4": "gpt_oss_mxfp4",
+        }.get(case),
+        quantization_config={
+            "qcfg-linear": {"linear": "fp8_per_tensor"},
+            "qcfg-linear-args": QuantizationConfigArgs(linear="fp8_per_tensor"),
+            "qcfg-targets": {"targets": {"re:.*qkv_proj": "fp8_per_tensor"}},
+            "qcfg-moe": {"moe": "fp8_per_tensor"},
+        }.get(case),
         hf_text_config=SimpleNamespace(intermediate_size=intermediate),
         get_hidden_size=lambda: hidden,
         get_head_size=lambda: 128,
@@ -1364,7 +1589,7 @@ def test_breakable_cudagraph_resolution_is_per_config(monkeypatch):
         qwen25_vl = _breakable_resolution_stub("Qwen2_5_VLForConditionalGeneration")
         assert VllmConfig._maybe_enable_breakable_cudagraph(qwen25_vl) is False
         assert qwen25_vl.compilation_config.use_breakable_cudagraph is False
-        assert qwen25_vl.compilation_config.mode is None
+        assert is_runtime_default(qwen25_vl.compilation_config.mode)
     finally:
         default_breakable_cudagraph_architectures.cache_clear()
 
@@ -1607,44 +1832,15 @@ def test_batch_sharded_sampling_rejects_return_sampling_mask():
         VllmConfig._validate_batch_sharded_sampling(config)
 
 
-@pytest.mark.parametrize(
-    "target_modules",
-    [None, ["lm_head"], ["language_model.lm_head"]],
-)
-def test_batch_sharded_sampling_rejects_lora(target_modules):
-    """compute_logits_local() skips the TP logits gather, which cannot apply
-    the lm_head LoRA delta; the combination must fail at startup instead of
-    raising NotImplementedError at the first sampling step."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
-    )
-
-    with pytest.raises(ValueError, match="LoRA"):
-        VllmConfig._validate_batch_sharded_sampling(config)
-
-
-@pytest.mark.parametrize("target_modules", [["o_proj"], ["language_model.o_proj"]])
+@pytest.mark.parametrize("target_modules", [None, ["o_proj"]])
 def test_batch_sharded_sampling_allows_lora_without_lm_head_target(target_modules):
-    """LoRA restricted to modules other than lm_head never wraps the logits
-    processor, so batch-sharded sampling still works and must not be
-    rejected."""
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=True, tensor_parallel_size=2
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=8),
-        model_config=SimpleNamespace(max_logprobs=20, return_sampling_mask=False),
-        speculative_config=None,
-        lora_config=SimpleNamespace(target_modules=target_modules),
+    lora_config = LoRAConfig(
+        target_modules=target_modules,
+        enable_embedding_modules=target_modules is not None,
     )
-
-    VllmConfig._validate_batch_sharded_sampling(config)
+    lora_config.verify_with_parallel_config(
+        ParallelConfig(enable_batch_sharded_sampling=True)
+    )
 
 
 @pytest.mark.skip_global_cleanup
@@ -1847,6 +2043,50 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def test_parallel_group_sizes_override_model_wide_sizes():
+    from vllm.config import ParallelGroup
+
+    config = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 8},
+    )
+    assert config.for_group(ParallelGroup.EMBED_TOKENS).tensor_parallel_size == 16
+    assert config.for_group(ParallelGroup.LM_HEAD).tensor_parallel_size == 8
+    assert config.for_group(None).tensor_parallel_size == 2
+    assert config.tensor_parallel_size == 2
+    assert config.lm_head_dp_size == 2
+    assert not config.supports_prompt_logprobs
+
+    pcp_only = _parallel_config(
+        tensor_parallel_size=2,
+        prefill_context_parallel_size=2,
+        data_parallel_size=4,
+        tensor_parallel_group_sizes={"embed_tokens": 16, "lm_head": 4},
+    )
+    assert pcp_only.lm_head_dp_size == 1
+    assert pcp_only.supports_prompt_logprobs
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 6}}, r"tp.embed_tokens=6"),
+        ({"tensor_parallel_group_sizes": {"lm_head": 12}}, r"tp.lm_head=12"),
+        ({"tensor_parallel_group_sizes": {"embed_tokens": 1}}, r"tp.embed_tokens=1"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _parallel_config(
+            tensor_parallel_size=2,
+            prefill_context_parallel_size=2,
+            data_parallel_size=4,
+            **sizes,
+        )
 
 
 @pytest.fixture
@@ -2307,6 +2547,14 @@ def test_one_sided_all2all_default_yields_to_moe_ep_backend(hgx_host):
     assert config.parallel_config.all2all_backend == "passthrough"
 
 
+def test_all2all_timeout_rejected_by_unsupported_backend():
+    """A backend without a configurable GPU timeout must reject the flag."""
+    with pytest.raises(
+        ValueError, match=r"--all2all-timeout-seconds.*'allgather_reducescatter'"
+    ):
+        VllmConfig(parallel_config=ParallelConfig(all2all_timeout_seconds=5))
+
+
 def test_dp_group_uses_configured_timeout_without_current_config(monkeypatch):
     monkeypatch.setattr(vllm_config_module, "_current_vllm_config", None)
     config = ParallelConfig(cpu_distributed_timeout_seconds=30)
@@ -2626,6 +2874,7 @@ def test_engram_model_support(
     VllmConfig._resolve_and_verify_engram_config(resolved)
     assert (resolved.engram_config is not None) == supported
     if supported:
+        assert resolved.engram_config is not None
         assert resolved.engram_config.cpu_offload is True
 
 
@@ -2723,6 +2972,7 @@ def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, expli
         VllmConfig._resolve_and_verify_engram_config(config)
         assert (config.engram_config is not None) == target_has_ple
         if target_has_ple:
+            assert config.engram_config is not None
             assert config.engram_config.cpu_offload is True
 
 
@@ -2744,6 +2994,7 @@ def test_engram_disk_offload_requires_cuda_qwen4exp(
     monkeypatch, architecture, layer_field, rocm, expect_error
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: not rocm)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: False)
     model = cast(
         ModelConfig,
         SimpleNamespace(
@@ -3020,6 +3271,16 @@ def test_draft_inherits_ep_only_for_moe(
     assert target_parallel_config.tensor_parallel_size == tp_size
 
 
+def _write_plan(path: Path, num_logical: int, ep_size: int, redundant: int) -> str:
+    """An EPLB initial placement plan file: one MoE layer (0) whose extra
+    slots hold the first experts again."""
+    import numpy as np
+
+    phys2log = np.arange(num_logical + redundant)[None] % num_logical
+    np.savez(path, phys2log=phys2log, layer_ids=np.array([0]), world_size=ep_size)
+    return str(path)
+
+
 def _write_deepseek_v2_config(path: Path, num_experts: int) -> ModelConfig:
     from transformers import DeepseekV2Config
 
@@ -3090,6 +3351,99 @@ def test_ngram_eplb_with_automatic_target_redundant_count(
     )
 
     assert vllm_config.parallel_config.eplb_config.num_redundant_experts == 2
+
+
+@pytest.mark.skip_global_cleanup
+def test_draft_without_draft_eplb_count_drops_initial_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """With draft EPLB left on but no draft-specific count, the draft config
+    is still derived so that it does not load the target's placement plan."""
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    target_model_config = _write_deepseek_v2_config(tmp_path / "target", 6)
+    plan = _write_plan(tmp_path / "plan.npz", 6, 4, 2)
+    target_parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(initial_placement=plan),
+        distributed_executor_backend="mp",
+    )
+    speculative_config = SpeculativeConfig(
+        method="ngram",
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=target_parallel_config,
+    )
+    assert speculative_config.draft_enable_eplb
+    assert speculative_config.resolved_draft_num_redundant_experts is None
+    vllm_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=target_parallel_config,
+        device_config=DeviceConfig(device="cpu"),
+        speculative_config=speculative_config,
+    )
+
+    draft_vllm_config = speculative_config.apply_draft_eplb_overrides(vllm_config)
+
+    draft_eplb_config = draft_vllm_config.parallel_config.eplb_config
+    assert draft_eplb_config.initial_placement is None
+    # the target's count came from the plan's slots
+    assert draft_eplb_config.num_redundant_experts == 2
+    assert target_parallel_config.eplb_config.initial_placement == plan
+
+
+def test_initial_placement_rejects_other_placement_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    with pytest.raises(ValueError, match="expert_placement_strategy"):
+        ParallelConfig(
+            tensor_parallel_size=4,
+            enable_expert_parallel=True,
+            enable_eplb=True,
+            expert_placement_strategy="round_robin",
+            eplb_config=EPLBConfig(initial_placement="p.npz"),
+            distributed_executor_backend="mp",
+        )
+
+
+@pytest.mark.parametrize(
+    ("plan_ep", "num_redundant", "error"),
+    [
+        (4, None, None),
+        (4, 2, None),
+        (4, 0, "needs num_redundant_experts=2"),
+        (8, None, "made for EP size 8"),
+    ],
+)
+def test_initial_placement_sets_num_redundant_experts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plan_ep, num_redundant, error
+):
+    """The plan is checked before the workers start: its slot count sets
+    num_redundant_experts, and an explicit count or an EP size it was not
+    made for fails here."""
+    monkeypatch.setattr(current_platform, "supports_eplb", lambda: True)
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            initial_placement=_write_plan(tmp_path / "plan.npz", 6, plan_ep, 2),
+            **(
+                {}
+                if num_redundant is None
+                else {"num_redundant_experts": num_redundant}
+            ),
+        ),
+        distributed_executor_backend="mp",
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            parallel_config.compute_eplb_num_redundant_experts(6)
+        return
+    parallel_config.compute_eplb_num_redundant_experts(6)
+    assert parallel_config.eplb_config.num_redundant_experts == 2
 
 
 @pytest.mark.skip_global_cleanup
@@ -3248,6 +3602,7 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    plan = _write_plan(tmp_path / "plan.npz", 384, 4, 4)
     target_parallel_config = ParallelConfig(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
@@ -3255,6 +3610,7 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
         eplb_config=EPLBConfig(
             num_redundant_experts=4,
             draft_num_redundant_experts=draft_redundant,
+            initial_placement=plan,
         ),
         distributed_executor_backend="mp",
     )
@@ -3279,7 +3635,10 @@ def test_dspark_draft_eplb_uses_draft_expert_count(
         draft_vllm_config.parallel_config.eplb_config.num_redundant_experts
         == expected_draft_redundant
     )
+    # the draft takes the target's EPLB settings but not its placement plan
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == plan
 
 
 @pytest.mark.skip_global_cleanup
@@ -3325,11 +3684,12 @@ def test_dspark_draft_eplb_can_be_disabled(
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    plan = _write_plan(tmp_path / "plan.npz", 384, 4, 4)
     target_parallel_config = ParallelConfig(
         tensor_parallel_size=4,
         enable_expert_parallel=True,
         enable_eplb=True,
-        eplb_config=EPLBConfig(num_redundant_experts=4),
+        eplb_config=EPLBConfig(num_redundant_experts=4, initial_placement=plan),
         distributed_executor_backend="mp",
     )
 
@@ -3376,8 +3736,11 @@ def test_dspark_draft_eplb_can_be_disabled(
 
     assert not draft_vllm_config.parallel_config.enable_eplb
     assert draft_vllm_config.parallel_config.eplb_config.num_redundant_experts == 0
+    # the target's placement plan does not apply to a draft without EPLB
+    assert draft_vllm_config.parallel_config.eplb_config.initial_placement is None
     assert target_parallel_config.enable_eplb
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
+    assert target_parallel_config.eplb_config.initial_placement == plan
 
 
 @pytest.mark.skip_global_cleanup
@@ -3445,6 +3808,25 @@ def test_dspark_draft_eplb_rejects_elastic_ep_unless_disabled(
         draft_enable_eplb=False,
     )
     assert not speculative_config.draft_enable_eplb
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("use_confidence_head", "expected"), [(None, "unset"), (False, False)]
+)
+def test_use_confidence_head_false_disables_draft_head(
+    tmp_path: Path, use_confidence_head: bool | None, expected
+):
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=_write_deepseek_v41_config(tmp_path / "target"),
+        target_parallel_config=ParallelConfig(),
+        use_confidence_head=use_confidence_head,
+    )
+
+    hf_config = speculative_config.draft_model_config.hf_config
+    assert getattr(hf_config, "enable_confidence_head", "unset") == expected
 
 
 @pytest.mark.skip_global_cleanup
@@ -3893,6 +4275,7 @@ def test_get_pooling_config_from_args():
 def test_default_seq_pooling_type(model_id, default_pooling_type, pooling_type):
     model_config = ModelConfig(model_id)
     assert model_config._model_info.default_seq_pooling_type == default_pooling_type
+    assert model_config.pooler_config is not None
     assert model_config.pooler_config.seq_pooling_type == pooling_type
 
 
@@ -3906,6 +4289,7 @@ def test_default_seq_pooling_type(model_id, default_pooling_type, pooling_type):
 def test_default_tok_pooling_type(model_id, default_pooling_type, pooling_type):
     model_config = ModelConfig(model_id)
     assert model_config._model_info.default_tok_pooling_type == default_pooling_type
+    assert model_config.pooler_config is not None
     assert model_config.pooler_config.tok_pooling_type == pooling_type
 
 
@@ -3952,6 +4336,7 @@ def test_get_bert_tokenization_sentence_transformer_config():
 
     bert_bge_model_config = bge_model_config._get_encoder_config()
 
+    assert bert_bge_model_config is not None
     assert bert_bge_model_config["max_seq_length"] == 512
     assert bert_bge_model_config["do_lower_case"]
 
@@ -4213,6 +4598,34 @@ def test_get_and_verify_max_len_with_nope_layers(
 
 
 @pytest.mark.parametrize(
+    ("max_model_len", "expected_max_len"),
+    [(None, 2048), (-1, 2048), (4096, 4096)],
+)
+def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_len):
+    """-1 (auto) resolves like None when the config has no length key."""
+    from transformers import PreTrainedConfig
+
+    from vllm.config.model import _get_and_verify_max_len
+    from vllm.transformers_utils.model_arch_config_convertor import (
+        ModelArchConfigConvertorBase,
+    )
+
+    hf_config = PreTrainedConfig()
+    model_arch_config = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    actual_max_len = _get_and_verify_max_len(
+        hf_config=hf_config,
+        model_arch_config=model_arch_config,
+        tokenizer_config=None,
+        max_model_len=max_model_len,
+        disable_sliding_window=False,
+        sliding_window=None,
+    )
+
+    assert actual_max_len == expected_max_len
+
+
+@pytest.mark.parametrize(
     ("rope_type", "factor", "expected_max_len"),
     [
         # 32768 already scaled from 8192 by 4
@@ -4220,17 +4633,18 @@ def test_get_and_verify_max_len_with_nope_layers(
         # sarvam-105b: declares factor 40 but only serves 131072 of it
         ("deepseek_yarn", 40.0, 32768),
         ("deepseek_llama_scaling", 40.0, 32768),
-        # Non-YaRN scaling still multiplies
+        # Gemma 4 conversions with `factor` declare the extended window
+        ("proportional", 8.0, 32768),
+        # Other scaling still multiplies
         ("linear", 4.0, 131072),
     ],
 )
-def test_get_and_verify_max_len_yarn_is_already_scaled(
-    rope_type, factor, expected_max_len
-):
-    """YaRN variants must not re-apply `factor` to max_position_embeddings.
+def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_len):
+    """YaRN variants and proportional RoPE must not re-apply `factor` to
+    max_position_embeddings.
 
     Transformers treats max_position_embeddings as the final context length
-    for every YaRN variant, so scaling it again overstates the limit and lets
+    for these types, so scaling it again overstates the limit and lets
     requests past the end of the cos/sin cache.
     """
     from transformers import PreTrainedConfig
@@ -4693,8 +5107,8 @@ def test_enable_custom_op_by_default_is_idempotent(
     assert config.custom_ops == expected
 
 
-def test_vllm_config_defaults_are_none():
-    """Verify that optimization-level defaults are None when not set by user."""
+def test_vllm_config_defaults_are_unset():
+    """Verify that optimization-level defaults are unset when not set by user."""
     # Test all optimization levels to ensure defaults work correctly
     for opt_level in OptimizationLevel:
         config = object.__new__(VllmConfig)
@@ -4705,14 +5119,19 @@ def test_vllm_config_defaults_are_none():
         # Use the global optimization level defaults
         default_config = OPTIMIZATION_LEVEL_TO_CONFIG[opt_level]
 
-        # Verify that all pass_config values are None before defaults are applied
-        for pass_k in default_config["compilation_config"]["pass_config"]:
-            assert getattr(config.compilation_config.pass_config, pass_k) is None
+        compilation_defaults = default_config["compilation_config"]
+        assert isinstance(compilation_defaults, dict)
 
-        # Verify that other config values are None before defaults are applied
-        for k in default_config["compilation_config"]:
+        # Verify that all pass_config values are unset before defaults are applied
+        for pass_k in compilation_defaults["pass_config"]:
+            assert is_runtime_default(
+                getattr(config.compilation_config.pass_config, pass_k)
+            )
+
+        # Verify that other config values are unset before defaults are applied
+        for k in compilation_defaults:
             if k != "pass_config":
-                assert getattr(config.compilation_config, k) is None
+                assert is_runtime_default(getattr(config.compilation_config, k))
 
 
 def test_validate_mamba_align_subblock_prefill():
@@ -4799,7 +5218,9 @@ def test_vllm_config_defaults(model_id, compilation_config, optimization_level):
     default_config = OPTIMIZATION_LEVEL_TO_CONFIG[optimization_level]
 
     # Verify pass_config defaults (nested under compilation_config)
-    pass_config_dict = default_config["compilation_config"]["pass_config"]
+    compilation_config_dict = default_config["compilation_config"]
+    assert isinstance(compilation_config_dict, dict)
+    pass_config_dict = compilation_config_dict["pass_config"]
     for pass_k, pass_v in pass_config_dict.items():
         actual = getattr(vllm_config.compilation_config.pass_config, pass_k)
         expected = pass_v(vllm_config) if callable(pass_v) else pass_v
@@ -4808,7 +5229,6 @@ def test_vllm_config_defaults(model_id, compilation_config, optimization_level):
         )
 
     # Verify other compilation_config defaults
-    compilation_config_dict = default_config["compilation_config"]
     for k, v in compilation_config_dict.items():
         if k == "pass_config":
             continue
@@ -4993,11 +5413,44 @@ def test_fusion_pass_op_priority():
     assert cfg4.compilation_config.pass_config.fuse_norm_quant
 
 
+@pytest.mark.parametrize(
+    "all2all_backend,enforce_eager,should_raise",
+    [
+        ("deepep_v2", False, True),
+        ("deepep_v2", True, False),
+        ("deepep_low_latency", False, False),
+    ],
+)
+def test_deepep_v2_cpu_sync_requires_eager(
+    monkeypatch, all2all_backend, enforce_eager, should_raise
+):
+    kernel_config = KernelConfig(deepep_v2_do_cpu_sync=True)
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architectures=["Qwen3ForCausalLM"], enforce_eager=enforce_eager
+        ),
+        parallel_config=SimpleNamespace(
+            all2all_backend=all2all_backend, use_all2all=True
+        ),
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "get_default_ir_op_priority",
+        lambda _: IrOpPriorityConfig(),
+    )
+
+    if should_raise:
+        with pytest.raises(ValueError, match="Pass --enforce-eager"):
+            kernel_config.set_platform_defaults(vllm_config)
+    else:
+        kernel_config.set_platform_defaults(vllm_config)
+
+
 def test_scheduler_config_init():
     with pytest.raises(ValidationError):
         # Positional InitVars missing
         # (InitVars cannot have defaults otherwise they will become attributes)
-        SchedulerConfig()
+        SchedulerConfig()  # type: ignore[call-arg]
 
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
@@ -5279,6 +5732,94 @@ def test_draft_sample_method_probabilistic_is_accepted():
     assert speculative_config.draft_sample_method == "probabilistic"
 
 
+@pytest.fixture
+def draft_temperature_config(tmp_path):
+    from transformers import LlamaConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+    ).save_pretrained(tmp_path)
+    target = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        dtype="float32",
+        max_model_len=128,
+    )
+
+    def make_config(**kwargs):
+        return SpeculativeConfig(
+            method="draft_model",
+            model=str(tmp_path),
+            num_speculative_tokens=1,
+            target_model_config=target,
+            target_parallel_config=ParallelConfig(),
+            **kwargs,
+        )
+
+    return make_config
+
+
+@pytest.mark.parametrize("scale", [None, 0.0, 0.5, 1.0, 1.5])
+@pytest.mark.skip_global_cleanup
+def test_draft_temperature_scale_controls_proposal_sampling(
+    scale, draft_temperature_config
+):
+    config = draft_temperature_config(
+        draft_sample_method="probabilistic",
+        draft_temperature_scale=scale,
+    )
+    assert config.draft_temperature_scale == scale
+    assert config.draft_sample_method == ("greedy" if scale == 0.0 else "probabilistic")
+
+
+@pytest.mark.parametrize("scale", [-0.1, float("inf"), float("nan")])
+@pytest.mark.skip_global_cleanup
+def test_invalid_draft_temperature_scale_is_rejected(scale):
+    with pytest.raises(ValidationError, match="draft_temperature_scale"):
+        SpeculativeConfig(
+            method="draft_model",
+            draft_sample_method="probabilistic",
+            draft_temperature_scale=scale,
+        )
+
+
+@pytest.mark.parametrize("draft_sample_method", ["greedy", "probabilistic"])
+@pytest.mark.skip_global_cleanup
+def test_zero_draft_temperature_scale_logs_override(
+    draft_sample_method, draft_temperature_config, caplog_vllm
+):
+    with caplog_vllm.at_level(logging.INFO, logger="vllm"):
+        draft_temperature_config(
+            draft_sample_method=draft_sample_method, draft_temperature_scale=0.0
+        )
+    assert (
+        "draft_temperature_scale=0 selects greedy drafting" in caplog_vllm.text
+    ) == (draft_sample_method == "probabilistic")
+
+
+@pytest.mark.skip_global_cleanup
+def test_positive_draft_temperature_scale_requires_probabilistic_sampling():
+    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+        SpeculativeConfig(method="draft_model", draft_temperature_scale=0.5)
+
+
+@pytest.mark.parametrize("method", ["ngram", "suffix"])
+@pytest.mark.skip_global_cleanup
+def test_draft_temperature_scale_requires_a_draft_model(method):
+    with pytest.raises(ValueError, match="draft_temperature_scale is not supported"):
+        SpeculativeConfig(
+            method=method,
+            num_speculative_tokens=1,
+            draft_sample_method="probabilistic",
+            draft_temperature_scale=0.5,
+        )
+
+
 @pytest.mark.parametrize(
     ("speculator_config_cls", "num_hash_lookahead_tokens"),
     [
@@ -5465,24 +6006,60 @@ def test_dual_key_gumbel_alpha_warning_is_not_emitted(
     assert "is not used" not in caplog_vllm.text
 
 
-def test_dual_key_gumbel_requires_probabilistic_drafting():
+@pytest.mark.parametrize("algorithm", ["gumbel", "dual_key_gumbel"])
+def test_watermarking_allows_greedy_drafting(caplog_vllm, disable_log_dedup, algorithm):
     config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
+    config.watermark_config = WatermarkConfig(algorithm=algorithm, key=42)
     config.speculative_config = fake_speculative_config(
         method="mtp",
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+    with caplog_vllm.at_level(logging.WARNING):
         config._check_supports_watermarking()
 
+    assert "Target-only watermarking" not in caplog_vllm.text
 
-@pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
-def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
+
+def test_dual_key_gumbel_alpha_applies_with_greedy_drafts(
+    caplog_vllm, disable_log_dedup
+):
+    config = _watermarked_vllm_config()
+    config.watermark_config = WatermarkConfig(
+        algorithm="dual_key_gumbel", key=42, alpha=0.25
+    )
+    config.speculative_config = fake_speculative_config(
+        method="mtp",
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        parallel_drafting=False,
+    )
+
+    with caplog_vllm.at_level(logging.WARNING):
+        config._check_supports_watermarking()
+
+    assert "is not used" not in caplog_vllm.text
+
+
+@pytest.mark.parametrize(
+    ("method", "speculator_config_cls"),
+    [
+        ("eagle", None),
+        ("eagle3", None),
+        ("mtp", None),
+        ("dspark", None),
+        ("dflash", None),
+        ("dflash", DFlash2SpeculatorConfig),
+    ],
+)
+def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(
+    method, speculator_config_cls
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
+        speculator_config_cls,
         method=method,
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
@@ -5491,25 +6068,23 @@ def test_dual_key_gumbel_supports_probabilistic_speculative_decoding(method):
     config._check_supports_watermarking()
 
 
-_DFLASH_CANDIDATE_SPECULATOR_CONFIGS = {
-    "DFlash2DraftModel": DFlash2SpeculatorConfig,
-    "LiLiCorrDraftModel": LiLiCorrSpeculatorConfig,
-}
-
-
-@pytest.mark.parametrize("architecture", ["DFlash2DraftModel", "LiLiCorrDraftModel"])
-def test_dual_key_gumbel_rejects_dflash_candidate_drafts(architecture):
+@pytest.mark.parametrize(
+    ("speculator_config_cls", "architecture"),
+    [(DSpineSpeculatorConfig, "DSpineDraftModel")],
+)
+def test_dual_key_gumbel_rejects_unvalidated_candidate_drafts(
+    speculator_config_cls, architecture
+):
     config = _watermarked_vllm_config()
     config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
     config.speculative_config = fake_speculative_config(
-        _DFLASH_CANDIDATE_SPECULATOR_CONFIGS[architecture],
+        speculator_config_cls,
         method="dflash",
         draft_sample_method="probabilistic",
         rejection_sample_method="standard",
         draft_model_config=SimpleNamespace(architectures=[architecture]),
     )
-
-    with pytest.raises(ValueError, match="candidate-head drafters"):
+    with pytest.raises(ValueError, match="not LiLiCorr or DSpine drafters"):
         config._check_supports_watermarking()
 
 
@@ -5570,7 +6145,7 @@ def test_unwatermarked_beam_does_not_bypass_engine_incompatibilities():
         num_speculative_tokens=1,
     )
 
-    with pytest.raises(ValueError, match="Speculative decoding with watermarking"):
+    with pytest.raises(ValueError, match="Watermarking supports only"):
         config._check_supports_watermarking(
             BeamSearchParams(beam_width=2, max_tokens=1, watermarking=False)
         )
@@ -5632,14 +6207,14 @@ def test_invalid_watermark_key_file_is_rejected_without_quoting_it(tmp_path, con
     key_file.write_text(content)
 
     with pytest.raises(ValidationError, match="decimal integer") as error:
-        WatermarkConfig(key_file=str(key_file))
+        WatermarkConfig(key_file=str(key_file))  # type: ignore[call-arg]
 
     assert content not in str(error.value).replace(str(key_file), "")
 
 
 def test_missing_watermark_key_file_is_rejected(tmp_path):
     with pytest.raises(ValidationError, match="Cannot read watermark key file"):
-        WatermarkConfig(key_file=str(tmp_path / "missing"))
+        WatermarkConfig(key_file=str(tmp_path / "missing"))  # type: ignore[call-arg]
 
 
 @patch("vllm.config.ModelConfig")
@@ -5895,7 +6470,9 @@ def test_ir_op_priority_str():
 
     with pytest.raises(pydantic.ValidationError):
         # must be list of only strings
-        priority_config = IrOpPriorityConfig(rms_norm=["vllm_c", 4, "native"])
+        priority_config = IrOpPriorityConfig(
+            rms_norm=["vllm_c", 4, "native"]  # type: ignore[list-item]
+        )
 
 
 def test_ir_op_priority_ctx():
@@ -6018,8 +6595,7 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
         (["linear_attention", "full_attention"], 1),
         # GLM-5.3-Flash and Qwen4-Exp use sparse attention, which still caches
         # every token and so must count as attention.
-        (["linear_attention", "deepseek_sparse_attention"], 1),
-        (["linear_attention", "qwen_sparse_attention"], 1),
+        (["linear_attention", "indexed_attention"], 1),
         (["linear_attention", "linear_attention"], 0),
     ],
 )
@@ -6055,6 +6631,86 @@ def test_hybrid_layer_counts_sparse_attention_as_attention(
         )
 
 
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_rejected_by_flashinfer_prefill(monkeypatch, ssm_dtype):
+    """FlashInfer prefill writes the SSM state itself, without the scales, so
+    8-bit state fails config validation even with FlashInfer ReplaySSM decode."""
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    # FlashInfer prefill is gated to the SM100 family.
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    with pytest.raises(ValueError, match="flashinfer Mamba prefill backend"):
+        VllmConfig(
+            cache_config=CacheConfig(
+                use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype
+            ),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER,
+                prefill_backend=MambaBackendEnum.FLASHINFER,
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype):
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    # The SR platform gate is unrelated; this checks the SSM dtype rule only.
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    config = VllmConfig(
+        cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype),
+        mamba_config=MambaConfig(
+            backend=MambaBackendEnum.FLASHINFER, enable_stochastic_rounding=True
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    assert config.mamba_config.enable_stochastic_rounding
+
+
+def test_mamba_ssm_cache_dtype_requires_automatic_ssu_algorithm():
+    from vllm.config.mamba import MambaConfig
+
+    with pytest.raises(ValueError, match="requires the automatic SSU algorithm"):
+        VllmConfig(
+            cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype="int8"),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER, ssu_algorithm="simple"
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_8bit_ssm_state_rejected_by_non_mamba2_layers(ssm_dtype):
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+
+    with pytest.raises(ValueError, match="only for Mamba2"):
+        MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            torch.bfloat16, "auto", ssm_dtype
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_nemotron_h_preserves_explicit_8bit_ssm_cache_dtype(ssm_dtype):
+    from transformers import PreTrainedConfig
+
+    from vllm.model_executor.models.config import NemotronHForCausalLMConfig
+
+    cache = CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype)
+    NemotronHForCausalLMConfig.update_mamba_ssm_cache_dtype(
+        cache_config=cache, hf_config=PreTrainedConfig(mamba_ssm_cache_dtype="float32")
+    )
+    assert cache.mamba_ssm_cache_dtype == ssm_dtype
+
+
 def test_layer_range_with_prefill_context_parallel(monkeypatch):
     """Workers are laid out as PP x PCP x TP: every PCP and TP rank of a
     stage gets that stage's layers, so layer counts match under an uneven
@@ -6074,3 +6730,160 @@ def test_layer_range_with_prefill_context_parallel(monkeypatch):
         for rank in range(8)
     ]
     assert ranges == [(0, 5)] * 4 + [(5, 12)] * 4
+
+
+@pytest.mark.parametrize(
+    ("attention", "num_q", "num_kv", "tp", "pcp", "dcp", "error"),
+    [
+        # dcp <= pcp: GQA/MQA imposes no restriction on tp_size or head ratio.
+        ("gqa", 32, 8, 1, 4, 4, None),
+        ("gqa", 32, 8, 4, 2, 2, None),
+        ("gqa", 32, 8, 8, 2, 2, None),
+        ("gqa", 16, 8, 2, 4, 4, None),
+        # dcp > pcp with GQA/MQA: TP-side DCP constraints apply to dcp // pcp.
+        ("gqa", 32, 8, 16, 1, 2, None),
+        ("gqa", 32, 1, 4, 2, 8, None),
+        ("gqa", 32, 8, 8, 1, 2, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 4, 2, 8, r"greater than the model's total number of KV heads"),
+        ("gqa", 32, 8, 16, 1, 4, r"exceeds the maximum supported value \(2\)"),
+        ("gqa", 32, 2, 8, 2, 16, r"exceeds the maximum supported value \(8\)"),
+        ("gqa", 72, 8, 24, 1, 2, r"number of query heads per KV head \(9\)"),
+        ("multi_kv", 32, 8, 16, 1, 8, None),
+        ("multi_kv", 32, 8, 16, 2, 32, None),
+        ("multi_kv", 32, 8, 8, 1, 8, None),
+        ("multi_kv", 48, 8, 24, 1, 4, "multiple of"),
+        # MLA is exempt from GQA/MQA head checks even when dcp > pcp.
+        ("mla", 16, 16, 2, 2, 4, None),
+    ],
+)
+def test_dcp_model_config_gqa_validation(
+    tmp_path: Path,
+    attention: str,
+    monkeypatch,
+    num_q: int,
+    num_kv: int,
+    tp: int,
+    pcp: int,
+    dcp: int,
+    error: str | None,
+):
+    """GQA/MQA DCP TP/head checks apply only when DCP > PCP."""
+    if attention == "multi_kv":
+        from vllm.model_executor.models.llama import LlamaForCausalLM
+        from vllm.model_executor.models.registry import ModelRegistry
+
+        class MultiKVDCPTestModel(LlamaForCausalLM):
+            supports_multi_kv_head_dcp = True
+
+        monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
+        ModelRegistry.register_model("MultiKVDCPTestModel", MultiKVDCPTestModel)
+
+    use_mla = attention == "mla"
+    if use_mla:
+        hf_cfg = {
+            "model_type": "deepseek_v2",
+            "architectures": ["DeepseekV2ForCausalLM"],
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "kv_lora_rank": 64,
+            "q_lora_rank": 64,
+            "qk_nope_head_dim": 16,
+            "qk_rope_head_dim": 8,
+            "v_head_dim": 16,
+            "max_position_embeddings": 512,
+            "vocab_size": 64,
+        }
+    else:
+        hf_cfg = {
+            "model_type": "llama",
+            "architectures": [
+                "MultiKVDCPTestModel" if attention == "multi_kv" else "LlamaForCausalLM"
+            ],
+            "hidden_size": num_q * 16,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": num_q,
+            "num_key_value_heads": num_kv,
+            "max_position_embeddings": 512,
+            "vocab_size": 64,
+        }
+    (tmp_path / "config.json").write_text(json.dumps(hf_cfg))
+    model = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=512,
+    )
+    assert model.use_mla is use_mla
+    parallel = ParallelConfig(
+        tensor_parallel_size=tp,
+        prefill_context_parallel_size=pcp,
+        decode_context_parallel_size=dcp,
+        distributed_executor_backend="mp",
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            model.verify_with_parallel_config(parallel)
+        return
+    model.verify_with_parallel_config(parallel)
+
+
+@pytest.mark.parametrize(
+    "hf_cfg",
+    [
+        pytest.param(
+            {
+                "model_type": "mamba2",
+                "architectures": ["Mamba2ForCausalLM"],
+                "hidden_size": 128,
+                "num_hidden_layers": 2,
+                "num_heads": 8,
+                "head_dim": 32,
+                "state_size": 16,
+                "n_groups": 1,
+                "vocab_size": 64,
+            },
+            id="mamba2",
+        ),
+        pytest.param(
+            {
+                "model_type": "nemotron_h",
+                "architectures": ["NemotronHForCausalLM"],
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "mamba_num_heads": 4,
+                "mamba_head_dim": 32,
+                "ssm_state_size": 16,
+                "n_groups": 1,
+                "conv_kernel": 4,
+                "hybrid_override_pattern": "M*",
+                "max_position_embeddings": 512,
+                "vocab_size": 64,
+            },
+            id="hybrid-mamba",
+        ),
+    ],
+)
+@pytest.mark.parametrize("retention_interval", [None, 0, 16, 64])
+def test_mamba_config_restricts_prefix_cache_retention_interval(
+    tmp_path, hf_cfg, retention_interval
+):
+    """Mamba and hybrid Mamba configs reject non-zero retention intervals."""
+    (tmp_path / "config.json").write_text(json.dumps(hf_cfg))
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_model_len=512,
+    )
+    cache_config = CacheConfig(prefix_cache_retention_interval=retention_interval)
+    if retention_interval in (0, None):
+        cfg = VllmConfig(model_config=model_config, cache_config=cache_config)
+        assert cfg.cache_config.prefix_cache_retention_interval == retention_interval
+    else:
+        with pytest.raises(ValueError, match="must be 0 or None"):
+            VllmConfig(model_config=model_config, cache_config=cache_config)

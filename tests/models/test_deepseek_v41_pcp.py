@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.models.deepseek_v41 import attention as attention_module
 from vllm.models.deepseek_v41.amd import model as amd_model_module
@@ -145,7 +146,9 @@ def test_replay_kv_publishes_all_pcp_owners(pcp_size, monkeypatch):
         kv_mxfp8=False,
     )
     context = ForwardContext(
-        no_compile_layers={}, attn_metadata={"swa": metadata}, slot_mapping={}
+        no_compile_layers={},
+        attn_metadata={"swa": metadata},  # type: ignore[dict-item]
+        slot_mapping={},
     )
     with override_forward_context(context):
         attention_module.DeepseekV4Attention.forward_kv(layer, positions, kv)
@@ -189,7 +192,7 @@ def test_pcp_gathers_routing_ids_once_after_local_input_preparation(
     )
     embed = Mock(side_effect=lambda ids: ids[:, None].float())
     run_layers = Mock(
-        side_effect=lambda layer_ids, hidden, *args: (
+        side_effect=lambda layer_ids, hidden, *args, **kwargs: (
             (hidden, None, None, None, hidden, [], None, False)
             if is_amd
             else (hidden, None, None, None, hidden)
@@ -296,6 +299,87 @@ def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive
     )
     with pytest.raises(NotImplementedError, match="fixed-length DSpark"):
         model_module.DeepseekV4Model(vllm_config=config)
+
+
+@pytest.mark.parametrize(
+    "overrides,pp_size,is_cuda,error",
+    [
+        ({}, 1, True, None),
+        ({"kv_connector": "NixlConnector"}, 1, True, None),
+        (
+            {
+                "kv_connector": "NixlConnector",
+                "kv_connector_extra_config": {"transfer_mode": "push"},
+            },
+            1,
+            True,
+            "NIXL pull connector",
+        ),
+        ({"kv_connector": "NixlPushConnector"}, 1, True, "NIXL pull connector"),
+        (
+            {"kv_connector_module_path": "custom_connector"},
+            1,
+            True,
+            "built-in connector",
+        ),
+        ({"kv_buffer_device": "cpu"}, 1, True, "kv_buffer_device"),
+        ({}, 2, True, "PP=1"),
+        ({}, 1, False, "requires CUDA"),
+    ],
+)
+def test_pcp_nixl_pull_config(
+    default_vllm_config, monkeypatch, overrides, pp_size, is_cuda, error
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.parallel_config.pipeline_parallel_size = pp_size
+    config.parallel_config.data_parallel_size = 2
+    config.scheduler_config.async_scheduling = True
+    config.kv_transfer_config = KVTransferConfig(
+        kv_role="kv_producer",
+        **(
+            {"kv_connector": "NixlPullConnector", "kv_buffer_device": "cuda"}
+            | overrides
+        ),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if error is None:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match=error):
+            model_module._validate_pcp_kv_transfer(config)
+
+
+@pytest.mark.parametrize(
+    "extra,overrides,is_cuda,accepted",
+    [
+        ({}, {}, True, True),
+        ({"transfer_mode": "layerwise"}, {}, True, True),
+        ({}, {}, False, False),
+        ({}, {"kv_buffer_device": "cpu"}, True, False),
+        ({}, {"kv_connector_module_path": "custom_connector"}, True, False),
+    ],
+    ids=["default", "layerwise", "non-cuda", "cpu-buffer", "custom-connector"],
+)
+def test_pcp_mooncake_config(
+    default_vllm_config, monkeypatch, extra, overrides, is_cuda, accepted
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+        **({"kv_buffer_device": "cuda"} | overrides),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if accepted:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match="requires CUDA"):
+            model_module._validate_pcp_kv_transfer(config)
 
 
 def _rocm_pcp_config():

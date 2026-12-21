@@ -8,6 +8,7 @@ from typing import Any, Literal
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.utils import hash_factors
+from vllm.distributed.aux_output_connector.params import check_object_request_n
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import (
     EngineInput,
@@ -168,19 +169,19 @@ class InputProcessor:
         """
         watermarking: bool | None = None
         if isinstance(params, SamplingParams):
+            if not self.vllm_config.parallel_config.supports_prompt_logprobs and (
+                params.prompt_logprobs is not None
+                or params.prompt_logprob_token_ids is not None
+            ):
+                raise VLLMValidationError(
+                    "Prompt logprobs are not supported when tp.lm_head spans DP ranks."
+                )
             supported_generation_tasks = [
                 task for task in supported_tasks if task in GENERATION_TASKS
             ]
             if not supported_generation_tasks:
                 raise VLLMValidationError("This model does not support generation")
 
-            if self.vllm_config.parallel_config.lmhead_tensor_parallel_size > 1 and (
-                params.prompt_logprobs is not None
-                or params.prompt_logprob_token_ids is not None
-            ):
-                raise VLLMValidationError(
-                    "Prompt logprobs are unsupported with LM head TP."
-                )
             params.verify(
                 self.model_config,
                 self.speculative_config,
@@ -306,6 +307,12 @@ class InputProcessor:
         if not self.lora_config:
             raise VLLMValidationError(
                 f"Got lora_request {lora_request} but LoRA is not enabled!"
+            )
+        if lora_request.load_inplace:
+            raise VLLMValidationError(
+                "load_inplace is not supported on generation requests. Reload "
+                "the adapter with add_lora(load_inplace=True) first, then send "
+                "requests without it."
             )
 
         if self.tokenizer is not None:
@@ -505,6 +512,8 @@ class InputProcessor:
                     parameter="routed_experts_prompt_start",
                     value=sampling_params.routed_experts_prompt_start,
                 )
+            if self.vllm_config.aux_output_config.object_key_prefix is not None:
+                check_object_request_n(self.vllm_config, sampling_params)
             start = sampling_params.prompt_logprob_start or 0
             if start and start >= prompt_len - 1:
                 raise VLLMValidationError(

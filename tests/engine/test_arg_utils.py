@@ -17,6 +17,7 @@ from vllm.config import (
     ModelConfig,
     config,
 )
+from vllm.config.utils import is_runtime_default
 from vllm.engine.arg_utils import (
     EngineArgs,
     _expand_json_human_readable_numbers,
@@ -474,7 +475,7 @@ def test_optimization_level(args, expected):
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
     parsed_args = parser.parse_args(args)
     assert parsed_args.optimization_level == expected
-    assert parsed_args.compilation_config.mode is None
+    assert is_runtime_default(parsed_args.compilation_config.mode)
 
 
 @pytest.mark.parametrize(
@@ -718,6 +719,28 @@ def test_multi_node_world_size_includes_pcp():
     )
     vllm_config = engine_args.create_engine_config()
     assert vllm_config.parallel_config.world_size == 2
+
+
+def test_parallel_group_sizes_cli():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "-tp",
+            "2",
+            "-pcp",
+            "2",
+            "-dp",
+            "4",
+            "-tp.embed_tokens",
+            "16",
+            "-tp.lm_head",
+            "8",
+        ]
+    )
+    assert args.tensor_parallel_size == 2
+    assert args.prefill_context_parallel_size == 2
+    assert args.data_parallel_size == 4
+    assert args.tensor_parallel_group_sizes == {"embed_tokens": 16, "lm_head": 8}
 
 
 def test_data_parallel_coordinator_startup_timeout_flows_into_parallel_config():

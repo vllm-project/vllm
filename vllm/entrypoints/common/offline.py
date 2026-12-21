@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Iterable, Sequence
+from copy import copy
+from dataclasses import replace
 from typing import Any
 
 from tqdm import tqdm
@@ -26,12 +28,12 @@ from vllm.renderers.chat_utils import (
 )
 from vllm.renderers.inputs.preprocess import (
     conversation_to_seq,
+    lora_request_to_seq,
     parse_model_prompt,
     prompt_to_seq,
 )
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils.counter import Counter
-from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.tqdm_utils import maybe_tqdm
 from vllm.v1.engine.llm_engine import LLMEngine
 
@@ -54,7 +56,16 @@ class OfflineInferenceMixin:
     renderer: BaseRenderer
     llm_engine: "LLMEngine"
     model_config: ModelConfig
-    chat_template: str | None
+
+    @property
+    def chat_template(self) -> str | None:
+        """The default chat template stored on the renderer."""
+        return self.renderer.chat_template_config.chat_template
+
+    @chat_template.setter
+    def chat_template(self, template: str | None) -> None:
+        config = self.renderer.chat_template_config
+        self.renderer.set_chat_template_config(replace(config, chat_template=template))
 
     def _resolve_mm_lora(
         self,
@@ -179,11 +190,11 @@ class OfflineInferenceMixin:
 
         """
         renderer = self.renderer
+        if chat_template is None:
+            chat_template = self.chat_template
 
         chat_params = ChatParams(
-            chat_template=(
-                self.chat_template if chat_template is None else chat_template
-            ),
+            chat_template=chat_template,
             chat_template_content_format=chat_template_content_format,
             chat_template_kwargs=merge_kwargs(
                 chat_template_kwargs,
@@ -192,7 +203,7 @@ class OfflineInferenceMixin:
                     continue_final_message=continue_final_message,
                     tools=tools,
                     tokenize=(
-                        is_mistral_tokenizer(renderer.tokenizer)
+                        renderer.is_mistral_tokenizer
                         or self.model_config.enable_prompt_embeds
                     ),
                 ),
@@ -271,16 +282,7 @@ class OfflineInferenceMixin:
         lora_request: LoRARequest | None | Sequence[LoRARequest | None],
         num_requests: int,
     ) -> Sequence[LoRARequest | None]:
-        if isinstance(lora_request, Sequence):
-            if len(lora_request) != num_requests:
-                raise VLLMValidationError(
-                    f"The lengths of prompts ({num_requests}) "
-                    f"and lora_request ({len(lora_request)}) must be the same."
-                )
-
-            return lora_request
-
-        return [lora_request] * num_requests
+        return lora_request_to_seq(lora_request, num_requests)
 
     def _priority_to_seq(
         self,
@@ -425,16 +427,26 @@ class OfflineInferenceMixin:
         seq_lora_requests = self._lora_request_to_seq(lora_request, len(seq_convs))
         seq_priority = self._priority_to_seq(priority, len(seq_convs))
 
+        config = self.renderer.chat_template_config
+        chat_template_content_format = config.resolve_content_format(
+            chat_template_content_format
+        )
+        chat_template_kwargs = merge_kwargs(
+            config.default_chat_template_kwargs,
+            chat_template_kwargs,
+            keep_unset_without_default=True,
+        )
+
         # When thinking is enabled or tools are provided, and the model
         # uses special tokens for structured output (e.g. Gemma4's
         # <|channel>, <|tool_call>, <|"|>), automatically set
         # skip_special_tokens=False so these tokens are preserved in
         # output.text for downstream parsing.
-        needs_parsing = (
-            chat_template_kwargs and chat_template_kwargs.get("enable_thinking")
-        ) or tools
+        needs_parsing = chat_template_kwargs.get("enable_thinking") or (
+            tools if tools is not None else chat_template_kwargs.get("tools")
+        )
         if needs_parsing:
-            self._adjust_params_for_parsing(seq_params)
+            seq_params = self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(
             prompts=(
@@ -462,7 +474,7 @@ class OfflineInferenceMixin:
 
     def _adjust_params_for_parsing(
         self, params: Sequence[SamplingParams | PoolingParams]
-    ) -> None:
+    ) -> Sequence[SamplingParams | PoolingParams]:
         """Set `skip_special_tokens=False` when the model encodes
         structured output syntax as special tokens.
 
@@ -503,9 +515,16 @@ class OfflineInferenceMixin:
                 if tok in vocab
             )
             if needs_special:
-                for sp in params:
-                    if isinstance(sp, SamplingParams) and sp.skip_special_tokens:
-                        sp.skip_special_tokens = False
+                adjusted = list(params)
+                for index, param in enumerate(adjusted):
+                    if isinstance(param, SamplingParams) and param.skip_special_tokens:
+                        # Clone to avoid modifying the caller's sampling parameters.
+                        param = copy(param)
+                        param.skip_special_tokens = False
+                        adjusted[index] = param
+                return adjusted
+
+        return params
 
     def _render_and_run_requests(
         self,
