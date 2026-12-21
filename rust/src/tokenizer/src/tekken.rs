@@ -42,6 +42,14 @@ impl Tokenizer for TekkenTokenizer {
             .map_err(|error| backend!("encoding failed: {error}"))
     }
 
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<bool>)> {
+        // Tekken adds only BOS, ahead of the text.
+        let token_ids = self.encode(text, true)?;
+        let mut mask = vec![false; token_ids.len()];
+        mask[0] = true;
+        Ok((token_ids, mask))
+    }
+
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         let policy = if skip_special_tokens {
             tekken::SpecialTokenPolicy::Ignore
@@ -91,17 +99,24 @@ mod tests {
                 token_str: None,
             })
             .collect();
-        let special_tokens = vec![SpecialTokenInfo {
-            rank: 0,
-            token_str: "<control>".to_string(),
-            is_control: true,
-        }];
+        let special_tokens = vec![
+            SpecialTokenInfo {
+                rank: 0,
+                token_str: "<control>".to_string(),
+                is_control: true,
+            },
+            SpecialTokenInfo {
+                rank: 1,
+                token_str: "<s>".to_string(),
+                is_control: true,
+            },
+        ];
         let inner = Tekkenizer::new(
             vocab,
             &special_tokens,
             r"(?s).",
-            257,
-            1,
+            258,
+            2,
             TokenizerVersion::V3,
             None,
         )
@@ -120,5 +135,16 @@ mod tests {
         assert_eq!(ordinary_ids, tokenizer.encode(text, false).unwrap());
         assert!(!ordinary_ids.contains(&control_id));
         assert_eq!(tokenizer.decode(&ordinary_ids, false).unwrap(), text);
+    }
+
+    #[test]
+    fn special_tokens_mask_marks_only_the_added_bos() {
+        let tokenizer = test_tokenizer();
+        let text = "hi <s>";
+        let (token_ids, mask) = tokenizer.encode_with_special_tokens_mask(text).unwrap();
+
+        assert_eq!(token_ids, tokenizer.encode(text, true).unwrap());
+        assert_eq!(token_ids[0], tokenizer.token_to_id("<s>").unwrap());
+        assert_eq!(mask, [true, false, false, false, false, false, false]);
     }
 }

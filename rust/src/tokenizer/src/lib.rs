@@ -61,6 +61,18 @@ pub trait Tokenizer: Send + Sync {
         self.encode_with(text, false, AddedTokens::None)
     }
 
+    /// Equivalent to `encode(text, true)`, also returning the special tokens
+    /// mask: `true` for each token the tokenizer added around the text, such
+    /// as BOS, `[CLS]`, `[SEP]` or EOS, and `false` for the text's own tokens,
+    /// including special tokens spelled in it.
+    ///
+    /// The default marks no tokens, which is right for backends that add none.
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<bool>)> {
+        let token_ids = self.encode(text, true)?;
+        let mask = vec![false; token_ids.len()];
+        Ok((token_ids, mask))
+    }
+
     /// Decode one token sequence into text.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String>;
 
