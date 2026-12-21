@@ -45,6 +45,8 @@ def test_aux_states_are_post_block_stream_means(dist_init, tmp_path, width, limi
     for layer in model.language_model.model.layers:
         layer.mlp.down_proj.weight.zero_()
         layer.residual_connection.retention_logit.copy_(torch.tensor([-100, 0, 100]))
+        layer.residual_connection.process_weights_after_loading()
+    model.language_model.model.residual_readout.process_weights_after_loading()
 
     ids = torch.arange(4, device="cuda")
     reference = model(ids, ids)
