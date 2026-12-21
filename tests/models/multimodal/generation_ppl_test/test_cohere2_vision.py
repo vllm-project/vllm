@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+from transformers import AutoConfig, AutoProcessor
+
+from tests.models.utils import GenerateModelInfo
+
+from .ppl_utils import vqa_ppl_test
+
+MODEL = GenerateModelInfo(
+    "hf-tiny-v2/tiny-random-Cohere2VisionForConditionalGeneration",
+    revision="ca5be3c9df07de3d3df3b5b016e11ee5f03e3591",
+    ignore_token_ids=[255033, 255034, 255035],
+    max_model_len=512,
+)
+
+
+@pytest.mark.parametrize("mm_device_do_normalize", [True, False])
+def test_ppl(hf_runner, vllm_runner, mm_device_do_normalize: bool):
+    processor = AutoProcessor.from_pretrained(MODEL.name, revision=MODEL.revision)
+    config = AutoConfig.from_pretrained(MODEL.name, revision=MODEL.revision)
+    processor.patch_size = config.vision_config.image_size // (
+        config.vision_config.patch_size * config.downsample_factor
+    )
+
+    vqa_ppl_test(
+        hf_runner,
+        vllm_runner,
+        MODEL,
+        processor=processor,
+        vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
+    )

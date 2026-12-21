@@ -21,6 +21,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import MulAndSilu
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
@@ -152,7 +153,12 @@ class Cohere2VisionProcessingInfo(BaseProcessingInfo):
         return self.ctx.get_hf_config(Cohere2VisionConfig)
 
     def get_hf_processor(self, **kwargs: object) -> Cohere2VisionProcessor:
-        return self.ctx.get_hf_processor(Cohere2VisionProcessor, **kwargs)
+        processor = self.ctx.get_hf_processor(Cohere2VisionProcessor, **kwargs)
+        config = self.get_hf_config()
+        processor.patch_size = config.vision_config.image_size // (
+            config.vision_config.patch_size * config.downsample_factor
+        )
+        return processor
 
     def get_image_processor(self, **kwargs: object):
         return self.get_hf_processor(**kwargs).image_processor
@@ -314,6 +320,8 @@ class Cohere2VisionMultiModalProcessor(
 class Cohere2VisionForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant
 ):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.vision_tower.": "vision_tower.",
@@ -342,6 +350,7 @@ class Cohere2VisionForConditionalGeneration(
                 config.vision_config,
                 quant_config,
                 prefix=maybe_prefix(prefix, "vision_tower"),
+                input_norm=build_mm_input_norm(vllm_config.model_config, layout="bchw"),
             )
             self.multi_modal_projector = Cohere2VisionMultiModalProjector(
                 config, prefix=maybe_prefix(prefix, "multi_modal_projector")

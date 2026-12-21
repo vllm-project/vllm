@@ -158,6 +158,7 @@ def vqa_ppl_test(
     if model_info.hf_ppl is None:
         with hf_runner(
             model_info.name,
+            revision=model_info.revision,
             dtype=ci_envs.VLLM_CI_HF_DTYPE or model_info.hf_dtype,
             trust_remote_code=model_info.trust_remote_code,
             auto_cls=AutoModelForImageTextToText,
