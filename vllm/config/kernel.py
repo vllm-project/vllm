@@ -152,6 +152,7 @@ InTreeMoEBackend = Literal[
     "aiter_mega_moe",
     "aiter_triton_mxfp4_bf16",
     "aiter_triton_mxfp4_mxfp4",
+    "aiter_triton_mxfp4_mxfp8",
     "aiter_flydsl_mxfp4_bf16",
     "aiter_triton_mxfp8_mxfp8",
     "flydsl",
@@ -313,6 +314,7 @@ LinearBackend = Literal[
     "deep_gemm",
     "torch",
     "aiter",
+    "flydsl",
     "machete",
     "fbgemm",
     "conch",
@@ -383,6 +385,26 @@ class AmdKernelsConfig:
     the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
     Off: no copy, both routes stay on the stock linears."""
 
+    ergo_fused_ep_prefill: bool = False
+    """Ergo `moe_fused_ep` route: on token-sharded prefill steps
+    (`VLLM_RESIDUAL_SP_MIN_TOKENS`), run `amd_kernels` fused expert-parallel
+    MoE (`moe.relu2_norm_expert_parallel`, BF16 combine) together with
+    replicated shared-expert weights so the MoE block needs no TP all-gather
+    or reduce-scatter. Requires expert parallelism without EPLB."""
+
+    ergo_fused_ep_shared_mxfp8: bool = False
+    """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store
+    the replicated prefill shared expert as preshuffled MXFP8 and quantize its
+    activations to MXFP8 (~8.1 GiB vs ~15.8 GiB per GPU at TP8 for BF16). Off
+    by default: on real checkpoint layers MXFP8 adds about 2-4% relative error
+    on the shared expert's output against BF16's 0.2-0.3%. Falls back to BF16
+    when MXFP8 is unavailable."""
+
+    ergo_prefill_fp8kv_max_query_len: int = Field(default=4096, gt=0)
+    """Ergo `attn_prefill_fp8kv` route: largest `max_seqlen_q` routed to
+    `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
+    8K-token chunked-prefill extends over long FP8 global KV prefixes)."""
+
     @field_validator("disabled_routes", mode="before")
     @classmethod
     def _split_disabled_routes(cls, value: Any) -> Any:
@@ -429,6 +451,12 @@ class KernelConfig:
     enable_flashinfer_autotune: bool = RuntimeDefault()
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
+
+    enable_triton_autotune: bool = RuntimeDefault()
+    """Tune Triton launch configs that have no table yet during kernel warmup,
+    and use the tables tuned by earlier runs. When off, tuned tables are not
+    read: kernels use the bundled tables, or your own in
+    `VLLM_TUNED_CONFIG_FOLDER`."""
 
     enable_flashinfer_mm_encoder_autotune: bool = False
     """Include multimodal encoders and projectors in FlashInfer autotuning.
@@ -496,9 +524,10 @@ class KernelConfig:
     - "cutlass": Use vLLM CUTLASS kernels
     - "flashinfer_trtllm": Use FlashInfer with TRTLLM-GEN kernels
     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
-    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4, and
-      MXFP8 with `--all2all-backend deepep_low_latency` or `nixl_ep`, on
-      Blackwell; unquantized bf16/fp16 on Hopper)
+    - "flashinfer_cutedsl": Use FlashInfer with CuteDSL kernels (NVFP4,
+      MXFP4 with the clamped squared ReLU activation, and MXFP8 with
+      `--all2all-backend deepep_low_latency` or `nixl_ep`, on Blackwell;
+      unquantized bf16/fp16 on Hopper)
     - "flashinfer_batch_invariant": Use FlashInfer's batch-invariant MoE
       kernels (unquantized bf16 on Blackwell; requires VLLM_BATCH_INVARIANT=1,
       no expert parallelism)
@@ -525,6 +554,8 @@ class KernelConfig:
       (moe_gemm_a16w4) MoE kernel (ROCm gfx942/gfx950/gfx1250)
     - "aiter_triton_mxfp4_mxfp4": Use the AITER Triton/Gluon MXFP4 W4A4
       (moe_gemm_a4w4) MoE kernel (ROCm gfx1250)
+    - "aiter_triton_mxfp4_mxfp8": Use the AITER Triton/Gluon MXFP4 MoE kernel with
+      MXFP8 activations (moe_gemm_a8w4, ROCm gfx1250; non-gated ReLU² only)
     - "aiter_flydsl_mxfp4_bf16": Use the AITER FlyDSL MXFP4 SiTU MoE kernel
       (a8w4/a4w4, ROCm gfx1250; Kimi-K3). Opt-in only, never auto-selected.
     - "aiter_triton_mxfp8_mxfp8": Use the AITER Triton MXFP8 W8A8
@@ -609,6 +640,8 @@ class KernelConfig:
     - "deep_gemm": Use DeepGEMM kernels
     - "torch": Use PyTorch native scaled_mm kernels
     - "aiter": Use AMD AITer kernels (ROCm only)
+    - "flydsl": Use FlyDSL MXFP4 weights with static or per-token FP8 activations on
+      ROCm RDNA4 (gfx1200/gfx1201)
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
@@ -689,6 +722,7 @@ class KernelConfig:
             "enable_cutedsl_warmup",
             "enable_jit_warmup",
             "enable_flashinfer_autotune",
+            "enable_triton_autotune",
             "enable_flashinfer_mm_encoder_autotune",
             "enable_rocm_segmented_attn_autotune",
             "enable_rocm_aiter_gemm_warmup",
