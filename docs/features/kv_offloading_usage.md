@@ -740,7 +740,10 @@ transparent huge pages for that mapping:
 }
 ```
 
-The opt-in path aligns the reservation and every segment start to 2 MiB, calls
+The opt-in path aligns the reservation and every segment start to the kernel's
+THP PMD size (read from
+`/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`, typically 2 MiB on
+4 KiB-page hosts and 512 MiB on 64 KiB-page arm64 hosts), calls
 `madvise(MADV_HUGEPAGE)` on the aligned interior of the mapping, and clears an
 inherited `PR_SET_THP_DISABLE` before pre-faulting. It does not reserve a HugeTLB
 pool.
@@ -750,11 +753,9 @@ must allow THP with the `huge=advise` or `huge=always` mount option (for
 example, `mount -o remount,huge=advise /dev/shm`). The
 `transparent_hugepage/shmem_enabled` setting controls the internal shmem mount;
 for the separate `/dev/shm` mount, use the `huge=` mount option. With
-`huge=never` or a `never` policy, the mapping stays on base pages. The mapping
-is also 2 MiB-aligned in this path; on hosts with a larger PMD size (for example
-512 MiB on 64 KiB arm64 kernels), the kernel's THP behavior follows that PMD
-size. Verify the result in `/proc/<pid>/smaps` with a non-zero
-`ShmemPmdMapped` and `THPeligible: 1`.
+`huge=never` or a `never` policy, the mapping stays on base pages. Verify the
+result in `/proc/<pid>/smaps` with a non-zero `ShmemPmdMapped` and
+`THPeligible: 1`.
 
 THP changes the host page size, not the KV layout, so no model or connector
 changes are needed. It is opt-in because the benefit depends on the kernel,

@@ -1741,13 +1741,25 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
 
 
-def test_thp_range_is_two_mib_aligned():
+def test_thp_range_is_pmd_aligned(monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
     start, length = region_module._thp_range(0x1000, 8 << 20)
 
-    assert start == (2 << 20) - 0x1000
+    assert start == alignment - 0x1000
     assert length == 6 << 20
-    assert (0x1000 + start) % (2 << 20) == 0
+    assert (0x1000 + start) % alignment == 0
     assert start + length <= 8 << 20
+
+
+def test_thp_range_uses_larger_pmd_size(monkeypatch):
+    alignment = 512 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    start, length = region_module._thp_range(0x1000, 2 * alignment)
+
+    assert start == alignment - 0x1000
+    assert length == alignment
+    assert (0x1000 + start) % alignment == 0
 
 
 @pytest.mark.parametrize(
@@ -1772,6 +1784,7 @@ def test_parse_use_thp_rejects_non_linux(monkeypatch):
 def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
     restored = []
     monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", -1)
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
     monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
     monkeypatch.setattr(
         region_module, "_restore_process_thp_disable", lambda: restored.append(True)
@@ -1803,6 +1816,8 @@ def test_region_requests_thp_when_enabled(iid, monkeypatch):
 
 
 def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
     monkeypatch.setattr(region_module, "_MIN_SEGMENT_BYTES", PAGE_SIZE)
     monkeypatch.setattr(
         region_module,
@@ -1819,8 +1834,8 @@ def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
         num_segments=3,
     ) as region:
         assert len(region._segments) == 2
-        assert all(offset % (2 << 20) == 0 for _, offset, _ in region._segments)
-        assert region.base_tensor.data_ptr() % (2 << 20) == 0
+        assert all(offset % alignment == 0 for _, offset, _ in region._segments)
+        assert region.base_tensor.data_ptr() % alignment == 0
         assert region._mmap_offset % PAGE_SIZE == 0
 
 

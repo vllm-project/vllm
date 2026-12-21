@@ -51,6 +51,7 @@ _NOOP_REGISTRAR: HostRegistrar = _NoopRegistrar()
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 _MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", None)
 _HUGEPAGE_SIZE = 2 << 20
+_THP_PMD_SIZE_PATH = "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size"
 _MAP_FIXED = 0x10
 # Page-cache inserts are serialized per shm file, capping pre-faulting of one
 # file near 10 GiB/s; smaller segments are not worth a file.
@@ -121,10 +122,23 @@ def _restore_process_thp_disable() -> None:
         )
 
 
+def _thp_pmd_size() -> int:
+    """Return the kernel THP PMD size, falling back to 2 MiB."""
+    try:
+        with open(_THP_PMD_SIZE_PATH, encoding="ascii") as f:
+            size = int(f.read().strip())
+    except (OSError, ValueError):
+        return _HUGEPAGE_SIZE
+    if size < mmap.PAGESIZE or size & (size - 1):
+        return _HUGEPAGE_SIZE
+    return size
+
+
 def _thp_range(address: int, total_size: int) -> tuple[int, int]:
-    """Return a 2 MiB-aligned (offset, length) range inside the mapping."""
-    start = (-address) % _HUGEPAGE_SIZE
-    length = ((total_size - start) // _HUGEPAGE_SIZE) * _HUGEPAGE_SIZE
+    """Return a PMD-aligned (offset, length) range inside the mapping."""
+    alignment = _thp_pmd_size()
+    start = (-address) % alignment
+    length = ((total_size - start) // alignment) * alignment
     return start, max(0, length)
 
 
@@ -141,7 +155,9 @@ def _enable_thp(
     start, length = _thp_range(address, total_size)
     if length <= 0:
         logger.warning(
-            "CPU KV offload region is smaller than 2 MiB; THP is not applicable"
+            "CPU KV offload region is smaller than the %d-byte THP PMD size; "
+            "THP is not applicable",
+            _thp_pmd_size(),
         )
         return offset + start, 0
     cleared_disable = _clear_process_thp_disable()
@@ -334,9 +350,9 @@ class SharedOffloadRegion:
         num_segments = min(num_segments, self.total_size_bytes // _MIN_SEGMENT_BYTES)
         if use_thp:
             # Each segment file is mapped from its own offset 0. Align every
-            # segment boundary so that each file starts on a 2 MiB PMD boundary
+            # segment boundary so that each file starts on a PMD boundary
             # within the aligned reservation.
-            alignment = _HUGEPAGE_SIZE
+            alignment = _thp_pmd_size()
         else:
             alignment = 2 << 20 if num_chunks == 1 else self._row_stride
         segment_bytes = round_up(
@@ -431,11 +447,12 @@ class SharedOffloadRegion:
             single = len(self._segments) == 1
             if use_thp:
                 # Reserve an oversized mapping and map the segment files into
-                # its 2 MiB-aligned interior. This aligns both the reservation
+                # its PMD-aligned interior. This aligns both the reservation
                 # base and each segment start for PMD mappings.
+                thp_alignment = _thp_pmd_size()
                 reservation = os.memfd_create("vllm_offload_reservation")
                 try:
-                    reservation_size = self.total_size_bytes + _HUGEPAGE_SIZE
+                    reservation_size = self.total_size_bytes + thp_alignment
                     os.ftruncate(reservation, reservation_size)
                     self.mmap_obj = mmap.mmap(
                         reservation,
@@ -446,7 +463,7 @@ class SharedOffloadRegion:
                 finally:
                     os.close(reservation)
                 base = ctypes.addressof(ctypes.c_char.from_buffer(self.mmap_obj))
-                self._mmap_offset = (-base) % _HUGEPAGE_SIZE
+                self._mmap_offset = (-base) % thp_alignment
                 self._map_segments()
             elif single:
                 self.mmap_obj = mmap.mmap(
