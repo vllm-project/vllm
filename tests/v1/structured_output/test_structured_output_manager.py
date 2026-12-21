@@ -12,6 +12,7 @@ from transformers import AutoTokenizer
 
 from vllm.config import (
     DeviceConfig,
+    KVTransferConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
     VllmConfig,
@@ -313,6 +314,7 @@ def _create_manager(
     *,
     enable_in_reasoning: bool = False,
     num_spec_tokens: int = NUM_SPEC_TOKENS,
+    skip_verification: bool = False,
     use_reasoner: bool = True,
 ) -> StructuredOutputManager:
     vllm_config = VllmConfig(
@@ -325,8 +327,16 @@ def _create_manager(
         speculative_config=SpeculativeConfig(
             model="[ngram]",
             num_speculative_tokens=num_spec_tokens,
+            prefill_skip_draft_verification=skip_verification,
         )
         if num_spec_tokens
+        else None,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_producer",
+            kv_connector_extra_config={"shared_storage_path": "local_storage"},
+        )
+        if skip_verification
         else None,
     )
     manager = StructuredOutputManager(vllm_config)
@@ -389,10 +399,12 @@ def _build_harness(
     reasoning_parser_kwargs: dict | None = None,
     structured_outputs: StructuredOutputsParams | None = None,
     num_spec_tokens: int = NUM_SPEC_TOKENS,
+    skip_verification: bool = False,
 ) -> tuple[StructuredOutputManager, Request]:
     manager = _create_manager(
         enable_in_reasoning=enable_in_reasoning,
         num_spec_tokens=num_spec_tokens,
+        skip_verification=skip_verification,
         use_reasoner=use_reasoner,
     )
     request = _build_request(
@@ -406,6 +418,21 @@ def _build_harness(
         structured_outputs=structured_outputs,
     )
     return manager, request
+
+
+@pytest.mark.parametrize("skip_verification", [False, True])
+def test_bitmask_rows_match_worker_mask_stride(tokenizer, skip_verification: bool):
+    manager, request = _build_harness(
+        tokenizer,
+        "xgrammar",
+        use_reasoner=False,
+        num_spec_tokens=3,
+        skip_verification=skip_verification,
+    )
+    req_id = request.request_id
+    bitmask = manager.grammar_bitmask({req_id: request}, [req_id], {})
+    assert bitmask is not None
+    assert bitmask.shape[0] == (1 if skip_verification else 4)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

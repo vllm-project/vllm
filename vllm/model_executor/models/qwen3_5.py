@@ -102,7 +102,6 @@ from .utils import (
     make_layers,
     maybe_fuse_shared_experts,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 
 
@@ -244,10 +243,8 @@ class Qwen3_5Model(Qwen3NextModel):
 
         self.vocab_size = config.vocab_size
 
-        if (
-            get_pp_group().is_first_rank
-            or (config.tie_word_embeddings and get_pp_group().is_last_rank)
-            or spec_decode_needs_target_embed(vllm_config)
+        if get_pp_group().is_first_rank or (
+            config.tie_word_embeddings and get_pp_group().is_last_rank
         ):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
@@ -527,6 +524,7 @@ class Qwen3_5ForConditionalGeneration(
             self.language_model = Qwen3_5ForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -750,6 +748,7 @@ class Qwen3_5MoeForConditionalGeneration(
             self.language_model = Qwen3_5MoeForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
+        self._init_marker_embed_tokens(vllm_config, prefix, use_quant_config=False)
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors

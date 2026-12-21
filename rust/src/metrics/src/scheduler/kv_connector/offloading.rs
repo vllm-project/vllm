@@ -158,12 +158,40 @@ const DEFINITIONS: &[Definition] = &[
         kind: Kind::Histogram(LOOKUP_ASYNC_DELAY_BUCKETS),
     },
     Definition {
+        name: "vllm:kv_offload_ready",
+        help: "1 once the connector looks up and stores KV, else 0. Under async_init it reads 0 \
+               until every worker has finished its setup",
+        labels: &[],
+        kind: Kind::Gauge,
+    },
+    Definition {
         name: "vllm:kv_offload_allocation_failure",
         help: "Number of KV offload store allocation attempts that failed",
         labels: &[],
         kind: Kind::Counter,
     },
+    Definition {
+        name: "vllm:kv_offload_dropped_chunks",
+        help: "Number of KV offload chunks dropped because a source block was reused before the \
+               chunk could be stored",
+        labels: &[],
+        kind: Kind::Counter,
+    },
     // `CPUOffloadingSpec.build_metric_definitions`.
+    Definition {
+        name: "vllm:kv_offload_hint_actions",
+        help: "KV hint actions the CPU offloading tier acted on, labeled by action type and \
+               outcome (applied, ignored, rejected)",
+        labels: &["action_type", "outcome"],
+        kind: Kind::Counter,
+    },
+    Definition {
+        name: "vllm:kv_offload_hint_keys",
+        help: "Keys targeted by applied KV hint actions, labeled by action type and outcome \
+               (applied, not_cached, lease_limit, retained)",
+        labels: &["action_type", "outcome"],
+        kind: Kind::Counter,
+    },
     Definition {
         name: "vllm:kv_offload_cpu_cache_usage_perc",
         help: "Fraction of CPU KV-cache space currently pinned by active transfers (0.0 = idle, \
@@ -221,8 +249,9 @@ const DEFINITIONS: &[Definition] = &[
     },
     Definition {
         name: "vllm:kv_offload_cpu_chunk_lifetime_seconds",
-        help: "Seconds from CPU chunk readiness to capacity eviction",
-        labels: &[],
+        help: "Seconds from CPU chunk readiness to its removal, by whether a capacity eviction or \
+               a cpu.invalidate hint removed it",
+        labels: &["reason"],
         kind: Kind::Histogram(CPU_CHUNK_AGE_BUCKETS),
     },
     Definition {
@@ -407,36 +436,42 @@ const DEFINITIONS: &[Definition] = &[
         labels: &["tier"],
         kind: Kind::Counter,
     },
+    Definition {
+        name: "vllm:kv_offload_tiering_tier_ready",
+        help: "1 once the secondary tier takes lookups and stores, else 0, labeled by tier",
+        labels: &["tier"],
+        kind: Kind::Gauge,
+    },
     // `KVCRSecondaryTierManager.build_metric_definitions`, declared only with
     // `enable_telemetry`, which only then reports them.
     Definition {
         name: "vllm:kvcr_duration_seconds",
         help: "KVCR operation and stage duration in seconds",
-        labels: &["scope", "result"],
+        labels: &["tier", "scope", "result"],
         kind: Kind::Histogram(PROMETHEUS_CLIENT_DEFAULT_BUCKETS),
     },
     Definition {
         name: "vllm:kvcr_transfer_bytes",
         help: "Bytes transferred by KVCR operations",
-        labels: &["operation"],
+        labels: &["tier", "operation"],
         kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kvcr_transfer_blocks",
         help: "KV blocks transferred by successful KVCR operations",
-        labels: &["operation"],
+        labels: &["tier", "operation"],
         kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kvcr_unserved_blocks",
         help: "KV blocks a KVCR remote operation could not serve",
-        labels: &["scope", "reason"],
+        labels: &["tier", "scope", "reason"],
         kind: Kind::Counter,
     },
     Definition {
         name: "vllm:kvcr_state",
         help: "Current KVCR metadata and operation counts",
-        labels: &["resource"],
+        labels: &["tier", "resource"],
         kind: Kind::Gauge,
     },
 ];
@@ -592,6 +627,19 @@ impl OffloadingMetrics {
         self.record_deprecated(engine, name, sample);
     }
 
+    /// Create the deprecated `transfer_type` series, which Python's
+    /// `OffloadPromMetrics` creates for every engine at startup.
+    pub(super) fn create_series(&self, engine: &EngineLabels) {
+        for transfer_type in ["CPU_to_GPU", "GPU_to_CPU"] {
+            let labels = engine_labels(engine)
+                .chain([("transfer_type".to_string(), transfer_type.to_string())])
+                .collect();
+            let _ = self.total_bytes.get_or_create(&labels);
+            let _ = self.total_time.get_or_create(&labels);
+            let _ = self.size.get_or_create(&labels);
+        }
+    }
+
     /// Feed the deprecated `transfer_type` families from the flat transfer
     /// families, as Python does for `CPUOffloadingSpec` and its subclasses,
     /// which cover every built-in spec.
@@ -668,7 +716,7 @@ mod tests {
     #[test]
     fn offloading_stats_are_recorded_into_kv_offload_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         // Series of one family render in hash order, so sort them.
         let kv_offload_series = || {
             metrics
@@ -680,18 +728,27 @@ mod tests {
                 .join("\n")
         };
 
-        // Like Python, no series before the connector reports.
+        // Without the connector configured, no series before it reports.
         expect![[""]].assert_eq(&kv_offload_series());
 
         let value = |value| BTreeMap::from([(vec![], OffloadingSample::Value(value))]);
         let interval = |usage, info| OffloadingStats {
             data: BTreeMap::from([
                 ("vllm:kv_offload_load_bytes".to_string(), value(4096.0)),
+                ("vllm:kv_offload_dropped_chunks".to_string(), value(3.0)),
+                (
+                    "vllm:kv_offload_hint_actions".to_string(),
+                    BTreeMap::from([(
+                        vec!["cpu.retain".to_string(), "applied".to_string()],
+                        OffloadingSample::Value(1.0),
+                    )]),
+                ),
                 ("vllm:kv_offload_store_time".to_string(), value(0.25)),
                 (
                     "vllm:kv_offload_store_size".to_string(),
                     BTreeMap::from([(vec![], OffloadingSample::Observations(vec![2e6, 3e6]))]),
                 ),
+                ("vllm:kv_offload_ready".to_string(), value(1.0)),
                 (
                     "vllm:kv_offload_cpu_cache_resident_perc".to_string(),
                     value(usage),
@@ -706,7 +763,10 @@ mod tests {
                 ),
                 (
                     "vllm:kv_offload_cpu_chunk_lifetime_seconds".to_string(),
-                    BTreeMap::from([(vec![], OffloadingSample::Observations(vec![45.0]))]),
+                    BTreeMap::from([(
+                        vec!["eviction".to_string()],
+                        OffloadingSample::Observations(vec![45.0]),
+                    )]),
                 ),
                 // `TieringOffloadingSpec` families, labeled by tier.
                 (
@@ -719,6 +779,10 @@ mod tests {
                         vec!["1:kvcr".to_string(), "success".to_string()],
                         OffloadingSample::Observations(vec![0.02]),
                     )]),
+                ),
+                (
+                    "vllm:kv_offload_tiering_tier_ready".to_string(),
+                    BTreeMap::from([(vec!["1:kvcr".to_string()], OffloadingSample::Value(1.0))]),
                 ),
                 // Wrong label count for an unlabeled family.
                 (
@@ -751,9 +815,12 @@ mod tests {
             vllm:kv_offload_cpu_cache_resident_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_cache_usage_perc{model_name="model",engine="0"} 0.75
             vllm:kv_offload_cpu_chunk_evictions_total{model_name="model",engine="0",ever_used="true"} 4.0
-            vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0"} 2
-            vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0"} 90.0
+            vllm:kv_offload_cpu_chunk_lifetime_seconds_count{model_name="model",engine="0",reason="eviction"} 2
+            vllm:kv_offload_cpu_chunk_lifetime_seconds_sum{model_name="model",engine="0",reason="eviction"} 90.0
+            vllm:kv_offload_dropped_chunks_total{model_name="model",engine="0"} 6.0
+            vllm:kv_offload_hint_actions_total{model_name="model",engine="0",action_type="cpu.retain",outcome="applied"} 2.0
             vllm:kv_offload_load_bytes_total{model_name="model",engine="0"} 8192.0
+            vllm:kv_offload_ready{model_name="model",engine="0"} 1.0
             vllm:kv_offload_size_count{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 4
             vllm:kv_offload_size_sum{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 10000000.0
             vllm:kv_offload_store_size_count{model_name="model",engine="0"} 4
@@ -762,6 +829,7 @@ mod tests {
             vllm:kv_offload_tiering_chunk_hits_total{model_name="model",engine="0",tier="1:kvcr"} 6.0
             vllm:kv_offload_tiering_promotion_latency_seconds_count{model_name="model",engine="0",tier="1:kvcr",result="success"} 2
             vllm:kv_offload_tiering_promotion_latency_seconds_sum{model_name="model",engine="0",tier="1:kvcr",result="success"} 0.04
+            vllm:kv_offload_tiering_tier_ready{model_name="model",engine="0",tier="1:kvcr"} 1.0
             vllm:kv_offload_total_bytes_total{model_name="model",engine="0",transfer_type="CPU_to_GPU"} 8192.0
             vllm:kv_offload_total_time_total{model_name="model",engine="0",transfer_type="GPU_to_CPU"} 0.5"#]].assert_eq(&kv_offload_series());
     }
@@ -775,7 +843,7 @@ mod tests {
     #[test]
     fn kvcr_stats_are_recorded_into_kvcr_metrics() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         let kvcr_series = || {
             metrics
                 .render()
@@ -796,28 +864,31 @@ mod tests {
                 (
                     "vllm:kvcr_duration_seconds".to_string(),
                     sample(
-                        &["remote_deliver", "success"],
+                        &["1:kvcr", "remote_deliver", "success"],
                         OffloadingSample::Observations(vec![0.003, 0.2]),
                     ),
                 ),
                 (
                     "vllm:kvcr_transfer_bytes".to_string(),
-                    sample(&["remote_deliver"], OffloadingSample::Value(8192.0)),
+                    sample(
+                        &["1:kvcr", "remote_deliver"],
+                        OffloadingSample::Value(8192.0),
+                    ),
                 ),
                 (
                     "vllm:kvcr_transfer_blocks".to_string(),
-                    sample(&["remote_deliver"], OffloadingSample::Value(2.0)),
+                    sample(&["1:kvcr", "remote_deliver"], OffloadingSample::Value(2.0)),
                 ),
                 (
                     "vllm:kvcr_unserved_blocks".to_string(),
                     sample(
-                        &["remote_deliver", "not_resident"],
+                        &["1:kvcr", "remote_deliver", "not_resident"],
                         OffloadingSample::Value(128.0),
                     ),
                 ),
                 (
                     "vllm:kvcr_state".to_string(),
-                    sample(&["in_flight_ops"], OffloadingSample::Value(3.0)),
+                    sample(&["1:kvcr", "in_flight_ops"], OffloadingSample::Value(3.0)),
                 ),
             ]),
             info: None,
@@ -830,26 +901,26 @@ mod tests {
             # HELP vllm:kvcr_transfer_blocks KV blocks transferred by successful KVCR operations.
             # HELP vllm:kvcr_transfer_bytes Bytes transferred by KVCR operations.
             # HELP vllm:kvcr_unserved_blocks KV blocks a KVCR remote operation could not serve.
-            vllm:kvcr_duration_seconds_bucket{le="+Inf",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="0.005",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.01",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.025",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.05",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.075",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.1",model_name="model",engine="0",scope="remote_deliver",result="success"} 1
-            vllm:kvcr_duration_seconds_bucket{le="0.25",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="0.5",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="0.75",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="1.0",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="10.0",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="2.5",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="5.0",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_bucket{le="7.5",model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_count{model_name="model",engine="0",scope="remote_deliver",result="success"} 2
-            vllm:kvcr_duration_seconds_sum{model_name="model",engine="0",scope="remote_deliver",result="success"} 0.203
-            vllm:kvcr_state{model_name="model",engine="0",resource="in_flight_ops"} 3.0
-            vllm:kvcr_transfer_blocks_total{model_name="model",engine="0",operation="remote_deliver"} 2.0
-            vllm:kvcr_transfer_bytes_total{model_name="model",engine="0",operation="remote_deliver"} 8192.0
-            vllm:kvcr_unserved_blocks_total{model_name="model",engine="0",scope="remote_deliver",reason="not_resident"} 128.0"##]].assert_eq(&kvcr_series());
+            vllm:kvcr_duration_seconds_bucket{le="+Inf",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="0.005",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.01",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.025",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.05",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.075",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.1",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 1
+            vllm:kvcr_duration_seconds_bucket{le="0.25",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="0.5",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="0.75",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="1.0",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="10.0",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="2.5",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="5.0",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_bucket{le="7.5",model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_count{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 2
+            vllm:kvcr_duration_seconds_sum{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",result="success"} 0.203
+            vllm:kvcr_state{model_name="model",engine="0",tier="1:kvcr",resource="in_flight_ops"} 3.0
+            vllm:kvcr_transfer_blocks_total{model_name="model",engine="0",tier="1:kvcr",operation="remote_deliver"} 2.0
+            vllm:kvcr_transfer_bytes_total{model_name="model",engine="0",tier="1:kvcr",operation="remote_deliver"} 8192.0
+            vllm:kvcr_unserved_blocks_total{model_name="model",engine="0",tier="1:kvcr",scope="remote_deliver",reason="not_resident"} 128.0"##]].assert_eq(&kvcr_series());
     }
 }
