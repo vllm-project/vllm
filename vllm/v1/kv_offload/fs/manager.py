@@ -17,7 +17,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -69,8 +68,8 @@ class FSOffloadingManager(OffloadingManager):
             self._index.popitem(last=False)
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        return RequestOffloadingContext()
+    def on_new_request(self, req_context: ReqContext) -> None:
+        pass
 
     @override
     def lookup(

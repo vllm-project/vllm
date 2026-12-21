@@ -27,7 +27,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     StoreTrigger,
     TierFilter,
     TierMatcher,
@@ -498,7 +497,6 @@ def parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
 class RequestOffloadState:
     config: SchedulerOffloadConfig
     req: Request
-    offloading_context: RequestOffloadingContext
     load_tier_filter: TierFilter = field(init=False)
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap

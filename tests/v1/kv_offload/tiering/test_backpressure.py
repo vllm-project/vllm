@@ -19,7 +19,6 @@ from tests.v1.kv_offload.conftest import positions_for
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
     StoreTrigger,
@@ -35,7 +34,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     SecondaryTierManager,
-    SecondaryTierRequestContext,
+    StoreScope,
     TieringOffloadingMetrics,
     TransferJob,
 )
@@ -98,7 +97,7 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         self.blocks: dict[OffloadKey, bool] = {}
         self._held_jobs: list[JobResult] = []
         self._released_jobs: list[JobResult] = []
-        self._request_policy: OffloadPolicy | None = None
+        self._store_scope = StoreScope.NEW
         # When True, stores complete with success=False, like a tier whose
         # writes are rejected (e.g. ENOSPC on a full filesystem).
         self.fail_stores = False
@@ -129,9 +128,7 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
         self._held_jobs.clear()
 
     def on_new_request(self, req_context):
-        if self._request_policy is not None:
-            return SecondaryTierRequestContext(policy=self._request_policy)
-        return SecondaryTierRequestContext()
+        return self._store_scope
 
     def drain_jobs(self):
         self.release_jobs()
@@ -597,7 +594,7 @@ class TestBackpressure:
         self._simulate_on_schedule_end()
 
         # Make tier request-level for a new request.
-        self.tier._request_policy = OffloadPolicy.REQUEST_LEVEL
+        self.tier._store_scope = StoreScope.REQUEST
         ctx = ReqContext(req_id="req_rl_bp")
         self.manager.on_new_request(ctx)
 

@@ -68,7 +68,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     OffloadKey,
     PrepareStoreOutput,
-    RequestOffloadingContext,
     StepEndContext,
     StepResult,
     StoreTrigger,
@@ -269,7 +268,7 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager.complete_store = MagicMock()
         self.manager.on_step_end.side_effect = partial(record_transfers, self.manager)
         self.manager.config_info.return_value = [{}]
-        self.manager.on_new_request.return_value = RequestOffloadingContext()
+        self.manager.on_new_request.return_value = None
 
         self._gpu_spec_map: dict[int, GPULoadStoreSpec] = {}
         self.handler = MockOffloadingWorker(self._gpu_spec_map)

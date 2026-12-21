@@ -71,7 +71,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -1055,14 +1054,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
-            offloading_context=RequestOffloadingContext(),
         )
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
-                req_status.offloading_context = self.manager.on_new_request(
-                    req_status.make_req_context()
-                )
+                self.manager.on_new_request(req_status.make_req_context())
         except Exception:
             del self._req_status[request.request_id]
             raise
