@@ -33,6 +33,7 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
@@ -48,6 +49,7 @@ from vllm.utils.b12x import (
 # quant_algo -> seed bytes per weight.
 _SEED_BYTES = {"PRQ1": (1, 8), "PRQ2": (1, 4), "PRQ3": (3, 8)}
 PRQ_QUANT_ALGOS = tuple(_SEED_BYTES)
+PRQ_PREFILL_ACTIVATIONS = {kNvfp4Dynamic}
 _GROUP_SIZES = (16, 32, 64, 128, 256)
 
 

@@ -250,7 +250,7 @@ def test_modelopt_mxfp8_pre_processed_weights_follow_kernel(monkeypatch):
     method.kernel = None
     assert not method.supports_pre_processed_weights
 
-    method.kernel = Mock(spec=Mxfp8LinearKernel)
+    method.kernel = Mock(spec=Mxfp8LinearKernel, activation_modes=None)
     method.kernel.supports_pre_processed_weights = False
     assert not method.supports_pre_processed_weights
     method.kernel.supports_pre_processed_weights = True
@@ -274,11 +274,7 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     that layout in layer.processed_weight_dims, which Humming reads.
     """
     from vllm.config.quantization import QuantSpec
-    from vllm.model_executor.layers.quantization.modelopt import (
-        SCHEME_FOR,
-        CkptCtx,
-        FormatScheme,
-    )
+    from vllm.model_executor.layers.quantization.modelopt import CkptCtx
 
     layer = torch.nn.Module()
     layer.register_parameter(
@@ -292,12 +288,9 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     )
     layer.logical_widths = [3]
 
-    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
-    method.spec = QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym)
-    method.ctx = CkptCtx()
-    method.fmt = FormatScheme()
-    method.wkey = SCHEME_FOR[kFp8StaticTensorSym]
-    method.akey = SCHEME_FOR[kFp8StaticTensorSym]
+    method = ModelOptLinearMethod(
+        QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym), CkptCtx()
+    )
     method.kernel = Mock()
     method.process_weights_after_loading(layer)
 
@@ -1926,12 +1919,11 @@ def test_modelopt_fp8_pb_wo_hides_output_padding(monkeypatch):
     monkeypatch.setattr(mo, "init_fp8_linear_kernel", init_fp8_linear_kernel)
     monkeypatch.setattr(mo, "expose_input_quant_key", lambda layer, k: None)
 
-    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
-    method.spec = QuantSpec(weight=kFp8Static128BlockSym, activation=kFp8Dynamic128Sym)
-    method.ctx = mo.CkptCtx()
-    method.fmt = mo._PB_WO_PARTIAL_BLOCK
-    method.wkey = mo.SCHEME_FOR[kFp8Static128BlockSym]
-    method.akey = mo.SCHEME_FOR[kFp8Dynamic128Sym]
+    method = ModelOptLinearMethod(
+        QuantSpec(weight=kFp8Static128BlockSym, activation=kFp8Dynamic128Sym),
+        mo.CkptCtx(),
+        mo._PB_WO_PARTIAL_BLOCK,
+    )
     method.input_dtype = method.out_dtype = torch.bfloat16
 
     layer = torch.nn.Module()

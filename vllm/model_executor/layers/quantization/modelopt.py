@@ -86,6 +86,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.modelopt_prq import (
+    PRQ_PREFILL_ACTIVATIONS,
     PRQ_QUANT_ALGOS,
     check_prq_recipe,
 )
@@ -2542,7 +2543,10 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 group_size = self.layer_group_size(prefix)
             assert group_size is not None
             key = input_quant_key(input_algo) if input_algo is not None else None
-            hybrid = key == kNvfp4Dynamic
+            hybrid = key in PRQ_PREFILL_ACTIVATIONS
+            if self.allow_disaggregated_quantization:
+                kind = "MoE" if isinstance(layer, RoutedExperts) else "linear"
+                _log_activation_choice(f"B12X {quant_algo} {kind}", input_algo, hybrid)
             if isinstance(layer, RoutedExperts):
                 return ModelOptPrqMoEMethod(
                     layer.moe_config, quant_algo, group_size, hybrid
@@ -3402,7 +3406,7 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.ctx = ctx
         self.fmt = format_scheme or FormatScheme()
         self.wkey = SCHEME_FOR[spec.weight]
-        self.akey = None if spec.activation is None else SCHEME_FOR[spec.activation]
+        self.akeys = [] if spec.activation is None else [SCHEME_FOR[spec.activation]]
         # Only the fp8/mxfp8 kernels read input_dtype; nvfp4 ignores it. During
         # real serving model_config is always set; fall back defensively when
         # there is no config context (bare unit-test dispatch).
@@ -3416,10 +3420,13 @@ class ModelOptLinearMethod(LinearMethodBase):
         self.input_dtype = dtype
         self.kernel: Any = None
         self.input_algo = input_algo
+        self.report_activation = input_algo is not None or (
+            model_config is not None and model_config.allow_disaggregated_quantization
+        )
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant:
+        if isinstance(self.kernel, LinearKernel) and self.kernel.activation_modes:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3485,16 +3492,24 @@ class ModelOptLinearMethod(LinearMethodBase):
             alternate = self.kernel.with_prefill_activation(
                 prefill, self.spec.activation, params_dtype, self.ctx.group_size
             )
+        if self.report_activation:
+            _log_activation_choice(
+                type(alternate or self.kernel).__name__,
+                self.input_algo,
+                alternate is not None,
+            )
         if alternate is not None:
             self.kernel = alternate
-            self.akey = SCHEME_FOR[prefill or self.spec.activation]
-            self.fmt = FormatScheme()
+            if prefill is not None:
+                self.akeys.append(SCHEME_FOR[prefill])
+            if self.fmt is _DROP_INPUT_SCALE:
+                self.fmt = FormatScheme()
             layer.requires_unquantized_input = True
         else:
             expose_input_quant_key(layer, self.kernel)
 
-        if self.akey:
-            self.akey.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
+        for scheme in self.akeys:
+            scheme.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
         layer.fp8_weight_only = (
             self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
@@ -3531,8 +3546,8 @@ class ModelOptLinearMethod(LinearMethodBase):
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
         self.fmt.pre_process(layer)
         self.wkey.process(layer, WEIGHT)
-        if self.akey:
-            self.akey.process(layer, ACT)
+        for scheme in self.akeys:
+            scheme.process(layer, ACT)
         maybe_fuse_global_scales(layer)
         self.fmt.post_process(layer)
         layer.is_w4a16_nvfp4 = (
@@ -3673,6 +3688,18 @@ def resolve(algo: str, subcfg, prefix: str):
 # @register_weight_loader_v2_supported_method if it uses BasevLLMParameter
 # params. Also add the algo to the owning config's quant_method validation.
 LINEAR_METHOD_BUILDERS: dict[str, Callable[..., LinearMethodBase]] = {}
+
+
+def _log_activation_choice(backend: str, prefill: str | None, enabled: bool) -> None:
+    if enabled:
+        decision = (
+            f"ENABLED on {backend}. Prefill-only batches use {prefill}. "
+            "Mixed and decode batches keep the checkpoint default. Accuracy may drop."
+        )
+    else:
+        reason = f"No switch to {prefill}" if prefill else "No common input_quant_algo"
+        decision = f"INACTIVE on {backend}. {reason}. Keeping the backend default."
+    logger.warning_once("DISAGGREGATED QUANTIZATION %s", decision)
 
 
 def input_quant_key(name: str) -> QuantKey | None:
