@@ -10,6 +10,7 @@ from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -82,6 +83,7 @@ from vllm.v1.metrics.iteration_workload import (
     make_scheduled_workload,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 from vllm.v1.metrics.stats import (
     KV_FETCH_COMPLETED_WAITING,
     KV_FETCH_IN_PROGRESS,
@@ -93,8 +95,6 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
