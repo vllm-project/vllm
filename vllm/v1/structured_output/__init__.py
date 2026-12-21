@@ -240,59 +240,7 @@ class StructuredOutputManager:
     def _async_submit_fill_bitmask(
         self, batch: list[tuple[StructuredOutputGrammar, int, bool, tuple[int, ...]]]
     ) -> Future:
-        assert self.executor_for_fillmask is not None
         return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
-
-    def _fill_spec_bitmasks(
-        self,
-        batch: list[tuple[str, "Request", Sequence[int], int, bool]],
-    ) -> None:
-        for req_id, request, req_tokens, base_index, is_diffusion in batch:
-            structured_output_request = request.structured_output_request
-            if TYPE_CHECKING:
-                assert structured_output_request is not None
-            grammar = structured_output_request.grammar
-            if TYPE_CHECKING:
-                assert isinstance(grammar, StructuredOutputGrammar)
-
-            unpadded_tokens = strip_speculative_padding(req_tokens)
-            grammar_start, constraint_start = self._get_constraint_bounds(
-                request, unpadded_tokens
-            )
-            masked_ids = (
-                self._masked_reasoning_ends(request) if constraint_start else ()
-            )
-            tokens_to_mask = (
-                chain(req_tokens, (-1,))
-                if not (is_diffusion and req_tokens)
-                else req_tokens
-            )
-
-            state_advancements = 0
-            padding_or_grammar_invalid = False
-            try:
-                for i, token in enumerate(tokens_to_mask):
-                    if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
-                        continue
-
-                    apply_bitmask = i >= constraint_start
-                    row_masked = masked_ids if i < constraint_start else ()
-                    self._fill_bitmasks(
-                        ((grammar, base_index + i, apply_bitmask, row_masked),)
-                    )
-                    if token == -1:
-                        padding_or_grammar_invalid = True
-                    elif i >= grammar_start:
-                        if not grammar.is_terminated() and grammar.accept_tokens(
-                            req_id, [token]
-                        ):
-                            state_advancements += 1
-                        else:
-                            padding_or_grammar_invalid = True
-            finally:
-                if state_advancements > 0:
-                    grammar.rollback(state_advancements)
 
     def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
         """Implicit reasoning-end tokens the grammar rejects as first content.
@@ -435,17 +383,22 @@ class StructuredOutputManager:
             )
 
         # Generate a batched bitmask for all structured output requests.
-        # Each request owns a disjoint fixed-width block of `mask_stride` rows.
+        # When speculative decoding is enabled, we need to include multiple
+        # masks for each request, one for each possible bonus token position.
+        # Each request owns a fixed-width block of `mask_stride` rows.
+        cumulative_index = 0
+
         num_masks = len(structured_output_request_ids) * mask_stride
         use_parallel = (
             self.executor_for_fillmask is not None
             and num_masks > self.fill_bitmask_parallel_threshold
         )
 
-        if max_num_spec_tokens == 0 and use_parallel:
+        # Optimized parallel filling of bitmasks for non-spec batches
+        if use_parallel and max_num_spec_tokens == 0:
             promises = []
             batch = []
-            for cumulative_index, req_id in enumerate(structured_output_request_ids):
+            for req_id in structured_output_request_ids:
                 request = requests[req_id]
                 structured_output_request = request.structured_output_request
                 if TYPE_CHECKING:
@@ -464,39 +417,87 @@ class StructuredOutputManager:
                 if len(batch) == self.fill_bitmask_parallel_batch_size:
                     promises.append(self._async_submit_fill_bitmask(batch))
                     batch = []
+
+                cumulative_index += 1
             if batch:
                 promises.append(self._async_submit_fill_bitmask(batch))
+
+            # Wait for all bitmask filling tasks to complete.
             for promise in promises:
                 promise.result()
         else:
-            spec_items = [
-                (
-                    req_id,
-                    requests[req_id],
-                    scheduled_spec_decode_tokens.get(req_id, ()),
-                    grammar_idx * mask_stride,
-                    is_diffusion,
-                )
-                for grammar_idx, req_id in enumerate(structured_output_request_ids)
-            ]
-            if use_parallel and len(spec_items) > 1:
-                assert self.executor_for_fillmask is not None
-                max_workers = max(1, getattr(self.executor_for_fillmask, "_max_workers", 1))
-                reqs_per_chunk = max(
-                    1, (len(spec_items) + max_workers - 1) // max_workers
-                )
-                promises = [
-                    self.executor_for_fillmask.submit(
-                        self._fill_spec_bitmasks,
-                        spec_items[i : i + reqs_per_chunk],
-                    )
-                    for i in range(0, len(spec_items), reqs_per_chunk)
-                ]
-                for promise in promises:
-                    promise.result()
-            else:
-                self._fill_spec_bitmasks(spec_items)
+            def _fill_chunk(start: int, end: int) -> None:
+                for grammar_idx in range(start, end):
+                    req_id = structured_output_request_ids[grammar_idx]
+                    base_index = grammar_idx * mask_stride
+                    request = requests[req_id]
+                    structured_output_request = request.structured_output_request
 
+                    if TYPE_CHECKING:
+                        assert structured_output_request is not None
+                    grammar = structured_output_request.grammar
+                    if TYPE_CHECKING:
+                        assert isinstance(grammar, StructuredOutputGrammar)
+
+                    req_tokens = scheduled_spec_decode_tokens.get(req_id, list())
+                    unpadded_tokens = strip_speculative_padding(req_tokens)
+                    grammar_start, constraint_start = self._get_constraint_bounds(
+                        request, unpadded_tokens
+                    )
+                    # Rows before constraint_start are still reasoning.
+                    masked_ids = (
+                        self._masked_reasoning_ends(request) if constraint_start else ()
+                    )
+                    # Diffusion LLMs don't sample a bonus token after the
+                    # scheduled positions, so skip its bitmask in that case.
+                    tokens_to_mask = (
+                        chain(req_tokens, (-1,))
+                        if not (is_diffusion and req_tokens)
+                        else req_tokens
+                    )
+
+                    state_advancements = 0
+                    padding_or_grammar_invalid = False
+                    for i, token in enumerate(tokens_to_mask):
+                        if padding_or_grammar_invalid:
+                            self._fill_bitmasks(((grammar, base_index + i, False, ()),))
+                            continue
+
+                        apply_bitmask = i >= constraint_start
+                        row_masked = masked_ids if i < constraint_start else ()
+                        self._fill_bitmasks(
+                            ((grammar, base_index + i, apply_bitmask, row_masked),)
+                        )
+                        if token == -1:
+                            padding_or_grammar_invalid = True
+                        elif i >= grammar_start:
+                            if not grammar.is_terminated() and grammar.accept_tokens(
+                                req_id, [token]
+                            ):
+                                state_advancements += 1
+                            else:
+                                padding_or_grammar_invalid = True
+
+                    if state_advancements > 0:
+                        grammar.rollback(state_advancements)
+
+            n_reqs = len(structured_output_request_ids)
+            if use_parallel and n_reqs > 1:
+                assert self.executor_for_fillmask is not None
+                max_workers = max(
+                    1, getattr(self.executor_for_fillmask, "_max_workers", 1)
+                )
+                chunk = max(1, (n_reqs + max_workers - 1) // max_workers)
+                futures = [
+                    self.executor_for_fillmask.submit(
+                        _fill_chunk, i, min(i + chunk, n_reqs)
+                    )
+                    for i in range(0, n_reqs, chunk)
+                ]
+                for future in futures:
+                    future.result()
+            else:
+                _fill_chunk(0, n_reqs)
         bitmask_tensor = self._grammar_bitmask
         if num_masks < bitmask_tensor.shape[0]:
             bitmask_tensor = bitmask_tensor[:num_masks]

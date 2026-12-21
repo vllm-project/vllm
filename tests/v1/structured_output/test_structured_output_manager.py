@@ -1058,57 +1058,36 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
 def test_parallel_spec_decode_bitmask_matches_serial(
     tokenizer, backend: StructuredOutputsBackend, num_spec_tokens: int
 ):
-    """Parallel spec-decode bitmask filling matches serial output bit-for-bit
-    and rolls back every request grammar cleanly."""
     manager, _ = _build_harness(
-        tokenizer,
-        backend,
-        reasoning_ended=True,
-        num_spec_tokens=num_spec_tokens,
+        tokenizer, backend, reasoning_ended=True, num_spec_tokens=num_spec_tokens
     )
-    valid_drafts = _to_token_ids(tokenizer, (":", ' "'))[:num_spec_tokens]
-    invalid_drafts = _to_token_ids(tokenizer, ("z", ":"))[:num_spec_tokens]
-    padded_drafts = valid_drafts[:1] + [-1] * (num_spec_tokens - 1)
-    draft_patterns = [valid_drafts, invalid_drafts, padded_drafts]
+    valid = _to_token_ids(tokenizer, (":", ' "'))[:num_spec_tokens]
+    invalid = _to_token_ids(tokenizer, ("z", ":"))[:num_spec_tokens]
+    patterns = [valid, invalid, valid[:1] + [-1] * (num_spec_tokens - 1)]
 
-    requests: dict[str, Request] = {}
-    req_ids: list[str] = []
-    scheduled_spec: dict[str, list[int]] = {}
+    requests, req_ids, spec_tokens = {}, [], {}
     for idx in range(12):
         _, req = _build_harness(
-            tokenizer,
-            backend,
-            prefix='{"a"',
-            reasoning_ended=True,
+            tokenizer, backend, prefix='{"a"', reasoning_ended=True,
             num_spec_tokens=num_spec_tokens,
         )
         req.request_id = f"spec_par_{idx}"
         requests[req.request_id] = req
         req_ids.append(req.request_id)
-        scheduled_spec[req.request_id] = draft_patterns[idx % len(draft_patterns)]
+        spec_tokens[req.request_id] = patterns[idx % len(patterns)]
 
     try:
-        # Serial reference
         manager.fill_bitmask_parallel_threshold = 10_000
-        serial_mask = manager.grammar_bitmask(requests, req_ids, scheduled_spec)
-        assert serial_mask is not None
-        serial_mask = serial_mask.copy()
+        serial = manager.grammar_bitmask(requests, req_ids, spec_tokens).copy()
 
-        # Parallel execution across multiple worker threads
         manager.fill_bitmask_parallel_threshold = 0
-        manager.fill_bitmask_parallel_batch_size = 6
         with ThreadPoolExecutor(max_workers=4) as executor:
             manager.executor_for_fillmask = executor
-            parallel_mask = manager.grammar_bitmask(requests, req_ids, scheduled_spec)
-            assert parallel_mask is not None
-            parallel_mask = parallel_mask.copy()
-            # Re-run to verify every grammar rolled back cleanly
-            parallel_mask_2 = manager.grammar_bitmask(requests, req_ids, scheduled_spec)
-            assert parallel_mask_2 is not None
-            parallel_mask_2 = parallel_mask_2.copy()
+            par1 = manager.grammar_bitmask(requests, req_ids, spec_tokens).copy()
+            par2 = manager.grammar_bitmask(requests, req_ids, spec_tokens).copy()
 
-        assert np.array_equal(parallel_mask, serial_mask)
-        assert np.array_equal(parallel_mask_2, serial_mask)
+        assert np.array_equal(par1, serial)
+        assert np.array_equal(par2, serial)
     finally:
         manager.executor_for_fillmask = None
         manager.clear_backend()
