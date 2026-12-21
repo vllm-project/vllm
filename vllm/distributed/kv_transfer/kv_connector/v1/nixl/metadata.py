@@ -109,8 +109,6 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
-    # Logical block size of each non-Mamba, non-ring transfer group, in order.
-    transfer_block_sizes: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)

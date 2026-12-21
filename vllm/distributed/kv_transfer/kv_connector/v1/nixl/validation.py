@@ -202,19 +202,6 @@ def validate_remote_agent_handshake(
             f"Remote: {remote_physical_per_logical}. "
             "Disable prefix caching with --disable-prefix-caching."
         )
-    # Every group's blocks are paired at the one engine-level P/D ratio.
-    local_sizes = worker._transfer_block_sizes
-    remote_sizes = nixl_agent_meta.transfer_block_sizes
-    if groups_match and any(
-        local * remote_sizes[0] != remote * local_sizes[0]
-        for local, remote in zip(local_sizes, remote_sizes)
-    ):
-        raise NotImplementedError(
-            "KV cache groups whose block sizes scale differently between P "
-            f"and D are not supported. Local: {local_sizes}, "
-            f"Remote: {remote_sizes}. Use the same tensor parallel size on "
-            "P and D."
-        )
 
     if block_size_ratio != 1:
         # Heterogeneous block sizes transfer at remote-block granularity;

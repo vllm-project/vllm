@@ -333,6 +333,15 @@ class NixlBaseConnectorWorker:
             # belong. Others land as the remote stores them, `ratio` to a
             # contiguous block of ours, and are reordered after the transfer.
             ratio = view_block_size_ratio(views, remote_views)
+            if isinstance(spec, AttentionSpec) and ratio != topo.block_size_ratio(
+                nixl_agent_meta.block_size
+            ):
+                # Blocks of every cache group are paired at the engines' ratio.
+                raise NotImplementedError(
+                    f"The KV blocks of {name!r} scale differently between P and D "
+                    "than those of other layers. Use the same tensor parallel "
+                    "size on P and D."
+                )
             block_len = self.block_len_per_layer[local] // ratio
             layout = nixl_agent_meta.kv_cache_layout
             if ratio != 1 or layout != self.transfer_kv_cache_layout:
@@ -656,15 +665,15 @@ class NixlBaseConnectorWorker:
             kv_cache_config.global_kv_cache_groups[group_id]
             for group_id in kv_cache_config.transfer_group_ids
         ]
-        self._transfer_block_sizes = [
+        transfer_block_sizes = [
             group.block_size
             for group in global_transfer_groups
             if not _is_ssm_spec(get_representative_spec_type(group))
             and not issubclass(group.manager_cls, CircularBufferManager)
         ]
         self.block_size = (
-            math.lcm(*self._transfer_block_sizes)
-            if self._transfer_block_sizes
+            math.lcm(*transfer_block_sizes)
+            if transfer_block_sizes
             else vllm_config.cache_config.block_size
         )
         self._layer_specs: dict[str, KVCacheSpec] = {
@@ -1742,7 +1751,6 @@ class NixlBaseConnectorWorker:
                 name: serialize_layer_meta_tensors(views)
                 for name, (views, _) in self._layer_views.items()
             },
-            transfer_block_sizes=self._transfer_block_sizes,
         )
         # Wrap metadata in payload with hash for defensive decoding
         assert self.compat_hash is not None
