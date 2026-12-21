@@ -146,6 +146,14 @@ def gather_draft_sampled(
     (per request state), so are the draft rows past each request's count.
     """
     num_logits = logits_indices.shape[0]
+    input_ids = input_ids.contiguous()
+    positions = positions.contiguous()
+    logits_indices = logits_indices.contiguous()
+    expanded_idx_mapping = expanded_idx_mapping.contiguous()
+    expanded_local_pos = expanded_local_pos.contiguous()
+    prefill_len = prefill_len.contiguous()
+    if num_drafts is not None:
+        num_drafts = num_drafts.contiguous()
     draft_sampled = input_ids.new_empty(num_logits)
     pos = positions.new_empty(num_logits)
     BLOCK_SIZE = 1024
