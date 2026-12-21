@@ -222,7 +222,8 @@ class BatchMemcpyParams(NamedTuple):
     # NOTE: cuMemcpyBatchAsync_v2() removed fail_idx field, but we use
     # cuMemcpyBatchAsync() with fail_idx for backward compatibility
     fail_idx: ctypes.c_size_t
-    stream_handle: Any  # raw cudaStream_t / CUstream; the torch stream on XPU
+    # Raw cudaStream_t / CUstream; the torch stream on XPU.
+    stream_handle: int | torch.Stream
 
 
 def build_params(
