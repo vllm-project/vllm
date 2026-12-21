@@ -501,9 +501,7 @@ def test_glm5_next_mtp_read_pairs_every_group(external_tokens, cached_pages):
     output.new_block_ids_to_zero = [100, 101, 102, 300]
     consumer.build_connector_meta(output)
     expected_zero = (
-        [100, 101][:cached_pages] + [102]
-        if external_tokens
-        else [100, 101, 102, 300]
+        [100, 101][:cached_pages] + [102] if external_tokens else [100, 101, 102, 300]
     )
     assert output.new_block_ids_to_zero == expected_zero
 
@@ -732,20 +730,20 @@ def test_scheduler_accepts_dspark_with_multi_layer_full_attention(
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize("draft_head_size,expected", [(1, [4, 4]), (2, [None, None])])
-def test_read_selects_pages_only_with_one_attention_lookup(draft_head_size, expected):
-    # A drafter group of its own spec (e.g. EAGLE) can hit a page shorter.
-    def full(name, head_size):
+@pytest.mark.parametrize("draft_block_size,expected", [(4, [4, 4]), (8, [None, None])])
+def test_read_selects_pages_only_with_one_attention_lookup(draft_block_size, expected):
+    # A drafter group looked up separately (e.g. EAGLE) can hit a page shorter.
+    def full(name, block_size):
         spec = AttentionSpec(
-            block_size=4, num_kv_heads=1, head_size=head_size, dtype=torch.float32
+            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
         )
         return _attn_group(specs={name: spec})
 
     config = SimpleNamespace(
         kv_cache_groups=[
             _mamba_group(),
-            full("target", 1),
-            full("draft", draft_head_size),
+            full("target", 4),
+            full("draft", draft_block_size),
         ]
     )
     config.transfer_groups = tuple(config.kv_cache_groups)
@@ -1384,7 +1382,7 @@ def test_hybrid_read_waits_only_when_state_is_copied_into_its_destination(
 ):
     assert _mamba_spec().block_size == 16
     scheduler = _glm5_next_mtp_scheduler(enable_prefix_caching=prefix_caching)
-    request = _make_read_request([[10, 11], [50], [90]])
+    request = _make_read_request([[10, 11], [50], [90]], num_computed_tokens + 1)
     request.num_computed_tokens = num_computed_tokens
     scheduler.update_state_after_alloc(
         request,
@@ -1497,9 +1495,12 @@ def test_update_state_selects_missing_attention_pages(local_tokens):
     output.new_block_ids_to_zero = [100, 101, 102, 999]
     meta = sched.build_connector_meta(output).reqs_to_recv["req"]
     expected = [100, 101][local_tokens // 128 :]
-    assert meta.local_block_ids == [expected, [200]]
     if external:
+        assert meta.local_block_ids == [expected, [200]]
         assert meta.remote_block_ids == [[10, 11][local_tokens // 128 :], [90]]
+    else:
+        # A full local hit reads nothing; the empty lists only release P.
+        assert meta.local_block_ids == [[], []]
     assert output.new_block_ids_to_zero == [
         block for block in [100, 101, 102, 999] if block not in expected
     ]
