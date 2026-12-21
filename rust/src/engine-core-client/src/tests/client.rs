@@ -42,6 +42,7 @@ use crate::protocol::output::{
 use crate::protocol::request::{BlockHash, EngineCoreRequest, EngineCoreRequestType};
 use crate::protocol::sampling::EngineCoreSamplingParams;
 use crate::protocol::stats::{KvConnectorStats, SchedulerStats};
+use crate::protocol::task::{EngineTask, GenerationTask, PoolingTask};
 use crate::protocol::tensor::{WireArrayData, WireTensor};
 use crate::protocol::utility::{PauseMode, SleepLevel, UtilityOutput, UtilityResultEnvelope};
 use crate::test_utils::{
@@ -331,7 +332,7 @@ fn handshake_test_config(
             engine_start_index: 0,
             engine_count,
             data_parallel_size: engine_count,
-            ready_timeout,
+            ready_timeout: Some(ready_timeout),
             local_input_address: None,
             local_output_address: None,
         },
@@ -365,7 +366,7 @@ fn bootstrapped_test_config(
             engine_start_index: 0,
             engine_count,
             data_parallel_size: engine_count,
-            ready_timeout,
+            ready_timeout: Some(ready_timeout),
         },
         coordinator_mode,
         model_name: "test-model".to_string(),
@@ -419,7 +420,7 @@ fn client_config_validates_bootstrapped_dp_range() {
             engine_start_index: 1,
             engine_count: 2,
             data_parallel_size: 3,
-            ready_timeout: Duration::from_secs(1),
+            ready_timeout: Some(Duration::from_secs(1)),
         },
         coordinator_mode: None,
         model_name: "test-model".to_string(),
@@ -4073,6 +4074,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     let umbp_stats_hex = lines.next().expect("missing UMBP stats fixture line");
     let multi_connector_stats_hex =
         lines.next().expect("missing MultiConnector stats fixture line");
+    let multipart_pooling_frames =
+        lines.next().expect("missing multipart pooling output fixture line");
     let ready_response_hex = lines.next().expect("missing ready response fixture line");
     let extended_outputs_hex = lines.next().expect("missing extended outputs fixture line");
     let lora_request_hex = lines.next().expect("missing LoRA request fixture line");
@@ -4082,6 +4085,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
     let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
+    let hf3fs_stats_hex = lines.next().expect("missing HF3FS stats fixture line");
     let inline_packed_logprobs_frames =
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
@@ -4367,6 +4371,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
     ));
 
+    let hf3fs_stats: KvConnectorStats =
+        rmp_serde::from_slice(&hex::decode(hf3fs_stats_hex).unwrap()).unwrap();
+    assert!(matches!(
+        hf3fs_stats,
+        KvConnectorStats::Hf3fs(stats) if stats.num_failed_load == 2
+    ));
+
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
     let KvConnectorStats::Multi(multi_connector_stats) = multi_connector_stats else {
@@ -4379,6 +4390,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(multi_connector_stats.simple_cpu_offload.is_some());
     assert!(multi_connector_stats.offloading.is_some());
     assert!(multi_connector_stats.hisparse.is_some());
+    assert!(multi_connector_stats.hf3fs.is_some());
     assert!(multi_connector_stats.other.contains_key("UnsupportedConnector"));
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
@@ -4451,6 +4463,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         "vllm:hisparse_host_block_reuse_gap_seconds_count{model_name=\"test-model\",\
          engine=\"0\"} 2"
     ));
+    assert!(rendered_metrics.contains(
+        "vllm:hf3fs_save_duration_seconds_count{model_name=\"test-model\",engine=\"0\"} 2"
+    ));
+    assert!(
+        rendered_metrics
+            .contains("vllm:hf3fs_num_failed_load_total{model_name=\"test-model\",engine=\"0\"} 2")
+    );
 
     let simple_cpu_offload_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(simple_cpu_offload_stats_hex).unwrap()).unwrap();
@@ -4535,6 +4554,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         }
     "#]]
     .assert_debug_eq(&kv_offload_stats);
+    let multipart_pooling =
+        EngineCoreOutputs::from_frames(&decode_frames(multipart_pooling_frames)).unwrap();
+    let pooling_tensor = multipart_pooling.as_request_batch().unwrap().outputs[0]
+        .pooling_output
+        .as_ref()
+        .expect("multipart pooling output decoded");
+    assert_eq!(pooling_tensor.shape, vec![2]);
+    assert_eq!(pooling_tensor.to_f32_vec().unwrap(), vec![0.25, -0.5]);
 
     let map_keys = |bytes: &[u8]| -> BTreeSet<String> {
         match decode_value(bytes) {
@@ -4565,6 +4592,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("device_type");
     legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
     legacy_ready.as_object_mut().unwrap().remove("kv_cache_metrics");
+    legacy_ready.as_object_mut().unwrap().remove("supported_tasks");
+    legacy_ready.as_object_mut().unwrap().remove("pooling_task");
     let legacy_ready: EngineCoreReadyResponse =
         rmp_serde::from_slice(&rmp_serde::to_vec_named(&legacy_ready).unwrap()).unwrap();
     assert!(legacy_ready.effective_attention_block_size.is_none());
@@ -4577,6 +4606,8 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.kv_connectors.is_empty());
     assert!(!legacy_ready.kv_cache_metrics);
     assert_eq!(legacy_ready.kv_cache_device(), "GPU");
+    assert!(legacy_ready.supported_tasks.is_empty());
+    assert!(legacy_ready.pooling_task.is_none());
     assert!(ready_response.supports_lora);
     assert_eq!(ready_response.max_loras, 8);
     assert_eq!(
@@ -4605,6 +4636,14 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         ..ready_response.clone()
     };
     assert_eq!(cuda_ready.kv_cache_device(), "GPU");
+    assert_eq!(
+        ready_response.supported_tasks,
+        [
+            EngineTask::Generation(GenerationTask::Generate),
+            EngineTask::Pooling(PoolingTask::Embed),
+        ]
+    );
+    assert_eq!(ready_response.pooling_task, Some(PoolingTask::Embed));
     assert_eq!(
         ready_response.cache_config_info,
         Some(BTreeMap::from([
@@ -4841,6 +4880,51 @@ async fn bootstrapped_rejects_unexpected_engine_id_for_start_index() {
         error
             .to_string()
             .contains("received input registration for unexpected engine id")
+    );
+}
+
+/// The startup error of a handshake-owning client whose sockets bind the given
+/// endpoints, with the `held` TCP address replaced by `<held>`.
+async fn handshake_bind_error(
+    handshake: &str,
+    input: Option<&str>,
+    output: Option<&str>,
+    held: &str,
+) -> String {
+    let config = EngineCoreClientConfig::new_single(handshake)
+        .with_local_input_output_addresses(input.map(Into::into), output.map(Into::into));
+    let Err(error) = EngineCoreClient::connect(config).await else {
+        panic!("connect should fail to bind");
+    };
+    error.to_report_string().replace(held, "<held>").replace(
+        &std::io::Error::from_raw_os_error(libc::EADDRINUSE).to_string(),
+        "<EADDRINUSE>",
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn handshake_bind_failure_names_socket_and_endpoint() {
+    init_tracing();
+    let missing = "ipc:///nonexistent-vllm-test-dir/socket";
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let held = format!("tcp://{}", listener.local_addr().unwrap());
+    let free = "tcp://127.0.0.1:0";
+
+    expect_test::expect![[r#"
+        failed to bind input socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind output socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind handshake socket at ipc:///nonexistent-vllm-test-dir/socket: Network Error: No such file or directory (os error 2)
+        failed to bind input socket at <held>: Network Error: <EADDRINUSE>
+    "#]]
+    .assert_eq(
+        &[
+            handshake_bind_error(free, Some(missing), None, &held).await,
+            handshake_bind_error(free, None, Some(missing), &held).await,
+            handshake_bind_error(missing, None, None, &held).await,
+            handshake_bind_error(free, Some(&held), None, &held).await,
+        ]
+        .map(|error| error + "\n")
+        .concat(),
     );
 }
 
