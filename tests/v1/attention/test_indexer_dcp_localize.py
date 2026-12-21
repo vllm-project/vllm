@@ -1422,6 +1422,7 @@ def test_rocm_sparse_mla_dcp_shards_merge_to_full_attention(
         qo_indptr=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
         paged_kv_last_page_len=torch.ones(n, dtype=torch.int32, device="cuda"),
         pcp_dcp_prefill_chunks=None,
+        dcp_kv_prefill=False,
     )
     one = torch.ones((), device="cuda")
     layer = SimpleNamespace(_q_scale=one, _k_scale=one)
@@ -1538,12 +1539,14 @@ def test_rocm_sparse_mla_dcp_bf16_head_bucket(
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA")
 @pytest.mark.parametrize(("world", "interleave"), [(2, 16), (4, 1)])
+@pytest.mark.parametrize("pcp", [True, False])
 @torch.inference_mode()
 def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
-    monkeypatch, world, interleave
+    monkeypatch, world, interleave, pcp
 ):
     """PCP+DCP mixed batch: decode rows merge the ranks' partials by LSE, and
-    prefill rows attend the all-gather of every rank's KV shard."""
+    prefill rows attend the all-gather of every rank's KV shard. Without PCP,
+    a `dcp_kv_prefill` step takes the same prefill path."""
     from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as backend
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (
         ROCMAiterMLASparseImpl,
@@ -1602,6 +1605,7 @@ def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
         paged_kv_last_page_len=torch.ones(n, dtype=torch.int32, device="cuda"),
         work_meta_data=None,
         pcp_dcp_prefill_chunks=[chunk],
+        dcp_kv_prefill=not pcp,
     )
     one = torch.ones((), device="cuda")
     layer = SimpleNamespace(_q_scale=one, _k_scale=one)
@@ -1614,7 +1618,7 @@ def test_rocm_sparse_mla_pcp_dcp_mixed_batch_matches_full_attention(
     impl.sinks = None
     impl.topk_indices_buffer = topk_buf
     impl.dcp_world_size = world
-    impl.pcp_dcp_kv_gather = True
+    impl.pcp_dcp_kv_gather = pcp
     impl.pcp_dcp_workspace_specs = (
         ((chunk.shard_rows, d), torch.uint8),
         ((world * chunk.shard_rows, d), torch.uint8),

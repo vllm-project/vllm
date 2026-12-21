@@ -130,6 +130,8 @@ class DeepseekV32Attention(MLAAttention):
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
     supports_sparse_pcp_cudagraph: bool = True
+    # _forward_sparse_mqa keeps the local heads on a `dcp_kv_prefill` step.
+    supports_dcp_kv_prefill: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -725,15 +727,20 @@ class DeepseekV32Attention(MLAAttention):
             if isinstance(mqa_q_arg, tuple):
                 mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
             mqa_q_arg = get_tp_group().all_gather(mqa_q_arg, dim=1)
-        elif not self.use_pcp and self.impl.dcp_world_size > 1:
+        elif (
+            not self.use_pcp
+            and self.impl.dcp_world_size > 1
             # A DCP ShardQ step exchanges the local heads' query (shard_q)
-            # instead of gathering it.
-            if gathered_context is None:
-                assert self.dcp_manager is not None
-                if isinstance(mqa_q_arg, tuple):
-                    mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
-                assert self.dcp_manager.query_gather is not None
-                mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
+            # instead of gathering it; a KV-gather prefill step attends the
+            # local heads as is.
+            and gathered_context is None
+            and not getattr(attn_metadata, "dcp_kv_prefill", False)
+        ):
+            assert self.dcp_manager is not None
+            if isinstance(mqa_q_arg, tuple):
+                mqa_q_arg = torch.cat(mqa_q_arg, dim=-1)
+            assert self.dcp_manager.query_gather is not None
+            mqa_q_arg = self.dcp_manager.query_gather(mqa_q_arg)
         if shardq is not None:
             decode_out = None
             if sequence_parallel:

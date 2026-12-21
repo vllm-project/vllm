@@ -590,6 +590,13 @@ _PCP_DCP_FP8_DS_MLA_REASON = "PCP with DCP not supported with kv_cache_dtype=fp8
 _COMPACT_SCAN_MAX_TOKENS = 2048
 
 
+def _dcp_kv_prefill_context_bound(local_heads: int, num_tokens: int) -> int:
+    """Most context a DCP prefill step all-gathers the KV for: the KV gather
+    grows with the context, the query gather and merge with the new tokens.
+    Crossover fitted on GLM-5.2-FP8 on MI355X (ROCm/ATOM#3547)."""
+    return 200 * 1024 + (52 if local_heads >= 16 else 40) * num_tokens
+
+
 @triton.jit
 def _compact_topk_to_ragged_kernel(
     topk_ptr,  # int32 [num_tokens, topk_stride], valid entries first
@@ -911,6 +918,9 @@ class ROCMAiterMLASparseMetadata(SparseMLACommonMetadata):
     reduce_partial_map: torch.Tensor | None = None
 
     pcp_dcp_prefill_chunks: list[ROCMAiterMLASparsePCPDCPPrefillChunk] | None = None
+    # DCP without PCP: this all-prefill step attends the local heads over the
+    # all-gathered KV (pcp_dcp_prefill_chunks), with no query gather or merge.
+    dcp_kv_prefill: bool = False
 
 
 @dataclass
@@ -1062,7 +1072,13 @@ class ROCMAiterMLASparseMetadataBuilder(
         self._prev_indices_extent: int = 0
         self._prev_metadata_key: tuple | None = None
 
-        if self.use_pcp and self.dcp_world_size > 1:
+        # Only layers that skip the query gather and merge on such a step opt in.
+        self._dcp_kv_prefill = all(
+            getattr(attention_context[name].impl, "dcp_kv_prefill", False)
+            and getattr(attention_context[name], "supports_dcp_kv_prefill", False)
+            for name in layer_names
+        )
+        if (self.use_pcp and self.dcp_world_size > 1) or self._dcp_kv_prefill:
             self.pcp_dcp_shard_rows = _pcp_dcp_shard_rows(vllm_config)
 
     def _sparse_decode_max_split(self, max_seq_len: int) -> int:
@@ -1254,6 +1270,20 @@ class ROCMAiterMLASparseMetadataBuilder(
         if num_prefills > 0 and self.use_pcp and self.dcp_world_size > 1:
             metadata.pcp_dcp_prefill_chunks = self._build_pcp_dcp_prefill_chunks(
                 common_attn_metadata, num_decodes
+            )
+        elif (
+            self._dcp_kv_prefill
+            and num_prefills > 0
+            and num_decodes == 0
+            and not use_dense_prefill
+            and common_attn_metadata.seq_lens_cpu_upper_bound is not None
+            and int(common_attn_metadata.seq_lens_cpu_upper_bound[:num_reqs].sum())
+            <= _dcp_kv_prefill_context_bound(self.num_heads, num_tokens)
+        ):
+            logger.info_once("DCP sparse prefill: all-gathering the KV")
+            metadata.dcp_kv_prefill = True
+            metadata.pcp_dcp_prefill_chunks = self._build_pcp_dcp_prefill_chunks(
+                common_attn_metadata, 0
             )
         if metadata.shardq is not None and not dcp:
             self._build_shardq_metadata(metadata)
@@ -1457,9 +1487,18 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
 
         self.pcp_dcp_kv_gather = self.pcp_world_size > 1 and self.dcp_world_size > 1
-        if self.pcp_dcp_kv_gather:
-            if not kv_cache_dtype.startswith("fp8"):
-                raise ValueError(_PCP_DCP_BF16_KV_REASON)
+        if self.pcp_dcp_kv_gather and not kv_cache_dtype.startswith("fp8"):
+            raise ValueError(_PCP_DCP_BF16_KV_REASON)
+        from vllm.platforms.rocm import on_gfx950
+
+        # DCP alone: prefill steps may all-gather the fp8 KV (ROCm/ATOM#3547).
+        self.dcp_kv_prefill = (
+            self.dcp_world_size > 1
+            and self.pcp_world_size == 1
+            and kv_cache_dtype in ("fp8", "fp8_e4m3")
+            and on_gfx950()
+        )
+        if self.pcp_dcp_kv_gather or self.dcp_kv_prefill:
             shard_rows = _pcp_dcp_shard_rows(vllm_config)
             row_bytes = head_size * (1 if kv_cache_dtype.startswith("fp8") else 2)
             self.pcp_dcp_workspace_specs = (
@@ -2142,7 +2181,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             self.topk_indices_buffer[:num_tokens], topk_tokens
         )
         num_local = (
-            attn_metadata.num_decode_tokens if self.pcp_dcp_kv_gather else num_tokens
+            attn_metadata.num_decode_tokens
+            if self.pcp_dcp_kv_gather or attn_metadata.dcp_kv_prefill
+            else num_tokens
         )
         output = q.new_empty(
             (num_tokens, q.shape[1], self.kv_lora_rank),
