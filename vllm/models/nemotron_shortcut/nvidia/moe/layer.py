@@ -17,10 +17,11 @@ from torch import nn
 import vllm.envs as envs
 from vllm import ir
 from vllm.config.parallel import ParallelConfig
-from vllm.distributed import get_dp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -44,27 +45,6 @@ if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
 logger = init_logger(__name__)
-
-
-def dp_padding_rows(num_rows: int) -> torch.Tensor | None:
-    """The padding rows of the batch the router sees (DP padding to the busiest
-    engine's token count, CUDA graph padding) as a bool `[num_rows]` mask, under
-    data parallelism; None without DP, without a mask in the forward context
-    (the drafter's), with VLLM_MOE_SKIP_PADDING off, or for another row count
-    (rows gathered from other ranks)."""
-    if not envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
-        return None
-    if get_dp_group().world_size == 1:
-        return None
-    pad = get_forward_context().is_padding
-    if (
-        pad is None
-        or pad.dtype != torch.bool
-        or pad.shape != (num_rows,)
-        or not pad.is_contiguous()
-    ):
-        return None
-    return pad
 
 
 class NemotronShortcutMoEOutput(nn.Module):
@@ -224,12 +204,12 @@ class NemotronShortcutMoE(nn.Module):
         renormalize: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select `topk(logits + bias)`; weight by the unbiased sigmoid scores.
-        Padding rows (`dp_padding_rows`) get expert id -1 and weight 0, so no
-        rank's experts compute them."""
-        pad = dp_padding_rows(gating_output.shape[0])
+        CUDA graph and DP padding rows get expert id -1 and weight 0, as the
+        other routers give them (`VLLM_MOE_SKIP_PADDING`)."""
+        pad = get_moe_padding_mask(gating_output.shape[0])
         if pad is not None:
             logger.info_once(
-                "Nemotron Shortcut MoE: DP and CUDA graph padding rows are routed "
+                "Nemotron Shortcut MoE: CUDA graph and DP padding rows are routed "
                 "to no expert"
             )
         if self.fused_topk:
