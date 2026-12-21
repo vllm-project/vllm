@@ -631,7 +631,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     same compute units, alone or in a TP group with MI300X
     (`test_fast_build_is_for_an_mi300x_only`)."""
     from vllm.models.deepseek_v41.amd.mono import layer
-    from vllm.models.deepseek_v41.amd.mono.common import arch, plan
+    from vllm.models.deepseek_v41.amd.mono.common import arch, grid, plan
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild
     from vllm.models.deepseek_v41.amd.mono.weights942 import folded
 
@@ -651,16 +651,16 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     try:
         monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
         plan.one_cta_a_cu.cache_clear()
-        assert arch.k2_ctas(8) == (plan.FAST_CTAS if fast else plan.BLOCKS)
-        assert arch.k2_ctas(4) == plan.BLOCKS
+        assert arch.k2_ctas(8) == (plan.FAST_CTAS if fast else grid.BLOCKS)
+        assert arch.k2_ctas(4) == grid.BLOCKS
         assert folded(2304 // 8) == fast and not folded(2304 // 4)
         assert peer_regions() == (2 * layer.rsag_bytes() if fast else 0)
         assert selected(MonoBuild(6, 8, 0)) == (fast,) * 4
         for off in (MonoBuild(6, 8, 0, ffn=True), MonoBuild(6, 4, 0)):
-            assert off.ctas == plan.BLOCKS and not any(selected(off))
+            assert off.ctas == grid.BLOCKS and not any(selected(off))
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         plan.one_cta_a_cu.cache_clear()
-        assert arch.k2_ctas(8) == plan.BLOCKS
+        assert arch.k2_ctas(8) == grid.BLOCKS
         assert not folded(2304 // 8) and peer_regions() == 0
         assert not any(selected(MonoBuild(6, 8, 0)))
         # a gfx942 GPU of another size (the mono layer itself needs 256 CUs)
@@ -671,7 +671,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
             classmethod(lambda cls, device_id=0: plan.BLOCKS),
         )
         plan.one_cta_a_cu.cache_clear()
-        assert arch.k2_ctas(8) == plan.BLOCKS and not folded(2304 // 8)
+        assert arch.k2_ctas(8) == grid.BLOCKS and not folded(2304 // 8)
         assert peer_regions() == 0
         assert not any(selected(MonoBuild(6, 8, 0)))
     finally:
@@ -689,7 +689,7 @@ def test_fast_build_is_for_an_mi300x_only(monkeypatch):
     (`plan.FAST_DEVICE`). The platform's answers are replaced here, so this
     holds on any gfx942 GPU."""
     from vllm.models.deepseek_v41.amd.mono import layer
-    from vllm.models.deepseek_v41.amd.mono.common import arch, plan
+    from vllm.models.deepseek_v41.amd.mono.common import arch, grid, plan
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild
     from vllm.models.deepseek_v41.amd.mono.weights942 import folded
     from vllm.platforms import interface
@@ -735,7 +735,7 @@ def test_fast_build_is_for_an_mi300x_only(monkeypatch):
             )
             plan.one_cta_a_cu.cache_clear()
             key = MonoBuild(6, 8, 0)
-            ctas = plan.FAST_CTAS if on else plan.BLOCKS
+            ctas = plan.FAST_CTAS if on else grid.BLOCKS
             assert arch.k2_ctas(8) == key.ctas == ctas, case
             assert folded(2304 // 8) == on, case
             regions = layer.peer_alloc_bytes(8) - 2 * layer.peer_half_bytes(8)
@@ -1730,7 +1730,8 @@ def _build_route(experts: int, topk: int, tokens: int, kind: str):
     "fast" `moe.stage_route_fast` and `load_route` as the fast build does past
     one token tile, "one" `stage_route_fast` with a wave scoring each chunk
     and `route_table_one`, as it does within one tile."""
-    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, FAST_CTAS
+    from vllm.models.deepseek_v41.amd.mono.common.grid import BLOCKS
+    from vllm.models.deepseek_v41.amd.mono.common.plan import FAST_CTAS
     from vllm.models.deepseek_v41.amd.mono.common.sync import Addr, Mailbox, Space
     from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import RouteShape
 
