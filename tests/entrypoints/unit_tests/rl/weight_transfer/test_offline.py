@@ -17,6 +17,7 @@ import torch
 
 from tests.utils import create_new_process_for_each_test
 from vllm.config import WeightTransferConfig
+from vllm.distributed.weight_transfer import LLMWeightSyncClient
 from vllm.distributed.weight_transfer.base import (
     WeightTransferEngine,
     WeightTransferInitInfo,
@@ -297,6 +298,12 @@ def test_full_weight_transfer_flow(vllm_runner):
         assert llm.get_weight_version() == "default"
         assert llm.get_weight_update_state() == "incomplete"
 
+        # A missing draft must leave the update open for a target-only finish.
+        client = LLMWeightSyncClient(llm)
+        with pytest.raises(RuntimeError, match="resident speculative draft model"):
+            client.finish_weight_update("step-42", baseline={}, model="draft")
+        assert llm.get_weight_update_state() == "incomplete"
+
         # Step 4: Finish weight update
         llm.finish_weight_update("step-42")
 
@@ -304,6 +311,8 @@ def test_full_weight_transfer_flow(vllm_runner):
         assert llm.get_weight_update_state() == "committed"
 
         llm.finish_weight_update("step-42")
+        with pytest.raises(RuntimeError, match="weights differ from the baseline"):
+            client.finish_weight_update("step-42", baseline={})
         assert llm.get_weight_version() == "step-42"
         with pytest.raises(Exception, match="without a matching"):
             llm.finish_weight_update("step-43")

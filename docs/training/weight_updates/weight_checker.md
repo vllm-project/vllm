@@ -88,6 +88,13 @@ jq --arg model "$MODEL" '{model: $model, baseline: .checksums}' baseline.json | 
     -H 'Content-Type: application/json' -d @- | jq -e '.match == true'
 ```
 
+For `RayVLLMWeightSyncClient` and `LLMWeightSyncClient`, bind `baseline` and
+`model` the same way. Build the baseline by merging the rank-qualified results
+of `compute_weight_checksums(model)` from all rollout actors or the local `LLM`
+in a known-good state. Rank keys must be unique across actors.
+A draft conflict stops the update before it finishes. A checksum mismatch
+is reported after the update finishes and does not roll it back.
+
 ## Limitations
 
 - Stay paused from `checksum` to `compare`: weights are invalid after `reset`,

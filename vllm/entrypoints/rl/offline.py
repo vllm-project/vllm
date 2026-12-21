@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import time
+from typing import TYPE_CHECKING
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -10,6 +11,9 @@ from vllm.distributed.weight_transfer.base import (
 )
 from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
+
+if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 
 
 class RLOfflineMixin(OfflineInferenceMixin):
@@ -76,6 +80,12 @@ class RLOfflineMixin(OfflineInferenceMixin):
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         """Finish the weight update and optionally commit its version (idempotent)."""
         self.llm_engine.finish_weight_update(weight_version)
+
+    def compute_weight_checksums(
+        self, model: "WeightCheckerModel" = "target"
+    ) -> list[dict[str, str]]:
+        """Return rank-qualified weight digests from every worker."""
+        return self.llm_engine.collective_rpc("compute_weight_checksums", args=(model,))
 
     def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""

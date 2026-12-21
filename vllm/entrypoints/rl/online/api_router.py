@@ -17,6 +17,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
 from vllm.logger import init_logger
+from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.v1.engine import PauseMode
 
@@ -309,23 +310,17 @@ async def _check_weight_checker_conflict(
 async def _weight_checksums(
     client: EngineClient, model: WeightCheckerModel = "target"
 ) -> dict[str, str]:
-    checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums(model):
-        if duplicates := checksums.keys() & worker_checksums.keys():
-            raise HTTPException(
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
-                detail=f"Duplicate weight checksum keys: {sorted(duplicates)}",
-            )
-        checksums.update(worker_checksums)
-    return checksums
+    workers = await client.compute_weight_checksums(model)
+    try:
+        return weight_checksum.merge(workers)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(exc)
+        ) from exc
 
 
 def _compare(checksums: dict[str, str], baseline: dict[str, str]) -> dict[str, Any]:
-    mismatches = sorted(
-        key
-        for key in checksums.keys() | baseline.keys()
-        if checksums.get(key) != baseline.get(key)
-    )
+    mismatches = weight_checksum.mismatches(checksums, baseline)
     return {"match": not mismatches, "mismatches": mismatches}
 
 
