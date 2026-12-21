@@ -76,8 +76,9 @@ def serving() -> OpenAIServingChatBatch:
     config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
     engine = MagicMock(spec=AsyncLLM)
     engine.model_config = config.model_config
+    engine.errored = False
     engine.input_processor = None
-    engine.renderer = HfRenderer(config, tokenizer=None)
+    engine.renderer = HfRenderer(config, tokenizer=MagicMock())
     return OpenAIServingChatBatch(
         engine,
         OpenAIServingModels(engine, BASE_MODEL_PATHS),
@@ -87,6 +88,47 @@ def serving() -> OpenAIServingChatBatch:
         ),
         request_logger=None,
     )
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("add_prompt", [True, False])
+def test_response_role_prefers_top_level_generation_prompt(serving, add_prompt):
+    defaults = {"add_generation_prompt": not add_prompt}
+    serving.renderer.set_chat_template_config(
+        ChatTemplateConfig(default_chat_template_kwargs=defaults)
+    )
+    request = BatchChatCompletionRequest(
+        model="test-model",
+        messages=[[{"role": "user", "content": "hi"}]],
+        add_generation_prompt=add_prompt,
+        chat_template_kwargs={"add_generation_prompt": not add_prompt},
+    )
+    single = request.to_chat_completion_request(request.messages[0])
+    params = serving.online_renderer.effective_chat_params(single)
+    assert params.add_generation_prompt is add_prompt
+    expected_role = "assistant" if add_prompt else "user"
+    role = serving.online_renderer.get_chat_response_role(
+        single, serving.response_role, params
+    )
+    assert role == expected_role
+
+
+@pytest.mark.asyncio
+@pytest.mark.skip_global_cleanup
+async def test_batch_render_rejects_untrusted_template(serving) -> None:
+    request = BatchChatCompletionRequest(
+        model=MOCK_MODEL_NAME,
+        messages=[
+            [{"role": "user", "content": "first"}],
+            [{"role": "user", "content": "second"}],
+        ],
+        chat_template="{{ messages }}",
+    )
+
+    result = await serving.render_batch_chat_request(request)
+
+    assert isinstance(result, ErrorResponse)
+    assert "--trust-request-chat-template" in result.error.message
 
 
 @pytest.mark.asyncio
@@ -99,18 +141,18 @@ async def test_batched_echo_does_not_prepend_user_prompt(serving) -> None:
     echo; without the role check the user prompt leaks into the answer.
     """
     conversations = [[{"role": "user", "content": "USER PROMPT"}]]
-    request = BatchChatCompletionRequest(
+    request = ChatCompletionRequest(
         model="test-model",
-        messages=conversations,
+        messages=conversations[0],
         echo=True,
     )
 
     response = await serving.chat_completion_full_generator_batch(
-        request=request,
+        single_requests=[request],
+        all_conversations=conversations,
         generators=[_generator(0, "ASSISTANT ANSWER")],
         request_id="req-echo",
         model_name="test-model",
-        all_conversations=conversations,
         tokenizer=None,
         request_metadata=RequestResponseMetadata(request_id="req-echo"),
     )
@@ -129,20 +171,20 @@ async def test_batched_echo_prepends_matching_assistant_prefix(serving) -> None:
             {"role": "assistant", "content": "PREFIX "},
         ]
     ]
-    request = BatchChatCompletionRequest(
+    request = ChatCompletionRequest(
         model="test-model",
-        messages=conversations,
+        messages=conversations[0],
         echo=True,
         add_generation_prompt=False,
         continue_final_message=True,
     )
 
     response = await serving.chat_completion_full_generator_batch(
-        request=request,
+        single_requests=[request],
+        all_conversations=conversations,
         generators=[_generator(0, "ASSISTANT ANSWER")],
         request_id="req-echo-2",
         model_name="test-model",
-        all_conversations=conversations,
         tokenizer=None,
         request_metadata=RequestResponseMetadata(request_id="req-echo-2"),
     )
@@ -279,7 +321,8 @@ async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
     prefixes = []
 
     class RecordingParser:
-        def __init__(self, *args, model_config, **kwargs):
+        def __init__(self, tokenizer, *args, model_config, **kwargs):
+            assert tokenizer is serving.renderer.get_tokenizer()
             assert model_config is serving.model_config
             self.prompt_token_ids = None
 
@@ -293,25 +336,29 @@ async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
         def count_reasoning_tokens(self, token_ids):
             return 0
 
-    serving.parser_cls = RecordingParser
+    serving.online_renderer.parser = RecordingParser
 
-    request = BatchChatCompletionRequest(
-        model="test-model",
-        messages=[
-            [{"role": "user", "content": "first"}],
-            [{"role": "user", "content": "second"}],
+    conversations = [
+        [{"role": "user", "content": "first"}],
+        [{"role": "user", "content": "second"}],
+    ]
+    response = await serving.chat_completion_full_generator_batch(
+        single_requests=[
+            ChatCompletionRequest(
+                model="test-model", messages=messages, add_generation_prompt=add_prompt
+            )
+            for messages, add_prompt in zip(conversations, [False, True], strict=True)
         ],
-    )
-    await serving.chat_completion_full_generator_batch(
-        request=request,
+        all_conversations=conversations,
         generators=[_generator(0, "one", [1]), _generator(1, "two", [2])],
         request_id="req-prefix",
         model_name="test-model",
-        all_conversations=request.messages,
         tokenizer=object(),
         request_metadata=RequestResponseMetadata(request_id="req-prefix"),
     )
 
+    assert not isinstance(response, ErrorResponse)
+    assert [choice.message.role for choice in response.choices] == ["user", "assistant"]
     assert prefixes == [[1], [2]]
 
 
@@ -364,7 +411,6 @@ async def test_batched_reasoning_wiring_matches_single_chat() -> None:
             response_role="assistant",
             online_renderer=online_renderer,
             request_logger=None,
-            reasoning_parser=REASONING_PARSER,
         )
 
     conversation = [{"role": "user", "content": "What is the capital of France?"}]
