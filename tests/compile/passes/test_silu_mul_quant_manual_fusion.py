@@ -6,6 +6,7 @@ Tests all fusion paths in _FUSED_ACT_QUANT:
 - kFp8StaticTensorSym: all platforms
 - kFp8Dynamic128Sym: CUDA only
 - kNvfp4Dynamic: CUDA SM100+ only
+- kMxfp8Dynamic, kNvfp4Dynamic with row-major scales: Humming consumers, SM100+
 """
 
 import pytest
@@ -36,13 +37,21 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
     get_input_quant_key,
 )
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMxFp8Config,
+    ModelOptNvFp4Config,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    ScaleLayout,
     kFp8Dynamic128Sym,
     kFp8Static128BlockSym,
     kFp8StaticTensorSym,
+    kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
+from vllm.utils.import_utils import has_humming
 
 
 # Mock linear layer for testing fusion paths that don't have real kernel support
@@ -157,7 +166,7 @@ def test_manual_fusion_fp8_dynamic_128(dtype: torch.dtype):
     Compares fused (silu_and_mul_per_block_quant) vs unfused (silu_and_mul)
     by dequantizing the fused result and comparing with unfused.
     """
-    if (SiluAndMul, kFp8Dynamic128Sym) not in _FUSED_ACT_QUANT:
+    if (SiluAndMul, kFp8Dynamic128Sym, None) not in _FUSED_ACT_QUANT:
         pytest.skip("kFp8Dynamic128Sym fusion not available")
 
     torch.set_default_device("cuda")
@@ -227,7 +236,7 @@ def test_manual_fusion_fp8_dynamic_128_with_cutlass_block_linear(
     supported, reason = CutlassFp8BlockLinearKernel.is_supported()
     if not supported:
         pytest.skip(reason)
-    if (SiluAndMul, kFp8Dynamic128Sym) not in _FUSED_ACT_QUANT:
+    if (SiluAndMul, kFp8Dynamic128Sym, None) not in _FUSED_ACT_QUANT:
         pytest.skip("kFp8Dynamic128Sym fusion not available")
 
     dtype = torch.bfloat16
@@ -293,7 +302,7 @@ def test_manual_fusion_nvfp4_dynamic(
     Compares fused (silu_and_mul_nvfp4_quant) vs unfused (silu_and_mul)
     by dequantizing the fused result and comparing with unfused.
     """
-    if (SiluAndMul, kNvfp4Dynamic) not in _FUSED_ACT_QUANT:
+    if (SiluAndMul, kNvfp4Dynamic, None) not in _FUSED_ACT_QUANT:
         pytest.skip("kNvfp4Dynamic fusion not available")
 
     from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
@@ -368,6 +377,83 @@ def test_manual_fusion_nvfp4_dynamic(
             atol=3e-1,
             rtol=3e-1,
         )
+
+
+@pytest.mark.parametrize(
+    "quant_key", [kMxfp8Dynamic, kNvfp4Dynamic], ids=["mxfp8", "nvfp4"]
+)
+# 192 leaves a partial int32 word of MXFP8 scales, which is not fused.
+@pytest.mark.parametrize("hidden_size", [192, 3072])
+@pytest.mark.skipif(
+    not (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(100)
+        and has_humming()
+    ),
+    reason="Humming block-scaled inputs require SM100+ CUDA",
+)
+def test_manual_fusion_humming_row_major(
+    default_vllm_config, dist_init, monkeypatch, quant_key, hidden_size: int
+):
+    """The fused kernel quantizes the exact (not bf16-rounded) SiLU product as
+    Humming's own input quantization does, and the linear consumes it."""
+    from vllm.utils.humming import may_process_input
+
+    monkeypatch.setattr(default_vllm_config.kernel_config, "linear_backend", "humming")
+    # Keep NVFP4 W4A4 active on SM10x instead of falling back to FP8.
+    monkeypatch.setattr(envs, "VLLM_STRICT_QUANT_SCHEME", True)
+    torch.manual_seed(0)
+    if quant_key == kMxfp8Dynamic:
+        quant_config = ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})
+    else:
+        quant_config = ModelOptNvFp4Config(
+            is_checkpoint_nvfp4_serialized=True,
+            kv_cache_quant_algo=None,
+            exclude_modules=[],
+        )
+    with torch.device("cuda"):
+        linear = ReplicatedLinear(
+            hidden_size,
+            256,
+            bias=False,
+            quant_config=quant_config,
+            params_dtype=torch.bfloat16,
+        )
+        for name, param in linear.named_parameters():
+            if param.dtype == torch.uint8:
+                lo, hi = (120, 128) if "scale" in name else (0, 256)
+                param.data.copy_(torch.randint(lo, hi, param.shape))
+            else:
+                param.data.copy_(torch.rand(param.shape) + 0.5)
+        if quant_key == kNvfp4Dynamic:
+            linear.input_scale.data.fill_(1 / 740.0)
+        linear.quant_method.process_weights_after_loading(linear)
+        x = torch.randn(3, 5, 2 * hidden_size, dtype=torch.bfloat16)
+
+    act = SiluAndMul()
+    fused = maybe_fused_act_quant(act, x, linear)
+    if hidden_size == 192 and quant_key == kMxfp8Dynamic:
+        assert isinstance(fused, torch.Tensor)
+        return
+    assert isinstance(fused, QuantizedActivation)
+    assert (fused.quant_key, fused.scale_layout) == (quant_key, ScaleLayout.ROW_MAJOR)
+    assert fused.orig_shape == (3, 5, hidden_size)
+
+    gate, up = x.flatten(0, 1).float().chunk(2, dim=-1)
+    ref_data, ref_scale, _ = may_process_input(
+        linear.humming_layer_config,
+        torch.nn.functional.silu(gate) * up,
+        token_scales=getattr(linear, "input_scale_2", None),
+    )
+    flat = fused.flatten()
+    assert (flat.scale != ref_scale.view(torch.uint8)).float().mean() <= 1e-4
+    data, ref_data = (t.contiguous().view(torch.uint8) for t in (flat.data, ref_data))
+    assert (data != ref_data).float().mean() <= 1e-4
+
+    # The unfused chain rounds the product to bf16 before quantizing it.
+    out, unfused_out = linear(fused)[0].float(), linear(act(x))[0].float()
+    assert out.shape == (3, 5, 256)
+    assert (out - unfused_out).norm() / unfused_out.norm() < 0.03
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
