@@ -146,9 +146,20 @@ def chunk_scaled_dot_kkt_fwd(
     B, T, Hg, K = k.shape
     H = beta.shape[-1]
     BT = chunk_size
+    if (
+        k.numel() == 0
+        or beta.numel() == 0
+        or BT == 0
+        or (g is not None and g.numel() == 0)
+        or (cu_seqlens is not None and cu_seqlens.numel() == 0)
+        or (chunk_indices is not None and chunk_indices.numel() == 0)
+    ):
+        return torch.zeros(B, T, H, BT, device=k.device, dtype=output_dtype)
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    if NT == 0:
+        return torch.zeros(B, T, H, BT, device=k.device, dtype=output_dtype)
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
     chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
