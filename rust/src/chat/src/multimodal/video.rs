@@ -4,6 +4,7 @@
 //! Video-modality preparation: per-clip preprocessing, config resolution,
 //! and per-item feature build.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use llm_multimodal::{
@@ -21,7 +22,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 use super::timing::MM_STAGE_TARGET;
 use super::{
     MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, RawMediaInput,
-    VisionModalitySupport, tensor,
+    VisionModalitySupport, models, tensor,
 };
 use crate::error::{Result, bail_multimodal, multimodal};
 
@@ -132,6 +133,7 @@ impl MultimodalModelInfo {
     ) -> Result<PreprocessedEncoderInputs> {
         let processor = Arc::clone(&support.processor);
         let needs_frame_indices = support.spec.field_layout_for("frames_indices").is_some();
+        let pad_last = models::needs_video_padding(support, &clip);
 
         tokio::task::spawn_blocking(move || {
             // Request-scoped clip facts travel per call; the checkpoint's
@@ -140,16 +142,18 @@ impl MultimodalModelInfo {
                 sample_fps: clip.sample_fps,
                 max_long_side_pixel: clip.max_long_side_pixel,
             };
+            let preprocess_rgb = |mut frames: Vec<RgbFrameRef<'_>>| {
+                if pad_last && let Some(&last) = frames.last() {
+                    frames.push(last);
+                }
+                processor.preprocess_video_rgb_sampled(&frames, &clip_options, clip.sampling.as_ref())
+            };
             // Prefer the borrowed-RGB fast path, which avoids materializing a
             // `DynamicImage` per sampled frame after media decode.
             if let Some(rgb_video) = clip.rgb_video() {
                 match rgb_video.frame_refs() {
                     Ok(frame_refs) => {
-                        match processor.preprocess_video_rgb_sampled(
-                            &frame_refs,
-                            &clip_options,
-                            clip.sampling.as_ref(),
-                        ) {
+                        match preprocess_rgb(frame_refs) {
                             Ok(preprocessed) => return Ok(preprocessed),
                             Err(error) => warn!(
                                 error = %error.as_report(),
@@ -165,8 +169,10 @@ impl MultimodalModelInfo {
             }
 
             let frames = clip.materialized_frames().map_err(|error| multimodal!("{error}"))?;
-            if needs_frame_indices {
-                let frames = frames.iter().map(|frame| frame.to_rgb8()).collect::<Vec<_>>();
+            if needs_frame_indices || pad_last {
+                let frames = frames.iter().map(|frame| {
+                    frame.as_rgb8().map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(frame.to_rgb8()))
+                }).collect::<Vec<_>>();
                 let frame_refs = frames
                     .iter()
                     .map(|frame| RgbFrameRef {
@@ -175,11 +181,7 @@ impl MultimodalModelInfo {
                         data: frame.as_raw(),
                     })
                     .collect::<Vec<_>>();
-                Ok(processor.preprocess_video_rgb_sampled(
-                    &frame_refs,
-                    &clip_options,
-                    clip.sampling.as_ref(),
-                )?)
+                Ok(preprocess_rgb(frame_refs)?)
             } else {
                 Ok(processor.preprocess_video(&frames, &clip_options)?)
             }
@@ -395,6 +397,159 @@ mod tests {
         assert_eq!(grid_tensor.shape, vec![3]);
 
         assert_eq!(item.mm_hash, "<hash>");
+    }
+
+    #[test]
+    fn video_padding_uses_only_the_glm_video_limit() {
+        use super::super::tests::{glm53_flash_info, glm53_flash_video_config};
+
+        let clip = VideoClip::new(
+            vec![image::DynamicImage::new_rgb8(112, 112); 5],
+            bytes::Bytes::new(),
+            VideoSource::InlineBytes,
+            "clip".into(),
+        );
+        let needs_padding = |info: MultimodalModelInfo| {
+            models::needs_video_padding(info.video.as_ref().unwrap(), &clip)
+        };
+        let mut config = glm53_flash_video_config();
+        config.extra.insert("max_image_tokens".into(), 32.into());
+        // Image-only defaults must not constrain the video processor.
+        assert!(!needs_padding(glm53_flash_info(config.clone())));
+        config.extra.insert(
+            "video_processor_type".into(),
+            "Glm5NextVideoProcessor".into(),
+        );
+        assert!(needs_padding(glm53_flash_info(config.clone())));
+        config.extra.insert("max_video_tokens".into(), 64.into());
+        assert!(!needs_padding(glm53_flash_info(config.clone())));
+        config.max_pixels = Some(32 * 2 * 28 * 28);
+        assert!(needs_padding(glm53_flash_info(config.clone())));
+        config.temporal_patch_size = Some(1);
+        assert!(!needs_padding(glm53_flash_info(config.clone())));
+        config.temporal_patch_size = Some(2);
+        config.do_resize = Some(false);
+        assert!(!needs_padding(glm53_flash_info(config)));
+
+        let mut qwen = qwen3_vl_info();
+        qwen.video.as_mut().unwrap().config.max_pixels = Some(32 * 2 * 28 * 28);
+        assert!(!needs_padding(qwen));
+    }
+
+    #[tokio::test]
+    async fn glm_video_resize_budgets_the_last_temporal_group() {
+        use llm_multimodal::VideoSamplingInfo;
+        use llm_multimodal::types::{DecodedRgbFrame, DecodedRgbVideo};
+
+        use super::super::expand::expand_prompt_token_ids;
+        use super::super::tests::{glm53_flash_info, glm53_flash_video_config};
+
+        // A 112x112 frame has 4x4 merged patches. Five frames need three
+        // groups, so a 32-token cap must shrink each grid to 3x3.
+        for (count, width, height, budget, expected) in [
+            (5, 112, 112, 32, 27),
+            (9, 112, 112, 64, 45),
+            (4, 112, 112, 32, 32),
+            (6, 112, 112, 32, 27),
+            (7, 112, 112, 64, 64),
+            (8, 112, 112, 64, 64),
+            // Preserve the minimum-pixel upscale for an in-budget clip.
+            (5, 84, 56, 64, 36),
+            // The same upscale can itself exceed a tighter cap.
+            (5, 84, 56, 32, 18),
+            // The processor's final downscale already fits with the last pair.
+            (5, 48, 32, 19, 12),
+            (21, 204, 84, 42, 33),
+        ] {
+            let mut config = glm53_flash_video_config();
+            config.max_pixels = Some(budget * 2 * 28 * 28);
+            let info = glm53_flash_info(config);
+            let support = info.video.as_ref().unwrap();
+            let frame_len = (width * height * 3) as usize;
+            let video = DecodedRgbVideo::new(
+                bytes::Bytes::from(
+                    (0..count)
+                        .flat_map(|i| std::iter::repeat_n(i as u8, frame_len))
+                        .collect::<Vec<_>>(),
+                ),
+                (0..count)
+                    .map(|i| DecodedRgbFrame {
+                        width,
+                        height,
+                        offset: i * frame_len,
+                        len: frame_len,
+                    })
+                    .collect(),
+            );
+            let clip = VideoClip::new_rgb(
+                video,
+                bytes::Bytes::new(),
+                VideoSource::InlineBytes,
+                "clip".into(),
+            )
+            .with_sampling(Some(VideoSamplingInfo {
+                source_fps: 30.0,
+                frame_indices: (0..count).map(|i| i * 30).collect(),
+            }));
+            let reference = support
+                .processor
+                .preprocess_video_rgb(
+                    &clip.rgb_video().unwrap().frame_refs().unwrap(),
+                    &VideoClipOptions::sampled_at(clip.sample_fps),
+                )
+                .unwrap();
+            let over_budget = reference.feature_token_counts[0] > budget;
+            assert_eq!(models::needs_video_padding(support, &clip), over_budget);
+            let mut images = VideoClip::new(
+                clip.materialized_frames().unwrap().into_owned(),
+                bytes::Bytes::new(),
+                VideoSource::InlineBytes,
+                "clip".into(),
+            )
+            .with_sampling(clip.sampling.clone());
+            let prepare = async |clip| {
+                info.preprocess_video_item(
+                    support,
+                    Arc::new(clip),
+                    "clip".into(),
+                    ModelDtype::Float32,
+                )
+                .await
+                .unwrap()
+            };
+            let (replacement, item) = prepare(clip).await;
+            let (from_images, image_item) = prepare(images.clone()).await;
+            let groups = count.div_ceil(2);
+            assert_eq!(replacement.feature_ranges.as_ref().unwrap().len(), groups);
+            let ids = replacement.tokens.iter().map(|&id| id as u32).collect::<Vec<_>>();
+            let text = info.context.tokenizer().decode(&ids, false).unwrap();
+            assert!(text.ends_with(&format!("{}.0 seconds", 2 * (groups - 1))));
+            assert_eq!(replacement.tokens, from_images.tokens);
+            assert_eq!(item.data, image_item.data);
+            if over_budget {
+                // An explicitly repeated last frame must give the same pixels.
+                images.frames.push(images.frames.last().unwrap().clone());
+                let (padded, padded_item) = prepare(images).await;
+                assert_eq!(replacement.tokens, padded.tokens);
+                assert_eq!(item.data, padded_item.data);
+            } else {
+                let original =
+                    build_video_item(support, reference, "clip".into(), ModelDtype::Float32)
+                        .unwrap();
+                assert_eq!(item.data, original.data);
+            }
+            let mut ids = support.placeholder.marker_token_ids.clone();
+            let media = PreparedMedia::from_preprocessed(
+                Modality::Video,
+                support.placeholder.clone(),
+                vec![replacement],
+                vec![item],
+            );
+            let ranges = expand_prompt_token_ids(&mut ids, &[media]).unwrap();
+            let range = &ranges[&Modality::Video][0];
+            assert_eq!(range.num_embeds().unwrap(), expected);
+            assert!(range.length > expected + 2 * groups);
+        }
     }
 
     /// GLM-5.3-Flash stamps each temporal group with the whole second of its
