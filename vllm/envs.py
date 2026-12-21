@@ -119,7 +119,6 @@ if TYPE_CHECKING:
     VLLM_HTTP_MAX_REQUEST_BODY_SIZE: int = 32 * 1024 * 1024  # bytes
     VLLM_MAX_N_SEQUENCES: int = 16384
     VLLM_MAX_COMPLETION_PROMPTS: int = 1024
-    VLLM_MAX_BATCH_CHAT_SHARED_ITEMS: int = 1_048_576
     VLLM_MAX_STOP_STRINGS: int = 4
     VLLM_MAX_STOP_TOKEN_IDS: int = 128
     VLLM_MAX_TOKENIZE_TOKENS: int | None = None
@@ -1238,11 +1237,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # requests from a single API call. Default: 1024.
     "VLLM_MAX_COMPLETION_PROMPTS": lambda: int(
         os.environ.get("VLLM_MAX_COMPLETION_PROMPTS", "1024")
-    ),
-    # Maximum shared object members and array elements across all conversations
-    # in a multi-conversation chat request. Default: 1,048,576.
-    "VLLM_MAX_BATCH_CHAT_SHARED_ITEMS": lambda: int(
-        os.environ.get("VLLM_MAX_BATCH_CHAT_SHARED_ITEMS", "1048576")
     ),
     # Maximum number of stop strings allowed in a single request.
     "VLLM_MAX_STOP_STRINGS": lambda: int(os.environ.get("VLLM_MAX_STOP_STRINGS", "4")),
@@ -2715,7 +2709,6 @@ def compile_factors() -> dict[str, object]:
         "VLLM_TRITON_AUTOTUNE_FORCE",
         "VLLM_HTTP_TIMEOUT_KEEP_ALIVE",
         "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
-        "VLLM_MAX_BATCH_CHAT_SHARED_ITEMS",
         "VLLM_MAX_TOKENIZE_TOKENS",
         "VLLM_POOLING_PREPROCESSING_TIMEOUT_S",
         "VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS",

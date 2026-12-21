@@ -236,11 +236,9 @@ limit as `/v1/completions`. It accepts up to 1,024 conversations in the outer
 starting the server to change the limit. Larger batches receive HTTP 400
 before any conversation is preprocessed.
 
-For batches with multiple conversations, `VLLM_MAX_BATCH_CHAT_SHARED_ITEMS`
-limits the total number of entries copied from shared fields to 1,048,576 by
-default. Each object member and array element outside `messages` counts once
-per conversation, including nested and extra fields. Batches over this limit
-receive HTTP 400. Split the batch or reduce the shared fields to fit the limit.
+For multiple conversations, the server counts each JSON object member and
+array element outside `messages` once per conversation, including nested
+fields. If the total exceeds 1,048,576, the server returns HTTP 400.
 
 With `--enable-prompt-tokens-details`, `/v1/chat/completions/batch` sums `cached_tokens`, `created_cache_tokens` and per-modality `multimodal_tokens` across conversations in `usage.prompt_tokens_details`; an unreported cache count makes that total `null`, and disabling the flag leaves the details `null`.
 

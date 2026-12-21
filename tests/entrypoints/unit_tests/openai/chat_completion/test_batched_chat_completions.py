@@ -267,14 +267,16 @@ async def test_batched_chat_logs_outputs_when_enabled() -> None:
         {"extra_field": [[{}]]},
     ],
 )
-def test_batch_shared_item_limit(monkeypatch, fields):
-    monkeypatch.setenv("VLLM_MAX_BATCH_CHAT_SHARED_ITEMS", "6")
-    conversation = [{"role": "user", "content": "Hello"}]
-    request = BatchChatCompletionRequest(messages=[conversation] * 2, **fields)
-    assert len(request.messages) == 2
+def test_batch_shared_item_limit(fields):
+    messages = [[{"role": "user", "content": "Hello"}]] * 64
+    # Each case contributes three entries, plus the key for the shared list.
+    shared = [0] * (1_048_576 // len(messages) - 4)
+    request = BatchChatCompletionRequest(messages=messages, shared=shared, **fields)
+    assert request.messages == messages
 
+    shared.append(0)
     with pytest.raises(VLLMValidationError, match="shared items"):
-        BatchChatCompletionRequest(messages=[conversation] * 3, **fields)
+        BatchChatCompletionRequest(messages=messages, shared=shared, **fields)
 
 
 @pytest.mark.skip_global_cleanup

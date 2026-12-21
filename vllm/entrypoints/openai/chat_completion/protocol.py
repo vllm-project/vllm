@@ -1136,31 +1136,6 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return data
 
 
-def _validate_batch_shared_items(data: dict[str, Any]) -> None:
-    """Bound the shared JSON entries copied into per-conversation requests."""
-    messages = data.get("messages")
-    if not isinstance(messages, list) or len(messages) < 2:
-        return
-
-    limit = envs.VLLM_MAX_BATCH_CHAT_SHARED_ITEMS
-    remaining = limit // len(messages)
-    pending: list[Any] = [{k: v for k, v in data.items() if k != "messages"}]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            item = item.values()
-        elif not isinstance(item, list):
-            continue
-        remaining -= len(item)
-        if remaining < 0:
-            raise VLLMValidationError(
-                f"Batch chat completions allow at most {limit} shared items "
-                "across all conversations. Reduce the batch size or shared fields.",
-                parameter="messages",
-            )
-        pending.extend(item)
-
-
 class BatchChatCompletionRequest(OpenAIBaseModel):
     """Request model for the /v1/chat/completions/batch endpoint.
 
@@ -1282,7 +1257,26 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
                 parameter="n",
                 value=n,
             )
-        _validate_batch_shared_items(data)
+        messages = data.get("messages")
+        if not isinstance(messages, list) or len(messages) < 2:
+            return data
+
+        # Each conversation gets a copy of every shared field, including extras.
+        max_shared_items = 1_048_576
+        remaining = max_shared_items // len(messages)
+        pending: list[Any] = [{k: v for k, v in data.items() if k != "messages"}]
+        while pending:
+            item = pending.pop()
+            if not isinstance(item, (dict, list)):
+                continue
+            remaining -= len(item)
+            if remaining < 0:
+                raise VLLMValidationError(
+                    f"Batch chat completions allow at most {max_shared_items} "
+                    "shared items across all conversations.",
+                    parameter="messages",
+                )
+            pending.extend(item.values() if isinstance(item, dict) else item)
         return data
 
     def to_chat_completion_request(
