@@ -1070,6 +1070,7 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     executors = []
     if not skip_tokenizer_init:
         executors.append(manager.executor)
+        executors.append(manager.regex_executor)
     if max_num_seqs > manager.fill_bitmask_parallel_threshold:
         executors.append(manager.executor_for_fillmask)
     for executor in executors:
