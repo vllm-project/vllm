@@ -14,6 +14,9 @@ import pytest
 import torch
 
 from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    resolve_connector_config,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     KVConnectorRole,
     MooncakeConnector,
@@ -80,7 +83,9 @@ def test_sw_sizes(swa_enabled, expected_blocks_per_sw):
         block_size=block_size, swa_enabled=swa_enabled, sw_size=2048
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -113,7 +118,9 @@ def test_is_hma_required(swa_enabled, disable_hma, expected_is_hma):
         block_size=block_size, swa_enabled=swa_enabled
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -139,7 +146,9 @@ def test_get_sw_clipped_blocks():
         block_size=block_size, swa_enabled=True, sw_size=128
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -172,7 +181,9 @@ def test_get_sw_clipped_blocks_noop_no_hma():
     # FA only → _is_hma_required = False
     kv_cache_config = make_kv_cache_config(block_size=block_size, swa_enabled=False)
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
@@ -424,7 +435,9 @@ def test_request_finished_with_hma_groups():
         block_size=block_size, swa_enabled=True, sw_size=128
     )
 
+    assert vllm_config.kv_transfer_config is not None
     scheduler = MooncakeConnectorScheduler(
+        connector_config=resolve_connector_config(vllm_config.kv_transfer_config),
         vllm_config=vllm_config,
         engine_id="test-engine",
         kv_cache_config=kv_cache_config,
