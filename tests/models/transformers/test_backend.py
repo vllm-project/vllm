@@ -993,7 +993,7 @@ def test_attention_dispatch_is_required():
 def test_looped_model_cache_offsets(cache_mode: str, offsets: list[int] | None):
     """A looped layer has an `Attention` for each pass, or one if the passes share
     their KV cache."""
-    # Layer 1 runs three times, and the extra passes use cache layers 3 and 4
+    # Layer 1 runs three times, and the extra passes use cache layers 4 and 5
     model = build_model(
         "dory",
         n_input_layers=1,
