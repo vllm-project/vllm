@@ -4,11 +4,13 @@
 from collections.abc import Callable
 from itertools import product
 
+import einops
 import pytest
 import torch
 
 from vllm import _custom_ops as ops
 from vllm import ir
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.kernels.triton.fused_vit_rope import (
     fused_vit_complex_rope,
     fused_vit_neox_rope,
@@ -19,6 +21,7 @@ from vllm.model_executor.models.pixtral import (
     _apply_rotary_emb_vit_complex,
     precompute_freqs_cis_2d,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
 
 IS_NEOX_STYLE = [True, False]
@@ -341,6 +344,66 @@ def test_fused_vit_neox_rope(
     torch.testing.assert_close(out_k, ref_k, **tol)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("head_dim", [72, 80])
+@pytest.mark.parametrize("num_heads", [2, 16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_fused_vit_neox_rope_matches_production_path(
+    head_dim: int,
+    num_heads: int,
+    dtype: torch.dtype,
+) -> None:
+    """Verify fused_vit_neox_rope matches the original Qwen2_5_VisionAttention path."""
+    set_random_seed(0)
+    device = CUDA_DEVICES[0]
+    batch, seq_len = 1, 256
+    x_qkv = torch.randn(
+        seq_len, batch, 3 * num_heads * head_dim, device=device, dtype=dtype
+    )
+    qkv = einops.rearrange(
+        x_qkv,
+        "s b (three head head_dim) -> b s three head head_dim",
+        three=3,
+        head=num_heads,
+    )
+    qkv_orig = qkv.clone()
+    v_orig = qkv[:, :, 2].clone()
+
+    angles = torch.randn(seq_len, head_dim // 2, device=device, dtype=torch.float32)
+    cos = torch.cos(angles).to(dtype)
+    sin = torch.sin(angles).to(dtype)
+
+    # Original production path: rearrange + contiguous + ApplyRotaryEmb
+    qk = einops.rearrange(
+        qkv[:, :, :2],
+        "b s two h d -> (two b) s h d",
+        two=2,
+    ).contiguous()
+    with set_current_vllm_config(VllmConfig()):
+        apply_rotary = ApplyRotaryEmb(enforce_enable=True)
+    expected_method = "forward_hip" if current_platform.is_rocm() else "forward_cuda"
+    assert apply_rotary._forward_method.__name__ == expected_method
+    ref = apply_rotary(qk, cos, sin)
+    ref_q, ref_k = ref.view(2, batch, seq_len, num_heads, head_dim).unbind(0)
+
+    out_q, out_k = fused_vit_neox_rope(qkv[:, :, 0], qkv[:, :, 1], cos, sin)
+
+    assert out_q.shape == ref_q.shape and out_k.shape == ref_k.shape
+    assert out_q.dtype == ref_q.dtype and out_k.dtype == ref_k.dtype
+    tol = ir.ops.rotary_embedding.get_tolerance(dtype)
+    torch.testing.assert_close(out_q, ref_q, **tol)
+    torch.testing.assert_close(out_k, ref_k, **tol)
+    # Input QKV (especially V) must remain unmodified.
+    assert torch.equal(qkv, qkv_orig)
+    assert torch.equal(qkv[:, :, 2], v_orig)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm"
+)
 @torch.inference_mode()
 def test_fused_vit_neox_rope_cudagraph() -> None:
     set_random_seed(0)
@@ -365,15 +428,44 @@ def test_fused_vit_neox_rope_cudagraph() -> None:
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
         cg_q, cg_k = fused_vit_neox_rope(qkv[:, :, 0], qkv[:, :, 1], cos, sin)
+
+    # First replay
     g.replay()
     torch.accelerator.synchronize()
 
-    ref_q = ApplyRotaryEmb.forward_static(
+    ref_q1 = ApplyRotaryEmb.forward_static(
         qkv[:, :, 0], cos, sin, is_neox_style=True, enable_fp32_compute=True
     )
-    ref_k = ApplyRotaryEmb.forward_static(
+    ref_k1 = ApplyRotaryEmb.forward_static(
         qkv[:, :, 1], cos, sin, is_neox_style=True, enable_fp32_compute=True
     )
     tol = ir.ops.rotary_embedding.get_tolerance(dtype)
-    torch.testing.assert_close(cg_q, ref_q, **tol)
-    torch.testing.assert_close(cg_k, ref_k, **tol)
+    torch.testing.assert_close(cg_q, ref_q1, **tol)
+    torch.testing.assert_close(cg_k, ref_k1, **tol)
+
+    # Update static buffers in-place (same device addresses) and replay again
+    qkv_ptr, cos_ptr, sin_ptr = qkv.data_ptr(), cos.data_ptr(), sin.data_ptr()
+    set_random_seed(42)
+    new_qkv = torch.randn_like(qkv)
+    new_angles = torch.randn(seq_len, head_dim // 2, device=device, dtype=torch.float32)
+    qkv.copy_(new_qkv)
+    cos.copy_(torch.cos(new_angles).to(dtype))
+    sin.copy_(torch.sin(new_angles).to(dtype))
+    assert (
+        qkv.data_ptr() == qkv_ptr
+        and cos.data_ptr() == cos_ptr
+        and sin.data_ptr() == sin_ptr
+    )
+
+    g.replay()
+    torch.accelerator.synchronize()
+
+    ref_q2 = ApplyRotaryEmb.forward_static(
+        qkv[:, :, 0], cos, sin, is_neox_style=True, enable_fp32_compute=True
+    )
+    ref_k2 = ApplyRotaryEmb.forward_static(
+        qkv[:, :, 1], cos, sin, is_neox_style=True, enable_fp32_compute=True
+    )
+    torch.testing.assert_close(cg_q, ref_q2, **tol)
+    torch.testing.assert_close(cg_k, ref_k2, **tol)
+    assert not torch.allclose(cg_q, ref_q1)
