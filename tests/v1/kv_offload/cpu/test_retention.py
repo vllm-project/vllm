@@ -1012,6 +1012,29 @@ def test_request_invalidate_drops_only_the_keys_it_stored(
     assert _store(mgr, [_key(4), _key(5), _key(6)]) == [k1]
 
 
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_request_invalidate_preserves_another_requests_store(
+    policy: str, pending: bool
+) -> None:
+    mgr = CPUOffloadingManager(num_chunks=1, cache_policy=policy)
+    key = _key(1)
+    req = _ctx(_act("cpu.invalidate", scope="request"), keys=[key])
+    mgr.on_new_request(req)
+    assert mgr.prepare_store([key], req, trigger=_TRIGGER) is not None
+    mgr.complete_store([key], req, trigger=_TRIGGER)
+    assert _store(mgr, [_key(2)]) == [key]
+
+    other = _ctx(keys=[key])
+    _store(mgr, [key], ctx=other, complete=not pending)
+    mgr.on_request_finished(req)
+
+    if pending:
+        assert mgr.complete_store([key], other, trigger=_TRIGGER) == []
+    assert mgr.lookup(key, _ctx()) is LookupResult.HIT
+    assert _hint_keys(mgr) == {("cpu.invalidate", "not_cached"): 1}
+
+
 def test_only_a_request_scoped_invalidate_records_stored_keys(
     clock: _FakeClock,
 ) -> None:
@@ -1022,8 +1045,9 @@ def test_only_a_request_scoped_invalidate_records_stored_keys(
     for req, key in ((plain, k1), (scoped, k2)):
         mgr.on_new_request(req)
         assert mgr.prepare_store([key], req, trigger=_TRIGGER) is not None
-    assert mgr._request_accesses[plain.req_id].stored_keys is None
-    assert mgr._request_accesses[scoped.req_id].stored_keys == {k2}
+    assert mgr._request_accesses[plain.req_id].stored_chunks is None
+    stored = mgr._request_accesses[scoped.req_id].stored_chunks
+    assert stored is not None and stored.keys() == {k2}
 
 
 def test_retain_skips_the_keys_a_request_invalidates(clock: _FakeClock) -> None:

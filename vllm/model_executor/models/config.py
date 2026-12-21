@@ -1097,6 +1097,14 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
 
 
+class Inkling2Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.models.inkling2.quant_config import load_inkling2_quant_config
+
+        load_inkling2_quant_config(model_config)
+
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1763,6 +1771,10 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "Qwen4Exp speculative decoding supports only its native MTP "
                 "checkpoint and linear n-gram proposers"
             )
+        if current_platform.is_cpu():
+            from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
+
+            verify_cpu_config(vllm_config)
 
 
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
@@ -2230,6 +2242,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
+    "Inkling2ForConditionalGeneration": Inkling2Config,
+    "Inkling2LoopForConditionalGeneration": Inkling2Config,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,

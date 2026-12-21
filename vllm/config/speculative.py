@@ -15,6 +15,7 @@ from vllm.config.cache import CacheDType
 from vllm.config.kernel import MoEBackend, validate_moe_backend
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.config.utils import (
     CompileFactors,
     config,
@@ -129,6 +130,8 @@ _QWEN3_OMNI_DSPARK_ARCHITECTURE = "Qwen3OmniDSparkModel"
 _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
+    "use_confidence_head",
+    "draft_early_exit",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -532,13 +535,13 @@ class SpeculativeConfig:
     If `None`, use the value from the draft model's Hugging Face config."""
 
     # Advanced control
-    draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None
-    """Quantize the drafter's copy of a target lm_head it shares (EAGLE, MTP
-    and DeepSeek-V4/V4.1 DSpark), or, with "fp8", the Muse Spark DSpark
-    drafter's own lm_head and Markov head on ROCm or the single_forward and
-    double_forward draft heads. "fp8" uses per-row weight and per-token
-    activation scales on the platform's FP8 linear kernel; "nvfp4" is
-    weight-only on the platform's W4A16 kernel. The target verifies with its
+    draft_lm_head_quantization: QuantSpec | None = None
+    """Online quantization of the drafter's copy of a target lm_head it shares
+    (EAGLE, MTP and DeepSeek-V4/V4.1 DSpark), or, as "fp8" only, of the Muse
+    Spark DSpark drafter's own heads on ROCm and the single_forward and
+    double_forward draft heads. Takes an lm_head spec, or "fp8" for
+    `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
+    `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
@@ -633,10 +636,24 @@ class SpeculativeConfig:
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
 
+    use_confidence_head: bool | None = None
+    """Set to False to not build the draft checkpoint's confidence head, so
+    adaptive verification uses the online acceptance estimator instead. By
+    default, the head is used when the checkpoint has one. Currently, the only
+    method with confidence heads is method="dspark"."""
+
     prefill_skip_draft_verification: bool = False
     """On a P/D prefill instance, schedule no draft tokens for the target.
     Mamba layers then reserve no per-draft state blocks. Keep the configured
     drafter and its KV cache layout for transfer to the decode instance."""
+
+    draft_early_exit: bool | None = None
+    """Whether an autoregressive drafter (EAGLE, MTP) stops drafting early within
+    a step once the next draft position is expected to add fewer accepted tokens
+    than it costs, both priced by adaptive verification's cost model. The draft
+    steps run in a CUDA graph WHILE node, so stopping needs no host
+    synchronization. Requires enable_adaptive_verification and FULL CUDA graphs
+    for draft decodes."""
 
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
@@ -775,9 +792,11 @@ class SpeculativeConfig:
             "synthetic_acceptance_rates",
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
+            "draft_early_exit",
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
+            "use_confidence_head",
             "xpress_topc",
             "fly_window_size",
             "fly_entropy_threshold",
@@ -1601,6 +1620,36 @@ class SpeculativeConfig:
                 "materializes. Disable one of them."
             )
 
+        if self.draft_early_exit:
+            if not self.enable_adaptive_verification:
+                raise ValueError(
+                    "draft_early_exit needs enable_adaptive_verification, whose "
+                    "cost model and acceptance estimates decide when to stop."
+                )
+            if (self.num_speculative_tokens or 0) < 2:
+                raise ValueError("draft_early_exit needs num_speculative_tokens >= 2.")
+            if self.uses_dynamic_speculative_decoding():
+                raise ValueError(
+                    "draft_early_exit is not supported with "
+                    "num_speculative_tokens_per_batch_size."
+                )
+            parallel_config = self.target_parallel_config
+            if parallel_config is not None and parallel_config.data_parallel_size > 1:
+                raise ValueError(
+                    "draft_early_exit is not supported with data parallelism: "
+                    "draft forwards can hold collectives across DP ranks (e.g. "
+                    "expert parallel MoE), so every rank must run the same draft "
+                    "steps."
+                )
+            if (
+                parallel_config is not None
+                and parallel_config.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "draft_early_exit is not supported with prefill context "
+                    "parallelism."
+                )
+
         return self
 
     @property
@@ -1986,6 +2035,14 @@ class SpeculativeConfig:
                 f"methods: {registered}."
             )
         return value
+
+    @field_validator("draft_lm_head_quantization", mode="before")
+    @classmethod
+    def _parse_draft_lm_head_quantization(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        aliases = {"fp8": "fp8_per_channel", "nvfp4": "nvfp4_weight_only"}
+        return QuantizationConfigArgs(lm_head=aliases.get(value, value)).lm_head
 
     @field_validator("attention_backend", mode="before")
     @classmethod

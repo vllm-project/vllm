@@ -77,7 +77,16 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_filter("count", length);
     env.add_function("__hf_generation", render_generation);
     env.add_function("strftime_now", |format: String| {
-        chrono::Local::now().format(&format).to_string()
+        // Like Python on glibc, keep unknown directives and a trailing '%' literal.
+        let items = chrono::format::StrftimeItems::new_lenient(&format);
+        let mut output = String::new();
+        chrono::Local::now()
+            .format_with_items(items)
+            .write_to(&mut output)
+            .map_err(|_| {
+                MinijinjaError::new(ErrorKind::InvalidOperation, "invalid strftime format")
+            })?;
+        Ok::<_, MinijinjaError>(output)
     });
     env.add_function("raise_exception", raise_exception);
 
@@ -365,6 +374,17 @@ mod tests {
             date.len() == 10 && is_digit_at(0..4) && is_digit_at(5..7) && is_digit_at(8..10),
             "expected %Y-%m-%d date, got: {date}"
         );
+    }
+
+    #[test]
+    fn test_strftime_now_preserves_unknown_directives_and_trailing_percent() {
+        let template = compile(
+            "{{ strftime_now('literal %Q %% %') }}".to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let result = template.apply(TemplateContext::default()).unwrap();
+        assert_eq!(result, "literal %Q % %");
     }
 
     #[test]

@@ -171,15 +171,14 @@ pub struct RenderArgs {
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
-    /// Accept any requested model name. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// Accept any requested model name. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1
     )]
     skip_model_name_validation: bool,
     /// Select the tool-call parser. Use `auto` to infer from the model or
@@ -323,6 +322,7 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             tls,
         }
     }
@@ -430,15 +430,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub override_generation_config: Map<String, Value>,
 
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
+    /// Maximum time to wait for each engine startup stage, model loading
+    /// included. No limit when not set.
     #[arg(
         long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S",
-        default_value_t = default_engine_ready_timeout_secs()
+        env = "VLLM_ENGINE_READY_TIMEOUT_S"
     )]
-    #[serde(default = "default_engine_ready_timeout_secs")]
-    pub engine_ready_timeout_secs: u64,
+    #[serde(default)]
+    pub engine_ready_timeout_secs: Option<u64>,
 
     /// Select the tool call parser depending on the model that you're using.
     /// Use `auto` to infer from the model or `none` to disable parsing.
@@ -848,15 +847,14 @@ pub struct SharedRuntimeArgs {
     pub http_max_request_body_size: Option<usize>,
 
     /// Accept any requested model name, served by the base model unless it
-    /// names a loaded LoRA adapter. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// names a loaded LoRA adapter. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1,
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
@@ -1035,10 +1033,9 @@ impl FrontendConfig {
 }
 
 impl SharedRuntimeArgs {
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
-    pub fn ready_timeout(&self) -> Duration {
-        Duration::from_secs(self.engine_ready_timeout_secs)
+    /// Maximum time to wait for each engine startup stage, if set.
+    pub fn ready_timeout(&self) -> Option<Duration> {
+        self.engine_ready_timeout_secs.map(Duration::from_secs)
     }
 
     /// Maximum time to wait for active requests to drain during shutdown.
@@ -1214,6 +1211,7 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1368,10 +1366,6 @@ pub enum FingerprintModeArg {
     Hash,
     Custom,
     None,
-}
-
-fn default_engine_ready_timeout_secs() -> u64 {
-    600
 }
 
 fn default_enable_log_deltas() -> bool {

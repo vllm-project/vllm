@@ -16,6 +16,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
     create_single_type_manager,
 )
 from vllm.v1.kv_cache_interface import (
@@ -164,6 +165,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -189,6 +191,8 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The number of blocks to allocate.
@@ -222,13 +226,6 @@ class KVCacheCoordinator(ABC):
                     retention_interval=self.retention_interval,
                 )
             else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
@@ -238,6 +235,11 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
+                    **(
+                        {"reachable_boundaries": reachable_boundaries}
+                        if isinstance(manager, SparseSlidingWindowManager)
+                        else {}
+                    ),
                 )
         return num_blocks_to_allocate
 
@@ -300,6 +302,7 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
+        reachable_boundaries: Sequence[int] = (),
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -313,6 +316,8 @@ class KVCacheCoordinator(ABC):
                 with spec decode, it is num_tokens - num_lookahead_tokens.
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The new allocated blocks.
@@ -325,6 +330,11 @@ class KVCacheCoordinator(ABC):
                 if isinstance(manager, CrossAttentionManager)
                 else num_tokens,
                 num_tokens_main_model,
+                **(
+                    {"reachable_boundaries": reachable_boundaries}
+                    if isinstance(manager, SparseSlidingWindowManager)
+                    else {}
+                ),
             )
             for manager in self.single_type_managers
         )
@@ -381,6 +391,23 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
+
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks whose hashed prefix extends past
+        `num_computed_tokens` (e.g. a request scheduled and then preempted in
+        the same step before execution)."""
+        for manager in self.single_type_managers:
+            pool = manager.block_pool
+            pool.evict_blocks(
+                {
+                    block.block_id
+                    for block in manager.req_to_blocks.get(request_id, ())
+                    if pool.is_block_unmaterialized(block)
+                    and (block.block_hash_num_tokens or 0) > num_computed_tokens
+                }
+            )
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.

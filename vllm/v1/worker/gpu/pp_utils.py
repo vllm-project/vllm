@@ -15,8 +15,9 @@ from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadc
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.utils.torch_utils import async_tensor_h2d, current_stream
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.utils import compute_need_sampled_mask
 
 PP_POSITIONS_KEY = "pp_positions"
 
@@ -53,32 +54,15 @@ class DeferredRecv:
     gen_at_receive_np: np.ndarray  # [num_reqs]
 
 
-def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
-    """Return a bool array of shape `[input_batch.num_reqs]` marking requests
-    with outputs that might be needed in a subsequent (decode) step.
-    Returns None if no sampled outputs are needed in the requests' next step."""
-    old_computed = input_batch.num_computed_tokens_np
-    prefill_len = input_batch.prefill_len_np
-    # Exclude non-final prefill chunks (they don't produce a sample).
-    need_sampled_mask = old_computed + input_batch.num_scheduled_tokens >= prefill_len
-    if input_batch.max_seq_len_np is not None:
-        # Also exclude final prefill chunks whose single sampled token reaches
-        # the request's length cap.
-        finished_prefill = prefill_len + 1 >= input_batch.max_seq_len_np
-        finished_prefill &= input_batch.is_prefilling_np
-        need_sampled_mask &= ~finished_prefill
-    return need_sampled_mask if need_sampled_mask.any() else None
-
-
 class PPHandler:
     """Runs the PP sampled-token broadcast/recv on a side stream so the
     default stream isn't gated by the matching peer call. Step T's recv is
     consumed at step T+pp_size via `get_prev_sampled_outputs`.
 
     The broadcasts (`broadcast_specs`) use the PP transport when it carries
-    them, and otherwise a dedicated NCCL communicator (sibling of the PP
-    `device_group`), so they do not serialize on the wire with the
-    inter-stage hidden-state p2p ops.
+    them, and otherwise the PP broadcast group (`get_pp_broadcast_group`), so
+    they do not serialize on the wire with the inter-stage hidden-state p2p
+    ops.
 
     With NCCL broadcasts, non-last ranks post step T's receive at the end of
     step T+pp_size-1, not after step T's forward, where it would hold a CU
@@ -93,13 +77,11 @@ class PPHandler:
         self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
     ):
         self.is_last_rank = get_pp_group().is_last_rank
-        self.last_rank = get_pp_group().last_rank
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
         self.device = device
-        self.main_stream = torch.cuda.current_stream(device)
+        self.main_stream = current_stream()
         self.broadcast_stream = torch.cuda.Stream(device)
-        self._broadcast_ready = False
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -129,9 +111,8 @@ class PPHandler:
             self.broadcast_specs["drafts"] = {
                 "drafts": (torch.int64, n * num_speculative_steps)
             }
-        group = get_pp_group().make_sibling_device_group(group_desc="pp_broadcast")
         self.broadcasts: dict[str, PPBroadcast] = {
-            name: NcclBroadcast(group, self.last_rank, specs, device)
+            name: NcclBroadcast(specs, device)
             for name, specs in self.broadcast_specs.items()
         }
         # Whether sampled tokens were broadcast this step.
@@ -416,15 +397,7 @@ class PPHandler:
             gen_at_receive_np,
         )
         self.queue[-1] = recv
-        # The first receive initializes pp_broadcast; deferring it can block an
-        # activation send on a peer that has not joined yet.
-        # CPU broadcasts block the host and must also precede the next send.
-        immediate = (
-            self.device.type == "cpu"
-            or not self._broadcast_ready
-            or not isinstance(self.broadcasts["sampled"], NcclBroadcast)
-        )
-        self._broadcast_ready = True
+        immediate = not self.broadcasts["sampled"].can_defer_recv()
         self._post_recvs(len(self.queue) if immediate else 1)
         return bool(need_sampled_mask.all())
 

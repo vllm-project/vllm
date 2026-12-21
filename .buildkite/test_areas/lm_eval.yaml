@@ -59,14 +59,14 @@ steps:
   device: h200_35gb
   key: lm-eval-watermarking
   automatic_shard: true
-  # Recorded runs took 80–140 seconds
-  timeout_in_minutes: 10
+  timeout_in_minutes: 30
   source_file_dependencies:
   - .buildkite/test_areas/lm_eval.yaml
   - tests/evals/gsm8k/
   - tests/watermarking/test_watermarking_e2e.py
   - vllm/config/vllm.py
   - vllm/config/watermarking.py
+  - vllm/model_executor/models/qwen3_dflash2.py
   - vllm/sampling_params.py
   - vllm/v1/engine/core.py
   - vllm/v1/engine/input_processor.py

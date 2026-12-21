@@ -421,8 +421,9 @@ pub struct ResponsesRequest {
 /// One typed input/output item of [`ResponsesInput::Items`].
 ///
 /// Variants cover the supported Responses API history surface: messages,
-/// function calls, function call outputs, tool search calls and outputs, and
-/// reasoning items, plus the `additional_tools` items that declare tools.
+/// function calls, function call outputs, tool search calls and outputs,
+/// reasoning items and `agent_message` items, plus the `additional_tools`
+/// items that declare tools.
 /// Other item types (`custom_tool_call`, `mcp_call`, ...) fail
 /// deserialization; `item_reference` is kept to report that it requires the
 /// response store.
@@ -437,6 +438,7 @@ pub enum ResponseInputItem {
     ToolSearchCall(ResponseInputToolSearchCall),
     ToolSearchOutput(ResponseInputToolSearchOutput),
     Reasoning(ResponseInputReasoning),
+    AgentMessage(ResponseInputAgentMessage),
     /// Tools declared in the input instead of in `tools`, as Codex does.
     /// They are moved into the request tools before the input is converted;
     /// see `tools.rs`.
@@ -611,6 +613,27 @@ pub struct ResponseInputReasoning {
     pub encrypted_content: Option<String>,
     #[serde(default)]
     pub status: Option<ResponseItemStatus>,
+}
+
+/// One `agent_message` input item: a message another agent sends (the
+/// Responses multi-agent beta, used by Codex), read as a user message.
+/// `author` and `recipient` are not read.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputAgentMessage {
+    pub content: Vec<AgentMessageContentPart>,
+}
+
+/// One content part of an `agent_message` item.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentMessageContentPart {
+    /// Clients put plain text here for providers other than OpenAI, so it is
+    /// read as text.
+    EncryptedContent { encrypted_content: String },
+    /// A message content part; only `input_text` and `input_image` are
+    /// accepted during conversion.
+    #[serde(untagged)]
+    Part(ResponseInputContentPart),
 }
 
 /// One plain-text part used by reasoning items.

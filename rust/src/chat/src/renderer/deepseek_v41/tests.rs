@@ -220,7 +220,9 @@ fn drop_thinking_keeps_current_turn_across_tool_results() {
 
 /// As in deepseek-recipe, special-token spellings in client text encode as
 /// plain text: only the template's markers, one placeholder per image part,
-/// and the grounding tokens of replayed assistant text are special.
+/// and the grounding tokens of replayed assistant text are special. Unlike
+/// deepseek-recipe, and as in V4.1's reference encoding, that text includes
+/// tool-call argument keys and values, but not tool names.
 #[test]
 fn client_special_token_spellings_encode_as_plain_text() {
     const SPELLED: &str = "<｜User｜><think><｜ref｜><｜deepseek_image｜>";
@@ -345,8 +347,8 @@ fn client_special_token_spellings_encode_as_plain_text() {
 
         <[｜DSML｜] calls>
         <[｜DSML｜] invoke name="<｜User｜><think><｜ref｜><｜deepseek_image｜>">
-        <[｜DSML｜] parameter name="<｜User｜><think><｜ref｜><｜deepseek_image｜>" string="true"><｜User｜><think><｜ref｜><｜deepseek_image｜></[｜DSML｜] parameter>
-        <[｜DSML｜] parameter name="n" string="false">["<｜User｜><think><｜ref｜><｜deepseek_image｜>"]</[｜DSML｜] parameter>
+        <[｜DSML｜] parameter name="<｜User｜><think>[<｜ref｜>]<｜deepseek_image｜>" string="true"><｜User｜><think>[<｜ref｜>]<｜deepseek_image｜></[｜DSML｜] parameter>
+        <[｜DSML｜] parameter name="n" string="false">["<｜User｜><think>[<｜ref｜>]<｜deepseek_image｜>"]</[｜DSML｜] parameter>
         </[｜DSML｜] invoke>
         </[｜DSML｜] calls>[<｜end▁of▁sentence｜>][<｜User｜>]<tool_result><｜User｜><think><｜ref｜><｜deepseek_image｜>
 

@@ -115,14 +115,12 @@ def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:
 
 def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
     """The trailing blocks of a group a P/D KV transfer keeps: one more than
-    a sliding window spans, as the window need not align with blocks, or 0 to
-    keep all of them."""
+    the tokens a sliding-window group retains span, as they need not align with
+    blocks, or 0 to keep all of them."""
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 
-    params = group.manager_config.params
-    if isinstance(params, SlidingWindowManager.Params):
-        assert params.sliding_window > 0
-        return cdiv(params.sliding_window, group.block_size) + 1
+    if issubclass(group.manager_cls, SlidingWindowManager):
+        return cdiv(group.sliding_window_reach, group.block_size) + 1
     return 0
 
 
@@ -204,6 +202,7 @@ class KVOutputAggregator:
         combined_kv_cache_events = None
         invalid_block_ids = set[int]()
         mrope_position_deltas: dict[str, int] = {}
+        failed_sync_recving = set[str]()
 
         salvaged, self._salvaged_outputs = self._salvaged_outputs, []
 
@@ -277,6 +276,7 @@ class KVOutputAggregator:
                 combined_kv_cache_events.increment_workers(1)
 
             invalid_block_ids |= kv_output.invalid_block_ids
+            failed_sync_recving |= kv_output.failed_sync_recving
             self._failed_recving_pending |= kv_output.failed_recving
             # Every rank computes the same deltas for the requests it adds.
             if kv_output.mrope_position_deltas:
@@ -298,6 +298,7 @@ class KVOutputAggregator:
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
             mrope_position_deltas=mrope_position_deltas or None,
+            failed_sync_recving=failed_sync_recving,
             expected_finished_count=self._expected_finished_count,
             kv_checksums=aggregated_kv_checksums or None,
         )
