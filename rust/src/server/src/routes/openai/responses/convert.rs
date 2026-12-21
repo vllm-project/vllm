@@ -300,7 +300,8 @@ pub(crate) fn prepare_responses_request(
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
         attach_logprobs_to_blocks: output_text_logprobs,
-        label_commentary: false,
+        // The `phase` of output messages labels commentary.
+        label_commentary: true,
     };
 
     let meta = ResponseMeta {

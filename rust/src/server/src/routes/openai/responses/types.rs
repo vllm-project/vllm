@@ -20,7 +20,7 @@ use itertools::Either;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use vllm_chat::AllowedToolsMode;
+use vllm_chat::{AllowedToolsMode, Phase};
 
 /// Responses API `input` field: either a plain string (single user message)
 /// or a list of input/output items.
@@ -742,6 +742,9 @@ pub enum ResponseOutputItem {
         role: AssistantRole,
         status: ResponseItemStatus,
         content: Vec<ResponseOutputContentPart>,
+        /// Whether the message is commentary or the answer, for models whose
+        /// format names it; omitted otherwise, as OpenAI does.
+        phase: Option<Phase>,
     },
     FunctionCall {
         id: String,
@@ -1102,6 +1105,7 @@ mod tests {
                     annotations: vec![],
                     logprobs: vec![],
                 }],
+                phase: None,
             }],
             parallel_tool_calls: true,
             previous_response_id: None,

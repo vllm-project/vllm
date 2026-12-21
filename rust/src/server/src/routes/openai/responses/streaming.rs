@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 use vllm_chat::{
-    AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
+    AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason, Phase,
 };
 use vllm_text::{DecodedPositionLogprobs, DecodedTokenLogprob};
 
@@ -211,6 +211,7 @@ enum OpenItem {
         text: String,
         /// The selected rows of the part so far.
         logprobs: Vec<ResponseLogprob>,
+        phase: Option<Phase>,
     },
     FunctionCall {
         item_id: String,
@@ -267,8 +268,8 @@ impl OutputItemStreamer {
                         events.push(self.reasoning_delta(delta.clone()));
                         events
                     }
-                    AssistantBlockKind::Text { .. } => {
-                        let mut events = self.open_message_if_needed();
+                    AssistantBlockKind::Text { phase } => {
+                        let mut events = self.open_message_if_needed(*phase);
                         events.push(self.text_delta(delta.clone(), logprobs));
                         events
                     }
@@ -384,7 +385,9 @@ impl OutputItemStreamer {
         ]
     }
 
-    fn open_message_if_needed(&mut self) -> Vec<ResponseStreamEvent> {
+    /// Open a message item of `phase`, which its text block names before its
+    /// first delta, so `output_item.added` already carries it.
+    fn open_message_if_needed(&mut self, phase: Option<Phase>) -> Vec<ResponseStreamEvent> {
         if self.current.is_some() {
             return vec![];
         }
@@ -394,12 +397,14 @@ impl OutputItemStreamer {
             role: AssistantRole,
             status: ResponseItemStatus::InProgress,
             content: vec![],
+            phase,
         };
         let output_index = self.output_index();
         self.current = Some(OpenItem::Message {
             item_id: item_id.clone(),
             text: String::new(),
             logprobs: Vec::new(),
+            phase,
         });
         vec![
             ResponseStreamEvent::OutputItemAdded { output_index, item },
@@ -484,6 +489,7 @@ impl OutputItemStreamer {
             item_id,
             text,
             logprobs,
+            ..
         }) = self.current.as_mut()
         else {
             unreachable!("text delta requires an open message item");
@@ -564,6 +570,7 @@ impl OutputItemStreamer {
                 item_id,
                 text,
                 logprobs,
+                phase,
             } => {
                 // The done events carry the rows once, on `output_text.done`,
                 // as OpenAI does; the item keeps them.
@@ -588,6 +595,7 @@ impl OutputItemStreamer {
                         annotations: vec![],
                         logprobs,
                     }],
+                    phase,
                 };
                 (
                     vec![
