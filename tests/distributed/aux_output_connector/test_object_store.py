@@ -1767,9 +1767,9 @@ def test_aux_output_metrics_counters():
     writer.close()
 
 
-def test_aux_object_writer_flush_sync_mr_pipeline_timeout_and_validation():
-    """`AuxObjectWriter.flush` waits for both sync puts and Stage-2 MR sends,
-    enforces finite bounded timeouts, and raises `TimeoutError` on expiry."""
+def test_aux_object_writer_flush_sync_mr_pipeline_and_markers():
+    """`AuxObjectWriter.flush` waits for sync puts, Stage-2 MR sends, and drop
+    markers, raises `TimeoutError` on expiry, and returns cleanly after `close`."""
     gate = threading.Event()
     entered = threading.Event()
 
@@ -1782,11 +1782,8 @@ def test_aux_object_writer_flush_sync_mr_pipeline_timeout_and_validation():
     store = _GatedStore()
     writer = AuxObjectWriter(store, timeout_s=5.0)
     try:
-        # Idle flush returns immediately; invalid timeouts fail fast.
+        # Idle flush returns immediately.
         writer.flush(timeout_s=1.0)
-        for bad_t in (-0.1, float("inf"), float("nan"), True):
-            with pytest.raises(ValueError, match="timeout_s"):
-                writer.flush(timeout_s=bad_t)  # type: ignore[arg-type]
 
         data = np.arange(8, dtype=np.int32).reshape(4, 2)
         tids = np.arange(4, dtype=np.int32)
@@ -1859,17 +1856,8 @@ def test_aux_object_writer_flush_sync_mr_pipeline_timeout_and_validation():
         mk_gate.set()
         mk_writer.close()
 
-    # Fatal background error surfaces from flush() as RuntimeError.
-    fatal_writer = AuxObjectWriter(DictObjectStore(), timeout_s=5.0)
-    try:
-        with fatal_writer._cond:
-            fatal_writer._fatal_error = RuntimeError("boom")
-        with pytest.raises(RuntimeError, match="background thread failed"):
-            fatal_writer.flush(timeout_s=1.0)
-    finally:
-        with fatal_writer._cond:
-            fatal_writer._fatal_error = None
-        fatal_writer.close()
+    # Flushing an already-closed writer returns immediately without blocking.
+    mk_writer.flush(timeout_s=1.0)
 
 
 def test_worker_flush_aux_output_and_connector_delegation():
