@@ -498,6 +498,10 @@ pub struct ResponseInputMessage {
     /// in the Python frontend).
     #[serde(default)]
     pub status: Option<ResponseItemStatus>,
+    /// Whether an assistant message is commentary or the answer, as output
+    /// messages report it.
+    #[serde(default)]
+    pub phase: Option<Phase>,
 }
 
 /// Message content: either a plain string or a list of typed parts.

@@ -19,7 +19,8 @@ use tracing::warn;
 use uuid::Uuid;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
-    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
+    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, Phase,
+    ResolvedToolContext,
 };
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
@@ -490,7 +491,8 @@ fn convert_input(
                     });
                 }
                 ResponseInputRole::Assistant => {
-                    assistant.push_text(&mut messages, assistant_text_blocks(message.content)?);
+                    let blocks = assistant_text_blocks(message.content, message.phase)?;
+                    assistant.push_text(&mut messages, blocks, message.phase);
                 }
             },
             ResponseInputItem::FunctionCall(call) => {
@@ -732,14 +734,24 @@ impl ToolSearchCallIds {
 /// frontend: a text item starts a new assistant turn when the pending turn
 /// already has visible text, a reasoning item starts a new turn when the
 /// pending turn already has reasoning, and function calls always merge.
+///
+/// Text that carries a `phase` adds two rules, so that what follows it is not
+/// rendered before it: a reasoning item after such text starts a new turn, and
+/// a `final_answer` item ends its turn. Every turn holds the text of at most
+/// one item, and so of one phase.
 #[derive(Default)]
 struct AssistantTurn {
     blocks: Vec<AssistantContentBlock>,
 }
 
 impl AssistantTurn {
-    /// Push the text blocks of one assistant message item.
-    fn push_text(&mut self, messages: &mut Vec<ChatMessage>, blocks: Vec<AssistantContentBlock>) {
+    /// Push the text blocks of one assistant message item of `phase`.
+    fn push_text(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        blocks: Vec<AssistantContentBlock>,
+        phase: Option<Phase>,
+    ) {
         if self
             .blocks
             .iter()
@@ -748,14 +760,19 @@ impl AssistantTurn {
             self.flush(messages);
         }
         self.blocks.extend(blocks);
+        if phase == Some(Phase::FinalAnswer) {
+            self.flush(messages);
+        }
     }
 
     fn push_reasoning(&mut self, messages: &mut Vec<ChatMessage>, text: String) {
-        if self
-            .blocks
-            .iter()
-            .any(|block| matches!(block, AssistantContentBlock::Reasoning { .. }))
-        {
+        if self.blocks.iter().any(|block| {
+            matches!(
+                block,
+                AssistantContentBlock::Reasoning { .. }
+                    | AssistantContentBlock::Text { phase: Some(_), .. }
+            )
+        }) {
             self.flush(messages);
         }
         self.push_block(AssistantContentBlock::Reasoning { text });
@@ -797,11 +814,12 @@ fn reasoning_content_string(reasoning: &ResponseInputReasoning) -> String {
     String::new()
 }
 
-/// Lower the content of an assistant message item into one text block per
-/// part, as chat completions does, so the renderer joins them. Python's
-/// converter keeps only the first part.
+/// Lower the content of an assistant message item of `phase` into one text
+/// block per part, as chat completions does, so the renderer joins them.
+/// Python's converter keeps only the first part.
 fn assistant_text_blocks(
     content: ResponseMessageContent,
+    phase: Option<Phase>,
 ) -> Result<Vec<AssistantContentBlock>, ApiError> {
     let texts = match content {
         ResponseMessageContent::Text(text) => vec![text],
@@ -826,12 +844,12 @@ fn assistant_text_blocks(
     if texts.is_empty() {
         return Ok(vec![AssistantContentBlock::Text {
             text: String::new(),
-            phase: None,
+            phase,
         }]);
     }
     Ok(texts
         .into_iter()
-        .map(|text| AssistantContentBlock::Text { text, phase: None })
+        .map(|text| AssistantContentBlock::Text { text, phase })
         .collect())
 }
 
@@ -1272,6 +1290,64 @@ mod tests {
                     ]),
                     "call_1",
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_assistant_message_holds_text_of_one_phase() {
+        let messages = convert_messages(json!([
+            {"role": "user", "content": "What is the weather?"},
+            // Commentary items stay apart, and a call joins the last one.
+            {"role": "assistant", "phase": "commentary", "content": "Checking."},
+            {"role": "assistant", "phase": "commentary", "content": "Calling."},
+            {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "25C"},
+            // Reasoning stays in front of the answer, and a call after the
+            // answer does not join it.
+            {"role": "assistant", "phase": "commentary", "content": "Got it."},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Warm."}]},
+            {"role": "assistant", "phase": "final_answer", "content": "Sunny."},
+            {"type": "function_call", "call_id": "call_2", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "26C"},
+            {"role": "assistant", "phase": "commentary", "content": "Checked again."},
+            {"role": "assistant", "phase": "final_answer", "content": "Still sunny."},
+            {"role": "assistant", "phase": "commentary", "content": "Anything else?"},
+            // Reasoning after text without a phase joins it, as in Python.
+            {"role": "assistant", "content": "Unlabeled."},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Done."}]}
+        ]))
+        .expect("convert Responses input");
+        let text = |text: &str, phase| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        };
+        let commentary = |content| text(content, Some(Phase::Commentary));
+        let answer = |content| text(content, Some(Phase::FinalAnswer));
+        let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+            text: text.to_string(),
+        };
+        let call = |id: &str| {
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: id.to_string(),
+                name: "f".to_string(),
+                arguments: "{}".to_string(),
+            })
+        };
+        assert_eq!(
+            messages[1..],
+            [
+                ChatMessage::assistant_blocks(vec![commentary("Checking.")]),
+                ChatMessage::assistant_blocks(vec![commentary("Calling."), call("call_1")]),
+                ChatMessage::tool_response("25C", "call_1"),
+                ChatMessage::assistant_blocks(vec![commentary("Got it.")]),
+                ChatMessage::assistant_blocks(vec![reasoning("Warm."), answer("Sunny.")]),
+                ChatMessage::assistant_blocks(vec![call("call_2")]),
+                ChatMessage::tool_response("26C", "call_2"),
+                ChatMessage::assistant_blocks(vec![commentary("Checked again.")]),
+                ChatMessage::assistant_blocks(vec![answer("Still sunny.")]),
+                ChatMessage::assistant_blocks(vec![commentary("Anything else?")]),
+                ChatMessage::assistant_blocks(vec![text("Unlabeled.", None), reasoning("Done.")]),
             ]
         );
     }
