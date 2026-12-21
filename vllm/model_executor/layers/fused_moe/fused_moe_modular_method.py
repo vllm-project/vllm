@@ -16,6 +16,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEKernel,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import triton_weight
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
     SharedExperts,
 )
@@ -79,6 +80,12 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
         return self.moe_quant_config
 
     def process_weights_after_loading(self, layer: "RoutedExperts") -> None:
+        # FusedMoEWithLoRA exposes this method as its ``quant_method``, so
+        # post-load passes reach it through the wrapper too. The wrapped
+        # RoutedExperts is visited on its own; process the weights only there.
+        if getattr(layer, "routed_experts", None) is not None:
+            return
+
         old_kernel = self.old_quant_method.moe_kernel
         self.old_quant_method.process_weights_after_loading(layer)
         new_kernel = self.old_quant_method.moe_kernel
@@ -109,8 +116,8 @@ class FusedMoEModularMethod(FusedMoEMethodBase, CustomOp):
         assert self.moe_kernel is not None
         return self.moe_kernel.apply(
             hidden_states=x,
-            w1=layer.w13_weight,
-            w2=layer.w2_weight,
+            w1=triton_weight(layer, "w13_weight"),
+            w2=triton_weight(layer, "w2_weight"),
             topk_weights=topk_weights,
             topk_ids=topk_ids,
             activation=layer.activation,

@@ -5,7 +5,7 @@
       "default": "13.2.1"
     },
     "PYTHON_VERSION": {
-      "default": "3.12"
+      "default": "3.14"
     },
     "UBUNTU_VERSION": {
       "default": "24.04"
@@ -14,7 +14,10 @@
       "default": "false"
     },
     "NCCL_VERSION": {
-      "default": "2.31.2"
+      "default": "2.32.3"
+    },
+    "CUBLAS_VERSION": {
+      "default": "13.8.2.12"
     },
     "EFA_INSTALLER_VERSION": {
       "default": "1.51.0"
