@@ -450,6 +450,29 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
 
 
+@pytest.mark.parametrize("eviction_policy", ["lru", "arc"])
+def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=eviction_policy)
+    prefix, suffix, other = to_keys([1, 2, 9])
+    writer = make_req_context("writer")
+    unrelated = make_req_context("other")
+    ctx = make_req_context("drain")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([prefix], writer, trigger=trigger)
+    manager.prepare_store([other], unrelated, trigger=trigger)
+
+    offer = manager.prepare_store([prefix, suffix], ctx, trigger=trigger)
+    assert offer is not None and offer.keys_to_retry == [suffix]
+    manager.complete_store([prefix], writer, trigger=trigger)
+    manager.complete_store([other], unrelated, trigger=trigger)
+
+    drain = manager.prepare_store(offer.keys_to_retry, ctx, trigger=trigger, drain=True)
+    assert drain is not None and drain.evicted_keys == [other]
+    manager.complete_store(drain.keys_to_store, ctx, trigger=trigger)
+    assert manager.lookup(prefix, ctx) is LookupResult.HIT
+    assert manager.lookup(suffix, ctx) is LookupResult.HIT
+
+
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
     """The CPU manager reserves nothing: it refuses a set with a missing key
     and reports every committed key as a host hit."""
@@ -1945,6 +1968,61 @@ def test_store_threshold_counts_again_for_a_reused_request_id():
     )
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+def test_reset_cache_preserves_store_threshold_counts_and_deduplicates_live_request():
+    """Admission history survives reset_cache, while a live request spanning the
+    reset still counts each key at most once."""
+    manager = make_cpu_manager(num_chunks=4, store_threshold=2)
+    key = to_key(1)
+    live_req = make_req_context("req-1")
+
+    first = manager.prepare_store([key], live_req, trigger=StoreTrigger.ON_COMPUTE)
+    assert first is not None
+    assert first.keys_to_store == []
+    assert manager.counts == {key: 1}
+
+    manager.reset_cache()
+    assert manager.counts == {key: 1}
+
+    # Re-offering from the same in-flight request must not double-count.
+    same_req_after_reset = manager.prepare_store(
+        [key], live_req, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert same_req_after_reset is not None
+    assert same_req_after_reset.keys_to_store == []
+    assert manager.counts == {key: 1}
+    stats = manager.get_stats()
+    assert stats is not None
+    assert stats.reduce()[CPUOffloadingMetrics.STORES_SKIPPED] == 1
+
+    # A distinct request after reset still benefits from the preserved history.
+    other_req_after_reset = manager.prepare_store(
+        [key], make_req_context("req-2"), trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert other_req_after_reset is not None
+    assert other_req_after_reset.keys_to_store == [key]
+    assert manager.counts == {key: 2}
+
+
+@pytest.mark.parametrize("cache_policy", ["lru", "arc"])
+def test_request_with_only_counted_keys_can_finish_after_reset(cache_policy: str):
+    manager = make_cpu_manager(
+        num_chunks=2, cache_policy=cache_policy, store_threshold=2
+    )
+    ctx = make_req_context("req")
+    key = to_key(1)
+
+    output = manager.prepare_store([key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    assert output is not None
+    assert output.keys_to_store == []
+    assert manager.counts == {key: 1}
+
+    manager.reset_cache()
+    manager.on_request_finished(ctx)
+
+    assert manager.counts == {key: 1}
+    assert ctx.req_id not in manager._request_accesses
 
 
 @pytest.mark.parametrize("restarted", [False, True])

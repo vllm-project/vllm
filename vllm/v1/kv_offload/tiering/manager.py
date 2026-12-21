@@ -1594,6 +1594,14 @@ class TieringOffloadingManager(OffloadingManager):
         # Cascading of these newly-stored chunks to participating tiers
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
+        if drain:
+            skip_tiers = state.skip_cascade_tiers
+            drain = not any(
+                (skip_tiers is None or tier_idx not in skip_tiers)
+                and tier.access_mode.can_read
+                and tier.access_mode.can_write
+                for tier_idx, tier in enumerate(self.secondary_tiers)
+            )
         primary_result = self.primary_tier.prepare_store(
             keys, req_context, trigger=trigger, drain=drain
         )
