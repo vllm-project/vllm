@@ -1939,10 +1939,13 @@ def test_mxfp4_csf_requires_unpadded_scale_geometry(
         activation=activation,
         in_dtype=dtype,
     )
-    has_csf = _has_b12x_csf()
-    assert mxfp4_oracle.mxfp4_backend_supports_csf_scales(
-        Mxfp4MoeBackend.B12X_MXFP4_MXFP8, config
-    ) == (has_csf and expected)
+    # Only the shape decides; the backend is selected only where b12x runs.
+    assert (
+        mxfp4_oracle.mxfp4_backend_supports_csf_scales(
+            Mxfp4MoeBackend.B12X_MXFP4_MXFP8, config
+        )
+        == expected
+    )
     assert not mxfp4_oracle.mxfp4_backend_supports_csf_scales(
         Mxfp4MoeBackend.B12X_MXFP4_BF16, config
     )
