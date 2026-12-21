@@ -43,6 +43,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptMixedPrecisionConfig,
     ModelOptMxFp8Config,
     ModelOptNvFp4Config,
+    input_quant_key,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
@@ -274,11 +275,7 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     that layout in layer.processed_weight_dims, which Humming reads.
     """
     from vllm.config.quantization import QuantSpec
-    from vllm.model_executor.layers.quantization.modelopt import (
-        SCHEME_FOR,
-        CkptCtx,
-        FormatScheme,
-    )
+    from vllm.model_executor.layers.quantization.modelopt import CkptCtx
 
     layer = torch.nn.Module()
     layer.register_parameter(
@@ -292,12 +289,9 @@ def test_modelopt_fp8_updates_weight_dims_after_transpose():
     )
     layer.logical_widths = [3]
 
-    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
-    method.spec = QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym)
-    method.ctx = CkptCtx()
-    method.fmt = FormatScheme()
-    method.wkey = SCHEME_FOR[kFp8StaticTensorSym]
-    method.akey = SCHEME_FOR[kFp8StaticTensorSym]
+    method = ModelOptLinearMethod(
+        QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym), CkptCtx()
+    )
     method.kernel = Mock()
     method.process_weights_after_loading(layer)
 
@@ -620,10 +614,11 @@ def test_modelopt_mixed_precision_resolves_declared_packed_projection():
 
 
 def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
+    prefix = "model.layers.0.linear_attn.in_proj_"
     config = _mixed_precision_config(
         {
-            "model.layers.0.linear_attn.in_proj_qkv": {"quant_algo": "FP8"},
-            "model.layers.0.linear_attn.in_proj_z": {"quant_algo": "FP8"},
+            prefix + "qkv": {"quant_algo": "FP8"},
+            prefix + "z": {"quant_algo": "FP8", "input_quant_algo": "BF16"},
             "model.layers.0.linear_attn.out_proj": {"quant_algo": "FP8"},
         }
     )
@@ -632,10 +627,12 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
         "in_proj_ba": ["in_proj_b", "in_proj_a"],
     }
 
-    assert (
-        config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_qkvz") == "FP8"
+    assert config._resolve_quant_algo(prefix + "qkvz") == "FP8"
+    assert config._resolve_quant_algo(prefix + "ba") is None
+    assert config.get_linear_format(prefix + "z") == config.get_linear_format(
+        prefix + "qkv"
     )
-    assert config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_ba") is None
+    assert config._resolve_layer_field(prefix + "qkvz", "input_quant_algo") is None
 
 
 @pytest.mark.parametrize("text_root", ["model.language_model", "language_model.model"])
@@ -1918,12 +1915,11 @@ def test_modelopt_fp8_pb_wo_hides_output_padding(monkeypatch):
     monkeypatch.setattr(mo, "init_fp8_linear_kernel", init_fp8_linear_kernel)
     monkeypatch.setattr(mo, "expose_input_quant_key", lambda layer, k: None)
 
-    method = ModelOptLinearMethod.__new__(ModelOptLinearMethod)
-    method.spec = QuantSpec(weight=kFp8Static128BlockSym, activation=kFp8Dynamic128Sym)
-    method.ctx = mo.CkptCtx()
-    method.fmt = mo._PB_WO_PARTIAL_BLOCK
-    method.wkey = mo.SCHEME_FOR[kFp8Static128BlockSym]
-    method.akey = mo.SCHEME_FOR[kFp8Dynamic128Sym]
+    method = ModelOptLinearMethod(
+        QuantSpec(weight=kFp8Static128BlockSym, activation=kFp8Dynamic128Sym),
+        mo.CkptCtx(),
+        mo._PB_WO_PARTIAL_BLOCK,
+    )
     method.input_dtype = method.out_dtype = torch.bfloat16
 
     layer = torch.nn.Module()
@@ -2442,3 +2438,75 @@ def test_modelopt_w8a16_fp8_keeps_fused_shard_scales(
     else:
         assert requantized == [[2, 4]]
         assert layer.weight_scale.item() == 2.0
+
+
+def test_modelopt_bf16_activation_alias():
+    assert input_quant_key("BF16") is input_quant_key("A16") is None
+
+
+@pytest.mark.parametrize(
+    "backend,hint",
+    [
+        ("auto", "NVFP4"),
+        ("marlin", "NVFP4"),
+        (None, "NVFP4"),
+        (None, "fp8_per_tensor_dynamic"),
+        (None, "A16"),
+    ],
+)
+@torch.inference_mode()
+def test_modelopt_disaggregated_quantization(backend, hint, dist_init, workspace_init):
+    """Allow precision changes only on the normally selected backend."""
+    from tests.kernels.quantization.nvfp4_utils import dequantize_nvfp4_to_dtype
+    from vllm._custom_ops import scaled_fp4_quant
+    from vllm.forward_context import BatchDescriptor, set_forward_context
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+
+    sm12x = current_platform.is_device_capability_family(120)
+    if not current_platform.is_cuda() or not (
+        sm12x or current_platform.is_device_capability_family(100)
+    ):
+        pytest.skip("Requires a Blackwell NVFP4 kernel")
+
+    default = "NVFP4" if hint == "A16" else "W4A16_NVFP4"
+    recipe = {"quant_algo": default, "group_size": 16, "input_quant_algo": hint}
+    quant = (
+        ModelOptNvFp4Config.from_config({"quant_method": "modelopt", **recipe})
+        if hint == "A16"
+        else _mixed_precision_config({"proj": recipe})
+    )
+    quant.allow_disaggregated_quantization = True
+    config = VllmConfig()
+    config.kernel_config.linear_backend = backend or (
+        "b12x" if sm12x else "flashinfer_cutedsl"
+    )
+    marlin = backend == "marlin" or (backend == "auto" and sm12x)
+    with set_current_vllm_config(config), torch.device("cuda"):
+        layer = ReplicatedLinear(
+            512,
+            256,
+            bias=False,
+            params_dtype=torch.bfloat16,
+            quant_config=quant,
+            prefix="proj",
+        )
+        assert isinstance(layer.quant_method.kernel, MarlinNvFp4LinearKernel) == marlin
+        layer.weight.random_(0, 256)
+        layer.weight_scale.copy_(torch.rand(256, 32) + 0.5)
+        layer.weight_scale_2.fill_(0.125)
+        layer.input_scale.fill_(1 / 448)
+        weight = layer.quant_method.dequantize_weight(layer).float()
+        layer.quant_method.process_weights_after_loading(layer)
+        x = torch.randn(32, 512, dtype=torch.bfloat16)
+        for prefill_only in (False, True):
+            desc = BatchDescriptor(num_tokens=32, prefill_only=prefill_only)
+            with set_forward_context(None, config, batch_descriptor=desc):
+                result, _ = layer(x)
+            ref = x.float()
+            if not marlin and (hint if prefill_only else default) == "NVFP4":
+                packed, scales = scaled_fp4_quant(x, torch.tensor(448.0))
+                ref = dequantize_nvfp4_to_dtype(
+                    packed, scales, 448, torch.float32, "cuda"
+                )
+            expected = ref @ weight.T
+            assert (result.float() - expected).norm() < 0.01 * expected.norm()

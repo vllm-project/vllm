@@ -390,6 +390,21 @@ def test_jit_monitor_mode_arg(mode):
     assert engine_args.create_observability_config().jit_monitor_mode == mode
 
 
+def test_disaggregated_quantization_requires_opt_in(tmp_path, caplog_vllm):
+    from transformers import LlamaConfig
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = ["--model", str(tmp_path)]
+    config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
+    assert not config.allow_disaggregated_quantization
+
+    args.append("--allow-disaggregated-quantization")
+    engine = EngineArgs.from_cli_args(parser.parse_args(args))
+    assert engine.create_model_config().allow_disaggregated_quantization
+    assert "can reduce accuracy" in caplog_vllm.text
+
+
 def test_sleep_mode_backend_arg():
     """A plugin-registered sleep-mode backend can be selected from the CLI."""
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
