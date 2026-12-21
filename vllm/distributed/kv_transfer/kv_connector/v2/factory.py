@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Registry of V2 connectors, selected with
-`kv_transfer_config.kv_connector_api_version = 2` and the connector's name in
-`kv_connector`.
+"""Registry of V2 connectors.
 
-Independent of V1 `KVConnectorFactory`: configuration capabilities, stats,
-Prometheus metrics, scheduler stores, and worker halves all resolve here when
-`uses_api_v2` is True.
+Selected when `kv_transfer_config.kv_connector_api_version = 2`; resolves
+capabilities, config validation, stats, Prometheus metrics, scheduler stores,
+and worker classes by `kv_connector` name.
 """
 
 import importlib

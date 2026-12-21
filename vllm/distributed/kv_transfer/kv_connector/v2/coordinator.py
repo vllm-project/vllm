@@ -3,8 +3,7 @@
 """Core-side V2 KV connector coordinator, held by `Scheduler`.
 
 Owns an ordered mapping of `KVStoreConnector` instances and the `KVTransferJobs`
-bookkeeping, completely independent of the V1 `KVConnectorBase_V1` hierarchy,
-`KVConnectorMetadata`, and `KVConnectorOutput`.
+bookkeeping.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -328,7 +327,7 @@ class KVConnectorV2:
 
     def reset_cache(self) -> bool:
         """Synchronously reset every store when idle. Refuses if any transfer
-        job or held request is still active."""
+        job or pending load plan is still active."""
         if not self.can_reset_cache():
             return False
         self._load_store.clear()

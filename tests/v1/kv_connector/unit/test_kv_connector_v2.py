@@ -70,7 +70,7 @@ def _wait_for(condition: Callable[[], bool]) -> None:
 
 
 class _Store(KVStoreConnector):
-    """Minimal test store recording finished-job batches and plan/hold events."""
+    """Minimal test store recording finished-job batches and load-plan events."""
 
     def __init__(self, name: str = "test") -> None:
         self.name = name
@@ -1010,9 +1010,10 @@ def test_v2_offloading_store_chunked_load_and_max_load_tokens(tmp_path):
         store.shutdown()
 
 
-def test_v2_offloading_prompt_only_and_restart(tmp_path):
+def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
     """V2 OffloadingStoreConnector honors `offload_prompt_only` without
-    resolving block tables on decode and resets save cursors on restart."""
+    resolving block tables on decode and resets save cursors after a failed
+    CPU load."""
     sched, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 20})
     store = OffloadingStoreConnector(
         "OffloadingConnector", sched.vllm_config, sched.kv_cache_config

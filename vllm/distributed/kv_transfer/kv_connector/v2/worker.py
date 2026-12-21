@@ -6,9 +6,9 @@ Two core threads per worker, neither of them the model thread:
 
 - the step waiter waits, in order, for the CUDA event the model thread
   records after each step's GPU work, and publishes the last completed step;
-- the connector thread receives jobs, cancels and connector messages, holds
-  each job until the worker's completed step reaches its `after_step`, routes
-  each command to the owning connector, and sends results.
+- the connector thread receives jobs and cancels, holds each job until the
+  worker's completed step reaches its `after_step`, routes each command to the
+  owning connector, and sends results.
 
 The connector thread holds no model-runner state: its inputs are channel
 messages and the completed step number. Errors in helper waiter threads are

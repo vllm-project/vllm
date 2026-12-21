@@ -2,15 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native V2 OffloadingConnector (CPU tier, full-attention, `on_compute`).
 
-Built directly on the shared `vllm/v1/kv_offload/` infrastructure
-(`CPUOffloadingSpec`, `CPUOffloadingManager`, `OffloadingWorker`,
-`CanonicalKVCaches`) without inheriting from `KVConnectorBase_V1` or wrapping
-the V1 `OffloadingConnector` facade.
-
-The internal layout models groups via `GroupBlocks(group_id, ...)` so hybrid
-KV caches (HMA / SWA / Mamba) can be added later without changing V2 core,
-while startup validation currently restricts this connector to single-group
-full-attention CPU offloading.
+Built directly on `vllm/v1/kv_offload/` (`CPUOffloadingSpec`,
+`CPUOffloadingManager`, `OffloadingWorker`, `CanonicalKVCaches`). Models groups
+via `GroupBlocks(group_id, ...)` while startup validation currently restricts
+this connector to single-group full-attention CPU offloading.
 """
 
 from collections import Counter
