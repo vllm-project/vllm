@@ -6,6 +6,7 @@ import torch
 
 from tests.models.utils import GenerateModelInfo
 from tests.utils import large_gpu_mark
+from vllm.model_executor.models import ernie45_vl_moe
 from vllm.model_executor.models.ernie45_vl_moe import split_tokens_by_modality
 
 from .ppl_utils import vqa_ppl_test
@@ -70,8 +71,11 @@ def test_ppl_cg(
     )
 
 
-def test_delimiters_at_split_request_edges_route_to_vision():
+def test_delimiters_at_split_request_edges_route_to_vision(monkeypatch):
     """The scheduler can split a request right next to its patches."""
+    # Pinning opens the device in the pytest process, and engines forked
+    # afterwards by the next tests in this directory then fail to start.
+    monkeypatch.setattr(ernie45_vl_moe, "is_pin_memory_available", lambda: False)
     requests = [
         # The encoder budget deferred this request's patches.
         [TEXT, TEXT, IMAGE_START],
