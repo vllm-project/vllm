@@ -132,15 +132,32 @@ class NixlCopyStream(CopyStream):
 class NixlCopyEngine(CopyEngine):
     """NIXL implementation of `CopyEngine` over one local agent and N regions."""
 
-    def __init__(self, config: NixlEngineConfig, *, device_to_cpu: bool):
+    def __init__(
+        self,
+        config: NixlEngineConfig,
+        *,
+        device_to_cpu: bool,
+        index: RegionIndex | None = None,
+    ):
         self.config = config
         self.device_to_cpu = device_to_cpu
-        self._index = RegionIndex(
-            config.regions,
-            config.agent,
-            config.max_request_bytes,
-            config.max_descriptors,
+        # Engines over the same agent and geometry share one index, so their
+        # regions are prepped once; the creator closes it.
+        self._owns_index = index is None
+        self._index = (
+            index
+            if index is not None
+            else RegionIndex(
+                config.regions,
+                config.agent,
+                config.max_request_bytes,
+                config.max_descriptors,
+            )
         )
+        if index is not None:
+            index.check_engine(
+                config.regions, config.max_request_bytes, config.max_descriptors
+            )
         self._poster = Poster(config.agent, device_to_cpu, config.timeout_s)
         self._closed = False
 
@@ -167,7 +184,8 @@ class NixlCopyEngine(CopyEngine):
         self._poster.close()
         if not self._poster.release_resolved():
             raise CopyShutdownError("NIXL engine has unresolved transfers")
-        self._index.close()
+        if self._owns_index:
+            self._index.close()
 
     def poll(self, job: Job) -> bool:
         """Return the job's completion; raise its failure once terminal."""
