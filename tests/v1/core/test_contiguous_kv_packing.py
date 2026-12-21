@@ -162,15 +162,23 @@ def _mamba_states(cache, spec):
     return mixer.kv_cache
 
 
+@pytest.mark.parametrize(
+    ("ring", "padded"),
+    [
+        (17, True),
+        # The trackers leave the states 8 bytes past a multiple of 16.
+        (16, False),
+    ],
+)
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLHNC])
-def test_replayssm_low_head_packed_alignment(layout):
+def test_replayssm_low_head_packed_alignment(layout, ring, padded):
     # The page `MambaBase.get_kv_cache_config` builds with FlashInfer ReplaySSM
-    # for two-head STP: conv, ssm, x, B, a 136-byte dt ring and the trackers.
-    # dt goes after x and B, so the states FlashInfer reads with 16-byte
-    # copies (ssm, x, B) stay aligned without padding between states.
+    # for two-head STP: conv, ssm, x, B, a dt ring of 8 bytes per row and the
+    # trackers. dt goes after x and B, so the states FlashInfer reads with
+    # 16-byte copies (ssm, x, B) stay aligned without padding between states.
     spec = MambaSpec(
         block_size=16,
-        shapes=((3, 384), (2, 64, 128), (2, 17, 64), (1, 17, 128), (2, 17), (2,)),
+        shapes=((3, 384), (2, 64, 128), (2, ring, 64), (1, ring, 128), (2, ring), (2,)),
         dtypes=(
             torch.bfloat16,
             torch.float16,
@@ -179,12 +187,17 @@ def test_replayssm_low_head_packed_alignment(layout):
             torch.float32,
             torch.int32,
         ),
-        block_stride_alignment=16,
     )
-    # Hybrid models pad the Mamba page to a multiple of the attention page.
-    padded_page_size = round_up(spec.state_content_size_bytes, 16) + 16
-    spec = replace(spec, page_size_padded=padded_page_size)
-    assert spec.page_size_bytes == padded_page_size
+    # Hybrid models pad the Mamba page to a multiple of the attention page, unless
+    # every layout is block-outermost.
+    vllm_config = _mock_vllm_config(layout.name)
+    page_size = round_up(spec.state_content_size_bytes, 16) + 16 * padded
+    vllm_config.cache_config.mamba_block_size = spec.block_size
+    vllm_config.cache_config.mamba_page_size_padded = page_size if padded else None
+    mixer = _MambaLayer(spec)
+    mixer.use_flashinfer_replayssm = True
+    spec = mixer.get_kv_cache_spec(vllm_config)
+    assert spec.page_size_bytes == page_size
     # Block-outer packing must also align an overlay with a larger, odd page.
     other_bytes = (
         2 * spec.page_size_bytes + 4
@@ -196,7 +209,6 @@ def test_replayssm_low_head_packed_alignment(layout):
         new_kv_cache_group(["a0", "a1"], spec),
         new_kv_cache_group(["other"], other),
     ]
-    vllm_config = _mock_vllm_config(layout.name)
     config = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=4)
     assert config.num_blocks == 4
     pages = allocate_kv_cache(config, torch.device("cpu"), layout)
