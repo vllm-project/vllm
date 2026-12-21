@@ -7,7 +7,7 @@ import torch
 
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.config import get_current_vllm_config
-from vllm.forward_context import select_activation_mode
+from vllm.forward_context import is_prefill_only
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -33,8 +33,7 @@ def _b12x_disagg_mm(
     input_scale: torch.Tensor,
     scale_kind: str,
     handle: int,
-    prefill: str,
-    default: str,
+    prefill_a4: bool,
 ) -> torch.Tensor:
     # Keep the precision decision inside the op across torch.compile traces.
     from b12x.gemm.blockscaled._ops import _functional
@@ -48,20 +47,16 @@ def _b12x_disagg_mm(
         scale_kind,
         None,
         handle,
-        select_activation_mode(prefill, default),
+        "quantized" if is_prefill_only() == prefill_a4 else "a16",
     )
 
 
 @_b12x_disagg_mm.register_fake
-def _b12x_disagg_mm_fake(
-    x, values, scales, global_scale, input_scale, scale_kind, handle, prefill, default
-):
+def _b12x_disagg_mm_fake(x, values, *args):
     return x.new_empty((x.shape[0], values.shape[0]))
 
 
-def b12x_disagg_mm(
-    x, packed, plan, input_scale, bias=None, *, modes=("quantized", "a16")
-):
+def b12x_disagg_mm(x, packed, plan, input_scale, prefill: QuantKey | None, bias=None):
     from b12x.gemm.blockscaled._a16 import _weight_parts
 
     values, scales, global_scale, _ = _weight_parts(packed)
@@ -73,9 +68,38 @@ def b12x_disagg_mm(
         input_scale,
         packed.global_scale_kind,
         plan.handle,
-        *modes,
+        prefill is not None,
     )
     return out if bias is None else out + bias
+
+
+def b12x_linear_warmup(packed, plan, input_scale, token_counts, output_dtype):
+    def compile() -> None:
+        api = _import_b12x_blockscaled()
+        assert api is not None
+        for tokens in sorted(set(token_counts) | set(plan.token_counts)):
+            x = torch.zeros(
+                (tokens, packed.in_features),
+                dtype=output_dtype,
+                device=packed.values.device,
+            )
+            if input_scale is None:
+                api.mm(x, packed, plan=plan)
+            else:
+                for mode in ("a16", "quantized"):
+                    api.mm(
+                        x,
+                        packed,
+                        plan=plan,
+                        activation_global_scale=input_scale,
+                        required_mode=mode,
+                    )
+
+    return B12xWarmupUnit(
+        name="B12X linear",
+        key=(type(packed), plan.handle, output_dtype),
+        compile=compile,
+    )
 
 
 def _apply_b12x_nvfp4_linear(
@@ -231,13 +255,14 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         layer.b12x_nvfp4_packed_weight = reuse_packed_weight_storage(
             getattr(layer, "b12x_nvfp4_packed_weight", None), packed
         )
+        switch = self.activation_keys is not None
         query_fields = dict(
             recipe="nvfp4",
             in_features=packed.in_features,
             padded_in_features=packed.padded_in_features,
             out_features=packed.out_features,
-            activation_mode="quantized" if self.disagg_quant else "a16",
-            activation_scale_available=self.disagg_quant,
+            activation_mode="quantized" if switch else "a16",
+            activation_scale_available=switch,
             global_scale_kind=packed.global_scale_kind,
         )
         # A weight reload keeps the prepared plan when the shapes are unchanged.
@@ -249,7 +274,7 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                 blockscaled,
                 get_current_vllm_config(),
                 query_fields,
-                **({"prepare_both_modes": True} if self.disagg_quant else {}),
+                **({"prepare_both_modes": True} if switch else {}),
             )
             layer.b12x_nvfp4_plan = plan
             layer.b12x_nvfp4_plan_query = query
@@ -260,32 +285,12 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         token_counts: tuple[int, ...],
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
-        plan = layer.b12x_nvfp4_plan
-
-        def compile() -> None:
-            for tokens in sorted(set(token_counts) | set(plan.token_counts)):
-                source = torch.zeros(
-                    (tokens, layer.weight.shape[1] * 2),
-                    dtype=output_dtype,
-                    device=layer.weight.device,
-                )
-                self.apply_weights(layer, source)
-                if self.activation_modes is not None:
-                    api = _import_b12x_blockscaled()
-                    assert api is not None
-                    api.mm(
-                        source,
-                        layer.b12x_nvfp4_packed_weight,
-                        plan=plan,
-                        activation_global_scale=layer.input_global_scale_inv,
-                        required_mode=self.activation_modes[0],
-                    )
-
-        return B12xWarmupUnit(
-            name="NVFP4 W4A16",
-            # Every layer owns a plan that must be prepared before capture.
-            key=(type(self), plan.handle, output_dtype),
-            compile=compile,
+        return b12x_linear_warmup(
+            layer.b12x_nvfp4_packed_weight,
+            layer.b12x_nvfp4_plan,
+            layer.input_global_scale_inv if self.activation_keys else None,
+            token_counts,
+            output_dtype,
         )
 
     def apply_weights(
@@ -314,14 +319,14 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             )
         packed = layer.b12x_nvfp4_packed_weight
         plan = layer.b12x_nvfp4_plan
-        if self.activation_modes is not None:
+        if self.activation_keys is not None:
             output = b12x_disagg_mm(
                 x_2d,
                 packed,
                 plan,
                 layer.input_global_scale_inv,
+                self.activation_keys[0],
                 bias,
-                modes=self.activation_modes,
             )
         else:
             output = blockscaled.mm(

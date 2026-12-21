@@ -3413,7 +3413,7 @@ class ModelOptLinearMethod(LinearMethodBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if isinstance(self.kernel, LinearKernel) and self.kernel.activation_modes:
+        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.activation_keys:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3479,12 +3479,6 @@ class ModelOptLinearMethod(LinearMethodBase):
             alternate = self.kernel.with_prefill_activation(
                 prefill, self.spec.activation, params_dtype, self.ctx.group_size
             )
-        if self.report_activation:
-            _log_activation_choice(
-                type(alternate or self.kernel).__name__,
-                self.input_algo,
-                alternate is not None,
-            )
         if alternate is not None:
             self.kernel = alternate
             if prefill is not None:
@@ -3495,6 +3489,10 @@ class ModelOptLinearMethod(LinearMethodBase):
         else:
             expose_input_quant_key(layer, self.kernel)
 
+        if self.report_activation:
+            _log_activation_choice(
+                type(self.kernel).__name__, self.input_algo, alternate is not None
+            )
         for scheme in self.akeys:
             scheme.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
@@ -3527,7 +3525,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
-        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant:
+        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.activation_keys:
             scale = layer.input_scale
             if not (torch.isfinite(scale) & (scale > 0)).all():
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")
