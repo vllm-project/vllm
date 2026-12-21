@@ -45,9 +45,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     MooncakeBootstrapServer,
 )
 from vllm.utils.network_utils import get_open_port, make_zmq_path
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheViews
 
-from .utils import create_vllm_config, kv_cache_views, make_kv_cache_group
+from .utils import allocate_kv_caches, create_vllm_config, make_kv_cache_group
 
 BASE_WORKER = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
 LAYER = "model.layers.0.self_attn"
@@ -172,6 +172,7 @@ def patch_pull_worker_dependencies(
         else patch(f"{BASE_WORKER}.get_tensor_model_parallel_rank", return_value=0)
     )
     with (
+        pytest.MonkeyPatch.context() as env,
         patch(f"{BASE_WORKER}._load_transfer_engine", return_value=FakeCopyEngine),
         patch(f"{BASE_WORKER}.get_ip", return_value="127.0.0.1"),
         patch(f"{BASE_WORKER}.get_current_attn_backends", return_value=[]),
@@ -187,6 +188,8 @@ def patch_pull_worker_dependencies(
         patch(f"{BASE_WORKER}.get_pp_group") as mock_pp,
         patch(f"{BASE_WORKER}.should_launch_bootstrap_server", return_value=False),
     ):
+        env.delenv("MC_USE_TENT", raising=False)
+        env.delenv("MC_USE_TEV1", raising=False)
         mock_pp.return_value.rank_in_group = 0
         yield
 
@@ -249,9 +252,21 @@ def transfer_engine(worker: MooncakePullConnectorWorker) -> FakeCopyEngine:
     return cast(Any, worker.transfer_backend).engine
 
 
-def make_kv_tensor(num_blocks: int, block_bytes: int) -> torch.Tensor:
-    """A KV cache whose block stride is exactly one page."""
-    return torch.zeros((num_blocks, block_bytes), dtype=torch.int8)
+def allocate_layer(
+    vllm_config, kv_cache_config: KVCacheConfig, num_blocks: int
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """`kv_cache_config`'s groups placed as the engine core does and allocated
+    on the CPU, each page one block apart."""
+    vllm_config.cache_config.kv_cache_layout = "LBHNC"
+    return allocate_kv_caches(
+        vllm_config, list(kv_cache_config.kv_cache_groups), num_blocks, device="cpu"
+    )
+
+
+def layer_pages(kv_caches: KVCacheViews, num_blocks: int) -> torch.Tensor:
+    """`LAYER`'s pages as `[num_blocks, page bytes]`."""
+    (span,) = kv_caches.memory.layer_spans[LAYER]
+    return kv_caches.memory.span_view(span, num_blocks)
 
 
 def run_on(loop: asyncio.AbstractEventLoop, coro) -> asyncio.Future:
@@ -454,6 +469,7 @@ class Pair:
 def pair_factory(
     *,
     bootstrap_port: int,
+    producer_lease: float | None = None,
     producer_block_size: int = BLOCK_SIZE,
     decoder_block_size: int = BLOCK_SIZE,
     producer_kv_heads: int = KV_HEADS,
@@ -467,14 +483,16 @@ def pair_factory(
     """Build a registered producer/decoder pair and tear every worker down."""
     producer_page = page_bytes(producer_kv_heads, producer_block_size)
     decoder_page = page_bytes(decoder_kv_heads, decoder_block_size)
-    producer_storage = producer_page
-    if producer_page_size_padded is not None:
-        producer_storage = producer_page_size_padded
 
     producer_config = create_vllm_config(
         kv_connector="MooncakePullConnector",
         kv_role="kv_producer",
         block_size=producer_block_size,
+        kv_connector_extra_config=(
+            {"kv_lease_duration": producer_lease}
+            if producer_lease is not None
+            else None
+        ),
     )
     decoder_config = create_vllm_config(
         kv_connector="MooncakePullConnector",
@@ -482,29 +500,32 @@ def pair_factory(
         block_size=decoder_block_size,
     )
 
-    producer_cache_config = make_kv_cache_config(
-        block_size=producer_block_size,
-        num_kv_heads=producer_kv_heads,
-        page_size_padded=producer_page_size_padded,
+    producer_cache_config, producer_caches = allocate_layer(
+        producer_config,
+        make_kv_cache_config(
+            block_size=producer_block_size,
+            num_kv_heads=producer_kv_heads,
+            page_size_padded=producer_page_size_padded,
+        ),
+        num_producer_blocks,
     )
-    decoder_cache_config = make_kv_cache_config(
-        block_size=decoder_block_size,
-        num_kv_heads=decoder_kv_heads,
+    decoder_cache_config, decoder_caches = allocate_layer(
+        decoder_config,
+        make_kv_cache_config(
+            block_size=decoder_block_size, num_kv_heads=decoder_kv_heads
+        ),
+        num_decoder_blocks,
     )
 
     with patch_pull_worker_dependencies(producer_tp_size, producer_tp_ranks):
         producer = make_worker(producer_config, producer_cache_config)
-        producer_kv = make_kv_tensor(num_producer_blocks, producer_storage)
-        producer.register_kv_caches(
-            kv_cache_views(producer.kv_cache_config, {LAYER: producer_kv})
-        )
+        producer.register_kv_caches(producer_caches)
+        producer_kv = layer_pages(producer_caches, num_producer_blocks)
 
     with patch_pull_worker_dependencies():
         decoder = make_worker(decoder_config, decoder_cache_config)
-        decoder_kv = make_kv_tensor(num_decoder_blocks, decoder_page)
-        decoder.register_kv_caches(
-            kv_cache_views(decoder.kv_cache_config, {LAYER: decoder_kv})
-        )
+        decoder.register_kv_caches(decoder_caches)
+        decoder_kv = layer_pages(decoder_caches, num_decoder_blocks)
 
     try:
         yield Pair(
@@ -529,13 +550,20 @@ def pair_factory(
 
 
 @pytest.fixture
-def pair(monkeypatch, bootstrap_server, request):
+def producer_lease(request):
+    return getattr(request, "param", None)
+
+
+@pytest.fixture
+def pair(monkeypatch, bootstrap_server, request, producer_lease):
     """A registered producer/decoder pair, torn down with the test."""
     monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", str(bootstrap_server.port))
     monkeypatch.setenv(
         "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", str(getattr(request, "param", 5))
     )
-    with pair_factory(bootstrap_port=bootstrap_server.port) as workers:
+    with pair_factory(
+        bootstrap_port=bootstrap_server.port, producer_lease=producer_lease
+    ) as workers:
         yield workers
 
 
@@ -750,11 +778,11 @@ async def test_expired_aborted_and_orphan_transfers_forget_leases(pair):
 
 
 @pytest.mark.parametrize("pair", [10], indirect=True)
+@pytest.mark.parametrize("producer_lease", [1.0], indirect=True)
 @pytest.mark.asyncio
 async def test_a_slow_second_wave_is_kept_alive_by_lease_renewal(pair):
     """A later wave stays alive even when the producer lease is shorter than D's."""
     producer = pair.producer
-    producer._kv_lease_duration = 1.0
     pair.producer_kv[2].fill_(7)
     pair.producer_kv[3].fill_(9)
     gates = [threading.Event(), threading.Event()]
@@ -1125,12 +1153,12 @@ def test_read_leases_rejects_expired_renew_and_report():
     assert leases.report("xfer-live", reader, timeout=1.0, now=10.5)
 
 
+@pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair):
     """Overwritten KV read after lease expiry is invalidated by DoneAck."""
     producer = pair.producer
     decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
     pair.producer_kv[2].fill_(7)
 
     gate = threading.Event()
@@ -1162,12 +1190,12 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
     assert decoder.get_block_ids_with_load_errors() == {10}
 
 
+@pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
     """Without DoneAck from the prefiller, the decoder fails within the bound."""
     producer = pair.producer
     decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
     pair.producer_kv[2].fill_(7)
 
     async def drop_ack(identity, sock, message) -> None:
