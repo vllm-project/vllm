@@ -80,6 +80,7 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from ...sm80_prefill import prefill_ops, use_compact, use_grouped_mqa
 from . import mqa_logits as logits_kernels
 from . import rope_table_f32
 from .indexer_metadata import AmpereIndexerBackend
@@ -158,6 +159,11 @@ def _reserve_profile_memory(
         envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024,
         max_decode_tokens * decode_row_bytes,
     )
+    if cfg is not None and "mqa" in prefill_ops(cfg):
+        # Expanded BF16 queries and keys coexist with this chunk's logits.
+        rows = min(4096, cfg.scheduler_config.max_num_batched_tokens)
+        keys = round_up(min(total_seq_lens, 1 << 20), 8)
+        logits_bytes += (32 * rows + keys) * 128 * torch.bfloat16.itemsize
     _ = torch.empty(logits_bytes, dtype=torch.uint8, device=device)
     reserve_exchange_memory(topk_indices_buffer, device)
 
@@ -205,10 +211,31 @@ def _prefill_topk(
     candidate_write: bool,
     topk_backend: str,
 ) -> None:
-    """Top-k of the prefill tokens, chunk by chunk over gathered keys."""
+    """Top-k of the prefill tokens, from paged candidates or gathered keys."""
     prefill = metadata.prefill
     assert prefill is not None
     num_decode_tokens = metadata.num_decode_tokens
+    if (
+        candidate_blocks is not None
+        and not candidate_write
+        and candidate_block_size == 8
+        and topk_tokens == 512
+        and topk_backend == "auto"
+        and use_compact()
+    ):
+        from .candidate_prefill import try_candidate_prefill
+
+        if try_candidate_prefill(
+            prefill,
+            num_decode_tokens,
+            kv_cache,
+            q_values,
+            q_scales,
+            weights,
+            topk_indices_buffer,
+            candidate_blocks,
+        ):
+            return
     # Sized for this step's largest chunk, at the workspace head.
     max_keys = max(c.max_local_total_seq_lens for c in prefill.chunks)
     k_values_all, k_scales_all = current_workspace_manager().get_simultaneous(
@@ -245,14 +272,23 @@ def _prefill_topk(
             rows = slice(sub, min(sub + step, row_end - row_start))
             tokens = slice(row_start + rows.start, row_start + rows.stop)
             # Row m's scores start at column zero.
-            logits = logits_kernels.mqa_logits(
+            score = logits_kernels.mqa_logits
+            if (
+                use_grouped_mqa()
+                and 8 <= tokens.stop - tokens.start <= 4096
+                and 8192 <= chunk.max_seqlen_k <= 1 << 20
+                and 0 < k_values.shape[0] <= 1 << 20
+                and q_values.shape[1] == 32
+            ):
+                score = torch.ops._C.dsv41_sm80_mqa_logits
+            logits = score(
                 q_values[tokens],
                 q_scales[tokens],
                 k_values,
                 k_scales,
                 weights[tokens].contiguous(),
-                row_ks[rows],
-                row_ke[rows],
+                row_ks[rows].contiguous(),
+                row_ke[rows].contiguous(),
                 chunk.max_seqlen_k,
             )
             row_ends = row_ke[rows] - row_ks[rows]

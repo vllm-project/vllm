@@ -202,6 +202,50 @@ def test_ragged_logits(heads):
     _assert_rows_close(got, want, ends - starts, 1e-4)
 
 
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not any(current_platform.is_device_capability(sm) for sm in (80, 90)),
+    reason="the grouped prefill kernel is built for SM80 and SM90",
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_grouped_mqa_logits(mixed):
+    """Compare live columns for ragged rows, including a partial final group.
+
+    Keys start at arbitrary offsets, even within a group of four. The final
+    key hits both the end of a partial octet and a partial output tile.
+    """
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mqa_logits
+
+    torch.manual_seed(173)
+    width, keys = 8193, 8206
+    lengths = torch.tensor(
+        [0, 1, 7, 8, 9, 15, 16, 17, 127, 128, 129, 511, 512, 513, 8191, 8192, width],
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+    starts = torch.full_like(lengths, 13)
+    if mixed:
+        starts[:-1] = torch.arange(len(starts) - 1, device=DEVICE) % 13
+    ends = starts + lengths
+    q, qs = reference.mxfp4_quantize(torch.randn(len(starts), 32, 128, device=DEVICE))
+    k, ks = reference.mxfp4_quantize(torch.randn(keys, 128, device=DEVICE))
+    weights = torch.randn(len(starts), 32, device=DEVICE)
+    args = (q, qs, k, ks, weights, starts, ends, width)
+    score = torch.ops._C.dsv41_sm80_mqa_logits
+    got = score(*args)
+    want = mqa_logits.mqa_logits(*args)
+    live = torch.arange(width, device=DEVICE)[None, :] < lengths[:, None]
+    torch.testing.assert_close(got[live], want[live], rtol=0, atol=0)
+    # Only valid columns participate in sparse selection.
+    for result in (got, want):
+        result.masked_fill_(~live, -torch.inf)
+    assert torch.equal(got.topk(512).indices, want.topk(512).indices)
+    with pytest.raises(RuntimeError, match="invalid SM80 MQA tensor row_starts"):
+        score(q, qs, k, ks, weights, starts.long(), ends, width)
+    with pytest.raises(RuntimeError, match="invalid SM80 MQA dimensions"):
+        score(*args[:-1], 0)
+
+
 def _index_key_cache(blocks: int, block_size: int) -> torch.Tensor:
     """A paged index key cache of random MXFP4 keys."""
     cache = _paged(blocks, block_size, 68, 32)

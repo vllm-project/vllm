@@ -26,6 +26,11 @@ pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda() or not current_platform.has_device_capability(80),
     reason="needs an SM80-or-newer CUDA GPU",
 )
+requires_post_norm = pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not any(current_platform.is_device_capability(sm) for sm in (80, 90)),
+    reason="the fused post-norm kernel is built for SM80 and SM90",
+)
 
 DEVICE = "cuda"
 HIDDEN = 5120
@@ -110,6 +115,73 @@ def test_post_pre_boundary(rows):
         torch.testing.assert_close(got, w.view(got.shape), rtol=0, atol=2e-5)
     _assert_bf16_close(layer_input, stock[3], 2e-3)
     _assert_bf16_close(aux, stock[5], 1e-4)
+
+
+@requires_post_norm
+@pytest.mark.parametrize(("rows", "capture_aux"), [(257, False), (4096, True)])
+def test_fused_post_norm_boundary(rows, capture_aux):
+    """Compare both ends of the prefill range to the split-k path."""
+    tilelang = pytest.importorskip("vllm.model_executor.kernels.mhc.tilelang")
+    from vllm.models.deepseek_v41.nvidia.ops import mhc as ops
+
+    t = _boundary(rows)
+    t["x"][0].zero_()
+    t["residual"][0].zero_()
+    if not capture_aux:
+        t["post"] = t["post"].squeeze(-1)
+    args = (t["x"], t["residual"], t["post"], t["comb"], t["pre"], t["weight"])
+    assert ops._supports_post_norm(*args)
+    streams, layer_input, aux = torch.ops._C.dsv41_sm80_mhc_post_norm(
+        *args, EPS, capture_aux
+    )
+    stock = tilelang.mhc_post_tilelang(*args[:4])
+    _assert_bf16_close(streams, stock, 1e-4)
+
+    # Compare the two epilogues on identical rounded streams. Stats-only
+    # must produce the same coefficients and preserve both fused outputs.
+    tail = (
+        t["fn"],
+        t["scale"],
+        t["base"],
+        EPS,
+        *SINKHORN,
+        t["pre"],
+        None,
+        t["weight"],
+        EPS,
+        capture_aux,
+    )
+    want = ops._mhc_pre_split(streams, *tail)
+    got = ops._mhc_pre_split(streams, *tail, input_aux=(layer_input, aux))
+    for i in (0, 1, 3):
+        torch.testing.assert_close(got[i], want[i], rtol=0, atol=2e-5)
+    _assert_bf16_close(got[2], want[2], 2e-3)
+    assert torch.equal(got[4], want[4])
+    assert got[4].shape == (rows if capture_aux else 0, HIDDEN)
+
+
+@requires_post_norm
+def test_post_norm_guards():
+    from vllm.models.deepseek_v41.nvidia.ops import mhc as ops
+
+    t = _boundary(257)
+    args = [t["x"], t["residual"], t["post"], t["comb"], t["pre"], t["weight"]]
+    op = torch.ops._C.dsv41_sm80_mhc_post_norm
+    for rows in (256, 4097):
+        bad = [a.new_empty((rows, *a.shape[1:])) for a in args[:-1]] + [t["weight"]]
+        assert not ops._supports_post_norm(*bad)
+        with pytest.raises(RuntimeError, match="expected SM80 prefill input"):
+            op(*bad, EPS, False)
+    for i, invalid in (
+        (3, t["comb"].transpose(1, 2)),
+        (4, t["pre"].bfloat16()),
+        (5, t["weight"].new_empty((HIDDEN + 1,))[1:]),
+    ):
+        bad = args.copy()
+        bad[i] = invalid
+        assert not ops._supports_post_norm(*bad)
+        with pytest.raises(RuntimeError, match="invalid SM80 mHC tensor"):
+            op(*bad, EPS, False)
 
 
 @pytest.mark.parametrize("rows", [300])
