@@ -309,6 +309,43 @@ class LlavaMultiModalProcessor(BaseLlavaMultiModalProcessor[LlavaProcessingInfo]
             image_embeds=MultiModalFieldConfig.batched("image"),
         )
 
+    def validate_preprocessed_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        *,
+        placeholder_length: int,
+        metadata_only: bool,
+        allow_metadata_only: bool,
+    ) -> None:
+        super().validate_preprocessed_item(
+            modality,
+            item,
+            placeholder_length=placeholder_length,
+            metadata_only=metadata_only,
+            allow_metadata_only=allow_metadata_only,
+        )
+        if modality != "image" or metadata_only:
+            return
+
+        if (elem := item.get("image_embeds")) is not None:
+            data = elem.data
+            num_embeds = data.shape[0] if isinstance(data, torch.Tensor) else None
+        elif (elem := item.get("pixel_values")) is not None:
+            data = elem.data
+            num_embeds = (
+                self.info.get_num_image_tokens(
+                    image_width=data.shape[-1], image_height=data.shape[-2]
+                )
+                if isinstance(data, torch.Tensor) and data.ndim == 3
+                else None
+            )
+        else:
+            raise ValueError("Image features require pixel_values or image_embeds")
+
+        if placeholder_length != num_embeds:
+            raise ValueError("Image features do not match the image placeholder length")
+
 
 class PixtralHFProcessingInfo(BaseLlavaProcessingInfo):
     def get_hf_processor(self, **kwargs: object):
