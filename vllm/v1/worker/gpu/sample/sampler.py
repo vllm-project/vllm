@@ -51,7 +51,7 @@ def compute_sampler_logprobs(
 ) -> LogprobsTensors:
     """Compute top-k logprobs/logits respecting the sampler's logprobs_mode."""
     num_logprobs, max_per_req_token_ids = logprobs_dims
-    logprobs_mode = getattr(sampler, "logprobs_mode", "raw_logprobs")
+    logprobs_mode = sampler.logprobs_mode
     logits = (
         processed_logits
         if logprobs_mode in PROCESSED_LOGPROBS_MODES and processed_logits is not None
@@ -62,7 +62,7 @@ def compute_sampler_logprobs(
         num_logprobs,
         sampled,
         cu_num_logits,
-        logprob_token_ids_state=getattr(sampler, "logprob_token_ids_state", None),
+        logprob_token_ids_state=sampler.logprob_token_ids_state,
         expanded_idx_mapping=expanded_idx_mapping,
         max_per_req_token_ids=max_per_req_token_ids,
         logits_mode=logprobs_mode in ("raw_logits", "processed_logits"),

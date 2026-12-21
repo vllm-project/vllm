@@ -212,9 +212,7 @@ def sync_cudagraph_and_dp_padding(
         tree_disagreed = synced_tree_verify is None
         if (
             not tree_disagreed
-            or getattr(
-                cudagraph_manager, "cudagraph_mode", CUDAGraphMode.NONE
-            ).has_piecewise_cudagraphs()
+            or cudagraph_manager.cudagraph_mode.has_piecewise_cudagraphs()
         ):
             eff_uniform = None if tree_disagreed else synced_uniform_token_count
             eff_max_q = None if tree_disagreed else synced_max_query_len
@@ -369,7 +367,7 @@ def dispatch_cg_and_sync_dp(
             and dp_sync_state is None
             and batch_desc.cg_mode == CUDAGraphMode.NONE
             and not tree_verify
-            and getattr(cudagraph_manager, "enable_tree_verify", False)
+            and cudagraph_manager.enable_tree_verify
         ):
             # An idle DP dummy rank carrying decode_query_len > 1 may only have
             # tree FULL graphs at that query width; probe tree_verify=True so

@@ -540,7 +540,7 @@ def triton_dual_plane_tree_attention(
         )
     block_kv, launch_num_stages = smem_cfg
     num_q_blks = triton.cdiv(max_query_len, block_q)
-    win_left = sliding_window[0] if sliding_window is not None else -1
+    win_left = sliding_window[0]
 
     use_3d = (
         not envs.VLLM_BATCH_INVARIANT
@@ -915,7 +915,7 @@ class DualPlaneTreeVerifyMixin:
     num_kv_heads: int
     head_size: int
     scale: float
-    logits_soft_cap: float | None
+    logits_soft_cap: float
     sliding_window: tuple[int, int]
     attn_type: AttentionType
     kv_cache_dtype: str
@@ -939,7 +939,6 @@ class DualPlaneTreeVerifyMixin:
         model_dtype: torch.dtype,
         *,
         is_mm_prefix_lm: bool = False,
-        rswa_window: int | None = None,
     ) -> None:
         """Fail-closed capability check for speculative tree verification."""
         expected_cache = "float16" if model_dtype == torch.float16 else "bfloat16"
@@ -959,16 +958,15 @@ class DualPlaneTreeVerifyMixin:
             ),
             (
                 self.kv_sharing_target_layer_name is not None
-                or getattr(layer, "kv_sharing_target_layer_name", None) is not None,
+                or layer.kv_sharing_target_layer_name is not None,
                 "KV-sharing attention layers",
             ),
             (
-                is_mm_prefix_lm and getattr(layer, "use_mm_prefix", False),
+                is_mm_prefix_lm and layer.use_mm_prefix,
                 "use_mm_prefix (bidirectional multimodal prefix attention)",
             ),
             (self.sinks is not None, "attention sinks"),
             (self.alibi_slopes is not None, "ALiBi slopes"),
-            (rswa_window is not None, f"R-SWA (rswa_window={rswa_window})"),
             *self._extra_tree_verify_unsupported_reasons(layer),
         )
         for bad, reason in checks:
@@ -1035,21 +1033,15 @@ class DualPlaneTreeVerifyMixin:
         accepted_path: torch.Tensor,
         accepted_path_len: torch.Tensor,
     ) -> None:
-        if None in (
-            self._tree_k_scratch,
-            self._tree_v_scratch,
-            self._tree_key_cache_ref,
-            self._tree_value_cache_ref,
+        if (
+            self._tree_k_scratch is None
+            or self._tree_v_scratch is None
+            or self._tree_key_cache_ref is None
+            or self._tree_value_cache_ref is None
         ):
             raise RuntimeError(
                 "commit_accepted_tree_kv called with uninitialized bindings."
             )
-        assert (
-            self._tree_k_scratch is not None
-            and self._tree_v_scratch is not None
-            and self._tree_key_cache_ref is not None
-            and self._tree_value_cache_ref is not None
-        )
         commit_accepted_tree_kv(
             k_tree=self._tree_k_scratch,
             v_tree=self._tree_v_scratch,
@@ -1072,28 +1064,14 @@ class DualPlaneTreeVerifyMixin:
         value_cache: torch.Tensor,
         output: torch.Tensor,
         attn_metadata: Any,
-        output_scale: torch.Tensor | None,
     ) -> torch.Tensor:
-        if (
-            output_scale is not None
-            or attn_metadata.causal is not True
-            or key is None
-            or value is None
-            or is_quantized_kv_cache(self.kv_cache_dtype)
-        ):
-            raise ValueError(
-                "Speculative tree verification requires causal unquantized "
-                "attention with non-None K/V and output_scale=None."
-            )
+        assert (
+            key is not None
+            and value is not None
+            and self._tree_k_scratch is not None
+            and self._tree_v_scratch is not None
+        )
         num_actual_tokens = attn_metadata.num_actual_tokens
-        if (
-            self._tree_k_scratch is None
-            or self._tree_v_scratch is None
-            or self._tree_k_scratch.shape[0] < num_actual_tokens
-        ):
-            raise RuntimeError(
-                f"Tree KV scratch buffers require >= {num_actual_tokens} tokens."
-            )
         k_act = key[:num_actual_tokens]
         v_act = value[:num_actual_tokens]
         triton_dual_plane_tree_attention(
@@ -1109,7 +1087,7 @@ class DualPlaneTreeVerifyMixin:
             ancestor_masks=attn_metadata.spec_tree_ancestor_masks,
             max_query_len=attn_metadata.max_query_len,
             softmax_scale=self.scale,
-            softcap=float(self.logits_soft_cap or 0.0),
+            softcap=float(self.logits_soft_cap),
             sliding_window=self.sliding_window,
             seq_threshold_3D=attn_metadata.seq_threshold_3D,
             num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
