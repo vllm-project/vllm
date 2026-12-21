@@ -34,7 +34,7 @@ def get_libnuma():
     libnuma = None
     for libnuma_so in ["libnuma.so", "libnuma.so.1"]:
         try:
-            libnuma = ctypes.CDLL(libnuma_so)
+            libnuma = ctypes.CDLL(libnuma_so, use_errno=True)
         except OSError:
             libnuma = None
         if libnuma is not None:

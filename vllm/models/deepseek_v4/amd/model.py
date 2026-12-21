@@ -363,15 +363,7 @@ def _heterogeneous_shared_expert_enabled(vllm_config: VllmConfig) -> bool:
             reasons.append("the quantization config has ignored layers")
 
     offload_config = getattr(vllm_config, "offload_config", None)
-    if offload_config is not None and (
-        getattr(getattr(offload_config, "uva", None), "cpu_offload_gb", 0) > 0
-        or getattr(
-            getattr(offload_config, "prefetch", None),
-            "offload_group_size",
-            0,
-        )
-        > 0
-    ):
+    if offload_config is not None and offload_config.offloads_weights:
         reasons.append("weight offloading is enabled")
 
     if reasons:

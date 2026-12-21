@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import CompilationMode, CUDAGraphMode
+from vllm.config import CompilationMode, CUDAGraphMode, OffloadConfig
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -122,10 +122,7 @@ def _vllm_config(layers=60, **parallel):
         aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
         speculative_config=None,
         weight_transfer_config=None,
-        offload_config=SimpleNamespace(
-            uva=SimpleNamespace(cpu_offload_gb=0),
-            prefetch=SimpleNamespace(offload_group_size=0),
-        ),
+        offload_config=OffloadConfig(),
         model_config=SimpleNamespace(
             enable_sleep_mode=False,
             hf_text_config=SimpleNamespace(

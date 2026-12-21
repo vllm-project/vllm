@@ -26,7 +26,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import (
+    MoEPlacementOffloadConfig,
+    OffloadConfig,
+    PrefetchOffloadConfig,
+    UVAOffloadConfig,
+    VllmConfig,
+)
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -695,13 +701,8 @@ def test_flagged_tensor_shared_from_another_model_not_zeroed(monkeypatch):
 
 
 def _config(**overrides) -> SimpleNamespace:
-    offload = SimpleNamespace(
-        offload_backend="auto",
-        prefetch=SimpleNamespace(offload_group_size=0),
-        uva=SimpleNamespace(cpu_offload_gb=0),
-    )
     fields = dict(
-        offload_config=offload,
+        offload_config=OffloadConfig(),
         model_config=SimpleNamespace(quantization=None),
         quant_config=None,
         lora_config=None,
@@ -718,33 +719,30 @@ def _config(**overrides) -> SimpleNamespace:
         ("direct", {"lora_config": object()}, None),
         (
             "direct",
+            {"offload_config": OffloadConfig(offload_backend="uva")},
+            "weight offloading",
+        ),
+        (
+            "direct",
             {
-                "offload_config": SimpleNamespace(
-                    offload_backend="uva",
-                    prefetch=SimpleNamespace(offload_group_size=0),
-                    uva=SimpleNamespace(cpu_offload_gb=0),
+                "offload_config": OffloadConfig(
+                    prefetch=PrefetchOffloadConfig(offload_group_size=2)
                 )
             },
             "weight offloading",
         ),
         (
             "direct",
-            {
-                "offload_config": SimpleNamespace(
-                    offload_backend="auto",
-                    prefetch=SimpleNamespace(offload_group_size=2),
-                    uva=SimpleNamespace(cpu_offload_gb=0),
-                )
-            },
+            {"offload_config": OffloadConfig(uva=UVAOffloadConfig(cpu_offload_gb=1))},
             "weight offloading",
         ),
         (
             "direct",
             {
-                "offload_config": SimpleNamespace(
-                    offload_backend="auto",
-                    prefetch=SimpleNamespace(offload_group_size=0),
-                    uva=SimpleNamespace(cpu_offload_gb=1),
+                "offload_config": OffloadConfig(
+                    moe_placement=MoEPlacementOffloadConfig(
+                        counts="counts.json", gpu_experts=0
+                    )
                 )
             },
             "weight offloading",
@@ -797,6 +795,7 @@ def _config(**overrides) -> SimpleNamespace:
         "offload-backend",
         "offload-prefetch",
         "offload-uva",
+        "offload-moe-placement",
         "torchao",
         "draft-lm-head-quant",
         "sharded-rdt",

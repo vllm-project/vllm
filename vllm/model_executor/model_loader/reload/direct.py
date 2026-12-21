@@ -72,11 +72,7 @@ _LOADER_ATTRS = (
 def direct_reload_refusal(config: VllmConfig) -> str | None:
     """Why direct weight reload cannot update `config`'s model, if it cannot."""
     offload = config.offload_config
-    if (
-        offload.offload_backend != "auto"
-        or offload.prefetch.offload_group_size > 0
-        or offload.uva.cpu_offload_gb > 0
-    ):
+    if offload.offload_backend != "auto" or offload.offloads_weights:
         # CPU/UVA offload gives parameters new storage on every post-load
         # processing; prefetch offload shares one buffer between layers
         return "weight offloading"

@@ -692,10 +692,7 @@ class KimiK3DSAAttention(nn.Module):
             indexer.k_cache.shardq_layer_name = self.mla_attn.mla_attn.layer_name
             self.mla_attn.mla_attn.shardq_index_entry_bytes = indexer.k_cache.head_dim
 
-        offload = vllm_config.offload_config
-        self.weights_offloaded = (
-            offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0
-        )
+        self.weights_offloaded = vllm_config.offload_config.offloads_weights
         self.aux_stream = aux_stream
         self._gate_events: tuple[torch.cuda.Event, torch.cuda.Event] | None = None
         # Set by pack_projections(): the packed input and query weights.

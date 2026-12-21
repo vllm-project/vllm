@@ -5,6 +5,7 @@
 import inspect
 import time
 import warnings
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from typing import Any, assert_never
 
@@ -28,20 +29,18 @@ from vllm.model_executor.model_loader.reload import record_metadata_for_reloadin
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
     runtime_scratch_device,
     weights_already_processed,
 )
-from vllm.platforms import current_platform
 from vllm.preload.protocol import check_ipc_quant_support
 from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
 from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.utils.torch_utils import (
-    set_default_torch_dtype,
-)
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 logger = init_logger(__name__)
 
@@ -275,6 +274,7 @@ def process_weights_after_loading(
                 if shared_expert_loader is not None:
                     shared_expert_loader.finalize(module)
                 quant_method.process_weights_after_loading(module)
+            get_offloader().process_weights_done(module)
             # process_weights_after_loading may swap in freshly-created
             # Parameters (e.g. FP8 requantization), which are stamped with the
             # global rank in BasevLLMParameter.__init__. Re-reconcile their TP
@@ -297,7 +297,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
         return
 
     cpu_params: set[str] = set()
-    uva_offloaded_parameters: list[str] = []
+    reoffload: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {}
 
     # Store which parameters are on CPU and move them to the GPU
     for name, p in module.named_parameters():
@@ -305,7 +305,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
             cpu_params.add(name)
             p.data = p.data.to(target_device)
         if getattr(p, "_vllm_is_uva_offloaded", False):
-            uva_offloaded_parameters.append(name)
+            reoffload[name] = p._vllm_reoffload
         # Parameters already on target device are not touched
 
     try:
@@ -323,15 +323,10 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
                     p.data, device="cpu", pin_memory=use_pin_memory
                 ).copy_(p.data)
 
-            # parameter is UVA offloaded, but was replaced with a new device tensor
-            # re-offload it to CPU using UVA
-            if name in uva_offloaded_parameters and not getattr(
-                p, "_vllm_is_uva_offloaded", False
-            ):
-                cpu_data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
-                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
+            # an offloaded parameter replaced with a new one: offload it alike
+            if name in reoffload and not getattr(p, "_vllm_is_uva_offloaded", False):
+                p.data = reoffload[name](p.data)
+                p._vllm_reoffload = reoffload[name]
                 p._vllm_is_uva_offloaded = True
 
 

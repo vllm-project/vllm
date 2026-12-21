@@ -34,6 +34,7 @@ from vllm.config.model_share import ModelShareConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.offload import (
+    MoEPlacementOffloadConfig,
     OffloadBackend,
     OffloadConfig,
     PrefetchOffloadConfig,
@@ -122,6 +123,7 @@ __all__ = [
     # From vllm.config.observability
     "ObservabilityConfig",
     # From vllm.config.offload
+    "MoEPlacementOffloadConfig",
     "OffloadBackend",
     "OffloadConfig",
     "PrefetchOffloadConfig",

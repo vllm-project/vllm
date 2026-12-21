@@ -116,10 +116,7 @@ def validate_deployment(config: VllmConfig) -> None:
             config.weight_transfer_config is not None,
             "external weight transfer is unqualified",
         ),
-        (
-            offload.uva.cpu_offload_gb > 0 or offload.prefetch.offload_group_size > 0,
-            "weight offloading is unqualified",
-        ),
+        (offload.offloads_weights, "weight offloading is unqualified"),
         (parallel.enable_dbo or parallel.ubatch_size > 1, "DBO is unqualified"),
         (config.kernel_config.linear_backend != "auto", "requires linear_backend=auto"),
         (config.compilation_config.mode != 0, "requires eager compilation mode=0"),
