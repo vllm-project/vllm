@@ -262,19 +262,27 @@ impl AppState {
     ///
     /// Returns error if the engine was started without LoRA support.
     pub async fn load_lora(
-        &self,
+        self: &Arc<Self>,
         module: LoraModulePath,
         load_inplace: bool,
     ) -> Result<LoadedLora, LoadLoraError> {
         self.ensure_lora_enabled()?;
-        self.lora_manager
-            .load_lora(
-                self.engine_core_client(),
-                &self.served_model_names,
-                module,
-                load_inplace,
-            )
-            .await
+        // A load whose caller goes away runs to completion: the engines finish
+        // a sent `add_lora` regardless (utility calls are not cancellable), so
+        // the registry must record its outcome too.
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            (state.lora_manager)
+                .load_lora(
+                    state.engine_core_client(),
+                    &state.served_model_names,
+                    module,
+                    load_inplace,
+                )
+                .await
+        })
+        .await
+        .expect("the runtime cancels tasks only at shutdown")
     }
 
     /// Load one adapter from `--lora-modules` and register it as a public

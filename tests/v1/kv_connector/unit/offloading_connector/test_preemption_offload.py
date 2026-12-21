@@ -35,6 +35,7 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def __init__(self, num_chunks: int):
         super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
+        self.store_positions: list[int] = []
 
     def _get_load_store_spec(self, keys, chunks):
         return MockLoadStoreSpec(list(keys))
@@ -42,13 +43,18 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def prepare_store(
         self,
         keys,
+        positions,
         req_context,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ):
         self.seen_store_triggers.append(trigger)
-        return super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+        assert positions is not None
+        self.store_positions.extend(positions)
+        return super().prepare_store(
+            keys, positions, req_context, trigger=trigger, drain=drain
+        )
 
 
 def _attach_cpu_manager(
@@ -177,6 +183,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         expected_stored=(0, 1, 2, 3, 4, 5),
     )
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+    assert cpu_manager.store_positions == [8, 16, 24]
 
     # Step 3: restore GPU blocks and clear GPU prefix cache -> preempted req
     # reloads all 3 chunks (prompt + decode) from CPU and finishes.
@@ -453,11 +460,8 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert load_job.dst_spec.group_sizes == [2, 5]
 
 
-def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
-    """Mamba prefix-caching groups rely on transient CoW hand-offs and reject
-    store_trigger='on_preemption' explicitly."""
-    block_size = 4
-    kv_cache_groups = [
+def _mamba_groups(block_size):
+    return [
         make_kv_cache_group(
             ["full_layer"],
             AttentionSpec(
@@ -477,17 +481,60 @@ def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
             ),
         ),
     ]
-    with pytest.raises(
-        ValueError,
-        match="store_trigger='on_preemption' is not supported for models with Mamba",
-    ):
+
+
+@pytest.mark.parametrize("retention,blocks_per_chunk", [(None, 1), (0, 2)])
+def test_on_preemption_rejects_unsupported_mamba_config(
+    request_runner, retention, blocks_per_chunk
+):
+    with pytest.raises(ValueError, match="prefix_cache_retention_interval=0"):
         request_runner(
-            block_size=block_size,
+            block_size=4,
             num_gpu_blocks=32,
             async_scheduling=False,
-            kv_cache_groups=kv_cache_groups,
+            kv_cache_groups=_mamba_groups(4),
+            retention_interval=retention,
+            blocks_per_chunk=blocks_per_chunk,
             extra_config_overrides={"store_trigger": "on_preemption"},
         )
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("limit", [None, 20])
+def test_on_preemption_mamba_decode_resume(request_runner, async_scheduling, limit):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=32,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=_mamba_groups(4),
+        retention_interval=0,
+        extra_config_overrides={"store_trigger": "on_preemption"},
+    )
+    manager = _attach_cpu_manager(runner)
+    kv_cache_manager = runner.scheduler.kv_cache_manager
+    pool = kv_cache_manager.block_pool
+    params = {"max_offload_tokens": limit} if limit is not None else None
+    runner.new_request(token_ids=[7] * 16, kv_transfer_params=params)
+    runner.run(decoded_tokens=[8])
+    request = runner.scheduler.running[0]
+    prompt_states = set(kv_cache_manager.get_block_ids(request.request_id)[1]) - {0}
+    assert prompt_states
+    runner.run(decoded_tokens=[8] * (9 if async_scheduling else 8))
+    assert request.num_computed_tokens == 24
+    assert not manager.seen_store_triggers
+
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert prompt_states <= {block.block_id for block in held}
+    blocks = (*((0, i) for i in range(6)), (1, 5)) if limit is None else ()
+    runner.run(decoded_tokens=[], expected_stored=blocks, expected_flushed=blocks)
+    # The recurrent state and the attention KV are offered separately.
+    assert manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION] * (
+        2 if blocks else 0
+    )
+
+    pool.free_blocks(held)
+    assert runner.scheduler.reset_prefix_cache()
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=blocks)
 
 
 def test_reset_running_requests_readmit_spills_on_next_preemption(request_runner):

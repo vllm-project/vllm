@@ -5,21 +5,22 @@ import time
 from collections import Counter
 from collections.abc import (
     Callable,
-    Collection,
     Generator,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
 )
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
@@ -91,6 +92,11 @@ _PRIMARY_ONLY = TierFilter(matchers=())
 _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
     cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
 }
+
+
+class _LoadKeys(NamedTuple):
+    keys: list[OffloadKey]
+    positions: list[int]
 
 
 @dataclass(slots=True)
@@ -190,7 +196,8 @@ class _StoreJobSink:
 
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         drain: bool = False,
@@ -198,13 +205,19 @@ class _StoreJobSink:
         manager = self._scheduler.manager
         if drain:
             return manager.prepare_store(
-                keys, req_context, trigger=self._trigger, drain=True
+                keys, positions, req_context, trigger=self._trigger, drain=True
             )
-        return manager.prepare_store(keys, req_context, trigger=self._trigger)
+        return manager.prepare_store(
+            keys, positions, req_context, trigger=self._trigger
+        )
 
     @property
     def transfers_completed(self) -> bool:
         return self._scheduler._retry_drains
+
+    @property
+    def may_free_room(self) -> bool:
+        return self._scheduler._has_pending_work()
 
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
@@ -219,7 +232,7 @@ class _StoreJobSink:
     def add_job(
         self,
         req_id: ReqId,
-        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
@@ -228,7 +241,7 @@ class _StoreJobSink:
     ) -> None:
         job_id = self._scheduler._track_store_job(
             req_id,
-            keys,
+            positions,
             trigger=self._trigger,
             fenced_block_ids=fenced_block_ids,
             deferred_fence_block_ids=deferred_fence_block_ids,
@@ -313,12 +326,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # A preemption spill stores the recurrent states itself, so the eager
+        # hand-off and finished-decode stores are off in that mode.
+        store_handoffs = (
+            self.config.supports_handoff
+            and StoreTrigger.ON_PREEMPTION not in self.config.store_triggers
+        )
         # Core keeps the latest common-grid decode state only when retention
         # is 0. Snapshot that block in request_finished, before it is freed.
         self._store_finished_decode = (
             vllm_config.cache_config.enable_prefix_caching
             and self.config.retention_interval == 0
-            and self.config.supports_handoff
+            and store_handoffs
             and not self.config.offload_prompt_only
         )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
@@ -376,7 +395,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         handler_classes: list[type[StoreTriggerHandler]] = []
-        if self.config.supports_handoff:
+        if store_handoffs:
             handler_classes.append(OnHandoffStoreHandler)
         for trigger in self.config.store_triggers:
             handler_cls = _STORE_HANDLER_CLASSES.get(trigger)
@@ -1156,7 +1175,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
         if req_status.load_sources:
-            self.manager.commit_hits((), req_status.make_req_context())
+            self.manager.commit_hits((), (), req_status.make_req_context())
             req_status.load_sources = {}
         req_status.partial_tail_boundary = None
 
@@ -1189,14 +1208,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         back to the largest load below it that commits.
         """
         num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
-        keys = self._keys_to_commit(req_status, num_cached_tokens)
+        keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
         if not keys:
             # Nothing to read from offloaded memory; prefill instead.
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
         sources = self.manager.commit_hits(
-            keys, req_status.make_req_context(probe.load_tier_filter)
+            keys, positions, req_status.make_req_context(probe.load_tier_filter)
         )
         if sources is None and probe.load_tier_filter is not _PRIMARY_ONLY:
             logger.debug(
@@ -1275,8 +1294,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         sources = None
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            keys = self._keys_to_commit(req_status, mid * unit)
-            sources = self.manager.commit_hits(keys, req_context)
+            keys, positions = self._keys_to_commit(req_status, mid * unit)
+            sources = self.manager.commit_hits(keys, positions, req_context)
             if sources is None:
                 hi = mid
             else:
@@ -1289,8 +1308,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             num_cached_tokens = local_tokens + floor
         if sources is None and num_cached_tokens > local_tokens:
             # The refused probe released the plan; commit the winner again.
-            keys = self._keys_to_commit(req_status, num_cached_tokens)
-            sources = self.manager.commit_hits(keys, req_context)
+            keys, positions = self._keys_to_commit(req_status, num_cached_tokens)
+            sources = self.manager.commit_hits(keys, positions, req_context)
             if sources is None:
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
@@ -1355,21 +1374,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
-    ) -> list[OffloadKey]:
-        """Return the offload keys a load to `num_cached_tokens` reads."""
-        return [
-            key
-            for group_config, group_state, start_chunk_idx in self._load_ranges(
-                req_status, num_cached_tokens
-            )
-            for key in self._group_load_keys(
+    ) -> _LoadKeys:
+        """Return the keys and end tokens a load to num_cached_tokens reads."""
+        keys: list[OffloadKey] = []
+        positions: list[int] = []
+        for group_config, group_state, start_chunk_idx in self._load_ranges(
+            req_status, num_cached_tokens
+        ):
+            group = self._group_load_keys(
                 req_status,
                 group_config,
                 group_state,
                 num_cached_tokens,
                 start_chunk_idx,
             )
-        ]
+            keys.extend(group.keys)
+            positions.extend(group.positions)
+        return _LoadKeys(keys, positions)
 
     def _group_load_keys(
         self,
@@ -1378,7 +1399,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         group_state: RequestGroupState,
         num_cached_tokens: int,
         start_chunk_idx: int,
-    ) -> list[OffloadKey]:
+    ) -> _LoadKeys:
         """Return one group's keys for a load from `start_chunk_idx` up to
         `num_cached_tokens`, ending with the partial tail's key if there is one."""
         partial_tail_boundary = req_status.partial_tail_boundary
@@ -1390,13 +1411,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
             f"{len(offload_keys)} offload keys, needs {end_chunk_idx}"
         )
         keys = list(offload_keys[start_chunk_idx:end_chunk_idx])
+        stride = group_config.tokens_per_chunk
+        positions = list(
+            range((start_chunk_idx + 1) * stride, (end_chunk_idx + 1) * stride, stride)
+        )
         if partial_tail_boundary is not None:
+            positions.append(partial_tail_boundary)
             keys.append(
                 req_status.register_boundary_key(
                     group_config.group_idx, partial_tail_boundary
                 )
             )
-        return keys
+        return _LoadKeys(keys, positions)
 
     def _reserve_sync_load(
         self,
@@ -1538,6 +1564,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert partial_tail_boundary == num_cached_tokens
 
         keys_to_load: list[OffloadKey] = []
+        positions: list[int] = []
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
         # per group
@@ -1583,7 +1610,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 start_chunk_idx = (
                     load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
-                group_keys_to_load = self._group_load_keys(
+                group_keys_to_load, group_positions = self._group_load_keys(
                     req_status,
                     group_config,
                     group_state,
@@ -1591,6 +1618,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     start_chunk_idx,
                 )
                 keys_to_load.extend(group_keys_to_load)
+                positions.extend(group_positions)
                 if issubclass(group_config.manager_cls, MambaManager):
                     req_status.load_key_ranges.extend(
                         (num_locally_computed_tokens, num_cached_tokens, key)
@@ -1620,7 +1648,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
         src_spec = self.manager.prepare_load(
-            keys_to_load, req_status.make_req_context()
+            keys_to_load,
+            positions,
+            req_status.make_req_context(),
         )
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
@@ -1641,10 +1671,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # a load can only be issued when no other jobs are pending.
         assert not req_status.transfer_jobs
         req_status.transfer_jobs.add(load_job_id)
+        loaded = dict(zip(keys_to_load, positions, strict=True))
         self._job_statuses[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys_to_load)),
+            keys=tuple(loaded),
+            positions=tuple(loaded.values()),
             is_store=False,
             is_sync_load=sync_load,
         )
@@ -1803,7 +1835,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _track_store_job(
         self,
         req_id: ReqId,
-        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         *,
         trigger: StoreTrigger,
         fenced_block_ids: list[int] | None,
@@ -1813,7 +1845,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         job_status = TransferJobStatus(
             req_id=req_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys)),
+            keys=tuple(positions),
+            positions=tuple(positions.values()),
             is_store=True,
             deferred_fence_block_ids=deferred_fence_block_ids,
             fenced_block_ids=fenced_block_ids,
@@ -2012,10 +2045,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A drain keeps it stepping when a transfer completed while it was
         pending, since a completion can free room for it.
         """
+        return self._retry_drains or self._has_pending_work()
+
+    def _has_pending_work(self) -> bool:
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
-            or self._retry_drains
             or self._manager_results.pending
         )
 
@@ -2125,6 +2160,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
+                        positions=job_status.positions,
                         req_context=req_status.make_req_context(),
                         trigger=job_status.trigger,
                         success=not job_status.failed,
@@ -2143,6 +2179,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 transfers.append(
                     CompletedTransfer(
                         keys=job_status.keys,
+                        positions=job_status.positions,
                         req_context=req_status.make_req_context(),
                         trigger=None,
                         success=not job_status.failed,
@@ -2197,14 +2234,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             else:
                 stats.aggregate(manager_stats)
 
+        if stats is None:
+            stats = OffloadingConnectorStats()
         if not self._info_sent:
-            if stats is None:
-                stats = OffloadingConnectorStats()
             # Sent even when the manager reports no facts, so that the metric
             # exists whenever offloading runs.
             stats.set_info(self.manager.config_info())
             self._info_sent = True
 
+        # Set on every payload: each payload reaches one API server, so a
+        # value sent only on change could be overwritten by an older one.
+        stats.set_gauge(_ConnectorMetricName.READY, int(self._offloading_enabled))
         return stats
 
     def request_finished(
@@ -2292,6 +2332,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         """
         self._core_block_ids = core_block_ids
+
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Bind the scheduler's lookup of cached blocks for the store handlers.
+
+        Args:
+            cached_block_ids: returns the ids of the blocks cached under a hash.
+
+        """
+        for handler in self._store_handlers.values():
+            handler.bind_cached_block_ids(cached_block_ids)
 
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
