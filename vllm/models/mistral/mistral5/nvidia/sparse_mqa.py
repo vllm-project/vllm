@@ -54,7 +54,6 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fwd,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -222,10 +221,6 @@ class MistralSparseMQABackend(AttentionBackend):
     @classmethod
     def supports_head_size_v(cls, head_size: int, head_size_v: int) -> bool:
         return head_size_v == _HEAD_SIZE
-
-    @classmethod
-    def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
-        return capability.major in (9, 10)
 
     @classmethod
     def is_sparse(cls) -> bool:
