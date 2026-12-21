@@ -2281,29 +2281,37 @@ def test_deprecated_dcp_q_replicate(monkeypatch):
     assert q_tp(tensor_parallel_group_sizes={"q_proj": 4}) == 4
 
 
-@pytest.mark.parametrize("arch", ["DeepseekV4", "DeepseekV41"])
-def test_indexer_inherits_model_dcp(tmp_path, arch):
-    from transformers import DeepseekV4Config
-
+@pytest.mark.parametrize("model_dcp,indexer_dcp", [(1, 4), (4, 1)])
+def test_indexer_inherits_model_dcp(model_dcp, indexer_dcp):
+    """Caches that don't opt into the indexer group follow model-wide DCP."""
     from vllm.config import set_current_vllm_config
     from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache as V4Cache
     from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache as V41Cache
+    from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
+    from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
     from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
 
-    DeepseekV4Config(architectures=[f"{arch}ForCausalLM"]).save_pretrained(tmp_path)
     config = VllmConfig(
-        model_config=ModelConfig(
-            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128
+        parallel_config=_group_config(
+            model_dcp=model_dcp, dcp={"indexer": indexer_dcp}
         ),
-        parallel_config=_group_config(dcp={"indexer": 4}),
         cache_config=CacheConfig(block_size=256),
     )
-    cache_cls = V4Cache if arch == "DeepseekV4" else V41Cache
     with set_current_vllm_config(config):
-        cache_cls(132, torch.uint8, "indexer", config.cache_config, compress_ratio=4)
-        assert not get_kv_cache_layer_configs(config)["indexer"].spec.dcp_sharded
-        config.parallel_config = _group_config(model_dcp=4, dcp={"indexer": 1})
-        assert get_kv_cache_layer_configs(config)["indexer"].spec.dcp_sharded
+        cache = config.cache_config
+        V4Cache(132, torch.uint8, "v4", cache, compress_ratio=4)
+        V41Cache(132, torch.uint8, "v41", cache, compress_ratio=4)
+        KimiK3IndexerCache(132, torch.uint8, "kimi", cache)
+        Glm5NextIndexerCache(
+            head_dim=132,
+            dtype=torch.uint8,
+            prefix="glm",
+            cache_config=cache,
+            index_kpool=4,
+        )
+        layers = get_kv_cache_layer_configs(config)
+        for name in ("v4", "v41", "kimi", "glm"):
+            assert layers[name].spec.dcp_sharded == (model_dcp > 1)
 
 
 @pytest.mark.parametrize(
@@ -2380,7 +2388,7 @@ def test_parallel_group_sizes_override_model_wide_sizes():
         ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
         ({"tp": {"q_proj": 2}, "model_dcp": 8}, "divisible by dcp_size=8"),
         ({"dcp": {"q_proj": 2}}, "dcp.q_proj"),
-        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "must be the same"),
+        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
         ({"dcp": {"indexer": 3}}, "divisible"),
         ({"pcp": {"attention": 3}}, "divisible"),
         ({"pcp": {"q_proj": 3}}, "divisible"),

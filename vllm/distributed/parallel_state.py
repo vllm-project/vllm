@@ -1683,15 +1683,16 @@ def get_tp_group_override(
 
 
 def warn_unqueried_parallel_groups() -> None:
-    """Warn about each parallelism group sized unlike the rest of the model
-    that no layer of the model has asked for."""
-    groups = {*_TP_BY_GROUP.values(), *_DCP_BY_GROUP.values()}
-    for group in groups - _QUERIED_GROUPS:
-        logger.warning(
-            "No layer of the model uses the parallelism group %s; its size has "
-            "no effect.",
-            group.unique_name.partition(":")[0],
-        )
+    """Report unused overrides using the same short names as the CLI."""
+    for axis, groups in (("tp", _TP_BY_GROUP), ("dcp", _DCP_BY_GROUP)):
+        for name, group in groups.items():
+            if group not in _QUERIED_GROUPS:
+                logger.warning(
+                    "No layer uses -%s.%s %d. The model-wide size still applies.",
+                    axis,
+                    str(name).rpartition(".")[2],
+                    group.world_size,
+                )
 
 
 _ETP: GroupCoordinator | None = None
