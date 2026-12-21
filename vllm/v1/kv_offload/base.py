@@ -57,6 +57,16 @@ class Medium(Enum):
     STORAGE = "STORAGE"
 
 
+class KVCacheAccess(Enum):
+    """How an offloading worker accesses the device KV cache."""
+
+    IN_PROCESS = auto()
+    """In-process only (torch ops, copy kernels): any allocation works."""
+
+    REGISTERS = auto()
+    """Registers it with an I/O library: one physical allocation per segment."""
+
+
 class Locality(Enum):
     """Locality of a tier's storage relative to the publishing instance."""
 
@@ -336,6 +346,7 @@ class OffloadingKVEventsConfig:
     # OffloadingConnector opt-in for self-describing BlockStored payloads.
     # Effective only when enable_kv_cache_events is true.
     self_describing_kv_events: bool
+    primary_removal_expected: bool = True
 
 
 # The labels of one info metric series: a label name mapped to its value.
@@ -848,7 +859,6 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
-    supports_checkpoint: ClassVar[bool] = False
     STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
         StoreTrigger.ON_COMPUTE,
     )
@@ -885,9 +895,19 @@ class OffloadingSpec(ABC):
         """
         return ()
 
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        """How this spec's worker accesses the device KV cache."""
+        return KVCacheAccess.IN_PROCESS
+
+    @classmethod
+    def supports_checkpoint(cls, extra_config: Mapping[str, Any]) -> bool:
+        """Whether the configured offload tiers support process checkpoints."""
+        return False
+
     def verify_shutdown(self) -> None:
         """Raise if resources still prevent a process checkpoint after shutdown."""
-        raise NotImplementedError
+        return
 
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:

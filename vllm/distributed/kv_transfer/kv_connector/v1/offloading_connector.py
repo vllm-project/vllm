@@ -8,6 +8,7 @@ import torch
 
 import vllm.platforms
 from vllm.config import VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -46,8 +47,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
 from vllm.forward_context import ForwardContext
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
 from vllm.v1.kv_offload.base import OffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -100,31 +102,28 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
         self.connector_scheduler: OffloadingConnectorScheduler | None = None
         self.connector_worker: OffloadingConnectorWorker | None = None
-        self._kv_caches: dict[str, torch.Tensor] | None = None
+        self._kv_caches: KVCacheViews | None = None
         self._spec: OffloadingSpec | None = None
-        self._init_role(defer=vllm_config.model_config.checkpoint_prepare_on_startup)
+        spec = self._create_spec()
+        if not vllm_config.model_config.checkpoint_prepare_on_startup:
+            self._start_role(spec)
 
-    def _init_role(self, *, defer: bool = False) -> None:
+    def _create_spec(self) -> OffloadingSpec:
         offloading_config = build_offloading_config(
             self._vllm_config, self._kv_cache_config
         )
         self._canonical_layout = offloading_config.canonical_layout
         validate_extra_config(offloading_config)
-        spec = OffloadingSpecFactory.create_spec(offloading_config)
-        # Validate at startup, but don't start polling or allocate host memory
-        # until restore supplies the new engine ID.
-        if defer:
-            return
+        return OffloadingSpecFactory.create_spec(offloading_config)
 
+    def _start_role(self, spec: OffloadingSpec) -> None:
         self._spec = spec
         if self.role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OffloadingConnectorScheduler(
                 spec, self._vllm_config, self._kv_cache_config
             )
             if self._kv_cache_manager is not None:
-                self.connector_scheduler.bind_core_block_ids(
-                    self._kv_cache_manager.get_block_ids
-                )
+                self.bind_kv_cache_manager(self._kv_cache_manager)
         elif self.role == KVConnectorRole.WORKER:
             self.connector_worker = OffloadingConnectorWorker(
                 spec, self._vllm_config, self._kv_cache_config
@@ -142,11 +141,11 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        extra_config = transfer.kv_connector_extra_config
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
         return (
             vllm.platforms.current_platform.is_cuda()
-            and OffloadingSpecFactory.get_spec_cls(
-                transfer.kv_connector_extra_config
-            ).supports_checkpoint
+            and spec_cls.supports_checkpoint(extra_config)
             and vllm_config.attention_config.hisparse_config is None
         )
 
@@ -159,9 +158,9 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self._spec = None
 
     def checkpoint_restore(self) -> None:
-        self._init_role()
+        self._start_role(self._create_spec())
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheViews):
         self._kv_caches = kv_caches
         if self.connector_worker is not None:
             self.connector_worker.register_kv_caches(kv_caches)
@@ -296,6 +295,12 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler.take_events()
 
     @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        extra_config = kv_transfer_config.kv_connector_extra_config
+        spec_cls = OffloadingSpecFactory.get_spec_cls(extra_config)
+        return KVCacheAccess[spec_cls.kv_cache_access(extra_config).name]
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str | None:
         if vllm_config.attention_config.hisparse_config is not None:
             # Match HiSparseConnector. Offload copies whole blocks, which works
@@ -307,6 +312,17 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         super().bind_kv_cache_manager(kv_cache_manager)
         if self.connector_scheduler is not None:
             self.connector_scheduler.bind_core_block_ids(kv_cache_manager.get_block_ids)
+            pool = kv_cache_manager.block_pool
+
+            def cached_block_ids(
+                block_hash: BlockHash, group_ids: list[int]
+            ) -> list[int] | None:
+                blocks = pool.get_cached_block(block_hash, group_ids)
+                if not blocks or any(map(pool.is_block_unmaterialized, blocks)):
+                    return None
+                return [block.block_id for block in blocks]
+
+            self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
 
     def reset_cache(self) -> bool | None:
         if self.connector_scheduler is not None:

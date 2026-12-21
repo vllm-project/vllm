@@ -3,6 +3,7 @@
 import mmap
 import threading
 import weakref
+from array import array
 from collections.abc import Callable, Iterable
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
@@ -22,10 +23,12 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
     MockLoadStoreSpec,
     MockOffloadingSpec,
+    create_worker_offload_region,
     generate_store_output,
     make_kv_cache_group,
     mamba_layer,
     record_transfers,
+    release_worker_region_on_shutdown,
     sliding_window_layer,
     to_keys,
 )
@@ -119,7 +122,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     MambaAttentionBackendEnum,
 )
-from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -566,7 +569,7 @@ def _schedule_new_request(
             mm_features=[],
             sampling_params=request.sampling_params,
             pooling_params=None,
-            block_ids=block_ids,
+            packed_block_ids=tuple(array("i", g) for g in block_ids),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=request.prompt_token_ids,
@@ -2288,6 +2291,47 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 
 @pytest.mark.cpu_test
+def test_refused_commit_loads_the_primary_tier_hit():
+    """A commit the manager refuses, for lack of room to promote its
+    secondary-tier chunks, falls back to the primary-tier hit when no larger
+    boundary commits."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {}, num_tokens=46
+    )
+    resident = _resident_lookup({0: {b"h3", b"h6"}, 1: {b"h6"}})
+    secondary = _resident_lookup({0: {b"h7", b"h10"}, 1: {b"h10"}})
+
+    def lookup(key, req_context):
+        if resident(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT
+        if not req_context.load_tier_filter.allows(None, None):
+            return LookupResult.MISS
+        if secondary(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT_PENDING
+        return LookupResult.MISS
+
+    def commit_hits(keys, req_context):
+        if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
+
+    manager = scheduler.manager
+    _as_mock(manager.lookup).side_effect = lookup
+    commit = _as_mock(manager.commit_hits)
+    commit.side_effect = commit_hits
+
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
+    calls = commit.call_args_list
+    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
+    refused, floor, final = calls[0], calls[1], calls[-1]
+    assert refused.args[1].load_tier_filter is TierFilter.ALL
+    assert floor.args[1].load_tier_filter == TierFilter(matchers=())
+    assert final.args[0] == floor.args[0]
+    assert set(req_status.load_sources) == set(final.args[0])
+
+
+@pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the next walk that sees the set readable loads it."""
@@ -2374,6 +2418,8 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         cpu_page_size=page,
         populate=False,
         mmap_path=str(tmp_path / "primary.mmap"),
+        # Caller-owned path: success does not unlink it.
+        unlink_owner=False,
     )
     primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
     manager = TieringOffloadingManager(
@@ -2945,10 +2991,13 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
     )
 
 
-def _make_tiering_engine_scheduler(secondary_tiers: list[dict[str, Any]]):
+def _make_tiering_engine_scheduler(
+    secondary_tiers: list[dict[str, Any]], num_workers: int = 1
+):
     """A real engine scheduler whose OffloadingConnector runs the real
     TieringOffloadingSpec manager; tests play the workers' reports."""
     vllm_config = create_vllm_config(block_size=4, max_num_batched_tokens=64)
+    vllm_config.parallel_config.world_size = num_workers
     vllm_config.scheduler_config.async_scheduling = False
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
@@ -2959,7 +3008,42 @@ def _make_tiering_engine_scheduler(secondary_tiers: list[dict[str, Any]]):
             "secondary_tiers": secondary_tiers,
         },
     )
-    scheduler = create_scheduler(vllm_config, num_blocks=64)
+    worker_region = None
+    kv_cache_config = None
+    if secondary_tiers:
+        # Same default cache create_scheduler would build. The worker file
+        # has to match the region the scheduler joins.
+        from tests.v1.kv_connector.unit.utils import (
+            make_kv_cache_group as scheduler_kv_cache_group,
+        )
+
+        block_size = vllm_config.cache_config.block_size
+        kv_cache_config = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                scheduler_kv_cache_group(
+                    ["layer"],
+                    AttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                )
+            ],
+        )
+        worker_region = create_worker_offload_region(vllm_config, kv_cache_config)
+    try:
+        scheduler = create_scheduler(
+            vllm_config, num_blocks=64, kv_cache_config=kv_cache_config
+        )
+    except Exception:
+        if worker_region is not None:
+            worker_region.cleanup()
+        raise
+    if worker_region is not None:
+        release_worker_region_on_shutdown(scheduler, worker_region)
     connector = scheduler.connector
     assert isinstance(connector, OffloadingConnector)
     assert connector.connector_scheduler is not None
@@ -2993,13 +3077,16 @@ def _report_raw_events(manager: MagicMock, raw_events: list[OffloadingEvent]) ->
     manager.on_step_end.side_effect = on_step_end
 
 
-def _report_jobs(scheduler, output, job_ids: set[int]) -> None:
+def _report_jobs(scheduler, output, job_ids: set[int], *, fatal: bool = False) -> None:
+    failed_jobs = job_ids if fatal else set()
     scheduler.update_from_output(
         output,
         create_model_runner_output(
             [],
             kv_connector_worker_meta=OffloadingWorkerMetadata(
-                completed_jobs=dict.fromkeys(job_ids, 1)
+                completed_jobs=dict.fromkeys(job_ids, 1),
+                failed_jobs=failed_jobs,
+                fatal_jobs=failed_jobs,
             ),
         ),
     )
@@ -3037,6 +3124,40 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         assert not scheduler.has_requests()
         promoted = manager.lookup(key, ctx) is not LookupResult.MISS
         assert promoted is promotes
+        manager.on_request_finished(ctx)
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("fatal_before_reset", [False, True])
+def test_cache_reset_never_promotes_after_a_flushed_job_fails_fatally(
+    fatal_before_reset: bool,
+):
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}], num_workers=2
+    )
+    try:
+        flushed = _store_in_flight(scheduler)
+        ctx = ReqContext(req_id="peer")
+        manager.on_new_request(ctx)
+        key = make_offload_key(b"secondary-only", 0)
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+        secondary.chunks[key] = True
+
+        if fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed, fatal=True)
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        if not fatal_before_reset:
+            _report_jobs(scheduler, scheduler.schedule(), flushed, fatal=True)
+        assert scheduler.has_requests()
+        _report_jobs(scheduler, scheduler.schedule(), flushed)
+
+        assert not scheduler.has_requests()
+        assert manager.lookup(key, ctx) is LookupResult.MISS
+        assert scheduler.reset_prefix_cache(reset_connector=True)
+        assert not scheduler.has_requests()
+        assert manager.lookup(key, ctx) is LookupResult.MISS
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()
@@ -3192,9 +3313,9 @@ def test_scheduler_reports_allocation_failure(request_runner):
     runner.run(decoded_tokens=[EOS_TOKEN_ID])
 
     reduced = _reduce_kv_connector_stats(runner)
-    # One attempt, while the request runs. The finished request's declined
-    # offer is a deferral: its drain is offered again on later steps.
-    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+    # One attempt while the request runs, and one for its drain, abandoned
+    # with no pending work.
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
 
 
 def _consume_at_most(capacities: Iterable[int]):
@@ -3413,6 +3534,8 @@ def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+    _as_mock(scheduler.manager.on_step_end).side_effect = None
+    _as_mock(scheduler.manager.on_step_end).return_value = StepResult(pending=True)
 
     def step(index: int, finished: set[str] | None = None):
         output = SchedulerOutput.make_empty()
@@ -3742,6 +3865,57 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
 
         assert stored(request) == [True, True, True, False]
         assert stored(other) == [False]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
+    """A drain that the request's own chunks leave no room for is abandoned
+    once no work is pending, so the request's invalidation applies."""
+    config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=32,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        },
+    )
+    config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(config, num_blocks=16)
+    try:
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        request = create_request(
+            request_id=1, num_tokens=16, block_size=4, max_tokens=1
+        )
+        action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+        request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
+        scheduler.add_request(request)
+
+        for _ in range(2):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    [request] if output.num_scheduled_tokens else [],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.store_jobs, 1)
+                    ),
+                ),
+            )
+
+        assert request.is_finished()
+        ctx = ReqContext(req_id="lookup")
+        assert all(
+            manager.lookup(make_offload_key(h, 0), ctx) is LookupResult.MISS
+            for h in request.block_hashes
+        )
     finally:
         scheduler.shutdown()
 
@@ -6666,11 +6840,13 @@ def test_async_load_fences_block_writes(
     )
     load_destinations = set(load.dst_spec.block_ids.tolist())
     reserved_blocks = set(reserved_group_blocks) - load_destinations - {0}
-    overlapping_stores = {
-        store_id
-        for store_id, sources in sources_by_job.items()
-        if sources & reserved_blocks
-    }
+
+    def stores_overwritten_by(blocks: set[int]) -> set[int]:
+        return {
+            store_id for store_id, sources in sources_by_job.items() if sources & blocks
+        }
+
+    overlapping_stores = stores_overwritten_by(reserved_blocks)
     assert overlapping_stores
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
@@ -6679,7 +6855,10 @@ def test_async_load_fences_block_writes(
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        consumer_blocks = scheduler.kv_cache_manager.get_block_ids(consumer.request_id)
+        assert metadata.jobs_to_flush == stores_overwritten_by(
+            set().union(*consumer_blocks)
+        )
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -6713,7 +6892,9 @@ def test_async_load_fences_block_writes(
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
     assert metadata.jobs_to_flush == (
-        set() if store_finishes_during_load else overlapping_stores
+        set()
+        if store_finishes_during_load
+        else stores_overwritten_by(set().union(*new_req.block_ids))
     )
 
 
@@ -7749,6 +7930,61 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
     )
 
 
+@pytest.mark.parametrize(
+    ("sliding_window", "expected_window_chunks"),
+    [(8, 2), (9, 2), (12, 3), (13, 3)],
+)
+def test_swa_lookup_matches_stored_replay_tail(
+    request_runner, sliding_window: int, expected_window_chunks: int
+):
+    """Replay hits the stored SWA tail when sliding_window is k * chunk + 1.
+
+    Attention includes the query token, so the store path keeps
+    cdiv(sliding_window - 1, tokens_per_chunk) chunks at the replay boundary.
+    The lookup window must match that tail rather than demanding one extra
+    chunk.
+    """
+    full_attn_block_size = 16
+    swa_block_size = 4
+    prompt_tokens = 65  # 4 full-attention blocks (64 tokens) + 1 query token
+
+    runner = request_runner(
+        block_size=swa_block_size,
+        num_gpu_blocks=200,
+        async_scheduling=False,
+        kv_cache_groups=_full_and_swa_groups(
+            full_attn_block_size, swa_block_size, sliding_window
+        ),
+        retention_interval=0,
+    )
+
+    num_swa_blocks = (prompt_tokens - 1) // swa_block_size
+    expected_swa_tail = tuple(
+        (1, idx)
+        for idx in range(num_swa_blocks - expected_window_chunks, num_swa_blocks)
+    )
+    expected_blocks = ((0, 0), (0, 1), (0, 2), (0, 3), *expected_swa_tail)
+
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0])
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_blocks)
+
+    runner.scheduler.reset_prefix_cache()
+    runner.new_request(token_ids=[0] * prompt_tokens)
+    runner.manager.lookup.side_effect = lambda key, ctx: (
+        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+    )
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected_blocks)
+    swa_config = runner.connector_scheduler.config.kv_group_configs[1]
+    assert swa_config.sliding_window_size_in_chunks == expected_window_chunks
+
+
 def _full_and_swa_groups(
     full_attn_block_size: int, swa_block_size: int, sliding_window: int
 ) -> list[KVCacheGroup]:
@@ -8685,7 +8921,10 @@ class TestEagle:
                 mm_features=[],
                 sampling_params=None,
                 pooling_params=None,
-                block_ids=(full_block_ids, swa_block_ids),
+                packed_block_ids=(
+                    array("i", full_block_ids),
+                    array("i", swa_block_ids),
+                ),
                 num_computed_tokens=0,
                 lora_request=None,
                 prefill_token_ids=[],
@@ -8949,7 +9188,7 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (1, 0)),
-        expected_flushed=((1, 0),),
+        expected_flushed=((0, 0), (1, 0)),
     )
 
     # Verify fence is empty after full lifecycle (cleanup happened).

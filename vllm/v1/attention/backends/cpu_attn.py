@@ -345,7 +345,6 @@ class CPUAttentionBackendImpl(AttentionImpl):
         else:
             self.sliding_window = sliding_window
         self.kv_cache_dtype = kv_cache_dtype
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
 
         self.attn_type = attn_type
 
