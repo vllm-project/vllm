@@ -2683,6 +2683,30 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        kv_connector_output = model_runner_output.kv_connector_output
+        if (
+            kv_connector_output is not None
+            and kv_connector_output.load_failure_reports
+            and len(self.kv_cache_config.kv_cache_groups) > 1
+        ):
+            # Structured load-failure reports name failed blocks by flat
+            # block IDs, which are only unique within a KV cache group.
+            # Reject the whole step at the boundary -- before any model
+            # output is consumed or published and before any request,
+            # cache, or token state is mutated -- with the same
+            # unsupported-layout failure semantics as the flat
+            # invalid_block_ids channel. A request-scoped fallback cannot
+            # make an ambiguous multi-group report safe for shared
+            # consumers.
+            raise RuntimeError(
+                "A KV connector reported structured load-failure reports "
+                "(load_failure_reports), which are not supported for "
+                "models with multiple KV cache groups: block IDs are only "
+                "unique within a KV cache group. Connectors must report "
+                "failed requests via KVConnectorTransferResults.failed_recving "
+                "(asynchronous loads) or failed_sync_recving (synchronous "
+                "loads) instead."
+            )
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
@@ -2700,7 +2724,6 @@ class Scheduler(SchedulerInterface):
         num_verified_tokens_per_req = model_runner_output.num_verified_tokens_per_req
         pooler_outputs = model_runner_output.pooler_output
         num_nans_in_logits = model_runner_output.num_nans_in_logits
-        kv_connector_output = model_runner_output.kv_connector_output
         ec_connector_output = model_runner_output.ec_connector_output
         cudagraph_stats = model_runner_output.cudagraph_stats
         if self.aux_output_connector is not None:
@@ -4370,6 +4393,10 @@ class Scheduler(SchedulerInterface):
         never an engine-wide crash (a nonconforming connector is loud
         but survivable). Reports for unknown or finished requests are
         dropped loudly.
+
+        Multi-group layouts are not interpretable here: update_from_output
+        rejects the whole step at the boundary before this handler runs
+        (flat block IDs are only unique within a KV cache group).
         """
         reports_by_req: dict[str, list[KVLoadFailureReport]] = {}
         for report in reports:
@@ -4390,25 +4417,10 @@ class Scheduler(SchedulerInterface):
                 if kv_transfer_config is not None
                 else None
             )
-            if len(self.kv_cache_config.kv_cache_groups) > 1:
-                # Group-aware consumer invalidation is out of scope for
-                # this channel: reject the structured-report path itself
-                # as unsupported for the layout, up front, rather than
-                # running a single-group refusal that could be read as
-                # fail-closed coverage. The reporting request still
-                # fails closed to its policy's fallback; the flat
-                # per-block channel keeps its own multi-group guard.
-                consumers = self._reject_uninterpretable_reports(
-                    request,
-                    reports_by_req[req_id],
-                    "structured load-failure reports on a multi-group KV "
-                    "layout (group-aware consumer invalidation is not "
-                    "supported by this channel)",
-                    mark_external_untrusted=True,
-                )
-                failed.add(req_id)
-                failed.update(consumers)
-                continue
+            # update_from_output rejects multi-group layouts at the
+            # step boundary before this handler runs: the reports name
+            # blocks by flat block IDs, which are only unique within a
+            # KV cache group.
             consumers = self._reject_uninterpretable_reports(
                 request,
                 reports_by_req[req_id],
@@ -4520,7 +4532,7 @@ class Scheduler(SchedulerInterface):
     ) -> set[str]:
         """Request-scoped fail-closed fallback for uninterpretable report
         evidence (malformed, divergent across ranks, or arriving under a
-        policy that cannot consume it).
+        policy that cannot consume it) on a single-group layout.
 
         The reporting channel is transport-only until the repair policy
         interprets it: without the repair policy's certification
@@ -4533,17 +4545,14 @@ class Scheduler(SchedulerInterface):
         invalidates the request's external claim, never the request
         itself and never the engine.
 
+        Multi-group layouts never reach this handler: update_from_output
+        rejects the whole step at the boundary first.
+
         Returns the OTHER requests rewound as consumers of the failed
-        blocks (empty when the single-group walk does not apply).
+        blocks.
         """
-        # Flatten across KV cache groups: hybrid layouts reach this path
-        # too (the battery refuses them per request, but the refusal
-        # itself must not crash on the single-group unpack).
         consumers: set[str] = set()
-        req_block_ids_groups = self.kv_cache_manager.get_block_ids(request.request_id)
-        req_block_ids = [
-            block_id for group in req_block_ids_groups for block_id in group
-        ]
+        (req_block_ids,) = self.kv_cache_manager.get_block_ids(request.request_id)
         blocks_to_evict = set(req_block_ids)
         self.kv_cache_manager.evict_blocks(blocks_to_evict)
         request.num_computed_tokens = 0
@@ -4554,29 +4563,15 @@ class Scheduler(SchedulerInterface):
         # attended-over. Rewind every consumer below the failed blocks
         # and evict them -- including the blocks a MALFORMED report
         # names (bounded to the reporting request's own table, so a
-        # fabricated id cannot rewind an unrelated request). The walk is
-        # single-group, so hybrid layouts skip it; their hash entries
-        # were already cleared by the direct eviction above.
-        if len(req_block_ids_groups) != 1:
-            logger.warning(
-                "Consumer rewind skipped for req=%s: hybrid (multi-group) KV "
-                "layouts are outside the reporting channel's single-group "
-                "consumer walk (the flat per-block channel refuses them "
-                "outright); the hash entries were cleared by the eviction "
-                "above, but already-matched consumers are not rewound.",
-                request.request_id,
-            )
-        else:
-            table = set(req_block_ids)
-            failed_block_ids = {
-                block_id
-                for report in reports
-                for block_id in report.failed_block_ids
-                if block_id in table
-            }
-            consumers = self._invalidate_failed_blocks_for_consumers(
-                failed_block_ids
-            )
+        # fabricated id cannot rewind an unrelated request).
+        table = set(req_block_ids)
+        failed_block_ids = {
+            block_id
+            for report in reports
+            for block_id in report.failed_block_ids
+            if block_id in table
+        }
+        consumers = self._invalidate_failed_blocks_for_consumers(failed_block_ids)
         # The async schedule-ahead may have left placeholder accounting
         # for in-flight steps whose outputs are computed over the failed
         # claim: arm the preemption path's stale-output machinery so they
