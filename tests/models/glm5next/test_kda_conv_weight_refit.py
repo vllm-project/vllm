@@ -16,6 +16,7 @@ from transformers import Glm5NextConfig, Glm5NextTextConfig
 
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.lora.layers import ColumnParallelLinearWithLoRA
+from vllm.model_executor.model_loader.reload import finish_reload, start_reload
 from vllm.model_executor.model_loader.reload.layerwise import (
     finalize_layerwise_reload,
     initialize_layerwise_reload,
@@ -55,7 +56,8 @@ def test_fused_conv_loads_checkpoint_shards_in_qkv_order(conv1d):
 
 
 def test_model_refits_lora_wrapped_conv(dist_init, tmp_path):
-    """Plain HF shard names must update the actual packed parameter after wrapping."""
+    """A refit after LoRA wrapping takes plain HF shard names and updates the
+    packed parameter, and the wrapper stays in place."""
     text_config = Glm5NextTextConfig(
         vocab_size=32,
         pad_token_id=0,
@@ -86,15 +88,19 @@ def test_model_refits_lora_wrapped_conv(dist_init, tmp_path):
     )
     with set_current_vllm_config(config):
         model = Glm5NextModel(vllm_config=config)
+        record_metadata_for_reloading(model)
         attn = model.layers[0].self_attn
-        attn.conv1d = ColumnParallelLinearWithLoRA(attn.conv1d)
+        attn.conv1d = wrapper = ColumnParallelLinearWithLoRA(attn.conv1d)
         weights = _checkpoint_weights(seed=0)
+        start_reload(model)
         loaded = model.load_weights(
             (f"layers.0.self_attn.{part}_conv1d.weight", weight)
             for part, weight in zip("qkv", weights, strict=True)
         )
-    assert loaded == {"layers.0.self_attn.conv1d.base_layer.weight"}
-    assert torch.equal(_kernel_view(attn.conv1d), torch.cat(weights).squeeze(1))
+        finish_reload(model, config.model_config, torch.device("cpu"))
+    assert loaded == {"layers.0.self_attn.conv1d.weight"}
+    assert attn.conv1d is wrapper
+    assert torch.equal(_kernel_view(wrapper), torch.cat(weights).squeeze(1))
 
 
 def test_refit_updates_fused_conv_without_moving_it(conv1d):

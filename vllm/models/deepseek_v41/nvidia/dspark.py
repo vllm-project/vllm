@@ -45,13 +45,17 @@ from vllm.model_executor.models.qwen3_dspark import (
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import extract_layer_index, maybe_prefix
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
     sp_shard,
 )
 from vllm.models.deepseek_v4.common.eplb_util import collect_moe_layers
-from vllm.models.deepseek_v4.nvidia.dspark import _duplicate_context_wkv_weights
+from vllm.models.deepseek_v4.common.spec_decode import (
+    context_wkv_quant_config,
+    duplicate_context_wkv_weights,
+)
 
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .model import (
@@ -59,6 +63,7 @@ from .model import (
     DeepseekV4MixtureOfExperts,
     DeepseekV4Model,
     DeepseekV4MoE,
+    DeepseekV41LLMForCausalLM,
     _linear_scale_param_name,
     _use_mega_gate,
     _use_sequence_parallel,
@@ -75,7 +80,6 @@ from .ops.mhc import (
 )
 from .specialized_decode import decode_backend, register_draft
 from .specialized_decode.ampere import is_ampere
-from .specialized_decode.hopper import is_hopper
 
 if TYPE_CHECKING:
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
@@ -131,6 +135,7 @@ class DSparkDeepseekV4Model(nn.Module):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=get_runtime_scratch_device(),
         )
 
         current_vllm_config = get_current_vllm_config()
@@ -139,17 +144,17 @@ class DSparkDeepseekV4Model(nn.Module):
         run_gemm_rs = maybe_init_gemm_rs(
             current_vllm_config, self.use_sequence_parallel
         )
-        # SM80 and SM90 compute the draft layers' mHC coefficients on a side
-        # stream too, as the target's.
+        # SM80 computes the draft layers' mHC coefficients on a side stream
+        # too, as the target's.
         mhc_stream = (
             torch.cuda.Stream()
             if supports_ampere_mhc_overlap(current_vllm_config)
             else None
         )
         # The draft layers' boundaries take the TP all-reduce with the
-        # target's kernel: SM80's two-shot one, and SM90's fused one up to its
-        # rows. Their MoE (top-3) finalizes itself: the kernels' fused top-k
-        # finalize is built for the target's top-6.
+        # target's kernel: SM80's two-shot one. Their MoE (top-3) finalizes
+        # itself: the kernels' fused top-k finalize is built for the target's
+        # top-6.
         self.fuse_mhc_all_reduce = (
             mhc_stream is not None
             and not self.use_sequence_parallel
@@ -173,7 +178,10 @@ class DSparkDeepseekV4Model(nn.Module):
             [config.head_dim] * self.num_dspark_layers,
             bias=False,
             return_bias=False,
-            quant_config=vllm_config.quant_config,
+            quant_config=context_wkv_quant_config(
+                vllm_config.quant_config,
+                maybe_prefix(prefix, f"layers.{self.num_hidden_layers}.attn.wkv"),
+            ),
             prefix=maybe_prefix(prefix, "context_wkv_proj"),
             disable_tp=True,
         )
@@ -342,6 +350,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
     # Full-vocab draft: draft ids are target ids, no remapping needed.
     draft_id_to_target_id = None
 
+    packed_modules_mapping = DeepseekV41LLMForCausalLM.packed_modules_mapping
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         assert vllm_config.speculative_config is not None
@@ -364,7 +374,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             prefix=maybe_prefix(prefix, "lm_head"),
         )
         logits_processor_cls = LogitsProcessor
-        if is_ampere() or is_hopper():
+        if is_ampere():
             from .specialized_decode.ampere.columns import (
                 AmpereLogitsProcessor,
                 column_gathers_ready,
@@ -385,8 +395,8 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             register_draft(self)
         # additional_config={"dspark_fused_markov": true}, implied by the
         # specialized decode, replaces the speculator's loop when it would
-        # sample a full draft-logits cache with plain Gumbel noise. SM80 and
-        # SM90 replace it unless the option is false.
+        # sample a full draft-logits cache with plain Gumbel noise. SM80
+        # replaces it unless the option is false.
         spec_config = vllm_config.speculative_config
         extra = vllm_config.additional_config
         if not isinstance(extra, dict):
@@ -394,7 +404,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         if (
             (
                 specialized_decode_requested
-                or extra.get("dspark_fused_markov", is_ampere() or is_hopper())
+                or extra.get("dspark_fused_markov", is_ampere())
             )
             and spec_config.draft_sample_method == "probabilistic"
             and not spec_config.enable_adaptive_verification
@@ -586,7 +596,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
 
-        weights = _duplicate_context_wkv_weights(weights, len(self.model.layers))
+        weights = duplicate_context_wkv_weights(weights, len(self.model.layers))
         for name, loaded_weight in weights:
             mapped = self._remap_dspark_name(name)
             if mapped is None:

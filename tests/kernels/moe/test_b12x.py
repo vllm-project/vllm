@@ -179,6 +179,7 @@ def _make_b12x_moe_kernel(
     topk: int,
     activation: MoEActivation,
     quant_config: FusedMoEQuantConfig,
+    layers: list | None = None,
     csf_scales: bool = False,
 ) -> mk.FusedMoEKernel:
     num_experts = w1.shape[0]
@@ -215,6 +216,8 @@ def _make_b12x_moe_kernel(
             layer.w13_input_scale = 1.0 / quant_config.a1_gscale
             layer.w2_input_scale = 1.0 / quant_config.a2_gscale
     experts.process_weights_after_loading(layer)
+    if layers is not None:
+        layers.append(layer)
     return mk.FusedMoEKernel(
         maybe_make_prepare_finalize(
             moe=moe_config,
@@ -397,6 +400,53 @@ def test_b12x_moe_config_support(
     assert (supported, reason) == (expected_reason is None, expected_reason)
 
 
+_COMPACT_N64_REASON = (
+    "compact N64 MXFP4 W4A8 (per-rank intermediate size 64 modulo 128) "
+    "supports only BF16 input and SiLU"
+)
+
+
+@pytest.mark.parametrize(
+    "intermediate_size,in_dtype,activation,expected_reason",
+    [
+        (192, torch.bfloat16, MoEActivation.SILU, None),
+        (192, torch.float16, MoEActivation.SILU, _COMPACT_N64_REASON),
+        (192, torch.bfloat16, MoEActivation.SITU, _COMPACT_N64_REASON),
+        (192, torch.float16, MoEActivation.SITU, _COMPACT_N64_REASON),
+        (256, torch.float16, MoEActivation.SILU, None),
+        (256, torch.bfloat16, MoEActivation.SITU, None),
+        (256, torch.float16, MoEActivation.SITU, None),
+    ],
+)
+def test_b12x_mxfp4_w4a8_compact_n64_support(
+    monkeypatch: pytest.MonkeyPatch,
+    intermediate_size: int,
+    in_dtype: torch.dtype,
+    activation: MoEActivation,
+    expected_reason: str | None,
+) -> None:
+    monkeypatch.setattr(B12xExperts, "_supports_current_device", lambda: True)
+    config = make_dummy_moe_config(
+        hidden_dim=256,
+        intermediate_size=intermediate_size,
+        in_dtype=in_dtype,
+        activation=activation,
+    )
+    # The kernel supports SiTU only with these parameters.
+    config.activation_situ_beta = 4.0
+    config.activation_situ_linear_beta = 25.0
+
+    supported, reason = B12xExperts.is_supported_config(
+        B12xExperts,
+        config,
+        kMxfp4Static,
+        kMxfp8Dynamic,
+        mk.FusedMoEActivationFormat.Standard,
+    )
+
+    assert (supported, reason) == (expected_reason is None, expected_reason)
+
+
 @pytest.mark.parametrize(
     "activation_key,force_a16,expected_backend",
     [
@@ -523,55 +573,58 @@ def test_deepseek_v4_flashinfer_cutlass_falls_through_to_w4a8(
     assert experts_cls is FlashInferExperts
 
 
-def test_compressed_tensors_mxfp4_preserves_checkpoint_packing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
-        compressed_tensors_moe_w4a4_mxfp4 as ct_mxfp4,
+@pytest.mark.parametrize("backend", mxfp4_oracle.B12X_BACKENDS)
+def test_compressed_tensors_mxfp4_preserves_checkpoint_packing(backend) -> None:
+    """The shared b12x converter preserves packed CT and INC checkpoint bytes."""
+    generator = torch.Generator().manual_seed(0)
+    tensors = [
+        torch.randint(0, 256, shape, dtype=torch.uint8, generator=generator)
+        for shape in ((2, 64, 32), (2, 64, 16), (2, 64, 2), (2, 64, 1))
+    ]
+    w13, w2, s13, s2 = tensors
+    converted = mxfp4_oracle.convert_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=backend,
+        experts_cls=mxfp4_oracle.backend_to_kernel_cls(backend)[0],
+        layer=torch.nn.Module(),
+        w13_weight=w13,
+        w2_weight=w2,
+        w13_weight_scale=s13,
+        w2_weight_scale=s2,
     )
+    for actual, expected in zip(converted[:4], tensors):
+        assert actual.data_ptr() == expected.data_ptr()
+        assert torch.equal(actual, expected)
 
-    monkeypatch.setattr(
-        ct_mxfp4.CutlassExpertsMxfp4,
-        "_supports_current_device",
-        lambda: False,
-    )
-    monkeypatch.setattr(
-        ct_mxfp4,
-        "select_mxfp4_moe_backend",
-        lambda moe: (Mxfp4MoeBackend.B12X_MXFP4_MXFP8, B12xExperts),
-    )
-    monkeypatch.setattr(
-        ct_mxfp4,
-        "prepare_moe_fp4_layer_for_marlin",
-        lambda layer: pytest.fail("b12x must not use Marlin packing"),
-    )
-    moe_config = SimpleNamespace(w13_num_shards=2, moe_backend="b12x")
-    method = ct_mxfp4.CompressedTensorsW4A4Mxfp4MoEMethod(moe_config)
-    processed_layers: list[torch.nn.Module] = []
-    fake_experts = SimpleNamespace(
-        process_weights_after_loading=processed_layers.append,
-        keep_constants=lambda layer: None,
-    )
-    kernel = SimpleNamespace(fused_experts=fake_experts)
-    monkeypatch.setattr(method, "get_fused_moe_quant_config", lambda _: object())
-    monkeypatch.setattr(ct_mxfp4, "make_mxfp4_moe_kernel", lambda **_: kernel)
-    layer = torch.nn.Module()
-    layer._expert_routing_tables = lambda: ()
-    method.create_weights(
-        layer,
-        num_experts=2,
-        hidden_size=64,
-        intermediate_size_per_partition=32,
-        params_dtype=torch.bfloat16,
-    )
-    w13_packed_data = layer.w13_weight_packed.data
-    w2_packed_data = layer.w2_weight_packed.data
 
-    method.process_weights_after_loading(layer)
+@pytest.mark.parametrize(
+    "activation,strict,force_a16,expected",
+    [
+        ("default", False, False, list(mxfp4_oracle.B12X_BACKENDS)),
+        ("default", False, True, [Mxfp4MoeBackend.B12X_MXFP4_BF16]),
+        (None, False, False, [Mxfp4MoeBackend.B12X_MXFP4_BF16]),
+        ("mxfp8", True, False, [Mxfp4MoeBackend.B12X_MXFP4_MXFP8]),
+        ("mxfp4", True, False, []),
+    ],
+)
+def test_b12x_packed_mxfp4_precision_policy(
+    default_vllm_config,
+    monkeypatch,
+    activation,
+    strict,
+    force_a16,
+    expected,
+):
+    """b12x keeps its default precision while honoring explicit overrides."""
+    from vllm.config.quantization import QuantSpec, layer_target_spec_scope
 
-    assert layer.w13_weight.data.data_ptr() == w13_packed_data.data_ptr()
-    assert layer.w2_weight.data.data_ptr() == w2_packed_data.data_ptr()
-    assert processed_layers == [layer]
+    monkeypatch.setitem(vars(mxfp4_oracle.envs), "VLLM_STRICT_QUANT_SCHEME", strict)
+    monkeypatch.setitem(
+        vars(mxfp4_oracle.envs), "VLLM_B12X_MOE_FP4_FORCE_A16", force_a16
+    )
+    spec = None if activation == "default" else QuantSpec(activation=activation)
+    with layer_target_spec_scope(spec):
+        key = mxfp4_oracle._resolve_activation_key(mxfp4_oracle.kMxfp4Dynamic)
+        assert mxfp4_oracle._get_requested_backends("b12x", key) == expected
 
 
 def test_b12x_mxfp4_falls_back_to_a16(
@@ -710,13 +763,15 @@ def test_b12x_nvfp4_force_a16_updates_quant_config(
     assert quant_config.quant_dtype == expected_quant_dtype
 
 
-def test_b12x_nvfp4_force_a16_updates_weight_preparation(
+@pytest.mark.parametrize("force_a16", [False, True])
+def test_b12x_nvfp4_reorders_w13(
     monkeypatch: pytest.MonkeyPatch,
+    force_a16: bool,
 ) -> None:
     monkeypatch.setattr(
         nvfp4_oracle.envs,
         "VLLM_B12X_MOE_FP4_FORCE_A16",
-        True,
+        force_a16,
     )
     reorder_w13 = None
 
@@ -889,6 +944,59 @@ def test_b12x_moe_warmup_runs_each_planner_regime_once(
     assert warmed == 3
     assert planned_tokens == [1, 3, 8]
     assert launched_tokens == planned_tokens
+
+
+def test_b12x_native_warmup_plans_counts_above_max_for_every_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prepared = SimpleNamespace(
+        num_experts=4,
+        hidden_size=128,
+        intermediate_size=192,
+        w1_fp4=torch.empty(0),
+    )
+    prepared_capacities: list[list[int]] = []
+
+    def make_experts() -> B12xExperts:
+        experts = B12xExperts(
+            make_dummy_moe_config(
+                num_experts=4,
+                experts_per_token=2,
+                hidden_dim=128,
+                intermediate_size=192,
+                max_num_tokens=8,
+            ),
+            _quant_config("mxfp4", None),
+        )
+        experts._prepared_experts = prepared
+        experts._native_experts = object()
+
+        def prepare_native_plans(capacities, plan_key):
+            capacities = list(capacities)
+            prepared_capacities.append(capacities)
+            for count in capacities:
+                experts._plans[(count, *plan_key)] = object()
+
+        monkeypatch.setattr(experts, "_prepare_native_plans", prepare_native_plans)
+        return experts
+
+    monkeypatch.setattr(b12x, "_require_b12x_fused_moe", lambda: object())
+    monkeypatch.setattr(b12x, "_is_current_stream_capturing", lambda: False)
+    layer = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        apply_router_weight_on_input=False,
+    )
+    units = []
+    all_experts = [make_experts(), make_experts()]
+    for experts in all_experts:
+        units.append(experts.get_b12x_warmup_unit(layer, (1, 8, 12), torch.bfloat16))
+
+    assert units[0].key == units[1].key
+    for experts in all_experts:
+        assert (12, 2, MoEActivation.SILU, False) in experts._plans
+        assert (8, 2, MoEActivation.SILU, False) not in experts._plans
+    # Only the exact capacity above the maximum is planned.
+    assert prepared_capacities == [[12], [12]]
 
 
 def test_b12x_moe_reload_reprepares_current_parameters(
@@ -1083,9 +1191,10 @@ def _make_b12x_moe_case(
     activation: MoEActivation = MoEActivation.SILU,
     tokens: int = 16,
     seed: int = 19,
+    intermediate_size: int = 128,
 ) -> _B12xMoeCase:
     set_random_seed(seed)
-    num_experts, hidden_size, intermediate_size = 4, 512, 128
+    num_experts, hidden_size = 4, 512
     dtype = torch.bfloat16
     hidden_states = torch.randn((tokens, hidden_size), device="cuda", dtype=dtype) / 10
     w1_rows = 2 * intermediate_size if activation.is_gated else intermediate_size
@@ -1162,7 +1271,7 @@ def _make_b12x_moe_case(
             1.0 / w2_global_scale,
             input_scale,
             is_act_and_mul=activation.is_gated,
-            reorder_w13=activation_dtype is None and activation.is_gated,
+            reorder_w13=True,
         )
         w1_q, w1_scale, w1_alpha, a1_scale = prepared[:4]
         w2_q, w2_scale, w2_alpha, a2_scale = prepared[4:]
@@ -1470,7 +1579,7 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
                 alpha,
                 input_scale,
                 is_act_and_mul=True,
-                reorder_w13=csf_scales,
+                reorder_w13=True,
             )
             if csf_scales:
                 expected_scales = (prepared[1].clone(), prepared[5].clone())
@@ -1554,3 +1663,78 @@ def test_b12x_compressed_csf_scales_match_decoded_scales(
             torch.testing.assert_close(
                 output, apply(False, tokens), rtol=0, atol=tolerance[tokens]
             )
+
+
+@pytest.mark.skipif(not _has_b12x_moe(), reason="requires b12x MoE on SM120")
+@pytest.mark.parametrize("intermediate_size", [192, 256])
+@torch.inference_mode()
+def test_b12x_mxfp4_w4a8_prepared_runs(workspace_init, intermediate_size) -> None:
+    # W4A8 MXFP4 runs through the prepared native path. b12x repacks 192, which
+    # is 64 modulo 128, to compact N64 weights; 256 keeps full N128 tiles.
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        case = _make_b12x_moe_case(
+            "mxfp4", "mxfp8", intermediate_size=intermediate_size
+        )
+        reference = torch_moe(
+            case.hidden_states,
+            case.w1_ref,
+            case.w2_ref,
+            case.score,
+            case.topk,
+            activation=case.activation,
+        )
+        num_experts = case.w1.shape[0]
+        w1_scale, w2_scale = case.quant_config.w1_scale, case.quant_config.w2_scale
+        assert w1_scale is not None and w2_scale is not None
+        w1_orig, w2_orig = case.w1.clone(), case.w2.clone()
+        w1_scale_orig, w2_scale_orig = w1_scale.clone(), w2_scale.clone()
+        layers: list = []
+        kernel = _make_b12x_moe_kernel(
+            case.hidden_states,
+            case.w1,
+            case.w2,
+            case.topk,
+            case.activation,
+            case.quant_config,
+            layers,
+        )
+        (layer,) = layers
+        experts = kernel.impl.fused_experts
+        assert isinstance(experts, B12xExperts)
+        topk_weights, topk_ids, _ = fused_topk(
+            case.hidden_states, case.score, case.topk, renormalize=False
+        )
+
+        def apply() -> torch.Tensor:
+            return kernel.apply(
+                hidden_states=case.hidden_states,
+                w1=case.w1,
+                w2=case.w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=case.activation,
+                global_num_experts=num_experts,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+
+        experts.warmup_launches(layer, token_counts=(1, 16, 64))
+        outputs = [apply()]
+        assert getattr(experts, "_native_experts", None) is not None
+        # Reload the weights, as a weight update does, and run again.
+        # The first load repacks the weights in place; reload from pristine copies.
+        layer.w13_weight, layer.w2_weight = w1_orig.clone(), w2_orig.clone()
+        layer.w13_weight_scale = w1_scale_orig.clone()
+        layer.w2_weight_scale = w2_scale_orig.clone()
+        experts.process_weights_after_loading(layer)
+        assert getattr(experts, "_native_experts", None) is not None
+        outputs.append(apply())
+
+    for output in outputs:
+        torch.testing.assert_close(output, reference, atol=2e-1, rtol=2e-1)
+        cosine = torch.nn.functional.cosine_similarity(
+            output.flatten().float(), reference.flatten().float(), dim=0
+        )
+        assert cosine > 0.99
