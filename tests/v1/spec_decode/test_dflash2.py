@@ -190,6 +190,8 @@ def test_beam_fused_context_kv(rows, heads):
 @pytest.mark.parametrize("cache_dtype", ["fp8_e4m3", "fp8_e5m2"])
 def test_beam_fp8_context_cache_matches_backend_and_replays(rows, cache_dtype):
     """Quantize rounded context K/V with each layer's live scales and slot mask."""
+    if cache_dtype == "fp8_e4m3" and not current_platform.has_device_capability(89):
+        pytest.skip("Triton fp8e4nv requires SM89+")
     from vllm import _custom_ops as ops
     from vllm.models.common.ops.draft_context_kv import store_context_kv
 

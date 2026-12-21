@@ -364,6 +364,12 @@ class DFlash2BeamModel(nn.Module):
             return_bias=False,
         )
         self.hidden_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        kv_dtypes = {layer.self_attn.attn.kv_cache_dtype for layer in self.layers}
+        if not ContextKVWriter.supported(kv_dtypes):
+            raise ValueError(
+                "DFlash2BeamModel requires SM89+ for FP8 E4M3 KV caches "
+                f"(got {sorted(kv_dtypes)})."
+            )
         self._context_kv_writer = ContextKVWriter()
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.candidate_selector = DFlash2BeamCandidateSelector(
