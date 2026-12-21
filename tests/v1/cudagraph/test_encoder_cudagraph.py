@@ -2946,6 +2946,13 @@ class TestFireRedASR2EncoderCudaGraph:
         for out, ref in zip(first, saved):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("frame_lens", [[130, 1000, 257], [300]])
+    def test_eager_forward_matches_embed_multimodal(self, frame_lens):
+        mm_kwargs = _make_fireredasr2_mm_kwargs(frame_lens, self.device, self.dtype)
+        actual = self.model.encoder_eager_forward(mm_kwargs)
+        expected = self.model.embed_multimodal(**mm_kwargs)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
 
 # ---------------------------------------------------------------------------
 # Nemotron-Parse encoder

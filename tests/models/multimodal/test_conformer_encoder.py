@@ -10,7 +10,10 @@ from vllm.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.model_executor.models.conformer_encoder import RelPosMultiHeadAttention
+from vllm.model_executor.models.conformer_encoder import (
+    ConformerEncoder,
+    RelPosMultiHeadAttention,
+)
 
 pytestmark = pytest.mark.cpu_test
 
@@ -109,3 +112,28 @@ def test_relative_attention_matches_reference(tp1_cpu, sequence: int) -> None:
     assert attention.shape == (batch, heads, sequence, sequence)
     assert output.is_contiguous()
     assert attention.is_contiguous()
+
+
+@pytest.mark.parametrize("pad", [True, False])
+def test_conformer_encoder_split_forward_matches_forward(tp1_cpu, pad: bool) -> None:
+    torch.manual_seed(0)
+    encoder = ConformerEncoder(
+        idim=80, n_layers_enc=2, n_head=4, d_model=32, kernel_size=7
+    ).eval()
+    with torch.no_grad():
+        for parameter in encoder.parameters():
+            parameter.uniform_(-0.1, 0.1)
+
+    lengths = torch.tensor([37, 20], dtype=torch.int32)
+    features = torch.randn(2, int(lengths.max().item()), 80)
+
+    with torch.inference_mode():
+        ref_out, ref_lens, ref_mask = encoder(features, lengths, pad=pad)
+        hidden, split_lens, split_mask = encoder.forward_frontend(
+            features, lengths, pad=pad
+        )
+        split_out = encoder.forward_layers(hidden, split_mask)
+
+    assert torch.equal(split_out, ref_out)
+    assert torch.equal(split_lens, ref_lens)
+    assert torch.equal(split_mask, ref_mask)

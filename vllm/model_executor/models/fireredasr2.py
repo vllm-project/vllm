@@ -5,7 +5,6 @@ from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Annotated, Any, cast
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import (
     BatchFeature,
@@ -467,26 +466,16 @@ class FireRedASR2EncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     def _encoder_frontend(
         self, mm_kwargs: dict[str, Any]
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Conv subsampling, as in ConformerEncoder.forward."""
-        encoder = self._audio_encoder()
         speech, speech_lengths = self._batch_audio_features(mm_kwargs)
-        speech = F.pad(
-            speech, (0, 0, 0, encoder.input_preprocessor.context - 1), "constant", 0.0
+        hidden_states, _, mask = self._audio_encoder().forward_frontend(
+            speech, speech_lengths
         )
-        mask = encoder.padding_position_is_0(speech, speech_lengths)
-        hidden_states, _, mask = encoder.input_preprocessor(speech, mask)
         return hidden_states, mask
 
     def _encoder_blocks(
         self, hidden_states: torch.Tensor, mask: torch.Tensor
     ) -> torch.Tensor:
-        """Conformer blocks and adapter, as in ConformerEncoder.forward."""
-        encoder = self._audio_encoder()
-        pos_emb = encoder.positional_encoding(hidden_states)
-        for layer in encoder.layer_stack:
-            hidden_states = layer(
-                hidden_states, pos_emb, slf_attn_mask=mask, pad_mask=mask
-            )
+        hidden_states = self._audio_encoder().forward_layers(hidden_states, mask)
         lengths = mask[:, -1, :].sum(dim=-1)
         output, _ = self.model.encoder_projector(hidden_states, lengths)
         return output
