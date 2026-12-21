@@ -2323,8 +2323,6 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                     #
                     # Store SFC to global memory
                     #
-                    # TODO: Need to think about predicate on it
-                    # if cute.elem_less():
                     cute.autovec_copy(tCrSFC, tCgSFC)
 
                     #

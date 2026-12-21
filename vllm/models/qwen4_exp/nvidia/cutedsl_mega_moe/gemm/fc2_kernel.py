@@ -1740,7 +1740,6 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
                 tTR_tAcc = cute.group_modes(tTR_tAcc, 3, cute.rank(tTR_tAcc))
                 #
                 # Process sub-tiles with vectorized scatter-add
-                # Following TensorRT-LLM's direct G2R (global to register) approach
                 #
                 subtile_cnt = cute.size(tTR_tAcc.shape, mode=[3])
 

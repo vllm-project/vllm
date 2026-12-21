@@ -81,8 +81,8 @@ def qwen4_mega_moe_unsupported_reasons(moe: FusedMoEConfig) -> tuple[str, ...]:
 def validate_qwen4_mega_moe_layer(layer: RoutedExperts) -> None:
     if layer.apply_router_weight_on_input:
         raise ValueError(
-            f"{layer.moe_config.moe_backend} applies the router weights in the "
-            "combine and does not support apply_router_weight_on_input"
+            f"{layer.moe_config.moe_backend} applies the router weights to the "
+            "expert outputs and does not support apply_router_weight_on_input"
         )
 
 
@@ -143,11 +143,16 @@ class Qwen4MegaMoELayer:
         self._weights = weights
         self._routes = routes
 
-    def num_tokens_hint(self, num_tokens: int) -> int:
+    def num_tokens_hint(self) -> int:
         """Token count that selects the kernel variants: the largest step over
         the DP ranks, which every EP rank agrees on."""
         max_dp_tokens = max_num_tokens_across_dp()
-        return num_tokens if max_dp_tokens is None else max_dp_tokens
+        if max_dp_tokens is None:
+            raise RuntimeError(
+                "qwen4_mega_moe needs the DP ranks' token counts from the forward "
+                "context, or an explicit num_tokens_hint"
+            )
+        return max(max_dp_tokens, 1)  # the warmup starts at hint 1
 
     def __call__(
         self,
@@ -158,7 +163,7 @@ class Qwen4MegaMoELayer:
         num_tokens_hint: int | None = None,
     ) -> torch.Tensor:
         if num_tokens_hint is None:
-            num_tokens_hint = self.num_tokens_hint(hidden_states.shape[0])
+            num_tokens_hint = self.num_tokens_hint()
         return self._workspace.run(
             self._weights,
             hidden_states,
@@ -181,7 +186,7 @@ class Qwen4MegaMoELayer:
         call."""
         m = hidden_states.shape[0]
         if num_tokens_hint is None:
-            num_tokens_hint = self.num_tokens_hint(m)
+            num_tokens_hint = self.num_tokens_hint()
         self._workspace.run(
             self._weights,
             hidden_states,

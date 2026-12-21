@@ -41,7 +41,7 @@ vLLM provides multiple communication backends for EP. Use `--all2all-backend` to
 | `deepep_low_latency` | Multi-node decode | CUDA graph support, masked layout, optimized for decode | Decode-dominated workloads, low-latency scenarios |
 | `mooncake_ep` | CUDA decode | Mooncake EP low-latency kernels, elastic buffers, BF16 and blockwise FP8 dispatch | Decode workloads on NVLink or RDMA |
 | `flashinfer_nvlink_one_sided` | MNNVL systems, single-node NVSwitch | FlashInfer's one-sided A2A strategy over NVLink | High-throughput workloads |
-| `passthrough` | Any | Internal, not accepted on the CLI: bound automatically for MoE backends that dispatch and combine themselves, so no all-to-all runs in the framework | `--moe-backend flashinfer_moe_ep_*` (FlashInfer MoE-EP megakernels), `qwen4_mega_moe` (the default for Qwen3.8-Flash-Next NVFP4 on DEP2/4/8, see [ModelOpt](../features/quantization/modelopt.md#qwen38-flash-next-nvfp4-moe-megakernel)) |
+| `passthrough` | Any | Internal, not accepted on the CLI: bound automatically for MoE backends that dispatch and combine themselves; other MoE layers, such as a speculative draft, still use all-gather and reduce-scatter | `--moe-backend flashinfer_moe_ep_*` (FlashInfer MoE-EP megakernels), `qwen4_mega_moe` (the default for Qwen3.8-Flash-Next NVFP4 on DEP2/4/8, see [ModelOpt](../features/quantization/modelopt.md#qwen38-flash-next-nvfp4-moe-megakernel)) |
 | `flashinfer_nvlink_two_sided` | MNNVL systems | FlashInfer's two-sided A2A strategy for multi-node NVLink | Systems with NVLink across nodes |
 | `mori` | ROCm | MoRI EP: EPv2 (dispatch/combine over a CCO symmetric-memory window) where supported, otherwise EPv1 | AMD Instinct; see [MoRI EP](#mori-ep-rocm) |
 

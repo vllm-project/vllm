@@ -32,6 +32,7 @@ from .layout import (
     HIDDEN,
     INTER,
     MAX_CAPACITY,
+    NUM_EXPERTS,
     ROW_BYTES,
     SF_BYTES,
     SLOTS,
@@ -385,10 +386,13 @@ class Qwen4MegaMoEWorkspace:
                 "must be the largest token count over the EP ranks and at most "
                 f"the capacity {self.cap}"
             )
+        assert hidden_states.shape == output.shape == (m, HIDDEN)
+        assert hidden_states.dtype == output.dtype == torch.bfloat16
         assert output.is_contiguous()
         routes = router_logits is not None
         if routes:
             assert router_logits.dtype == torch.bfloat16
+            assert router_logits.shape == (m, NUM_EXPERTS)
             assert router_logits.is_contiguous()
             assert padding is None or (
                 padding.dtype == torch.bool and padding.is_contiguous()
@@ -398,6 +402,7 @@ class Qwen4MegaMoEWorkspace:
             comb_ids = self.lws.data_ptr() + self.ll.topk_ids
         else:
             assert topk_ids is not None and topk_weights is not None
+            assert topk_ids.shape == topk_weights.shape == (m, TOPK)
             assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
             topk_weights = topk_weights.float().contiguous()
             disp_ids = comb_ids = topk_ids.data_ptr()

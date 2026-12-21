@@ -46,7 +46,7 @@
 
 # Vendored from FlashInfer 0.7.2.post1:
 # flashinfer/fused_moe/cute_dsl/blackwell/custom_pipeline.py, only
-# PipelineCpAsyncUmma (unmodified).
+# PipelineCpAsyncUmma, without its unused _compute_is_leader_cta.
 
 from dataclasses import dataclass
 
@@ -85,21 +85,6 @@ class PipelineCpAsyncUmma(PipelineAsync):
             cute.arch.block_idx_in_cluster()
         )
         return cta_rank_in_cluster // cta_v_size * cta_v_size
-
-    @staticmethod
-    def _compute_is_leader_cta(  # unref: ignore[unused-method]
-        cta_layout_vmnk: cute.Layout,
-    ):
-        """Computes leader threadblocks for 2CTA kernels. For 1CTA, all threadblocks are
-        leaders."""
-        bidx, bidy, _ = cute.arch.block_idx()
-        mma_coord_vmnk = (
-            bidx % cute.size(cta_layout_vmnk, mode=[0]),
-            bidx // cute.size(cta_layout_vmnk, mode=[0]),
-            bidy,
-            None,
-        )
-        return mma_coord_vmnk[0] == 0
 
     @staticmethod
     def _compute_peer_cta_mask(cta_layout_vmnk: cute.Layout):

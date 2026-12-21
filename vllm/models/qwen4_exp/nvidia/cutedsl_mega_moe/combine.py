@@ -201,7 +201,7 @@ class Combine:
         cute.arch.griddepcontrol_wait()
         ep = ptx.ld_volatile_b64(lws + ll.epoch)
         if cutlass.const_expr(self.lamport):
-            # nothing in this kernel reads the epoch: advance it at once
+            # the Lamport combine does not use `ep`: advance the epoch at once
             bidx, _, _ = cute.arch.block_idx()
             if bidx == 0:  # noqa: SIM102
                 if tidx == 0:
