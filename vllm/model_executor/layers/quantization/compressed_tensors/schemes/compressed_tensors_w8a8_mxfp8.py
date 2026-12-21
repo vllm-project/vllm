@@ -38,7 +38,9 @@ class CompressedTensorsW8A8Mxfp8(CompressedTensorsScheme):
     # ty: ignore[incompatible-property-override]
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         kernel = getattr(self, "kernel", None)
-        return kernel is not None and kernel.supports_pre_processed_weights
+        return kernel is not None and getattr(
+            kernel, "supports_pre_processed_weights", False
+        )
 
     @classmethod
     def get_min_capability(cls) -> int:
