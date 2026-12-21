@@ -34,24 +34,56 @@ def _replay_ring(
     stride_B_cache_pos,
     stride_B_cache_dstate,
     RING_BUFFER_LEN: tl.constexpr,
+    REPLAY_TILE: tl.constexpr = 0,
 ):
-    # Both the start and the replay span fit in the ring, so wrap at most once.
-    for j in range(num_tokens):
-        row = ring_start + j
-        row = tl.where(row >= RING_BUFFER_LEN, row - RING_BUFFER_LEN, row)
+    if REPLAY_TILE:
+        # Fold one BF16 MMA reduction tile of history into the checkpoint.
+        j = tl.arange(0, REPLAY_TILE)
+        row = (ring_start + j) % RING_BUFFER_LEN
+        active = j < num_tokens
+        dt = tl.load(
+            dt_cache_ptr + row * stride_dt_cache_pos, mask=active, other=0.0
+        ).to(tl.float32)
         x = tl.load(
-            x_cache_ptr + row * stride_x_cache_pos + offs_m * stride_x_cache_dim,
-            mask=offs_m < dim,
+            x_cache_ptr
+            + row[:, None] * stride_x_cache_pos
+            + offs_m[None, :] * stride_x_cache_dim,
+            mask=active[:, None] & (offs_m[None, :] < dim),
             other=0.0,
         ).to(tl.float32)
         B = tl.load(
-            B_cache_ptr + row * stride_B_cache_pos + offs_n * stride_B_cache_dstate,
-            mask=offs_n < dstate,
+            B_cache_ptr
+            + row[:, None] * stride_B_cache_pos
+            + offs_n[None, :] * stride_B_cache_dstate,
+            mask=active[:, None] & (offs_n[None, :] < dstate),
             other=0.0,
-        ).to(tl.float32)
-        dt = tl.load(dt_cache_ptr + row * stride_dt_cache_pos)
-        S = S * tl.exp(A * dt) + (dt * x)[:, None] * B[None, :]
-    return S
+        )
+        # Each update decays only over the tokens that follow it.
+        g = A * dt
+        total = tl.sum(g, axis=0)
+        scaled_x = (tl.exp(total - tl.cumsum(g, axis=0)) * dt)[:, None] * x
+        hi = scaled_x.to(tl.bfloat16)
+        lo = (scaled_x - hi.to(tl.float32)).to(tl.bfloat16)
+        return S * tl.exp(total) + tl.dot(tl.trans(hi), B, tl.dot(tl.trans(lo), B))
+
+    else:
+        # Both the start and the replay span fit in the ring, so wrap at most once.
+        for j in range(num_tokens):
+            row = ring_start + j
+            row = tl.where(row >= RING_BUFFER_LEN, row - RING_BUFFER_LEN, row)
+            x = tl.load(
+                x_cache_ptr + row * stride_x_cache_pos + offs_m * stride_x_cache_dim,
+                mask=offs_m < dim,
+                other=0.0,
+            ).to(tl.float32)
+            B = tl.load(
+                B_cache_ptr + row * stride_B_cache_pos + offs_n * stride_B_cache_dstate,
+                mask=offs_n < dstate,
+                other=0.0,
+            ).to(tl.float32)
+            dt = tl.load(dt_cache_ptr + row * stride_dt_cache_pos)
+            S = S * tl.exp(A * dt) + (dt * x)[:, None] * B[None, :]
+        return S
 
 
 @triton.jit
@@ -190,9 +222,17 @@ def _replayssm_spec_kernel(
     C_ptr += group * stride_C_group
     out_ptr += pid_h * stride_out_head
 
-    # Limit 16-bit checkpoint accesses to four elements per thread to
-    # reduce register pressure without changing the stored layout.
-    state_n = tl.max_contiguous(offs_n, 4) if NARROW_LOADS else offs_n
+    # Fold history only when the ring window fits one full BF16 MMA K tile.
+    MMA_K: tl.constexpr = 16
+    FOLD_HISTORY: tl.constexpr = (
+        MMA_WIDTH > 0
+        and MAX_WINDOW == MMA_K
+        and B_cache_ptr.dtype.element_ty == tl.bfloat16
+    )
+    # Narrow loads reduce register pressure for serial replay only.
+    state_n = offs_n
+    if NARROW_LOADS and not FOLD_HISTORY:
+        state_n = tl.max_contiguous(offs_n, 4)
     state_ptrs = (
         state_ptr
         + offs_m[:, None] * stride_state_dim
@@ -221,6 +261,7 @@ def _replayssm_spec_kernel(
         stride_B_cache_pos,
         stride_B_cache_dstate,
         RING_BUFFER_LEN,
+        REPLAY_TILE=MMA_K if FOLD_HISTORY else 0,
     )
     # Checkpoint when this step's tokens would overflow the replay window; the
     # trackers then restart the ring after the replayed tokens.
