@@ -6,12 +6,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use fs_err as fs;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
 
-use crate::{AddedTokens, Result, Tokenizer, parse_checkpoint_json};
+use crate::incremental::ByteDecodeStream;
+use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer, read_checkpoint_json};
 
 /// Default regex pattern used when loading tiktoken from a BPE file. This is
 /// the same `cl100k_base` pattern that HuggingFace transformers uses as its
@@ -329,29 +331,29 @@ struct LoadedTiktokenConfig {
 
 impl LoadedTiktokenConfig {
     fn load(path: &Path, vocab_size: Option<u32>) -> Result<Self> {
-        let content = std::fs::read_to_string(path).map_err(|error| {
-            backend!(
-                "failed to read tiktoken file {}: {}",
-                path.display(),
-                error.as_report()
-            )
-        })?;
+        let content = fs::read_to_string(path)
+            .map_err(|error| backend!("failed to read tiktoken file: {}", error.as_report()))?;
         let mut encoder: FxHashMap<Vec<u8>, u32> =
             FxHashMap::with_capacity_and_hasher(content.lines().count(), Default::default());
-        for line in content.lines() {
+        for (index, line) in content.lines().enumerate() {
             if line.is_empty() {
                 continue;
             }
+            let at = || format!("{}:{}", path.display(), index + 1);
             let mut parts = line.split_whitespace();
-            let token_b64 =
-                parts.next().ok_or_else(|| backend!("missing token in tiktoken file"))?;
-            let rank_str = parts.next().ok_or_else(|| backend!("missing rank in tiktoken file"))?;
-            let token_bytes = base64::engine::general_purpose::STANDARD
-                .decode(token_b64)
-                .map_err(|error| backend!("invalid base64 in tiktoken file: {error}"))?;
+            let token_b64 = parts
+                .next()
+                .ok_or_else(|| backend!("missing token in tiktoken file at {}", at()))?;
+            let rank_str = parts
+                .next()
+                .ok_or_else(|| backend!("missing rank in tiktoken file at {}", at()))?;
+            let token_bytes =
+                base64::engine::general_purpose::STANDARD.decode(token_b64).map_err(|error| {
+                    backend!("invalid base64 in tiktoken file at {}: {error}", at())
+                })?;
             let rank: u32 = rank_str
                 .parse()
-                .map_err(|error| backend!("invalid rank in tiktoken file: {error}"))?;
+                .map_err(|error| backend!("invalid rank in tiktoken file at {}: {error}", at()))?;
             encoder.insert(token_bytes, rank);
         }
 
@@ -362,10 +364,7 @@ impl LoadedTiktokenConfig {
         let added_tokens_by_id = parent_dir
             .map(|dir| dir.join("tokenizer_config.json"))
             .filter(|p| p.exists())
-            .and_then(|config_path| {
-                let content = std::fs::read_to_string(&config_path).ok()?;
-                parse_checkpoint_json(&content).ok()
-            })
+            .and_then(|config_path| read_checkpoint_json(&config_path).ok())
             .map(|config: TiktokenTokenizerConfig| config.added_tokens_decoder)
             .unwrap_or_default();
 
@@ -519,6 +518,20 @@ impl Tokenizer for TiktokenTokenizer {
         self.metadata.is_special_id(token_id)
     }
 
+    fn create_decode_stream(
+        &self,
+        prompt_token_ids: &[u32],
+        skip_special_tokens: bool,
+        min_bytes_to_buffer: usize,
+    ) -> Box<dyn IncrementalDecoder + '_> {
+        Box::new(ByteDecodeStream::new(
+            self,
+            prompt_token_ids,
+            skip_special_tokens,
+            min_bytes_to_buffer,
+        ))
+    }
+
     fn vocab_size(&self) -> usize {
         // Exclusive upper bound on token ids the tokenizer can decode (BPE base
         // tokens plus the registered special/reserved slots), used to range-check
@@ -599,6 +612,25 @@ mod tests {
         let path = dir.join("sparse-rank.tiktoken");
         fs::write(&path, content).expect("write sparse-rank tiktoken file");
         path
+    }
+
+    #[test]
+    fn tiktoken_load_error_names_the_physical_line() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("bad.tiktoken");
+        fs::write(&path, "IQ== 0\n\nIg== x\n").expect("write tiktoken file");
+
+        let Err(error) = TiktokenTokenizer::new_riptoken(&path, DEFAULT_OPTIONS) else {
+            panic!("a malformed rank should fail to load");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "tokenizer error: invalid rank in tiktoken file at {}:3: invalid digit \
+                 found in string",
+                path.display()
+            )
+        );
     }
 
     /// Build a `TiktokenTokenizer` with each backend from a BPE file.

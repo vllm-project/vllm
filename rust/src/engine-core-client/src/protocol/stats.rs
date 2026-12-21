@@ -113,7 +113,7 @@ pub struct SchedulerStats {
     /// the GPU by the output worker, or untimed from EngineCore.
     #[serde(default)]
     pub iteration_records: Vec<SchedulerIterationDetails>,
-    /// CUDA graph runtime stats when graph metrics are enabled.
+    /// CUDA graph mode and padding of the step's forward, when it ran one.
     pub cudagraph_stats: Option<CudagraphStats>,
     /// Estimated MFU/performance stats, when enabled.
     pub perf_stats: Option<PerfStats>,

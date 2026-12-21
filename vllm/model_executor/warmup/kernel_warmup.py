@@ -25,6 +25,7 @@ from vllm.model_executor.warmup.b12x_warmup import b12x_warmup
 from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
 from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
+    flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
@@ -50,10 +51,12 @@ from vllm.model_executor.warmup.replayssm_warmup import (
 from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
     rocm_mxfp4_indexer_warmup,
 )
+from vllm.model_executor.warmup.triton_autotune import triton_autotune
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
 from vllm.platforms import current_platform
+from vllm.tracing import instrument, startup_timing
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -312,7 +315,8 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         logger.info("JIT kernel warmup starting.")
         jit_warmup_start = time.perf_counter()
         try:
-            worker.model_runner.jit_warmup_registry.warmup()
+            with startup_timing.phase("JIT warmup"):
+                worker.model_runner.jit_warmup_registry.warmup()
         except Exception:
             logger.exception(
                 "JIT kernel warmup failed after %.2fs.",
@@ -364,6 +368,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     if process_local_only:
         return
 
+    if worker.vllm_config.kernel_config.enable_triton_autotune:
+        with _outside_kv_cache_transient_window(worker):
+            triton_autotune(worker)
     if current_platform.is_rocm():
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (
             rocm_segmented_attn_autotune_warmup,
@@ -413,7 +420,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
-    if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+    if (
+        envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
+        and worker.vllm_config.parallel_config.tensor_parallel_size > 1
+    ):
         from vllm.distributed.device_communicators import (
             flashinfer_pcie_ipc_all_reduce,
         )
@@ -428,30 +438,6 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
             flashinfer_autotune(worker.model_runner)
 
     _warmup_flashinfer_attention(worker)
-
-
-def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
-    if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
-        return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
-
-    from vllm.model_executor.kernels.linear import (
-        FlashInferCuteDslNvFp4LinearKernel,
-    )
-
-    skip_ops: set[str] = set()
-    if runner.cache_config.enable_extensible_kv_cache:
-        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
-        # an extensible KV cache has not committed yet.
-        skip_ops.add("trtllm_batch_decode_mla")
-    for module in runner.get_model().modules():
-        for holder_name in ("quant_method", "scheme"):
-            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                skip_ops.add("fp4_gemm")
-    return skip_ops or None
 
 
 def _flashinfer_deferred_moe_token_counts(
@@ -627,6 +613,7 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     return loaded
 
 
+@instrument(span_name="FlashInfer autotune")
 def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) -> None:
     """Autotune FlashInfer operations.
     FlashInfer have many implementations for the same operation,
@@ -668,7 +655,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     tuner = AutoTuner.get()
 
     autotune_kwargs: dict = {}
-    skip_ops = _flashinfer_autotune_skip_ops(runner)
+    skip_ops = flashinfer_autotune_skip_ops(runner)
     if skip_ops:
         logger.info_once(
             "Skipping FlashInfer autotuning for ops %s",
