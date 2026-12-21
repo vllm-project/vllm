@@ -1080,6 +1080,48 @@ def _resample_kernel(
 
 
 @triton.jit
+def _compute_target_argmax_from_logits(
+    target_logits_ptr,
+    target_logits_stride,
+    target_local_max_ptr,
+    target_local_max_stride,
+    logit_idx,
+    vocab_size,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    VOCAB_BLOCK_SIZE: tl.constexpr,
+    CHUNK_SIZE: tl.constexpr,
+):
+    # target_local_argmax is only stored for greedy rows. Find the vocab block
+    # with the largest local max and scan only that block. NaN is mapped to
+    # -inf so the result stays in range.
+    blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
+    local_max = tl.load(
+        target_local_max_ptr + logit_idx * target_local_max_stride + blocks,
+        mask=blocks < vocab_num_blocks,
+        other=float("-inf"),
+    )
+    local_max = tl.where(local_max != local_max, float("-inf"), local_max)
+    block_start = tl.argmax(local_max, axis=0).to(tl.int64) * VOCAB_BLOCK_SIZE
+    best_logit = tl.full((), float("-inf"), tl.float32)
+    best_token = block_start
+    for offset in range(0, VOCAB_BLOCK_SIZE, CHUNK_SIZE):
+        tokens = block_start + offset + tl.arange(0, CHUNK_SIZE)
+        logits = tl.load(
+            target_logits_ptr + logit_idx * target_logits_stride + tokens,
+            mask=tokens < vocab_size,
+            other=float("-inf"),
+        ).to(tl.float32)
+        logits = tl.where(logits != logits, float("-inf"), logits)
+        chunk_max, chunk_argmax = tl.max(logits, axis=0, return_indices=True)
+        best_token = tl.where(
+            chunk_max > best_logit, block_start + offset + chunk_argmax, best_token
+        )
+        best_logit = tl.maximum(best_logit, chunk_max)
+    return best_token
+
+
+@triton.jit
 def _insert_resampled_kernel(
     # [num_reqs, num_speculative_steps + 1]
     sampled_ptr,
@@ -1101,8 +1143,19 @@ def _insert_resampled_kernel(
     draft_sampled_ptr,
     # [max_num_reqs]
     temp_ptr,
+    # [num_logits, V]
+    target_logits_ptr,
+    target_logits_stride,
+    # [num_logits, num_blocks]
+    target_local_max_ptr,
+    target_local_max_stride,
+    vocab_size,
+    vocab_num_blocks,
     PADDED_RESAMPLE_NUM_BLOCKS: tl.constexpr,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    VOCAB_BLOCK_SIZE: tl.constexpr,
     SYNTHETIC_MODE: tl.constexpr,
+    HAS_DRAFT_LOGITS: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
     num_sampled = tl.load(num_sampled_ptr + req_idx)
@@ -1145,21 +1198,42 @@ def _insert_resampled_kernel(
         + req_idx * resampled_local_argmax_stride
         + resampled_max_block_idx,
     )
-    if SYNTHETIC_MODE:
-        # Synthetic acceptance rejects drafts without looking at the target, so
-        # it can reject the one token top-p kept, which empties the residual.
-        # In exact arithmetic an empty residual means the target equals the
-        # draft distribution, so the rejected draft token is a sample of the
-        # target. Standard rejection only rejects x when p(x) < q(x), so it
-        # keeps the old path.
+    # Synthetic acceptance rejects drafts without looking at the target, so
+    # it can reject the one token top-p kept, which empties the residual.
+    # In exact arithmetic an empty residual means the target equals the
+    # draft distribution, so the rejected draft token is a sample of the
+    # target. Standard rejection only rejects x when p(x) < q(x), so it
+    # keeps the old path.
+    if SYNTHETIC_MODE and resampled_max == float("-inf"):
         rejected_draft_token = tl.load(
             draft_sampled_ptr + resample_token_idx + 1, mask=not is_bonus, other=-1
-        )
-        resampled = tl.where(
-            (resampled_max == float("-inf")) & (rejected_draft_token >= 0),
-            rejected_draft_token,
-            resampled,
-        )
+        ).to(tl.int64)
+        if rejected_draft_token >= 0:
+            resampled = rejected_draft_token
+            if HAS_DRAFT_LOGITS:
+                # fp32 rounding of the draft logsumexp can also empty the
+                # residual when the target masks the draft. Emit the target
+                # argmax then. A one-hot draft only empties the residual
+                # when it is the one token the target keeps.
+                logit_idx = resample_token_idx.to(tl.int64)
+                draft_target_logit = tl.load(
+                    target_logits_ptr
+                    + logit_idx * target_logits_stride
+                    + rejected_draft_token
+                ).to(tl.float32)
+                if not draft_target_logit > float("-inf"):
+                    resampled = _compute_target_argmax_from_logits(
+                        target_logits_ptr,
+                        target_logits_stride,
+                        target_local_max_ptr,
+                        target_local_max_stride,
+                        logit_idx,
+                        vocab_size,
+                        vocab_num_blocks,
+                        PADDED_VOCAB_NUM_BLOCKS,
+                        VOCAB_BLOCK_SIZE,
+                        CHUNK_SIZE=1024,
+                    )
     tl.store(
         sampled_ptr + req_idx * sampled_stride + num_sampled,
         resampled,
@@ -1516,8 +1590,17 @@ def rejection_sample(
         expanded_idx_mapping,
         draft_sampled,
         temperature,
+        target_logits,
+        target_logits.stride(0),
+        target_local_max,
+        target_local_max.stride(0),
+        vocab_size,
+        vocab_num_blocks,
         PADDED_RESAMPLE_NUM_BLOCKS=padded_resample_num_blocks,
+        PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+        VOCAB_BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         SYNTHETIC_MODE=synthetic_conditional_rates is not None,
+        HAS_DRAFT_LOGITS=has_draft_logits,
         # The kernel reads and updates num_sampled in place. Multiple warps can
         # observe the increment before loading the original resampling index.
         num_warps=1,

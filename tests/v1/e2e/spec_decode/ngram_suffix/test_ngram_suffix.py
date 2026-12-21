@@ -210,10 +210,10 @@ def test_synthetic_rejection_keeps_only_top_p_token(
     model_name: str,
     vllm_runner,
 ):
-    """Synthetic acceptance rejects drafts without looking at the target. With
-    top_p=1e-6 the target keeps only its argmax token, so a rejected draft must
-    be replaced by that token and the output must match greedy decoding. When
-    the n-gram draft is the argmax token, rejecting it empties the residual."""
+    """Synthetic acceptance rejects drafts without looking at the target. The
+    prompt repeats one token and logit_bias makes it the one token top_p keeps,
+    so every n-gram draft is that token and rejecting it empties the residual.
+    The rejected draft must still be emitted."""
     with vllm_runner(
         model_name,
         speculative_config={
@@ -227,31 +227,24 @@ def test_synthetic_rejection_keeps_only_top_p_token(
         },
         max_model_len=2048,
         enforce_eager=True,
-        # The second run would reuse cached prompt KV computed with different
-        # shapes, which can flip near-tied argmax tokens.
-        enable_prefix_caching=False,
         disable_log_stats=False,
     ) as runner:
         llm = runner.llm
-        prompts = get_test_prompts(mm_enabled=False, num_prompts=10)
+        [token] = llm.get_tokenizer().encode(" fox", add_special_tokens=False)
+        params = SamplingParams(
+            temperature=1.0,
+            top_p=1e-6,
+            logit_bias={token: 100},
+            max_tokens=64,
+            ignore_eos=True,
+        )
 
-        def generate(**params):
-            def metric(name: str) -> float:
-                return get_spec_decode_metric_value(llm.get_metrics(), name)
+        def metric(name: str) -> float:
+            return get_spec_decode_metric_value(llm.get_metrics(), name)
 
-            drafts = metric("vllm:spec_decode_num_draft_tokens")
-            accepted = metric("vllm:spec_decode_num_accepted_tokens")
-            outputs = llm.chat(
-                prompts, SamplingParams(max_tokens=64, ignore_eos=True, **params)
-            )
-            return (
-                [o.outputs[0].token_ids for o in outputs],
-                metric("vllm:spec_decode_num_draft_tokens") - drafts,
-                metric("vllm:spec_decode_num_accepted_tokens") - accepted,
-            )
-
-        greedy, _, _ = generate(temperature=0.0)
-        top_p, num_drafts, num_accepted = generate(temperature=1.0, top_p=1e-6)
+        [output] = llm.generate({"prompt_token_ids": [token] * 32}, params)
+        num_drafts = metric("vllm:spec_decode_num_draft_tokens")
+        num_accepted = metric("vllm:spec_decode_num_accepted_tokens")
     assert num_drafts > 0
     assert num_accepted == 0
-    assert top_p == greedy
+    assert list(output.outputs[0].token_ids) == [token] * 64

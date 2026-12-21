@@ -1126,6 +1126,92 @@ def test_standard_rejection_empty_residual_keeps_old_resample():
     assert (sampled[:, 0] == 0).all()
 
 
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+@pytest.mark.parametrize("only_token", [0, 12345])
+def test_synthetic_rejection_of_masked_draft_emits_target_argmax(
+    only_token: int, skip_masked_vocab_blocks: bool
+):
+    """The fp32 case of test_standard_rejection_empty_residual_keeps_old_resample
+    in synthetic mode: the residual is empty, but the target masks the rejected
+    draft token 1, so the sampler must emit the one token the target keeps.
+    Token 12345 is in a different vocab block than the draft token."""
+    num_trials = 64
+    vocab_size = 20000  # 3 vocab blocks of 8192
+    target_logits_1d = torch.full((vocab_size,), float("-inf"), device=DEVICE)
+    target_logits_1d[only_token] = 0.0
+    draft_logits_1d = torch.full((vocab_size,), -80.0, device=DEVICE)
+    draft_logits_1d[only_token] = 20.0
+    draft_logits_1d[1] = 6.0
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, draft_logits_1d, 1, temperature=1.0, num_trials=num_trials
+    )
+    inputs["draft_sampled"].view(num_trials, 2)[:, 1] = 1
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        synthetic_conditional_rates=torch.zeros(1, device=DEVICE),
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert (sampled[:, 0] == only_token).all()
+
+
+@pytest.mark.parametrize("skip_masked_vocab_blocks", [False, True])
+def test_synthetic_rejection_keeps_draft_when_target_equals_draft(
+    skip_masked_vocab_blocks: bool,
+):
+    """If p == q with several allowed tokens, the residual is empty and the
+    rejected draft is already a sample of the target. It must be kept, also
+    when it is not the target argmax."""
+    num_trials = 64
+    logits_1d = torch.full((VOCAB_SIZE,), float("-inf"), device=DEVICE)
+    logits_1d[[3, 700, 4000]] = torch.tensor([1.0, 0.5, 0.0], device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        logits_1d, logits_1d, 1, temperature=1.0, num_trials=num_trials
+    )
+    inputs["draft_sampled"].view(num_trials, 2)[:, 1] = 700
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        synthetic_conditional_rates=torch.zeros(1, device=DEVICE),
+        skip_masked_vocab_blocks=skip_masked_vocab_blocks,
+    )
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert (sampled[:, 0] == 700).all()
+
+
+@pytest.mark.parametrize("target_fill", [float("nan"), float("-inf")])
+@pytest.mark.parametrize("has_draft_logits", [False, True])
+def test_synthetic_rejection_on_empty_target_in_range(
+    target_fill: float, has_draft_logits: bool
+):
+    """A rejected valid draft on an all-NaN or fully masked target row must
+    yield an in-range token in synthetic mode."""
+    torch.manual_seed(0)
+    num_trials = 16
+    vocab_size = 20000  # 3 vocab blocks of 8192, padded to 4
+    target_logits_1d = torch.full((vocab_size,), target_fill, device=DEVICE)
+    draft_logits_1d = torch.randn(vocab_size, device=DEVICE)
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d, draft_logits_1d, 1, temperature=1.0, num_trials=num_trials
+    )
+    if not has_draft_logits:
+        inputs["draft_logits"] = None
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=1,
+        synthetic_conditional_rates=torch.zeros(1, device=DEVICE),
+    )
+
+    assert torch.equal(num_sampled, torch.ones_like(num_sampled))
+    assert ((sampled[:, 0] >= 0) & (sampled[:, 0] < vocab_size)).all()
+
+
 @pytest.mark.parametrize("target_fill", [float("nan"), float("-inf")])
 @pytest.mark.parametrize("has_draft_logits", [False, True])
 @pytest.mark.parametrize("placeholder_step", [0, 1])
