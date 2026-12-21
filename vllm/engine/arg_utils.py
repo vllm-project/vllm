@@ -742,9 +742,9 @@ class EngineArgs:
     collect_detailed_traces: list[DetailedTraceModules] | None = (
         ObservabilityConfig.collect_detailed_traces
     )
-    per_request_spec_decode_metrics: Literal["none", "summary", "detailed"] = (
-        ObservabilityConfig.per_request_spec_decode_metrics
-    )
+    per_request_spec_decode_metrics: Literal[
+        "none", "summary", "detailed", "replay"
+    ] = ObservabilityConfig.per_request_spec_decode_metrics
     kv_cache_metrics: bool = ObservabilityConfig.kv_cache_metrics
     kv_cache_metrics_sample: float = get_field(
         ObservabilityConfig, "kv_cache_metrics_sample"

@@ -2379,9 +2379,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
 
-        num_drafted_tokens_per_req, num_verified_tokens_per_req = (
-            self._get_num_drafted_and_verified(input_batch)
-        )
+        num_drafted, num_verified, replay_ids = self._get_draft_stats(input_batch)
         # Start async output copy here so that it can overlap with speculator proposal.
         async_output = AsyncOutput(
             model_runner_output=model_runner_output,
@@ -2391,8 +2389,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             copy_stream=self.output_copy_stream,
             check_ep_fault=self.check_ep_fault,
             pending_aux_output=pending_aux_output,
-            num_drafted_tokens_per_req=num_drafted_tokens_per_req,
-            num_verified_tokens_per_req=num_verified_tokens_per_req,
+            num_drafted_tokens_per_req=num_drafted,
+            num_verified_tokens_per_req=num_verified,
+            replay_draft_token_ids=replay_ids,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
@@ -2492,22 +2491,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         return async_output
 
-    def _get_num_drafted_and_verified(
+    def _get_draft_stats(
         self, input_batch: InputBatch
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-        """Drafted and verified draft tokens per request.
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Drafted and verified counts, plus optional proposal IDs in batch order.
 
         Must run before the drafter overwrites the draft tokens being verified.
         """
         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
-            return None, None
+            return None, None, None
         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
         # -1 marks a draft slot without a draft token.
         num_drafted = (draft_tokens != -1).sum(dim=-1)
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
         num_verified = torch.minimum(num_in_forward, num_drafted)
-        return num_drafted, num_verified
+        replay = self.observability_config.per_request_spec_decode_metrics == "replay"
+        return num_drafted, num_verified, draft_tokens if replay else None
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.draft_tokens_handler.get_draft_tokens()

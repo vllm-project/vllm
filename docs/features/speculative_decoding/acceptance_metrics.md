@@ -12,8 +12,8 @@ spec-decode metrics exposed at `/metrics`.
 
 ## Enabling
 
-Start the server with `--per-request-spec-decode-metrics` set to `summary` or
-`detailed` (default `none`):
+Start the server with `--per-request-spec-decode-metrics` set to `summary`,
+`detailed`, or `replay` (default `none`):
 
 ```bash
 vllm serve <target-model> \
@@ -26,6 +26,7 @@ vllm serve <target-model> \
 | `none` (default) | No collection; responses are unchanged. |
 | `summary` | Acceptance metrics per request. |
 | `detailed` | `summary` plus ordered per-step arrays. |
+| `replay` | `detailed` plus absolute anchors and full draft token IDs. |
 
 Collection is gated at the source: with `none`, nothing is accumulated.
 
@@ -80,8 +81,29 @@ With `detailed`, ordered arrays are added, one entry per verification step:
 | `per_step_verified` | Verified draft count at each step. |
 
 `metrics.speculative_decoding` is present whenever `--per-request-spec-decode-metrics`
-is `summary`/`detailed`, speculative decoding is enabled, and `n == 1` (with an
+is enabled, speculative decoding is active, and `n == 1` (with an
 all-zero histogram if the request drafted nothing). It is `null` otherwise.
+
+## Anchor replay
+
+Enable `--per-request-spec-decode-metrics replay` on a trusted MRV2 engine.
+For offline generation, set `LLM(..., per_request_spec_decode_metrics="replay")`
+and read `result.outputs[0].spec_decode_metrics.to_dict()` after generation.
+The server returns the same data under `metrics.speculative_decoding`.
+This mode exposes rejected model tokens and increases transfer and storage by
+up to one full draft block per verification round. Keep it off on public endpoints.
+
+For each round `i`, `per_step_anchor[i]` is the zero-based position of the last
+committed token in the prompt plus generated IDs, before the current step.
+`per_step_draft_token_ids[i]` contains the original proposal without padding,
+target corrections or bonus tokens. No per-step arrays are sent for zero rounds.
+
+For a proposal `[11, 12, 13, 14]` with two accepted and three verified tokens,
+`11, 12` were accepted, `13` was rejected and `14` was never verified. To
+score the whole proposal use `trajectory[:anchor + 1] + proposal`. Start the
+next branch from the committed trajectory. Acceptance counts precede any stop
+or length truncation. Use the original token IDs, since decoding and retokenizing
+may change the prefix.
 
 ## Streaming
 

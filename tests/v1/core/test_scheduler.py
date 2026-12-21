@@ -3385,7 +3385,11 @@ def test_schedule_spec_decoding_stats(
 
 
 def _run_spec_verify_steps(
-    scheduler, rounds, num_drafted_per_round=None, num_verified_per_round=None
+    scheduler,
+    rounds,
+    num_drafted_per_round=None,
+    num_verified_per_round=None,
+    replay_rows=None,
 ):
     """Drive prefill + one draft/verify step per round for a single request.
 
@@ -3420,6 +3424,8 @@ def _run_spec_verify_steps(
         scheduler.update_draft_token_ids(DraftTokenIds([rid], [spec]))
         output = scheduler.schedule()
         model_output = _mk_output([out], num_drafted, num_verified)
+        if replay_rows is not None:
+            model_output.replay_draft_token_ids = [next(replay_rows)]
         scheduler.update_from_output(output, model_output)
     return req
 
@@ -3455,6 +3461,60 @@ def test_per_request_spec_decode_detailed_records_per_step(
     assert payload["per_step_drafted"] == (drafted_per_step or [3, 3, 3])
     assert payload["per_step_verified"] == (verified_per_step or [3, 3, 3])
     assert payload["num_spec_steps"] == 3
+
+
+def test_anchor_replay_preserves_unscheduled_suffix_and_committed_positions():
+    scheduler = create_scheduler(
+        num_speculative_tokens=3, per_request_spec_decode_metrics="replay"
+    )
+    # Only two tokens were verified in the first round. Keep the full
+    # proposal, including the rejected 2 and the unverified 3.
+    req = _run_spec_verify_steps(
+        scheduler,
+        [([1, 2], [1, 9]), ([4], [8]), ([5, 6], [5, 6, 7])],
+        num_drafted_per_round=[3, 1, 2],
+        num_verified_per_round=[2, 1, 2],
+        replay_rows=iter([[1, 2, 3], [4, -1, -1], [5, 6, -1]]),
+    )
+    assert req.spec_decode_metrics is not None
+    payload = req.spec_decode_metrics.to_dict()
+    assert payload["per_step_anchor"] == [1, 3, 4]
+    assert payload["per_step_draft_token_ids"] == [[1, 2, 3], [4], [5, 6]]
+    assert payload["per_step_accepted"] == [1, 0, 2]
+    assert payload["per_step_verified"] == [2, 1, 2]
+
+
+def test_anchor_replay_uses_worker_order_instead_of_async_placeholders():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        speculative_method="ngram_gpu",
+        num_speculative_tokens=2,
+        per_request_spec_decode_metrics="replay",
+    )
+    a, b = create_requests(num_requests=2, num_tokens=1)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[a.request_id, b.request_id], sampled_token_ids=[[3], [4]]
+        ),
+    )
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[b.request_id, a.request_id],
+            sampled_token_ids=[[9], [1, 8]],
+            num_drafted_tokens_per_req=[2, 2],
+            num_verified_tokens_per_req=[2, 2],
+            replay_draft_token_ids=[[5, 6], [1, 2]],
+        ),
+    )
+    assert a.spec_decode_metrics is not None and b.spec_decode_metrics is not None
+    assert a.spec_decode_metrics.per_step_draft_token_ids == [[1, 2]]
+    assert b.spec_decode_metrics.per_step_draft_token_ids == [[5, 6]]
+    assert a.spec_decode_metrics.per_step_accepted == [1]
+    assert b.spec_decode_metrics.per_step_accepted == [0]
 
 
 def test_spec_decode_stats_keep_batch_after_empty_draft():

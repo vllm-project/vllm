@@ -1924,6 +1924,12 @@ class VllmConfig:
                 "--per-request-spec-decode-metrics requires speculative decoding "
                 "to be enabled (via --speculative-config)."
             )
+        if (
+            self.observability_config.per_request_spec_decode_metrics == "replay"
+            and self.model_config is not None
+            and self.model_config.is_diffusion
+        ):
+            raise ValueError("Anchor replay requires autoregressive decoding.")
 
         if (
             self.model_config is not None

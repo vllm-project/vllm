@@ -356,6 +356,9 @@ class ModelRunnerOutput:
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
 
+    # Current verification round, in req_ids order. Rows may have -1 padding.
+    replay_draft_token_ids: list[list[int]] | None = None
+
     @staticmethod
     def with_kv_conn_output_only(
         kv_connector_output: KVConnectorOutput | None,

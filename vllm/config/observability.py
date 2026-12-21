@@ -49,12 +49,16 @@ class ObservabilityConfig:
     Note that collecting detailed timing information for each request can be
     expensive."""
 
-    per_request_spec_decode_metrics: Literal["none", "summary", "detailed"] = "none"
+    per_request_spec_decode_metrics: Literal[
+        "none", "summary", "detailed", "replay"
+    ] = "none"
     """Include per-request speculative-decoding acceptance metrics in the
     response under `metrics.speculative_decoding`. `none` disables; `summary` adds mean
     acceptance length, draft acceptance rate, and the step-by-draft-length
     histogram; `detailed` additionally records the ordered per-step
-    accepted/proposed arrays (one entry per verify step). Only reported for
+    accepted/proposed arrays (one entry per verify step). `replay` also returns
+    absolute anchors and full draft IDs, including rejected tokens. Only enable
+    this on trusted endpoints. Only reported for
     single-sequence requests (`n == 1`), mirroring the timing metrics. No effect
     unless speculative decoding is enabled. Independent of `--disable-log-stats`.
     This is the per-request response-body counterpart of the aggregate

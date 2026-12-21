@@ -2686,7 +2686,11 @@ class Scheduler(SchedulerInterface):
                     num_verified_tokens=num_verified,
                 )
                 if request.spec_decode_metrics is not None:
+                    replay = self.spec_decode_metrics_level == "replay"
+                    rows = model_runner_output.replay_draft_token_ids
                     request.spec_decode_metrics.observe(
+                        anchor=request.num_tokens - 1 if replay else None,
+                        draft_token_ids=rows[req_index] if rows is not None else None,
                         num_draft_tokens=num_draft_tokens,
                         num_accepted=num_accepted,
                         detailed=self.spec_decode_metrics_level == "detailed",

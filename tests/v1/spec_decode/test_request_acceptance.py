@@ -113,6 +113,26 @@ def test_observe_records_proposed_and_accepted_independently():
     assert d["num_draft_tokens"] == 5  # proposed summed independently: 2 + 3
 
 
+def test_replay_round_trip_keeps_rejected_tokens():
+    metrics = RequestSpecDecodeMetrics.new(4)
+    metrics.observe(3, 1, 2, anchor=8, draft_token_ids=[4, 5, 6, -1])
+    out = EngineCoreOutput(
+        request_id="r1", new_token_ids=[4, 9], spec_decode_metrics=metrics
+    )
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(out), type=EngineCoreOutput)
+    payload = decoded.spec_decode_metrics.to_dict()
+    assert payload["per_step_anchor"] == [8]
+    assert payload["per_step_draft_token_ids"] == [[4, 5, 6]]
+    assert payload["per_step_accepted"] == [1]
+    assert "per_step_draft_token_ids" not in _metrics([(3, 1)], detailed=True).to_dict()
+
+
+@pytest.mark.parametrize("ids", [None, [1, -1, 2], [1]])
+def test_replay_rejects_missing_or_invalid_proposals(ids):
+    with pytest.raises(ValueError, match="proposal"):
+        RequestSpecDecodeMetrics.new(3).observe(2, 1, 2, anchor=7, draft_token_ids=ids)
+
+
 def test_engine_core_output_round_trips_spec_decode_metrics():
     # The accumulator rides EngineCoreOutput (msgspec, array_like) to the
     # frontend; verify it serializes (incl. per-step arrays) and is omitted

@@ -45,3 +45,26 @@ def test_wait_for_stream_delays_output():
     result = out.get_output()
     assert drafter_done.query()
     assert result.sampled_token_ids == [[5], [7]]
+
+
+def test_replay_survives_next_proposal_in_reordered_batch():
+    drafts = torch.tensor([[11, 12, 13], [21, 22, 23]], device="cuda")
+    rows = torch.tensor([1, 0], device="cuda")
+    sampled = torch.tensor([[21, 99], [98, -1]], device="cuda")
+    counts = torch.tensor([2, 1], dtype=torch.int32, device="cuda")
+    out = AsyncOutput(
+        ModelRunnerOutput(req_ids=["b", "a"]),
+        SamplerOutput(sampled, None, None, counts, 4 - counts),
+        counts,
+        main_stream=torch.cuda.current_stream(),
+        copy_stream=torch.cuda.Stream(),
+        check_ep_fault=False,
+        pending_aux_output=None,
+        num_drafted_tokens_per_req=torch.full_like(counts, 3),
+        num_verified_tokens_per_req=torch.full_like(counts, 3),
+        replay_draft_token_ids=drafts[rows],
+    )
+    drafts.fill_(42)
+    result = out.get_output()
+    assert result.sampled_token_ids == [[21, 99], [98]]
+    assert result.replay_draft_token_ids == [[21, 22, 23], [11, 12, 13]]
