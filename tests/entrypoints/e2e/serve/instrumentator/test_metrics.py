@@ -119,6 +119,42 @@ def _get_expected_values(num_requests: int, prompt_ids: list[int], max_tokens: i
     }
 
 
+def test_spec_decode_served_name_with_spaces(default_server_args):
+    from vllm.benchmarks.serve import parse_spec_decode_metrics
+
+    name = "local model"
+    args = [
+        *default_server_args,
+        "--served-model-name",
+        name,
+        "--speculative-config",
+        '{"method":"ngram","num_speculative_tokens":2,"prompt_lookup_max":4}',
+    ]
+    with RemoteOpenAIServer(MODELS["text"], args) as server:
+        # Repeat a token so n-gram drafting has a deterministic match.
+        with server.get_client() as client:
+            client.completions.create(
+                model=name,
+                prompt=[1234] * 16,
+                max_tokens=16,
+                temperature=0,
+                extra_body={"allowed_token_ids": [1234]},
+            )
+        response = requests.get(server.url_for("metrics"), timeout=10)
+        response.raise_for_status()
+        drafts = sum(
+            sample.value
+            for family in text_string_to_metric_families(response.text)
+            for sample in family.samples
+            if sample.name == "vllm:spec_decode_num_drafts_total"
+            and sample.labels.get("model_name") == name
+        )
+        assert drafts > 0
+        metrics = parse_spec_decode_metrics(response.text)
+        assert metrics is not None
+        assert metrics.num_drafts == drafts
+
+
 @pytest.mark.asyncio
 async def test_metrics_counts(
     server: RemoteOpenAIServer,

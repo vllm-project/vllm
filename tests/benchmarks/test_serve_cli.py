@@ -248,3 +248,38 @@ vllm:spec_decode_num_draft_tokens_per_pos_total{engine="0",position="2"} 5.0
     assert metrics.num_draft_tokens == 25
     assert metrics.draft_per_pos == {0: 10, 1: 10, 2: 5}
     assert metrics.accepted_per_pos == {0: 8, 1: 4}
+
+
+def test_spec_decode_counter_labels():
+    from vllm.benchmarks.serve import parse_spec_decode_metrics
+
+    text = """
+vllm:spec_decode_num_drafts_total{model_name="local model",engine="0"} 10
+vllm:spec_decode_num_drafts_total{engine="bad"} invalid
+vllm:spec_decode_num_drafts_total{model_name="local\u2028model",engine="1"} 5
+vllm:spec_decode_num_accepted_tokens_per_pos_total{model_name="a b",position="1"} 4
+"""
+    metrics = parse_spec_decode_metrics(text)
+    assert metrics is not None
+    assert metrics.num_drafts == 15
+    assert metrics.accepted_per_pos == {1: 4}
+    assert parse_spec_decode_metrics("vllm:spec_decode_num_drafts_total bad") is None
+
+
+def test_diffusion_counter_labels():
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from vllm.benchmarks.serve import fetch_diffusion_metrics
+
+    session = MagicMock()
+    response = session.get.return_value.__aenter__.return_value
+    response.status = 200
+    response.text = AsyncMock(
+        return_value='vllm:diffusion_num_denoising_steps_total{model_name="a b"} 7'
+    )
+    metrics = asyncio.run(fetch_diffusion_metrics("http://localhost", session))
+    assert metrics is not None
+    assert metrics.num_denoising_steps == 7
+    response.text.return_value = "vllm:diffusion_num_denoising_steps_total bad"
+    assert asyncio.run(fetch_diffusion_metrics("http://localhost", session)) is None
