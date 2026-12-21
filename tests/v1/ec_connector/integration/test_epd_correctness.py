@@ -56,6 +56,71 @@ class EncoderGraphTestWorkerExtension:
 
 MAX_OUTPUT_LEN = 256
 
+
+def _request_id(prompt_data: dict) -> str:
+    # The logical request ID must remain stable across repeated baseline and
+    # disaggregated runs.  A round suffix would make changing REPEAT look like
+    # a different request set and invalidate an otherwise usable baseline.
+    return str(prompt_data.get("request_id", prompt_data["description"]))
+
+
+def _canonical_request_id(request_id: str) -> str:
+    # Accept baseline files written by older versions, which included
+    # " (round N)" in the dictionary key.
+    marker = " (round "
+    if marker in request_id and request_id.endswith(")"):
+        prefix, _, round_number = request_id.rpartition(marker)
+        if round_number[:-1].isdigit():
+            return prefix
+    return request_id
+
+
+def _load_baseline_outputs(path: str) -> dict[str, str]:
+    with open(path) as json_file:
+        raw_outputs = json.load(json_file)
+    assert isinstance(raw_outputs, dict), "Baseline outputs should be a dict"
+
+    outputs: dict[str, str] = {}
+    for raw_request_id, output in raw_outputs.items():
+        request_id = _canonical_request_id(str(raw_request_id))
+        # Keep the first value when reading a legacy multi-round file.  New
+        # files contain one stable expected value per logical request ID.
+        outputs.setdefault(request_id, output)
+    return outputs
+
+
+def _compare_outputs(
+    baseline_outputs: dict[str, str],
+    outputs_by_request_id: dict[str, list[str]],
+) -> bool:
+    all_match = True
+    missing = set(baseline_outputs) - set(outputs_by_request_id)
+    if missing:
+        print(f"❌ Missing request IDs in disagg outputs: {sorted(missing)}")
+        all_match = False
+
+    for request_id, outputs in outputs_by_request_id.items():
+        if request_id not in baseline_outputs:
+            print(f"❌ Unexpected request ID in disagg outputs: {request_id}")
+            all_match = False
+            continue
+        expected = baseline_outputs[request_id]
+        for round_number, actual in enumerate(outputs, start=1):
+            label = (
+                request_id
+                if len(outputs) == 1
+                else (f"{request_id} (round {round_number})")
+            )
+            if expected == actual:
+                print(f"✅ {label}: MATCH")
+            else:
+                print(f"❌ {label}: MISMATCH")
+                print(f"  Baseline: {expected}")
+                print(f"  Disagg:   {actual}")
+                all_match = False
+    return all_match
+
+
 # Sample prompts with multimodal content
 image_1 = ImageAsset("stop_sign").pil_image.resize((1280, 720))
 image_2 = ImageAsset("cherry_blossom").pil_image.resize((1280, 720))
@@ -321,7 +386,7 @@ def main():
 
     # Run completions
     service_url = f"{args.service_url}/v1"
-    output_strs = {}
+    outputs_by_request_id: dict[str, list[str]] = {}
 
     def complete(prompt_data):
         output = run_chat_completion(
@@ -344,18 +409,25 @@ def main():
         for repeat in range(args.repeat):
             outputs = executor.map(complete, test_prompts)
             for prompt_data, output_str in zip(test_prompts, outputs):
-                key = prompt_data["description"]
+                request_id = _request_id(prompt_data)
+                outputs_by_request_id.setdefault(request_id, []).append(output_str)
+                label = request_id
                 if args.repeat > 1:
-                    key = f"{key} (round {repeat + 1})"
-                output_strs[key] = output_str
-                print(f"{key}: {output_str}")
+                    label = f"{label} (round {repeat + 1})"
+                print(f"{label}: {output_str}")
 
     if args.mode in ("baseline", "baseline_pd"):
         # Baseline mode: Save outputs
         print(f"\nSaving baseline outputs to {args.baseline_file}")
         try:
+            # Store one expected output per stable logical request ID.
+            # Repeated rounds are validation samples, not new baseline keys.
+            baseline_outputs = {
+                request_id: outputs[0]
+                for request_id, outputs in outputs_by_request_id.items()
+            }
             with open(args.baseline_file, "w") as json_file:
-                json.dump(output_strs, json_file, indent=4)
+                json.dump(baseline_outputs, json_file, indent=4)
             print("✅ Baseline outputs saved successfully")
         except OSError as e:
             print(f"Error writing to file: {e}")
@@ -363,35 +435,15 @@ def main():
     else:
         # Disagg mode: Load and compare outputs
         print(f"\nLoading baseline outputs from {args.baseline_file}")
-        baseline_outputs = None
         try:
-            with open(args.baseline_file) as json_file:
-                baseline_outputs = json.load(json_file)
+            baseline_outputs = _load_baseline_outputs(args.baseline_file)
         except OSError as e:
             print(f"Error reading from file: {e}")
             raise
 
-        # Verify outputs match
+        # Verify every observed round against the stable request ID.
         print("\nComparing disagg outputs with baseline...")
-        assert isinstance(baseline_outputs, dict), "Baseline outputs should be a dict"
-        assert len(baseline_outputs) == len(output_strs), (
-            f"Length mismatch: baseline has {len(baseline_outputs)}, "
-            f"disagg has {len(output_strs)}"
-        )
-
-        all_match = True
-        for key, baseline_output in baseline_outputs.items():
-            assert key in output_strs, f"{key} not in disagg outputs"
-
-            disagg_output = output_strs[key]
-            if baseline_output == disagg_output:
-                print(f"✅ {key}: MATCH")
-            else:
-                print(f"❌ {key}: MISMATCH")
-                print(f"  Baseline: {baseline_output}")
-                print(f"  Disagg:   {disagg_output}")
-                all_match = False
-
+        all_match = _compare_outputs(baseline_outputs, outputs_by_request_id)
         assert all_match, "❌❌Disagg outputs do not match baseline!❌❌"
         if all_match:
             print("\n✅ All outputs match! Test PASSED")
