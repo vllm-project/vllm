@@ -2781,6 +2781,61 @@ def test_qsa_nvfp4_triton_consumes_hisparse_physical_indices() -> None:
     torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
 
 
+def test_qsa_nvfp4_4over6_rejects_hisparse(tmp_path, dist_init) -> None:
+    """HiSparse reads the cache with the Triton NVFP4 kernel, which only
+    nvfp4's writer was validated against."""
+    from transformers import Qwen4ExpTextConfig
+
+    from vllm.config import AttentionConfig, HiSparseConfig, set_current_vllm_config
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAAttention
+
+    config = Qwen4ExpTextConfig(
+        **_TINY_QSA_TEXT_CONFIG,
+        architectures=["Qwen4ExpForCausalLM"],
+        num_hidden_layers=1,
+        layer_types=["full_attention"],
+        intermediate_size=512,
+        partial_rotary_factor=1.0,
+        ple_layer_ids=[],
+    )
+    config.save_pretrained(tmp_path)
+    vllm_config = EngineArgs(
+        model=str(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype="nvfp4_4over6",
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        max_num_seqs=4,
+        enforce_eager=True,
+        async_scheduling=False,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=False,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(),
+            indexer_kv_dtype="bf16",
+        ),
+        kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
+    ).create_engine_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        pytest.raises(NotImplementedError, match="does not support HiSparse"),
+    ):
+        Qwen4ExpQSAAttention(
+            vllm_config=vllm_config,
+            config=config,
+            layer_id=0,
+            topk_indices_buffer=torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                _qwen4_exp_model.get_qsa_topk_buffer_width(config),
+                dtype=torch.int32,
+            ),
+            prefix="model.layers.0.self_attn",
+        )
+
+
 @requires_qsa_kernels
 @pytest.mark.parametrize("all_context_pages_on_device", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
