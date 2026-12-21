@@ -1944,6 +1944,7 @@ def _make_csa_linear_ple_worker(
     tp_size: int = 1,
     tp_rank: int = 0,
     engine_id: str = "local-engine",
+    block_size: int = 4,
 ):
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
@@ -1969,7 +1970,7 @@ def _make_csa_linear_ple_worker(
 
     main_kv_specs = {
         f"main_kv.{index}": AttentionSpec(
-            block_size=4,
+            block_size=block_size,
             num_kv_heads=max(1, total_kv_heads // tp_size),
             head_size=16,
             dtype=torch.float16,
@@ -1978,7 +1979,7 @@ def _make_csa_linear_ple_worker(
     }
     compressed_specs = {
         f"compressed.{index}": MLAAttentionSpec(
-            block_size=4,
+            block_size=block_size,
             num_kv_heads=1,
             head_size=64,
             dtype=torch.float16,
@@ -2067,13 +2068,13 @@ def _make_csa_linear_ple_worker(
     )
 
     vllm_config = create_vllm_config(
-        block_size=4, hf_overrides={"num_key_value_heads": total_kv_heads}
+        block_size=block_size, hf_overrides={"num_key_value_heads": total_kv_heads}
     )
     vllm_config.cache_config.enable_prefix_caching = False
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
     fake_backend = MagicMock()
-    fake_backend.get_supported_kernel_block_sizes.return_value = [4]
+    fake_backend.get_supported_kernel_block_sizes.return_value = [block_size]
     fake_backend.get_name.return_value = "TEST_ATTN"
     fake_backend.full_cls_name.return_value = "test.AttentionBackend"
     fake_platform = MagicMock()
@@ -2238,6 +2239,19 @@ def test_csa_linear_handshakes_across_the_kv_head_boundary(
     assert sorted(sharded) == sorted(main)
     state_bytes = consumer._layer_specs["mamba.sharded"].state_content_size_bytes
     assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
+
+
+@pytest.mark.cpu_test
+def test_csa_linear_rejects_smaller_prefill_blocks():
+    """The main KV block doubles in tokens but the ring still moves as one page."""
+    producer = _make_csa_linear_ple_worker(total_kv_heads=2, engine_id="producer")
+    consumer = _make_csa_linear_ple_worker(total_kv_heads=2, tp_size=2, block_size=8)
+    metadata = msgspec.msgpack.decode(
+        producer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
+        consumer.add_remote_agent(metadata)
+    assert not consumer.nixl_wrapper.dlists
 
 
 def _make_ring_worker():

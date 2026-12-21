@@ -39,7 +39,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import resolve_dcp_kv_block_size
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.engine import FinishReason
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -416,13 +419,17 @@ class KVChecksumScheduler:
                 ):
                     groups[group_id] = (0, state)
                 continue
-            first = start_token // block_size
-            run = _non_null_run(
-                blocks.blocks[group_id], first, cdiv(end_token, block_size)
-            )
+            # A ring always uses the first block-table entry. Its logical
+            # position lets the worker mask rows not written this turn.
+            is_ring = issubclass(group.manager_cls, CircularBufferManager)
+            first = 0 if is_ring else start_token // block_size
+            end = cdiv(end_token, block_size)
+            run = _non_null_run(blocks.blocks[group_id], first, end)
             if run is None:
                 continue
             start, block_ids = run
+            if is_ring:
+                start = end - 1
             if keep := sliding_window_transfer_blocks(group):
                 start += max(0, len(block_ids) - keep)
                 block_ids = block_ids[-keep:]
