@@ -460,54 +460,71 @@ def test_fused_model_path_matches_reference(
     )
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="ReplaySSM is CUDA only.")
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA fused norm path.")
 @pytest.mark.parametrize(
-    "seq_lens,query_lens,draft_tokens,block_v,expected_normed",
+    "draft_tokens,expected_normed",
     [
-        pytest.param([128, 128], [SPEC_TOKENS] * 2, [NUM_SPEC] * 2, V, True, id="mtp"),
-        pytest.param(
-            [128, 128], [SPEC_TOKENS] * 2, [NUM_SPEC] * 2, 32, False, id="mtp-narrow"
-        ),
-        pytest.param(
-            [128, 96], [SPEC_TOKENS, 64], [NUM_SPEC, -1], V, False, id="spec-prefix"
-        ),
-        pytest.param(
-            [96, 128], [64, SPEC_TOKENS], [-1, NUM_SPEC], V, False, id="interleaved"
-        ),
-        pytest.param([96], [64], [-1], V, None, id="prefill"),
+        # 17 * HV > 128 selects a whole-head tile even in the mixed cases.
+        pytest.param([NUM_SPEC] * 17, True, id="mtp"),
+        pytest.param([NUM_SPEC] * 2, False, id="mtp-narrow"),
+        pytest.param([NUM_SPEC] * 17 + [-1], False, id="spec-prefix"),
+        pytest.param([NUM_SPEC, -1] + [NUM_SPEC] * 16, False, id="interleaved"),
+        pytest.param([-1], False, id="prefill"),
     ],
 )
 @torch.inference_mode()
 def test_replayssm_fused_norm_dispatch_matches_separate_norm(
+    dist_init,
     monkeypatch,
-    seq_lens: list[int],
-    query_lens: list[int],
     draft_tokens: list[int],
-    block_v: int,
-    expected_normed: bool | None,
+    expected_normed: bool,
 ) -> None:
-    """With ReplaySSM spec decode the fused-norm entrypoint norms every row
-    exactly once: the verify kernel norms pure spec batches when a program
-    covers a whole value head, and `_rms_norm_gated_cuda` norms every other
-    batch (narrow tiles, a spec prefix or interleaved spec rows before
-    prefills, pure prefill)."""
-    from vllm.model_executor.layers.mamba.ops import gdn_replayssm
+    """ReplaySSM forward must select the packed op and norm each row once."""
+    from torch.utils._python_dispatch import TorchDispatchMode
 
-    window = 16
+    from vllm.triton_utils import triton
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
     torch.manual_seed(3)
     device = torch.device("cuda")
     vllm_config = _make_vllm_config()
+    vllm_config.cache_config.use_replayssm = True
+    vllm_config.cache_config.mamba_ssm_cache_dtype = "bfloat16"
+    # Without prefix caching ReplaySSM uses one state slot per request.
+    vllm_config.cache_config.mamba_block_size = vllm_config.model_config.max_model_len
+    config = vllm_config.model_config.hf_text_config
+    config.update(
+        dict(
+            hidden_size=64,
+            linear_num_key_heads=H,
+            linear_num_value_heads=HV,
+            linear_key_head_dim=K,
+            linear_value_head_dim=V,
+            linear_conv_kernel_dim=CONV_KERNEL,
+        )
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        device,
+        set_default_torch_dtype(torch.bfloat16),
+    ):
+        layer = QwenGatedDeltaNetAttention(config, vllm_config, prefix=PREFIX)
+    for param in layer.parameters():
+        param.normal_(std=0.1)
+    layer.norm.weight.add_(1)
+    assert not layer.enable_fused_gdn_spec_decode
+
+    spec = layer.get_kv_cache_spec(vllm_config)
     builder = GDNAttentionMetadataBuilder(
-        kv_cache_spec=MambaSpec(
-            block_size=BLOCK_SIZE, shapes=((16, 64),), dtypes=(torch.float16,)
-        ),
+        kv_cache_spec=spec,
         layer_names=[PREFIX],
         vllm_config=vllm_config,
         device=device,
     )
-    batch = BatchSpec(seq_lens=seq_lens, query_lens=query_lens)
+    query_lens = [64 if n < 0 else n + 1 for n in draft_tokens]
+    batch = BatchSpec(seq_lens=[n + 32 for n in query_lens], query_lens=query_lens)
     common = create_common_attn_metadata(
-        batch, BLOCK_SIZE, device, arange_block_indices=True
+        batch, spec.block_size, device, arange_block_indices=True
     )
     common.block_table_tensor.add_(1)
     with set_current_vllm_config(vllm_config):
@@ -520,86 +537,54 @@ def test_replayssm_fused_norm_dispatch_matches_separate_norm(
             num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
         )
 
-    num_slots = int(common.block_table_tensor.max().item()) + 1
-    ring_len = window + SPEC_TOKENS
-    conv_state_shape, _ = MambaStateShapeCalculator.gated_delta_net_state_shape(
-        1, H, HV, K, V, CONV_KERNEL, NUM_SPEC
+    num_slots = common.block_table_tensor.numel() + 1
+    layer.kv_cache = tuple(
+        torch.zeros(num_slots, *shape, device=device, dtype=dtype)
+        for shape, dtype in zip(layer.get_state_shape(), layer.get_state_dtype())
     )
-    caches = (
-        0.05 * torch.randn(num_slots, *conv_state_shape, device=device),
-        0.01 * torch.randn(num_slots, HV, V, K, device=device),
-        0.1 * torch.randn(num_slots, HV, ring_len, V, device=device),
-        0.1 * torch.randn(num_slots, H, ring_len, K, device=device),
-        -torch.rand(num_slots, HV, ring_len, device=device).cumsum(-1),
-    )
-    caches = (*(c.bfloat16() for c in caches[:4]), caches[4])
+    layer.kv_cache[0].normal_(std=0.05)
+    layer.kv_cache[1].normal_(std=0.01)
+    initial = tuple(t.clone() for t in layer.kv_cache)
     num_tokens = batch.compute_num_tokens()
-    mixed_qkvz = 0.1 * torch.randn(
-        num_tokens, CONV_DIM + HV * V, dtype=torch.bfloat16, device=device
+    hidden_states = torch.randn(
+        num_tokens, config.hidden_size, dtype=torch.bfloat16, device=device
     )
-    ba = 0.1 * torch.randn(num_tokens, 2 * HV, dtype=torch.bfloat16, device=device)
-    weights = (
-        0.1 * torch.randn(HV, dtype=torch.float32, device=device),
-        (0.1 * torch.randn(HV, device=device)).bfloat16(),
-        0.1 * torch.randn(CONV_DIM, 1, CONV_KERNEL, device=device).bfloat16(),
-        torch.randn(V, dtype=torch.float32, device=device),
-    )
-    monkeypatch.setattr(
-        gdn_replayssm, "gdn_replayssm_verify_variant", lambda *_: ("tile", block_v)
-    )
+    packed_outputs = []
 
-    def run(fused: bool):
-        conv_state, *replay = (c.clone() for c in caches)
-        trackers = torch.zeros(num_slots, 6, dtype=torch.int32, device=device)
-        layer = _build_layer(
-            vllm_config, conv_state, replay[0], *weights, output_gate_activation="silu"
-        )
-        layer.kv_cache = (conv_state, *replay, trackers)
-        layer.use_replayssm = layer.use_replayssm_trackers = True
-        layer.replayssm_buffer_len = window
-        layer.num_spec = NUM_SPEC
-        layer.gdn_decode_kernel = "triton"
-        layer._replayssm_ring_start = trackers[:, 0]
-        layer._replayssm_prev_num_accepted = trackers[:, 1]
-        layer._rms_norm_gated_cuda = MagicMock(wraps=layer._rms_norm_gated_cuda)
-        verify = MagicMock(wraps=qwen_gdn_linear_attn.gdn_replayssm_verify)
-        out = torch.full(
+    class CapturePackedOutput(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args: tuple = (), kwargs=None):
+            if func == torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed.default:
+                packed_outputs.append(args[2].fill_(torch.nan))
+            return func(*args, **(kwargs or {}))
+
+    with (
+        set_current_vllm_config(vllm_config),
+        set_forward_context({PREFIX: metadata}, vllm_config),
+    ):
+        qkvz, _ = layer.in_proj_qkvz(hidden_states)
+        ba, _ = layer.in_proj_ba(hidden_states)
+        qkv, gate = qkvz.split([CONV_DIM, HV * V], dim=-1)
+        b, a = ba.chunk(2, dim=-1)
+        ref = torch.full(
             (num_tokens, HV, V), torch.nan, dtype=torch.bfloat16, device=device
         )
-        qkv, gate = mixed_qkvz.clone().split([CONV_DIM, HV * V], dim=-1)
-        b, a = ba.chunk(2, dim=-1)
-        context = types.SimpleNamespace(
-            attn_metadata={PREFIX: metadata}, no_compile_layers={PREFIX: layer}
-        )
-        with (
-            patch.object(
-                qwen_gdn_linear_attn, "get_forward_context", return_value=context
-            ),
-            patch.object(qwen_gdn_linear_attn, "gdn_replayssm_verify", verify),
-        ):
-            if fused:
-                torch.ops.vllm.qwen_gdn_attention_core_fused_norm_packed(
-                    mixed_qkvz.clone(), ba, out, layer_name=_encode_layer_name(PREFIX)
-                )
-            else:
-                layer._forward_core(mixed_qkv=qkv, b=b, a=a, core_attn_out=out)
-                out = layer.norm(out, gate.view_as(out))
-        return out, layer, verify
+        layer._forward_core(mixed_qkv=qkv, b=b, a=a, core_attn_out=ref)
+        ref = layer.norm(ref, gate.view_as(ref))
 
-    ref_out, _, _ = run(fused=False)
-    out, layer, verify = run(fused=True)
-    # Only a pure spec batch hands the gate to the verify kernel.
-    if expected_normed is None:
-        verify.assert_not_called()
-    else:
-        verify.assert_called_once()
-        gate = verify.call_args.kwargs.get("output_gate")
-        assert (gate is not None) == (-1 not in draft_tokens)
-    separate_norm = layer._rms_norm_gated_cuda
-    assert separate_norm.call_count == (0 if expected_normed else 1)
-    if separate_norm.called:
-        assert separate_norm.call_args.args[0].size(0) == num_tokens
-    torch.testing.assert_close(out, ref_out, atol=3e-2, rtol=3e-2)
+        layer.kv_cache = initial
+        launched = []
+        monkeypatch.setattr(
+            triton.knobs.runtime,
+            "launch_enter_hook",
+            lambda metadata: launched.append(metadata.get()["name"]),
+        )
+        with CapturePackedOutput():
+            layer.forward_cuda(hidden_states)
+
+    assert len(packed_outputs) == 1
+    assert launched.count("_gdn_replayssm_verify_kernel") == (NUM_SPEC in draft_tokens)
+    assert launched.count("layer_norm_fwd_kernel") == (0 if expected_normed else 1)
+    torch.testing.assert_close(packed_outputs[0], ref, atol=3e-2, rtol=3e-2)
 
 
 @pytest.mark.skipif(

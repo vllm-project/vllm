@@ -56,8 +56,8 @@ def _materializer(mamba2, device, num_layers, state_dtype, ring_dtype, num_slots
         for shape in shapes
     ]
     states = [s.to(state_dtype) for s in caches[0]]
-    A = _cuda_i64_ptrs([-torch.rand(NH, device=device) - 0.5] * num_layers)
     if mamba2:
+        A = [-torch.rand(NH, device=device) - 0.5 for _ in range(num_layers)]
         rings = [[r.to(ring_dtype) for r in rs] for rs in caches[1:]]
         dt = [torch.rand(num_slots, NH, R, device=device) for _ in range(num_layers)]
         rings.append([0.1 * t for t in dt])
@@ -77,7 +77,7 @@ def _materializer(mamba2, device, num_layers, state_dtype, ring_dtype, num_slots
         if mamba2:
             mamba2_replayssm.replayssm_materialize(
                 *tables,
-                A,
+                _cuda_i64_ptrs(A),
                 *plan,
                 num_reqs=num_reqs,
                 state_dtype=state_dtype,
