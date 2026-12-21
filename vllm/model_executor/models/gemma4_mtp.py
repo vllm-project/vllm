@@ -25,7 +25,7 @@ import torch
 from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config
+from vllm.config import CacheConfig, VllmConfig, get_layers_from_vllm_config, replace
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
@@ -266,6 +266,26 @@ def _kv_sharing_target_layer_names(vllm_config: VllmConfig, config) -> list[str]
     return names
 
 
+def _kv_sharing_cache_config(
+    cache_config: CacheConfig, target_layer: Attention
+) -> CacheConfig:
+    """Cache config for an MTP layer that reads `target_layer`'s KV cache.
+    The KV cache dtype can differ per target layer (e.g. `nvfp4_swa_fp8` or
+    `--kv-cache-dtype-skip-layers`), so use the target's resolved dtype. The
+    target already applied `kv_cache_dtype_skip_layers` by its own layer index;
+    clear it so the MTP layer's index cannot select another dtype."""
+    if (
+        target_layer.kv_cache_dtype == cache_config.cache_dtype
+        and not cache_config.kv_cache_dtype_skip_layers
+    ):
+        return cache_config
+    return replace(
+        cache_config,
+        cache_dtype=target_layer.kv_cache_dtype,
+        kv_cache_dtype_skip_layers=[],
+    )
+
+
 class Gemma4MultiTokenPredictor(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -311,10 +331,15 @@ class Gemma4MultiTokenPredictor(nn.Module):
         )
 
         target_layer_names = _kv_sharing_target_layer_names(vllm_config, text_config)
+        target_layers = get_layers_from_vllm_config(
+            vllm_config, Attention, target_layer_names
+        )
         self.layers = nn.ModuleList(
             Gemma4MTPDecoderLayer(
                 text_config,
-                cache_config=vllm_config.cache_config,
+                cache_config=_kv_sharing_cache_config(
+                    vllm_config.cache_config, target_layers[target_layer_names[idx]]
+                ),
                 quant_config=quant_config,
                 kv_sharing_target_layer_name=target_layer_names[idx],
                 prefix=f"{prefix}.layers.{idx}",

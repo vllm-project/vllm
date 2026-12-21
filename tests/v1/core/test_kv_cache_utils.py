@@ -2617,6 +2617,57 @@ def test_mamba_group_requires_block_zeroing():
     assert config.needs_kv_cache_zeroing
 
 
+def _layout_test_spec(head_size, quant=KVQuantMode.NVFP4):
+    return AttentionSpec(
+        block_size=64,
+        num_kv_heads=4,
+        head_size=head_size,
+        dtype=torch.uint8 if quant.is_nvfp4 else torch.bfloat16,
+        kv_quant_mode=quant,
+    )
+
+
+@pytest.mark.parametrize(
+    "layers,expected",
+    [
+        # Gemma 4: NVFP4 sliding layers at head_dim 256, global layers at 512.
+        (
+            [
+                sliding_window_layer(_layout_test_spec(256), 32),
+                full_layer(_layout_test_spec(512)),
+            ],
+            True,
+        ),
+        # One NVFP4 page layout.
+        (
+            [
+                sliding_window_layer(_layout_test_spec(128), 1024),
+                full_layer(_layout_test_spec(128)),
+            ],
+            False,
+        ),
+        # Several page layouts, no NVFP4.
+        (
+            [
+                sliding_window_layer(_layout_test_spec(256, KVQuantMode.NONE), 32),
+                full_layer(_layout_test_spec(512, KVQuantMode.NONE)),
+            ],
+            False,
+        ),
+    ],
+)
+def test_mixed_layout_nvfp4_requires_block_zeroing(layers, expected):
+    """A block reused across NVFP4 groups with different page layouts exposes
+    stale bytes as block scales, so new blocks must be zeroed."""
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=128))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    config, _ = plan_kv_cache(
+        vllm_config, [{f"layer.{i}": layer for i, layer in enumerate(layers)}], [2**24]
+    )
+    assert config.has_mixed_layout_nvfp4_kv_cache is expected
+    assert config.needs_kv_cache_zeroing is expected
+
+
 def test_null_head_len():
     null = KVCacheBlock(0, is_null=True)
     real = [KVCacheBlock(i) for i in range(1, 4)]
