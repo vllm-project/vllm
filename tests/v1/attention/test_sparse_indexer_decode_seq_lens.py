@@ -285,24 +285,36 @@ def test_pooled_rows_keep_valid_prefix():
     assert out.tolist() == expected
 
 
-@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
-def test_indexer_query_positive_zero_changes_only_negative_zero():
-    """FNUZ readers (gfx942) decode OCP -0 (0x80) as NaN. With `positive_zero`
-    a query component that rounds to -0 is stored as +0, and no other byte and
-    no scale changes."""
-    # The rotation turns a quarter of each row's components into -d / sqrt(128).
-    # d = 1e-6 is far below half of the row's smallest FP8 step and rounds to
-    # -0; d = 1e-5 is above it and stays the smallest negative value (0x81).
-    q = torch.zeros(2, 128, dtype=torch.bfloat16)
-    q[:, :2] = torch.tensor([1.0, -1.0])
-    q[:, 2] = torch.tensor([1e-6, 1e-5])
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm query quantizer")
+def test_rocm_indexer_query_is_stored_in_the_platform_fp8():
+    """The ROCm query quantizer stores the platform's FP8, which its scoring
+    kernels read. E4M3FN: the CUDA quantizer's bytes and scales. E4M3FNUZ
+    (gfx942) has half the range and no -0, 0x80 is its NaN: every row keeps
+    its bytes at twice the scale, and a component that rounds to -0 is +0."""
+    from vllm.models.glm5next.amd.ops.kpool_compress import (
+        fwht128_quant_fp8 as rocm_fwht128_quant_fp8,
+    )
+
+    # The rotation turns a quarter of the first two rows' components into
+    # -d / sqrt(128). d = 1e-6 is far below half of the row's smallest FP8 step
+    # and rounds to -0; d = 1e-5 is above it and stays the smallest negative
+    # value (0x81). The third row's components are all 238 of its FN scale: a
+    # limit of 240 instead of 224 would keep that scale and change its bytes.
+    q = torch.zeros(3, 128, dtype=torch.bfloat16)
+    q[:2, :2] = torch.tensor([1.0, -1.0])
+    q[:2, 2] = torch.tensor([1e-6, 1e-5])
+    q[2, 0] = 2.625
     q = q.cuda()
     ocp, ocp_scale = fwht128_quant_fp8(q)
-    stored, scale = fwht128_quant_fp8(q, positive_zero=True)
+    stored, scale = rocm_fwht128_quant_fp8(q)
+    assert stored.dtype == current_platform.fp8_dtype()
     ocp, stored = ocp.view(torch.uint8), stored.view(torch.uint8)
 
     assert (ocp[0] == 0x80).sum() == 32 and (ocp[1] == 0x81).sum() == 32
-    assert not (ocp[1] == 0x80).any() and not (stored == 0x80).any()
-    expected = torch.where(ocp == 0x80, ocp.new_zeros(()), ocp)
+    assert (ocp[2] == 0x77).all() and ocp_scale[2] == 2.0**-10
+    expected, expected_scale = ocp, ocp_scale
+    if current_platform.is_fp8_fnuz():
+        expected = torch.where(ocp == 0x80, ocp.new_zeros(()), ocp)
+        expected_scale = 2 * ocp_scale
     torch.testing.assert_close(stored, expected, rtol=0, atol=0)
-    torch.testing.assert_close(scale, ocp_scale, rtol=0, atol=0)
+    torch.testing.assert_close(scale, expected_scale, rtol=0, atol=0)
