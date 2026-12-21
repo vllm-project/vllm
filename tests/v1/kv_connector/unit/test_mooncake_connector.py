@@ -4,6 +4,7 @@
 import asyncio
 import contextlib
 import errno
+import operator
 import os
 import resource
 import signal
@@ -29,14 +30,22 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from vllm import envs
-from vllm.config import KVTransferConfig, set_current_vllm_config
+from vllm.config import CUDAGraphMode, KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     kv_connector_may_load_foreign_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     mooncake_connector,
+    mooncake_pull_connector,
     mooncake_utils,
     transfer_engine_registry,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    ConfigMarker,
+    ConfigSource,
+    PeermemEnvObservation,
+    resolve_connector_config,
+    resolve_worker_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     _SHARED_REGION_GROUP_ID,
@@ -68,6 +77,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
     RegisterWorkerPayload,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
+    resolve_transfer_engine_with_sources,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
+    DEFAULT_TRANSFER_TIMEOUT_S,
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -445,6 +460,7 @@ def test_del_shuts_down_a_worker_that_started():
 async def test_build_transfer_params_separates_prefill_pp_layers():
     """Each producer PP stage should send only its registered layer shard."""
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     worker.async_zmq_ctx = MagicMock()
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
@@ -708,6 +724,8 @@ def test_basic_interface():
         ({"canonical_kv": True}, False),
         # Only a JSON true opts in; a string is not parsed.
         ({"canonical_kv": "false"}, True),
+        ({"canonical_kv": 1}, True),
+        ({"canonical_kv": "true"}, True),
     ],
 )
 def test_canonical_kv_is_opt_in(extra_config, may_load_foreign_kv):
@@ -883,13 +901,17 @@ async def test_register_worker_recovers_from_slow_bootstrap_server(
     server = MooncakeBootstrapServer("127.0.0.1", 0)
     server.start()
     try:
-        monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", str(server.port))
-        worker = _make_local_register_worker_stub()
+        port = server.port % 65535 + 1 if external else server.port
+        monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", str(port))
+        address = f"127.0.0.1:{server.port}" if external else None
+        worker = _make_register_worker_stub(address)
+        # Retries must keep using the worker's original endpoint and timeout.
+        monkeypatch.setenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "invalid")
+        monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "invalid")
         if external:
-            worker.vllm_config = _make_bootstrap_vllm_config(
-                bootstrap_server_address=f"127.0.0.1:{server.port}"
+            assert not should_launch_bootstrap_server(
+                worker.vllm_config.parallel_config, external_address=address
             )
-            assert not should_launch_bootstrap_server(worker.vllm_config)
         await MooncakeConnectorWorker.register_worker_with_bootstrap(worker)
         assert state["calls"] == 2
 
@@ -1008,19 +1030,11 @@ def _make_bootstrap_vllm_config(
     )
 
 
-def _make_local_register_worker_stub():
-    return SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            kv_transfer_config=None,
-            parallel_config=SimpleNamespace(
-                local_engines_only=False,
-                data_parallel_rank_local=0,
-                data_parallel_index=0,
-                nnodes_within_dp=1,
-                master_addr="127.0.0.1",
-                data_parallel_master_ip="127.0.0.1",
-            ),
-        ),
+def _make_register_worker_stub(address=None):
+    config = _make_bootstrap_vllm_config(bootstrap_server_address=address)
+    config.parallel_config.data_parallel_master_ip = "127.0.0.1"
+    worker = SimpleNamespace(
+        vllm_config=config,
         hostname="127.0.0.1",
         side_channel_port=1234,
         engine_id="eng-1",
@@ -1028,18 +1042,10 @@ def _make_local_register_worker_stub():
         tp_rank=0,
         pp_rank=0,
     )
-
-
-def _make_register_worker_stub():
-    return SimpleNamespace(
-        vllm_config=_make_bootstrap_vllm_config(),
-        hostname="127.0.0.1",
-        side_channel_port=1234,
-        engine_id="eng-1",
-        dp_rank=0,
-        tp_rank=0,
-        pp_rank=0,
+    _attach_test_worker_config(
+        worker, extra=config.kv_transfer_config.kv_connector_extra_config
     )
+    return worker
 
 
 class _FlakyAsyncClient:
@@ -1199,9 +1205,9 @@ def test_should_launch_bootstrap_server_selects_single_owner(
     ):
         mock_pp_group.return_value.rank_in_group = pp_rank
         mock_pcp_group.return_value.rank_in_group = pcp_rank
-        assert should_launch_bootstrap_server(vllm_config) is (
-            expected and pcp_rank == 0
-        )
+        assert should_launch_bootstrap_server(
+            vllm_config.parallel_config, external_address=None
+        ) is (expected and pcp_rank == 0)
 
 
 @pytest.mark.parametrize(
@@ -1223,9 +1229,11 @@ def test_get_mooncake_bootstrap_addr_selects_expected_host(
         nnodes_within_dp=nnodes_within_dp,
     )
 
-    assert get_mooncake_bootstrap_addr(vllm_config) == (
+    assert get_mooncake_bootstrap_addr(
+        vllm_config.parallel_config, external_address=None, embedded_port=9100
+    ) == (
         expected_host,
-        envs.VLLM_MOONCAKE_BOOTSTRAP_PORT,
+        9100,
     )
 
 
@@ -1235,14 +1243,21 @@ def test_get_mooncake_bootstrap_addr_selects_expected_host(
 )
 def test_get_mooncake_bootstrap_addr_uses_external_endpoint(address, expected):
     config = _make_bootstrap_vllm_config(bootstrap_server_address=address)
-    assert get_mooncake_bootstrap_addr(config) == expected
+    assert (
+        get_mooncake_bootstrap_addr(
+            config.parallel_config, external_address=address, embedded_port=None
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize("address", [":12345", "host:0", "host:65536"])
 def test_get_mooncake_bootstrap_addr_rejects_invalid_external_address(address):
     config = _make_bootstrap_vllm_config(bootstrap_server_address=address)
     with pytest.raises(ValueError, match="bootstrap_server_address"):
-        get_mooncake_bootstrap_addr(config)
+        get_mooncake_bootstrap_addr(
+            config.parallel_config, external_address=address, embedded_port=None
+        )
 
 
 def test_scheduler_request_finished():
@@ -1306,7 +1321,8 @@ def test_scheduler_ships_kv_checksums_with_finished_blocks():
 async def test_record_send_reqs_attaches_kv_checksums():
     """The producer worker keeps a finished request's KV checksums with the
     blocks it sends."""
-    worker = SimpleNamespace(reqs_need_send={}, _kv_lease_duration=None)
+    worker = SimpleNamespace(reqs_need_send={})
+    _attach_test_worker_config(worker)
     meta = MooncakeConnectorMetadata()
     meta.reqs_to_send = {"p-req": ("xfer", [])}
     await MooncakeConnectorWorker.record_send_reqs(worker, meta)
@@ -1329,9 +1345,10 @@ def _live_peer_monitor() -> MagicMock:
 
 
 @contextlib.contextmanager
-def patch_worker_dependencies():
+def patch_worker_dependencies(*, launch_bootstrap=False):
     """Helper to mock all distributed and network dependencies for Worker tests."""
     with (
+        pytest.MonkeyPatch.context() as env,
         patch("torch.accelerator.current_device_index", return_value=0),
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.get_current_attn_backends",
@@ -1343,7 +1360,7 @@ def patch_worker_dependencies():
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
             return_value=FakeMooncakeWrapper,
-        ),
+        ) as load_engine,
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.get_ip",
             return_value="127.0.0.1",
@@ -1361,6 +1378,7 @@ def patch_worker_dependencies():
         ) as mock_pp,
         patch(
             "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector.should_launch_bootstrap_server",
+            side_effect=should_launch_bootstrap_server if launch_bootstrap else None,
             return_value=False,
         ),
         patch(
@@ -1368,6 +1386,10 @@ def patch_worker_dependencies():
         ) as mock_make_zmq,
         patch.object(mooncake_connector.httpx, "AsyncClient") as mock_async_client,
     ):
+        # Only explicit TENT tests should bypass FakeMooncakeWrapper.
+        env.delenv("MC_USE_TENT", raising=False)
+        env.delenv("MC_USE_TEV1", raising=False)
+
         # Mock PP group
         mock_pp_group = MagicMock()
         mock_pp_group.rank_in_group = 0
@@ -1389,6 +1411,8 @@ def patch_worker_dependencies():
         mock_async_client.return_value = mock_http_client_instance
 
         yield {
+            "load_engine": load_engine,
+            "get_pp_group": mock_pp,
             "mock_make_zmq": mock_make_zmq,
             "mock_socket_object": mock_socket_object,
             "mock_async_client": mock_async_client,
@@ -1495,6 +1519,12 @@ def mooncake_register_worker(
         ),
         patch(f"{connector_mod}.threading.Event"),
         patch(f"{connector_mod}.threading.Thread") as mock_thread,
+        # The mocked thread never drains the listener from the event loop.
+        patch.object(
+            asyncio,
+            "run_coroutine_threadsafe",
+            side_effect=lambda coro, loop: coro.close(),
+        ),
     ):
         connector = MooncakeConnector(
             vllm_config, KVConnectorRole.WORKER, kv_cache_config
@@ -1661,6 +1691,7 @@ async def test_receive_kv_selects_remote_pp_workers(
 async def test_prefill_early_abort_cleanup_is_idempotent():
     """An abort for a transfer the worker never recorded must not stop cleanup."""
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     worker.async_zmq_ctx = MagicMock()
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
@@ -1688,6 +1719,7 @@ async def test_prefill_early_abort_cleanup_is_idempotent():
 def test_resolve_need_send_accounts_for_remote_tp_fanout():
     """Producer-side completion waits for every paired consumer TP pull."""
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     worker.async_zmq_ctx = MagicMock()
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
@@ -2083,6 +2115,7 @@ def test_pull_completion_requires_local_blocks(
     expected_finished: set[str],
 ):
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     _stub_worker_shutdown(worker, MagicMock())
     worker.finished_recving_reqs = set()
     pull_meta = PullReqMeta(
@@ -3259,6 +3292,7 @@ async def test_build_transfer_params_sends_packed_region_once(
 ):
     """Packed region coalesces contiguous blocks, including shared-group flatten."""
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     worker.async_zmq_ctx = MagicMock()
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
@@ -3349,6 +3383,7 @@ async def test_build_transfer_params_fragmented_block_ids(kv_block_len):
     A kv_block_len shorter than the block row cannot be merged across blocks.
     """
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     worker.async_zmq_ctx = MagicMock()
     worker.is_kv_consumer = True
     worker.is_kv_producer = True
@@ -3564,7 +3599,8 @@ def test_pp_mismatch_rejects_opaque_row_in_both_directions():
 
 def test_prepare_transfer_regions_reuses_success_and_error():
     """A peer layout is built once. Re-registering drops the cache."""
-    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
+    # Re-register without launching a sender after the thread patch ends.
+    worker, _, _, _ = _register_sliced_packed_mla([0, 1], kv_role="kv_consumer")
     regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr,
         worker.block_len_per_layer,
@@ -3626,9 +3662,6 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert calls == 4
 
     _, kv_caches = _allocate_packed_mla([0, 1])
-    worker.is_kv_consumer = True
-    # The first register built a producer. Its thread patch is already gone,
-    # so stay on the consumer path and return before the sender thread starts.
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
         worker.register_kv_caches(kv_caches)
     assert worker._prepared_transfer_regions == {}
@@ -4092,13 +4125,17 @@ def _allocate_packed_mla(
 
 
 def _register_sliced_packed_mla(
-    layer_idxs: list[int], *, page: int = 1024, num_blocks: int = 4
+    layer_idxs: list[int],
+    *,
+    page: int = 1024,
+    num_blocks: int = 4,
+    kv_role: str = "kv_producer",
 ):
     """Register MLA layers packed block-outermost, each page a column of its
     block's row. Returns worker fields."""
     kv_cache_config, kv_caches = _allocate_packed_mla(layer_idxs, page, num_blocks)
     (backing,) = kv_caches.memory.base_tensors
-    with mooncake_register_worker(kv_cache_config, kv_role="kv_producer") as (
+    with mooncake_register_worker(kv_cache_config, kv_role=kv_role) as (
         worker,
         _,
     ):
@@ -4422,6 +4459,7 @@ def test_sleep_unregisters_and_restores_kv_caches():
 @pytest.mark.asyncio
 async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
+    _attach_test_worker_config(worker)
     worker.tp_rank = 0
     worker.tp_size = 1
     worker.pp_size = 1
@@ -4480,6 +4518,342 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     await asyncio.sleep(0)
     other_tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert other_tasks == []
+
+
+def _resolve_settings(extra, *, pool=True, register=True):
+    kv = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+    )
+    return resolve_worker_config(
+        extra,
+        uses_worker_pool=pool,
+        connector=resolve_connector_config(kv),
+        engine_sources=resolve_transfer_engine_with_sources(extra, {}).sources,
+        needs_bootstrap_registration=register,
+        tent_default_timeout_s=DEFAULT_TRANSFER_TIMEOUT_S,
+        get_typed=lambda name: getattr(envs, name),
+        is_set=envs.is_set,
+        get_raw=os.environ.get,
+    )
+
+
+def _attach_test_worker_config(worker, *, extra=None, register=True):
+    worker.worker_config, _ = _resolve_settings(
+        extra or {}, pool=register, register=register
+    )
+    worker.connector_config = worker.worker_config.connector
+
+
+@pytest.mark.parametrize("switch,expected", [(None, True), ("0", False), ("1", False)])
+def test_sleep_mode_checks_switch_presence(monkeypatch, switch, expected):
+    for name in ("MC_FORCE_MNNVL", "MC_INTRANODE_NVLINK", "MC_USE_TENT", "MC_USE_TEV1"):
+        monkeypatch.delenv(name, raising=False)
+    if switch is not None:
+        monkeypatch.setenv("MC_USE_TENT", switch)
+    kv = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"kv_lease_duration": -1, "transfer_engine": "tent"},
+    )
+    assert MooncakeConnector.supports_sleep_mode(kv) is expected
+
+
+def test_config_sources_and_scope():
+    extra = {
+        "transfer_mode": "request",
+        "layerwise_transfer_interval": [],
+        "kv_lease_duration": None,
+        "canonical_kv": 1,
+        "mamba_checkpoint_backoff": [1],
+        "mooncake_protocol": "future_protocol",
+        "device_name": None,
+        "transfer_timeout_s": -1,
+    }
+    cfg, _ = _resolve_settings(extra)
+    extra.clear()
+    shared = cfg.connector
+    source = "kv_connector_extra_config"
+    assert shared.sources["transfer_mode"] == (
+        ConfigSource("connector_default", "request"),
+        ConfigSource(source, "request"),
+    )
+    assert shared.is_active("kv_lease_duration")
+    assert shared.sources["kv_lease_duration"][-1] == ConfigSource(source, None)
+    assert cfg.kv_retention_timeout == cfg.abort_request_timeout
+    assert shared.sources["canonical_kv"][-1] == ConfigSource(source, False, 1)
+    assert shared.sources["mamba_checkpoint_backoff"][-1] == ConfigSource(
+        source, True, ConfigMarker.OPAQUE
+    )
+    assert shared.inactive_keys == {"layerwise_transfer_interval"}
+    assert shared.sources["layerwise_transfer_interval"][0].value is ConfigMarker.OPAQUE
+    assert cfg.inactive_keys == {"tent_config", "transfer_timeout_s"}
+    assert cfg.transfer_timeout_s is None
+    assert cfg.sources["transfer_timeout_s"] == (ConfigSource(source, -1),)
+    assert cfg.device_name is None and cfg.mooncake_protocol == "future_protocol"
+    with pytest.raises(KeyError):
+        cfg.is_active("transfer_mode")
+    with pytest.raises(AttributeError):
+        cfg.device_name = "other"
+    with pytest.raises(TypeError):
+        operator.setitem(cfg.sources, "device_name", ())
+
+
+@pytest.mark.parametrize("value,expected", [(True, 1.0), ("30", 30.0), (2.5, 2.5)])
+def test_config_lease_source(value, expected):
+    cfg, _ = _resolve_settings({"kv_lease_duration": value})
+    source = cfg.connector.sources["kv_lease_duration"][-1]
+    assert type(source.value) is float
+    assert source.value == cfg.kv_retention_timeout == expected
+    assert source.raw_value == (ConfigMarker.UNSET if type(value) is float else value)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [("transfer_mode", None), ("kv_lease_duration", 0), ("kv_lease_duration", -1)],
+)
+def test_config_rejects_invalid_shared_values(key, value):
+    with pytest.raises(ValueError, match=key):
+        _resolve_settings({key: value})
+
+
+@pytest.mark.parametrize("extra", [{}, {"num_workers": None}, {"num_workers": []}])
+def test_config_inactive_decode_pool(extra):
+    cfg, _ = _resolve_settings(extra, pool=False, register=False)
+    assert cfg.num_workers is None and not cfg.is_active("num_workers")
+    if extra:
+        expected = None if extra["num_workers"] is None else ConfigMarker.OPAQUE
+        assert cfg.sources["num_workers"][0].value is expected
+    else:
+        assert "num_workers" not in cfg.sources
+
+
+@pytest.mark.parametrize("tent", [True, False])
+@pytest.mark.parametrize(
+    "extra,marker",
+    [
+        ({}, None),
+        ({"tent_config": None}, None),
+        ({"tent_config": {}}, ConfigMarker.EMPTY_MAPPING),
+        ({"tent_config": {"native": []}}, ConfigMarker.OPAQUE),
+        ({"tent_config": 123}, ConfigMarker.OPAQUE),
+    ],
+)
+def test_config_opaque_tent_overrides(tent, extra, marker):
+    cfg, overrides = _resolve_settings(
+        dict(extra, transfer_engine="tent" if tent else "te")
+    )
+    assert overrides is (extra.get("tent_config") if tent else None)
+    assert cfg.is_active("tent_config") is tent
+    expected = (ConfigSource("kv_connector_extra_config", marker),) if extra else ()
+    assert cfg.sources.get("tent_config", ()) == expected
+
+
+@pytest.mark.parametrize("extra", [{}, {"transfer_timeout_s": None}])
+def test_config_tent_timeout_default(extra):
+    cfg, _ = _resolve_settings(dict(extra, transfer_engine="tent"))
+    assert cfg.transfer_timeout_s == DEFAULT_TRANSFER_TIMEOUT_S
+    assert cfg.sources["transfer_timeout_s"] == (
+        ConfigSource("adapter_default", DEFAULT_TRANSFER_TIMEOUT_S),
+    )
+
+
+@pytest.mark.parametrize(
+    "key,default,other",
+    [
+        ("bootstrap_port", 8998, 9100),
+        ("connector_timeout", 30.0, 0.5),
+        ("abort_request_timeout", 480, 7),
+    ],
+)
+def test_config_env_sources(monkeypatch, key, default, other):
+    name = "VLLM_MOONCAKE_" + key.upper()
+    monkeypatch.delenv(name, raising=False)
+    first, _ = _resolve_settings({})
+    assert first.sources[key] == (ConfigSource("connector_default", default),)
+    for value in (default, other):
+        monkeypatch.setenv(name, str(value))
+        cfg, _ = _resolve_settings({})
+        assert cfg.sources[key] == (ConfigSource(name, value),)
+        assert type(getattr(cfg, key)) is type(default)
+    monkeypatch.setenv(name, "invalid")
+    with pytest.raises(ValueError):
+        _resolve_settings({})
+    assert getattr(first, key) == default and getattr(cfg, key) == other
+
+
+@pytest.mark.parametrize(
+    "address,register,port",
+    [
+        ("host:9001", True, "9100"),
+        ("host:9001", True, "invalid"),
+        ("", True, None),
+        (None, False, "invalid"),
+    ],
+)
+def test_config_inactive_port(monkeypatch, address, register, port):
+    name = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
+    if port is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, port)
+    cfg, _ = _resolve_settings({"bootstrap_server_address": address}, register=register)
+    assert cfg.bootstrap_port is None and not cfg.is_active("bootstrap_port")
+    assert cfg.needs_bootstrap_registration is register
+    assert cfg.sources.get("bootstrap_port", ()) == (
+        () if port is None else (ConfigSource(name, port),)
+    )
+
+
+@contextlib.contextmanager
+def _config_worker(
+    config, cls=MooncakeConnector, *, cache=None, launch_bootstrap=False
+):
+    with (
+        set_current_vllm_config(config),
+        patch_worker_dependencies(launch_bootstrap=launch_bootstrap) as mocks,
+    ):
+        connector = cls(
+            config, KVConnectorRole.WORKER, cache or _make_test_kv_cache_config()
+        )
+        worker = connector.connector_worker
+        assert worker is not None
+        try:
+            assert worker.worker_config.connector is connector.connector_config
+            yield worker, mocks
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    "cls", [MooncakeConnector, mooncake_pull_connector.MooncakePullConnector]
+)
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_config_worker_pools(cls, role):
+    sender = role != "kv_consumer"
+    reader = (
+        cls is mooncake_pull_connector.MooncakePullConnector and role != "kv_producer"
+    )
+    count = 2 if sender or reader else None
+    config = _make_worker_vllm_config(role, {"num_workers": count})
+    config.kv_transfer_config.kv_connector = cls.__name__
+    with _config_worker(config, cls) as (worker, _):
+        assert hasattr(worker, "_sender_executor") == sender
+        assert hasattr(worker, "_reader_executor") == reader
+        assert worker.worker_config.is_active("num_workers") == (sender or reader)
+        assert worker.worker_config.num_workers == count
+
+
+@pytest.mark.asyncio
+async def test_config_per_instance(monkeypatch):
+    config = _make_worker_vllm_config("kv_producer", {"transfer_engine": "invalid"})
+    extra = config.kv_transfer_config.kv_connector_extra_config
+    sched = MooncakeConnector(
+        config, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
+    )
+    assert sched.connector_scheduler.connector_config is sched.connector_config
+
+    extra.update(transfer_engine="te", kv_lease_duration=11, tent_config=123)
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "7")
+    with _config_worker(config) as (worker, _):
+        cfg = worker.worker_config
+        assert sched.connector_config.kv_lease_duration is None
+        assert cfg.connector.kv_lease_duration == 11
+        extra.update(transfer_engine="invalid", kv_lease_duration=0)
+        monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "invalid")
+        meta = MooncakeConnectorMetadata()
+        meta.reqs_to_send = {"p": ("xfer", [[1]])}
+        now = time.perf_counter()
+        await worker.record_send_reqs(meta)
+        worker._expire_sends()
+        assert worker.reqs_need_send["xfer"].expire_time >= now + 11
+        assert cfg.abort_request_timeout == 7
+
+
+@pytest.mark.parametrize("value", [None, "0", "1", "false"])
+def test_config_peermem_observation(monkeypatch, value):
+    name = "WITH_NVIDIA_PEERMEM"
+    # Track setdefault's write even when the variable was initially absent.
+    monkeypatch.setenv(name, value or "0")
+    if value is None:
+        monkeypatch.delenv(name)
+    config = _make_worker_vllm_config("kv_consumer")
+    config.cache_config.enable_extensible_kv_cache = True
+    enabled = value not in (None, "0")
+    driver = MagicMock(spec=mooncake_connector.CudaVmmDriver)
+    driver.supports_gpudirect_rdma_with_vmm.return_value = True
+    with (
+        patch.object(mooncake_connector, "get_vmm_driver", return_value=driver),
+        _config_worker(config) as (worker, _),
+    ):
+        source = "adapter_default" if value is None else "preexisting"
+        assert worker._peermem_env_observation == PeermemEnvObservation(source, enabled)
+        assert os.environ[name] == (value or "0")
+        assert driver.supports_gpudirect_rdma_with_vmm.called == enabled
+
+
+def test_config_rejects_unsupported_rdma_with_vmm(monkeypatch):
+    monkeypatch.setenv("WITH_NVIDIA_PEERMEM", "1")
+    config = _make_worker_vllm_config("kv_consumer")
+    config.cache_config.enable_extensible_kv_cache = True
+    with (
+        patch.object(mooncake_connector, "get_vmm_driver", return_value=None),
+        pytest.raises(RuntimeError, match="GPUDirect RDMA"),
+        _config_worker(config),
+    ):
+        pass
+
+
+def test_bootstrap_owner_shutdown_uses_local_resources(monkeypatch):
+    config = _make_worker_vllm_config("kv_producer")
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "0")
+    with _config_worker(config, launch_bootstrap=True) as (worker, mocks):
+        port = worker.bootstrap_server.port
+        assert port > 0
+        # Parallel groups may already be gone by shutdown.
+        mocks["get_pp_group"].side_effect = AssertionError
+    with socket.create_server(("127.0.0.1", port)):
+        pass
+
+
+@pytest.mark.parametrize(
+    "mode,role,rank",
+    [
+        ("request", "kv_producer", 0),
+        ("request", "kv_producer", 1),
+        ("request", "kv_both", 1),
+        ("layerwise", "kv_producer", 0),
+        ("layerwise", "kv_producer", 1),
+    ],
+)
+def test_config_registration_scope(monkeypatch, mode, role, rank):
+    extra = {"transfer_mode": mode}
+    if role == "kv_producer":
+        extra["bootstrap_server_address"] = "host:0"
+    config = _make_worker_vllm_config(role, extra)
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.parallel_config.prefill_context_parallel_size = 1 + rank
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "invalid")
+    cache, kv = _allocate_kv_caches(
+        _make_test_kv_cache_config().kv_cache_groups, num_blocks=64
+    )
+    with patch.object(mooncake_connector, "get_pcp_group") as group:
+        group.return_value.rank_in_group = rank
+        group.return_value.broadcast_object.return_value = "pcp-engine"
+        with _config_worker(config, cache=cache) as (worker, _):
+            assert not worker.worker_config.is_active("bootstrap_port")
+            assert worker.worker_config.needs_bootstrap_registration == (rank == 0)
+            if rank:
+                assert worker.engine_id == "pcp-engine"
+                worker.register_kv_caches(kv)
+                assert worker.side_channel_port == 0
+            elif mode == "layerwise":
+                with pytest.raises(ValueError, match="host and port"):
+                    worker.register_kv_caches(kv)
+            else:
+                with pytest.raises(RuntimeError, match="exited before becoming ready"):
+                    worker.register_kv_caches(kv)
 
 
 @pytest.mark.asyncio
