@@ -49,7 +49,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     MooncakeConnectorConfig,
     PeermemEnvObservation,
-    begin_worker_config,
     only_restores_canonical_kv,
     resolve_connector_config,
     resolve_worker_config,
@@ -2253,11 +2252,22 @@ class MooncakeConnectorWorker:
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
         extra = kv_transfer_config.kv_connector_extra_config
-        pending = begin_worker_config(
+        needs_registration = not self.is_kv_consumer and self.pcp_rank == 0
+        selection = resolve_transfer_engine_with_sources(extra)
+        cfg, tent_overrides = resolve_worker_config(
             extra,
             uses_worker_pool=not self.is_kv_consumer
             or self._uses_reader_pool_on_decode,
+            connector=connector_config,
+            engine_sources=selection.sources,
+            needs_bootstrap_registration=needs_registration,
+            get_typed=lambda name: getattr(envs, name),
+            is_set=envs.is_set,
+            get_raw=os.environ.get,
+            tent_default_timeout_s=DEFAULT_TRANSFER_TIMEOUT_S,
         )
+        self.worker_config = cfg
+
         self._peermem_env_observation: PeermemEnvObservation | None = None
         if vllm_config.cache_config.enable_extensible_kv_cache:
             # Default to DMA-BUF before initializing the transfer engine.
@@ -2269,7 +2279,7 @@ class MooncakeConnectorWorker:
                 enabled=value != "0",
             )
             if (
-                pending.mooncake_protocol == "rdma"
+                cfg.mooncake_protocol == "rdma"
                 and self._peermem_env_observation.enabled
             ):
                 driver = get_vmm_driver()
@@ -2284,19 +2294,7 @@ class MooncakeConnectorWorker:
                         "Unset WITH_NVIDIA_PEERMEM to use DMA-BUF, or disable "
                         "the extensible KV cache."
                     )
-        needs_registration = not self.is_kv_consumer and self.pcp_rank == 0
-        selection = resolve_transfer_engine_with_sources(extra)
-        cfg, tent_overrides = resolve_worker_config(
-            pending,
-            connector=connector_config,
-            engine_sources=selection.sources,
-            needs_bootstrap_registration=needs_registration,
-            get_typed=lambda name: getattr(envs, name),
-            is_set=envs.is_set,
-            get_raw=os.environ.get,
-            tent_default_timeout_s=DEFAULT_TRANSFER_TIMEOUT_S,
-        )
-        self.worker_config = cfg
+
         engine_cls = _load_transfer_engine() if cfg.transfer_engine == "te" else None
         if cfg.transfer_engine == "te" and engine_cls is None:
             logger.error("Mooncake is not available")

@@ -248,30 +248,10 @@ def resolve_connector_config(kv: KVTransferConfig) -> MooncakeConnectorConfig:
     )
 
 
-@dataclass(slots=True)
-class _PendingWorkerConfig:
-    resolver: _ConfigResolver
-    num_workers: int | None
-    mooncake_protocol: str
-
-
-def begin_worker_config(
-    extra: Mapping[str, Any], *, uses_worker_pool: bool
-) -> _PendingWorkerConfig:
-    """Resolve pool sizing and protocol before the worker's VMM check."""
-    r = _ConfigResolver(extra)
-    if uses_worker_pool:
-        workers = r.resolve("num_workers", 10)
-    else:
-        r.inactive("num_workers")
-        workers = None
-    protocol = r.resolve("mooncake_protocol", _DEFAULT_PROTOCOL)
-    return _PendingWorkerConfig(r, workers, protocol)
-
-
 def resolve_worker_config(
-    pending: _PendingWorkerConfig,
+    extra: Mapping[str, Any],
     *,
+    uses_worker_pool: bool,
     connector: MooncakeConnectorConfig,
     engine_sources: tuple[tuple[str, EngineKind], ...],
     needs_bootstrap_registration: bool,
@@ -281,7 +261,13 @@ def resolve_worker_config(
     tent_default_timeout_s: float,
 ) -> tuple[MooncakeWorkerConfig, Any]:
     """Return the snapshot and raw overrides for validation by the TENT adapter."""
-    r = pending.resolver
+    r = _ConfigResolver(extra)
+    if uses_worker_pool:
+        workers = r.resolve("num_workers", 10)
+    else:
+        r.inactive("num_workers")
+        workers = None
+
     engine = engine_sources[-1][1]
     r.record("transfer_engine", *(ConfigSource(k, v) for k, v in engine_sources))
 
@@ -323,9 +309,9 @@ def resolve_worker_config(
     cfg = MooncakeWorkerConfig(
         connector=connector,
         transfer_engine=engine,
-        mooncake_protocol=pending.mooncake_protocol,
+        mooncake_protocol=r.resolve("mooncake_protocol", _DEFAULT_PROTOCOL),
         device_name=r.resolve("device_name", ""),
-        num_workers=pending.num_workers,
+        num_workers=workers,
         bootstrap_server_address=address,
         bootstrap_port=port,
         connector_timeout=env("connector_timeout", "VLLM_MOONCAKE_CONNECTOR_TIMEOUT"),

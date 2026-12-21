@@ -44,7 +44,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     ConfigMarker,
     ConfigSource,
     PeermemEnvObservation,
-    begin_worker_config,
     resolve_connector_config,
     resolve_worker_config,
 )
@@ -4611,10 +4610,10 @@ def _resolve_settings(
         kv_role="kv_producer",
         kv_connector_extra_config=extra,
     )
-    pending = begin_worker_config(kv.kv_connector_extra_config, uses_worker_pool=pool)
     selection = resolve_transfer_engine_with_sources(extra, environ={})
     return resolve_worker_config(
-        pending,
+        kv.kv_connector_extra_config,
+        uses_worker_pool=pool,
         connector=resolve_connector_config(kv),
         engine_sources=selection.sources,
         needs_bootstrap_registration=register,
@@ -4924,7 +4923,6 @@ async def test_config_per_instance(monkeypatch, cls, role):
             )
             for name in (
                 "resolve_connector_config",
-                "begin_worker_config",
                 "resolve_transfer_engine_with_sources",
                 "resolve_worker_config",
             )
@@ -4932,7 +4930,7 @@ async def test_config_per_instance(monkeypatch, cls, role):
         sched = cls(config, KVConnectorRole.SCHEDULER, cache)
         assert sched.connector_scheduler.connector_config is sched.connector_config
         assert sched.supports_transfer_polling
-        assert [f.call_count for f in calls] == [1, 0, 0, 0]
+        assert [f.call_count for f in calls] == [1, 0, 0]
         mocks["load_engine"].assert_not_called()
         connector = cls(config, KVConnectorRole.WORKER, cache)
         worker = connector.connector_worker
@@ -4977,7 +4975,7 @@ async def test_config_per_instance(monkeypatch, cls, role):
             worker.shutdown()
         # Repeated shutdown must not resolve settings again.
         worker.shutdown()
-        assert [f.call_count for f in calls] == [2, 1, 1, 1]
+        assert [f.call_count for f in calls] == [2, 1, 1]
 
 
 @pytest.mark.parametrize("value", [None, "0", "1", "false", "other"])
@@ -5015,9 +5013,6 @@ def test_config_peermem_observation(monkeypatch, value):
                 worker.shutdown()
         if enabled:
             check.return_value = False
-            config.kv_transfer_config.kv_connector_extra_config["transfer_engine"] = (
-                "bad"
-            )
             with pytest.raises(RuntimeError, match="GPUDirect RDMA"):
                 MooncakeConnector(
                     config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
