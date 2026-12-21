@@ -130,11 +130,7 @@ impl SingleWriterShmRingBuffer {
 
     /// Write the random handle-signing secret at the start of the segment.
     fn init_auth_secret(&mut self) -> Result<()> {
-        let secret = &mut self.map[..AUTH_SECRET_BYTES];
-        #[cfg(feature = "openssl-auth")]
-        openssl::rand::rand_priv_bytes(secret)?;
-        #[cfg(not(feature = "openssl-auth"))]
-        secret.copy_from_slice(&rand::random::<[u8; AUTH_SECRET_BYTES]>());
+        openssl::rand::rand_priv_bytes(&mut self.map[..AUTH_SECRET_BYTES])?;
         Ok(())
     }
 

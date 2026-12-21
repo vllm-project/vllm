@@ -46,16 +46,14 @@ def prepare_build_environment() -> str | None:
 
 
 def rust_extensions(*, optional: bool = False) -> list[RustExtension]:
-    use_system_openssl = os.getenv("VLLM_RUST_OPENSSL_CRYPTO") == "1"
-    features = ["openssl-crypto"] if use_system_openssl else ["native-tls-vendored"]
     return [
         RustExtension(
             target="vllm.vllm-rs",
             path="rust/src/cmd/Cargo.toml",
             args=["--bin", "vllm-rs"],
-            features=features,
+            features=["native-tls-vendored"],
             binding=Binding.Exec,
-            optional=optional and not use_system_openssl,
+            optional=optional,
         ),
         # Example PyO3 module (the removed tool-parser bridge):
         # RustExtension(

@@ -15,10 +15,7 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
-#[cfg(feature = "openssl-crypto")]
 use openssl::hash::{MessageDigest, hash};
-#[cfg(not(feature = "openssl-crypto"))]
-use sha2::{Digest, Sha256};
 
 use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
@@ -173,13 +170,7 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                // A provider error discards the entire chain so the engine can
-                // compute it without retrying with RustCrypto.
-                #[cfg(feature = "openssl-crypto")]
-                let digest = hash(MessageDigest::sha256(), &key).ok()?;
-                #[cfg(not(feature = "openssl-crypto"))]
-                let digest = Sha256::digest(&key);
-                parent = digest.to_vec();
+                parent = hash(MessageDigest::sha256(), &key).ok()?.to_vec();
                 Some(BlockHash(parent.clone()))
             })
             .collect()
@@ -372,7 +363,6 @@ mod tests {
     const SHA256_CBOR_NONE_HASH: &str =
         "9bd96a485ad84efdafb72ee48a1d7a69bcead0f8f0433173941b276b9581eef0";
 
-    #[cfg(feature = "openssl-crypto")]
     #[test]
     fn unavailable_sha256_leaves_hashing_to_the_engine() {
         if openssl::version::number() < 0x3000_0000 {

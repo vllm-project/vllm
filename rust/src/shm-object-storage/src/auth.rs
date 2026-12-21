@@ -3,6 +3,10 @@
 
 //! Authentication of shared-memory handles consumed by Python workers.
 
+use openssl::hash::{MessageDigest, hash};
+use openssl::pkey::PKey;
+use openssl::sign::Signer;
+
 use crate::Result;
 use crate::ring_buffer::AUTH_SECRET_BYTES;
 
@@ -18,34 +22,16 @@ pub(super) fn sign(
     payload[32..40].copy_from_slice(&(address as u64).to_le_bytes());
     payload[40..].copy_from_slice(&monotonic_id.to_le_bytes());
 
-    #[cfg(feature = "openssl-auth")]
-    {
-        use openssl::hash::{MessageDigest, hash};
-        use openssl::pkey::PKey;
-        use openssl::sign::Signer;
-
-        let digest = MessageDigest::sha256();
-        payload[..32].copy_from_slice(&hash(digest, key.as_bytes())?);
-        let key = PKey::hmac(secret)?;
-        let mut mac = Signer::new(digest, &key)?;
-        mac.update(&payload)?;
-        let mut signature = [0; 32];
-        if mac.sign(&mut signature)? != signature.len() {
-            return Err(crate::Error::InvalidSignatureLength);
-        }
-        Ok(signature)
+    let digest = MessageDigest::sha256();
+    payload[..32].copy_from_slice(&hash(digest, key.as_bytes())?);
+    let key = PKey::hmac(secret)?;
+    let mut mac = Signer::new(digest, &key)?;
+    mac.update(&payload)?;
+    let mut signature = [0; 32];
+    if mac.sign(&mut signature)? != signature.len() {
+        return Err(crate::Error::InvalidSignatureLength);
     }
-    #[cfg(not(feature = "openssl-auth"))]
-    {
-        use hmac::{Hmac, Mac as _};
-        use sha2::{Digest as _, Sha256};
-
-        payload[..32].copy_from_slice(&Sha256::digest(key.as_bytes()));
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(secret).expect("HMAC accepts keys of any size");
-        mac.update(&payload);
-        Ok(mac.finalize().into_bytes().into())
-    }
+    Ok(signature)
 }
 
 #[cfg(test)]
