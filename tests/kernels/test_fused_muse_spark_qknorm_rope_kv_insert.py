@@ -20,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def make_cos_sin_cache(max_pos, rotary_dim, base, device, dtype=torch.float32):
-    """The table ``RotaryEmbedding`` builds: cos||sin, fp32 for Muse-Spark."""
+    """The table `RotaryEmbedding` builds: cos||sin, fp32 for Muse-Spark."""
     inv_freq = 1.0 / (
         base
         ** (
@@ -428,3 +428,188 @@ def test_rocm_compiled_caller_keeps_the_kv_insert(monkeypatch):
         forward(qkv, positions)
 
     assert inserted == [False, True]
+
+
+@pytest.mark.parametrize(
+    "prefill_tokens,decode_tokens,prefill_dtype,decode_dtype,expected_fp8",
+    [
+        (0, 2, torch.bfloat16, torch.float8_e4m3fn, True),
+        (2, 0, torch.float8_e4m3fn, torch.bfloat16, True),
+        (1, 1, torch.float8_e4m3fn, torch.float8_e4m3fn, True),
+        (1, 1, torch.float8_e4m3fn, torch.bfloat16, False),
+        (0, 2, torch.float8_e4m3fn, torch.bfloat16, False),
+    ],
+)
+def test_query_fusion_respects_attention_metadata(
+    monkeypatch,
+    prefill_tokens,
+    decode_tokens,
+    prefill_dtype,
+    decode_dtype,
+    expected_fp8,
+):
+    from vllm.v1.attention.backends.flashinfer import FlashInferMetadata
+
+    metadata = FlashInferMetadata(
+        kv_cache_layout=None,
+        num_actual_tokens=2,
+        q_data_type_prefill=prefill_dtype,
+        q_data_type_decode=decode_dtype,
+        num_decodes=decode_tokens,
+        num_decode_tokens=decode_tokens,
+        num_prefills=int(prefill_tokens > 0),
+        num_prefill_tokens=prefill_tokens,
+        causal=True,
+        prefill=None,
+        decode=None,
+    )
+    layer = SimpleNamespace(
+        attn_backend=SimpleNamespace(get_name=lambda: "FLASHINFER"),
+        kv_cache_dtype="fp8",
+        _q_scale=torch.tensor(0.37, device="cuda"),
+    )
+    monkeypatch.setattr(
+        fused_ops,
+        "get_attention_context",
+        lambda _: (metadata, layer, torch.empty(0, device="cuda"), None),
+    )
+    qkv = torch.randn(2, 20 * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    ref = qkv.clone()
+    positions = torch.arange(2, device="cuda", dtype=torch.int64)
+    ops.fused_muse_spark_qknorm_rope_kv_insert(ref, positions, 16, 2, HEAD_DIM, 1e-5)
+    q_fp8 = fused_ops.fused_qk_norm_rope_kv_insert(
+        qkv,
+        positions,
+        None,
+        "layer",
+        16,
+        2,
+        HEAD_DIM,
+        0,
+        1e-5,
+    )
+    assert (q_fp8 is not None) == expected_fp8
+    if expected_fp8:
+        assert q_fp8 is not None
+        expected_q, _ = ops.scaled_fp8_quant(ref[:, : 16 * HEAD_DIM], layer._q_scale)
+        torch.testing.assert_close(q_fp8.float(), expected_q.float(), rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(qkv, ref, rtol=0, atol=0)
+
+
+def test_attention_accepts_fused_fp8_query_without_requantizing(monkeypatch):
+    """The model's FP8 Q must reach attention unchanged with BF16 output."""
+    from vllm.model_executor.layers.attention import attention as attention_module
+
+    layer = attention_module.Attention.__new__(attention_module.Attention)
+    torch.nn.Module.__init__(layer)
+    layer.kv_cache_dtype = "fp8"
+    layer.impl = SimpleNamespace(supports_quant_query_input=True)
+    layer.num_heads = 16
+    layer.head_size = layer.head_size_v = HEAD_DIM
+    layer.layer_name = "layer"
+    layer.use_direct_call = True
+    layer.attn_backend = SimpleNamespace(forward_includes_kv_cache_update=False)
+    layer.kv_sharing_target_layer_name = None
+
+    def unexpected_quant(*args):
+        pytest.fail("an already quantized query must not be quantized again")
+
+    layer.query_quant = unexpected_quant
+    query = torch.randn(2, 16 * HEAD_DIM, device="cuda").to(torch.float8_e4m3fn)
+
+    def attend(q, k, v, output, *args, **kwargs):
+        assert q.data_ptr() == query.data_ptr()
+        assert q.dtype == torch.float8_e4m3fn
+        assert output.dtype == torch.bfloat16
+        output.copy_(q)
+
+    monkeypatch.setattr(attention_module, "unified_attention_with_output", attend)
+    result = layer(query, None, None, output_dtype=torch.bfloat16)
+    torch.testing.assert_close(result, query.bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    current_platform.is_rocm() and current_platform.fp8_dtype() != torch.float8_e4m3fn,
+    reason="Fused E4M3FN Q output cannot be compared with ROCm FNUZ quantization",
+)
+@pytest.mark.parametrize("num_tokens", [1, 37, 3073])
+@pytest.mark.parametrize("use_rope", [True, False], ids=["rope", "nope"])
+def test_norm_weights_match_qk_norm_rope_then_cache(num_tokens, use_rope):
+    """With fp32 norm weights the fused op reproduces the path it replaces:
+    fused_qk_norm_rope, reshape_and_cache_flash and the attention layer's Q
+    quantization."""
+    torch.manual_seed(0)
+    head_dim, nq, nkv, block_size, eps, max_pos = 128, 8, 1, 16, 1e-6, 4096
+    qsz, kvsz = nq * head_dim, nkv * head_dim
+    qkv = torch.randn(num_tokens, qsz + 2 * kvsz, device="cuda", dtype=torch.bfloat16)
+    reference = qkv.clone()
+    q_weight = torch.rand(head_dim, device="cuda") + 0.5
+    k_weight = torch.rand(head_dim, device="cuda") + 0.5
+    cos_sin = make_cos_sin_cache(max_pos, head_dim, 1e6, "cuda") if use_rope else None
+    positions = torch.randint(
+        0, max_pos, (num_tokens,), dtype=torch.int64, device="cuda"
+    )
+    num_blocks = (num_tokens + block_size - 1) // block_size + 1
+    slots = torch.randperm(num_blocks * block_size, device="cuda")[:num_tokens]
+    slots[::3] = -1
+    k_scale = torch.tensor(0.37, device="cuda")
+    v_scale = torch.tensor(1.83, device="cuda")
+    q_scale = torch.tensor(0.05, device="cuda")
+    cache = torch.zeros(
+        num_blocks, nkv, block_size, 2 * head_dim, device="cuda", dtype=torch.uint8
+    )
+    q_fp8 = torch.empty(num_tokens, qsz, device="cuda", dtype=torch.float8_e4m3fn)
+
+    ops.fused_muse_spark_qknorm_rope_kv_insert(
+        qkv,
+        positions,
+        nq,
+        nkv,
+        head_dim,
+        eps,
+        cos_sin_cache=cos_sin,
+        rotary_dim=head_dim if use_rope else 0,
+        slot_mapping=slots,
+        kv_cache=cache,
+        block_size=block_size,
+        kv_cache_dtype="fp8",
+        k_scale=k_scale,
+        v_scale=v_scale,
+        q_fp8_out=q_fp8,
+        q_scale=q_scale,
+        q_weight=q_weight,
+        k_weight=k_weight,
+    )
+
+    ops.fused_qk_norm_rope(
+        reference,
+        nq,
+        nkv,
+        nkv,
+        head_dim,
+        eps,
+        q_weight,
+        k_weight,
+        cos_sin,
+        False,
+        positions if use_rope else None,
+    )
+    expected_q, _ = ops.scaled_fp8_quant(reference[:, :qsz], scale=q_scale)
+    expected_cache = torch.zeros_like(cache)
+    exp_k, exp_v = expected_cache.transpose(1, 2).split(head_dim, dim=-1)
+    ops.reshape_and_cache_flash(
+        reference[:, qsz : qsz + kvsz].view(num_tokens, nkv, head_dim),
+        reference[:, qsz + kvsz :].view(num_tokens, nkv, head_dim),
+        exp_k,
+        exp_v,
+        slots,
+        "fp8",
+        k_scale,
+        v_scale,
+    )
+
+    # The two kernels sum the norm's squares in different orders.
+    torch.testing.assert_close(qkv[:, qsz:], reference[:, qsz:])
+    assert_fp8_cache_close(q_fp8.view(torch.uint8), expected_q.view(torch.uint8))
+    assert_fp8_cache_close(cache, expected_cache)

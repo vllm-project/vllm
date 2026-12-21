@@ -32,6 +32,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from typing import get_args
 
 import yaml
 from rich.console import Console
@@ -50,6 +51,9 @@ from common import (
     is_mla_backend,
 )
 
+from vllm.config.cache import CacheDType
+from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.workspace import init_workspace_manager
 
 
@@ -78,7 +82,6 @@ def run_mla_benchmark(config: BenchmarkConfig, **kwargs) -> BenchmarkResult:
         config.backend,
         config,
         prefill_backend=config.prefill_backend,
-        sparse_mla_force_mqa=config.sparse_mla_force_mqa,
         **kwargs,
     )
 
@@ -549,6 +552,11 @@ def main():
     # Benchmark settings
     parser.add_argument("--device", default="cuda:0", help="Device")
     parser.add_argument(
+        "--model",
+        default="meta-llama/Meta-Llama-3-8B",
+        help="Model whose config the backend is built with",
+    )
+    parser.add_argument(
         "--warmup-ms",
         type=int,
         default=None,
@@ -561,8 +569,8 @@ def main():
     parser.add_argument(
         "--kv-cache-dtype",
         default="auto",
-        choices=["auto", "fp8"],
-        help="KV cache dtype: auto or fp8",
+        choices=get_args(CacheDType),
+        help="KV cache dtype",
     )
     parser.add_argument(
         "--cuda-graphs",
@@ -579,6 +587,26 @@ def main():
         type=int,
         default=None,
         help="FlashAttention split-K factor (0=auto heuristic, 1=disabled, >1=force N)",
+    )
+    parser.add_argument(
+        "--index-topk",
+        type=int,
+        default=None,
+        help=(
+            "Sparse MLA top-k width (default 2048). The padded FlashMLA "
+            "baseline requires a multiple of 128."
+        ),
+    )
+    parser.add_argument(
+        "--flashmla-small-head-kernel",
+        choices=["native", "padded"],
+        default=None,
+        help=(
+            "Force the FlashMLA sparse small-head kernel for A/B "
+            "benchmarking: 'native' always uses the ETAP kernel, 'padded' "
+            "always pads 8/16/32 heads to 64. Default follows the production "
+            "dispatch."
+        ),
     )
     parser.add_argument(
         "--ncu-profile",
@@ -751,6 +779,12 @@ def main():
         args.sparse_mla_masked_mha_max_seq_len = yaml_config.get(
             "sparse_mla_masked_mha_max_seq_len", None
         )
+        if args.index_topk is None:
+            args.index_topk = yaml_config.get("index_topk", None)
+        if args.flashmla_small_head_kernel is None:
+            args.flashmla_small_head_kernel = yaml_config.get(
+                "flashmla_small_head_kernel", None
+            )
 
         # Parameter sweep configuration
         if "parameter_sweep" in yaml_config:
@@ -894,6 +928,7 @@ def main():
                         device=args.device,
                         profile_memory=args.profile_memory,
                         kv_cache_dtype=args.kv_cache_dtype,
+                        model=args.model,
                         use_cuda_graphs=args.cuda_graphs,
                         prefill_backend="fa4",
                     )
@@ -964,6 +999,7 @@ def main():
                         device=args.device,
                         profile_memory=args.profile_memory,
                         kv_cache_dtype=args.kv_cache_dtype,
+                        model=args.model,
                         use_cuda_graphs=args.cuda_graphs,
                         ncu_profile=args.ncu_profile,
                         warmup_ms=args.warmup_ms,
@@ -1123,13 +1159,13 @@ def main():
         if prefill_backend:
             console.print(f"Prefill backend: {prefill_backend}")
         available_variants = [
-            ("dense_mha", False, "dense"),
-            ("masked_mha", False, "masked"),
-            ("mqa", True, "auto"),
+            ("dense_mha", SparseMLAPrefillRoute.DENSE_MHA),
+            ("masked_mha", SparseMLAPrefillRoute.MASKED_MHA),
+            ("mqa", SparseMLAPrefillRoute.SPARSE_MQA),
         ]
         requested_variants = getattr(args, "sparse_mla_mha_variants", None)
         if requested_variants is not None:
-            valid_variants = {label for label, _, _ in available_variants}
+            valid_variants = {label for label, _ in available_variants}
             invalid_variants = sorted(set(requested_variants) - valid_variants)
             if invalid_variants:
                 raise ValueError(
@@ -1166,7 +1202,7 @@ def main():
         total = 0
         for spec, _ in benchmark_specs:
             q_len = max(request.q_len for request in parse_batch_spec(spec))
-            for variant_label, _, _ in variants:
+            for variant_label, _ in variants:
                 if (
                     variant_label == "dense_mha"
                     and dense_mha_max_seq_len is not None
@@ -1183,7 +1219,7 @@ def main():
             for spec, num_q_heads in benchmark_specs:
                 q_len = max(request.q_len for request in parse_batch_spec(spec))
                 for backend in backends:
-                    for variant_label, force_mqa, mha_mode in variants:
+                    for variant_label, route in variants:
                         if (
                             variant_label == "dense_mha"
                             and dense_mha_max_seq_len is not None
@@ -1210,6 +1246,7 @@ def main():
                             device=args.device,
                             max_model_len=getattr(args, "max_model_len", None),
                             kv_cache_dtype=args.kv_cache_dtype,
+                            model=args.model,
                             profile_memory=args.profile_memory,
                             use_cuda_graphs=args.cuda_graphs,
                             ncu_profile=args.ncu_profile,
@@ -1221,8 +1258,7 @@ def main():
                             qk_nope_head_dim=getattr(args, "qk_nope_head_dim", None),
                             qk_rope_head_dim=getattr(args, "qk_rope_head_dim", None),
                             v_head_dim=getattr(args, "v_head_dim", None),
-                            sparse_mla_force_mqa=force_mqa,
-                            sparse_mla_mha_mode=mha_mode,
+                            sparse_mla_route=route,
                             sparse_mla_dense_mha_max_seq_len=dense_mha_max_seq_len,
                             sparse_mla_topk_pattern=sparse_mla_topk_pattern,
                             prefill_backend=prefill_backend,
@@ -1240,7 +1276,6 @@ def main():
                                 backend,
                                 config,
                                 prefill_backend=prefill_backend,
-                                sparse_mla_force_mqa=force_mqa,
                             )
                         except Exception as e:
                             result = BenchmarkResult(
@@ -1272,7 +1307,7 @@ def main():
         variant_backends = []
         for num_q_heads in num_q_heads_values:
             for backend in backends:
-                for variant, _, _ in variants:
+                for variant, _ in variants:
                     label = f"{backend}_{variant}"
                     if model_sweep is not None:
                         label = model_sweep.get_label(label, num_q_heads)
@@ -1299,6 +1334,9 @@ def main():
             "kv_lora_rank": args.kv_lora_rank,
             "qk_nope_head_dim": args.qk_nope_head_dim,
             "qk_rope_head_dim": args.qk_rope_head_dim,
+            "index_topk": args.index_topk,
+            "flashmla_small_head_kernel": args.flashmla_small_head_kernel,
+            "sparse_mla_topk_pattern": args.sparse_mla_topk_pattern,
         }
         all_results = run_model_parameter_sweep(
             backends,
@@ -1325,6 +1363,9 @@ def main():
             "ncu_profile": args.ncu_profile,
             "warmup_ms": args.warmup_ms,
             "num_splits": args.num_splits,
+            "index_topk": args.index_topk,
+            "flashmla_small_head_kernel": args.flashmla_small_head_kernel,
+            "sparse_mla_topk_pattern": args.sparse_mla_topk_pattern,
         }
         all_results = run_parameter_sweep(
             backends, args.batch_specs, base_config_args, args.parameter_sweep, console
@@ -1355,10 +1396,13 @@ def main():
                             device=args.device,
                             profile_memory=args.profile_memory,
                             kv_cache_dtype=args.kv_cache_dtype,
+                            model=args.model,
                             use_cuda_graphs=args.cuda_graphs,
                             ncu_profile=args.ncu_profile,
                             warmup_ms=args.warmup_ms,
                             num_splits=args.num_splits,
+                            index_topk=args.index_topk,
+                            flashmla_small_head_kernel=args.flashmla_small_head_kernel,
                         )
 
                         result = run_benchmark(config)
@@ -1380,6 +1424,8 @@ def main():
         if prefill_backends:
             # Use first decode backend for impl construction
             decode_backend = backends[0]
+            is_sparse = AttentionBackendEnum[decode_backend].get_class().is_sparse()
+            index_topk = 2048
             total = len(prefill_backends) * len(args.batch_specs)
 
             console.print(
@@ -1389,6 +1435,15 @@ def main():
 
             with tqdm(total=total, desc="Prefill benchmarking") as pbar:
                 for spec in args.batch_specs:
+                    prefill_route = None
+                    if is_sparse:
+                        max_seq_len = max(r.kv_len for r in parse_batch_spec(spec))
+                        # Measure MHA explicitly instead of an automatic MQA fallback.
+                        prefill_route = (
+                            SparseMLAPrefillRoute.DENSE_MHA
+                            if max_seq_len <= index_topk
+                            else SparseMLAPrefillRoute.MASKED_MHA
+                        )
                     for pb in prefill_backends:
                         config = BenchmarkConfig(
                             backend=decode_backend,
@@ -1402,13 +1457,14 @@ def main():
                             profile_memory=args.profile_memory,
                             warmup_ms=args.warmup_ms,
                             prefill_backend=pb,
+                            sparse_mla_route=prefill_route,
                             kv_lora_rank=args.kv_lora_rank,
                             qk_nope_head_dim=args.qk_nope_head_dim,
                             qk_rope_head_dim=args.qk_rope_head_dim,
                             v_head_dim=args.v_head_dim,
                         )
 
-                        result = run_benchmark(config)
+                        result = run_benchmark(config, index_topk=index_topk)
 
                         # Label result with prefill backend name for display
                         labeled_config = replace(result.config, backend=pb)
