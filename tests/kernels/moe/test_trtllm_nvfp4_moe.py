@@ -701,6 +701,113 @@ def test_trtllm_fp4_moe_deferred_finalize(
         )
 
 
+@torch.inference_mode()
+def test_trtllm_fp4_moe_host_resident_skips_autotune(workspace_init):
+    """UVA host-resident weights must not be profiled by FlashInfer's AutoTuner."""
+    from flashinfer.autotuner import AutoTuner
+
+    from vllm.model_executor.layers.fused_moe.utils import TRTLLM_FP4_MOE_AUTOTUNE_OP
+    from vllm.utils.flashinfer import autotune as fi_autotune
+    from vllm.utils.platform_utils import is_uva_available
+
+    if not is_uva_available():
+        pytest.skip("needs UVA")
+
+    set_random_seed(7)
+    m, n, k, e, topk, dtype = 8, 256, 256, 128, 8, torch.bfloat16
+
+    with set_current_vllm_config(
+        VllmConfig(parallel_config=ParallelConfig(pipeline_parallel_size=1))
+    ):
+        a = torch.randn((m, k), device="cuda", dtype=dtype) / 10
+        w1_q, w2_q, quant_config = make_test_quant_config(
+            e,
+            n,
+            k,
+            in_dtype=dtype,
+            quant_dtype="nvfp4",
+            block_shape=None,
+            per_act_token_quant=False,
+            make_gate=True,
+            is_scale_swizzled=False,
+        )
+        assert quant_config.w1_scale is not None
+        assert quant_config.w2_scale is not None
+        w1_scale_linear = torch.stack(
+            [
+                convert_swizzled_to_linear(scale, w1_q.size(1), k, 16)
+                for scale in quant_config.w1_scale
+            ]
+        )
+        w2_scale_linear = torch.stack(
+            [
+                convert_swizzled_to_linear(scale, w2_q.size(1), n, 16)
+                for scale in quant_config.w2_scale
+            ]
+        )
+        w1_q_for_kernel, w1_scale_linear = reorder_w1w3_to_w3w1(
+            w1_q.clone(), w1_scale_linear
+        )
+        w1_q, w1_scale, w2_q, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
+            w1_q_for_kernel,
+            w2_q,
+            w1_scale_linear,
+            w2_scale_linear,
+            hidden_size=k,
+            intermediate_size=n,
+            num_experts=e,
+            is_gated_activation=True,
+        )
+        quant_config._w1.scale = w1_scale
+        quant_config._w2.scale = w2_scale
+
+        w1_cpu = w1_q.cpu().pin_memory()
+        w2_cpu = w2_q.cpu().pin_memory()
+        w1_uva = current_platform.get_accelerator_view_from_cpu_tensor(w1_cpu)
+        w2_uva = current_platform.get_accelerator_view_from_cpu_tensor(w2_cpu)
+        w1_uva._vllm_is_uva_offloaded = True  # type: ignore[attr-defined]
+        w2_uva._vllm_is_uva_offloaded = True  # type: ignore[attr-defined]
+
+        score = torch.randn((m, e), device="cuda", dtype=dtype)
+        topk_weights, topk_ids, _ = fused_topk(a, score, topk, renormalize=False)
+
+        moe_config = FusedMoEConfig(
+            num_experts=e,
+            experts_per_token=topk,
+            hidden_dim=k,
+            intermediate_size=n,
+            num_local_experts=e,
+            num_logical_experts=e,
+            activation=MoEActivation.SILU,
+            device="cuda",
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=dtype,
+            routing_method=RoutingMethodType.TopK,
+            max_num_tokens=next_power_of_2(m),
+        )
+        kernel = _make_trtllm_fp4_moe_kernel(moe_config, quant_config)
+
+        tuner = AutoTuner.get()
+        tuner.clear_cache()
+        tuner.reset_statistics()
+
+        with fi_autotune(True):
+            out_uva = kernel.apply(
+                hidden_states=a,
+                w1=w1_uva,
+                w2=w2_uva,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=MoEActivation.SILU,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+
+        assert TRTLLM_FP4_MOE_AUTOTUNE_OP not in tuner.stats.tuned_op_total_configs
+        assert torch.isfinite(out_uva).all()
+
+
 if __name__ == "__main__":
     test_trtllm_fp4_moe_no_graph(
         64,
