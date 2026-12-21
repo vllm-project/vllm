@@ -472,7 +472,6 @@ def test_shared_window_eviction_avoids_repeated_scans():
 
 def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
-    _cache(scheduler).eviction = SupersededLRU()
     _turn(scheduler, [1000] * 37)
     first = _turn(scheduler, list(range(37)))
     _turn(scheduler, list(range(53)))
@@ -496,9 +495,9 @@ def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
 def test_turn_eviction_order(layout: str, supersede: bool):
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=48)
     cache = _cache(scheduler)
-    assert type(cache.eviction) is SnapshotLRU
-    if supersede:
-        cache.eviction = SupersededLRU()
+    assert type(cache.eviction) is SupersededLRU
+    if not supersede:
+        cache.eviction = SnapshotLRU()
     labels = {_turn(scheduler, list(range(5000, 5037))): "b"}
     for name, base in (("a", 0), ("c", 1000)):
         for turn, end in enumerate((37, 53, 69)):

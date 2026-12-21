@@ -42,13 +42,13 @@ Preemption still preserves the usual local recovery path.
 
 ### Superseded Mamba state eviction
 
-Snapshot mode uses LRU among eligible snapshots. A completed turn does not change the priority of older checkpoints. Evicting a shared snapshot's state preserves the KV blocks its children need.
-
-Block mode automatically deprioritizes superseded Mamba checkpoints in multi-turn workloads.
+Both modes automatically deprioritize superseded Mamba checkpoints in multi-turn workloads.
 
 - **Eviction order**: `uncached -> deprioritized (FIFO) -> normal LRU cached`. Deprioritized blocks keep their prefix hashes while free blocks remain and are only evicted ahead of normal LRU-cached blocks under memory pressure.
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
+
+Snapshot mode applies the same rule to whole snapshots: superseded snapshots are evicted first, in FIFO order, and the rest in LRU order. Evicting a shared snapshot's state preserves the KV blocks its children need.
 
 ### FlashInfer ReplaySSM
 
