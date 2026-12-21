@@ -1051,10 +1051,17 @@ def routing_data_from_sparse_topk(
 
 @triton.jit
 def _masked_topk_sum_kernel(
-    inp_ptr,  # (M, topk, K) contiguous
+    inp_ptr,  # (M, topk, K)
     topk_ids_ptr,  # (M, topk) int: -1 marks an invalid / non-local slot
     out_ptr,  # (M, K), same dtype as inp
     K,
+    inp_stride_m,
+    inp_stride_t,
+    inp_stride_k,
+    out_stride_m,
+    out_stride_k,
+    topk_ids_stride_m,
+    topk_ids_stride_t,
     topk: tl.constexpr,
     BLOCK_K: tl.constexpr,
     HAS_TOPK_IDS: tl.constexpr,
@@ -1062,15 +1069,23 @@ def _masked_topk_sum_kernel(
     pid_m = tl.program_id(0).to(tl.int64)
     k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
     k_mask = k < K
-    base = pid_m * topk
+    k64 = k.to(tl.int64)
+    inp_row = pid_m * inp_stride_m + k64 * inp_stride_k
+    out_row = pid_m * out_stride_m + k64 * out_stride_k
+    ids_row = pid_m * topk_ids_stride_m
     acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
     for j in tl.static_range(topk):
-        eid = tl.load(topk_ids_ptr + base + j) if HAS_TOPK_IDS else 0
+        if HAS_TOPK_IDS:
+            eid = tl.load(topk_ids_ptr + ids_row + j * topk_ids_stride_t)
+        else:
+            eid = 0
         # NOTE: This is NaN-safe because the invalid slots are skipped.
         if eid >= 0:
-            x = tl.load(inp_ptr + (base + j) * K + k, mask=k_mask)
+            x = tl.load(inp_ptr + inp_row + j * inp_stride_t, mask=k_mask)
             acc += x.to(tl.float32)
-    tl.store(out_ptr + pid_m * K + k, acc.to(out_ptr.dtype.element_ty), mask=k_mask)
+    tl.store(
+        out_ptr + out_row, acc.to(out_ptr.dtype.element_ty), mask=k_mask
+    )
 
 
 def masked_moe_sum(
@@ -1081,11 +1096,19 @@ def masked_moe_sum(
     M, topk, K = intermediate.shape
     BLOCK_K = 1024
     grid = (M, triton.cdiv(K, BLOCK_K))
+    topk_ids_strides = topk_ids.stride() if topk_ids is not None else (0, 0)
     _masked_topk_sum_kernel[grid](
         intermediate,
         topk_ids,
         output,
         K,
+        intermediate.stride(0),
+        intermediate.stride(1),
+        intermediate.stride(2),
+        output.stride(0),
+        output.stride(1),
+        topk_ids_strides[0],
+        topk_ids_strides[1],
         topk=topk,
         BLOCK_K=BLOCK_K,
         HAS_TOPK_IDS=topk_ids is not None,
