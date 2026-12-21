@@ -295,6 +295,7 @@ class PrefillHoldPolicy:
         self._t_dec_at = 0.0
         self._t_dec_rejects = 0
         self._mix_rejects = 0
+        self._mix_fast = 0
         self._num_ranks: int | None = None
         self._clock = 0.0
         # How long the current hold has lasted, or None when not holding. A
@@ -350,6 +351,7 @@ class PrefillHoldPolicy:
             self._t_dec_warm = False
             self._t_dec_rejects = 0
             self._mix_rejects = 0
+            self._mix_fast = 0
         self._num_ranks = num_ranks
 
         parsed = [_RankRow(*r) for r in rows]
@@ -391,6 +393,15 @@ class PrefillHoldPolicy:
             m_ktok = max_tok / 1e3
             s_ktok = sum(r.done_tokens for r in rows) / 1e3
             extra_s = self._cost.predict_ms(m_ktok, s_ktok) / 1e3
+            # Whole steps this much shorter than the extra time predicted, this
+            # many in a row: the fit is off (it began on warmup steps, say).
+            if _STALL_FACTOR * step < extra_s:
+                self._mix_fast += 1
+                if self._mix_fast >= _MAX_STALL_REJECTS:
+                    self._mix_fast = 0
+                    self._cost.reset()
+            else:
+                self._mix_fast = 0
             if self._cost.w < 1.0 or step < _STALL_FACTOR * (self._t_dec + extra_s):
                 self._mix_rejects = 0
                 self._cost.update(m_ktok, s_ktok, (step - self._t_dec) * 1e3)

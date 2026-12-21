@@ -164,6 +164,25 @@ def test_non_finite_row_fails_open(bad_val: float):
     assert hold._t_dec == t_dec
 
 
+def test_fit_restarts_after_warmup_spikes():
+    """A fit that began on compile spikes predicts far more than steps cost;
+    `_MAX_STALL_REJECTS` steps in a row that much shorter restart it, fewer
+    do not."""
+    hold = _policy()
+    for _ in range(4):
+        hold.update([_row(done=1, period=T_DEC, decodes=16)])
+    for tokens in (8192, 1024, 2048):
+        hold.update(_alone_step(tokens, scale=50.0))
+    rng = random.Random(0)
+    truth = _extra_ms([4000], ALONE_TRUTH)
+    for _ in range(dph._MAX_STALL_REJECTS - 1):
+        hold.update(_alone_step(rng.randint(256, 8192)))
+    assert hold._cost.predict_ms(4.0, 4.0) > 2.0 * truth
+    for _ in range(20):
+        hold.update(_alone_step(rng.randint(256, 8192)))
+    assert hold._cost.predict_ms(4.0, 4.0) == pytest.approx(truth, rel=0.1)
+
+
 def test_steady_state_collinearity_and_elastic_ep_reset():
     """Repeated full-budget batches preserve learned (F, a, b) ratios instead of
     collapsing; changing rank count (Elastic EP) resets the cost model."""
