@@ -12,11 +12,16 @@ FlashInfer's default tactic.
 The B300 tables were tuned on GB300. Where ranks tuned different picks, the
 table holds rank 0's.
 
+FlashInfer 0.7.7's FC1 can hang when other kernels compete for SMs if the route tile
+is 16, the FC1 cluster is `[2, 1]` and the FC1 `k_steps` is 4 (flashinfer#10950).
+The B200 table of Flash has no such tactic.
+
 | Table | Model / Shape | Quantization | GPU |
 | --- | --- | --- | --- |
 | `E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B200,dtype=w4a8.json` | Mistral 5 Nano TP1 | W4A8 (MXFP4/MXFP8) | B200 |
 | `E=512,top_k=10,H=768,N=4096,device_name=NVIDIA_B300,dtype=w4a8.json` | Mistral 5 Nano TP1 | W4A8 (MXFP4/MXFP8) | GB300, B300 |
 | `E=512,top_k=10,H=768,N=2048,device_name=NVIDIA_B300,dtype=w4a8.json` | Mistral 5 Nano TP2 | W4A8 (MXFP4/MXFP8) | GB300, B300 |
+| `E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B200,dtype=w4a8.json` | Mistral 5 Flash TP4 | W4A8 (MXFP4/MXFP8) | GB200, B200 |
 | `E=512,top_k=10,H=1536,N=1792,device_name=NVIDIA_B300,dtype=w4a8.json` | Mistral 5 Flash TP4 | W4A8 (MXFP4/MXFP8) | GB300, B300 |
 
 Regenerate a table by running with FlashInfer autotune enabled and copying rank
