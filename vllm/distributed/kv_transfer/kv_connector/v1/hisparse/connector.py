@@ -34,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.types import (
@@ -61,6 +62,8 @@ class HiSparseConnectorMetadata(KVConnectorMetadata):
     row_mirrors: dict[str, tuple[HiSparseRowMirror, ...]]
     all_context_pages_on_device: bool
     residency_updates: dict[str, HiSparseResidencyUpdate]
+    layer_hot_leases: tuple[str, ...] = ()
+    allocated_host_block_ids: tuple[int, ...] = ()
 
 
 @dataclass
@@ -99,16 +102,24 @@ class HiSparseConnectorScheduler:
         async_speculative: bool,
         draft_kv_lookahead: int = 0,
         import_step_tokens: int = 0,
+        layer_lru: bool = False,
     ) -> None:
         self.coordinator: HiSparseCoordinator | None = None
         self.async_speculative = async_speculative
         self.draft_kv_lookahead = draft_kv_lookahead
         self.import_step_tokens = import_step_tokens
+        self.layer_lru = layer_lru
         self.requests: dict[str, Request] = {}
+        self._tracked_host_pool: SharedEventQueueBlockPool | None = None
 
     def bind_coordinator(self, coordinator: HiSparseCoordinator) -> None:
         assert self.coordinator is None
         self.coordinator = coordinator
+        if self.layer_lru:
+            host_pool = coordinator.get_host_block_pool()
+            assert isinstance(host_pool, SharedEventQueueBlockPool)
+            host_pool.track_allocations = True
+            self._tracked_host_pool = host_pool
 
     def get_kv_connector_stats(self) -> HiSparseKVConnectorStats | None:
         if self.coordinator is None:
@@ -190,6 +201,22 @@ class HiSparseConnectorScheduler:
                     ),
                 ),
             )
+        managers = self.coordinator.hot_managers
+        leases = (
+            tuple(
+                req
+                for req, _, _ in scheduled_requests
+                if all(manager.has_hot_buffer(req) for manager in managers)
+            )
+            if self.layer_lru and managers
+            else ()
+        )
+
+        allocated_host_block_ids = (
+            self._tracked_host_pool.take_allocated_block_ids()
+            if self._tracked_host_pool is not None
+            else ()
+        )
         return HiSparseConnectorMetadata(
             command,
             host_cow_copies,
@@ -199,6 +226,8 @@ class HiSparseConnectorScheduler:
             self.coordinator.take_residency_updates(
                 scheduler_output.num_scheduled_tokens
             ),
+            layer_hot_leases=leases,
+            allocated_host_block_ids=allocated_host_block_ids,
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
@@ -241,6 +270,8 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_scheduler: HiSparseConnectorScheduler | None = None
         self.connector_worker: HiSparseConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
+            from vllm.v1.hisparse.whole_layer import layer_lru_enabled
+
             speculative_config = vllm_config.speculative_config
             self.connector_scheduler = HiSparseConnectorScheduler(
                 async_speculative=bool(
@@ -248,6 +279,7 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
                     and speculative_config is not None
                 ),
                 draft_kv_lookahead=vllm_config.num_lookahead_tokens,
+                layer_lru=layer_lru_enabled(vllm_config),
                 import_step_tokens=(
                     1
                     + vllm_config.num_speculative_tokens
@@ -296,6 +328,12 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         assert self.connector_scheduler.coordinator is not None
         return self.connector_scheduler.coordinator.has_pending_block_frees()
+
+    def get_step_error(self) -> torch.Tensor | None:
+        worker = self.connector_worker
+        if worker is None or worker.layer_hot_cache is None:
+            return None
+        return worker.layer_hot_cache.step_error
 
     def finish_forward(self) -> None:
         assert self.connector_worker is not None

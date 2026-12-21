@@ -3,6 +3,7 @@
 
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
 
 class SharedEventQueueBlockPool(BlockPool):
@@ -14,7 +15,22 @@ class SharedEventQueueBlockPool(BlockPool):
 
     def __init__(self, *args, event_owner: BlockPool, **kwargs) -> None:
         self._event_owner = event_owner
+        self.track_allocations = False
+        self.allocated_block_ids: set[int] = set()
         super().__init__(*args, **kwargs)
+
+    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        blocks = super().get_new_blocks(num_blocks)
+
+        if self.track_allocations:
+            self.allocated_block_ids.update(block.block_id for block in blocks)
+
+        return blocks
+
+    def take_allocated_block_ids(self) -> tuple[int, ...]:
+        block_ids = tuple(self.allocated_block_ids)
+        self.allocated_block_ids.clear()
+        return block_ids
 
     @property
     def kv_event_queue(self) -> list[KVCacheEvent]:
