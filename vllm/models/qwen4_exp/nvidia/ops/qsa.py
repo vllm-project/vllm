@@ -758,30 +758,57 @@ def alloc_qsa_splitk_partials(
     )
 
 
-@lru_cache(maxsize=16)
+def reserve_qsa_splitk_partials(
+    partial_rows: int, num_heads: int, head_dim: int
+) -> None:
+    """Grow the workspace so alloc_qsa_splitk_partials fits any call with
+    num_splits * num_rows <= partial_rows."""
+    # A zero-byte request on an unallocated workspace has nothing to slice.
+    if partial_rows == 0:
+        return
+    current_workspace_manager().get_simultaneous(
+        ((partial_rows, num_heads, head_dim), torch.float32),
+        ((partial_rows, num_heads), torch.float32),
+    )
+
+
 def max_qsa_splitk_partial_rows(
     max_rows: int,
+    *,
     num_kv_heads: int,
-    selection_width: int,
-    cache_dtype: torch.dtype,
-    physical_indices: bool = False,
+    block_topk: int,
+    compress_ratio: int,
+    is_fp8: bool,
+    physical_indices: bool,
 ) -> int:
-    is_fp8 = cache_dtype == torch.float8_e4m3fn
-    use_fp8_decode = not physical_indices and qsa_fp8.use_fp8_decode_kernel(
-        1, cache_dtype
+    """Largest num_splits * num_rows that qsa_sparse_paged_attention allocates
+    partials for, over batches of 1..max_rows rows. Follows the same dispatch
+    as warmup_qsa_sparse_paged_attention."""
+    selection_width = qsa_selection_width(block_topk, compress_ratio)
+    # Logical indices take the Blackwell FP8 kernel for every batch size.
+    use_fp8_decode = (
+        is_fp8
+        and not physical_indices
+        and qsa_fp8.use_fp8_decode_kernel(1, torch.float8_e4m3fn)
     )
-    best = 0
-    for r in range(1, max_rows + 1):
+    max_partial_rows = 0
+    for num_rows in range(1, max_rows + 1):
         if use_fp8_decode:
-            s = qsa_fp8._select_decode_config(r * num_kv_heads, selection_width)[2]
-            if s > 1:
-                best = max(best, r * s)
+            base_programs = num_rows * num_kv_heads
+            config = qsa_fp8._select_decode_config(base_programs, selection_width)
+            num_splits = config[2]
         else:
-            for prefill in (False, True):
-                s = _select_config(r, num_kv_heads, prefill, selection_width, is_fp8)[3]
-                if s > 1:
-                    best = max(best, r * s)
-    return best
+            decode_splits = _select_config(
+                num_rows, num_kv_heads, False, selection_width, is_fp8
+            )[3]
+            prefill_splits = _select_config(
+                num_rows, num_kv_heads, True, selection_width, is_fp8
+            )[3]
+            num_splits = max(decode_splits, prefill_splits)
+        # A single split writes the output directly, without partials.
+        if num_splits > 1:
+            max_partial_rows = max(max_partial_rows, num_rows * num_splits)
+    return max_partial_rows
 
 
 def qsa_sparse_paged_attention(
@@ -1377,6 +1404,7 @@ def qsa_compress_groups_with_ratio(
 __all__ = [
     "alloc_qsa_splitk_partials",
     "max_qsa_splitk_partial_rows",
+    "reserve_qsa_splitk_partials",
     "qsa_compress_groups_with_ratio",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
