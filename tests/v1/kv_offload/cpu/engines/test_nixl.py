@@ -1046,6 +1046,57 @@ def test_stop_between_requests_fails_the_job() -> None:
     assert agent.released == agent.xfers
 
 
+def test_transfer_error_after_a_post_keeps_the_descriptors() -> None:
+    agent = FakeAgent()
+    agent.block = threading.Event()
+    agent.polls_until_done = 0
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+        timeout_s=0.05,
+    )
+
+    def raise_on_second(handle: dict) -> None:
+        if handle["agent"] == "b":
+            raise RuntimeError("transfer boom")
+
+    agent.on_transfer = raise_on_second
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data, device.ctypes.data + 8],
+            [PEER_A_BASE, PEER_B_BASE],
+            [8, 8],
+        ),
+        2,
+    )
+
+    # The first request may still be in flight, so close must keep its handle
+    # and the prepped descriptor lists.
+    with pytest.raises(TimeoutError, match="post state is unknown"):
+        stream.synchronize()
+    with pytest.raises(CopyShutdownError, match="unresolved"):
+        engine.close()
+    assert not agent.released_dlists
+    assert agent.released == []
+
+    agent.block.set()
+    engine.close()
+    assert len(agent.released_dlists) == 2
+    assert agent.released == agent.xfers
+
+
 def test_make_compute_wait_does_not_raise_for_a_failed_job() -> None:
     agent = FakeAgent()
     agent.fail_check = True

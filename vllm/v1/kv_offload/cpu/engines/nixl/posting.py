@@ -175,6 +175,7 @@ class Poster:
         except Exception as e:
             # The request may have been posted; its state is unknown.
             error = TimeoutError(f"NIXL post state is unknown: {e}")
+            self._track_unresolved(job)
             self.stop(error)
             job.fail(error)
             return None
@@ -281,6 +282,11 @@ class Poster:
                 all_terminal = False
         return all_terminal
 
+    def _track_unresolved(self, job: _Job) -> None:
+        """Keep a job whose handles may outlive it for a retryable close."""
+        with self._cond:
+            self._unresolved.append(job)
+
     def _abandon(self, job: _Job, reason: str) -> None:
         """Finalize a job whose handles may still be live; keep them.
 
@@ -288,8 +294,7 @@ class Poster:
         up while a copy may still land, so the caller must keep the memory of
         everything the job touched until its handles are terminal.
         """
-        with self._cond:
-            self._unresolved.append(job)
+        self._track_unresolved(job)
         job.fail(CopyShutdownError(reason))
 
     def _finish(self, job: _Job, error: RuntimeError | None) -> None:
