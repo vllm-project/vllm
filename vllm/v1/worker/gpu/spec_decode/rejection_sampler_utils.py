@@ -1182,8 +1182,14 @@ def rejection_sample(
     draft_temperature: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert target_logits.ndim == 2 and target_logits.stride(-1) == 1
+    if not temperature.is_contiguous():
+        temperature = temperature.contiguous()
+    if not seed.is_contiguous():
+        seed = seed.contiguous()
     if draft_temperature is None:
         draft_temperature = temperature
+    elif not draft_temperature.is_contiguous():
+        draft_temperature = draft_temperature.contiguous()
     assert draft_temperature.shape == temperature.shape
     draft_logits = None
     draft_logits_row_mapping = None

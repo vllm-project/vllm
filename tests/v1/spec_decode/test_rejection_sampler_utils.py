@@ -2133,3 +2133,68 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("field", ["temperature", "seed", "draft_temperature"])
+def test_rejection_sample_handles_strided_per_request_state(field: str):
+    """Same-value strided temperature/seed views must match contiguous inputs."""
+    torch.manual_seed(0)
+    device = DEVICE
+    num_reqs = 2
+    num_speculative_steps = 2
+    vocab_size = 1024
+    num_logits = 4
+    target_logits = torch.randn(num_logits, vocab_size, device=device)
+    draft_logits = target_logits.view(
+        num_reqs, num_speculative_steps, vocab_size
+    ) + 0.15 * torch.randn(
+        num_reqs, num_speculative_steps, vocab_size, device=device
+    )
+    inputs = dict(
+        target_logits=target_logits,
+        draft_logits=draft_logits,
+        draft_sampled=draft_logits.reshape(num_logits, vocab_size).argmax(-1),
+        cu_num_logits=torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+        pos=torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=device),
+        idx_mapping=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        expanded_idx_mapping=torch.tensor(
+            [0, 0, 1, 1], dtype=torch.int64, device=device
+        ),
+        expanded_local_pos=torch.tensor(
+            [0, 1, 0, 1], dtype=torch.int32, device=device
+        ),
+        temperature=torch.tensor([0.8, 1.5], dtype=torch.float32, device=device),
+        seed=torch.tensor([7, 99], dtype=torch.int64, device=device),
+    )
+    if field == "draft_temperature":
+        inputs["draft_temperature"] = torch.tensor(
+            [1.5, 0.8], dtype=torch.float32, device=device
+        )
+    expected_sampled, expected_num_sampled = _rejection_sample(
+        **inputs, num_speculative_steps=num_speculative_steps
+    )
+
+    if field == "temperature":
+        backing = torch.tensor(
+            [0.8, -9.0, 1.5, -9.0], dtype=torch.float32, device=device
+        )
+    elif field == "seed":
+        backing = torch.tensor([7, -1, 99, -1], dtype=torch.int64, device=device)
+    else:
+        backing = torch.tensor(
+            [1.5, -9.0, 0.8, -9.0], dtype=torch.float32, device=device
+        )
+    strided = backing[::2]
+    assert not strided.is_contiguous()
+    assert torch.equal(strided, inputs[field])
+    strided_inputs = dict(inputs)
+    strided_inputs[field] = strided
+    sampled, num_sampled = _rejection_sample(
+        **strided_inputs, num_speculative_steps=num_speculative_steps
+    )
+
+    assert torch.equal(num_sampled, expected_num_sampled)
+    valid = (
+        torch.arange(num_speculative_steps + 1, device=device) < num_sampled[:, None]
+    )
+    assert torch.equal(sampled[valid], expected_sampled[valid])
