@@ -446,6 +446,8 @@ class CommittedLoadPlan(NamedTuple):
     """A committed load that waits for its keys to become readable."""
 
     keys: tuple[OffloadKey, ...]
+    # Each key's end-token position, parallel to `keys`.
+    positions: tuple[int, ...]
     inputs: LoadPlanInputs
 
 

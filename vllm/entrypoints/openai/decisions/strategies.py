@@ -1051,7 +1051,9 @@ class JointSchemaStrategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
@@ -1217,7 +1219,20 @@ class ClefFlashStrategy(JointSchemaStrategy):
         self, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
         connector = self._connector
-        video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, fps=self.VIDEO_FPS)
+        renderer = self.context.online_renderer.renderer
+        mm_processor = renderer.mm_processor
+        limits = (
+            mm_processor.info.get_video_frame_limits()
+            if media.get("video") and mm_processor is not None
+            else {}
+        )
+        video_io = VideoMediaIO(
+            ImageMediaIO(),
+            num_frames=-1,
+            fps=self.VIDEO_FPS,
+            video_backend="qwen3_vl",
+            **limits,
+        )
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
@@ -1247,10 +1262,8 @@ class ClefFlashStrategy(JointSchemaStrategy):
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         try:
-            engine_input = (
-                await self.context.online_renderer.renderer.process_for_engine_async(
-                    prompt, time.time()
-                )
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
             )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
