@@ -459,7 +459,8 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
   - vllm/distributed/mooncake_store.py
   - vllm/v1/simple_kv_offload/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/model_executor/layers/mamba/
   - tests/models/kimi_k3/test_prefix_cache.py
   - .buildkite/scripts/check-kv-connectors.sh
@@ -983,11 +984,14 @@ steps:
   source_file_dependencies:
   - vllm/models/mistral/
   - tests/models/mistral/
+  - tests/models/test_initialization.py
+  - tests/models/registry.py
   working_dir: "/vllm-workspace/"
   commands:
   - >-
     pytest -v -s tests/models/mistral
     --ignore=tests/models/mistral/mistral_large4/amd_specialized_decode
+  - pytest -v -s tests/models/test_initialization.py -k Mistral5
   mirror:
     amd:
       automatic_shard: true
