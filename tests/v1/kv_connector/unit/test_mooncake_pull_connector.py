@@ -172,6 +172,7 @@ def patch_pull_worker_dependencies(
         else patch(f"{BASE_WORKER}.get_tensor_model_parallel_rank", return_value=0)
     )
     with (
+        pytest.MonkeyPatch.context() as env,
         patch(f"{BASE_WORKER}._load_transfer_engine", return_value=FakeCopyEngine),
         patch(f"{BASE_WORKER}.get_ip", return_value="127.0.0.1"),
         patch(f"{BASE_WORKER}.get_current_attn_backends", return_value=[]),
@@ -187,6 +188,8 @@ def patch_pull_worker_dependencies(
         patch(f"{BASE_WORKER}.get_pp_group") as mock_pp,
         patch(f"{BASE_WORKER}.should_launch_bootstrap_server", return_value=False),
     ):
+        env.delenv("MC_USE_TENT", raising=False)
+        env.delenv("MC_USE_TEV1", raising=False)
         mock_pp.return_value.rank_in_group = 0
         yield
 
@@ -466,6 +469,7 @@ class Pair:
 def pair_factory(
     *,
     bootstrap_port: int,
+    producer_lease: float | None = None,
     producer_block_size: int = BLOCK_SIZE,
     decoder_block_size: int = BLOCK_SIZE,
     producer_kv_heads: int = KV_HEADS,
@@ -484,6 +488,11 @@ def pair_factory(
         kv_connector="MooncakePullConnector",
         kv_role="kv_producer",
         block_size=producer_block_size,
+        kv_connector_extra_config=(
+            {"kv_lease_duration": producer_lease}
+            if producer_lease is not None
+            else None
+        ),
     )
     decoder_config = create_vllm_config(
         kv_connector="MooncakePullConnector",
@@ -541,13 +550,20 @@ def pair_factory(
 
 
 @pytest.fixture
-def pair(monkeypatch, bootstrap_server, request):
+def producer_lease(request):
+    return getattr(request, "param", None)
+
+
+@pytest.fixture
+def pair(monkeypatch, bootstrap_server, request, producer_lease):
     """A registered producer/decoder pair, torn down with the test."""
     monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", str(bootstrap_server.port))
     monkeypatch.setenv(
         "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", str(getattr(request, "param", 5))
     )
-    with pair_factory(bootstrap_port=bootstrap_server.port) as workers:
+    with pair_factory(
+        bootstrap_port=bootstrap_server.port, producer_lease=producer_lease
+    ) as workers:
         yield workers
 
 
@@ -762,11 +778,11 @@ async def test_expired_aborted_and_orphan_transfers_forget_leases(pair):
 
 
 @pytest.mark.parametrize("pair", [10], indirect=True)
+@pytest.mark.parametrize("producer_lease", [1.0], indirect=True)
 @pytest.mark.asyncio
 async def test_a_slow_second_wave_is_kept_alive_by_lease_renewal(pair):
     """A later wave stays alive even when the producer lease is shorter than D's."""
     producer = pair.producer
-    producer._kv_lease_duration = 1.0
     pair.producer_kv[2].fill_(7)
     pair.producer_kv[3].fill_(9)
     gates = [threading.Event(), threading.Event()]
@@ -1137,12 +1153,12 @@ def test_read_leases_rejects_expired_renew_and_report():
     assert leases.report("xfer-live", reader, timeout=1.0, now=10.5)
 
 
+@pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair):
     """Overwritten KV read after lease expiry is invalidated by DoneAck."""
     producer = pair.producer
     decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
     pair.producer_kv[2].fill_(7)
 
     gate = threading.Event()
@@ -1174,12 +1190,12 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
     assert decoder.get_block_ids_with_load_errors() == {10}
 
 
+@pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
 @pytest.mark.asyncio
 async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
     """Without DoneAck from the prefiller, the decoder fails within the bound."""
     producer = pair.producer
     decoder = pair.decoder
-    producer._kv_lease_duration = 0.2
     pair.producer_kv[2].fill_(7)
 
     async def drop_ack(identity, sock, message) -> None:
