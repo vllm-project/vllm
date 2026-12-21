@@ -9,6 +9,7 @@ import torch
 from vllm.platforms import current_platform
 from vllm.utils import host_memory
 from vllm.utils.host_memory import empty_pinned
+from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 from ..utils import create_new_process_for_each_test
@@ -35,7 +36,8 @@ def test_failed_registration_does_not_fail_next_kernel():
 
 
 requires_cuda_alike = pytest.mark.skipif(
-    not current_platform.is_cuda_alike(), reason="exact pinning is CUDA/ROCm only"
+    not current_platform.is_cuda_alike() or not is_pin_memory_available(),
+    reason="needs pinned memory on CUDA/ROCm",
 )
 
 # torch's caching host allocator would pin 128 MiB for this.
@@ -95,11 +97,27 @@ def test_the_device_sees_the_same_memory_through_uva():
 
 
 @requires_cuda_alike
-def test_memory_outlives_the_tensor_while_a_view_remains():
+def test_memory_outlives_the_tensor_while_a_view_remains(monkeypatch):
+    gc.collect()  # free earlier tests' buffers, so an address is counted once
+    cudart = host_memory._cudart()
+    free_host = cudart.cudaFreeHost
+    freed: list[int] = []
+
+    def counting_free(ptr: int) -> int:
+        freed.append(ptr)
+        return free_host(ptr)
+
+    monkeypatch.setattr(cudart, "cudaFreeHost", counting_free)
     host = empty_pinned(256, torch.int32)
+    ptr = host.data_ptr()
     host.copy_(torch.arange(256, dtype=torch.int32))
     tail = host[128:]
     del host
     gc.collect()
 
     assert torch.equal(tail, torch.arange(128, 256, dtype=torch.int32))
+    assert ptr not in freed
+
+    del tail
+    gc.collect()
+    assert freed.count(ptr) == 1
