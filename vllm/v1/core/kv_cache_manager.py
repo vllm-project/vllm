@@ -932,11 +932,15 @@ class KVCacheManager:
         pool = self.block_pool
         pool.free_blocks(pool.blocks[bid] for bid in block_ids)
 
-    def deprioritize_block_ids(self, block_ids: Iterable[int]) -> None:
-        """Move free cached GPU blocks ahead of normal LRU blocks for eviction."""
+    def deprioritize_block_ids(
+        self, block_ids: Iterable[int], evict_next: bool = False
+    ) -> None:
+        """Move free cached GPU blocks ahead of normal LRU blocks for eviction,
+        and with `evict_next` ahead of every other cached block."""
         pool = self.block_pool
         pool.deprioritize_blocks(
-            b for bid in block_ids if (b := pool.blocks[bid]).block_hash is not None
+            (b for bid in block_ids if (b := pool.blocks[bid]).block_hash is not None),
+            evict_next=evict_next,
         )
 
     def evict_blocks(self, block_ids: set[int]) -> None:

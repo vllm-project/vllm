@@ -502,13 +502,18 @@ class FreeKVCacheBlockQueue:
     def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
         """Insert blocks right before the first appended block (or at the tail
         if none exist), preserving FIFO order among inserted blocks."""
-        if not blocks:
-            return
-        target = (
-            self._cached_head
-            if self._cached_head is not None
-            else self.fake_free_list_tail
+        self._insert_before(self._cached_head or self.fake_free_list_tail, blocks)
+
+    def insert_after_uncached(self, blocks: list[KVCacheBlock]) -> None:
+        """Insert blocks right after the leading uncached blocks, ahead of every
+        cached one."""
+        target = next(
+            (b for b in self.iter_blocks_after(None) if b.block_hash is not None),
+            self.fake_free_list_tail,
         )
+        self._insert_before(target, blocks)
+
+    def _insert_before(self, target: KVCacheBlock, blocks: list[KVCacheBlock]) -> None:
         prev_block = target.prev_free_block
         assert prev_block is not None
         for block in blocks:

@@ -775,10 +775,13 @@ class BlockPool:
                 released.append(block)
         self.free_block_queue.append_n(released)
 
-    def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+    def deprioritize_blocks(
+        self, blocks: Iterable[KVCacheBlock], evict_next: bool = False
+    ) -> None:
         """Deprioritize free blocks belonging to this pool so they are evicted
         after uncached blocks but before normal LRU-cached blocks, in FIFO
-        order.
+        order. With `evict_next`, they also go ahead of the blocks deprioritized
+        earlier.
 
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
@@ -788,7 +791,10 @@ class BlockPool:
             if block.ref_cnt == 0 and block.prev_free_block is not None:
                 self.free_block_queue.remove(block)
                 moved.append(block)
-        self.free_block_queue.insert_before_cached(moved)
+        if evict_next:
+            self.free_block_queue.insert_after_uncached(moved)
+        else:
+            self.free_block_queue.insert_before_cached(moved)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash

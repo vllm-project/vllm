@@ -1440,6 +1440,48 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
     gpu_pool.free_blocks(fillers + evicted)
 
 
+def test_lazy_stores_settle_when_idle() -> None:
+    """Lazy: an idle engine must stop copying, even with a CPU tier smaller than
+    the GPU's cached contents and stores that complete two steps later."""
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {
+        "num_cpu_blocks": 17,
+        "lazy_offload": True,
+    }
+    engine = create_scheduler(config, 33, _make_kv_cache_config(33))
+    in_flight: list[int] = []
+
+    def step() -> int:
+        output = engine.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        in_flight.append(meta.store_event)
+        event = in_flight.pop(0) if len(in_flight) > 2 else -1
+        req_ids = list(output.num_scheduled_tokens)
+        worker_meta = SimpleCPUOffloadWorkerMetadata({event: 1} if event >= 0 else {})
+        engine.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[0]] * len(req_ids),
+                kv_connector_output=KVConnectorOutput(
+                    kv_connector_worker_meta=worker_meta
+                ),
+            ),
+        )
+        return len(meta.store_gpu_blocks)
+
+    # Fill the 32 usable GPU blocks with cached prefixes, then go idle.
+    for _ in range(8):
+        engine.add_request(make_request(num_blocks=4, extra_tokens=0))
+        while engine.requests:
+            step()
+    copied = [step() for _ in range(50)]
+    assert not any(copied[-10:])
+    assert not engine.has_requests()
+
+
 def test_lazy_store_preserves_leading_uncached_blocks() -> None:
     """Lazy: offloaded cached blocks sit behind uncached empty blocks and before
     newer cached blocks."""
