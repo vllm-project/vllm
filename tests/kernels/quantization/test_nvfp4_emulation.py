@@ -1724,12 +1724,18 @@ def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
     torch.testing.assert_close(
         scheme.apply_weights(layer, empty, bias), empty.new_empty((0, n))
     )
+
+    def check_output(x, output):
+        # Adding bias can round adjacent BF16 values in opposite directions.
+        # Compare GEMMs before bias, then verify the bias addition exactly.
+        expected = reference.apply_weights(original, x.contiguous(), None)
+        actual = scheme.apply_weights(layer, x, None)
+        torch.testing.assert_close(actual, expected, atol=0.008, rtol=0.012)
+        torch.testing.assert_close(output, actual + bias, atol=0, rtol=0)
+
     graphs = []
     for x in activations:
-        expected = reference.apply_weights(original, x.contiguous(), bias)
-        torch.testing.assert_close(
-            scheme.apply_weights(layer, x, bias), expected, atol=0.008, rtol=0.012
-        )
+        check_output(x, scheme.apply_weights(layer, x, bias))
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             output = scheme.apply_weights(layer, x, bias)
@@ -1739,8 +1745,7 @@ def test_rdna_nvfp4_linear_replays_checkpoint_semantics(
         for x, (graph, output) in zip(activations, graphs, strict=True):
             x.mul_(-0.75)
             graph.replay()
-            expected = reference.apply_weights(original, x.contiguous(), bias)
-            torch.testing.assert_close(output, expected, atol=0.008, rtol=0.012)
+            check_output(x, output)
 
 
 @pytest.mark.skip_global_cleanup
