@@ -1,8 +1,8 @@
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">
-    <img alt="vLLM" src="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-light.png" width=55%>
+       <source media="(prefers-color-scheme: dark)" srcset="https://vllm.ai">
+    <img alt="vLLM" src="https://vllm.ai" width=55%>
   </picture>
 </p>
 
@@ -74,7 +74,7 @@ Or [build from source](https://docs.vllm.ai/en/latest/getting_started/installati
 
 Visit our [documentation](https://docs.vllm.ai/en/latest/) to learn more.
 
-- [Installation](https://docs.vllm.ai/en/latest/getting_started/installation.html)
+- [Installation](https://vllm.ai)
 - [Quickstart](https://docs.vllm.ai/en/latest/getting_started/quickstart.html)
 - [List of Supported Models](https://docs.vllm.ai/en/latest/models/supported_models.html)
 
