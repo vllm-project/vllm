@@ -4,6 +4,7 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple
 
@@ -145,17 +146,24 @@ GroupShape.PER_TOKEN = GroupShape(1, -1)
 GroupShape.PER_CHANNEL = GroupShape(-1, 1)
 
 
+class ScaleLayout(StrEnum):
+    ROW_MAJOR = "row_major"
+
+
 @dataclass(frozen=True, slots=True)
 class ScaleDesc:
     """Class for describing a single quantization scaling factor.
     dtype: data type of the scale
     static: static scale if True, dynamic if False
     group_shape: group shape of the scale
+    layout: physical scale memory layout; None uses the legacy platform-default
+        convention
     """
 
     dtype: torch.dtype
     static: bool
     group_shape: GroupShape
+    layout: ScaleLayout | None = None
 
     def __str__(self):
         d = {
@@ -164,10 +172,11 @@ class ScaleDesc:
             GroupShape.PER_CHANNEL: "per_channel",
         }
         group_shape = d.get(self.group_shape, str(self.group_shape))
+        layout = f",{self.layout}" if self.layout is not None else ""
 
         return (
             f"{_dtype_abbr(self.dtype)},"
-            f"{'static' if self.static else 'dynamic'},{group_shape}"
+            f"{'static' if self.static else 'dynamic'},{group_shape}{layout}"
         )
 
 
@@ -217,6 +226,11 @@ kNvfp4DynamicGroupScale = ScaleDesc(FP8_DTYPE, False, GroupShape(1, 16))
 kNvfp4Dynamic = QuantKey(
     FP4_DTYPE, scale=kNvfp4DynamicGroupScale, scale2=kStaticTensorScale
 )
+kNvfp4DynamicRowMajorSF = QuantKey(
+    FP4_DTYPE,
+    scale=ScaleDesc(FP8_DTYPE, False, GroupShape(1, 16), ScaleLayout.ROW_MAJOR),
+    scale2=kStaticTensorScale,
+)
 kNvfp4DynamicToken = QuantKey(
     FP4_DTYPE, scale=kNvfp4DynamicGroupScale, scale2=kDynamicTokenScale
 )
@@ -265,6 +279,11 @@ kMxfp4Dynamic = QuantKey(FP4_DTYPE, scale=kMxfp4DynamicGroupScale, symmetric=Tru
 
 kMxfp8DynamicGroupScale = ScaleDesc(MXFP_SCALE_DTYPE, False, GroupShape(1, 32))
 kMxfp8Dynamic = QuantKey(FP8_DTYPE, scale=kMxfp8DynamicGroupScale, symmetric=True)
+kMxfp8DynamicRowMajorSF = QuantKey(
+    FP8_DTYPE,
+    scale=ScaleDesc(MXFP_SCALE_DTYPE, False, GroupShape(1, 32), ScaleLayout.ROW_MAJOR),
+    symmetric=True,
+)
 
 kMxfp4StaticGroupScale = ScaleDesc(MXFP_SCALE_DTYPE, True, GroupShape(1, 32))
 kMxfp4Static = QuantKey(FP4_DTYPE, scale=kMxfp4StaticGroupScale, symmetric=True)

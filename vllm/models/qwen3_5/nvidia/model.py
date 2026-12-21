@@ -69,7 +69,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kInt8DynamicTokenSym,
+    kMxfp8Dynamic,
+    kMxfp8DynamicRowMajorSF,
     kNvfp4Dynamic,
+    kNvfp4DynamicRowMajorSF,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -144,15 +147,17 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     key = get_input_quant_key(linear)
     if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym, kInt8DynamicTokenSym):
         return key
-    # Block-FP8 checkpoints: the norm writes one scale per 128 columns.
-    if key == kFp8Dynamic128Sym and linear.input_size_per_partition % 128 == 0:
-        return key
-    # The norm writes block scales for exactly K = hidden_size, in whole
-    # 4-column scale tiles (weights only require K % 32 == 0).
     if (
-        key == kNvfp4Dynamic
-        and nvfp4_weight_padding_bytes(linear) == 0
+        key in (kFp8Dynamic128Sym, kMxfp8Dynamic, kMxfp8DynamicRowMajorSF)
+        and linear.input_size_per_partition % 128 == 0
+    ):
+        return key
+    # The norm writes block scales for K = hidden_size in whole 4-column tiles;
+    # only swizzled NVFP4 consumers also require unpadded weights.
+    if (
+        key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF)
         and linear.input_size_per_partition % 64 == 0
+        and (key == kNvfp4DynamicRowMajorSF or nvfp4_weight_padding_bytes(linear) == 0)
     ):
         return key
     return None
@@ -257,12 +262,12 @@ class Qwen3_5RMSNorm(nn.Module):
             return None, *self(x, residual)
 
         assert linear is not None
-        if key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym, kInt8DynamicTokenSym):
-            scale = None
-        elif key == kNvfp4Dynamic:
+        if key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF):
             scale = linear.input_global_scale_inv
-        else:
+        elif key == kFp8StaticTensorSym:
             scale = linear.input_scale
+        else:
+            scale = None
         if allreduce:
             assert residual is not None
             from .ops.fused_allreduce_norm_quant import (

@@ -22,12 +22,12 @@ class QuantizedActivation:
     """A quantized activation paired with its scale and original metadata.
 
     The quant_key describes how data and scale are to be interpreted (dtype,
-    scale granularity, value packing). Details the key does not capture, such
-    as blockscale layout or activation padding, must follow the consumer
-    kernel's convention.
+    scale granularity, value packing, and optional `scale.layout`). Details
+    the key does not capture, such as activation padding, must follow the
+    consumer kernel's convention.
 
-    TODO(mgoin): Encode layout and padding requirements in the contract so
-    producers can match consumer kernels without relying on convention.
+    TODO(mgoin): Encode padding requirements in the contract so producers can
+    match consumer kernels without relying on convention.
     """
 
     data: torch.Tensor
