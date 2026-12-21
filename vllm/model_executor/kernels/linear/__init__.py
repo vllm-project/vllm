@@ -130,6 +130,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.machete import (
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.pytorch import (
+    TorchInt4W4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
     RDNA3W4A16LinearKernel,
 )
@@ -401,6 +404,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         RowWiseTorchFp8LinearKernel,
         BlockWiseTorchFp8LinearKernel,
         TorchW8A16Fp8LinearKernel,
+        TorchInt4W4A16LinearKernel,
         TorchMxFp4LinearKernel,
         TorchMxFp8LinearKernel,
         TorchNvFp4LinearKernel,
@@ -617,6 +621,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        TorchInt4W4A16LinearKernel,
         TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
@@ -1621,6 +1626,7 @@ __all__ = [
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
+    "TorchInt4W4A16LinearKernel",
     "TritonW4A16LinearKernel",
     "XPUW4A8IntLinearKernel",
     "XPUwNa16LinearKernel",
