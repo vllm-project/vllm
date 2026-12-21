@@ -134,7 +134,6 @@ from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
 from .quantization import DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
-from .specialized_decode.hopper import is_hopper
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -177,7 +176,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
 
         Only experts that can stop after GEMM2 defer: the modular TRTLLM MXFP4
-        experts (SM100) and the SM80 and SM90 Marlin experts. The fused kernel
+        experts (SM100) and the SM80 Marlin experts. The fused kernel
         takes as many tokens as its boundaries do.
         """
         moe_config = self.experts.moe_config
@@ -223,15 +222,47 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         return MoEOutput(routed=routed, shared_output=shared_output)
 
 
+def _validate_pcp_kv_transfer(vllm_config: VllmConfig) -> None:
+    parallel_config = vllm_config.parallel_config
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if parallel_config.prefill_context_parallel_size <= 1 or kv_transfer_config is None:
+        return
+
+    if (
+        not current_platform.is_cuda()
+        or kv_transfer_config.kv_buffer_device != "cuda"
+        or kv_transfer_config.kv_connector_module_path is not None
+    ):
+        raise NotImplementedError(
+            "DeepSeek-V4.1 PCP KV transfer requires CUDA, "
+            "kv_buffer_device='cuda', and a built-in connector."
+        )
+
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+
+    connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+    if connector_cls not in (NixlPullConnector, mooncake_connector.MooncakeConnector):
+        raise NotImplementedError(
+            "DeepSeek-V4.1 PCP KV transfer supports the built-in NIXL pull connector "
+            "and MooncakeConnector."
+        )
+    if (
+        connector_cls is NixlPullConnector
+        and parallel_config.pipeline_parallel_size != 1
+    ):
+        raise NotImplementedError("DeepSeek-V4.1 PCP with NIXL pull requires PP=1.")
+
+
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     """Pick the CUDA sparse-MLA attention class for the configured backend.
 
     The generic CUDA backend selector does not instantiate DSv4 layers directly,
     so map generic sparse-MLA choices to the DSv4-specialized attention class.
     Without an explicit backend: SM12 takes FlashInfer, SM100 takes mega
-    attention where the topology allows it, SM90 takes the FlashMLA layer
-    with CuTe DSL decode attention, and everything else keeps the FlashMLA
-    path.
+    attention where the topology allows it, and everything else keeps the
+    FlashMLA path.
     """
     backend = vllm_config.attention_config.backend
     if is_ampere():
@@ -257,12 +288,6 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
                 "DeepSeek-V4.1 PCP requires FlashMLA sparse attention."
             )
         return DeepseekV4FlashMLAAttention
-    if backend is None and is_hopper():
-        # Decode without FlashMLA's 64-head padding; an explicit FlashMLA
-        # backend keeps the stock decode.
-        from .specialized_decode.hopper.attention import DeepseekV41HopperAttention
-
-        return DeepseekV41HopperAttention
     device_capability = current_platform.get_device_capability()
     if backend in (
         AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
@@ -387,9 +412,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.mhc_stream = mhc_stream
         self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
-        # SM80 runs every mHC boundary through its CuTe DSL kernels, SM90 the
-        # small ones, with the coefficients on mhc_stream in FULL graphs of up
-        # to this many tokens.
+        # SM80 runs every mHC boundary through its CuTe DSL kernels, with the
+        # coefficients on mhc_stream in FULL graphs of up to this many tokens.
         self.ampere_mhc = use_ampere_mhc()
         self.mhc_overlap_max_tokens = (
             ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
@@ -877,7 +901,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     or vllm_config.speculative_config.enable_adaptive_verification
                 )
             )
-            or vllm_config.kv_transfer_config is not None
             or (
                 vllm_config.cache_config.enable_prefix_caching
                 and not vllm_config.cache_config.swa_bounded_replay
@@ -886,10 +909,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             raise NotImplementedError(
                 "DeepSeek-V4.1 PCP currently requires DCP=1, with no "
-                "microbatching, KV transfer, or MegaMoE. "
+                "microbatching or MegaMoE. "
                 "Speculative decoding requires fixed-length DSpark with PP=1. "
                 "Prefix caching requires SWA bounded replay."
             )
+        _validate_pcp_kv_transfer(vllm_config)
         self.use_native_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
@@ -919,9 +943,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         mhc_overlap = supports_mhc_overlap(vllm_config)
         ampere_mhc_overlap = supports_ampere_mhc_overlap(vllm_config)
         mhc_stream = torch.cuda.Stream() if mhc_overlap or ampere_mhc_overlap else None
-        # SM100's overlap path and SM90's SM80-kernel boundaries (which
-        # supports_mhc_all_reduce tells apart) fuse the all-reduce; SM80's
-        # boundaries take it with their own two-shot kernel.
+        # SM100's overlap path fuses the all-reduce; SM80's boundaries take it
+        # with their own two-shot kernel.
         fused_all_reduce = supports_mhc_all_reduce(vllm_config)
         ampere_all_reduce = (
             ampere_mhc_overlap
@@ -1056,10 +1079,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
-        # SM80 and SM90 gather the Engram columns, and the logits (in the
-        # causal LM), with the Lamport kernel of columns.py.
+        # SM80 gathers the Engram columns, and the logits (in the causal LM),
+        # with the Lamport kernel of columns.py.
         self.column_gathers = False
-        if (is_ampere() or is_hopper()) and not self.use_sequence_parallel:
+        if is_ampere() and not self.use_sequence_parallel:
             from .specialized_decode.ampere.columns import supports_column_gathers
 
             self.column_gathers = supports_column_gathers(vllm_config)
@@ -1669,11 +1692,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
                 if is_pp_missing_parameter(name, self):
                     break
-                if name not in params_dict:
-                    head, _, leaf = name.rpartition(".")
-                    suffixed = f"{head}.base_layer.{leaf}"
-                    if suffixed in params_dict:
-                        name = suffixed
                 param = params_dict[name]
                 weight_loader = param.weight_loader
                 weight_loader(param, loaded_weight, shard_id)
@@ -1722,13 +1740,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 else:
                     if is_pp_missing_parameter(name, self):
                         continue
-                    # Non-LoRA params on a LoRA-wrapped module live at
-                    # ``<head>.base_layer.<leaf>``; the checkpoint is plain.
-                    if name not in params_dict:
-                        head, _, leaf = name.rpartition(".")
-                        suffixed = f"{head}.base_layer.{leaf}"
-                        if suffixed in params_dict:
-                            name = suffixed
                     param = params_dict[name]
                     weight_loader = getattr(
                         param, "weight_loader", default_weight_loader
@@ -1819,10 +1830,6 @@ def _make_deepseek_v4_weights_mapper(
         # ``w{1,2,3}_weight_scale`` (no _inv suffix). Linear scales use the
         # parameter name registered by their quantization method.
         scale_regex = {
-            # ``.base_layer.``-namespace variant (LoRA-wrapped experts).
-            re.compile(
-                r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
-            ): r"\1.weight_scale",
             re.compile(r"(\.experts\.\d+\.w[123])\.scale$"): r"\1.weight_scale",
             # The ``embed.weight`` -> ``embed_tokens.weight`` suffix rule
             # renames the engram fp8 table but not its scale; route the
@@ -1835,10 +1842,6 @@ def _make_deepseek_v4_weights_mapper(
         # scales as ``w{13,2}_weight_scale_inv``. Map all ``.scale`` keys
         # there.
         scale_regex = {
-            # ``.base_layer.``-namespace variant of the above.
-            re.compile(
-                r"(\.experts\.\d+\.w[123]\.base_layer)\.scale$"
-            ): r"\1.weight_scale_inv",
             # Same engram reroute as the fp4 branch above.
             re.compile(r"(engram\.embed)\.scale$"): r"\1_tokens.weight_scale_inv",
             re.compile(r"\.scale$"): f".{linear_scale_name}",
@@ -1899,7 +1902,7 @@ class DeepseekV41LLMForCausalLM(
         # by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
-        # SM80 and SM90 record the metadata builds of FULL decode steps.
+        # SM80 records the metadata builds of FULL decode steps.
         self.records_decode_metadata = records_decode_metadata(vllm_config)
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
