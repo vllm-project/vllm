@@ -1967,3 +1967,49 @@ def test_q_quant_gate_and_given_weights(monkeypatch):
         )
         assert w is weights and q_scale.shape == (7, 32)
     assert calls == ["aiter", "project"]
+
+
+def test_requantized_experts_are_checked_by_their_source():
+    """An online requantization (--quantization-config) loads the checkpoint's
+    MXFP4 experts through its source method, and the gfx942 copies are made
+    from those tensors, so the format check reads the source. Experts that
+    are FP8 in the checkpoint are still refused."""
+    source = SimpleNamespace(weight_dtype="mxfp4", activation_key=None)
+    requantized = SimpleNamespace(
+        quant_method=SimpleNamespace(weight_dtype="fp8", requantization_source=source)
+    )
+    assert md._other_expert_format(requantized) is None
+    plain = SimpleNamespace(quant_method=SimpleNamespace(weight_dtype="fp8"))
+    assert "'fp8' experts" in md._other_expert_format(plain)
+
+
+def test_requantized_experts_are_copied_once(monkeypatch):
+    """The layerwise loader requantizes the experts as they load and frees the
+    MXFP4 tensors, then the model loader calls the method again: the copies
+    of the first call stay."""
+    copies = []
+    weights942 = ModuleType("weights942")
+    weights942.moe_copies = lambda *args: ("copies",)
+    monkeypatch.setitem(
+        sys.modules, "vllm.models.deepseek_v41.amd.mono.weights942", weights942
+    )
+    monkeypatch.setattr(md, "_scale_bytes", lambda s: s)
+    monkeypatch.setattr(md, "_routed_inter_942", lambda: 640)
+    monkeypatch.setattr(md, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(md, "_keep_copies", lambda layer, c: copies.append(c))
+    original = []
+    qm = SimpleNamespace(process_weights_after_loading=original.append)
+    w = SimpleNamespace(data=torch.zeros(1))
+    experts = SimpleNamespace(
+        quant_method=qm,
+        w13_weight=w,
+        w13_weight_scale=w,
+        w2_weight=w,
+        w2_weight_scale=w,
+    )
+    md._capture_plain_experts(experts)
+    qm.process_weights_after_loading(experts)
+    experts._already_called_process_weights_after_loading = True
+    qm.process_weights_after_loading(experts)
+    assert copies == [("copies",)]
+    assert original == [experts, experts]

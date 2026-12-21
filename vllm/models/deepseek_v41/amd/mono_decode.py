@@ -241,7 +241,11 @@ def _capture_plain_experts(experts, ffn_only: bool = False) -> None:
     original = qm.process_weights_after_loading
 
     def process_weights_after_loading(layer):
-        if layer is experts:
+        # Online requantization processes a layer as it loads and frees the
+        # MXFP4 tensors; the model-wide pass after loading reaches here again.
+        if layer is experts and not getattr(
+            layer, "_already_called_process_weights_after_loading", False
+        ):
             from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
             from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
 
@@ -421,6 +425,9 @@ def _other_expert_format(experts) -> str | None:
     )
 
     qm = getattr(experts, "quant_method", None)
+    # An online requantization (--quantization-config) loads the checkpoint
+    # through its source method, and the copies are made from those tensors.
+    qm = getattr(qm, "requantization_source", None) or qm
     # Every MoE method names its weight format here: vLLM's MXFP4 one says
     # "mxfp4", Quark's say "fp8", "int4", "nvfp4" and so on.
     weight_dtype = getattr(qm, "weight_dtype", None)
