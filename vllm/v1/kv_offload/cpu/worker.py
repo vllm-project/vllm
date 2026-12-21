@@ -17,15 +17,18 @@ import numpy as np
 import torch
 
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_offload.base import (
     BlockIDsLoadStoreSpec,
     CanonicalKVCacheRef,
     CanonicalPageMapping,
+    CopyRun,
     DevicePointers,
     LoadStoreSpec,
     OffloadingWorker,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
@@ -101,14 +104,18 @@ class CopyPlan(NamedTuple):
         return len(self.frag_sizes)
 
 
-def _build_copy_plan(ref: CanonicalKVCacheRef, device_to_cpu: bool) -> CopyPlan:
+def _build_copy_plan(
+    ref: CanonicalKVCacheRef,
+    device_to_cpu: bool,
+    runs: tuple[CopyRun, ...] | None = None,
+) -> CopyPlan:
     """Unroll one data ref's mapped runs into a per-fragment CopyPlan."""
     mapping = ref.mapping
     assert mapping is not None
     local: list[int] = []
     canonical: list[int] = []
     sizes: list[int] = []
-    for run in mapping.runs:
+    for run in mapping.runs if runs is None else runs:
         for i in range(run.num_fragments):
             local.append(run.local_offset + i * run.local_stride)
             canonical.append(run.canonical_offset + i * run.canonical_stride)
@@ -186,6 +193,37 @@ class CopyPlanner:
             if canonical_layout
             else None
         )
+        # A canonical page written by another TP needs its own slice plan on
+        # load. Precompute one plan per supported source TP and ref.
+        self._canonical_cross_tp_plans: list[list[dict[int, CopyPlan]]] | None = None
+        if canonical_layout and not device_to_cpu:
+            self._canonical_cross_tp_plans = [
+                [
+                    {
+                        int(source_tp): _build_copy_plan(ref, device_to_cpu, runs)
+                        for source_tp, runs in (
+                            ref.mapping.cross_tp_runs or {}
+                            if ref.mapping is not None
+                            else {}
+                        ).items()
+                    }
+                    for ref in layer_refs
+                ]
+                for layer_refs in layer_refs_per_group
+            ]
+        # Precompute the descriptor count per block for each source layout.
+        self._frags_per_block: list[dict[int, int]] = []
+        for g_idx, plans in enumerate(self._canonical_copy_plans or ()):
+            local_count = sum(plan.num_frags for plan in plans)
+            counts = {0: local_count}
+            if self._canonical_cross_tp_plans is not None:
+                for local, alternatives in zip(
+                    plans, self._canonical_cross_tp_plans[g_idx], strict=True
+                ):
+                    for tp, plan in alternatives.items():
+                        counts.setdefault(tp, local_count)
+                        counts[tp] += plan.num_frags - local.num_frags
+            self._frags_per_block.append(counts)
         self._fill_group_ops = (
             self._fill_canonical_ops if canonical_layout else self._fill_direct_ops
         )
@@ -199,17 +237,80 @@ class CopyPlanner:
 
         Exact for the direct layout. The canonical path may fill fewer:
         writer rotation later drops the blocks this rank does not write."""
-        num_copy_ops = 0
-        for g_idx, (group_size, layer_refs) in enumerate(
-            zip(group_sizes, self.layer_refs_per_group)
-        ):
-            if self._canonical_copy_plans is None:
-                num_copy_ops += group_size * len(layer_refs)
-            else:
-                num_copy_ops += group_size * sum(
-                    plan.num_frags for plan in self._canonical_copy_plans[g_idx]
+        if self._frags_per_block:
+            return sum(
+                size * counts[0]
+                for size, counts in zip(
+                    group_sizes, self._frags_per_block, strict=True
                 )
-        return num_copy_ops
+            )
+        return sum(
+            size * len(refs)
+            for size, refs in zip(
+                group_sizes, self.layer_refs_per_group, strict=True
+            )
+        )
+
+    def _group_source_tps(
+        self,
+        source_tps: np.ndarray,
+        group_sizes: Sequence[int],
+        block_indices: Sequence[int],
+    ) -> list[np.ndarray]:
+        """Expand chunk source-TP labels to one label per device block."""
+        per_group: list[np.ndarray] = []
+        offset = 0
+        for size, index in zip(group_sizes, block_indices, strict=True):
+            skip = index % self.blocks_per_chunk
+            count = cdiv(skip + size, self.blocks_per_chunk) if size else 0
+            tps = source_tps[offset : offset + count]
+            offset += count
+            if self.blocks_per_chunk > 1:
+                tps = np.repeat(tps, self.blocks_per_chunk)[skip : skip + size]
+            per_group.append(tps)
+        assert offset == len(source_tps)
+        return per_group
+
+    def _estimate_max_copy_ops_with_sources(
+        self, device_ptrs: DevicePointers, source_tps: np.ndarray
+    ) -> int:
+        """Descriptor upper bound for a cross-TP load, by source TP."""
+        group_sources = self._group_source_tps(
+            source_tps,
+            device_ptrs.group_block_counts,
+            device_ptrs.block_indices,
+        )
+        total = 0
+        for g_idx, tps in enumerate(group_sources):
+            counts = self._frags_per_block[g_idx]
+            for tp, n in zip(*np.unique(tps, return_counts=True), strict=True):
+                total += int(n) * counts.get(int(tp), counts[0])
+        return total
+
+    def _canonical_plan(self, g_idx: int, ref_idx: int, source_tp: int) -> CopyPlan:
+        """Copy plan for one ref, selecting the source TP's layout on load."""
+        assert self._canonical_copy_plans is not None
+        static_plan = self._canonical_copy_plans[g_idx][ref_idx]
+        if source_tp == 0:
+            return static_plan
+        cross_plans = (
+            None
+            if self._canonical_cross_tp_plans is None
+            else self._canonical_cross_tp_plans[g_idx][ref_idx]
+        )
+        plan = None if cross_plans is None else cross_plans.get(source_tp)
+        if plan is not None:
+            return plan
+        mapping = self.layer_refs_per_group[g_idx][ref_idx].mapping
+        if mapping is not None and mapping.parallelism_agnostic:
+            # Attention and replicated short-conv canonical pages do not
+            # depend on the writer's TP; the local plan reads them directly.
+            return static_plan
+        raise RuntimeError(
+            "Canonical load has no copy plan for source TP "
+            f"{source_tp} on group {g_idx} tensor "
+            f"{self.layer_refs_per_group[g_idx][ref_idx].tensor_idx}"
+        )
 
     def _fill_direct_ops(
         self,
@@ -223,11 +324,15 @@ class CopyPlanner:
         all_dst: np.ndarray,
         all_sizes: np.ndarray,
         op_idx: int,
+        block_source_tps: np.ndarray | None = None,
     ) -> tuple[int, int]:
         """Fill one group's copy descriptors for the direct (worker-private)
         layout: one whole-page copy per (block, ref).
 
         Returns (op_idx past the filled descriptors, bytes added)."""
+        assert block_source_tps is None or not block_source_tps.any(), (
+            "cross-TP canonical chunks require the canonical layout"
+        )
         num_bytes = 0
         for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
             t_idx = data_ref.tensor_idx
@@ -263,29 +368,34 @@ class CopyPlanner:
         all_dst: np.ndarray,
         all_sizes: np.ndarray,
         op_idx: int,
+        block_source_tps: np.ndarray | None = None,
     ) -> tuple[int, int]:
         """Fill one group's copy descriptors for the canonical layout:
         scatter each block through the ref's precomputed CopyPlan, keeping
         only the blocks this rank writes.
+
+        Blocks loaded from a canonical page written by another source TP
+        select that TP's slice plan; zero means the local plan.
 
         Returns (op_idx past the filled descriptors, bytes added)."""
         assert self._canonical_copy_plans is not None
         if group_size > len(self._scratch_bases_cpu):
             self._scratch_bases_cpu = np.empty(group_size, dtype=np.uint64)
 
+        if block_source_tps is not None and block_source_tps.any():
+            source_tp_groups: list[tuple[int, np.ndarray | None]] = [
+                (int(source_tp), block_source_tps == source_tp)
+                for source_tp in np.unique(block_source_tps)
+            ]
+        else:
+            source_tp_groups = [(0, None)]
+
         num_bytes = 0
-        for d, (plan, data_ref) in enumerate(
-            zip(
-                self._canonical_copy_plans[g_idx],
-                self.layer_refs_per_group[g_idx],
-            )
-        ):
-            if plan.num_frags == 0:
-                continue
+        for ref_idx, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
             t_idx = data_ref.tensor_idx
 
             # 1. Base byte pointer of every block on each side
-            ptr_start = dev_ptr_offset + d * group_size
+            ptr_start = dev_ptr_offset + ref_idx * group_size
             dev_bases = device_ptrs.ptrs[ptr_start : ptr_start + group_size]
             cpu_bases = self._scratch_bases_cpu[:group_size]
             compute_sub_block_ptrs(
@@ -315,28 +425,45 @@ class CopyPlanner:
                     group_size,
                     cpu_skip_count,
                 )
-            num_active_blocks = len(block_bases_src)
 
-            # 3. Expand (block base + fragment offset) into one descriptor
-            #    per (block, fragment), writing straight into the descriptor
-            #    buffers: reshaping a contiguous 1D slice is a view, so the
-            #    broadcasts below allocate nothing
-            end_idx = op_idx + num_active_blocks * plan.num_frags
-            np.add(
-                block_bases_src[:, None],
-                plan.frag_offsets_src[None, :],
-                out=all_src[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags),
-            )
-            np.add(
-                block_bases_dst[:, None],
-                plan.frag_offsets_dst[None, :],
-                out=all_dst[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags),
-            )
-            all_sizes[op_idx:end_idx].reshape(num_active_blocks, plan.num_frags)[:] = (
-                plan.frag_sizes
-            )
-            num_bytes += num_active_blocks * plan.total_bytes
-            op_idx = end_idx
+            for source_tp, mask in source_tp_groups:
+                plan = self._canonical_plan(g_idx, ref_idx, source_tp)
+                if plan.num_frags == 0:
+                    continue
+                if mask is None:
+                    src_bases = block_bases_src
+                    dst_bases = block_bases_dst
+                else:
+                    src_bases = block_bases_src[mask]
+                    dst_bases = block_bases_dst[mask]
+                num_active_blocks = len(src_bases)
+                if num_active_blocks == 0:
+                    continue
+
+                # 3. Expand (block base + fragment offset) into one descriptor
+                #    per (block, fragment), writing straight into the descriptor
+                #    buffers: reshaping a contiguous 1D slice is a view, so the
+                #    broadcasts below allocate nothing
+                end_idx = op_idx + num_active_blocks * plan.num_frags
+                np.add(
+                    src_bases[:, None],
+                    plan.frag_offsets_src[None, :],
+                    out=all_src[op_idx:end_idx].reshape(
+                        num_active_blocks, plan.num_frags
+                    ),
+                )
+                np.add(
+                    dst_bases[:, None],
+                    plan.frag_offsets_dst[None, :],
+                    out=all_dst[op_idx:end_idx].reshape(
+                        num_active_blocks, plan.num_frags
+                    ),
+                )
+                all_sizes[op_idx:end_idx].reshape(
+                    num_active_blocks, plan.num_frags
+                )[:] = plan.frag_sizes
+                num_bytes += num_active_blocks * plan.total_bytes
+                op_idx = end_idx
         return op_idx, num_bytes
 
     def _filter_writer_blocks(
@@ -375,6 +502,15 @@ class CopyPlanner:
         assert cpu_blocks.ndim == 1
         num_cpu_blocks = len(cpu_blocks)
 
+        group_sources: list[np.ndarray] | None = None
+        if not self.device_to_cpu and isinstance(cpu_spec, CPULoadStoreSpec):
+            if cpu_spec.source_tps is not None:
+                group_sources = self._group_source_tps(
+                    cpu_spec.source_tps,
+                    device_ptrs.group_block_counts,
+                    device_ptrs.block_indices,
+                )
+
         cpu_offset = 0
         op_idx = 0
         num_transfer_bytes = 0
@@ -393,6 +529,9 @@ class CopyPlanner:
                 all_dst=all_dst,
                 all_sizes=all_sizes,
                 op_idx=op_idx,
+                block_source_tps=(
+                    None if group_sources is None else group_sources[g.group_idx]
+                ),
             )
             num_transfer_bytes += group_bytes
             cpu_offset = cpu_end_offset
@@ -475,7 +614,19 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         if self._fatal is not None:
             return False
 
-        num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
+        source_tps = (
+            cpu_spec.source_tps
+            if not self.device_to_cpu and isinstance(cpu_spec, CPULoadStoreSpec)
+            else None
+        )
+        if source_tps is not None:
+            if not self._frags_per_block:
+                raise ValueError("Cross-TP loads require the canonical layout")
+            num_copy_ops = self._estimate_max_copy_ops_with_sources(
+                device_ptrs, source_tps
+            )
+        else:
+            num_copy_ops = self._estimate_max_copy_ops(device_ptrs.group_block_counts)
 
         # reuse a pooled batch, growing it if this transfer needs more room
         batch = self._buffer_pool.pop() if self._buffer_pool else None
