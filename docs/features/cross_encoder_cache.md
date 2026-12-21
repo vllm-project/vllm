@@ -73,6 +73,7 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `embedding_cache_prefix` | `""` | Namespace prefix for shared embeddings. |
 | `embedding_model_identity` | Configured model path | Override the model field in Store keys. Matching multimodal identifiers are still required. |
 | `store_put_workers` | `1` | Positive number of asynchronous PUT threads. Shared-pool publication uses independent per-thread headers; original-tensor fallback remains serialized. |
+| `store_max_put_pool_bytes` | unset | Optional positive byte limit per Encoder on aligned shared-send-pool regions retained by PUT. Excess objects use the original-tensor PUT fallback without waiting for quota. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
 | `store_prefetch` | Value of `cross_encoder_cache` | Enable bounded payload read-ahead at Scheduler enqueue. |
@@ -177,3 +178,15 @@ Slow PUTs can retain staging ranges, so the implementation reports
 `shared_pool_objects` and `source_fallback_objects` in publication statistics.
 Uncertain I/O completion retains the slab and prevents its reuse or shutdown
 unregistration. GPU/RDMA performance of this candidate requires device validation.
+
+To bound slow PUTs retaining the shared send pool, set
+`"store_max_put_pool_bytes": 1073741824` in `ec_connector_extra_config`
+(for example, at most 1 GiB of a 3 GiB pool). Unset preserves existing behavior.
+Accounting includes queued and running PUTs and the allocator's aligned object
+regions, not the entire registered slab. Safe completion releases the charge;
+unconfirmed native I/O retains both the lease and its charge. Objects that do
+not fit use the existing original-tensor PUT path after P2P, still subject to
+`store_max_pending_bytes`. No quota wait is added to P2P or the main thread.
+This limit does not reserve a contiguous P2P allocation, change Store capacity,
+or bound original-tensor fallback registrations. Statistics expose
+`put_pool_bytes`, `high_water_put_pool_bytes`, and `put_pool_limit_objects`.
