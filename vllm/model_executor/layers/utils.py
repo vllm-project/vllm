@@ -385,6 +385,9 @@ _skinny_guard_warned: set[tuple[tuple[int, ...], int]] = set()
 # this guard was measured on (see envs.py for the cap).
 _SKINNY_GEMM_FALLBACK_WEIGHT_BYTES = 256 * 1024 * 1024
 
+# Most tokens rocm_unquantized_gemm_impl sends to wvSplitK.
+ROCM_WVSPLITK_MAX_TOKENS = 5
+
 
 def _amd_l3_cache_bytes(cache_info: list | None = None) -> int | None:
     """The GPU's L3 (memory-side) cache size in bytes.
@@ -577,7 +580,7 @@ def rocm_unquantized_gemm_impl(
         and weight_ok_for_wvsplitk
         and (bias is None or bias.is_contiguous())
         and (m == 1 or m > 8)
-        and 0 < n <= 5
+        and 0 < n <= ROCM_WVSPLITK_MAX_TOKENS
         and lmhead_skinny_guard_permits(weight, n)
     )
 

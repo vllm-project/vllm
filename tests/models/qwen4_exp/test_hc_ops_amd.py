@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.model_executor.layers.utils import ROCM_WVSPLITK_MAX_TOKENS
 from vllm.models.qwen4_exp.amd import hyperconnection
 from vllm.models.qwen4_exp.amd.ops.hc import (
     grouped_gemma_rmsnorm,
@@ -293,7 +294,7 @@ def test_gated_residual_combine_and_mix(
 
     up_weight = module.input_mix_weight_up.weight
     if tgemm and (
-        num_tokens <= low_latency_gemm._SKINNY_MAX_TOKENS
+        num_tokens <= ROCM_WVSPLITK_MAX_TOKENS
         or not rocm_aiter_ops.is_tgemm_tuned(
             num_tokens, *up_weight.shape, torch.bfloat16
         )

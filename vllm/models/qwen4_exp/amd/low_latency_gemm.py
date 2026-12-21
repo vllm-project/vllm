@@ -14,6 +14,7 @@ import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.model_executor.layers.utils import (
+    ROCM_WVSPLITK_MAX_TOKENS,
     lmhead_skinny_guard_permits,
     rocm_unquantized_gemm_impl,
 )
@@ -28,9 +29,6 @@ from vllm.utils.platform_utils import num_compute_units
 # MI325X (MI300X shares the 304-CU rows). AITER also ships rows for other CDNA3
 # parts, e.g. 80-CU MI308X.
 _MEASURED_CU_COUNTS = (304,)
-# The standard path serves up to this many tokens with the wvSplitK and LLMM1
-# skinny kernels, except weights the LM-head guard sends to the generic GEMM.
-_SKINNY_MAX_TOKENS = 5
 
 
 class _Qwen4ExpTgemmApply:
@@ -40,9 +38,9 @@ class _Qwen4ExpTgemmApply:
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if bias is None:
-            return qwen4_exp_rocm_tgemm(x, layer.weight)
-        return super().apply(layer, x, bias)  # type: ignore[misc]
+        if bias is not None:
+            return rocm_unquantized_gemm_impl(x, layer.weight, bias)
+        return qwen4_exp_rocm_tgemm(x, layer.weight)
 
 
 class Qwen4ExpTgemmLinearMethod(_Qwen4ExpTgemmApply, UnquantizedLinearMethod):
@@ -55,7 +53,9 @@ class Qwen4ExpTgemmEmbeddingMethod(_Qwen4ExpTgemmApply, UnquantizedEmbeddingMeth
 
 def qwen4_exp_rocm_tgemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     num_tokens = x.numel() // x.shape[-1]
-    skinny = num_tokens <= _SKINNY_MAX_TOKENS and lmhead_skinny_guard_permits(
+    # The standard path serves these with the wvSplitK and LLMM1 skinny kernels,
+    # except weights the LM-head guard sends to the generic GEMM.
+    skinny = num_tokens <= ROCM_WVSPLITK_MAX_TOKENS and lmhead_skinny_guard_permits(
         weight, num_tokens
     )
     if not skinny and rocm_aiter_ops.is_tgemm_tuned(
