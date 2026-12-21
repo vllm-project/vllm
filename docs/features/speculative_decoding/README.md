@@ -22,6 +22,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [Custom Speculators (Experimental)](#custom-speculators-experimental)
 - [Dynamic Speculative Decoding](dynamic_speculative_decoding.md)
 - [Adaptive Verification](adaptive_verification.md)
+- [Tree Speculation](tree_speculation.md)
 - [FLy Verification (Lossy)](fly.md)
 - [Per-Request Acceptance Metrics](acceptance_metrics.md)
 
@@ -39,6 +40,7 @@ depend on your model family, traffic pattern, hardware, and sampling settings.
 | Suffix decoding | Low to medium gain | Medium gain | No extra draft model; matches against prior responses too. |
 | Dynamic Speculative Decoding | High gain | Higher than base SD method | Useful for RL or workload with fluctuating QPS |
 | Adaptive Verification | High gain | Higher than base SD method | Sizes verification per request from estimated acceptance. |
+| [Tree Speculation (DSpark)](tree_speculation.md) | High gain | Low to medium gain | Verifies a compact branching Markov tree per step for compatible DSpark checkpoints. |
 
 For reproducible measurements in your environment, use
 [`examples/features/speculative_decoding/spec_decode_offline.py`](../../../examples/features/speculative_decoding/spec_decode_offline.py)
@@ -265,6 +267,15 @@ vllm serve <target-model> \
     "suffix_decoding_corpus_tokens": 1048576
   }'
 ```
+
+#### DSpark tree speculation
+
+See [Tree Speculation](tree_speculation.md) for usage and constraints.
+
+| Key | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `dspark_tree_num_drafts` | `integer >= 1` | `None` | Number of candidate draft tree nodes verified per request (`1..min(62, pool_size)`). Enables compact Markov tree speculation when set. |
+| `dspark_tree_beam_widths` | `list[integer]` | `None` (`(3, 3, 2, ...)` when unset) | Optional per-depth beam widths of length `k_pred - 1` for DSpark Markov tree construction. |
 
 ### Notes
 

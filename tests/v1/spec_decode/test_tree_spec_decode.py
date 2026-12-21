@@ -24,6 +24,9 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     _is_compatible,
 )
 from vllm.v1.worker.gpu.dp_utils import sync_cudagraph_and_dp_padding
+from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import (
+    build_compact_markov_tree,
+)
 from vllm.v1.worker.gpu.spec_decode.tree_core import (
     MAX_TREE_DRAFTS,
     SpecTreeInputs,
@@ -336,6 +339,94 @@ def test_commit_accepted_tree_kv_cross_page_boundary_and_split_page_group():
             if (blk, off) not in written:
                 assert torch.count_nonzero(key_cache[blk, off]).item() == 0
                 assert torch.count_nonzero(value_cache[blk, off]).item() == 0
+
+
+@pytest.mark.parametrize(
+    ("k_blk", "beam_widths", "num_drafts"),
+    [
+        (2, (3,), 3),
+        (5, (3, 3, 2, 2), 11),
+        (7, (3, 3, 2, 2, 2, 2), 15),
+    ],
+)
+@pytest.mark.parametrize("mode", ["normal", "ties", "extreme_underflow"])
+def test_build_compact_markov_tree_prefix_closure_invariants(
+    k_blk: int,
+    beam_widths: tuple[int, ...],
+    num_drafts: int,
+    mode: str,
+):
+    """Exact prefix closure 0 <= parent[u] < u holds across K_blk and extreme logits."""
+    torch.manual_seed(123)
+    device = torch.device("cuda" if CUDA_AVAILABLE else "cpu")
+    batch = 4
+    vocab = 32
+    d_model = 8
+    embed_w = torch.randn((vocab, d_model), device=device) * 0.1
+    bias_w = torch.randn((d_model, vocab), device=device) * 0.1
+
+    def markov_bias(emb: torch.Tensor) -> torch.Tensor:
+        return emb @ bias_w
+
+    anchor_ids = torch.randint(0, vocab, (batch,), device=device)
+    if mode == "ties":
+        base_logits = torch.zeros((batch, k_blk, vocab), device=device)
+        bias_w.zero_()
+    elif mode == "extreme_underflow":
+        base_logits = torch.full((batch, k_blk, vocab), -1.0e30, device=device)
+        base_logits[:, :, 0] = 0.0
+        base_logits[:, :, 1] = -1.0e30
+    else:
+        base_logits = torch.randn((batch, k_blk, vocab), device=device)
+
+    d2t = torch.arange(vocab, device=device) + 100
+    proposal = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: embed_w[(ids - 100).clamp(0, vocab - 1)],
+        markov_bias,
+        num_drafts=num_drafts,
+        beam_widths=beam_widths,
+        d2t_scatter_index=d2t,
+    )
+
+    assert proposal.draft_tokens.shape == (batch, num_drafts)
+    assert proposal.parent_indices.shape == (batch, num_drafts + 1)
+    assert torch.all((proposal.draft_tokens >= 100) & (proposal.draft_tokens < 132))
+
+    parents_cpu = proposal.parent_indices.cpu().tolist()
+    for row in parents_cpu:
+        assert row[0] == -1
+        for u in range(1, num_drafts + 1):
+            assert 0 <= row[u] < u, f"Broken topological closure at u={u}: {row}"
+
+
+def test_build_compact_markov_tree_bf16_extreme_mask_preserves_parents():
+    """Finite BF16 extreme negative masks overflowing to -inf in FP32 addition
+    must rank strictly below finite parents so grandchildren never reparent to root."""
+    device = torch.device("cuda" if CUDA_AVAILABLE else "cpu")
+    m_min = torch.finfo(torch.bfloat16).min
+    base_logits = torch.tensor(
+        [[[0.0, m_min], [m_min, 0.0]]], dtype=torch.bfloat16, device=device
+    )
+    anchor_ids = torch.zeros((1,), dtype=torch.int64, device=device)
+    proposal = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: torch.zeros((ids.shape[0], 4), dtype=torch.bfloat16, device=device),
+        lambda emb: torch.zeros((emb.shape[0], 2), dtype=torch.bfloat16, device=device),
+        num_drafts=3,
+        beam_widths=(2,),
+    )
+    toks = proposal.draft_tokens[0].cpu().tolist()
+    pars = proposal.parent_indices[0].cpu().tolist()
+    # FP64-exact selection order is pool IDs [0 (tok 0, par root),
+    # 2 (tok 1, par 0), 1 (tok 1, par root)] -> both distinct root children
+    # {0, 1} present and zero grandchild reparented to the root.
+    assert pars == [-1, 0, 1, 0], f"Unexpected parent remap under BF16 mask: {pars}"
+    assert toks == [0, 1, 1], f"Unexpected tokens under BF16 mask: {toks}"
+    root_children = [toks[u - 1] for u in range(1, 4) if pars[u] == 0]
+    assert sorted(root_children) == [0, 1]
 
 
 @requires_cuda
@@ -683,7 +774,7 @@ def test_full_cudagraph_tree_verify_descriptor_and_dp_sync():
 
 def test_tree_sampling_params_admission_guards():
     """Path-dependent request options are rejected at admission; row-local ones pass."""
-    tree_spec = SimpleNamespace(tree_num_drafts=11)
+    tree_spec = SimpleNamespace(tree_num_drafts=11, dspark_tree_num_drafts=11)
 
     # Row-local options + logprobs must pass.
     valid = SamplingParams(
@@ -700,7 +791,7 @@ def test_tree_sampling_params_admission_guards():
 
     # Disabled tree spec allows all options.
     SamplingParams(presence_penalty=0.5, bad_words=["foo"]).validate_tree_spec_decode(
-        SimpleNamespace(tree_num_drafts=None)
+        SimpleNamespace(tree_num_drafts=None, dspark_tree_num_drafts=None)
     )
 
     for kwargs, expected_param in [
@@ -726,6 +817,93 @@ def test_tree_sampling_params_admission_guards():
     with pytest.raises(VLLMValidationError) as exc_info:
         sp_pretok.validate_tree_spec_decode(tree_spec)
     assert exc_info.value.parameter == "bad_words"
+
+
+def test_dspark_tree_fail_closed_validation():
+    """DSparkSpeculatorConfig validates tree config ownership, layout, and caps."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    def _make_spec(**overrides):
+        hf_cfg = overrides.pop(
+            "hf_config", SimpleNamespace(block_size=7, vocab_size=151936)
+        )
+        base = dict(
+            num_speculative_tokens=11,
+            dspark_draft_topk=None,
+            quantization=None,
+            draft_lm_head_quantization=None,
+            target_lm_head_quantization=None,
+            dspark_tree_num_drafts=11,
+            dspark_tree_beam_widths=(3, 3, 2, 2, 2, 2),
+            enable_adaptive_verification=False,
+            use_confidence_head=None,
+            draft_sample_method="greedy",
+            rejection_sample_method="standard",
+            target_model_config=SimpleNamespace(
+                architectures=["Qwen3ForCausalLM"],
+                hf_config=SimpleNamespace(model_type="qwen3"),
+            ),
+            draft_model_config=SimpleNamespace(
+                architectures=["Qwen3DSparkModel"],
+                hf_config=hf_cfg,
+            ),
+        )
+        base.update(overrides)
+        return SimpleNamespace(**base)
+
+    # Valid anchor-first config passes.
+    DSparkSpeculatorConfig.apply_options(_make_spec())
+
+    # Fill-in (Speculators format): block_size=7 predicts K=6 -> 5 beam widths.
+    fill_in_spec = _make_spec(
+        dspark_tree_beam_widths=(3, 3, 2, 2, 2),
+        hf_config=SimpleNamespace(
+            block_size=7, sample_from_anchor=False, vocab_size=151936
+        ),
+    )
+    q_toks, k_pred, widths = DSparkSpeculatorConfig.resolve_tree_layout(fill_in_spec)
+    assert (q_toks, k_pred, widths) == (7, 6, (3, 3, 2, 2, 2))
+    DSparkSpeculatorConfig.apply_options(fill_in_spec)
+
+    # Beam widths without tree mode rejected.
+    with pytest.raises(ValueError, match="dspark_tree_beam_widths"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(dspark_tree_num_drafts=None, dspark_tree_beam_widths=(3, 2))
+        )
+
+    # Adaptive verification rejected in PR-2.
+    with pytest.raises(ValueError, match="enable_adaptive_verification"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(enable_adaptive_verification=True)
+        )
+
+    # HF default dspark_draft_topk rejected even when CLI option is None.
+    with pytest.raises(ValueError, match="dspark_draft_topk"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(
+                hf_config=SimpleNamespace(
+                    block_size=7, vocab_size=151936, dspark_draft_topk=16
+                )
+            )
+        )
+
+    # Probabilistic drafting & non-standard rejection method rejected.
+    with pytest.raises(ValueError, match="probabilistic"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(draft_sample_method="probabilistic")
+        )
+    with pytest.raises(ValueError, match="rejection_sample_method"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(rejection_sample_method="block")
+        )
+
+    # Exceeding pool size or invalid beam width rejected.
+    with pytest.raises(ValueError, match="dspark_tree_num_drafts"):
+        DSparkSpeculatorConfig.apply_options(_make_spec(dspark_tree_num_drafts=60))
+    with pytest.raises(ValueError, match="dspark_tree_beam_widths\\[0\\]"):
+        DSparkSpeculatorConfig.apply_options(
+            _make_spec(dspark_tree_beam_widths=(6, 3, 2, 2, 2, 2))
+        )
 
 
 def test_triton_tree_scratch_accounting_validation_and_teardown():
@@ -794,6 +972,104 @@ def test_triton_tree_scratch_accounting_validation_and_teardown():
             torch.bfloat16,
             is_mm_prefix_lm=True,
         )
+
+
+def test_topk_log_probs_cancellation_free_bf16_and_literal_full_cg_dispatch():
+    """_topk_log_probs preserves BF16 [32, 18] mass; literal FULL dispatches tree."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import _topk_log_probs
+
+    # 1. Exact excluded-max FP32 centering avoids cancellation on BF16 [32, 18].
+    logits = torch.tensor([[32.0, 18.0], [32.0, 32.0]], dtype=torch.bfloat16)
+    topv, topi = _topk_log_probs(logits, k=2)
+    assert topi[0].tolist() == [0, 1]
+    assert topv[0, 0].item() == pytest.approx(-8.3152837e-7, rel=1e-4)
+    assert topv[0, 1].item() == pytest.approx(-14.000001, rel=1e-5)
+    assert topv[1, 0].item() == pytest.approx(-0.6931472, rel=1e-5)
+    assert topv[1, 1].item() == pytest.approx(-0.6931472, rel=1e-5)
+
+    # 2. Real ModelCudaGraphManager in literal CUDAGraphMode.FULL plans and
+    #    dispatches separate ordinary and tree_verify descriptors (descriptor
+    #    dispatch check; real CUDA graph capture/replay runs in E2E).
+    from vllm.v1.worker.gpu import cudagraph_utils as cg_mod
+
+    vllm_cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL,
+            prefill_cudagraph_capture_token_sizes=[16, 32, 256],
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            cudagraph_capture_sizes=[16, 32, 256],
+            use_cudagraph=True,
+        ),
+        model_config=SimpleNamespace(max_model_len=2048),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=256),
+        lora_config=None,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            enable_dbo=False,
+            num_ubatches=1,
+            data_parallel_size=1,
+        ),
+        speculative_config=SimpleNamespace(dspark_tree_num_drafts=11),
+    )
+    orig_get_pp = cg_mod.get_pp_group
+    orig_is_brk = cg_mod.is_breakable_cudagraph_enabled
+    orig_pool = cg_mod.current_platform.get_global_graph_pool
+    try:
+        cg_mod.get_pp_group = lambda: SimpleNamespace(
+            is_first_rank=True, is_last_rank=True
+        )
+        cg_mod.is_breakable_cudagraph_enabled = lambda _cfg: False
+        cg_mod.current_platform.get_global_graph_pool = lambda: None
+        mgr = ModelCudaGraphManager(
+            vllm_cfg,
+            device=torch.device("cpu"),
+            cudagraph_mode=CUDAGraphMode.FULL,
+            decode_query_lens={12: 8},
+            enable_tree_verify=True,
+        )
+    finally:
+        cg_mod.get_pp_group = orig_get_pp
+        cg_mod.is_breakable_cudagraph_enabled = orig_is_brk
+        cg_mod.current_platform.get_global_graph_pool = orig_pool
+
+    mgr._graphs_captured = True
+    full_descs = mgr._capture_descs[CUDAGraphMode.FULL]
+    tree_descs = [d for d in full_descs if d.tree_verify]
+    assert tree_descs
+    assert any(not d.tree_verify for d in full_descs)
+    # Literal FULL skips unreachable tree sizes (> max_num_reqs * decode_query_len)
+    # and bounds captured max_query_len to decode_query_len.
+    assert all(d.num_tokens <= 8 * 12 for d in tree_descs)
+    assert all(d.max_query_len == min(d.num_tokens, 12) for d in tree_descs)
+    tree_hit = mgr.dispatch(
+        1,
+        12,
+        uniform_token_count=12,
+        num_active_loras=0,
+        max_query_len=12,
+        tree_verify=True,
+    )
+    mixed_prefill_miss = mgr.dispatch(
+        1,
+        12,
+        uniform_token_count=None,
+        num_active_loras=0,
+        max_query_len=None,
+        tree_verify=True,
+    )
+    ord_hit = mgr.dispatch(
+        1,
+        12,
+        uniform_token_count=12,
+        num_active_loras=0,
+        max_query_len=12,
+        tree_verify=False,
+    )
+    assert tree_hit.cg_mode == CUDAGraphMode.FULL and tree_hit.tree_verify is True
+    assert mixed_prefill_miss.cg_mode == CUDAGraphMode.NONE
+    assert ord_hit.cg_mode == CUDAGraphMode.FULL and ord_hit.tree_verify is False
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1001,21 +1277,26 @@ def test_tree_attn_smem_budget_clamps_stages_and_tiles(monkeypatch):
     # 99 KiB (101376 B, e.g. SM120): standard GQA-128 keeps full 3-stage speed;
     # MQA-256 clamps stages to 2; wide M=256 shrinks block_kv tile to 32.
     assert _select_tree_attn_tile_and_stages(64, 128, 2, 101376) == (64, None)
-    bkv_mqa, ns_mqa = _select_tree_attn_tile_and_stages(64, 256, 2, 101376)
-    assert (bkv_mqa, ns_mqa) == (32, 2)
-    assert _estimate_tree_attn_smem_bytes(64, bkv_mqa, 256, 2, ns_mqa) <= 101376 - 4096
-
-    bkv_shrink, ns_shrink = _select_tree_attn_tile_and_stages(256, 128, 2, 101376)
-    assert (bkv_shrink, ns_shrink) == (32, 1)
+    cfg_mqa = _select_tree_attn_tile_and_stages(64, 256, 2, 101376)
+    assert cfg_mqa == (32, 2)
     assert (
-        _estimate_tree_attn_smem_bytes(256, bkv_shrink, 128, 2, ns_shrink)
+        _estimate_tree_attn_smem_bytes(64, cfg_mqa[0], 256, 2, cfg_mqa[1])
+        <= 101376 - 4096
+    )
+
+    cfg_shrink = _select_tree_attn_tile_and_stages(256, 128, 2, 101376)
+    assert cfg_shrink == (32, 1)
+    assert (
+        _estimate_tree_attn_smem_bytes(256, cfg_shrink[0], 128, 2, cfg_shrink[1])
         <= 101376 - 4096
     )
 
     # 64 KiB budget: MQA-256 fits at 1 stage; unsupported M=64, D=512 returns None.
-    bkv_64, ns_64 = _select_tree_attn_tile_and_stages(64, 256, 2, 65536)
-    assert (bkv_64, ns_64) == (32, 1)
-    assert _estimate_tree_attn_smem_bytes(64, bkv_64, 256, 2, ns_64) <= 65536 - 4096
+    cfg_64 = _select_tree_attn_tile_and_stages(64, 256, 2, 65536)
+    assert cfg_64 == (32, 1)
+    assert (
+        _estimate_tree_attn_smem_bytes(64, cfg_64[0], 256, 2, cfg_64[1]) <= 65536 - 4096
+    )
     assert _select_tree_attn_tile_and_stages(64, 512, 2, 65536) is None
     assert _select_tree_attn_tile_and_stages(128, 512, 2, 101376) is None
     assert _select_tree_attn_tile_and_stages(16, 128, 2, 8192) is None
@@ -1035,11 +1316,13 @@ def test_tree_attn_smem_budget_clamps_stages_and_tiles(monkeypatch):
     impl.num_heads = 64
     impl.num_kv_heads = 1
     impl.head_size = 512
-    monkeypatch.setattr(
-        triton_attn_mod, "_device_max_shared_mem_bytes", lambda _: 65536
-    )
+    monkeypatch.setattr(tree_attn_mod, "_device_max_shared_mem_bytes", lambda _: 65536)
+    smem_layer = torch.nn.Module()
+    smem_layer.kv_sharing_target_layer_name = None
+    smem_layer.use_mm_prefix = False
+    smem_layer.kv_cache_update_bypass = False
     with pytest.raises(ValueError, match="shared-memory budget"):
-        impl.validate_spec_tree_verify(torch.nn.Module(), torch.bfloat16)
+        impl.validate_spec_tree_verify(smem_layer, torch.bfloat16)
 
     # Launch path also fails closed before invoking Triton if called directly.
     monkeypatch.setattr(
@@ -1137,6 +1420,24 @@ def test_dp_sync_mixed_tree_verify_falls_back_to_piecewise():
     assert desc.num_tokens == 16
     assert state.eager is False
     assert state.tree_verify is None
+
+
+def test_dspark_resolve_tree_layout_nested_draft_vocab_size():
+    """resolve_tree_layout reads draft_vocab_size from nested dflash_config."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    spec = SimpleNamespace(
+        dspark_tree_num_drafts=5,
+        dspark_tree_beam_widths=(3, 2),
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                vocab_size=32000,
+                dflash_config={"block_size": 3, "draft_vocab_size": 2},
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="draft_vocab_size=2"):
+        DSparkSpeculatorConfig.resolve_tree_layout(spec)
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="Requires CUDA for Triton tree kernel")
@@ -1244,28 +1545,76 @@ def test_dual_plane_3d_split_kv_varlen_padded_and_universal_scratch_cap(monkeypa
     assert reduce_calls == [], "Oversized MQA-256 scratch must stay 2D"
 
 
-def test_validate_spec_tree_verify_rejects_rswa():
-    """TritonAttentionImpl.validate_spec_tree_verify fails closed on R-SWA."""
-    from vllm.v1.attention.backend import AttentionType
-    from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
-
-    impl = TritonAttentionImpl.__new__(TritonAttentionImpl)
-    impl.attn_type = AttentionType.DECODER
-    impl._is_per_token_head_quant = False
-    impl.kv_cache_dtype = "auto"
-    impl.kv_sharing_target_layer_name = None
-    impl.sinks = None
-    impl.alibi_slopes = None
-    impl.chunk_lookback = -1
-    impl.num_heads = 8
-    impl.num_kv_heads = 2
-    impl.head_size = 128
-    dummy_layer = SimpleNamespace(
-        kv_sharing_target_layer_name=None, use_mm_prefix=False
+def test_markov_tree_parent_cap_prevents_wide_beam_oom():
+    """Wide beam_widths cap carried parents at num_drafts and reject > max."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import (
+        MAX_TREE_DRAFTS,
+        DSparkSpeculatorConfig,
+        markov_tree_step_specs,
     )
-    impl.validate_spec_tree_verify(dummy_layer, torch.bfloat16)
+
+    capped = markov_tree_step_specs((5, 20, 60, 60), max_parents=11)
+    assert all(n_par <= 11 and next_beam <= 11 for _, n_par, _, _, next_beam in capped)
+
+    # Wide-beam build produces exact top-11 tree with bounded parent allocations.
+    torch.manual_seed(0)
+    B, K_blk, V = 2, 5, 64
+    base_logits = torch.randn((B, K_blk, V))
+    anchor_ids = torch.randint(0, V, (B,))
+    emb_w = torch.randn((V, 8)) * 0.1
+    bias_w = torch.randn((8, V)) * 0.1
+    prop = build_compact_markov_tree(
+        base_logits,
+        anchor_ids,
+        lambda ids: emb_w[ids],
+        lambda e: e @ bias_w,
+        num_drafts=11,
+        beam_widths=(5, 20, 60, 60),
+    )
+    assert prop.draft_tokens.shape == (B, 11)
+    for row in prop.parent_indices.tolist():
+        assert row[0] == -1
+        for u in range(1, 12):
+            assert 0 <= row[u] < u
+
+    # resolve_tree_layout rejects any beam width > MAX_TREE_DRAFTS.
+    spec = SimpleNamespace(
+        dspark_tree_num_drafts=11,
+        dspark_tree_beam_widths=(5, 20, 60, MAX_TREE_DRAFTS + 1),
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                vocab_size=32000,
+                dflash_config={"block_size": 5, "draft_vocab_size": 32000},
+            )
+        ),
+    )
+    with pytest.raises(ValueError, match="MAX_TREE_DRAFTS"):
+        DSparkSpeculatorConfig.resolve_tree_layout(spec)
+
+
+def test_validate_tree_runner_config_rejects_rswa_and_dcp():
+    """validate_tree_runner_config fails closed on R-SWA and DCP > 1."""
+    from vllm.v1.worker.gpu.spec_decode.tree_core import validate_tree_runner_config
+
+    def _cfg(*, rswa_window: int | None = None, dcp_size: int = 1):
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                pipeline_parallel_size=1,
+                num_ubatches=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=dcp_size,
+            ),
+            kv_transfer_config=None,
+            attention_config=SimpleNamespace(use_non_causal=False),
+            model_config=SimpleNamespace(rswa_window=rswa_window),
+            cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
+        )
+
+    validate_tree_runner_config(_cfg())
     with pytest.raises(ValueError, match="R-SWA"):
-        impl.validate_spec_tree_verify(dummy_layer, torch.bfloat16, rswa_window=1024)
+        validate_tree_runner_config(_cfg(rswa_window=1024))
+    with pytest.raises(ValueError, match="DCP"):
+        validate_tree_runner_config(_cfg(dcp_size=2))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -1386,6 +1735,93 @@ def test_flat_q_grid_mixed_prefill_decode_tree_attention_parity():
         probs = torch.softmax(scores, dim=-1)
         ref = torch.einsum("hqk,khd->qhd", probs, v_all)
         assert torch.allclose(out[bos:eos].float(), ref, atol=2.5e-2, rtol=2.5e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_topk_log_probs_noncontiguous_vocab_stride():
+    """_topk_log_probs respects non-unit vocab stride without silent corruption."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import _topk_log_probs
+
+    torch.manual_seed(7)
+    base = torch.randn(5120, 4, dtype=torch.bfloat16, device="cuda")
+    strided = base.t()  # [4, 5120] with stride(1) == 4 != 1
+    assert strided.stride(1) != 1
+    lp_strided, idx_strided = _topk_log_probs(strided, 5)
+    lp_contig, idx_contig = _topk_log_probs(strided.contiguous(), 5)
+    assert torch.equal(idx_strided, idx_contig)
+    assert torch.allclose(lp_strided, lp_contig, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("vocab", [17, 4096, 4097, 8195])
+@pytest.mark.parametrize("k", [1, 2, 3, 5])
+def test_fused_add_topk_log_probs_parity_and_edges(vocab: int, k: int):
+    """Fused base+bias+top-k+LSE matches CPU FP32 reference across edge cases."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import _topk_log_probs
+
+    torch.manual_seed(13 + vocab + k)
+    base_3d = torch.randn((4, 3, vocab), dtype=torch.bfloat16, device="cuda") * 4.0
+    base_step = base_3d[:, 1, :]  # non-contiguous along dim 0
+    bias = torch.randn((4, 3, vocab), dtype=torch.bfloat16, device="cuda") * 2.0
+    # Row 1: exact tie at top; Row 2: all -inf; Row 3: NaN entry.
+    base_step[1, : min(8, vocab)] = 100.0
+    bias[1, :, : min(8, vocab)] = 0.0
+    bias[2, 0, :] = float("-inf")
+    bias[3, 0, 0] = float("nan")
+
+    got_lp, got_idx = _topk_log_probs(bias, k, base_step=base_step)
+    ref_lp, ref_idx = _topk_log_probs(bias.cpu(), k, base_step=base_step.cpu())
+
+    assert torch.allclose(got_lp[0].cpu(), ref_lp[0], atol=1e-5, rtol=1e-5)
+    for p in range(3):
+        assert len(set(got_idx[0, p].tolist())) == k
+        # Deterministic lowest-index tie-breaking on row 1.
+        assert got_idx[1, p].tolist() == list(range(k))
+        assert torch.allclose(got_lp[1, p].cpu(), ref_lp[1, p], atol=1e-5, rtol=1e-5)
+    # Non-finite rows emit -inf log-probs with distinct valid indices in [0, vocab).
+    for row_i in (2, 3):
+        assert torch.isneginf(got_lp[row_i, 0]).all()
+        ids = got_idx[row_i, 0].tolist()
+        assert len(set(ids)) == k and all(0 <= idx < vocab for idx in ids)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fused_add_topk_log_probs_extreme_finite_negatives():
+    """Finite logits down to -FLT_MAX strictly beat -inf within and across blocks."""
+    import math
+
+    from vllm.v1.worker.gpu.spec_decode.dspark.tree_builder import _topk_log_probs
+
+    flt_min = torch.finfo(torch.float32).min
+    # 1. Single-block [-inf, -FLT_MAX] and [-3.4e38, -3.4e38].
+    x = torch.tensor(
+        [[float("-inf"), flt_min], [-3.4e38, -3.4e38]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    lp, idx = _topk_log_probs(x, k=1)
+    assert idx[:, 0].tolist() == [1, 0]
+    assert lp[0, 0].item() == pytest.approx(0.0, abs=1e-6)
+    assert lp[1, 0].item() == pytest.approx(-math.log(2.0), abs=1e-5)
+
+    # 2. Cross-block: 4096 entries of -inf followed by -FLT_MAX at index 4096.
+    x_cross = torch.full((1, 4097), float("-inf"), dtype=torch.float32, device="cuda")
+    x_cross[0, 4096] = flt_min
+    lp_c, idx_c = _topk_log_probs(x_cross, k=1)
+    assert idx_c[0, 0].item() == 4096
+    assert lp_c[0, 0].item() == pytest.approx(0.0, abs=1e-6)
+
+    # 3. Fused BF16 base + bias summing below -3.4e38.
+    bf16_min = torch.finfo(torch.bfloat16).min
+    base = torch.tensor([[bf16_min, bf16_min]], dtype=torch.bfloat16, device="cuda")
+    bias = torch.tensor(
+        [[[-14.0 * (2.0**116), -13.0 * (2.0**116)]]],
+        dtype=torch.bfloat16,
+        device="cuda",
+    )
+    lp_b, idx_b = _topk_log_probs(bias, k=1, base_step=base)
+    assert idx_b[0, 0, 0].item() == 1
+    assert lp_b[0, 0, 0].item() == pytest.approx(0.0, abs=1e-6)
 
 
 @requires_cuda
@@ -1578,9 +2014,7 @@ def test_validate_tree_target_attention_layers_requires_explicit_backend_opt_in(
     impl.num_kv_heads = 2
     impl.head_size = 128
 
-    vllm_cfg = SimpleNamespace(
-        model_config=SimpleNamespace(is_mm_prefix_lm=False, rswa_window=None)
-    )
+    vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(is_mm_prefix_lm=False))
 
     def _run_with(backend_cls):
         layer = SimpleNamespace(
@@ -1849,3 +2283,324 @@ def test_warmup_kernels_runs_mixed_prefill_tree_decode_step(monkeypatch):
     assert len(mixed.scheduled_cached_reqs.req_ids) == 1
     cached_id = mixed.scheduled_cached_reqs.req_ids[0]
     assert len(mixed.scheduled_spec_decode_tokens[cached_id]) == 3
+
+
+def test_dspark_hash_factors_unchanged_without_tree_and_class_defaults():
+    """Non-tree DSpark hash_factors must match upstream (enable_av, draft_tp),
+    and DSparkSpeculator.__new__ must expose safe None class defaults."""
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    cfg_linear = DSparkSpeculatorConfig(
+        SimpleNamespace(
+            enable_adaptive_verification=True,
+            draft_tensor_parallel_size=4,
+            dspark_tree_num_drafts=None,
+            dspark_tree_beam_widths=None,
+        )
+    )
+    assert cfg_linear.hash_factors() == [True, 4]
+
+    cfg_tree = DSparkSpeculatorConfig(
+        SimpleNamespace(
+            enable_adaptive_verification=False,
+            draft_tensor_parallel_size=1,
+            dspark_tree_num_drafts=15,
+            dspark_tree_beam_widths=[5, 4, 3],
+        )
+    )
+    assert cfg_tree.hash_factors() == [False, 1, 15, [5, 4, 3]]
+
+    bare = DSparkSpeculator.__new__(DSparkSpeculator)
+    assert bare.tree_spec_config is None
+    assert bare.tree_parents_out is None
+
+
+def test_flash_attention_backend_explicit_tree_opt_in_and_fail_closed(monkeypatch):
+    """FlashAttentionBackend opts in via cls.__dict__, subclasses do not inherit,
+    and FlashAttentionImpl.validate_spec_tree_verify fails closed on bypass/FP8."""
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionBackend,
+        FlashAttentionImpl,
+    )
+    from vllm.v1.attention.backends.flash_attn_diffkv import (
+        FlashAttentionDiffKVBackend,
+    )
+
+    assert "supports_spec_tree_verify" in FlashAttentionBackend.__dict__
+    assert FlashAttentionBackend.supports_spec_tree_verify is True
+    assert "supports_spec_tree_verify" not in FlashAttentionDiffKVBackend.__dict__
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    impl = FlashAttentionImpl.__new__(FlashAttentionImpl)
+    impl.num_heads = 32
+    impl.num_kv_heads = 8
+    impl.head_size = 128
+    impl.attn_type = AttentionType.DECODER
+    impl.kv_cache_dtype = "auto"
+    impl.kv_sharing_target_layer_name = None
+    impl.sinks = None
+    impl.alibi_slopes = None
+    impl.dcp_world_size = 1
+
+    layer = torch.nn.Module()
+    layer.kv_sharing_target_layer_name = None
+    layer.use_mm_prefix = False
+    layer.kv_cache_update_bypass = False
+    impl.validate_spec_tree_verify(layer, torch.bfloat16)
+
+    layer.kv_cache_update_bypass = True
+    with pytest.raises(ValueError, match="kv_cache_update_bypass"):
+        impl.validate_spec_tree_verify(layer, torch.bfloat16)
+
+    layer.kv_cache_update_bypass = False
+    impl.kv_cache_dtype = "fp8"
+    with pytest.raises(ValueError, match="quantized"):
+        impl.validate_spec_tree_verify(layer, torch.bfloat16)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_flash_attention_impl_hybrid_tree_forward_and_commit_parity():
+    """FlashAttentionImpl dispatches tree-verify steps to Dual-Plane Triton on
+    its native [num_blocks, num_kv_heads, block_size, 2*head_size] KV cache
+    and commits only the winning path without polluting rejected siblings."""
+    from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionImpl,
+        FlashAttentionMetadata,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(17)
+    num_blocks, block_size = 6, 16
+    num_heads, num_kv_heads, head_size = 8, 2, 64
+    prefix_len, qlen = 15, 5
+    scale = head_size**-0.5
+
+    kv_cache = torch.randn(
+        (num_blocks, num_kv_heads, block_size, 2 * head_size),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    kv_cache_orig = kv_cache.clone()
+    q = torch.randn((qlen, num_heads, head_size), dtype=torch.bfloat16, device=device)
+    k = torch.randn(
+        (qlen, num_kv_heads, head_size), dtype=torch.bfloat16, device=device
+    )
+    v = torch.randn(
+        (qlen, num_kv_heads, head_size), dtype=torch.bfloat16, device=device
+    )
+    block_table = torch.tensor([[2, 5, 0, 0]], dtype=torch.int32, device=device)
+    qsl = torch.tensor([0, qlen], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([prefix_len + qlen], dtype=torch.int32, device=device)
+    slot_mapping = torch.full((qlen,), -1, dtype=torch.int64, device=device)
+    ancestor_masks = torch.tensor(
+        [[0b00001, 0b00011, 0b00101, 0b01101, 0b10011]],
+        dtype=torch.int64,
+        device=device,
+    )
+
+    impl = FlashAttentionImpl.__new__(FlashAttentionImpl)
+    impl.num_heads = num_heads
+    impl.num_kv_heads = num_kv_heads
+    impl.head_size = head_size
+    impl.scale = scale
+    impl.logits_soft_cap = 0
+    impl.sliding_window = (-1, -1)
+    impl.attn_type = AttentionType.DECODER
+    impl.kv_cache_dtype = "auto"
+    impl.kv_sharing_target_layer_name = None
+    impl.sinks = None
+    impl.alibi_slopes = None
+    impl.dcp_world_size = 1
+    impl.vllm_flash_attn_version = 3
+    impl.allocate_tree_scratch(qlen, torch.bfloat16, device)
+
+    meta = FlashAttentionMetadata(
+        num_actual_tokens=qlen,
+        max_query_len=qlen,
+        query_start_loc=qsl,
+        max_seq_len=prefix_len + qlen,
+        seq_lens=seq_lens,
+        block_table=block_table,
+        slot_mapping=slot_mapping,
+        causal=True,
+        spec_tree_ancestor_masks=ancestor_masks,
+    )
+    out_fa_hybrid = torch.empty_like(q)
+    impl.forward(
+        layer=torch.nn.Module(),
+        query=q,
+        key=k,
+        value=v,
+        kv_cache=kv_cache,
+        attn_metadata=meta,
+        output=out_fa_hybrid,
+    )
+    assert torch.equal(kv_cache, kv_cache_orig)
+
+    # Compare bit-exact against direct Dual-Plane Triton call on the same view.
+    k_view, v_view = kv_cache.transpose(1, 2).split(head_size, dim=-1)
+    out_ref = torch.empty_like(q)
+    triton_dual_plane_tree_attention(
+        q=q,
+        k_tree=k,
+        v_tree=v,
+        key_cache=k_view,
+        value_cache=v_view,
+        out=out_ref,
+        block_table=block_table,
+        query_start_loc=qsl,
+        seq_lens=seq_lens,
+        ancestor_masks=ancestor_masks,
+        max_query_len=qlen,
+        softmax_scale=scale,
+    )
+    assert torch.equal(out_fa_hybrid, out_ref)
+
+    # Deferred path-only commit crosses page boundary 15 -> 16 cleanly.
+    accepted_path = torch.tensor([[0, 2, 3, 0, 0]], dtype=torch.int32, device=device)
+    accepted_path_len = torch.tensor([3], dtype=torch.int32, device=device)
+    impl.commit_accepted_tree_kv(
+        block_table=block_table,
+        query_start_loc=qsl,
+        seq_lens=seq_lens,
+        accepted_path=accepted_path,
+        accepted_path_len=accepted_path_len,
+    )
+    k_after, v_after = kv_cache.transpose(1, 2).split(head_size, dim=-1)
+    for blk, off, src in ((2, 15, 0), (5, 0, 2), (5, 1, 3)):
+        assert torch.equal(k_after[blk, off], k[src])
+        assert torch.equal(v_after[blk, off], v[src])
+
+
+def test_flash_attention_builder_tree_verify_first_does_not_poison_aot_swa(
+    monkeypatch,
+):
+    """A tree-verify build() with aot_schedule=False must not lock
+    aot_sliding_window=(-1, -1) before the first real AOT build() resolves SWA."""
+    from vllm.v1.attention.backends import flash_attn as fa_mod
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
+
+    builder = FlashAttentionMetadataBuilder.__new__(FlashAttentionMetadataBuilder)
+    builder.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=128),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        cache_config=SimpleNamespace(block_size=16, cache_dtype="auto"),
+    )
+    builder.model_config = builder.vllm_config.model_config
+    builder.cache_config = SimpleNamespace(cache_dtype="auto")
+    builder.use_doc_segments = False
+    builder.aot_schedule = True
+    builder.aot_sliding_window = None
+    builder.use_full_cuda_graph = False
+    builder.max_cudagraph_size = None
+    builder.max_num_splits = 0
+    builder.num_heads_q = 8
+    builder.num_heads_kv = 2
+    builder.headdim = 64
+    builder.kv_cache_dtype = torch.bfloat16
+    builder.block_size = 16
+    builder.dcp_world_size = 1
+    builder.mm_prefix_query_ranges_np = None
+    builder.rswa_window = None
+    builder._tree_softmax_segm_output = None
+    builder._tree_softmax_segm_max = None
+    builder._tree_softmax_segm_expsum = None
+
+    swa_calls: list[int] = []
+    monkeypatch.setattr(
+        fa_mod,
+        "_get_sliding_window_configs",
+        lambda _cfg: swa_calls.append(1) or {(4096, 0)},
+    )
+    monkeypatch.setattr(
+        fa_mod,
+        "get_scheduler_metadata",
+        lambda **_kw: torch.zeros(1, dtype=torch.int32),
+    )
+
+    def _common(with_tree: bool):
+        return SimpleNamespace(
+            num_reqs=1,
+            num_actual_tokens=4,
+            max_query_len=4,
+            max_seq_len=16,
+            query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+            query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+            seq_lens=torch.tensor([16], dtype=torch.int32),
+            _seq_lens_cpu=torch.tensor([16], dtype=torch.int32),
+            _num_computed_tokens_cpu=torch.tensor([12], dtype=torch.int32),
+            block_table_tensor=torch.zeros((1, 4), dtype=torch.int32),
+            slot_mapping=torch.zeros(4, dtype=torch.int64),
+            causal=True,
+            spec_tree_ancestor_masks=(
+                torch.ones((1, 4), dtype=torch.int64) if with_tree else None
+            ),
+            mm_req_doc_ranges=None,
+            rswa_prefix_lens=None,
+            encoder_seq_lens=None,
+            encoder_seq_lens_cpu=None,
+            dcp_local_seq_lens=None,
+        )
+
+    # First build() is a tree-verify step -> aot_sliding_window stays None.
+    meta_tree = builder.build(0, _common(with_tree=True))
+    assert meta_tree.spec_tree_ancestor_masks is not None
+    assert builder.aot_sliding_window is None
+    assert swa_calls == []
+
+    # Next non-tree build() resolves SWA config cleanly.
+    meta_normal = builder.build(0, _common(with_tree=False))
+    assert meta_normal.spec_tree_ancestor_masks is None
+    assert builder.aot_sliding_window == (4096, 0)
+    assert swa_calls == [1]
+
+
+def test_dspark_resolve_num_spec_tokens_preserves_inkling2_and_speculators():
+    """Inkling2 dspark_block_size=7 (already block_size-1) must stay 7 while
+    speculators fill-in block_size=7 with sample_from_anchor=False yields 6."""
+    from vllm.models.inkling2.configs import Inkling2DSparkConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    inkling_cfg = Inkling2DSparkConfig(block_size=8)
+    spec_inkling = SimpleNamespace(
+        dspark_tree_num_drafts=None,
+        num_speculative_tokens=None,
+        draft_model_config=SimpleNamespace(hf_config=inkling_cfg),
+    )
+    DSparkSpeculatorConfig.resolve_num_speculative_tokens(spec_inkling)
+    assert spec_inkling.num_speculative_tokens == 7
+
+    # Explicit num_speculative_tokens=7 also preserved.
+    spec_inkling_exp = SimpleNamespace(
+        dspark_tree_num_drafts=None,
+        num_speculative_tokens=7,
+        draft_model_config=SimpleNamespace(hf_config=inkling_cfg),
+    )
+    DSparkSpeculatorConfig.resolve_num_speculative_tokens(spec_inkling_exp)
+    assert spec_inkling_exp.num_speculative_tokens == 7
+
+    # Speculators fill-in format: block_size=7, sample_from_anchor=False -> K=6.
+    fillin_cfg = SimpleNamespace(block_size=7, sample_from_anchor=False)
+    spec_fillin = SimpleNamespace(
+        dspark_tree_num_drafts=None,
+        num_speculative_tokens=None,
+        draft_model_config=SimpleNamespace(hf_config=fillin_cfg),
+    )
+    DSparkSpeculatorConfig.resolve_num_speculative_tokens(spec_fillin)
+    assert spec_fillin.num_speculative_tokens == 6
+
+    # Standard anchor-first DSpark: block_size=7, sample_from_anchor=True -> K=7.
+    std_cfg = SimpleNamespace(block_size=7, sample_from_anchor=True)
+    spec_std = SimpleNamespace(
+        dspark_tree_num_drafts=None,
+        num_speculative_tokens=None,
+        draft_model_config=SimpleNamespace(hf_config=std_cfg),
+    )
+    DSparkSpeculatorConfig.resolve_num_speculative_tokens(spec_std)
+    assert spec_std.num_speculative_tokens == 7
