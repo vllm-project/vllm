@@ -122,7 +122,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     MambaAttentionBackendEnum,
 )
-from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -3313,9 +3313,9 @@ def test_scheduler_reports_allocation_failure(request_runner):
     runner.run(decoded_tokens=[EOS_TOKEN_ID])
 
     reduced = _reduce_kv_connector_stats(runner)
-    # One attempt, while the request runs. The finished request's declined
-    # offer is a deferral: its drain is offered again on later steps.
-    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+    # One attempt while the request runs, and one for its drain, abandoned
+    # with no pending work.
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
 
 
 def _consume_at_most(capacities: Iterable[int]):
@@ -3534,6 +3534,8 @@ def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+    _as_mock(scheduler.manager.on_step_end).side_effect = None
+    _as_mock(scheduler.manager.on_step_end).return_value = StepResult(pending=True)
 
     def step(index: int, finished: set[str] | None = None):
         output = SchedulerOutput.make_empty()
@@ -3863,6 +3865,57 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
 
         assert stored(request) == [True, True, True, False]
         assert stored(other) == [False]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
+    """A drain that the request's own chunks leave no room for is abandoned
+    once no work is pending, so the request's invalidation applies."""
+    config = create_vllm_config(
+        block_size=4,
+        max_num_batched_tokens=32,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 3 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+        },
+    )
+    config.scheduler_config.async_scheduling = async_scheduling
+    scheduler = create_scheduler(config, num_blocks=16)
+    try:
+        connector = scheduler.connector
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        request = create_request(
+            request_id=1, num_tokens=16, block_size=4, max_tokens=1
+        )
+        action = KvHintAction("a", "cpu.invalidate", "1.0", {"scope": "request"})
+        request.kv_hints = KvHintsEnvelope("0.1", "m", [action])
+        scheduler.add_request(request)
+
+        for _ in range(2):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            scheduler.update_from_output(
+                output,
+                create_model_runner_output(
+                    [request] if output.num_scheduled_tokens else [],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(meta.store_jobs, 1)
+                    ),
+                ),
+            )
+
+        assert request.is_finished()
+        ctx = ReqContext(req_id="lookup")
+        assert all(
+            manager.lookup(make_offload_key(h, 0), ctx) is LookupResult.MISS
+            for h in request.block_hashes
+        )
     finally:
         scheduler.shutdown()
 
@@ -6787,11 +6840,13 @@ def test_async_load_fences_block_writes(
     )
     load_destinations = set(load.dst_spec.block_ids.tolist())
     reserved_blocks = set(reserved_group_blocks) - load_destinations - {0}
-    overlapping_stores = {
-        store_id
-        for store_id, sources in sources_by_job.items()
-        if sources & reserved_blocks
-    }
+
+    def stores_overwritten_by(blocks: set[int]) -> set[int]:
+        return {
+            store_id for store_id, sources in sources_by_job.items() if sources & blocks
+        }
+
+    overlapping_stores = stores_overwritten_by(reserved_blocks)
     assert overlapping_stores
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
@@ -6800,7 +6855,10 @@ def test_async_load_fences_block_writes(
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        consumer_blocks = scheduler.kv_cache_manager.get_block_ids(consumer.request_id)
+        assert metadata.jobs_to_flush == stores_overwritten_by(
+            set().union(*consumer_blocks)
+        )
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
@@ -6834,7 +6892,9 @@ def test_async_load_fences_block_writes(
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
     assert metadata.jobs_to_flush == (
-        set() if store_finishes_during_load else overlapping_stores
+        set()
+        if store_finishes_during_load
+        else stores_overwritten_by(set().union(*new_req.block_ids))
     )
 
 
@@ -9098,7 +9158,7 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (1, 0)),
-        expected_flushed=((1, 0),),
+        expected_flushed=((0, 0), (1, 0)),
     )
 
     # Verify fence is empty after full lifecycle (cleanup happened).
