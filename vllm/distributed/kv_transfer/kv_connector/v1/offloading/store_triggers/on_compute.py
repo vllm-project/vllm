@@ -145,17 +145,15 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             # covers a sibling connector (e.g. the decode side of PD) loading
             # the prefix into the GPU cache instead of this connector. A local
             # GPU prefix hit alone leaves the lookup at 0 and stores as before.
-            offload_hit_tokens = req_status.num_offload_hit_tokens
             if (
                 req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and offload_hit_tokens > 0
+                and req_status.num_offload_hit_tokens > 0
             ):
-                num_cached_tokens = (
-                    req_status.num_locally_computed_tokens + offload_hit_tokens
-                )
+                # The hit boundary in chunks for this admission, as recorded by
+                # update_num_hit_chunks().
                 next_idxs = [
-                    num_cached_tokens // group_config.tokens_per_chunk
-                    for group_config in self._config.kv_group_configs
+                    group_state.num_hit_chunks
+                    for group_state in req_status.group_states
                 ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
