@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Regressions for Beam normalization and activation rounding."""
 
+import os
+
 import pytest
 import torch
 
@@ -716,3 +718,85 @@ def test_packed_attention_projection(rows, qkv_rows, gate_rows):
     ):
         expected = (x.double() @ weight.double().T).to(x.dtype)
         torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+
+
+def _qk_norm_rope_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+requires_qk_norm_rope_device = pytest.mark.skipif(
+    not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1",
+    reason="CUDA required (or set TRITON_INTERPRET=1 for the CPU interpreter)",
+)
+
+
+@pytest.mark.parametrize("neox", [True, False])
+@requires_qk_norm_rope_device
+@torch.inference_mode()
+def test_qk_norm_rope_clamps_out_of_range_positions(neox):
+    """RoPE rows stay inside cos_sin_cache when a position is out of range."""
+    from vllm.models.beam import beam_qk_norm_rope
+
+    device = _qk_norm_rope_device()
+    head_dim, rotary_dim, rows = 8, 8, 4
+    torch.manual_seed(42)
+    q = torch.randn(4, head_dim, device=device, dtype=torch.float32)
+    k = torch.randn(4, head_dim, device=device, dtype=torch.float32)
+    weight = torch.randn(head_dim, device=device, dtype=torch.float32)
+    half = rotary_dim // 2
+    sentinel = torch.full((1, half), 0.75, device=device)
+    sentinel_row = torch.cat((sentinel.cos(), sentinel.sin()), dim=-1)
+    angle = torch.linspace(0.1, 0.7, rows * half, device=device).reshape(rows, half)
+    cache_rows = torch.cat((angle.cos(), angle.sin()), dim=-1)
+    storage = torch.cat((sentinel_row, cache_rows, sentinel_row), dim=0)
+    cache = storage[1 : 1 + rows]
+    positions = torch.tensor([-1, 0, rows - 1, rows], device=device)
+    args = (q, k, weight, weight, 1e-6)
+    actual = beam_qk_norm_rope(*args, positions, cache, head_dim, rotary_dim, neox)
+    clamped = beam_qk_norm_rope(
+        *args, positions.clamp(0, rows - 1), cache, head_dim, rotary_dim, neox
+    )
+    for value, reference in zip(actual, clamped):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("slot", [8, 9])
+@requires_qk_norm_rope_device
+@torch.inference_mode()
+def test_qk_norm_rope_skips_out_of_range_kv_slots(slot):
+    """A slot mapping past the cache capacity must not write past the cache."""
+    from vllm.models.beam import beam_qk_norm_rope
+
+    device = _qk_norm_rope_device()
+    head_dim, rotary_dim, rows = 8, 8, 2
+    pages, block_size, kv_heads = 2, 4, 1
+    torch.manual_seed(42)
+    q = torch.randn(rows, kv_heads * head_dim, device=device, dtype=torch.bfloat16)
+    k = torch.randn(rows, kv_heads * head_dim, device=device, dtype=torch.bfloat16)
+    v = torch.randn(rows, kv_heads * head_dim, device=device, dtype=torch.bfloat16)
+    weight = torch.randn(head_dim, device=device, dtype=torch.bfloat16)
+    angle = torch.randn(rows, rotary_dim // 2, device=device)
+    cache = torch.cat((angle.cos(), angle.sin()), dim=-1)
+    positions = torch.arange(rows, device=device)
+    storage = torch.zeros(
+        (pages + 1, kv_heads, block_size, 2 * head_dim),
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    kv_cache = storage[:pages]
+    valid_slot = 3
+    slot_mapping = torch.tensor([slot, valid_slot], device=device, dtype=torch.int64)
+    args = (q, k, weight, weight, 1e-6, positions, cache, head_dim, rotary_dim, True)
+    actual_q, actual_k = beam_qk_norm_rope(
+        *args, value=v, kv_cache=kv_cache, slot_mapping=slot_mapping
+    )
+    expected_q, expected_k = beam_qk_norm_rope(*args)
+    for value, reference in zip((actual_q, actual_k), (expected_q, expected_k)):
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+    page, offset = valid_slot // block_size, valid_slot % block_size
+    expected_cache = torch.zeros_like(storage)
+    expected_cache[page, :, offset, :head_dim] = expected_k[1].reshape(
+        kv_heads, head_dim
+    )
+    expected_cache[page, :, offset, head_dim:] = v[1].reshape(kv_heads, head_dim)
+    torch.testing.assert_close(storage, expected_cache, rtol=0, atol=0)

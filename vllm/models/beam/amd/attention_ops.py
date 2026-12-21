@@ -71,7 +71,8 @@ def beam_output_gate(
 
 
 @triton.jit(
-    do_not_specialize=["M", "NUM_SLOTS"], do_not_specialize_on_alignment=["POS"]
+    do_not_specialize=["M", "NUM_SLOTS", "CACHE_ROWS", "KV_SLOTS"],
+    do_not_specialize_on_alignment=["POS"],
 )
 def _qk_norm_rope_kernel(
     Q,
@@ -87,6 +88,8 @@ def _qk_norm_rope_kernel(
     KV_CACHE,
     SLOTS,
     NUM_SLOTS,
+    CACHE_ROWS,
+    KV_SLOTS,
     WRITE_CACHE: tl.constexpr,
     V_STRIDE: tl.constexpr,
     CACHE_BLOCK_STRIDE: tl.constexpr,
@@ -148,6 +151,7 @@ def _qk_norm_rope_kernel(
         partner = tl.minimum(tl.maximum(partner, 0), BLOCK - 1)
         other = tl.gather(y, tl.broadcast_to(partner[None, :], (TOKENS, BLOCK)), axis=1)
         pos = tl.load(POS + token, token < M, 0).to(tl.int64)
+        pos = tl.minimum(tl.maximum(pos, 0), CACHE_ROWS - 1)
         rope_mask = (token[:, None] < M) & (c[None, :] < ROTARY)
         cos = tl.load(CACHE + pos[:, None] * ROTARY + offset[None, :], rope_mask, 0)
         sin = tl.load(
@@ -168,7 +172,12 @@ def _qk_norm_rope_kernel(
     tl.store(out + c[None, :], y, mask)
     if WRITE_CACHE and head >= Q_HEADS:
         slot = tl.load(SLOTS + token, token < NUM_SLOTS, -1).to(tl.int64)
-        cache_mask = mask & (token[:, None] < NUM_SLOTS) & (slot[:, None] >= 0)
+        cache_mask = (
+            mask
+            & (token[:, None] < NUM_SLOTS)
+            & (slot[:, None] >= 0)
+            & (slot[:, None] < KV_SLOTS)
+        )
         address = (
             slot[:, None] // PAGE_SIZE * CACHE_BLOCK_STRIDE
             + slot[:, None] % PAGE_SIZE * CACHE_TOKEN_STRIDE
@@ -208,6 +217,8 @@ def beam_qk_norm_rope(
         assert kv_cache.ndim == 4 and kv_cache.stride(-1) == 1
     q_out, k_out = torch.empty_like(q), torch.empty_like(k)
     q_heads, k_heads = q.shape[-1] // head_dim, k.shape[-1] // head_dim
+    cache_rows = cos_sin_cache.shape[0] if cos_sin_cache is not None else 0
+    kv_slots = kv_cache.shape[0] * kv_cache.shape[2] if kv_cache is not None else 0
     if q.shape[0]:
         if rotary_dim or envs.VLLM_BATCH_INVARIANT or q.shape[0] < 512:
             tile, warps = 4, 4
@@ -229,6 +240,8 @@ def beam_qk_norm_rope(
             kv_cache,
             slot_mapping,
             slot_mapping.numel() if slot_mapping is not None else 0,
+            cache_rows,
+            kv_slots,
             kv_cache is not None,
             value.stride(0) if value is not None else 0,
             kv_cache.stride(0) if kv_cache is not None else 0,
