@@ -145,7 +145,11 @@ fn factory_distinguishes_glm_reasoning_framing() {
     for model in ["zai-org/GLM-4.5", "zai-org/GLM-4.6"] {
         assert_eq!(factory.resolve_auto(None, model), Some(names::GLM45));
     }
-    for model in ["zai-org/GLM-4.7-Flash", "zai-org/GLM-5.2-FP8"] {
+    for model in [
+        "zai-org/GLM-4.7-Flash",
+        "zai-org/GLM-5.2-FP8",
+        "perplexity-ai/hydra-1-flash",
+    ] {
         assert_eq!(factory.resolve_auto(None, model), Some(names::GLM47));
     }
 }

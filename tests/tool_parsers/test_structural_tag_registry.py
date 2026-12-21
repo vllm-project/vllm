@@ -2032,6 +2032,244 @@ def test_glm47_get_structural_tag_disabled_when_flag_off(
     assert parser.get_structural_tag(request) is None
 
 
+@pytest.fixture(scope="module")
+def hydra_tokenizer():
+    import xgrammar as xgr
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("perplexity-ai/hydra-1-flash")
+    info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+    compiler = xgr.GrammarCompiler(info, max_threads=2)
+    return tokenizer, compiler, info.vocab_size
+
+
+@pytest.mark.parametrize("handled", [False, True])
+@pytest.mark.parametrize(
+    "choice,count,content,reasoning,effort,strict",
+    [
+        ("auto", 0, "Sunny", "", "low", True),
+        ("auto", 1, "Checking", "Plan", "high", False),
+        ("auto", 2, "Checking", "Plan", "high", True),
+        ("required", 2, "Checking", "Plan", "max", True),
+        ("required", 1, "", "", "high", False),
+        ("named", 1, "Checking", "Plan", "low", False),
+        ("named", 1, "", "", "max", True),
+    ],
+)
+def test_hydra_round_trip(
+    monkeypatch,
+    hydra_tokenizer,
+    handled,
+    choice,
+    count,
+    content,
+    reasoning,
+    effort,
+    strict,
+):
+    import xgrammar as xgr
+
+    monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", True)
+    tokenizer, compiler, vocab_size = hydra_tokenizer
+    messages = [{"role": "user", "content": "Weather?"}]
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "weather",
+                "strict": strict,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+    ]
+    tools.append(
+        {"type": "function", "function": {**tools[0]["function"], "name": "forecast"}}
+    )
+    args = {"city": "北京"}
+    call = {"type": "function", "function": {"name": "weather", "arguments": args}}
+    reply = {
+        "role": "assistant",
+        "reasoning_content": reasoning,
+        "content": content,
+        "tool_calls": [call] * count,
+    }
+
+    def render(history, generate):
+        return tokenizer.apply_chat_template(
+            history,
+            tools=tools,
+            tokenize=False,
+            add_generation_prompt=generate,
+            reasoning_effort=effort,
+            enable_thinking=False,
+        )
+
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    prompt = render(messages, True)
+    full = render(messages + [reply], False)
+    assert prompt.endswith("<think>") and full.startswith(prompt)
+    output = full[len(prompt) :]
+    assert encode(full) == encode(prompt) + encode(output)
+    assert tokenizer.decode(encode(output)) == output
+    suffix = output.split("</think>", 1)[1] if handled else output
+    named = {"type": "function", "function": {"name": "weather"}}
+    request = ChatCompletionRequest(
+        messages=messages,
+        tools=tools,
+        tool_choice=named if choice == "named" else choice,
+        parallel_tool_calls=count != 1,
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="hydra",
+        reasoning_parser_name="glm47" if handled else None,
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    parser = parser_cls(
+        tokenizer, tools=request.tools, chat_template_kwargs={"enable_thinking": False}
+    )
+    request = parser.adjust_request(request)
+    tag = StructuralTag.model_validate_json(request.structured_outputs.structural_tag)
+    thought, text, calls = parser.parse(
+        output, request, enable_auto_tools=True, model_output_token_ids=encode(output)
+    )
+    assert (thought or "") == (reasoning if handled else "")
+    assert [(c.name, json.loads(c.arguments)) for c in calls or []] == [
+        ("weather", args)
+    ] * count
+    assert (text or "") == ("" if handled else reasoning + "</think>") + content
+    matcher = xgr.GrammarMatcher(compiler.compile_structural_tag(tag))
+    bits = xgr.allocate_token_bitmask(1, vocab_size)
+    for token in encode(suffix) + [tokenizer.eos_token_id]:
+        matcher.fill_next_token_bitmask(bits)
+        assert (int(bits[0, token // 32]) >> (token % 32)) & 1
+        assert matcher.accept_token(token)
+    assert matcher.is_terminated()
+
+    grammar = xgr.Grammar.from_structural_tag(tag)
+    assert not _is_grammar_accept_string(grammar, "</think>" + suffix)
+    if not handled:
+        assert not _is_grammar_accept_string(grammar, suffix.split("</think>", 1)[1])
+    if count:
+        assert not _is_grammar_accept_string(
+            grammar, suffix.replace(">weather<", ">wrong<")
+        )
+        assert _is_grammar_accept_string(
+            grammar, suffix.replace(">weather<", ">forecast<")
+        ) == (choice != "named")
+        if strict:
+            assert not _is_grammar_accept_string(
+                grammar, suffix.replace(">city<", ">wrong<")
+            )
+        if choice == "auto":
+            assert not _is_grammar_accept_string(grammar, suffix + "after")
+            if count > 1:
+                between = suffix.replace("</tool_call>", "</tool_call>between", 1)
+                assert not _is_grammar_accept_string(grammar, between)
+        if count == 1:
+            assert not _is_grammar_accept_string(
+                grammar, suffix + suffix[suffix.index("<tool_call>") :]
+            )
+        if choice != "auto":
+            assert not _is_grammar_accept_string(
+                grammar, suffix.split("<tool_call>")[0]
+            )
+    if count == 1:
+        stream = parser_cls(
+            tokenizer,
+            tools=request.tools,
+            chat_template_kwargs={"enable_thinking": False},
+        )
+        ids = encode(output)
+        chunks = [
+            stream.parse_delta(
+                tokenizer.decode([token]),
+                [token],
+                request,
+                prompt_token_ids=encode(prompt),
+                finished=i == len(ids) - 1,
+            )
+            for i, token in enumerate(ids)
+        ]
+        assert "".join(chunk.content or "" for chunk in chunks if chunk) == (text or "")
+        items = [
+            item.function
+            for chunk in chunks
+            if chunk
+            for item in chunk.tool_calls or []
+            if item.function
+        ]
+        assert [item.name for item in items if item.name] == ["weather"]
+        assert json.loads("".join(item.arguments or "" for item in items)) == args
+
+
+@pytest.mark.parametrize(
+    "reasoner,enable_in_reasoning", [(None, False), ("glm47", False), ("glm47", True)]
+)
+def test_hydra_json_or_tool(
+    monkeypatch, hydra_tokenizer, sample_tools_strict, reasoner, enable_in_reasoning
+):
+    monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", True)
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="hydra",
+        reasoning_parser_name=reasoner,
+        enable_auto_tools=True,
+        enable_in_reasoning=enable_in_reasoning,
+    )
+    assert parser_cls is not None
+    parser = parser_cls(hydra_tokenizer[0], tools=sample_tools_strict)
+    request = ChatCompletionRequest(
+        messages=[],
+        tools=sample_tools_strict,
+        tool_choice="auto",
+        response_format={"type": "json_object"},
+    )
+    out = parser.adjust_request(request)
+    grammar = Grammar.from_structural_tag(out.structured_outputs.structural_tag)
+    gated = reasoner and not enable_in_reasoning
+    for body in ("{}", _glm47_call("get_weather", _glm47_arg("city", "Paris"))):
+        assert _is_grammar_accept_string(grammar, body) == bool(gated)
+        assert _is_grammar_accept_string(grammar, "Plan</think>" + body) == (not gated)
+        assert not _is_grammar_accept_string(grammar, "</think></think>" + body)
+    assert not _is_grammar_accept_string(
+        grammar, ("" if gated else "</think>") + "plain"
+    )
+
+
+def test_hydra_responses(monkeypatch, hydra_tokenizer):
+    monkeypatch.setattr(envs, "VLLM_ENFORCE_STRICT_TOOL_CALLING", True)
+    request = ResponsesRequest.model_validate(
+        {
+            "input": "hi",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "search",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+            "tool_choice": "required",
+            "parallel_tool_calls": False,
+        }
+    )
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="hydra", enable_auto_tools=True
+    )
+    assert parser_cls is not None
+    out = parser_cls(hydra_tokenizer[0]).adjust_request(request)
+    grammar = Grammar.from_structural_tag(out.structured_outputs.structural_tag)
+    call = _glm47_call("search")
+    assert _is_grammar_accept_string(grammar, "Plan</think>Sure" + call)
+    assert not _is_grammar_accept_string(grammar, "</think>" + call + call)
+
+
 def test_glm47_default_strict_level_constrains_auto(
     monkeypatch: pytest.MonkeyPatch,
     sample_tools: list[ChatCompletionToolsParam],

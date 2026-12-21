@@ -28,6 +28,7 @@ pub mod names {
     pub const DEEPSEEK_V4: &str = "deepseek_v4";
     pub const DEEPSEEK_V41: &str = "deepseek_v41";
     pub const GLM45: &str = "glm45";
+    pub const HYDRA: &str = "hydra";
     pub const GLM47: &str = "glm47";
     pub const GRANITE4: &str = "granite4";
     pub const HERMES: &str = "hermes";
@@ -70,6 +71,7 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .register(names::DEEPSEEK_V4, DeepSeekV4ToolParser::create)
         .register(names::DEEPSEEK_V41, DeepSeekV41ToolParser::create)
         .register(names::GLM45, Glm45MoeToolParser::create)
+        .register(names::HYDRA, Glm47MoeToolParser::create)
         .register(names::GLM47, Glm47MoeToolParser::create)
         .register(names::GRANITE4, Granite4ToolParser::create)
         .register(names::HERMES, HermesToolParser::create)
@@ -116,6 +118,7 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .auto_by_model_id("deepseek-v3.2", names::DEEPSEEK_V32)
         .auto_by_model_id("deepseek-v3.1", names::DEEPSEEK_V31)
         .auto_by_model_id("deepseek-v3", names::DEEPSEEK_V3)
+        .auto_by_model_id("hydra-1-flash", names::HYDRA)
         .auto_by_model_id("glm-5", names::GLM47)
         .auto_by_model_id("glm-4.7", names::GLM47)
         .auto_by_model_id("glm-4.6", names::GLM45)

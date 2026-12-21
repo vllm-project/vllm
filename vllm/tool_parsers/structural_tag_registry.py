@@ -84,7 +84,16 @@ XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
     }
 )
 VLLM_BUILTIN_STRUCTURAL_TAG_MODELS = frozenset(
-    {"ergo", "glm_4_7", "hermes", "hy_v4", "kimi_k3", "longcat", "plamo3"}
+    {
+        "ergo",
+        "glm_4_7",
+        "hermes",
+        "hy_v4",
+        "hydra_1_flash",
+        "kimi_k3",
+        "longcat",
+        "plamo3",
+    }
 )
 SUPPORTED_STRUCTURAL_TAG_MODELS = (
     XGRAMMAR_BUILTIN_STRUCTURAL_TAG_MODELS | VLLM_BUILTIN_STRUCTURAL_TAG_MODELS
@@ -1201,6 +1210,35 @@ def _glm_4_7_strict_tool_tag(tool: FunctionToolParam) -> TagFormat:
             any_order=False,
         ),
         end="</tool_call>",
+    )
+
+
+@register_vllm_structural_tag("hydra_1_flash")
+def get_hydra_structural_tag(
+    function_tools: list[FunctionToolParam],
+    builtin_tools: list[BuiltinToolParam],
+    tool_choice: SimplifiedToolChoice,
+    reasoning: bool,
+    token_suffix: str = "",
+) -> StructuralTag:
+    from xgrammar import builtin_structural_tag
+
+    native = getattr(builtin_structural_tag, "get_hydra_1_flash_structural_tag", None)
+    if (
+        reasoning
+        and native is not None
+        and all(tool.function.strict for tool in function_tools)
+    ):
+        return native(
+            tools=function_tools,
+            tool_choice=tool_choice,
+            reasoning="enabled",
+        )
+
+    # Keep vLLM's shallow GLM grammar for non-strict tools and support
+    # XGrammar 0.2.9, which predates the Hydra builtin.
+    return get_glm_4_7_structural_tag(
+        function_tools, builtin_tools, tool_choice, reasoning, token_suffix
     )
 
 

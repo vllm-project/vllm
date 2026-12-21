@@ -89,6 +89,7 @@ pub(crate) fn register_builtin(registry: &mut ReasoningParserRegistry) {
         // Qwen4 MoE checkpoints are `Qwen4-*`; Qwen4Exp ones are `Qwen3.x-*`.
         .auto_by_model_id("qwen4", names::QWEN4)
         .auto_by_model_id("qwen3", names::QWEN3)
+        .auto_by_model_id("hydra-1-flash", names::GLM47)
         .auto_by_model_id("glm-5", names::GLM47)
         .auto_by_model_id("glm-4.7", names::GLM47)
         .auto_by_model_id("glm-4.6", names::GLM45)

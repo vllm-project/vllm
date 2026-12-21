@@ -190,6 +190,10 @@ fn factory_new_resolves_default_patterns() {
         factory.resolve_auto(None, "zai-org/GLM-5.1-32B-Instruct"),
         Some(names::GLM47)
     );
+    assert_eq!(
+        factory.resolve_auto(None, "perplexity-ai/hydra-1-flash"),
+        Some(names::HYDRA)
+    );
     assert_eq!(factory.resolve_auto(None, "glm-4.7"), Some(names::GLM47));
     assert_eq!(
         factory.resolve_auto(None, "ibm-granite/granite-4.0-h-tiny"),
