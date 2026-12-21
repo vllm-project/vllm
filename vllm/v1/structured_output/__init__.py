@@ -79,9 +79,8 @@ class StructuredOutputManager:
         self.fill_bitmask_parallel_threshold = 32
         self.fill_bitmask_parallel_batch_size = 16
         self.executor_for_fillmask: ThreadPoolExecutor | None = None
-        if (
-            self.fill_bitmask_parallel_threshold
-            < max_batch_size * (1 + max_num_spec_tokens)
+        if self.fill_bitmask_parallel_threshold < max_batch_size * (
+            1 + max_num_spec_tokens
         ):
             # Use:
             # - at least 1 CPU
@@ -426,6 +425,7 @@ class StructuredOutputManager:
             for promise in promises:
                 promise.result()
         else:
+
             def _fill_chunk(start: int, end: int) -> None:
                 for grammar_idx in range(start, end):
                     req_id = structured_output_request_ids[grammar_idx]

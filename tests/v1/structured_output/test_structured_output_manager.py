@@ -1068,7 +1068,10 @@ def test_parallel_spec_decode_bitmask_matches_serial(
     requests, req_ids, spec_tokens = {}, [], {}
     for idx in range(12):
         _, req = _build_harness(
-            tokenizer, backend, prefix='{"a"', reasoning_ended=True,
+            tokenizer,
+            backend,
+            prefix='{"a"',
+            reasoning_ended=True,
             num_spec_tokens=num_spec_tokens,
         )
         req.request_id = f"spec_par_{idx}"
