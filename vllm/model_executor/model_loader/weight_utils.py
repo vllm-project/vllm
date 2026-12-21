@@ -9,6 +9,7 @@ import glob
 import hashlib
 import inspect
 import json
+import ntpath
 import os
 import random
 import tempfile
@@ -803,6 +804,31 @@ def enable_tqdm(use_tqdm_on_load: bool):
     )
 
 
+def _resolve_np_cache_path(np_folder: str, name: str) -> str:
+    """Resolve a cached numpy weight path and ensure it stays inside np_folder."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..", "weight_names.json")
+        or os.path.isabs(name)
+        or ntpath.splitdrive(name)[0]
+        or os.path.basename(name) != name
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ValueError(f"Invalid weight name for npcache: {name!r}")
+    np_folder_real = os.path.realpath(np_folder)
+    param_path = os.path.join(np_folder_real, name)
+    if (
+        os.path.islink(param_path)
+        or os.path.commonpath([np_folder_real, os.path.realpath(param_path)])
+        != np_folder_real
+    ):
+        raise ValueError(f"Weight path escapes npcache directory: {name!r}")
+    return param_path
+
+
 def np_cache_weights_iterator(
     model_name_or_path: str,
     cache_dir: str | None,
@@ -816,9 +842,25 @@ def np_cache_weights_iterator(
     """
     # Convert the model weights from torch tensors to numpy arrays for
     # faster loading.
+    hf_folder_real = os.path.realpath(hf_folder)
     np_folder = os.path.join(hf_folder, "np")
+    if (
+        os.path.islink(np_folder)
+        or os.path.commonpath([hf_folder_real, os.path.realpath(np_folder)])
+        != hf_folder_real
+    ):
+        raise ValueError(f"npcache directory escapes checkpoint folder: {np_folder!r}")
     os.makedirs(np_folder, exist_ok=True)
-    weight_names_file = os.path.join(np_folder, "weight_names.json")
+    np_folder_real = os.path.realpath(np_folder)
+    weight_names_file = os.path.join(np_folder_real, "weight_names.json")
+    if (
+        os.path.islink(weight_names_file)
+        or os.path.commonpath([np_folder_real, os.path.realpath(weight_names_file)])
+        != np_folder_real
+    ):
+        raise ValueError(
+            f"npcache index file escapes cache directory: {weight_names_file!r}"
+        )
     # Use file lock to prevent multiple processes from
     # dumping the same model weights to numpy at the same time.
     with get_lock(model_name_or_path, cache_dir):
@@ -832,7 +874,7 @@ def np_cache_weights_iterator(
             ):
                 state = torch.load(bin_file, map_location="cpu", weights_only=True)
                 for name, param in state.items():
-                    param_path = os.path.join(np_folder, name)
+                    param_path = _resolve_np_cache_path(np_folder_real, name)
                     with open(param_path, "wb") as f:
                         np.save(f, param.cpu().detach().numpy())
                     weight_names.append(name)
@@ -841,9 +883,11 @@ def np_cache_weights_iterator(
 
     with open(weight_names_file) as f:
         weight_names = json.load(f)
+    if not isinstance(weight_names, list):
+        raise ValueError(f"Invalid npcache index file: {weight_names_file!r}")
 
     for name in weight_names:
-        param_path = os.path.join(np_folder, name)
+        param_path = _resolve_np_cache_path(np_folder_real, name)
         with open(param_path, "rb") as f:
             param = np.load(f)
         yield name, torch.from_numpy(param)
