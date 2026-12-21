@@ -29,6 +29,10 @@ _EOM = "<|eom|>"
 _EOT = "<|eot|>"
 _TRAILING_RECIPIENT_RE = re.compile(r"to=(?P<recipient>[^\s<]+)\s*$")
 _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
+_ANSWER_OPEN = "to=user<|message|>"
+_TOOL_OPENERS = (_FUNCTION_CALLS_OPEN, "<atem:invoke")
+_GRAMMAR_MARKERS = (_ANSWER_OPEN, *_TOOL_OPENERS)
+_MARKER_WINDOW = max(map(len, _GRAMMAR_MARKERS))
 _REASONING_OPEN = "to=self<|message|>"
 _ASSISTANT_TURN_OPEN = "<|start|>assistant"
 # A channel header: ``to=<recipient><|message|>`` where recipient is ``self``
@@ -41,7 +45,8 @@ _COLLAPSE_RE = re.compile(
 )
 _REASONING_RE = re.compile(r"to=self<\|message\|>(.*?)<\|eom\|>", re.DOTALL)
 _CONTENT_RE = re.compile(
-    r"to=user<\|message\|>(.*?)(?=<\|eot\|>|<\|eom\|>|$)", re.DOTALL
+    r"to=(?:user|commentary)<\|message\|>(.*?)(?=<\|eot\|>|<\|eom\|>|$)",
+    re.DOTALL,
 )
 # Strip a CLOSED reasoning span (header .. <|eom|>).
 _STRIP_REASONING_RE = re.compile(
@@ -195,37 +200,49 @@ class MuseReasoningParser(ReasoningParser):
         return self.is_reasoning_end(list(input_ids))
 
     def is_structured_output_start(self, input_ids: Sequence[int]) -> bool:
-        """Whether the grammar may constrain the token after `input_ids`.
-
-        `is_reasoning_end` stays tool-only because `DelegatingParser` reads it
-        as the hand-off to the tool parser. A `to=user` answer is where a
-        constrained response starts, so the structured-output gate asks this
-        instead and a plain answer turn still gets its grammar.
-        """
-        if self.is_reasoning_end(input_ids):
-            return True
+        """A prompt can end in an answer without handing off to a tool."""
         try:
             text = self.model_tokenizer.decode(input_ids)
         except Exception:
             return False
-        return self._answer_channel_open(text)
+        turn = _muse_current_turn(text)
+        remainder = self._tool_channel_remainder(turn)
+        if any(marker in remainder for marker in _TOOL_OPENERS):
+            return True
+        messages = list(_muse_messages(turn))
+        if not messages:
+            return False
+        recipient, _, closed, _ = messages[-1]
+        return recipient == "user" and not closed
 
     def is_structured_output_start_streaming(
         self, input_ids: Sequence[int], delta_ids: Iterable[int]
     ) -> bool:
-        return self.is_structured_output_start(list(input_ids))
-
-    @classmethod
-    def _answer_channel_open(cls, text: str) -> bool:
-        """True once the current turn has opened a `to=user` body that is still
-        open. A closed answer from an earlier turn (the prompt) must not start
-        the grammar, and neither must an answer that already ended.
-        """
-        scoped = _current_assistant_turn(text)
-        headers = list(_MUSE_HEADER_RE.finditer(scoped))
-        if not headers or headers[-1].group("recipient") != "user":
+        # Drafts are checked in reverse prefix order. Inspect only the delta
+        # and enough context to recognize a marker split across decode steps.
+        delta = list(delta_ids)
+        if not delta:
             return False
-        return _MUSE_BOUNDARY_RE.search(scoped, headers[-1].end()) is None
+        try:
+            text = self.model_tokenizer.decode(delta)
+            if not any(marker[-1] in text for marker in _GRAMMAR_MARKERS):
+                return False
+            tail = self.model_tokenizer.decode(
+                list(input_ids[-(_MARKER_WINDOW + len(delta)) :])
+            )
+        except Exception:
+            return False
+
+        def completed(marker: str) -> bool:
+            # At least one character of the marker must fall inside this delta.
+            return marker in tail[-(len(marker) + len(text) - 1) :]
+
+        if completed(_ANSWER_OPEN):
+            return True
+        # A literal ATEM example inside reasoning must not activate the grammar.
+        return any(map(completed, _TOOL_OPENERS)) and self.is_reasoning_end(
+            list(input_ids)
+        )
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         # Content-id slicing is unreliable for multi-token markers; the serving
@@ -234,8 +251,7 @@ class MuseReasoningParser(ReasoningParser):
 
     def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
         """Count reasoning-body tokens, excluding header and marker tokens."""
-        if self._glimmer_compat:
-            return super().count_reasoning_tokens(token_ids)
+        reasoning_recipients = ("self",) if self._glimmer_compat else (None, "self")
         if self._marker_ids is None:
             vocab = self.vocab
             boundaries = {vocab[m] for m in (_EOM, _EOT, "<|start|>") if m in vocab}
@@ -250,7 +266,7 @@ class MuseReasoningParser(ReasoningParser):
                 header = self.model_tokenizer.decode(list(token_ids[header_start:i]))
                 match = _TRAILING_RECIPIENT_RE.search(header)
                 recipient = match.group("recipient") if match else None
-                in_reasoning = recipient in (None, "self")
+                in_reasoning = recipient in reasoning_recipients
                 header_start = i + 1
             elif token_id in boundary_ids:
                 in_reasoning = False
@@ -287,7 +303,7 @@ class MuseReasoningParser(ReasoningParser):
             return ""
         scoped = cls._scoped_turn(text)
         for match in _CHANNEL_HEADER_RE.finditer(scoped):
-            if match.group("recipient") not in ("self", "user"):
+            if match.group("recipient") not in ("self", "user", "commentary"):
                 return scoped[match.start() :]
         return ""
 
@@ -331,7 +347,7 @@ class MuseReasoningParser(ReasoningParser):
                 reasoning_parts.append(body)
             elif (
                 # Never surface tool XML echoed into a user channel.
-                recipient == "user"
+                recipient in ("user", "commentary")
                 and _FUNCTION_CALLS_OPEN not in body
                 and "<atem:invoke" not in body
             ):
@@ -411,9 +427,9 @@ class MuseReasoningParser(ReasoningParser):
         remainder = _STRIP_OPEN_REASONING_RE.sub("", remainder)
         if "<atem:invoke" in remainder or _FUNCTION_CALLS_OPEN in remainder:
             return reasoning, (remainder or None)
-        content_match = _CONTENT_RE.search(model_output)
-        if content_match:
-            content = content_match.group(1) or None
+        content_bodies = _CONTENT_RE.findall(model_output)
+        if content_bodies:
+            content = "".join(content_bodies) or None
         elif _REASONING_OPEN in model_output:
             content = None
         else:
@@ -480,6 +496,9 @@ class MuseReasoningParser(ReasoningParser):
                 handoff = remainder
                 self._tool_handoff_done = True
         if handoff:
+            # Only the tool parser emits content once the handoff is returned.
+            if content_delta:
+                handoff = f"to=commentary<|message|>{content_delta}<|eom|>{handoff}"
             return DeltaMessage(reasoning=reasoning_delta or None, content=handoff)
         if reasoning_delta and content_delta:
             return DeltaMessage(reasoning=reasoning_delta, content=content_delta)

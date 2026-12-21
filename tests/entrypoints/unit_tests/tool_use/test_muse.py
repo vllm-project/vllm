@@ -35,6 +35,7 @@ import pytest
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.parser import ParserManager
 from vllm.reasoning.muse_glimmer_reasoning_parser import MuseGlimmerReasoningParser
 from vllm.reasoning.muse_reasoning_parser import MuseReasoningParser
 from vllm.tool_parsers import schema_types
@@ -491,6 +492,49 @@ def test_streaming_commentary_and_answer():
     assert tcs == []
 
 
+@pytest.mark.parametrize("chunk", [1, 7, 10_000])
+@pytest.mark.parametrize(
+    ("raw", "content", "calls"),
+    [
+        (RAW_COMMENTARY_TOOLCALL, "Checking the weather.", ["weather.get"]),
+        (RAW_COMMENTARY_ANSWER, "Working on it. Done.", []),
+    ],
+)
+def test_glimmer_commentary_is_content(raw, content, calls, chunk):
+    """Glimmer 1.5 writes user-visible notes to `commentary` beside tool calls."""
+    tok = _CharTokenizer()
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="muse_glimmer",
+        reasoning_parser_name="muse_glimmer",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[{"type": "function", "function": {"name": "weather.get"}}],
+    )
+    _, parsed, tool_calls = parser_cls(tok).parse(raw, request, True)
+    assert parsed == content
+    assert [c.name for c in tool_calls or []] == calls
+    parser = parser_cls(tok)
+    prompt = tok.encode("<|start|>user<|message|>hi<|eom|><|start|>assistant")
+    ids = tok.encode(raw)
+    streamed, names = "", []
+    for i in range(0, len(ids), chunk):
+        delta = parser.parse_delta(
+            tok.decode(ids[i : i + chunk]),
+            ids[i : i + chunk],
+            request,
+            prompt_token_ids=prompt if i == 0 else None,
+            finished=i + chunk >= len(ids),
+        )
+        if delta:
+            streamed += delta.content or ""
+            names += [_fn_of(tc)[0] for tc in delta.tool_calls]
+    assert streamed == content
+    assert names == calls
+
+
 def test_streaming_missing_eom_before_tool_header():
     reasoning, _, tcs = _stream(RAW_MISSING_EOM_TOOLCALL, 1)
     assert reasoning == "Need the time. ", repr(reasoning)
@@ -823,6 +867,14 @@ def test_count_reasoning_tokens(raw, expected):
     assert parser.count_reasoning_tokens(tok.encode(raw)) == expected
 
 
+def test_glimmer_counts_only_self_reasoning():
+    """Glimmer reasons only in `to=self`; a recipient-less body is its answer."""
+    tok = _CharTokenizer()
+    raw = RAW_COMMENTARY_ANSWER + "<|start|>assistant<|message|>bare<|eot|>"
+    parser = MuseGlimmerReasoningParser(tok)
+    assert parser.count_reasoning_tokens(tok.encode(raw)) == len("Plan.")
+
+
 # ------------------------------------- where a constrained answer may start
 
 # A prompt whose previous turn already answered the user, then a new question
@@ -871,3 +923,35 @@ def test_structured_output_starts_at_the_answer(parser_cls):
     # A finished answer cannot start the grammar for the next turn.
     closed = tok.encode("<|start|>assistant to=user<|message|>done<|eot|>")
     assert not parser.is_structured_output_start(prompt + closed)
+
+
+@pytest.mark.parametrize(
+    "parser_cls", [MuseReasoningParser, MuseGlimmerReasoningParser]
+)
+@pytest.mark.parametrize(
+    ("message", "trigger"),
+    [
+        (_MUSE_ANSWER, "to=user<|message|>"),
+        (_MUSE_TOOL, "<atem:function_calls>"),
+        ('to=search<|message|><atem:invoke name="search">', "<atem:invoke"),
+        ("to=self<|message|>example: <atem:invoke", None),
+        ("to=commentary<|message|>working", None),
+    ],
+)
+def test_structured_output_starts_only_when_marker_completes(
+    parser_cls, message, trigger
+):
+    tok = _CharTokenizer()
+    parser = parser_cls(tok)
+    ids = tok.encode(_MUSE_PROMPT)
+    fired = []
+    for pos, token in enumerate(tok.encode(message), start=1):
+        ids.append(token)
+        if parser.is_structured_output_start_streaming(ids, (token,)):
+            fired.append(pos)
+    expected = (
+        []
+        if trigger is None
+        else [len(tok.encode(message.partition(trigger)[0] + trigger))]
+    )
+    assert fired == expected
