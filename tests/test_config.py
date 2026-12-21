@@ -1898,6 +1898,36 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
+def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
+    tmp_path: Path,
+):
+    """PaliGemma's prompt is one bidirectional block, so it cannot be split
+    across steps and its KV cannot be reused by a request with another text,
+    even when both features are requested explicitly."""
+    from transformers import PaliGemmaConfig
+
+    _write_json(
+        tmp_path / "config.json",
+        PaliGemmaConfig(architectures=["PaliGemmaForConditionalGeneration"]).to_dict(),
+    )
+    cfg = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=4096
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=4096,
+            is_encoder_decoder=False,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=2048,
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=True),
+    )
+
+    assert not cfg.scheduler_config.enable_chunked_prefill
+    assert not cfg.cache_config.enable_prefix_caching
+    assert cfg.scheduler_config.max_num_batched_tokens == 4096
+
+
 def test_dflash_allows_async_scheduling(tmp_path: Path):
     """DFlash must stay async-schedulable: it was the only parallel-drafting
     method excluded from the allowlist."""

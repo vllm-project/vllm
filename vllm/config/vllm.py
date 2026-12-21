@@ -1470,6 +1470,25 @@ class VllmConfig:
             )
             self.cache_config.enable_prefix_caching = False
 
+        if self.model_config is not None and self.model_config.mm_prefix_whole_prompt:
+            # Every prompt token attends to the prompt tokens after it, so the
+            # prompt is prefilled in one step and its KV cannot be reused.
+            if (
+                self.scheduler_config.enable_chunked_prefill
+                or self.cache_config.enable_prefix_caching
+            ):
+                logger.warning(
+                    "Disabling chunked prefill and prefix caching: %s attends "
+                    "bidirectionally over the whole prompt.",
+                    self.model_config.architecture,
+                )
+            self.scheduler_config.enable_chunked_prefill = False
+            self.cache_config.enable_prefix_caching = False
+            self.scheduler_config.max_num_batched_tokens = max(
+                self.scheduler_config.max_num_batched_tokens,
+                self.model_config.max_model_len,
+            )
+
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
 
