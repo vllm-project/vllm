@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+import shutil
 from typing import Any
 
 from typing_extensions import override
 
 from vllm import envs
-from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
+from vllm.distributed.device_communicators.shm_broadcast import (
+    SHM_PATH,
+    check_shm_free_space,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_constants import GiB_bytes
@@ -224,8 +229,8 @@ class CPUOffloadingSpec(OffloadingSpec):
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
 
-        # Cleared when the shared region does not fit the platform's host
-        # registration limit; the CPU tier is then re-sized for private buffers.
+        # Cleared when the shared region cannot be used; the CPU tier is then
+        # re-sized for private buffers.
         self._shared_region_fits = True
         region_copies, shared_row_chunks = self._size_cpu_tier(cpu_bytes_to_use)
         if self._uses_shared_region() and not self._check_shared_region_fits():
@@ -360,23 +365,28 @@ class CPUOffloadingSpec(OffloadingSpec):
         parallel = self.config.parallel
         reason: str | None
         log = logger.warning
-        if (
-            self._runtime.capabilities.host_registration_limit
-            and parallel.local_world_size < parallel.world_size
+        if self._runtime.capabilities.host_registration_limit and (
+            parallel.local_world_size < parallel.world_size or parallel.ray_workers
         ):
-            # Each node has its own limit, so nodes could size the tier
-            # differently from the scheduler. Nothing for the user to fix.
-            reason = "workers span nodes with node-local limits"
+            # Each node has its own limit and /dev/shm, so nodes could choose
+            # differently. Ray can place workers on nodes vLLM sees as one.
+            # Nothing for the user to fix.
+            reason = "workers may span nodes with node-local limits"
             log = logger.info
         else:
             # Count every DP engine as if on this node: overcounting only keeps
             # the private buffers. Dense models run each engine with DP 1, and
             # external_launcher already counts every DP rank in world_size.
-            reason = self._shared_region_over_limit(
+            num_engines = (
                 1
                 if parallel.per_rank_engine
                 else max(parallel.data_parallel_size, parallel.node_data_parallel_size)
             )
+            reason = self._shared_region_over_limit(num_engines)
+            if reason is None and self._runtime.capabilities.host_registration_limit:
+                # Private buffers need no /dev/shm; keep them where it cannot
+                # hold the regions.
+                reason = self._shared_region_over_shm(num_engines)
         if reason is None:
             return True
         if parallel.rank == 0:
@@ -396,6 +406,22 @@ class CPUOffloadingSpec(OffloadingSpec):
             # is not a page multiple can start inside a page.
             per_worker = round_up(slot, page) + (page if slot % page else 0)
         return self.num_chunks * self.config.parallel.local_world_size * per_worker
+
+    def _shared_region_over_shm(self, num_engines: int) -> str | None:
+        """Why the shared regions of `num_engines` engines on one host do not fit
+        in /dev/shm, or None when they do."""
+        regions = 1 if self.replicated_layout else self.config.parallel.local_world_size
+        needed = self.num_chunks * self._region_row_bytes * regions * num_engines
+        if not os.path.isdir(SHM_PATH):
+            return None
+        capacity = shutil.disk_usage(SHM_PATH).total
+        if needed <= capacity:
+            return None
+        return (
+            f"the shared regions need {needed / GiB_bytes:.1f} GiB per host in "
+            f"{SHM_PATH}, which holds {capacity / GiB_bytes:.1f} GiB (raise it "
+            "with e.g. --shm-size)"
+        )
 
     def _shared_region_over_limit(self, num_engines: int) -> str | None:
         """Why the shared regions of `num_engines` engines on one host exceed the

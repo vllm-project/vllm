@@ -118,6 +118,8 @@ class OffloadingParallelConfig:
     # Number of data parallel engines on this node, including dense-model
     # engines that run as if DP were 1.
     node_data_parallel_size: int = 1
+    # True when Ray places the workers, which can span nodes vLLM sees as one.
+    ray_workers: bool = False
 
 
 @dataclass(frozen=True, slots=True)

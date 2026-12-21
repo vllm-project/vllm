@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
 )
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
+from vllm.v1.kv_offload.cpu.endpoints.local import pin_mmap_region
 from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.rocm import _KFD_WORKER_HEADROOM, RocmRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
@@ -739,9 +740,11 @@ def test_cpu_spec_replicated_layout_truth_matrix(
 _PAGE = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
 
 
-def _install_rocm(monkeypatch, tmp_path, kfd_limit: int | None) -> RocmRuntime:
+def _install_rocm(
+    monkeypatch, tmp_path, kfd_limit: int | None, shm_bytes: int = 1 << 50
+) -> RocmRuntime:
     """The ROCm runtime on a node whose amdkfd limit is `kfd_limit` (None: lifted
-    by amdgpu.no_system_mem_limit)."""
+    by amdgpu.no_system_mem_limit) and whose /dev/shm holds `shm_bytes`."""
     import vllm.v1.kv_offload.cpu.platforms.rocm as rocm_platform
     import vllm.v1.kv_offload.cpu.spec as cpu_spec
     import vllm.v1.kv_offload.tiering.spec as tiering_spec
@@ -756,6 +759,11 @@ def _install_rocm(monkeypatch, tmp_path, kfd_limit: int | None) -> RocmRuntime:
         monkeypatch.setattr(
             rocm_platform.psutil, "virtual_memory", lambda: MagicMock(total=mem)
         )
+    monkeypatch.setattr(
+        cpu_spec,
+        "shutil",
+        SimpleNamespace(disk_usage=lambda _: SimpleNamespace(total=shm_bytes)),
+    )
     runtime = RocmRuntime()
     monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
     monkeypatch.setattr(tiering_spec, "get_device_runtime", lambda: runtime)
@@ -888,21 +896,59 @@ def test_rocm_kfd_budget_with_per_rank_engines(
     assert spec._uses_shared_region() is not over_limit
 
 
-def test_cpu_spec_rocm_multi_node_keeps_private_buffers(monkeypatch, tmp_path):
-    # Each node has its own limit, so workers on several nodes keep the private
-    # buffers even with the limit lifted.
+@pytest.mark.parametrize(
+    ("local_world_size", "ray_workers"), [(8, False), (16, True)], ids=["mp", "ray"]
+)
+def test_cpu_spec_rocm_multi_node_keeps_private_buffers(
+    caplog_vllm, monkeypatch, tmp_path, local_world_size, ray_workers
+):
+    # Each node has its own limit and /dev/shm, so workers that may be on
+    # several nodes keep the private buffers even with the limit lifted. Ray
+    # can place them on nodes vLLM sees as one.
     _install_rocm(monkeypatch, tmp_path, None)
     spec = _create_spec(
         cpu_bytes_to_use=_PAGE * 64,
         worker_kv_bytes_per_block=_PAGE,
         world_size=16,
-        local_world_size=8,
+        local_world_size=local_world_size,
+        ray_workers=ray_workers,
         replicated_layout=True,
     )
 
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec._uses_shared_region() is False
     assert spec.replicated_layout is False
+    # Nothing for the user to fix, so no warning.
+    assert not [r for r in caplog_vllm.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize("over_shm", [False, True], ids=["fits", "one-byte-over"])
+@pytest.mark.parametrize("replicated", [True, False], ids=["replicated", "per-rank"])
+def test_cpu_spec_rocm_keeps_private_buffers_over_shm(
+    caplog_vllm, monkeypatch, tmp_path, replicated, over_shm
+):
+    # ROCm used private buffers before the shared region, which lives in
+    # /dev/shm; keep them where /dev/shm cannot hold the regions.
+    world_size = 4
+    region_bytes = _PAGE * 16 * (1 if replicated else world_size)
+    _install_rocm(monkeypatch, tmp_path, None, shm_bytes=region_bytes - over_shm)
+    spec = _create_spec(
+        cpu_bytes_to_use=region_bytes,
+        worker_kv_bytes_per_block=_PAGE,
+        world_size=world_size,
+        replicated_layout=replicated,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec._uses_shared_region() is not over_shm
+    warnings = [
+        r.getMessage() for r in caplog_vllm.records if r.levelno == logging.WARNING
+    ]
+    if over_shm:
+        (message,) = warnings
+        assert "/dev/shm" in message
+    else:
+        assert warnings == []
 
 
 @pytest.mark.parametrize(
@@ -967,29 +1013,41 @@ def test_tiering_host_registered_bytes(
     )
 
     assert isinstance(spec, TieringOffloadingSpec)
+    # The bytes each worker passes to register_host, pinned the way the worker
+    # pins its region: only its slots when the layout allows it.
+    sizes: list[int] = []
+    registrar = SimpleNamespace(
+        register_host=lambda _, num_bytes: sizes.append(num_bytes) or True,
+        unregister_host=lambda _: None,
+    )
+    region = SharedOffloadRegion(
+        engine_id="pin",
+        num_chunks=spec.num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=spec.kv_bytes_per_chunk,
+        cpu_page_size=spec.cpu_page_size_per_worker,
+        unlink_owner=True,
+        populate=False,
+        mmap_path=str(tmp_path / "region.mmap"),
+        registrar=registrar,
+    )
+    try:
+        for rank in range(4):
+            region.rank = rank
+            pin_mmap_region(region, worker_slot_only=not canonical)
+    finally:
+        region.cleanup()
+    pinned = sum(sizes)
+
     whole_rows = 4 * spec.num_chunks * spec.kv_bytes_per_chunk
     registered = spec._host_registered_bytes()
-    if slots:
-        # At most one page per row and worker above the slot ranges each worker
-        # registers, taken from the region's own iterator.
-        pinned = 0
-        for rank in range(4):
-            region = object.__new__(SharedOffloadRegion)
-            region.rank = rank
-            region.num_chunks = spec.num_chunks
-            region.cpu_page_size = spec.cpu_page_size_per_worker
-            region.page_size = _PAGE
-            region._row_stride = spec.kv_bytes_per_chunk
-            region._segments = []
-            pinned += sum(size for _, size in region.iter_worker_slot_ranges())
-        if block_bytes % _PAGE:
-            assert pinned <= registered <= pinned + 4 * spec.num_chunks * _PAGE
-        else:
-            # Page-aligned slots start on page boundaries: no extra page.
-            assert registered == pinned
-        assert registered < whole_rows
+    if slots and block_bytes % _PAGE:
+        # At most one page per row and worker above what is pinned.
+        assert pinned <= registered <= pinned + 4 * spec.num_chunks * _PAGE
     else:
-        assert registered == whole_rows
+        # Page-aligned slots and whole rows are charged exactly.
+        assert registered == pinned
+    assert (pinned < whole_rows) is slots
 
 
 @pytest.mark.parametrize(
