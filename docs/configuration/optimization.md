@@ -153,6 +153,39 @@ from vllm import LLM
 llm = LLM(model="meta-llama/Llama-3.3-70B-Instruct", tensor_parallel_size=4)
 ```
 
+### Qwen4 HC Sequence Parallelism
+
+With `--enable-hc-sp`, Qwen4 and Qwen3.8-Flash-Next distribute hyper-connection
+(HC) and per-layer embedding (PLE) work across tensor-parallel ranks. This can
+reduce prefill time, but gathering and scattering a few rows per decode step
+can increase latency.
+
+Set `hc_sp_small_batch_fallback` in `--additional-config` to keep HC rows
+replicated for small steps. It defaults to `false`, so HC-SP stays active
+at every step unless you opt in. For example, on four L20 GPUs run
+
+```bash
+vllm serve Qwen/Qwen4-35B-A3B-FP8 \
+  --tensor-parallel-size 4 --dtype bfloat16 --language-model-only \
+  --enable-hc-sp -cc.mode=0 \
+  --additional-config '{"hc_sp_small_batch_fallback": true}'
+```
+
+| NVIDIA GPU | When HC rows stay replicated | Requirements |
+| --- | --- | --- |
+| SM89 | Up to 4 token rows | TP4, BF16 activations, expert parallelism disabled |
+| SM90 | Fewer token rows than the TP size | Expert parallelism is optional |
+
+The count includes CUDA graph padding and all requests in the current forward
+pass. Larger steps use the usual HC-SP layout. KV and recurrent cache ownership
+stay unchanged. Benchmark your workload, especially if first-token latency
+matters.
+
+The fallback requires a single node, DP1, PP1 and `-cc.mode=0` to disable
+`torch.compile`. CUDA graphs are supported. Context parallelism, MoE sequence
+parallelism, speculative decoding, LoRA and native MegaMoE backends are
+unsupported. Incompatible configurations raise an error at model startup.
+
 ### Pipeline Parallelism (PP)
 
 Pipeline parallelism distributes model layers across multiple GPUs. Each GPU processes different parts of the model in sequence.
