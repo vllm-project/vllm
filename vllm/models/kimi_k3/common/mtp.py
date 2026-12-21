@@ -23,8 +23,13 @@ def _fused_mtp_input_kernel(
     hnorm_weight_ptr,
     output_ptr,
     eps,
+    positions_stride,
     inputs_embeds_stride,
+    inputs_embeds_col_stride,
     previous_hidden_states_stride,
+    previous_hidden_states_col_stride,
+    enorm_weight_stride,
+    hnorm_weight_stride,
     output_stride,
     hidden_size: tl.constexpr,
     block_size: tl.constexpr,
@@ -35,22 +40,28 @@ def _fused_mtp_input_kernel(
     mask = offsets < hidden_size
 
     if input_idx == 0:
-        position = tl.load(positions_ptr + token_idx)
+        position = tl.load(positions_ptr + token_idx * positions_stride)
         values = tl.load(
-            inputs_embeds_ptr + token_idx * inputs_embeds_stride + offsets,
+            inputs_embeds_ptr
+            + token_idx * inputs_embeds_stride
+            + offsets * inputs_embeds_col_stride,
             mask=mask & (position != 0),
             other=0.0,
         )
-        weight = tl.load(enorm_weight_ptr + offsets, mask=mask, other=0.0)
+        weight = tl.load(
+            enorm_weight_ptr + offsets * enorm_weight_stride, mask=mask, other=0.0
+        )
     else:
         values = tl.load(
             previous_hidden_states_ptr
             + token_idx * previous_hidden_states_stride
-            + offsets,
+            + offsets * previous_hidden_states_col_stride,
             mask=mask,
             other=0.0,
         )
-        weight = tl.load(hnorm_weight_ptr + offsets, mask=mask, other=0.0)
+        weight = tl.load(
+            hnorm_weight_ptr + offsets * hnorm_weight_stride, mask=mask, other=0.0
+        )
 
     output = _rms_norm(values, weight, eps, hidden_size)
     tl.store(
@@ -87,8 +98,13 @@ def fused_mtp_input(
         hnorm_weight,
         output,
         eps,
+        positions.stride(0),
         inputs_embeds.stride(0),
+        inputs_embeds.stride(1),
         previous_hidden_states.stride(0),
+        previous_hidden_states.stride(1),
+        enorm_weight.stride(0),
+        hnorm_weight.stride(0),
         output.stride(0),
         hidden_size,
         triton.next_power_of_2(hidden_size),

@@ -337,3 +337,44 @@ def test_fused_mtp_input(num_tokens: int):
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
     assert actual.shape == (num_tokens, 2 * HIDDEN_SIZE)
     assert actual.is_contiguous()
+
+
+@pytest.mark.parametrize("num_tokens", [1, 17])
+def test_fused_mtp_input_strided_views(num_tokens: int):
+    device = current_platform.device_type
+    positions_storage = torch.ones(2 * num_tokens, device=device, dtype=torch.int64)
+    positions_storage[::2] = torch.arange(num_tokens, device=device) % 2
+    positions = positions_storage[::2]
+    inputs_embeds = _randn_with_row_padding(num_tokens, 2 * HIDDEN_SIZE, padding=7)[
+        :, ::2
+    ]
+    previous_hidden_states = _randn_with_row_padding(
+        num_tokens, 2 * HIDDEN_SIZE, padding=11
+    )[:, ::2]
+    enorm_weight = torch.randn(2 * HIDDEN_SIZE, device=device, dtype=torch.bfloat16)[
+        ::2
+    ]
+    hnorm_weight = torch.randn(2 * HIDDEN_SIZE, device=device, dtype=torch.bfloat16)[
+        ::2
+    ]
+
+    masked_inputs_embeds = torch.where(positions.unsqueeze(-1) == 0, 0, inputs_embeds)
+    expected = torch.cat(
+        (
+            F.rms_norm(masked_inputs_embeds, (HIDDEN_SIZE,), enorm_weight, EPS),
+            F.rms_norm(previous_hidden_states, (HIDDEN_SIZE,), hnorm_weight, EPS),
+        ),
+        dim=-1,
+    )
+    actual = fused_mtp_input(
+        positions,
+        inputs_embeds,
+        previous_hidden_states,
+        enorm_weight,
+        hnorm_weight,
+        EPS,
+    )
+
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+    assert actual.shape == (num_tokens, 2 * HIDDEN_SIZE)
+    assert actual.is_contiguous()
