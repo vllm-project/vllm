@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
@@ -79,6 +80,11 @@ class DeepseekV32MultiTokenPredictorLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             index_group_builder=index_group_builder,
         )
+        # Draft steps read top-k rows by token position, and the main layers' ShardQ
+        # steps split this layer's rows too: gather them into token order (on PyNCCL).
+        indexer = self.mtp_block.self_attn.indexer
+        assert indexer is not None
+        indexer.k_cache.gather_shardq_topk = not envs.VLLM_DISABLE_PYNCCL
 
     def forward(
         self,

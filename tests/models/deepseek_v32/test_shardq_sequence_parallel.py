@@ -349,17 +349,24 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm sparse MLA path")
 @pytest.mark.parametrize(
-    ("kv_cache_dtype", "cudagraph_mode"),
-    [("auto", None), ("fp8_e4m3", None), ("auto", "FULL_AND_PIECEWISE")],
-    ids=["bf16", "fp8", "bf16-cudagraph"],
+    ("kv_cache_dtype", "cudagraph_mode", "spec_method"),
+    [
+        ("auto", None, None),
+        ("fp8_e4m3", None, None),
+        ("auto", "FULL_AND_PIECEWISE", None),
+        ("fp8_e4m3", None, "mtp"),
+    ],
+    ids=["bf16", "fp8", "bf16-cudagraph", "fp8-mtp"],
 )
 def test_rocm_shardq_matches_head_sharded_prefill(
     vllm_runner,
     shardq_checkpoint,
+    shardq_mtp_checkpoint,
     monkeypatch,
     caplog_vllm,
     kv_cache_dtype,
     cudagraph_mode,
+    spec_method,
 ):
     """ROCM_AITER_MLA_SPARSE token-sharded prefill (ShardQ) matches head-sharded TP."""
     from vllm.platforms.rocm import get_cdna_version
@@ -374,17 +381,28 @@ def test_rocm_shardq_matches_head_sharded_prefill(
     prompts = [
         {"prompt_token_ids": [2 + i % 997 for i in range(n)]} for n in (3, 17, 1537)
     ]
+    if spec_method:
+        # A prompt whose first draft is accepted, so the later positions count.
+        prompts = [{"prompt_token_ids": [4] * 1100}]
     sampling = SamplingParams(temperature=0, max_tokens=4, ignore_eos=True, logprobs=16)
     outputs = []
+    accepted = []
     for use_shardq in (False, True):
         with vllm_runner(
-            shardq_checkpoint,
+            shardq_mtp_checkpoint if spec_method else shardq_checkpoint,
             tensor_parallel_size=2,
             enable_expert_parallel=True,
             all2all_backend="allgather_reducescatter",
             skip_tokenizer_init=True,
             dtype="bfloat16",
             enforce_eager=enforce_eager,
+            speculative_config={
+                "method": spec_method,
+                "num_speculative_tokens": 3,
+                "index_share_for_mtp_iteration": True,
+            }
+            if spec_method
+            else None,
             disable_log_stats=False,
             cudagraph_metrics=not enforce_eager,
             compilation_config={
@@ -416,6 +434,12 @@ def test_rocm_shardq_matches_head_sharded_prefill(
             assert enabled == [use_shardq] * 2
             caplog_vllm.clear()
             result = runner.llm.generate(prompts, sampling, use_tqdm=False)
+            if spec_method:
+                metrics = {m.name: m for m in runner.llm.get_metrics()}
+                accepted.append(
+                    metrics["vllm:spec_decode_num_accepted_tokens_per_pos"].values
+                )
+                assert accepted[-1][0] > 0
             if not enforce_eager:
                 runner.llm.llm_engine.do_log_stats()
                 # Unlike CUDA, ROCm does not default DeepSeek-V3.2 to breakable
@@ -434,3 +458,5 @@ def test_rocm_shardq_matches_head_sharded_prefill(
         name_0="head-sharded",
         name_1="ShardQ",
     )
+    # MTP draft steps reuse the top-k row of each request's last prefill token.
+    assert accepted[:1] == accepted[1:]
