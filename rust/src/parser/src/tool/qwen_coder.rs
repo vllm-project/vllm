@@ -3,7 +3,7 @@
 
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, delimited, eof, opt, repeat, seq, terminated};
+use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
 use winnow::token::{literal, take_until};
 use xgrammar_structural_tag::Model;
@@ -347,13 +347,16 @@ fn tool_call_event(
 
 /// Parse a Qwen Coder function block.
 fn function_event(input: &mut &str, trim_parameter_newlines: bool) -> ModalResult<QwenCoderEvent> {
+    let params = |recover| {
+        let param = move |input: &mut &str| parameter(input, trim_parameter_newlines, recover);
+        terminated(repeat(0.., terminated(param, ws0)), literal(FUNCTION_END))
+    };
     let (name, raw_params) = seq!(
         _: literal(FUNCTION_START),
         take_until(1.., ">"),
         _: ">",
         _: ws0,
-        repeat(0.., terminated(|input: &mut &str| parameter(input, trim_parameter_newlines), ws0)),
-        _: literal(FUNCTION_END),
+        alt((params(false), params(true))),
     )
     .parse_next(input)?;
 
@@ -364,26 +367,50 @@ fn function_event(input: &mut &str, trim_parameter_newlines: bool) -> ModalResul
 }
 
 /// Parse a Qwen Coder parameter block.
-///
-/// A value also ends at the next `<parameter=` opener, so a missing
-/// `</parameter>` does not swallow the following parameter, matching the
-/// Python parser (`vllm/parser/qwen3.py`).
-fn parameter(input: &mut &str, trim_newlines: bool) -> ModalResult<(String, String)> {
-    let (name, value) = seq!(
+fn parameter(
+    input: &mut &str,
+    trim_newlines: bool,
+    recover: bool,
+) -> ModalResult<(String, String)> {
+    let (name,) = seq!(
         _: literal(PARAMETER_START),
         take_until(1.., ">"),
         _: ">",
-        take_until(0.., (PARAMETER_END, PARAMETER_START)),
-        _: opt(literal(PARAMETER_END)),
     )
     .parse_next(input)?;
 
+    let value = parameter_value(input, recover)?;
     let value = if trim_newlines {
         trim_one_wrapping_newline(value)
     } else {
         value
     };
     Ok((name.to_string(), value.to_string()))
+}
+
+/// Consume a balanced value, preserving parameter tags quoted inside it.
+fn parameter_value<'i>(input: &mut &'i str, recover: bool) -> ModalResult<&'i str> {
+    let start = *input;
+    let mut depth = 0;
+    loop {
+        let text = take_until(0.., PARAMETER_END).parse_next(input)?;
+        if recover {
+            // Only retry an unbalanced list. Recover at a new line, keeping
+            // the newline for the caller's model-specific trimming rules.
+            if let Some(pos) = text.find("\n<parameter=") {
+                *input = &start[pos + 1..];
+                return Ok(&start[..pos + 1]);
+            }
+        } else {
+            depth += text.matches(PARAMETER_START).count();
+        }
+        let end = start.len() - input.len();
+        literal(PARAMETER_END).parse_next(input)?;
+        if depth == 0 {
+            return Ok(&start[..end]);
+        }
+        depth -= 1;
+    }
 }
 
 /// Parse a Qwen Coder tool-call body.
@@ -1101,6 +1128,35 @@ mod tests {
             serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
             json!({ "city": "Dallas", "state": "TX", "unit": "fahrenheit" })
         );
+    }
+
+    #[test]
+    fn qwen_coder_keeps_parameter_markup_in_content() {
+        for content in [
+            "Use <parameter=foo> to set it",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n  <function=foo>\n  <parameter=bar>baz</parameter>\n</root>\n",
+            "example:\n<parameter=outer><parameter=inner>值</parameter></parameter>\nend",
+        ] {
+            let call = build_tool_call(
+                "write",
+                &[
+                    ("path", "/tmp/t.xml"),
+                    ("content", &format!("\n{content}\n")),
+                ],
+            );
+            let chunks = split_by_chars(&call, 7);
+            for output in [
+                parser().parse_complete(&call).unwrap(),
+                collect_stream(&mut parser(), &chunks),
+            ] {
+                assert_eq!(output.calls().len(), 1);
+                assert_eq!(output.calls()[0].name.as_deref(), Some("write"));
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+                    json!({ "path": "/tmp/t.xml", "content": content })
+                );
+            }
+        }
     }
 
     #[test]
