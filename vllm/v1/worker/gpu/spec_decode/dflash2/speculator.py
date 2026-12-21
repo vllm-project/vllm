@@ -235,7 +235,13 @@ class DFlash2Speculator(DFlashSpeculator):
         # (#75376). Keeping the assert meaningful also rejects a drafter whose
         # padded columns carry finite logits, since those would renormalize the
         # proposal over the target vocab.
-        return min(self.vocab_size, self.model.candidate_logits_processor.vocab_size)
+        processor = getattr(self.model, "candidate_logits_processor", None)
+        if processor is None:
+            # DFlash2BeamForCausalLM / DSpineQwen3ForCausalLM have no candidate
+            # head: they score the draft's full vocabulary through
+            # `logits_processor`, so the cache keeps the draft's own width.
+            return self.vocab_size
+        return min(self.vocab_size, processor.vocab_size)
 
     def _generate_draft(
         self,
