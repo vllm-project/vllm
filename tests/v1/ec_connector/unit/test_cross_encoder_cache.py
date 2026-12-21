@@ -552,3 +552,105 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     blob = next(iter(native.objects.values()))
     assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
     assert not native.registered
+
+
+@pytest.mark.parametrize("unsafe", [False, True])
+def test_parallel_put_headers_are_isolated_and_unknown_io_retains_owners(unsafe):
+    """Two native PUTs overlap; each must read its own shape/dtype header."""
+    import threading
+
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
+        ProducerMemoryPool,
+    )
+
+    class Transfer:
+        def register_memory(self, tensor):
+            return 0
+
+        def unregister_memory(self, tensor):
+            return True
+
+    barrier = threading.Barrier(3)
+    finish_a, finish_b = threading.Event(), threading.Event()
+
+    class Native(MemoryStore):
+        def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
+            barrier.wait(timeout=5)
+            assert (finish_a if keys[0].endswith("@id:a") else finish_b).wait(5)
+            super().batch_put_from_multi_buffers(keys, pointers, sizes, config)
+            return [-800 if unsafe and keys[0].endswith("@id:a") else 0]
+
+    native = Native()
+    client = store_client.MooncakeEmbeddingStoreClient(native)
+    publisher = store_backend.MooncakeEmbeddingStoreBackend(
+        client,
+        KEY,
+        max_pending_bytes=1024,
+        defer_saves=True,
+        put_workers=2,
+    )
+    values = [
+        torch.arange(4, dtype=torch.float32).reshape(2, 2),
+        torch.arange(4, dtype=torch.float16).reshape(1, 4),
+    ]
+    pool = ProducerMemoryPool(512, Transfer())
+    staged = pool.stage(values)
+    assert staged is not None
+    client.register_put_pool(pool.tensor)
+    publisher.prepare_saves({"a": SPEC, "b": SPEC})
+    futures = []
+    for index, key in enumerate(("a", "b")):
+        publisher.save_output(key, values[index])
+
+        def retain(indices, index=index):
+            lease = pool.retain(staged, [index])
+
+            def release(safe):
+                if safe:
+                    pool.release(lease)
+                else:
+                    pool.poison(lease)
+
+            return release
+
+        publisher.submit_deferred([key], [staged.tensors[index]], retain=retain)
+        futures.append(publisher._pending[key][0])
+    try:
+        barrier.wait(timeout=5)  # Both native calls are in flight simultaneously.
+        assert len(client._batch_put_headers) == 2
+        pool.release(staged)
+        finish_a.set()
+        if unsafe:
+            with pytest.raises(store_client.EmbeddingStoreError):
+                futures[0].result(timeout=5)
+            with pytest.raises(store_client.EmbeddingStoreError):
+                client.put_registered_tensors([("later", values[0])])
+            assert len(native.registered) == 3  # Pool + both headers stay registered.
+        else:
+            futures[0].result(timeout=5)
+        assert not futures[1].done()
+        finish_b.set()
+        futures[1].result(timeout=5)
+        for key, value in zip(("a", "b"), values, strict=True):
+            blob = native.objects[make_embedding_key(KEY, key)]
+            store_client._validate_mooncake_tensor_metadata(
+                key,
+                blob[:24],
+                TensorSpec(tuple(value.shape), str(value.dtype), value.nbytes),
+            )
+            assert blob[24:] == bytes(value.view(torch.uint8).view(-1))
+        if unsafe:
+            with pytest.raises(store_client.EmbeddingStoreError):
+                publisher.reap()
+            with pytest.raises(store_client.EmbeddingStoreError):
+                client.close()
+        else:
+            publisher.reap()
+            assert publisher._pending_bytes == 0
+            publisher.shutdown()
+            pool.close()
+            assert not native.registered
+    finally:
+        finish_a.set()
+        finish_b.set()
+        publisher._executor.shutdown(wait=True)

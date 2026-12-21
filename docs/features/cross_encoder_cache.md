@@ -72,6 +72,7 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `cross_encoder_cache` | `false` | Enable shared output reuse. |
 | `embedding_cache_prefix` | `""` | Namespace prefix for shared embeddings. |
 | `embedding_model_identity` | Configured model path | Override the model field in Store keys. Matching multimodal identifiers are still required. |
+| `store_put_workers` | `1` | Positive number of asynchronous PUT threads. Shared-pool publication uses independent per-thread headers; original-tensor fallback remains serialized. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
 | `store_prefetch` | Value of `cross_encoder_cache` | Enable bounded payload read-ahead at Scheduler enqueue. |
@@ -149,7 +150,7 @@ This releases their pending state without waiting for another metadata build.
 The check does not wait for unfinished GETs or initiate new reads; hits retain
 the normal copy and acknowledgement lifecycle.
 
-Publication uses one asynchronous PUT worker and a retained-storage byte
+Publication uses an asynchronous PUT worker pool and a retained-storage byte
 budget. Optional prefetch backpressure does not disable formal reads.
 Unknown unsafe native I/O errors propagate while retaining their mappings;
 they must not be converted to ordinary misses.
@@ -166,8 +167,8 @@ both P2P and Store; the range is recycled only after both readers complete.
 Each object has its own range lease: a slow PUT retains only selected object
 ranges, so P2P-only siblings are recycled as soon as their sends finish.
 Store registers the full slab once with its own engine and reuses a small
-registered header table. Publication remains single-threaded and batches up to
-128 objects per native call. It retains the existing pending-storage byte budget.
+registered header table. Publication uses `store_put_workers` threads (default 1), each with its own
+registered header table, and batches up to 128 objects per native call. It retains the existing pending-storage byte budget.
 
 If staging space is unavailable, an object is too large, or Store cannot register
 the slab, required P2P delivery continues through its existing fallback and Store
