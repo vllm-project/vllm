@@ -1934,11 +1934,17 @@ def test_dcp_rejects_different_logical_block_sizes():
 
 
 def _make_csa_linear_ple_worker(
-    scratch_aliases: str = "compressed", ple_page_size: int = 256
+    scratch_aliases: str = "compressed",
+    ple_page_size: int = 256,
+    total_kv_heads: int = 1,
+    tp_size: int = 1,
+    tp_rank: int = 0,
 ):
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
-    with (block-outer layout: both start at byte 0 of the block)."""
+    with (block-outer layout: both start at byte 0 of the block). The main
+    KV has `total_kv_heads` heads, sharded across `tp_size` ranks as GQA
+    shards them; the worker is rank `tp_rank`."""
     from unittest.mock import MagicMock
 
     from vllm.config import set_current_vllm_config
@@ -1958,7 +1964,7 @@ def _make_csa_linear_ple_worker(
     main_kv_specs = {
         f"main_kv.{index}": AttentionSpec(
             block_size=4,
-            num_kv_heads=1,
+            num_kv_heads=max(1, total_kv_heads // tp_size),
             head_size=16,
             dtype=torch.float16,
         )
@@ -2026,7 +2032,7 @@ def _make_csa_linear_ple_worker(
             ("compressed.0",),
             ("compressed.1",),
         )
-    page_size = 256
+    page_size = max(256, main_kv_specs["main_kv.0"].page_size_bytes)
     # Region 0 hosts the PLE page: its blocks are as wide as the widest page.
     block_strides = [max(page_size, ple_page_size)] + [page_size] * (
         len(tensor_regions) - 1
@@ -2048,7 +2054,7 @@ def _make_csa_linear_ple_worker(
         ],
         kv_cache_groups=[
             group(compressed_sparse_specs),
-            group(compressor_state_specs),
+            group(compressor_state_specs, CircularBufferManager),
             KVCacheGroupSpec(["mamba.sharded"], sharded_mamba_spec),
             KVCacheGroupSpec(["mamba.ple"], ple_spec),
         ],
@@ -2068,8 +2074,8 @@ def _make_csa_linear_ple_worker(
 
     with (
         patch.object(bw, "NixlWrapper", _RecordingNixl),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=1),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=tp_size),
         patch.object(bw, "get_current_attn_backends", return_value=[fake_backend]),
         patch.object(bw, "current_platform", fake_platform),
         patch(
@@ -2147,6 +2153,69 @@ def test_csa_linear_ple_moves_whole_from_one_rank(ple_page_size):
     assert ranges[3] == {0: [(0, 0, ple_page_size)]}
     sharded = ranges[2]
     assert sorted(sharded) == [0, 1]
+    state_bytes = worker._layer_specs["mamba.sharded"].state_content_size_bytes
+    assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("tp_size", "tp_rank", "remote_tp_size"),
+    [(1, 0, 2), (2, 0, 1), (2, 1, 1)],
+)
+def test_csa_linear_pairs_across_the_kv_head_boundary(tp_size, tp_rank, remote_tp_size):
+    """With 2 KV heads, a TP 1 rank holds both heads in each main-KV page and
+    a TP 2 rank one. Pulling across that boundary, each page moves head by
+    head, token by token (its heads are innermost); the replicated pages
+    (compressed keys, compressor ring, PLE) move whole from one rank, and
+    the sharded Mamba state from the ranks that hold it."""
+    worker = _make_csa_linear_ple_worker(
+        total_kv_heads=2, tp_size=tp_size, tp_rank=tp_rank
+    )
+    assert worker._is_csa_linear
+    metadata = msgspec.msgpack.decode(
+        worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
+    )
+    # The worker's own metadata stands in for the remote's, whose views
+    # `fake_remote_layer_meta_tensors` supplies, its pages holding the heads
+    # of a rank at `remote_tp_size`.
+    metadata.layer_meta_tensors = {}
+    worker._fake_remote_kv_heads = {
+        metadata.engine_id: {f"main_kv.{i}": 2 // remote_tp_size for i in range(2)}
+    }
+    pairs, _ = worker._pair_regions(metadata)
+    regions = list(zip(pair_locals(pairs), pair_groups(pairs)))
+    ranges = dict(
+        zip(
+            pair_locals(pairs),
+            worker._tp_byte_ranges(metadata, regions, remote_tp_size, 1, True),
+        )
+    )
+
+    # A head of a token: K and V of 16 fp16 values each. A page: 4 tokens.
+    head, tokens = 2 * 16 * 2, 4
+    if tp_size == 1:
+        # Head h of each token comes from remote rank h, which holds it alone.
+        main = {
+            rank: [(t * 2 * head + rank * head, t * head, head) for t in range(tokens)]
+            for rank in range(remote_tp_size)
+        }
+    else:
+        # This rank's head of each token, out of the remote's two.
+        main = {
+            0: [(t * head, t * 2 * head + tp_rank * head, head) for t in range(tokens)]
+        }
+    for index in range(2):
+        assert ranges[_region_of(worker, f"main_kv.{index}")] == main
+        for name in (f"compressed.{index}", f"compressor_state.{index}"):
+            region = _region_of(worker, name)
+            assert ranges[region] == {0: [(0, 0, worker.block_len_per_layer[region])]}
+    # The PLE state moves from rank 0, with or without the padding of its page
+    # (blocks of a TP 1 rank are wider here, so the two pages differ in it).
+    ((rank, ple),) = ranges[_region_of(worker, "mamba.ple")].items()
+    assert rank == 0 and len(ple) == 1 and ple[0][:2] == (0, 0)
+    assert ple[0][2] >= worker._layer_specs["mamba.ple"].real_page_size_bytes
+    sharded = ranges[_region_of(worker, "mamba.sharded")]
+    assert sorted(sharded) == sorted(main)
     state_bytes = worker._layer_specs["mamba.sharded"].state_content_size_bytes
     assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
 

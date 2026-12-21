@@ -40,25 +40,6 @@ def validate_remote_parallel_config(
         )
 
 
-def validate_csa_linear_tp_layout(
-    local_tp_size: int, remote_tp_size: int, total_kv_heads: int
-) -> None:
-    """Reject P/D pairs whose main-KV pages have different head layouts.
-
-    A rank at TP < total KV heads holds several heads per page, while a
-    rank at TP >= total KV heads holds exactly one (replicated beyond
-    that). CSA-linear pages are shared tensors that transfer as whole
-    block units, so endpoints on opposite sides of that boundary lay
-    them out differently and cannot exchange them.
-    """
-    if (local_tp_size < total_kv_heads) != (remote_tp_size < total_kv_heads):
-        raise ValueError(
-            "CSA-linear NIXL requires both endpoints on the same side of "
-            f"the KV-head sharding boundary ({total_kv_heads} KV heads): "
-            f"got local TP {local_tp_size}, remote TP {remote_tp_size}."
-        )
-
-
 def validate_push_block_sizes(
     worker: "NixlBaseConnectorWorker", agent_metadata: NixlAgentMetadata
 ) -> None:
