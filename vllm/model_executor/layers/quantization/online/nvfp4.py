@@ -108,6 +108,7 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
     """
 
     activation_quant_key: QuantKey | None = None
+    supports_lm_head = True
 
     def create_weights(
         self,
@@ -137,7 +138,7 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         )
 
         self.kernel = init_nvfp4_linear_kernel(
-            use_a16=True,
+            activation_quant_key=None,
             act_dtype=params_dtype,
             partition_weight_shape=(
                 input_size_per_partition,

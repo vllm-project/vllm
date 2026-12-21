@@ -805,7 +805,7 @@ def test_b12x_backend_selects_w4a16(monkeypatch) -> None:
         classmethod(lambda cls, compute_capability=None: (True, None)),
     )
 
-    kernel = init_nvfp4_linear_kernel(use_a16=True)
+    kernel = init_nvfp4_linear_kernel(activation_quant_key=None)
 
     assert isinstance(kernel, B12xNvFp4W4A16LinearKernel)
 
@@ -841,7 +841,7 @@ def test_nvfp4_w4a16_auto_selection_follows_act_dtype(
             classmethod(lambda cls, compute_capability=None: (True, None)),
         )
 
-    kernel = init_nvfp4_linear_kernel(use_a16=True, act_dtype=act_dtype)
+    kernel = init_nvfp4_linear_kernel(activation_quant_key=None, act_dtype=act_dtype)
 
     assert type(kernel) is expected
 
@@ -865,7 +865,7 @@ def test_nvfp4_w4a16_forced_bf16_only_backend_rejects_fp16(monkeypatch) -> None:
     )
 
     with pytest.raises(ValueError, match="requires BF16 activations"):
-        init_nvfp4_linear_kernel(use_a16=True, act_dtype=torch.float16)
+        init_nvfp4_linear_kernel(activation_quant_key=None, act_dtype=torch.float16)
 
 
 @pytest.mark.parametrize(
@@ -921,10 +921,10 @@ def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
     _force_b12x_w4a16(monkeypatch)
 
     aligned = init_nvfp4_linear_kernel(
-        use_a16=True, partition_weight_shape=(4096, 1152)
+        activation_quant_key=None, partition_weight_shape=(4096, 1152)
     )
     unaligned = init_nvfp4_linear_kernel(
-        use_a16=True, partition_weight_shape=(4304, 1152)
+        activation_quant_key=None, partition_weight_shape=(4304, 1152)
     )
 
     assert isinstance(aligned, B12xNvFp4W4A16LinearKernel)
@@ -970,13 +970,15 @@ def test_forced_b12x_w4a16_fallback_matches_auto_policy(
         lambda device_id=0: DeviceCapability(capability // 10, capability % 10),
     )
 
-    kernel = init_nvfp4_linear_kernel(use_a16=True, partition_weight_shape=(4304, 1152))
+    kernel = init_nvfp4_linear_kernel(
+        activation_quant_key=None, partition_weight_shape=(4304, 1152)
+    )
 
     assert type(kernel) is expected
 
 
 def test_modelopt_nvfp4_passes_shape_and_activation_dtype(monkeypatch) -> None:
-    """ModelOpt passes the shard shape and, for W4A16, the activation dtype,
+    """ModelOpt passes the shard shape and the activation dtype,
     so a forced BF16-only backend is rejected at selection for FP16 models."""
     from vllm.model_executor.layers.quantization import modelopt
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -997,7 +999,7 @@ def test_modelopt_nvfp4_passes_shape_and_activation_dtype(monkeypatch) -> None:
     )
 
     assert seen == {
-        "use_a16": True,
+        "activation_quant_key": None,
         "act_dtype": torch.float16,
         "partition_weight_shape": (4304, 1152),
     }
@@ -1009,7 +1011,7 @@ def test_forced_b12x_w4a16_still_rejects_fp16_with_shape(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="requires BF16 activations"):
         init_nvfp4_linear_kernel(
-            use_a16=True,
+            activation_quant_key=None,
             act_dtype=torch.float16,
             partition_weight_shape=(4096, 1152),
         )
