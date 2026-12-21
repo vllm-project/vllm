@@ -183,3 +183,47 @@ def test_concat_mla_q_fp8_nope_and_rope(rope_dim, transposed, enabled):
     assert actual.dtype == current_platform.fp8_dtype()
     torch.testing.assert_close(actual.float(), expected.float(), atol=0, rtol=0)
     assert actual.is_contiguous()
+
+
+def test_concat_mla_q_rejects_invalid_nope_dim():
+    """The kernel is specialized for nope_dim=512; other values must fail on host."""
+    q_pe = torch.full((2, 8, 64), 2.0, dtype=torch.bfloat16, device="cuda")
+    for nope_dim in (1024, 0):
+        ql_nope = torch.ones((2, 8, nope_dim), dtype=torch.bfloat16, device="cuda")
+        q_out = torch.full(
+            (2, 8, nope_dim + 64), -9.0, dtype=torch.bfloat16, device="cuda"
+        )
+        with pytest.raises(RuntimeError, match="nope_dim must be 512"):
+            ops.concat_mla_q(ql_nope, q_pe, q_out)
+
+
+def test_concat_mla_q_rejects_unaligned_strided_views():
+    """Reject stride-1 views whose accessed rows break vectorized access alignment."""
+    ql_nope = torch.ones((1, 4, 512), dtype=torch.bfloat16, device="cuda")
+    q_pe = torch.ones((1, 4, 64), dtype=torch.bfloat16, device="cuda")
+    q_out = torch.empty((1, 4, 576), dtype=torch.bfloat16, device="cuda")
+
+    # stride(1) * 2 = 1026 B: not 16-byte aligned.
+    buf = torch.ones((1, 4, 513), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="ql_nope rows must be"):
+        ops.concat_mla_q(buf[:, :, :512], q_pe, q_out)
+
+    # +2 B base offset with 32-byte aligned strides.
+    buf = torch.ones((1, 4, 528), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="ql_nope rows must be"):
+        ops.concat_mla_q(buf[:, :, 1:513], q_pe, q_out)
+
+    # stride(1) * 2 = 130 B: not 4-byte aligned for the int loads.
+    buf = torch.ones((1, 4, 65), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="q_pe rows must be 4-byte aligned"):
+        ops.concat_mla_q(ql_nope, buf[:, :, :64], q_out)
+
+    # +2 B base offset with 4-byte aligned strides on q_pe.
+    buf = torch.ones((1, 4, 66), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="q_pe rows must be 4-byte aligned"):
+        ops.concat_mla_q(ql_nope, buf[:, :, 1:65], q_out)
+
+    # stride(1) * 2 = 1154 B: not 16-byte aligned for the vectorized stores.
+    buf = torch.zeros((1, 4, 577), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError, match="q_out rows must be"):
+        ops.concat_mla_q(ql_nope, q_pe, buf[:, :, :576])

@@ -2197,8 +2197,7 @@ void concat_mla_q(
   const int nope_dim = ql_nope.size(2);
   const int rope_dim = q_pe.size(2);
 
-  STD_TORCH_CHECK(nope_dim % 512 == 0,
-                  "nope_dim must be a multiple of 512, got ", nope_dim);
+  STD_TORCH_CHECK(nope_dim == 512, "nope_dim must be 512, got ", nope_dim);
   STD_TORCH_CHECK(rope_dim == 64, "rope_dim must be 64, got ", rope_dim);
   STD_TORCH_CHECK(q_out.size(2) == nope_dim + rope_dim);
 
@@ -2213,14 +2212,40 @@ void concat_mla_q(
 
   if (num_tokens == 0) return;
 
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      ql_nope.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+
+#ifdef USE_ROCM
+  constexpr int64_t nope_alignment = 16;
+#else
+  const int64_t nope_alignment =
+      (CUDA_VERSION >= 12090 && get_device_prop()->major >= 10) ? 32 : 16;
+#endif
+  const auto rows_aligned = [&](const torch::stable::Tensor& tensor,
+                                int64_t alignment) {
+    const int64_t elem_bytes = tensor.element_size();
+    return reinterpret_cast<std::uintptr_t>(tensor.const_data_ptr()) %
+                   alignment ==
+               0 &&
+           (num_tokens <= 1 ||
+            (tensor.stride(0) * elem_bytes) % alignment == 0) &&
+           (num_heads <= 1 ||
+            (tensor.stride(1) * elem_bytes) % alignment == 0);
+  };
+  STD_TORCH_CHECK(rows_aligned(ql_nope, nope_alignment),
+                  "ql_nope rows must be ", nope_alignment,
+                  "-byte aligned for the vectorized loads");
+  STD_TORCH_CHECK(rows_aligned(q_out, nope_alignment),
+                  "q_out rows must be ", nope_alignment,
+                  "-byte aligned for the vectorized stores");
+  STD_TORCH_CHECK(rows_aligned(q_pe, 4),
+                  "q_pe rows must be 4-byte aligned for the int loads");
+
   constexpr int warps_per_block = 8;
   const int total_warps = num_tokens * num_heads;
   const int grid_size = (total_warps + warps_per_block - 1) / warps_per_block;
   const int block_size = warps_per_block * 32;
-
-  const torch::stable::accelerator::DeviceGuard device_guard(
-      ql_nope.get_device_index());
-  const cudaStream_t stream = get_current_cuda_stream();
 
   VLLM_STABLE_DISPATCH_HALF_TYPES(ql_nope.scalar_type(), "concat_mla_q", [&] {
     vllm::ConcatMLAQKernel<scalar_t, 512><<<grid_size, block_size, 0, stream>>>(

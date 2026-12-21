@@ -3375,6 +3375,25 @@ def concat_mla_q(
         q_out: Output tensor [num_tokens, num_heads, nope_dim + rope_dim]
 
     """
+    if not torch.compiler.is_compiling():
+        num_tokens, num_heads, nope_dim = ql_nope.shape
+        if nope_dim != 512:
+            raise RuntimeError(f"nope_dim must be 512, got {nope_dim}")
+        for name, tensor, alignment in (
+            ("ql_nope", ql_nope, 16),
+            ("q_pe", q_pe, 4),
+            ("q_out", q_out, 16),
+        ):
+            elem_bytes = tensor.element_size()
+            if (
+                tensor.data_ptr() % alignment != 0
+                or (num_tokens > 1 and tensor.stride(0) * elem_bytes % alignment != 0)
+                or (num_heads > 1 and tensor.stride(1) * elem_bytes % alignment != 0)
+            ):
+                raise RuntimeError(
+                    f"{name} rows must be {alignment}-byte aligned for the "
+                    "vectorized loads/stores"
+                )
     torch.ops._C_cache_ops.concat_mla_q(ql_nope, q_pe, q_out)
 
 
