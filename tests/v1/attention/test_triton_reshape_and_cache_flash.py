@@ -159,3 +159,59 @@ def test_strided_key_value_matches_contiguous(gap_dim):
     assert torch.equal(vc, vc_ref)
     assert (key_parent[pool:] == CANARY).all()
     assert (val_parent[pool:] == CANARY).all()
+
+
+def test_head_major_layout_slot_bounds():
+    device = _device()
+    torch.manual_seed(0)
+    slots = [0, 5, NUM_SLOTS]
+    sm = torch.tensor(slots, dtype=torch.int64, device=device)
+    num_tokens = len(slots)
+    key = _randn(num_tokens, device=device)
+    value = _randn(num_tokens, device=device)
+
+    pack = 8
+    key_block = NUM_HEADS * (HEAD_SIZE // pack) * BLOCK_SIZE * pack
+    val_block = NUM_HEADS * HEAD_SIZE * BLOCK_SIZE
+    key_pool = NUM_BLOCKS * key_block
+    val_pool = NUM_BLOCKS * val_block
+    key_parent = torch.zeros(
+        key_pool + PAD_ROWS * key_block, dtype=torch.float16, device=device
+    )
+    val_parent = torch.zeros(
+        val_pool + PAD_ROWS * val_block, dtype=torch.float16, device=device
+    )
+    key_parent[key_pool:] = CANARY
+    val_parent[val_pool:] = CANARY
+    key_cache = key_parent[:key_pool].view(
+        NUM_BLOCKS, NUM_HEADS, HEAD_SIZE // pack, BLOCK_SIZE, pack
+    )
+    value_cache = val_parent[:val_pool].view(
+        NUM_BLOCKS, NUM_HEADS, HEAD_SIZE, BLOCK_SIZE
+    )
+
+    triton_reshape_and_cache_flash(
+        key=key,
+        value=value,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        slot_mapping=sm,
+        kv_cache_dtype="auto",
+        k_scale=torch.tensor(1.0, dtype=torch.float32, device=device),
+        v_scale=torch.tensor(1.0, dtype=torch.float32, device=device),
+    )
+
+    assert (key_parent[key_pool:] == CANARY).all()
+    assert (val_parent[val_pool:] == CANARY).all()
+    written = {slot for slot in slots if slot < NUM_SLOTS}
+    for slot in range(NUM_SLOTS):
+        block, offset = divmod(slot, BLOCK_SIZE)
+        if slot not in written:
+            assert (key_cache[block, :, :, offset, :] == 0).all()
+            assert (value_cache[block, :, :, offset] == 0).all()
+    for token, slot in enumerate(slots):
+        if slot in written:
+            block, offset = divmod(slot, BLOCK_SIZE)
+            expected_key = key[token].view(NUM_HEADS, HEAD_SIZE // pack, pack)
+            assert torch.equal(key_cache[block, :, :, offset, :], expected_key)
+            assert torch.equal(value_cache[block, :, :, offset], value[token])
