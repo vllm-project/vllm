@@ -154,10 +154,6 @@ budget. Optional prefetch backpressure does not disable formal reads.
 Unknown unsafe native I/O errors propagate while retaining their mappings;
 they must not be converted to ordinary misses.
 
-Existing configurations may keep `store_prefetch_backend: "memfd"` for
-compatibility. The former `"worker"` backend is no longer supported and is
-rejected at startup.
-
 ### Shared publication staging (candidate)
 
 The producer can reuse its registered P2P staging slab for Store publication.
