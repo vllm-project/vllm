@@ -67,7 +67,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
     _LocalDescs,
-    _MixedMemDescs,
     serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
@@ -2710,143 +2709,6 @@ def test_hisparse_dram_rank0_only_dram_only_read_completes(recv_worker):
     )
 
 
-def _remote_mixed_memory_worker():
-    """A device-only local worker reading a remote holding one DRAM and one
-    device region, each moving whole 10-byte blocks with remote rank 1."""
-    worker = object.__new__(NixlConnectorWorker)
-    worker.engine_id = "local"
-    worker.tp_rank = 0
-    worker.device_id = 0
-    worker.kv_caches_base_addr = {"local": {0: [100, 200]}}
-    worker.block_len_per_layer = worker.block_stride_per_layer = [10, 10]
-    worker.region_num_blocks = [2, 2]
-    worker._mixed_mem_types = False
-    worker._skip_dram_xfer = False
-    worker.region_mem_types = ["VRAM", "VRAM"]
-    worker.nixl_memory_type = "VRAM"
-    worker.use_mla = True
-    worker._has_mamba = False
-    worker._group_spec_types = (AttentionSpec,)
-    worker._remote_block_splits = {}
-    worker._local_desc_lists = {}
-    stage = remote_stage(worker, "D")
-    stage.pairs = region_pairs_by_index(2)
-    worker.group_pairs = {"D": [(0, 0)]}
-    stage.byte_ranges = [{1: [(0, 0, 10)]}] * 2
-    stage.region_num_blocks = [2, 2]
-    worker.nixl_wrapper = MagicMock()
-    worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
-    remote = SimpleNamespace(
-        engine_id="D",
-        kv_caches_base_addr=[500, 600],
-        block_lens=[10, 10],
-        block_strides=[10, 10],
-        region_mem_types=["DRAM", "VRAM"],
-        device_id=3,
-    )
-    return worker, stage, remote
-
-
-def test_mixed_memory_remote_descriptors_split_by_memory_type():
-    """A HiSparse decoder's host MLA regions get their own DRAM list."""
-    worker, stage, remote = _remote_mixed_memory_worker()
-
-    worker._prep_descs(remote, 1, "D1-agent", 1, stage)
-
-    assert stage.xfer_side_handles[1] == 33
-    dram_descs = stage.dram_descs[1]
-    assert dram_descs.dram_handle == 22
-    assert dram_descs.desc_is_dram.tolist() == [True, True, False, False]
-    assert dram_descs.desc_pos.tolist() == [0, 1, 0, 1]
-    remote_calls = worker.nixl_wrapper.prep_xfer_dlist.call_args_list[1:]
-    assert [call.args[0] for call in remote_calls] == ["D1-agent", "D1-agent"]
-    assert [call.kwargs["mem_type"] for call in remote_calls] == ["DRAM", "VRAM"]
-    assert [call.args[1].tolist() for call in remote_calls] == [
-        [[500, 10, 0, 10, 2]],
-        [[600, 10, 3, 10, 2]],
-    ]
-
-
-def test_shared_host_pool_dram_descriptors_target_owner_rank():
-    """A TP rank sharing its host pool reads it through the rank that
-    registered it, and its device regions through itself."""
-    worker, stage, remote = _remote_mixed_memory_worker()
-    owner = SimpleNamespace(kv_caches_base_addr=[700, 800], device_id=1)
-
-    worker._prep_descs(remote, 1, "D1-agent", 1, stage, ("D0-agent", owner))
-
-    remote_calls = worker.nixl_wrapper.prep_xfer_dlist.call_args_list[1:]
-    assert [call.args[0] for call in remote_calls] == ["D0-agent", "D1-agent"]
-    assert [call.args[1].tolist() for call in remote_calls] == [
-        [[700, 10, 0, 10, 2]],
-        [[600, 10, 3, 10, 2]],
-    ]
-
-
-def test_handshake_fetches_shared_host_pool_owner_metadata():
-    """Handshaking with a rank whose host pool another rank registered also
-    fetches that rank's metadata for the DRAM descriptors."""
-    worker = object.__new__(NixlConnectorWorker)
-    worker._is_csa_linear = False
-    worker.use_host_buffer = True
-    worker.transfer_topo = MagicMock()
-    worker.transfer_topo.handshake_target_ranks.return_value = [1]
-    rank1 = SimpleNamespace(dcp_size=1, dram_tp_rank=0)
-    rank0 = SimpleNamespace(dcp_size=1, dram_tp_rank=None)
-    query = MagicMock(side_effect=[(rank1, 0.1, 0.0), (rank0, 0.1, 0.0)])
-    add_agent = MagicMock(return_value="decoder1")
-
-    with (
-        patch.object(nixl.base_worker, "zmq_ctx"),
-        patch.object(worker, "_query_remote_metadata", query),
-        patch.object(worker, "add_remote_agent", add_agent),
-    ):
-        agents, _ = worker._nixl_handshake("localhost", 1234, 2, "decoder")
-
-    assert agents == {(0, 1): "decoder1"}
-    assert [c.args[3] for c in query.call_args_list] == [1, 0]
-    assert add_agent.call_args.kwargs["dram_owner_meta"] is rank0
-
-
-def test_read_from_mixed_memory_remote_splits_by_remote_memory(recv_worker):
-    """A device-only reader pulls a mixed remote's DRAM and device blocks
-    through the matching remote lists."""
-    worker = recv_worker
-    worker.nixl_wrapper.make_prepped_xfer.side_effect = [101, 102]
-    worker.nixl_wrapper.check_xfer_state.return_value = "DONE"
-    remote = _MixedMemDescs(
-        dram_handle=40,
-        desc_is_dram=np.array([True, True, False, False]),
-        desc_pos=np.array([0, 1, 0, 1]),
-    )
-
-    worker._read_blocks_mixed(
-        request_id="request",
-        local_descs=_LocalDescs(20, {}),
-        remote_xfer_side_handle=30,
-        remote_dram_descs=remote,
-        local_block_descs_ids=np.array([5, 6]),
-        remote_block_descs_ids=np.array([1, 2]),
-        notif_agent="decoder",
-        notif_id=b"request:1",
-    )
-
-    device_read, dram_read = worker.nixl_wrapper.make_prepped_xfer.call_args_list
-    assert dram_read.args[:2] == ("READ", 20)
-    assert dram_read.args[3] == 40
-    np.testing.assert_array_equal(dram_read.args[2], [5])
-    np.testing.assert_array_equal(dram_read.args[4], [1])
-    assert device_read.args[:2] == ("READ", 20)
-    assert device_read.args[3] == 30
-    np.testing.assert_array_equal(device_read.args[2], [6])
-    np.testing.assert_array_equal(device_read.args[4], [0])
-
-    assert worker.get_finished() == (set(), {"request"})
-    worker.nixl_wrapper.send_notif.assert_called_once_with(
-        "decoder", notif_msg=b"request:1"
-    )
-
-
 def test_telemetry_error_does_not_fail_a_completed_transfer(recv_worker):
     """A DONE transfer must survive a NIXL build whose telemetry raises.
 
@@ -2903,35 +2765,6 @@ def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
             dram_readers.append(tp_rank)
 
     assert dram_readers == list(range(0, tp_size, tp_size // nnodes))
-
-
-@pytest.mark.cpu_test
-def test_hisparse_shared_host_pool_advertises_node_host_leader():
-    """Each rank advertises its own node's host leader as the owner of its
-    DRAM regions: with 2 ranks per node, rank 3 reads through rank 2, which
-    registered and filled node 1's pool, not through rank 0."""
-    vllm_config = VllmConfig(
-        parallel_config=ParallelConfig(
-            tensor_parallel_size=4, nnodes=2, distributed_executor_backend="mp"
-        )
-    )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=1,
-        kv_cache_tensors=[],
-        kv_cache_groups=[],
-        hisparse_shared_host_pool=True,
-    )
-    dram_owners = []
-    for tp_rank in range(4):
-        worker = object.__new__(NixlConnectorWorker)
-        worker.vllm_config = vllm_config
-        worker.kv_cache_config = kv_cache_config
-        worker._mixed_mem_types = True
-        worker.tp_rank = tp_rank
-        worker._skip_dram_xfer = worker._leaves_dram_xfer_to_host_leader()
-        dram_owners.append(worker._dram_owner_tp_rank())
-
-    assert dram_owners == [None, 0, None, 2]
 
 
 @pytest.mark.parametrize(

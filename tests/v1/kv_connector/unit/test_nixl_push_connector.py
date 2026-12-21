@@ -475,7 +475,6 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.dcp_size = 1
         w.engine_id = "test-decode-engine"
         w._remote_agents = {}
-        w._dram_owner_agents = defaultdict(dict)
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
         w._invalid_remote_engines = set()
@@ -2070,7 +2069,6 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
     num_remote = len(metadata.kv_caches_base_addr)
     stage = remote_stage(worker, engine_id)
     stage.pairs = pairs
-    worker.group_pairs = {engine_id: sorted({(g, r) for _, _, g, r in pairs})}
     stage.byte_ranges = [
         {0: [(0, 0, worker.block_len_per_layer[local])]} for local in pair_locals(pairs)
     ]
@@ -2134,7 +2132,7 @@ def test_pairing_keeps_a_pp_stage_s_regions():
     metadata.region_group_ids = [0, 0, 1, 1]
     metadata.region_mem_types = ["VRAM"] * 4
 
-    pairs = worker._pair_regions(metadata)
+    pairs, worker.group_pairs[metadata.engine_id] = worker._pair_regions(metadata)
     assert (pair_remotes(pairs), pair_locals(pairs), pair_groups(pairs)) == (
         [0, 2],
         [0, 1],
@@ -2176,7 +2174,7 @@ def test_layer_descriptors_pair_layers_across_asymmetric_pp_split(
     )
     consumer.num_blocks = 4
     consumer.region_num_blocks = [*remote_num_blocks, remote_num_blocks[0]]
-    pairs = worker._pair_regions(consumer)
+    pairs, worker.group_pairs[consumer.engine_id] = worker._pair_regions(consumer)
 
     # L5 -> remote region 1, L4 -> 2, L3 -> 3; region 0 holds no local layer.
     assert (pair_remotes(pairs), pair_locals(pairs)) == ([1, 2, 3], [2, 1, 0])

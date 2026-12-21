@@ -11,7 +11,7 @@ import queue
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Collection, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -137,10 +137,8 @@ def _region_sort_key(layer_name: str) -> tuple[tuple[int, int | str], ...]:
     )
 
 
-# (remote region, local region, local cache group, remote cache group) of a pair
-# of regions holding the same layers. A region shared by several cache groups
-# pairs once per pair of groups.
-RegionPair = tuple[int, int, int, int]
+# (remote region, local region, index into the engine's group_pairs).
+RegionPair = tuple[int, int, int]
 
 
 # Max slack (s) kept before a remote lease deadline when heartbeating or reading:
@@ -174,6 +172,8 @@ class _RemoteStage:
     layers: list[str]
     # Number of blocks of each of the stage's regions.
     region_num_blocks: list[int]
+    # When reads span additional replicas, only the original peers get notified.
+    notify_ranks: set[int] | None = None
     # Remote TP rank -> prepped descriptor list of that rank's paired regions
     # (only the device regions when the rank also holds DRAM regions).
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
@@ -317,6 +317,7 @@ class NixlBaseConnectorWorker:
         remote_tp_size: int,
         remote_dcp_size: int,
         receiving: bool,
+        tp_metadata: dict[int, NixlAgentMetadata] | None = None,
     ) -> list[dict[int, list[tuple[int, int, int]]]]:
         """What each `(local region, cache group)` moves with each remote
         rank, from both sides' `slice_for_tp_transfer` views:
@@ -329,19 +330,26 @@ class NixlBaseConnectorWorker:
         assert self.transfer_topo is not None
         topo = self.transfer_topo
         tp_size, tp_rank = self.transfer_tp_size, self.transfer_tp_rank
-        remote_views_by_layer = {
-            name: deserialize_layer_meta_tensors(views)
-            for name, views in nixl_agent_meta.layer_meta_tensors.items()
-        }
+        peers = tp_metadata or dict.fromkeys(range(remote_tp_size), nixl_agent_meta)
         all_ranges = []
         for local, group in regions:
             # A region's layers view the same blocks: any one stands for all.
             name = self.region_members[local][0]
             spec = self._layer_specs[name]
-            if name not in remote_views_by_layer:
+            # Pair only the ranks that registered this layer.
+            ranks = [r for r, peer in peers.items() if name in peer.layer_meta_tensors]
+            if not ranks:
                 raise ValueError(f"The remote advertised no views of {name!r}.")
+            if len(ranks) == remote_tp_size:
+                serialized = nixl_agent_meta.layer_meta_tensors[name]
+            else:
+                if remote_dcp_size != 1:
+                    raise NotImplementedError("Partial layer registration with DCP")
+                serialized = peers[ranks[0]].layer_meta_tensors[name]
+                if any(peers[r].layer_meta_tensors[name] != serialized for r in ranks):
+                    raise ValueError(f"Different replica layouts for {name!r}.")
             views, contiguous = self._layer_views[name]
-            remote_views = remote_views_by_layer[name]
+            remote_views = deserialize_layer_meta_tensors(serialized)
 
             # Block size and layout: the transfer block. The receiver decides
             # where bytes land; a sender pairs the views of its cache with the
@@ -396,15 +404,15 @@ class NixlBaseConnectorWorker:
                 tp_size // group_size,
                 tp_rank // group_size,
                 remote_views,
-                remote_tp_size // remote_group_size,
+                len(ranks) // remote_group_size,
                 receiving=receiving,
             )
             # DCP: of a paired group, the ranks that hold blocks of a request
             # in common with this rank.
             pairs_by_rank = {
-                rank: pairs_by_group[rank // remote_group_size]
-                for rank in range(remote_tp_size)
-                if rank // remote_group_size in pairs_by_group
+                rank: pairs_by_group[i // remote_group_size]
+                for i, rank in enumerate(ranks)
+                if i // remote_group_size in pairs_by_group
                 and topo.shares_blocks(rank, remote_dcp)
             }
 
@@ -482,13 +490,13 @@ class NixlBaseConnectorWorker:
         starts = stage.desc_starts[remote_rank]
         local_ids: list[np.ndarray] = []
         remote_ids: list[np.ndarray] = []
-        for group_pair, local_blocks in enumerate(local_block_ids):
-            if not len(local_blocks) or group_pair not in starts:
+        for group, local_blocks in enumerate(local_block_ids):
+            if not len(local_blocks) or group not in starts:
                 continue
-            local_starts, remote_starts = starts[group_pair]
+            local_starts, remote_starts = starts[group]
             # NIXL takes int32 ids without a conversion copy.
             local_blocks = np.asarray(local_blocks, dtype=np.int32)
-            remote_blocks = np.asarray(remote_block_ids[group_pair], dtype=np.int32)
+            remote_blocks = np.asarray(remote_block_ids[group], dtype=np.int32)
             local_ids.append((local_starts[:, None] + local_blocks).ravel())
             remote_ids.append((remote_starts[:, None] + remote_blocks).ravel())
         if len(local_ids) == 1:
@@ -537,9 +545,9 @@ class NixlBaseConnectorWorker:
 
     def _pair_regions(
         self, nixl_agent_meta: NixlAgentMetadata, remote_pp_stage: bool = False
-    ) -> list[RegionPair]:
-        """Pair a peer's regions with the local ones through the layers both
-        hold.
+    ) -> tuple[list[RegionPair], list[tuple[int, int]]]:
+        """Pair regions through shared layers and index their (local, remote)
+        cache groups so each pair uses the right block lists.
 
         The peer must hold every local layer; layers only the peer holds are
         skipped on a PP stage, which holds a slice of them.
@@ -568,7 +576,8 @@ class NixlBaseConnectorWorker:
         remote_layer_groups = nixl_agent_meta.layer_group_ids
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
 
-        pairs: dict[RegionPair, None] = {}
+        pairs: dict[tuple[int, int, int, int], None] = {}
+        remote_groups_by_group: dict[int, set[int]] = defaultdict(set)
         layers: set[str] = set()
         for remote, layer_names in enumerate(nixl_agent_meta.region_members):
             for layer_name in layer_names:
@@ -588,6 +597,7 @@ class NixlBaseConnectorWorker:
                 remote_group = remote_layer_groups.get(layer_name)
                 if remote_group is None:
                     remote_group = remote_groups[remote] if remote_groups else group
+                remote_groups_by_group[group].add(remote_group)
                 pairs[(remote, local, group, remote_group)] = None
         missing = self._region_by_layer.keys() - layers
         if missing and not remote_pp_stage:
@@ -603,7 +613,16 @@ class NixlBaseConnectorWorker:
                 "cache groups than this worker; use the same KV cache plan on P "
                 "and D."
             )
-        return list(pairs)
+        # Keep a slot even for groups absent from this PP stage.
+        group_pairs = [
+            (group, remote_group)
+            for group in range(len(self._group_spec_types))
+            for remote_group in sorted(remote_groups_by_group[group] or {group})
+        ]
+        index = {pair: i for i, pair in enumerate(group_pairs)}
+        return [
+            (remote, local, index[g, rg]) for remote, local, g, rg in pairs
+        ], group_pairs
 
     def _groups_match(self, engine_id: EngineId) -> bool:
         """Whether every paired layer is in the same cache group on both
@@ -771,11 +790,6 @@ class NixlBaseConnectorWorker:
         # non-PP remote uses pp_rank 0, i.e. (0, tp_rank).
         self._remote_agents: dict[EngineId, dict[tuple[int, int], str]] = defaultdict(
             dict
-        )
-        # Agents loaded only to read a shared HiSparse host pool that another
-        # remote rank registered; they get no notifications.
-        self._dram_owner_agents: dict[EngineId, dict[tuple[int, int], str]] = (
-            defaultdict(dict)
         )
         # Failed reads need a local metadata probe; invalid peers wait for drain.
         self._failed_remote_engines: set[EngineId] = set()
@@ -1072,9 +1086,7 @@ class NixlBaseConnectorWorker:
         # Layer -> its `slice_for_tp_transfer` views, in bytes from its first
         # block, and whether each of its blocks is contiguous.
         self._layer_views: dict[str, tuple[dict[str, torch.Tensor], bool]] = {}
-        # Per engine, the (local, remote) cache group pairs whose blocks move
-        # together: those of the layers each pair holds (`_pair_regions`). A
-        # local group none of whose layers pair pairs with itself.
+        # Each (local, remote) group pair moves its own lists of block ids.
         self.group_pairs: dict[EngineId, list[tuple[int, int]]] = {}
         # Per engine and cache group pair, the remote ranks its blocks move
         # with.
@@ -1138,11 +1150,8 @@ class NixlBaseConnectorWorker:
         if not self.use_host_buffer:
             current_platform.set_device(self.device_id)
 
-        # When target instance TP > local TP, we need to perform multiple
-        # handshakes. Do it in a single background job for simplicity.
-        # Regardless, only handshake with the remote TP rank(s) that current
-        # local rank will read from. Note that With homogeneous TP,
-        # this happens to be the same single rank_i.
+        # Pull readers discover registered views on every TP rank. Only the
+        # topology-selected peers expect completion notifications.
         assert self.transfer_topo is not None
         p_remote_ranks = self.transfer_topo.handshake_target_ranks(
             remote_tp_size, remote_dcp_size
@@ -1155,26 +1164,114 @@ class NixlBaseConnectorWorker:
         best_rtt = float("inf")
         best_offset: float | None = None
 
+        discover = self._TRANSFER_MODE == "pull" and not notif_agents_only
+        ranks = range(remote_tp_size) if discover else p_remote_ranks
+        has_other_ranks = len(ranks) > len(p_remote_ranks)
+        stages: dict[int, dict[int, NixlAgentMetadata]] = defaultdict(dict)
         with zmq_ctx(zmq.REQ, path) as sock:
             for remote_pp_rank, remote_rank in itertools.product(
-                range(remote_pp_size), p_remote_ranks
+                range(remote_pp_size), ranks
             ):
-                metadata, rtt, offset = self._query_remote_metadata(
-                    sock, path, remote_pp_rank, remote_rank, expected_engine_id
+                logger.debug(
+                    "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
+                    path,
+                    remote_pp_rank,
+                    remote_rank,
                 )
+
+                # Send query for the request.
+                msg = msgspec.msgpack.encode(
+                    (GET_META_MSG, remote_pp_rank, remote_rank)
+                )
+                # Set receive timeout to 5 seconds to avoid hanging on dead server
+                sock.setsockopt(zmq.RCVTIMEO, 5000)  # milliseconds
+                start_time = time.perf_counter()
+                sock.send(msg)
+                reply_parts = sock.recv_multipart()
+                recv_time = time.perf_counter()
+                assert len(reply_parts) == 2
+                handshake_bytes = reply_parts[0]
+
+                remote_perf = msgspec.msgpack.decode(reply_parts[1])
+                rtt = recv_time - start_time
                 if rtt < best_rtt:
                     best_rtt = rtt
-                    best_offset = offset
-                dram_owner_meta = None
-                dram_tp_rank = metadata.dram_tp_rank
+                    best_offset = remote_perf - (start_time + recv_time) / 2
+
+                # Decode handshake payload to get compatibility hash
+                handshake_decoder = msgspec.msgpack.Decoder(NixlHandshakePayload)
+                try:
+                    handshake_payload = handshake_decoder.decode(handshake_bytes)
+                except (msgspec.DecodeError, msgspec.ValidationError) as e:
+                    raise RuntimeError(
+                        f"Failed to decode NixlHandshakePayload. This likely indicates "
+                        f"an incompatibility between connector version. Error: {e}"
+                    ) from e
+
+                got_metadata_time = time.perf_counter()
+                logger.debug(
+                    "NIXL handshake: get metadata took: %s",
+                    got_metadata_time - start_time,
+                )
+
+                # Check compatibility hash BEFORE decoding agent metadata
+                assert self.compat_hash is not None
                 if (
-                    not notif_agents_only
-                    and dram_tp_rank is not None
-                    and dram_tp_rank != remote_rank
+                    self.enforce_compat_hash
+                    and handshake_payload.compatibility_hash != self.compat_hash
                 ):
-                    dram_owner_meta, _, _ = self._query_remote_metadata(
-                        sock, path, remote_pp_rank, dram_tp_rank, expected_engine_id
+                    local_factors = get_nixl_compatibility_factors(
+                        self.vllm_config,
+                        self._compat_backend_name(),
+                        transfer_mode=self._TRANSFER_MODE,
                     )
+                    raise RuntimeError(
+                        f"NIXL compatibility hash mismatch. "
+                        f"Local: {self.compat_hash}, "
+                        f"Remote: {handshake_payload.compatibility_hash}. "
+                        f"Local factors: {local_factors}. "
+                        f"Compare with the remote factors logged at DEBUG. "
+                        f"Disable this check using "
+                        f'--kv-transfer-config \'{{"kv_connector_extra_config": '
+                        f'{{"enforce_handshake_compat": false}}}}\''
+                    )
+
+                logger.info(
+                    "NIXL compatibility check passed (hash: %s)",
+                    handshake_payload.compatibility_hash,
+                )
+
+                # Decode agent metadata
+                metadata_decoder = msgspec.msgpack.Decoder(NixlAgentMetadata)
+                try:
+                    metadata = metadata_decoder.decode(
+                        handshake_payload.agent_metadata_bytes
+                    )
+                except (msgspec.DecodeError, msgspec.ValidationError) as e:
+                    # This should not happen if hash matched
+                    raise RuntimeError(
+                        f"Failed to decode NixlAgentMetadata. Error: {e}"
+                    ) from e
+
+                validate_remote_parallel_config(self.pcp_size, self.dcp_size, metadata)
+                if self._TRANSFER_MODE == "push":
+                    validate_push_block_sizes(self, metadata)
+
+                # Ensure engine id matches.
+                if metadata.engine_id != expected_engine_id:
+                    raise RuntimeError(
+                        f"Remote NIXL agent engine ID mismatch. "
+                        f"Expected {expected_engine_id},"
+                        f"received {metadata.engine_id}."
+                    )
+
+                stages[remote_pp_rank][remote_rank] = metadata
+
+        for remote_pp_rank, tp_metadata in stages.items():
+            targets = deque(p_remote_ranks)
+            while targets:
+                remote_rank = targets.popleft()
+                metadata = tp_metadata[remote_rank]
                 got_metadata_time = time.perf_counter()
 
                 # Register Remote agent.
@@ -1190,7 +1287,7 @@ class NixlBaseConnectorWorker:
                         metadata.dcp_size,
                         remote_pp_rank=remote_pp_rank,
                         remote_pp_size=remote_pp_size,
-                        dram_owner_meta=dram_owner_meta,
+                        tp_metadata=tp_metadata if discover else None,
                     )
                 setup_agent_time = time.perf_counter()
                 logger.debug(
@@ -1201,105 +1298,16 @@ class NixlBaseConnectorWorker:
                 remote_ranks = (remote_pp_rank, remote_rank)
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
+                # The first agent plans all reads for this stage.
+                if has_other_ranks and remote_rank == p_remote_ranks[0]:
+                    stage = self._remote_stages[expected_engine_id][remote_pp_rank]
+                    sources = set().union(*stage.byte_ranges)
+                    if extra := sources.difference(p_remote_ranks):
+                        stage.notify_ranks = set(p_remote_ranks)
+                        targets.extend(sorted(extra))
+
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
-
-    def _query_remote_metadata(
-        self,
-        sock: zmq.Socket,
-        path: str,
-        remote_pp_rank: int,
-        remote_rank: int,
-        expected_engine_id: str,
-    ) -> tuple[NixlAgentMetadata, float, float]:
-        """Fetch and validate one remote rank's agent metadata.
-
-        Returns the metadata, the query's round-trip time, and the clock
-        offset to the peer it implies.
-        """
-        logger.debug(
-            "Querying metadata on path: %s at remote pp rank %s, tp rank %s",
-            path,
-            remote_pp_rank,
-            remote_rank,
-        )
-
-        # Send query for the request.
-        msg = msgspec.msgpack.encode((GET_META_MSG, remote_pp_rank, remote_rank))
-        # Set receive timeout to 5 seconds to avoid hanging on dead server
-        sock.setsockopt(zmq.RCVTIMEO, 5000)  # milliseconds
-        start_time = time.perf_counter()
-        sock.send(msg)
-        reply_parts = sock.recv_multipart()
-        recv_time = time.perf_counter()
-        assert len(reply_parts) == 2
-        handshake_bytes = reply_parts[0]
-
-        remote_perf = msgspec.msgpack.decode(reply_parts[1])
-        rtt = recv_time - start_time
-
-        # Decode handshake payload to get compatibility hash
-        handshake_decoder = msgspec.msgpack.Decoder(NixlHandshakePayload)
-        try:
-            handshake_payload = handshake_decoder.decode(handshake_bytes)
-        except (msgspec.DecodeError, msgspec.ValidationError) as e:
-            raise RuntimeError(
-                f"Failed to decode NixlHandshakePayload. This likely indicates "
-                f"an incompatibility between connector version. Error: {e}"
-            ) from e
-
-        logger.debug(
-            "NIXL handshake: get metadata took: %s",
-            time.perf_counter() - start_time,
-        )
-
-        # Check compatibility hash BEFORE decoding agent metadata
-        assert self.compat_hash is not None
-        if (
-            self.enforce_compat_hash
-            and handshake_payload.compatibility_hash != self.compat_hash
-        ):
-            local_factors = get_nixl_compatibility_factors(
-                self.vllm_config,
-                self._compat_backend_name(),
-                transfer_mode=self._TRANSFER_MODE,
-            )
-            raise RuntimeError(
-                f"NIXL compatibility hash mismatch. "
-                f"Local: {self.compat_hash}, "
-                f"Remote: {handshake_payload.compatibility_hash}. "
-                f"Local factors: {local_factors}. "
-                f"Compare with the remote factors logged at DEBUG. "
-                f"Disable this check using "
-                f'--kv-transfer-config \'{{"kv_connector_extra_config": '
-                f'{{"enforce_handshake_compat": false}}}}\''
-            )
-
-        logger.info(
-            "NIXL compatibility check passed (hash: %s)",
-            handshake_payload.compatibility_hash,
-        )
-
-        # Decode agent metadata
-        metadata_decoder = msgspec.msgpack.Decoder(NixlAgentMetadata)
-        try:
-            metadata = metadata_decoder.decode(handshake_payload.agent_metadata_bytes)
-        except (msgspec.DecodeError, msgspec.ValidationError) as e:
-            # This should not happen if hash matched
-            raise RuntimeError(f"Failed to decode NixlAgentMetadata. Error: {e}") from e
-
-        validate_remote_parallel_config(self.pcp_size, self.dcp_size, metadata)
-        if self._TRANSFER_MODE == "push":
-            validate_push_block_sizes(self, metadata)
-
-        # Ensure engine id matches.
-        if metadata.engine_id != expected_engine_id:
-            raise RuntimeError(
-                f"Remote NIXL agent engine ID mismatch. "
-                f"Expected {expected_engine_id},"
-                f"received {metadata.engine_id}."
-            )
-        return metadata, rtt, remote_perf - (start_time + recv_time) / 2
 
     def _add_notif_only_remote_agent(
         self,
@@ -1765,7 +1773,6 @@ class NixlBaseConnectorWorker:
             region_num_blocks=self.region_num_blocks,
             region_group_ids=self.region_group_ids,
             region_mem_types=self.region_mem_types,
-            dram_tp_rank=self._dram_owner_tp_rank(),
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
@@ -1775,8 +1782,10 @@ class NixlBaseConnectorWorker:
                 for name in names
             },
             layer_meta_tensors={
-                name: serialize_layer_meta_tensors(views)
-                for name, (views, _) in self._layer_views.items()
+                name: serialize_layer_meta_tensors(self._layer_views[name][0])
+                for names, mem_type in zip(self.region_members, self.region_mem_types)
+                if mem_type in self._registration_ranges
+                for name in names
             },
         )
         # Wrap metadata in payload with hash for defensive decoding
@@ -1859,7 +1868,6 @@ class NixlBaseConnectorWorker:
         remote_agent_name: str,
         block_size_ratio: int,
         stage: _RemoteStage,
-        dram_owner: tuple[str, NixlAgentMetadata] | None = None,
     ) -> None:
         """Prepare the local and remote desc lists moving each region pair's
         byte ranges, one strided desc per range and block. Byte ranges of a
@@ -1867,10 +1875,8 @@ class NixlBaseConnectorWorker:
         desc (e.g. adjacent TP shards, or layers laid out back to back in a
         block).
 
-        A remote rank holding both DRAM and device regions (a HiSparse
-        decoder's host MLA KV) gets one remote list per memory type.
-        `dram_owner` (agent, metadata) is the remote rank that registered its
-        DRAM regions, when it is another rank: those are read through it."""
+        A remote rank holding both DRAM and device regions gets one remote
+        list per memory type."""
         pairs = stage.pairs
         remote_split = self._remote_block_splits.get(nixl_agent_meta.engine_id, 1)
         local_regions = list(
@@ -1893,20 +1899,15 @@ class NixlBaseConnectorWorker:
         remote_mem_types = (
             nixl_agent_meta.region_mem_types or [self.nixl_memory_type] * num_remote
         )
-        group_pair_index = {
-            pair: i
-            for i, pair in enumerate(self.group_pairs[nixl_agent_meta.engine_id])
-        }
+        group_pairs = self.group_pairs[nixl_agent_meta.engine_id]
         # Every range moved, as its address in the first block of each side and
         # then the region and offset it is at there. Ranges are listed with
-        # those they can coalesce with: of a remote rank and cache group pair,
-        # in blocks that repeat alike.
+        # those they can coalesce with: of a remote rank and cache group, in
+        # blocks that repeat alike.
         moved: dict[tuple, list[tuple]] = defaultdict(list)
-        for (remote, local, group, remote_group), ranges_by_rank in zip(
-            pairs, stage.byte_ranges
-        ):
-            group_pair = group_pair_index[group, remote_group]
-            ssm = _is_ssm_spec(self._group_spec_types[group])
+        for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+            local_group, _ = group_pairs[group]
+            ssm = _is_ssm_spec(self._group_spec_types[local_group])
             units = (1, 1) if ssm else (block_size_ratio, remote_split)
             addr, _, *blocks = local_regions[local]
             remote_addr, _, *remote_blocks = remote_regions[remote]
@@ -1920,18 +1921,16 @@ class NixlBaseConnectorWorker:
                 for offset, remote_offset, num_bytes in ranges:
                     start = addr + offset, remote_addr + remote_offset
                     at = (local, offset), (remote, remote_offset)
-                    moved[rank, group_pair, units, alike].append(
-                        (*start, num_bytes, *at)
-                    )
+                    moved[rank, group, units, alike].append((*start, num_bytes, *at))
         # Ranges that follow each other on both sides move as one: the shards
         # a rank holds next to each other, and the pages that the layers of a
         # cache group hold back to back in a block-outermost block, which
         # then moves as one desc, not one per layer.
-        # (remote rank, cache group pair, local and remote byte range) of every
+        # (remote rank, cache group, local and remote byte range) of every
         # range moved; the local list holds every rank's.
         xfers = [
-            (rank, group_pair, (*ours, n, ratio), (*theirs, n, split))
-            for (rank, group_pair, (ratio, split), _), ranges in moved.items()
+            (rank, group, (*ours, n, ratio), (*theirs, n, split))
+            for (rank, group, (ratio, split), _), ranges in moved.items()
             for _, _, n, ours, theirs in coalesce_byte_ranges(ranges)
         ]
         if not xfers:
@@ -1970,29 +1969,32 @@ class NixlBaseConnectorWorker:
         stage.local_descs = local_descs = self._local_desc_lists[local_ranges]
 
         rank_xfers = [
-            (group_pair, local_range, remote_range)
-            for rank, group_pair, local_range, remote_range in xfers
+            (group, local_range, remote_range)
+            for rank, group, local_range, remote_range in xfers
             if rank == remote_tp_rank
         ]
-        remote_ranges = [remote_range for _, _, remote_range in rank_xfers]
         descs, remote_starts, remote_rows = self._byte_range_descs(
-            remote_ranges, remote_regions, nixl_agent_meta.device_id
+            [remote_range for _, _, remote_range in rank_xfers],
+            remote_regions,
+            nixl_agent_meta.device_id,
         )
-        # Per cache group pair, the first desc id of each of its ranges on each
+        # Per cache group, the first desc id of each of its ranges on each
         # side, so a request's desc ids are one add away from its block ids.
-        starts_by_pair: dict[int, list[tuple[int, int]]] = defaultdict(list)
-        for group_pair, local_range, remote_range in rank_xfers:
-            starts_by_pair[group_pair].append(
+        starts_by_group: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for group, local_range, remote_range in rank_xfers:
+            starts_by_group[group].append(
                 (local_descs.starts[local_range], remote_starts[remote_range])
             )
         rank_starts = stage.desc_starts[remote_tp_rank] = {}
-        for group_pair, pair_starts in starts_by_pair.items():
-            local_ids, remote_ids = np.array(pair_starts, dtype=np.int32).T.copy()
-            rank_starts[group_pair] = (local_ids, remote_ids)
+        for group, group_starts in starts_by_group.items():
+            local_ids, remote_ids = np.array(group_starts, dtype=np.int32).T.copy()
+            rank_starts[group] = (local_ids, remote_ids)
         if not len(descs):
             return
-        paired_mem_types = {remote_mem_types[remote] for remote, *_ in pairs}
+        paired_mem_types = {remote_mem_types[r] for r in remote_rows}
         if len(paired_mem_types) == 1:
+            if paired_mem_types == {"DRAM"}:
+                descs[:, 2] = 0
             handle = self.nixl_wrapper.prep_xfer_dlist(
                 remote_agent_name, descs, mem_type=paired_mem_types.pop()
             )
@@ -2007,24 +2009,10 @@ class NixlBaseConnectorWorker:
         row_is_dram = np.array(
             [remote_mem_types[r] == "DRAM" for r in remote_rows], dtype=bool
         )
-        dram_agent, dram_descs = remote_agent_name, descs
-        if dram_owner is not None:
-            dram_agent, owner_meta = dram_owner
-            assert len(owner_meta.kv_caches_base_addr) == num_remote
-            owner_regions = [
-                (base_addr, *region[1:])
-                for base_addr, region in zip(
-                    owner_meta.kv_caches_base_addr, remote_regions
-                )
-            ]
-            dram_descs, _, _ = self._byte_range_descs(
-                remote_ranges, owner_regions, owner_meta.device_id
-            )
-            self._split_descs_by_memory(dram_descs, row_is_dram)
         desc_is_dram, desc_pos = self._split_descs_by_memory(descs, row_is_dram)
         stage.dram_descs[remote_tp_rank] = _MixedMemDescs(
             dram_handle=self.nixl_wrapper.prep_xfer_dlist(
-                dram_agent, dram_descs[row_is_dram], mem_type="DRAM"
+                remote_agent_name, descs[row_is_dram], mem_type="DRAM"
             ),
             desc_is_dram=desc_is_dram,
             desc_pos=desc_pos,
@@ -2125,13 +2113,10 @@ class NixlBaseConnectorWorker:
         remote_dcp_size: int = 1,
         remote_pp_rank: int = 0,
         remote_pp_size: int = 1,
-        dram_owner_meta: NixlAgentMetadata | None = None,
+        tp_metadata: dict[int, NixlAgentMetadata] | None = None,
     ) -> str:
         """Add the remote NIXL agent and prepare the descriptors for reading cache
         blocks from remote.
-
-        `dram_owner_meta` is the metadata of the remote rank that registered
-        this rank's DRAM regions (`dram_tp_rank`), when it is another rank.
 
         A PP-sharded remote registers each stage separately: every stage holds a
         slice of the layers and is read into the local regions holding them.
@@ -2205,10 +2190,12 @@ class NixlBaseConnectorWorker:
                 )
         if remote_pp_size > 1:
             check_remote_pp_supported(self, nixl_agent_meta)
-        pairs = self._pair_regions(nixl_agent_meta, remote_pp_stage=remote_pp_size > 1)
-        if remote_pp_size > 1 and any(
-            group != remote_group for _, _, group, remote_group in pairs
-        ):
+        pairs, group_pairs = self._pair_regions(
+            nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
+        )
+        if self.group_pairs.setdefault(engine_id, group_pairs) != group_pairs:
+            raise RuntimeError(f"Engine {engine_id} ranks disagree on KV cache groups.")
+        if remote_pp_size > 1 and not self._groups_match(engine_id):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires the same "
                 "KV cache groups on both sides."
@@ -2219,16 +2206,6 @@ class NixlBaseConnectorWorker:
         stage = self._add_remote_stage(
             nixl_agent_meta, pairs, remote_pp_rank, remote_pp_size
         )
-        # Every stage adds the pairs of the groups it holds.
-        remote_groups_by_group: dict[int, set[int]] = defaultdict(set)
-        for pp_stage in self._remote_stages[engine_id].values():
-            for _, _, group, remote_group in pp_stage.pairs:
-                remote_groups_by_group[group].add(remote_group)
-        group_pairs = self.group_pairs[engine_id] = [
-            (group, remote_group)
-            for group in range(len(self._group_spec_types))
-            for remote_group in sorted(remote_groups_by_group[group] or {group})
-        ]
 
         ### Register remote engine in TransferTopology (idempotent).
         transfer_info = EngineTransferInfo(
@@ -2260,11 +2237,9 @@ class NixlBaseConnectorWorker:
         transfer_topo.register_remote_engine(engine_id, transfer_info)
         logger.info("Transfer plan: %s", transfer_topo.describe(engine_id))
 
-        remote_agent_name = self._dram_owner_agents[engine_id].pop(remote_ranks, None)
-        if remote_agent_name is None:
-            remote_agent_name = self.nixl_wrapper.add_remote_agent(
-                nixl_agent_meta.agent_metadata
-            )
+        remote_agent_name = self.nixl_wrapper.add_remote_agent(
+            nixl_agent_meta.agent_metadata
+        )
 
         self.dst_num_blocks.setdefault(engine_id, nixl_agent_meta.num_blocks)
 
@@ -2286,55 +2261,26 @@ class NixlBaseConnectorWorker:
         if not stage.byte_ranges:
             stage.byte_ranges = self._tp_byte_ranges(
                 nixl_agent_meta,
-                [(local, group) for _, local, group, _ in pairs],
+                [(local, group_pairs[group][0]) for _, local, group in pairs],
                 remote_tp_size,
                 remote_dcp_size,
                 receiving=self._TRANSFER_MODE == "pull",
+                tp_metadata=tp_metadata,
             )
-            # Every stage adds the ranks its cache group pairs move with.
-            group_pair_index = {pair: i for i, pair in enumerate(group_pairs)}
+            # Every stage adds the ranks its cache groups move with.
             source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
             source_ranks += [set() for _ in group_pairs[len(source_ranks) :]]
-            for (_, _, group, remote_group), ranges_by_rank in zip(
-                pairs, stage.byte_ranges
-            ):
-                source_ranks[group_pair_index[group, remote_group]].update(
-                    ranges_by_rank
-                )
+            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
+                source_ranks[group].update(ranges_by_rank)
             self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
-        dram_owner = None
-        if dram_owner_meta is not None:
-            assert nixl_agent_meta.dram_tp_rank is not None
-            dram_owner = (
-                self._dram_owner_agent(
-                    dram_owner_meta, remote_pp_rank, nixl_agent_meta.dram_tp_rank
-                ),
-                dram_owner_meta,
-            )
         self._prep_descs(
             nixl_agent_meta,
             remote_tp_rank,
             remote_agent_name,
             block_size_ratio,
             stage,
-            dram_owner,
         )
         return remote_agent_name
-
-    def _dram_owner_agent(
-        self, owner_meta: NixlAgentMetadata, remote_pp_rank: int, owner_tp_rank: int
-    ) -> str:
-        """The agent of the remote rank that registered a shared HiSparse host
-        pool, loaded once per engine."""
-        engine_id = owner_meta.engine_id
-        owner_ranks = (remote_pp_rank, owner_tp_rank)
-        agent_name = self._remote_agents.get(engine_id, {}).get(
-            owner_ranks
-        ) or self._dram_owner_agents[engine_id].get(owner_ranks)
-        if agent_name is None:
-            agent_name = self.nixl_wrapper.add_remote_agent(owner_meta.agent_metadata)
-            self._dram_owner_agents[engine_id][owner_ranks] = agent_name
-        return agent_name
 
     def _add_remote_stage(
         self,
@@ -2589,13 +2535,6 @@ class NixlBaseConnectorWorker:
             skip,
         )
         return skip
-
-    def _dram_owner_tp_rank(self) -> int | None:
-        """The TP rank whose agent registered this rank's DRAM regions, when it
-        is another rank: the node's HiSparse host leader."""
-        if not self._skip_dram_xfer:
-            return None
-        return get_hisparse_host_leader_rank(self.vllm_config, self.tp_rank)
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Get transfers that completed on this specific worker.
@@ -3147,7 +3086,7 @@ class NixlBaseConnectorWorker:
         prefill_block_ids: BlockIds,
         decode_physical_per_logical: int,
         prefill_physical_per_logical: int,
-        decode_group_ids: Sequence[int] | None = None,
+        prefill_group_ids: Sequence[int] | None = None,
     ) -> tuple[BlockIds, BlockIds]:
         """Trim block ID lists so only the uncomputed suffix is transferred.
 
@@ -3167,12 +3106,14 @@ class NixlBaseConnectorWorker:
         groups end-trim to the uncomputed suffix when physical-per-logical
         matches.
 
-        List `i` of each side holds blocks of decode cache group
-        `decode_group_ids[i]` (group `i` by default) and the prefill blocks
-        they pair with.
+        Each decode group `i` pairs with prefill group `prefill_group_ids[i]`,
+        the one holding the same layers on that side (`_pair_regions`); the
+        same group by default. The returned lists are indexed by decode group.
         """
-        group_ids = decode_group_ids or range(len(decode_block_ids))
-        prefill_block_ids = list(prefill_block_ids)
+        if prefill_group_ids is None:
+            prefill_block_ids = list(prefill_block_ids)
+        else:
+            prefill_block_ids = [prefill_block_ids[g] for g in prefill_group_ids]
         # Partial prefix cache hit: just transfer uncomputed blocks.
         # Skip mamba groups — their blocks represent full state (conv+ssm),
         # not per-token data, so trimming would corrupt the transfer.
@@ -3201,7 +3142,7 @@ class NixlBaseConnectorWorker:
             for i, prefill_group in enumerate(prefill_block_ids):
                 num_decode_blocks = len(decode_block_ids[i])
                 num_prefill_blocks = len(prefill_group)
-                if _is_ssm_spec(self._group_spec_types[group_ids[i]]):
+                if _is_ssm_spec(self._group_spec_types[i]):
                     if num_decode_blocks == num_prefill_blocks:
                         continue
                     # Only state-bearing slots reach here, normally just one
@@ -3444,11 +3385,10 @@ class NixlBaseConnectorWorker:
         # Pop under the handshake lock; NIXL teardown stays outside it.
         with self._handshake_lock:
             agents = self._remote_agents.pop(engine_id)
-            dram_owner_agents = self._dram_owner_agents.pop(engine_id, {})
             for address, eid in list(self._engine_by_address.items()):
                 if eid == engine_id:
                     del self._engine_by_address[address]
-        for agent_name in [*agents.values(), *dram_owner_agents.values()]:
+        for agent_name in agents.values():
             self.nixl_wrapper.remove_remote_agent(agent_name)
 
         self._failed_remote_engines.discard(engine_id)
