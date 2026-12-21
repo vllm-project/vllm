@@ -37,6 +37,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     uses_separate_workspace_lane = True
     # DSpark predicts acceptance with its own confidence head.
     adaptive_verification_uses_draft_logits = False
+    supports_skip_drafts = True
     supports_pcp = True
 
     @classmethod

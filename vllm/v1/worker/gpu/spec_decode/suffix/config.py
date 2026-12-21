@@ -19,6 +19,11 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
     prefer_dense_token_history = True
     # Confidences come from acceptance rates learned online, not draft logits.
     adaptive_verification_uses_draft_logits = False
+    # Suffix matching is a ~20us CPU trie lookup whose skip path saves no GPU
+    # drafting latency; AV G=0 already zeros verification cost without blinding
+    # suffix history updates.
+    supports_adaptive_verification = True
+    supports_skip_drafts = False
 
     @classmethod
     def configure(cls, spec: "SpeculativeConfig") -> None:

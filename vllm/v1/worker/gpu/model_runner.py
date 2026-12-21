@@ -155,7 +155,6 @@ from vllm.v1.worker.gpu.input_batch import (
     post_update_num_computed_tokens,
     prepare_pos_seq_lens,
     prepare_prefill_inputs,
-    set_dummy_context,
 )
 from vllm.v1.worker.gpu.kv_connector import (
     NO_OP_KV_CONNECTOR,
@@ -193,9 +192,17 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     maybe_create_adaptive_verification_manager,
     resolve_adaptive_cudagraph_mode,
 )
+from vllm.v1.worker.gpu.spec_decode.av_profiler import (
+    run_adaptive_verification_profiling,
+)
 from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     set_eagle3_aux_hidden_state_layers,
+)
+from vllm.v1.worker.gpu.spec_decode.probe_kv_utils import (
+    DummyMambaSlotPlan,
+    populate_dummy_mamba_state_slots,
+    set_dummy_probe_context,
 )
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     RejectionSampler,
@@ -370,6 +377,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         self.step_timing = StepTimingCollector()
         self.adaptive_verification: AdaptiveVerificationManager | None = None
+        self._probe_kv_touched_ranges: dict[int, int] | None = None
+        self._probe_mamba_plan: DummyMambaSlotPlan | None = None
+        self._probe_pool0_ref_shape: tuple[int, int] = (0, 1)
+        self._dummy_is_padding: bool | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
@@ -880,6 +891,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        if (
+            self.adaptive_verification is not None
+            and not cudagraph_mode.has_full_cudagraphs()
+        ):
+            raise ValueError(
+                "Adaptive verification requires full CUDA graphs, but resolved "
+                f"cudagraph_mode={cudagraph_mode.name} for this model/backend. "
+                "Pass enable_adaptive_verification=false in the speculative config."
+            )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -956,15 +976,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if (connector := attach_aux_output_connector(self)) is not None:
                 connector.initialize_output_storage(kv_cache_config)
 
-    def _init_kv_zero_meta(self) -> None:
-        """Build KV-block zeroing metadata; invoked from gpu_worker."""
-        self.kv_block_zeroer = KVBlockZeroer(
+    def _build_kv_block_zeroer(self) -> KVBlockZeroer:
+        return KVBlockZeroer(
             self.device,
-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
+            attn_groups_iter=(
+                g
+                for groups in self.attn_groups
+                + (
+                    self.speculator.attn_groups
+                    if isinstance(self.speculator, DraftModelSpeculator)
+                    else []
+                )
+                for g in groups
+            ),
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
         )
+
+    def _init_kv_zero_meta(self) -> None:
+        """Build KV-block zeroing metadata; invoked from gpu_worker."""
+        self.kv_block_zeroer = self._build_kv_block_zeroer()
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
@@ -982,6 +1014,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
+        dummy_is_padding: bool | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -994,22 +1027,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # accounts for these slots, while dummy runs bypass the scheduler.
         # Adjust the dummy token count only when the expanded draft batch
         # would exceed the token budget.
-        requested_num_reqs = num_reqs
-        num_reqs = min(num_tokens, num_reqs or self.max_num_reqs, self.max_num_reqs)
+        explicit_num_reqs = num_reqs is not None
+        req_count = (
+            min(num_reqs, num_tokens, self.max_num_reqs)
+            if num_reqs is not None
+            else min(num_tokens, self.max_num_reqs)
+        )
         if uniform_decode:
-            num_reqs = num_tokens // self.decode_query_len
+            req_count = num_tokens // self.decode_query_len
             assert num_tokens % self.decode_query_len == 0
         elif self.speculator is not None:
             assert self.speculative_config is not None
             draft_slots = self.speculative_config.max_num_new_slots_for_drafting
-            # Every request needs its query tokens plus its draft slots.
-            tokens_per_req = self.speculator.num_query_per_req + draft_slots
-            num_reqs = min(num_reqs, self.max_num_tokens // tokens_per_req)
-            num_tokens = min(num_tokens, self.max_num_tokens - num_reqs * draft_slots)
+            req_count = min(req_count, GPUModelRunner._max_spec_dummy_reqs(self))
+            num_tokens = min(num_tokens, self.max_num_tokens - req_count * draft_slots)
         # The block tables only fit max_model_len tokens per request, but
         # max_num_batched_tokens can exceed num_reqs * max_model_len (e.g.
         # after auto-fit lowers max_model_len).
-        num_tokens = min(num_tokens, num_reqs * self.max_model_len)
+        req_count = max(1, req_count)
+        num_tokens = min(num_tokens, req_count * self.max_model_len)
 
         assert num_tokens <= self.max_num_tokens, (
             f"Dummy run with {num_tokens} tokens exceeds max_num_batched_tokens "
@@ -1020,8 +1056,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # ceil(num_tokens / num_reqs) <= max_model_len tokens.
 
         num_tokens_per_request = [
-            num_tokens // num_reqs + (i >= num_reqs - num_tokens % num_reqs)
-            for i in range(num_reqs)
+            num_tokens // req_count + (i >= req_count - num_tokens % req_count)
+            for i in range(req_count)
         ]
 
         assert sum(num_tokens_per_request) == num_tokens
@@ -1054,18 +1090,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             remove_lora=True,
             num_active_loras=num_active_loras,
         ):
-            # Execute the model.
-            self.execute_model(
-                dummy_scheduler_output,
-                intermediate_tensors=intermediate_tensors,
-                dummy_run=True,
-                skip_attn_for_dummy_run=skip_attn,
-                is_profile=is_profile,
-                context_len=context_len,
-                num_dummy_reqs=num_reqs if requested_num_reqs else None,
-                valid_dummy_state_slots=valid_dummy_state_slots,
-                randomize_inputs=randomize_inputs,
-            )
+            self._dummy_is_padding = dummy_is_padding
+            try:
+                self.execute_model(
+                    dummy_scheduler_output,
+                    intermediate_tensors=intermediate_tensors,
+                    dummy_run=True,
+                    skip_attn_for_dummy_run=skip_attn,
+                    is_profile=is_profile,
+                    context_len=context_len,
+                    num_dummy_reqs=req_count if explicit_num_reqs else None,
+                    valid_dummy_state_slots=valid_dummy_state_slots,
+                    randomize_inputs=randomize_inputs,
+                )
+            finally:
+                self._dummy_is_padding = None
         self.kv_connector.set_disabled(False)
 
         # Non-last PP ranks don't produce output for sampling.
@@ -1081,6 +1120,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dp_sync_state = self.execute_model_state.dp_sync_state
         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
         self.execute_model_state = None
+
+        if self.step_timing.is_collecting and hidden_states is not None:
+            # Price target LM-head projection for verified tokens in startup probes.
+            n_logits = min(input_batch.num_tokens, hidden_states.shape[0])
+            chunk = max(1, get_max_chunk_logits(self.vocab_size))
+            for lo in range(0, n_logits, chunk):
+                self.model_state.compute_sample_logits(hidden_states[lo : lo + chunk])
 
         self.step_timing.forward_end()
 
@@ -1304,7 +1350,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.speculator is not None:
                         with self.draft_context():
                             self.speculator.capture()
-                    if self.adaptive_verification is not None and not profile_only:
+                    # Defer AV calibration while an extensible KV cache is
+                    # shrunk to its temporary pre-extension minimum;
+                    # extend_kv_cache() profiles the final committed pool right
+                    # after capture finishes.
+                    if (
+                        self.adaptive_verification is not None
+                        and not profile_only
+                        and not (
+                            (ext_kv := self.extensible_kv_cache) is not None
+                            and ext_kv.num_committed_blocks
+                            <= ext_kv.min_committed_blocks
+                        )
+                    ):
                         self.profile_adaptive_verification()
                         # Release the profiling runs' activations, or the
                         # allocator cache is counted as graph memory below.
@@ -1332,18 +1390,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         return cuda_graph_size
 
+    def _num_committed_kv_blocks(self) -> int:
+        return int(
+            self.extensible_kv_cache.num_committed_blocks
+            if self.extensible_kv_cache is not None
+            else self.kv_cache_config.num_blocks
+        )
+
+    def _max_spec_dummy_reqs(self) -> int:
+        if self.speculator is None or self.speculative_config is None:
+            return self.max_num_reqs
+        tokens_per_req = (
+            self.speculator.num_query_per_req
+            + self.speculative_config.max_num_new_slots_for_drafting
+        )
+        return min(self.max_num_reqs, max(1, self.max_num_tokens // tokens_per_req))
+
     @torch.inference_mode()
     def profile_adaptive_verification(self) -> None:
-        """Seed adaptive verification's cost curves from timed dummy runs, which
-        read KV context from the committed blocks."""
-        assert self.adaptive_verification is not None
-        assert self.cudagraph_manager is not None
-        with self.step_timing.collect() as timings:
-            for batch in self.adaptive_verification.batches_to_profile(
-                self.cudagraph_manager.captured_token_counts()
-            ):
-                self._dummy_run(**batch, skip_eplb=True)
-        self.adaptive_verification.set_initial_cost_curves(timings)
+        """Seed adaptive verification's cost curves from timed dummy runs."""
+        run_adaptive_verification_profiling(self)
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
@@ -1510,7 +1576,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         draft_tokens = scheduler_output.scheduled_spec_decode_tokens
         # batch_idx -> req_id
         req_ids = sort_batch_req_ids(
-            num_tokens_per_req, draft_tokens, self.decode_query_len
+            num_tokens_per_req, draft_tokens, self.decode_query_len, self.req_states
         )
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
@@ -1628,6 +1694,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
+        if self.adaptive_verification is not None:
+            self.adaptive_verification.last_per_req_draft_ub = None
         adaptive_verification = self.adaptive_verification if draft_tokens else None
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
@@ -1660,7 +1728,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 query_start_loc,
                 total_num_draft_tokens,
                 num_admitted_draft_tokens,
-            ) = adaptive_verification.reallocate_drafts(idx_mapping)
+            ) = adaptive_verification.reallocate_drafts(
+                idx_mapping, cu_num_logits=cu_num_logits
+            )
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
         if num_draft_tokens_per_req is not None:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
@@ -1718,11 +1788,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # CPU upper bound on seq_lens; padded entries left at zero.
+        tight_scheduled_ub = num_scheduled_tokens_upper_bound
+        if (
+            adaptive_verification is not None
+            and num_draft_tokens_per_req is not None
+            and adaptive_verification.last_per_req_draft_ub is not None
+        ):
+            tight_scheduled_ub = (
+                num_scheduled_tokens_upper_bound
+                - num_draft_tokens_per_req
+                + adaptive_verification.last_per_req_draft_ub
+            )
         num_computed_tokens_np = self.req_states.num_computed_tokens_np[idx_mapping_np]
         seq_lens_cpu_upper_bound_np = np.zeros(num_reqs_padded, dtype=np.int32)
         np.add(
             num_computed_tokens_np,
-            num_scheduled_tokens_upper_bound,
+            tight_scheduled_ub,
             out=seq_lens_cpu_upper_bound_np[:num_reqs],
         )
         seq_lens_cpu_upper_bound = torch.from_numpy(seq_lens_cpu_upper_bound_np)
@@ -1769,9 +1850,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
             max_query_len=(
-                int(num_scheduled_tokens_upper_bound.max())
-                if adaptive_verification is not None
-                else None
+                batch_desc.max_query_len
+                if (
+                    batch_desc.cg_mode == CUDAGraphMode.FULL
+                    and batch_desc.max_query_len is not None
+                )
+                else (
+                    int(tight_scheduled_ub.max())
+                    if adaptive_verification is not None
+                    else None
+                )
             ),
             mamba_prefill_checkpoints=align_mamba_prefill_checkpoints(
                 scheduler_output.mamba_prefill_checkpoints, req_ids
@@ -2053,6 +2141,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return self.kv_connector.add_kv_checksums(output)
 
         cudagraph_stats = None
+        effective_context_len = 0
         if not dummy_run:
             assert batch_req_state is not None
             if self.adaptive_verification is not None and self.pcp_manager is None:
@@ -2112,6 +2201,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager is not None
                 and self.pcp_manager.should_partition_profile(is_profile)
             )
+            effective_is_padding = (
+                (not is_profile)
+                if self._dummy_is_padding is None
+                else self._dummy_is_padding
+            )
             input_batch = InputBatch.make_dummy(
                 dummy_num_reqs,
                 batch_desc.num_tokens,
@@ -2128,11 +2222,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 ),
                 # Profiling and warmup must route the dummy tokens to experts
                 # so MoE memory is measured and MoE kernels are exercised.
-                is_padding=not is_profile,
+                is_padding=effective_is_padding,
                 # Only PCP memory profiling without MoE token gathering needs
                 # fresh prefills so each rank profiles its own token shard.
                 is_prefill=partition_profile,
                 num_reqs_after_padding=batch_desc.num_reqs,
+                num_active_reqs=num_dummy_reqs,
+                num_active_tokens=(
+                    num_toks
+                    if (num_dummy_reqs is not None or not effective_is_padding)
+                    else None
+                ),
             )
             if randomize_inputs:
                 # All-zero input_ids route every token to the same experts.
@@ -2150,21 +2250,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
                 block_tables, slot_mappings = None, None
             else:
+                mamba_plan = self._probe_mamba_plan if valid_dummy_state_slots else None
                 block_tables, slot_mappings = self.prepare_dummy_attn(
-                    input_batch, valid_dummy_state_slots
+                    input_batch, valid_dummy_state_slots and mamba_plan is None
                 )
                 if context_len:
-                    if self.extensible_kv_cache is not None:
-                        num_blocks = self.extensible_kv_cache.num_committed_blocks
-                    else:
-                        num_blocks = self.kv_cache_config.num_blocks
-                    set_dummy_context(
+                    num_blocks = self._num_committed_kv_blocks()
+                    reserved_pool0 = (
+                        mamba_plan.reserved_pool0_blocks
+                        if mamba_plan is not None
+                        else (
+                            1 + input_batch.num_reqs if valid_dummy_state_slots else 1
+                        )
+                    )
+                    probe_ref_ctx, probe_decode_width = self._probe_pool0_ref_shape
+                    effective_context_len, _ = set_dummy_probe_context(
                         input_batch,
                         self.block_tables,
                         context_len,
                         self.kv_cache_config.num_blocks_per_group(num_blocks),
                         self.max_model_len,
                         input_block_tables=block_tables,
+                        kv_cache_groups=self.kv_cache_config.kv_cache_groups,
+                        reserved_pool0_blocks=reserved_pool0,
+                        touched_pool0_ranges=self._probe_kv_touched_ranges,
+                        ref_context_len=probe_ref_ctx,
+                        decode_width=probe_decode_width,
+                    )
+                if mamba_plan is not None:
+                    populate_dummy_mamba_state_slots(
+                        input_batch, block_tables, mamba_plan
                     )
 
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
@@ -2184,6 +2299,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         attn_metadata = None
         slot_mappings_by_layer = None
         ubatch_state: UBatchState | None = None
+        attn_for_capture = (
+            dummy_run
+            and batch_desc.cg_mode == CUDAGraphMode.FULL
+            and effective_context_len == 0
+            and self._probe_kv_touched_ranges is None
+        )
         if batch_desc.num_ubatches > 1:
             assert self.ubatch_runner is not None
             assert block_tables is not None and slot_mappings is not None
@@ -2193,7 +2314,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mappings,
                 batch_desc,
                 dp_sync_state,
-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                for_capture=attn_for_capture,
             )
         elif not (dummy_run and skip_attn_for_dummy_run):
             assert slot_mappings is not None
@@ -2218,10 +2339,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mappings,
                 attn_groups,
                 self.kv_cache_config,
-                # FULL replay reads capture-time metadata buffers. Re-stage them
-                # from the zeroed dummy block tables instead of retaining state
-                # indices from the previous real batch.
-                for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
+                for_capture=attn_for_capture,
             )
 
         input_ids = input_batch.input_ids
@@ -2295,9 +2413,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.step_timing.record_batch(
-            input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
+            input_batch,
+            batch_desc.cg_mode == CUDAGraphMode.FULL,
+            context_len=effective_context_len,
+            skip_drafts=scheduler_output.skip_drafts,
         )
         self.step_timing.forward_start()
+
+        av_skip_drafts = False
+        if not dummy_run and self.adaptive_verification is not None:
+            av_skip_drafts = self.adaptive_verification.on_step_start(
+                input_batch,
+                batch_desc,
+                dp_sync_state,
+                scheduler_skip_drafts=scheduler_output.skip_drafts,
+                num_spec_tokens_to_schedule=(
+                    scheduler_output.num_spec_tokens_to_schedule
+                ),
+            )
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2374,11 +2507,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = model_output
 
         finished_req_ids = scheduler_output.finished_req_ids
-        # Propose no drafts (K=0) when no DP rank's scheduled requests can use them.
+        # Propose no drafts (K=0) when no DP rank's scheduled requests can use them,
+        # or when DP=1 adaptive verification determines bypassing drafts is faster.
         skip_drafts = (
             dp_sync_state.skip_drafts
             if dp_sync_state is not None
-            else scheduler_output.skip_drafts
+            else (scheduler_output.skip_drafts or av_skip_drafts)
         )
         self.execute_model_state = ExecuteModelState(
             input_batch=input_batch,
@@ -2467,6 +2601,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        # End live verify timing after lm_head + RejectionSampler so their
+        # token-count-dependent latency is priced inside `_kappa_verify`.
+        if self.adaptive_verification is not None:
+            self.adaptive_verification.record_live_verify_end()
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2577,6 +2715,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             spec_hidden_states = get_drafter_hidden_states(
                 self.model, draft_hidden_states
             )
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.record_live_draft_start()
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2594,6 +2734,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            if self.adaptive_verification is not None:
+                self.adaptive_verification.record_live_draft_end()
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(
                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
@@ -2606,8 +2748,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch.idx_mapping, num_spec_tokens
                 )
             if self.adaptive_verification is not None:
-                self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
+                self.adaptive_verification.on_drafts_proposed(
+                    self.speculator.draft_token_confidence_probs,
+                    input_batch,
+                    num_spec_tokens,
                 )
 
         if self.num_speculative_steps > 0:
@@ -2834,12 +2978,44 @@ def sort_batch_req_ids(
     num_tokens_per_req: dict[str, int],
     draft_tokens: dict[str, list[int]],
     decode_query_len: int,
+    req_states: RequestState | None = None,
 ) -> list[str]:
     # Order verification/decode -> short_extend -> prefill;
-    # split_decodes_and_prefills relies on decode-like requests leading.
-    key = lambda r: (
-        not draft_tokens.get(r),
-        (num := num_tokens_per_req[r]) != decode_query_len,
-        num,
-    )
-    return sorted(num_tokens_per_req, key=key)
+    # split_decodes_and_prefills relies on decode-like requests leading, and
+    # adaptive verification requires elastic decode rows to precede prefill
+    # rows whose scheduler-padded placeholder drafts are stripped.
+    if req_states is None:
+        key = lambda r: (
+            not draft_tokens.get(r),
+            (num := num_tokens_per_req[r]) != decode_query_len,
+            num,
+        )
+        return sorted(num_tokens_per_req, key=key)
+
+    req_id_to_index = req_states.req_id_to_index
+    num_computed_prefill = req_states.num_computed_prefill_tokens
+    prefill_lens = req_states.prefill_len.np
+
+    def key_with_state(r: str) -> tuple[int, bool, bool, int, int]:
+        idx = req_id_to_index[r]
+        computed = int(num_computed_prefill[idx])
+        is_prefilling = computed < int(prefill_lens[idx])
+        num = num_tokens_per_req[r]
+        num_drafts = len(draft_tokens.get(r, ()))
+        if not is_prefilling:
+            tier = 0
+        elif computed > 0 and num - num_drafts == 1:
+            tier = 1
+        else:
+            tier = 2
+        has_ver_drafts = not is_prefilling and num_drafts > 0
+        non_draft = num - num_drafts if is_prefilling else num
+        return (
+            tier,
+            not has_ver_drafts,
+            not (tier < 2 and num == decode_query_len),
+            non_draft,
+            num,
+        )
+
+    return sorted(num_tokens_per_req, key=key_with_state)
