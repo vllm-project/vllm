@@ -112,7 +112,8 @@ class NixlAgentMetadata:
         default_factory=dict
     )
     # TP rank whose agent registered this rank's DRAM regions, when it is not
-    # this rank (TP ranks sharing a HiSparse host pool leave it to one rank).
+    # this rank (a node's TP ranks sharing a HiSparse host pool leave it to the
+    # node's host leader).
     dram_tp_rank: int | None = None
 
 

@@ -1772,7 +1772,7 @@ class NixlBaseConnectorWorker:
             region_num_blocks=self.region_num_blocks,
             region_group_ids=self.region_group_ids,
             region_mem_types=self.region_mem_types,
-            dram_tp_rank=0 if self._skip_dram_xfer else None,
+            dram_tp_rank=self._dram_owner_tp_rank(),
             dcp_size=self.dcp_size,
             pcp_size=self.pcp_size,
             region_members=self.region_members,
@@ -2578,6 +2578,13 @@ class NixlBaseConnectorWorker:
             skip,
         )
         return skip
+
+    def _dram_owner_tp_rank(self) -> int | None:
+        """The TP rank whose agent registered this rank's DRAM regions, when it
+        is another rank: the node's HiSparse host leader."""
+        if not self._skip_dram_xfer:
+            return None
+        return get_hisparse_host_leader_rank(self.vllm_config, self.tp_rank)
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
         """Get transfers that completed on this specific worker.

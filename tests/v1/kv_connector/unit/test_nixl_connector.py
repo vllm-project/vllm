@@ -2903,6 +2903,35 @@ def test_hisparse_shared_host_pool_dram_reader_per_node(nnodes):
     assert dram_readers == list(range(0, tp_size, tp_size // nnodes))
 
 
+@pytest.mark.cpu_test
+def test_hisparse_shared_host_pool_advertises_node_host_leader():
+    """Each rank advertises its own node's host leader as the owner of its
+    DRAM regions: with 2 ranks per node, rank 3 reads through rank 2, which
+    registered and filled node 1's pool, not through rank 0."""
+    vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=4, nnodes=2, distributed_executor_backend="mp"
+        )
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[],
+        hisparse_shared_host_pool=True,
+    )
+    dram_owners = []
+    for tp_rank in range(4):
+        worker = object.__new__(NixlConnectorWorker)
+        worker.vllm_config = vllm_config
+        worker.kv_cache_config = kv_cache_config
+        worker._mixed_mem_types = True
+        worker.tp_rank = tp_rank
+        worker._skip_dram_xfer = worker._leaves_dram_xfer_to_host_leader()
+        dram_owners.append(worker._dram_owner_tp_rank())
+
+    assert dram_owners == [None, 0, None, 2]
+
+
 @pytest.mark.parametrize(
     "attn_backend",
     [
