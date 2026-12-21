@@ -12,15 +12,20 @@
   `benchmarks/kernels/`; prove correctness in existing pytest suites. For
   model-affecting changes, run evals (search `tests/evals/` or use
   `vllm bench`) and include results in the PR.
-- **Test real objects on the lightest real path.** Construct vLLM objects with
-  their real constructors; do not stand them in with `SimpleNamespace` or
-  `MagicMock`, set private attributes, or patch methods to reach a state. Mock
-  only external services. Pick the cheapest setup that exercises the change: a
-  layer or kernel test does not need `vllm_runner`, and single-rank parallel
-  state is enough when parallelism is irrelevant. A fix to user-visible behavior
-  needs at least one regression test through `LLM` (`vllm_runner`) or
-  `RemoteOpenAIServer`, with real weights when loading is involved. A test that
-  only asserts `assert_called*` or "no exception" guards nothing.
+- **Isolate the behavior under test.** Use the real constructor for the object
+  under test and for dependencies whose initialization, validation, or behavior
+  affects the result. If a dependency only supplies data, a small stub such
+  as `SimpleNamespace` can avoid unrelated setup. Mock external services as needed.
+- **Use realistic inputs.** Match the types of the fields you stub and use
+  values that can occur together. To test invalid input, pass it through the
+  API that should reject it. Do not set private attributes or patch methods
+  to force a state.
+- **Use the lightest real path.** A layer or kernel test does not need
+  `vllm_runner`. Use a single rank when parallelism is irrelevant.
+  A fix to user-visible behavior needs at least one regression test through
+  `LLM` (`vllm_runner`) or `RemoteOpenAIServer`, with real weights when loading
+  is involved. A test that only asserts `assert_called*` or "no exception"
+  guards nothing.
 - **Show the failure before the fix.** When the bug is reproducible, run the new
   test on the base commit (rebuild if the fix touches `csrc/`) and confirm it
   fails for the reported reason, then passes with the fix. Paste both commands
