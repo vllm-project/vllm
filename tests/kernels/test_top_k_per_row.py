@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 
 import numpy as np
 import pytest
@@ -3510,3 +3511,28 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+requires_triton_device = pytest.mark.skipif(
+    not current_platform.is_cuda_alike()
+    and os.environ.get("TRITON_INTERPRET") != "1",
+    reason="requires a CUDA-like accelerator or TRITON_INTERPRET=1",
+)
+
+
+@requires_triton_device
+@pytest.mark.parametrize(
+    "indices_shape,positions_shape",
+    [((2, 4), (2, 0)), ((2, 0), (2, 2)), ((2, 4), (0, 2))],
+)
+def test_remap_compact_topk_empty_inputs_are_noop(
+    indices_shape: tuple[int, int], positions_shape: tuple[int, int]
+) -> None:
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import _remap_compact_topk
+
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+    indices = torch.zeros(indices_shape, dtype=torch.int32, device=device)
+    positions = torch.zeros(positions_shape, dtype=torch.int32, device=device)
+    expected = indices.clone()
+    _remap_compact_topk(indices, positions, block=2)
+    assert torch.equal(indices, expected)

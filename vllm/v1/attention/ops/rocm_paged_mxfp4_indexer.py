@@ -649,7 +649,7 @@ def _remap_compact_topk(
     """Candidate slots to context positions, in place: slot j sits in pool
     block j // block, which starts at positions[j // block]."""
     rows, k = indices.shape
-    if rows == 0:
+    if indices.numel() == 0 or positions.numel() == 0:
         return
     _remap_compact_topk_kernel[(rows,)](
         indices,
