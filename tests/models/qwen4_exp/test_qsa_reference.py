@@ -60,6 +60,10 @@ requires_triton_nvfp4 = pytest.mark.skipif(
     not current_platform.has_device_capability(110),
     reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
 )
+requires_triton_nvfp4_kernel = pytest.mark.skipif(
+    not current_platform.has_device_capability(90),
+    reason="The Triton NVFP4 kernel serves HiSparse on SM90+",
+)
 
 
 _HISPARSE_KV_TRANSFER_CONFIG = {
@@ -83,18 +87,35 @@ _TINY_QSA_TEXT_CONFIG = {
 
 
 @requires_qsa_kernels
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8_e4m3", "nvfp4"])
 def test_qsa_hisparse_starts_with_automatic_cache_layout(
-    tmp_path, vllm_runner, monkeypatch
+    tmp_path, vllm_runner, monkeypatch, kv_cache_dtype
 ):
     from transformers import Qwen4ExpConfig
 
     from vllm import SamplingParams
 
+    if kv_cache_dtype == "nvfp4" and not current_platform.has_device_capability(90):
+        pytest.skip("HiSparse NVFP4 QSA requires SM90+")
     monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
     Qwen4ExpConfig(
         architectures=["Qwen4ExpForConditionalGeneration"],
         text_config={
             **_TINY_QSA_TEXT_CONFIG,
+            # QSA NVFP4 requires head_dim 256; partial RoPE keeps the rotary
+            # dims within the 128-dim index head, as in the real model.
+            **(
+                {
+                    "head_dim": 256,
+                    "rope_parameters": {
+                        "rope_type": "default",
+                        "rope_theta": 10000.0,
+                        "partial_rotary_factor": 0.25,
+                    },
+                }
+                if kv_cache_dtype == "nvfp4"
+                else {}
+            ),
             "vocab_size": 128,
             "num_hidden_layers": 2,
             "layer_types": ["linear_attention", "indexed_attention"],
@@ -113,7 +134,7 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
         skip_tokenizer_init=True,
         load_format="dummy",
         dtype="bfloat16",
-        kv_cache_dtype="fp8_e4m3",
+        kv_cache_dtype=kv_cache_dtype,
         attention_config={"hisparse_config": {}, "indexer_kv_dtype": "bf16"},
         kv_transfer_config=_HISPARSE_KV_TRANSFER_CONFIG,
         enable_chunked_prefill=True,
@@ -791,7 +812,7 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 
 
 @requires_qsa_kernels
-@requires_triton_nvfp4
+@requires_triton_nvfp4_kernel
 @pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
 def test_qsa_nvfp4_triton_correctness(num_rows):
     """The Triton NVFP4 kernel matches dense attention over the dequantized
@@ -2679,6 +2700,88 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
 
 
 @requires_qsa_kernels
+@requires_triton_nvfp4_kernel
+def test_qsa_nvfp4_triton_consumes_hisparse_physical_indices() -> None:
+    """Resolved HiSparse rows into an NVFP4 cache with padded pages bypass the
+    logical block table and read only each row's valid count."""
+    from vllm.v1.hisparse.runtime import PagedCacheView
+
+    gen = torch.Generator(device="cuda").manual_seed(11)
+    num_blocks, block_size, num_kv_heads, cache_head = 4, 16, 2, 144
+    row_width = num_kv_heads * 2 * cache_head
+    block_stride = (2 * block_size + 1) * row_width
+    backing = torch.full(
+        (num_blocks * block_stride,), 7, device="cuda", dtype=torch.uint8
+    )
+    view = PagedCacheView.bind(
+        backing,
+        dtype=torch.uint8,
+        row_width=row_width,
+        byte_offset=block_size * row_width,
+        block_stride=block_stride,
+        num_blocks=num_blocks,
+        block_size=block_size,
+    )
+    attention_cache = view.attention_cache.unflatten(-1, (num_kv_heads, 2 * cache_head))
+    key_cache, value_cache = attention_cache.split(cache_head, dim=-1)
+    slots = torch.arange(num_blocks * block_size, device="cuda")
+    for cache in (key_cache, value_cache):
+        rows = torch.randn(
+            slots.numel(), num_kv_heads, 256, device="cuda", generator=gen
+        ).bfloat16()
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    selected = torch.tensor(
+        [[55, 2, 43, -1, -1], [16, 63, 33, 6, 30], [-1, -1, -1, -1, -1]],
+        device="cuda",
+        dtype=torch.int32,
+    ).repeat(11, 1)
+    counts = (selected >= 0).sum(dim=1, dtype=torch.int32)
+    # A valid entry past the count must be ignored.
+    selected[0, 3] = 9
+    physical_rows = torch.where(
+        selected >= 0,
+        selected // block_size * view.attention_block_stride + selected % block_size,
+        -1,
+    )
+    num_rows = selected.shape[0]
+    q, gate = torch.randn(
+        2, num_rows, 16, 256, device="cuda", dtype=torch.bfloat16, generator=gen
+    )
+    token_to_req = torch.zeros(num_rows, device="cuda", dtype=torch.int32)
+    identity = torch.arange(num_blocks, device="cuda", dtype=torch.int32)[None]
+    logical = torch.where(
+        torch.arange(selected.shape[1], device="cuda") < counts[:, None], selected, -1
+    )
+    expected = _qsa_sparse_paged_attention_reference(
+        q,
+        _dequantize_nvfp4(key_cache),
+        _dequantize_nvfp4(value_cache),
+        logical,
+        identity,
+        token_to_req,
+        256**-0.5,
+    )
+    expected = (expected.float() * torch.sigmoid(gate.float())).to(expected.dtype)
+
+    out = torch.empty_like(q)
+    qsa_nvfp4_triton(
+        q,
+        key_cache,
+        value_cache,
+        physical_rows,
+        identity.roll(1, dims=1),
+        token_to_req,
+        None,
+        4,
+        out,
+        gate,
+        valid_counts=counts,
+    )
+
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+
+@requires_qsa_kernels
 @pytest.mark.parametrize("all_context_pages_on_device", [False, True])
 def test_qsa_hisparse_prefill_ignores_unused_request_table_rows(
     tmp_path, dist_init, workspace_init, all_context_pages_on_device: bool
@@ -3062,13 +3165,13 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
     )
     query_start_loc = torch.tensor([0, 7, 13], dtype=torch.int32, device="cuda")
     compressor_state_block_table = torch.tensor(
-        [[1], [0]], dtype=torch.int32, device="cuda"
+        [[1], [2]], dtype=torch.int32, device="cuda"
     )
     compressor_state_cache = torch.zeros(
-        2, 4, 1, head_dim, dtype=torch.bfloat16, device="cuda"
+        3, 4, 1, head_dim, dtype=torch.bfloat16, device="cuda"
     )
-    rope_cache = torch.zeros(2, 4, 1, 3, dtype=torch.int64, device="cuda")
-    for request, position, block in ((0, 0, 1), (0, 1, 1), (1, 4, 0)):
+    rope_cache = torch.zeros(3, 4, 1, 3, dtype=torch.int64, device="cuda")
+    for request, position, block in ((0, 0, 1), (0, 1, 1), (1, 4, 2)):
         compressor_state_cache[block, position % 4, 0] = key_row(request, position).to(
             device="cuda", dtype=torch.bfloat16
         )
@@ -3137,7 +3240,7 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
     )
 
     compressor_state_slots = torch.tensor(
-        [-1, -1, -1, 5, 6, 7, 4, -1, -1, 3, 0, 1, 2],
+        [-1, -1, -1, 5, 6, 7, 4, -1, -1, 11, 8, 9, 10],
         dtype=torch.int64,
         device="cuda",
     )
@@ -3145,7 +3248,7 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
         compressor_state_cache, compressor_state_slots, raw_keys
     )
     qsa_ops.qsa_store_cache_rows(rope_cache, compressor_state_slots, raw_positions)
-    for request, positions, block in ((0, range(5, 9), 1), (1, range(7, 11), 0)):
+    for request, positions, block in ((0, range(5, 9), 1), (1, range(7, 11), 2)):
         for position in positions:
             torch.testing.assert_close(
                 compressor_state_cache[block, position % 4, 0],

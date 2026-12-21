@@ -188,16 +188,14 @@ class _HeadGemvKernel:
     """
 
     def __init__(
-        self, heads, rows, cols, tile, rpt, tokens, w_strides, fp8, cache=0,
-        x_stride=None,
+        self, heads, rows, cols, tile, rpt, tokens, w_strides, x_strides,
+        fp8, cache=0,
     ):  # fmt: skip
         assert tile % 8 == 0 and cols % tile == 0 and rows % rpt == 0 and rpt % 8 == 0
-        self.heads, self.rows, self.cols, self.tile, self.rpt = (
-            heads, rows, cols, tile, rpt,
-        )  # fmt: skip
+        self.heads, self.cols, self.tile, self.rpt = heads, cols, tile, rpt
         self.tokens, self.fp8, self.cache = tokens, fp8, cache
         self.head_stride, self.row_stride = w_strides
-        self.x_stride = heads * rows if x_stride is None else x_stride
+        self.x_stride, self.x_head_stride = x_strides
         self.col_threads = tile // 8
         self.threads = self.col_threads * (rows // rpt)
         assert 32 % self.col_threads == 0 and self.threads % 32 == 0
@@ -235,7 +233,7 @@ class _HeadGemvKernel:
         block, _, _ = cute.arch.block_idx()
         smem = cutlass.utils.SmemAllocator()
         partial = alloc(smem, Float32, (self.warps, self.tokens, self.tile))
-        if block < self.heads * self.tiles:
+        if cutlass.const_expr(self.cache == 0) or block < self.heads * self.tiles:
             self.gemv(w, x, out, scale, partial, tid, block)
         else:
             self.write_cache(
@@ -303,7 +301,8 @@ class _HeadGemvKernel:
             a = cute.make_rmem_tensor(cute.make_layout((self.rpt,)), Float32)
             for p in cutlass.range_constexpr(self.rpt // 8):
                 got = load_words(
-                    x.iterator + t * self.x_stride + h * self.rows + row + p * 8,
+                    x.iterator + t * self.x_stride
+                    + h * self.x_head_stride + row + p * 8,
                     count=4, word_type="u32", mutable=True,
                 )  # fmt: skip
                 for i in cutlass.range_constexpr(4):
@@ -361,10 +360,7 @@ def head_gemv(
     scale: torch.Tensor | None = None,
     cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ):
-    """`out[t, h] = x[t, h] @ weight[h]` with `x` [M, H, I] BF16 (any token
-    stride) and `weight` [H, I, J] BF16 (J contiguous); `out` [M, H, J] is
-    BF16, or FP8 (statically quantized by `scale`, a one-element FP32 tensor)
-    when `scale` is given.
+    """`out[t, h] = x[t, h] @ weight[h]` for BF16 inputs.
 
     Args:
         x: [M, H, I] BF16 activations.
@@ -378,7 +374,8 @@ def head_gemv(
     m, heads, rows = x.shape
     _, _, cols = weight.shape
     assert weight.shape == (heads, rows, cols) and weight.stride(2) == 1
-    assert x.stride(2) == 1 and x.stride(1) == rows and x.stride(0) % 8 == 0
+    x_strides = x.stride()[:2]
+    assert x.stride(2) == 1 and all(stride % 8 == 0 for stride in x_strides)
     assert out.is_contiguous() and m <= MAX_TOKENS
     dev = x.device
     fp8 = scale is not None
@@ -405,14 +402,14 @@ def head_gemv(
             Int32(min(slots.shape[0], m)),
         )  # fmt: skip
     tile, rpt = TACTICS.get((rows, cols), {}).get(m, (64, 8))
-    strides = (weight.stride(0), weight.stride(1))
+    w_strides = weight.stride()[:2]
     args = (_flat(weight), _flat(x), out.view(-1), scale, *kv_args)
     st = stream(dev)
-    key: tuple = ("gemv", heads, rows, cols, tile, rpt, m, strides, fp8, width)
-    key += (x.stride(0), dev.index) + tuple((t.shape, t.dtype) for t in args)
+    key: tuple = ("gemv", heads, rows, cols, tile, rpt, m, w_strides, fp8, width)
+    key += (x_strides, dev.index) + tuple((t.shape, t.dtype) for t in args)
     if key not in _compiled:
         kernel = _HeadGemvKernel(
-            heads, rows, cols, tile, rpt, m, strides, fp8, width, x.stride(0)
+            heads, rows, cols, tile, rpt, m, w_strides, x_strides, fp8, width
         )
         _compiled[key] = cute.compile(
             kernel, *(to_cute(t, 16) for t in args), *ints,

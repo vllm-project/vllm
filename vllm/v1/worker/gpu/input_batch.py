@@ -119,7 +119,8 @@ class InputBatch:
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
 
-    # Set only on a PCP rank-local batch.
+    # Set by PCPManager on PCP-partitioned batches, including capture and
+    # profiling batches (see CommonAttentionMetadata.pcp_partitioned).
     pcp: "PCPBatchMetadata | None" = None
 
     # [num_reqs] prefilling rows that schedule one new prompt token (excluding
@@ -144,6 +145,7 @@ class InputBatch:
         max_query_len: int | None = None,
         is_padding: bool = True,
         uniform_token_count: int | None = None,
+        is_prefill: bool = False,
     ) -> "InputBatch":
         assert 0 < num_reqs <= num_tokens
         device = input_buffers.device
@@ -227,12 +229,16 @@ class InputBatch:
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             dcp_local_seq_lens=None,
             num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            prefill_len_np=np.zeros(num_reqs, dtype=np.int32),
+            prefill_len_np=(
+                num_scheduled_tokens.copy()
+                if is_prefill
+                else np.zeros(num_reqs, dtype=np.int32)
+            ),
             num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
-            is_prefilling_np=np.zeros(num_reqs, dtype=np.bool_),
-            has_prefill=False,
+            is_prefilling_np=np.full(num_reqs, is_prefill, dtype=np.bool_),
+            has_prefill=is_prefill,
             max_seq_len_np=None,
-            decode_graph_eligible=True,
+            decode_graph_eligible=not is_prefill,
             input_ids=input_ids,
             positions=positions,
             is_padding=is_padding,

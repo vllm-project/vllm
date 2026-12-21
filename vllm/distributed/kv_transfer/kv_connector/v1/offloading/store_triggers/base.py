@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -48,6 +49,18 @@ class StoreJobSink(Protocol):
             drain: whether this offer continues a finished request's tail.
 
         """
+        ...
+
+    @property
+    def transfers_completed(self) -> bool:
+        """Whether a transfer completed since the previous pass while a drain
+        was pending, so the tier may have room the previous pass did not."""
+        ...
+
+    @property
+    def may_free_room(self) -> bool:
+        """Whether a transfer or manager work is pending, so the tier may gain
+        room for a declined drain."""
         ...
 
     def record_allocation_failure(self) -> None:
@@ -131,6 +144,15 @@ class StoreTriggerHandler(ABC):
 
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
+        return
+
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Called once the scheduler's KV cache manager exists.
+
+        Args:
+            cached_block_ids: the scheduler's lookup of cached blocks by hash.
+
+        """
         return
 
     @abstractmethod
