@@ -87,6 +87,13 @@ def dflash2_grouped_conv_impl(
     group_size: int,
 ) -> torch.Tensor:
     """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
+    # The kernel addresses the channel/group dims with unit stride.
+    if x.stride(1) != 1:
+        x = x.contiguous()
+    if delta.stride(2) != 1:
+        delta = delta.contiguous()
+    if base.stride(1) != 1:
+        base = base.contiguous()
     num_rows, num_channels = x.shape
     output = torch.empty_like(x)
     if num_rows == 0:
@@ -121,7 +128,7 @@ def dflash2_grouped_conv_fake(
     block_size: int,
     group_size: int,
 ) -> torch.Tensor:
-    return torch.empty_like(x)
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
 
 
 direct_register_custom_op(
