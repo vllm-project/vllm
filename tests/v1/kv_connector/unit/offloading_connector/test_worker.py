@@ -390,16 +390,14 @@ def test_failed_load_fails_its_request():
     assert meta.failed_jobs == {12}
 
 
-def test_failed_sync_load_reports_its_blocks():
-    """A sync load reports its failed blocks in the pass that detects them."""
+def test_failed_sync_load_raises():
+    """A sync load's request already ran on the KV it was meant to load."""
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.start_kv_transfers(_load_metadata(13, sync=True))
     worker.worker.get_finished.return_value = _failed(13)
 
-    _, finished_recving = worker.get_finished(set())
-
-    assert finished_recving == set()
-    assert worker.get_block_ids_with_load_errors() == {0}
+    with pytest.raises(RuntimeError, match="sync load job 13 failed"):
+        worker.get_finished(set())
 
 
 def test_store_submit_rejected_marks_it_failed():
@@ -433,23 +431,13 @@ def test_async_load_submit_rejected_fails_its_request():
     assert meta.failed_jobs == {15}
 
 
-def test_sync_load_submit_rejected_reports_its_blocks():
+def test_sync_load_submit_rejected_raises():
+    """A sync load's request runs this step, so a rejection must fail loudly."""
     worker, _ = _make_worker(_kv_cache_config(1))
     worker.worker.submit_load.return_value = False
 
-    worker.start_kv_transfers(_load_metadata(16, sync=True))
-
-    assert worker.get_block_ids_with_load_errors() == {0}
-
-
-def test_sync_load_failure_with_multiple_groups_raises():
-    """Invalid block ids are only unambiguous for a single KV cache group."""
-    worker, _ = _make_worker(_kv_cache_config(2))
-    worker.start_kv_transfers(_load_metadata(19, sync=True))
-    worker.worker.get_finished.return_value = _failed(19)
-
-    with pytest.raises(RuntimeError, match="sync load job 19 failed"):
-        worker.get_finished(set())
+    with pytest.raises(RuntimeError, match="sync load job 16 failed"):
+        worker.start_kv_transfers(_load_metadata(16, sync=True))
 
 
 def test_fatal_store_is_reported_as_fatal():

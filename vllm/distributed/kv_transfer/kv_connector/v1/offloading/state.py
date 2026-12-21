@@ -255,12 +255,12 @@ class SchedulerOffloadConfig(NamedTuple):
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
-        if sync_load_budget_bytes:
-            # A sync load runs in the same step as its request, so a failed load
-            # cannot be retried safely before that request's KV is reused.
+        if sync_load_budget_bytes and has_partial_recurrent_group:
+            # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
             logger.warning_once(
-                "sync_load_budget_bytes is not supported by the offloading "
-                "connector; loading CPU hits asynchronously instead."
+                "sync_load_budget_bytes=%d is not supported for models with "
+                "Mamba layers yet; loading CPU hits asynchronously instead.",
+                sync_load_budget_bytes,
             )
             sync_load_budget_bytes = 0
 

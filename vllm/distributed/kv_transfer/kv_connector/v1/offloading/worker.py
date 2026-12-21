@@ -278,9 +278,7 @@ class OffloadingConnectorWorker:
                 continue
             self._load_jobs.pop(job_id, None)
             self._connector_worker_meta.mark_completed(job_id, success=False)
-            failed_req_id = self._finish_failed_load(job_id, load)
-            if failed_req_id is not None:
-                self._rejected_loads.add(failed_req_id)
+            self._rejected_loads.add(self._finish_failed_load(job_id, load))
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
 
@@ -323,9 +321,7 @@ class OffloadingConnectorWorker:
                 )
                 load = self._load_jobs.pop(job_id, None)
                 if load is not None:
-                    req_id = self._finish_failed_load(job_id, load)
-                    if req_id is not None:
-                        finished_recving.add(req_id)
+                    finished_recving.add(self._finish_failed_load(job_id, load))
                 continue
             if (
                 transfer_result.transfer_time is not None
@@ -347,14 +343,15 @@ class OffloadingConnectorWorker:
 
         return set(), finished_recving
 
-    def _finish_failed_load(self, job_id: int, load: _LoadJob) -> ReqId | None:
+    def _finish_failed_load(self, job_id: int, load: _LoadJob) -> ReqId:
         """Record a failed load; return the request to report finished."""
+        if load.req_id is None:
+            # Its request already ran this step on the unloaded KV.
+            raise RuntimeError(f"KV offload sync load job {job_id} failed")
         if self._block_error_recovery:
             self._load_error_block_ids.update(int(b) for b in load.dst_spec.block_ids)
-            return load.req_id
-        if load.req_id is None:
-            raise RuntimeError(f"KV offload sync load job {job_id} failed")
-        self._failed_recving.add(load.req_id)
+        else:
+            self._failed_recving.add(load.req_id)
         return load.req_id
 
     def take_failed_recving(self) -> set[ReqId]:
