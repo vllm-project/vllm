@@ -281,15 +281,7 @@ def _share_942_experts(layer) -> None:
         weight_mx_scale,
     )
 
-    # vllm#74922's TP8 MI300X fast build stores a folded w13 copy as a 5-tuple
-    # (w13, w13_s, w2, w2_s, bases); AITER would read it as plain, so refuse it
-    # before touching the layer's weights.
-    w13, w13_s, w2, w2_s, *bases = layer.mono942
-    if bases:
-        raise ValueError(
-            "monokernel_shared_experts cannot use the fold-encoded w13 of vllm#74922 "
-            "(TP8 MI300X fast build); disable monokernel_shared_experts"
-        )
+    w13, w13_s, w2, w2_s = layer.mono942  # plain: _shares_experts refuses a folded copy
     qm = layer.quant_method
     weights = {
         "w13": (layer.w13_weight_triton, qm.w13_precision_config, w13, w13_s),
@@ -314,30 +306,40 @@ def _share_942_experts(layer) -> None:
     torch.accelerator.empty_cache()
 
 
-def _shares_experts(layer: "DeepseekV4DecoderLayer", vllm_config) -> bool:
-    """Whether the layer's MoE takes `monokernel_shared_experts` on gfx942. An
-    opt-in that cannot run is an error."""
-    if not vllm_config.kernel_config.monokernel_shared_experts:
+def _shares_experts(
+    layer: "DeepseekV4DecoderLayer", vllm_config, ffn_only: bool
+) -> bool:
+    """Whether the layer's MoE reads the mono copy of the routed experts
+    (`monokernel_shared_experts`): when it can by default, always on an
+    explicit True (one that cannot is an error), never on False."""
+    want = vllm_config.kernel_config.monokernel_shared_experts
+    if want is False:
         return False
+    why = _cannot_share(layer, ffn_only)
+    if why and want:
+        raise ValueError(f"kernel_config.monokernel_shared_experts {why}.")
+    return why is None
+
+
+def _cannot_share(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> str | None:
     import inspect
 
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+    from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
 
     experts = layer.ffn.experts.routed_experts
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
     if backend != Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16:
-        raise ValueError(
-            "kernel_config.monokernel_shared_experts needs the "
-            f"aiter_triton_mxfp4_bf16 MoE backend, not {backend}."
-        )
+        return f"needs the aiter_triton_mxfp4_bf16 MoE backend, not {backend}"
     from aiter.ops.triton.moe.moe_op_gemm_a16w4 import moe_gemm_a16w4
 
     if "w_layout" not in inspect.signature(moe_gemm_a16w4).parameters:
-        raise ValueError(
-            "kernel_config.monokernel_shared_experts needs an AITER whose "
-            'moe_gemm_a16w4 takes w_layout="GFX942_TILE_MAJOR".'
-        )
-    return True
+        return 'needs an AITER whose moe_gemm_a16w4 takes w_layout="GFX942_TILE_MAJOR"'
+    # The TP8 MI300X fast build fold-encodes a whole layer's w13 (#74922);
+    # AITER would read those codes as plain weights.
+    if not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size()):
+        return "cannot read the fold-encoded w13 of the TP8 MI300X fast build"
+    return None
 
 
 def _keep_copies(layer, copies: tuple[torch.Tensor, ...]) -> None:
@@ -577,7 +579,8 @@ class MonoDecodeLayer:
         ops.record_monokernel(vllm_config)
         mono = MonoDecodeLayer._create(layer, vllm_config)
         if mono is not None and _on_gfx942():
-            _copy_942_at_load(layer, mono.ffn_only, _shares_experts(layer, vllm_config))
+            share = _shares_experts(layer, vllm_config, mono.ffn_only)
+            _copy_942_at_load(layer, mono.ffn_only, share)
         elif mono is not None:
             _keep_row_major_at_load(layer, mono.ffn_only)
         return mono
