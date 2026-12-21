@@ -2025,7 +2025,7 @@ def test_qsa_block_expansion_correctness() -> None:
     sequence_lengths = torch.tensor([6, 11], device="cuda")
     # Row 0: 1 visible block + 2 tail; row 1: 2 blocks + 3 tail.
     actual = torch.empty((2, 11), device="cuda", dtype=torch.int32)
-    qsa_hisparse.expand_qsa_block_indices(
+    qsa_nvfp4_ops.expand_qsa_block_indices(
         blocks,
         query_positions,
         compress_ratio=4,
@@ -2162,7 +2162,7 @@ def test_qsa_sparse_paged_attention_correctness(
     logical_indices = torch.empty(
         (num_rows, selection_width), device="cuda", dtype=torch.int32
     )
-    qsa_hisparse.expand_qsa_block_indices(
+    qsa_nvfp4_ops.expand_qsa_block_indices(
         block_indices,
         query_positions,
         indexer_compress_ratio,
@@ -2309,7 +2309,7 @@ def test_qsa_flashinfer_prefill_correctness(
     selected = torch.empty(
         num_rows, budget + ratio - 1, device="cuda", dtype=torch.int32
     )
-    qsa_hisparse.expand_qsa_block_indices(block_indices, positions, ratio, selected)
+    qsa_nvfp4_ops.expand_qsa_block_indices(block_indices, positions, ratio, selected)
     k_scale = v_scale = 1.0
     if fp8:
         # The reference sees the FP8-rounded Q, K and V.
@@ -2443,7 +2443,7 @@ def test_qsa_fp8_kernel_correctness(
     logical_indices = torch.empty(
         (num_rows, selection_width), device="cuda", dtype=torch.int32
     )
-    qsa_hisparse.expand_qsa_block_indices(
+    qsa_nvfp4_ops.expand_qsa_block_indices(
         block_ids, positions, compress_ratio, logical_indices
     )
     kv_cache = (
@@ -2905,7 +2905,7 @@ def test_qsa_split_selection_correctness(workspace_init, decode_query_len: int) 
     actual = torch.empty(
         (rows, token_topk + compress_ratio - 1), device="cuda", dtype=torch.int32
     )
-    qsa_hisparse.expand_qsa_block_indices(
+    qsa_nvfp4_ops.expand_qsa_block_indices(
         block_indices,
         query_positions,
         compress_ratio,
@@ -2958,7 +2958,7 @@ def test_qsa_selection_handles_no_complete_compressed_blocks(workspace_init) -> 
         max_seq_len=64,  # clamps to the page-table capacity
     )
     selected = torch.empty((2, 2051), device="cuda", dtype=torch.int32)
-    qsa_hisparse.expand_qsa_block_indices(
+    qsa_nvfp4_ops.expand_qsa_block_indices(
         block_indices,
         query_positions,
         compress_ratio=4,
