@@ -5,7 +5,9 @@ from collections.abc import Callable
 import torch
 
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear import (
+    init_nvfp4_linear_kernel,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
 )
@@ -17,7 +19,11 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-from vllm.model_executor.utils import move_parameter, replace_parameter
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    move_parameter,
+    replace_parameter,
+)
 
 logger = init_logger(__name__)
 
@@ -30,6 +36,7 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
         self.use_a16 = use_a16
         self.kernel = init_nvfp4_linear_kernel(use_a16=use_a16)
         self.group_size = 16
+        self.supports_pre_processed_weights = self.kernel.supports_pre_processed_weights
 
     @classmethod
     def get_min_capability(cls) -> int:
@@ -93,6 +100,10 @@ class CompressedTensorsW4A4Fp4(CompressedTensorsScheme):
         expose_input_quant_key(layer, self.kernel)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            self.kernel.restore_runtime_metadata(layer)
+            return
+
         # Rename CT checkpoint names to standardized names
         move_parameter(layer, "weight_packed", "weight")
 

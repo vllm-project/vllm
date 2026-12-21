@@ -15,6 +15,7 @@ from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
+    Rdna3FlydslNvFp4LinearKernel,
     choose_mp_linear_kernel,
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
@@ -3460,7 +3461,9 @@ class ModelOptLinearMethod(LinearMethodBase):
                 raise RuntimeError(
                     f"{type(self.kernel).__name__} cannot use pre-processed weights"
                 )
-            if self.spec.weight in (kFp8StaticTensorSym, kFp8StaticChannelSym):
+            if isinstance(self.kernel, Rdna3FlydslNvFp4LinearKernel):
+                self.kernel.restore_runtime_metadata(layer)
+            elif self.spec.weight in (kFp8StaticTensorSym, kFp8StaticChannelSym):
                 layer.processed_weight_dims = (0, 1)
             elif self.spec.weight == kFp8Static128BlockSym:
                 logical_out = layer.output_size_per_partition
