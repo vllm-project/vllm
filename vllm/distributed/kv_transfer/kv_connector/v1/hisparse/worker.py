@@ -294,10 +294,17 @@ class HiSparseConnectorWorker:
                 pinned_host_pools,
                 shared_host_region,
             )
-            for cache in cache_handles:
-                cache.unbind_cache()
-            drop_hisparse_host_pool(self.vllm_config)
+            self._unbind_caches(cache_handles)
             raise
+
+    def _unbind_caches(self, handles: list[HiSparseCacheHandle]) -> None:
+        # DMA views and KV-sharing readers each keep host storage alive.
+        self.host_caches = ()
+        drop_hisparse_host_pool(
+            self.vllm_config, chain(handles, self.kv_sharing_handles)
+        )
+        self.kv_sharing_handles = ()
+        self._initialized = False
 
     def initialize(
         self,
@@ -1039,6 +1046,9 @@ class HiSparseConnectorWorker:
 
     def shutdown(self) -> None:
         if not self._initialized:
+            # Binding can fail before register_kv_caches is reached.
+            if hasattr(self, "vllm_config"):
+                drop_hisparse_host_pool(self.vllm_config, retry_only=True)
             return
         if self._slot_mapping_staging is not None:
             self._slot_mapping_staging.stream.synchronize()
@@ -1048,7 +1058,4 @@ class HiSparseConnectorWorker:
             self.pinned_host_pools,
             self.shared_host_region,
         )
-        for cache in self.cache_handles:
-            cache.unbind_cache()
-        drop_hisparse_host_pool(self.vllm_config)
-        self._initialized = False
+        self._unbind_caches(self.cache_handles)
