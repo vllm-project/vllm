@@ -144,10 +144,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             # PD) were already stored by their producer, so chunk-level offload
             # starts after them. A local GPU prefix hit alone is unaffected.
             prefill_stats = req_status.req.prefill_stats
+            external_tokens = getattr(prefill_stats, "num_external_cached_tokens", 0)
             if (
                 req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and prefill_stats is not None
-                and prefill_stats.num_external_cached_tokens > 0
+                and isinstance(external_tokens, int)
+                and external_tokens > 0
             ):
                 computed_offloadable_tokens = req_status.num_offloadable_tokens(
                     req_status.req.num_computed_tokens
