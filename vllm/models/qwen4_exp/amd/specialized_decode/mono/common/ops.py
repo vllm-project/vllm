@@ -25,7 +25,8 @@ from flydsl.expr.typing import T, as_ir_value
 from .arch import GFX942
 from .plan import THREADS
 
-# gfx95x cache policy bits: SC1 = device scope, SC0 | SC1 = system scope (peers over XGMI)
+# gfx94x / gfx95x cache policy bits: SC1 = device scope, SC0 | SC1 = system scope
+# (peers over XGMI)
 CM_DEV = 16
 
 
