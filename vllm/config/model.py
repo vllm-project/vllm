@@ -89,7 +89,7 @@ def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
     return args is not None and (
         any(
             spec is not None and spec.weight is not None
-            for spec in (args.linear, args.moe)
+            for spec in (args.linear, args.moe, args.lm_head)
         )
         or any(
             isinstance(target, str) or target.weight is not None
@@ -121,6 +121,7 @@ TokenizerMode = Literal[
     "deepseek_v4",
     "ergo",
     "inkling",
+    "intellect4",
     "kimi_k3",
     "cohere",
 ]
@@ -214,6 +215,11 @@ class ModelConfig:
       (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
       frontend; Python supports text-only inference with image and video
       limits set to zero.
+    - "intellect4" will always use the "hf" tokenizer but render chat
+      prompts with the INTELLECT-4 encoding instead of a Jinja template.
+      INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
+      not select it; pair it with `--reasoning-parser intellect4` and
+      `--tool-call-parser intellect4`.
     - "cohere" uses the standard HF tokenizer but renders the chat template
       via the `cohere_melody` library (cmd3 / cmd4 templates) instead of
       Jinja, and surfaces grounded-citation metadata on responses.
@@ -1510,7 +1516,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1610,7 +1615,8 @@ class ModelConfig:
                 raise ValueError(
                     "quantization_config quantizes no weights and the checkpoint "
                     "is not quantized, so it would have no effect. Give a weight "
-                    "spec in `linear`, `moe` or `targets`, or set `quantization`."
+                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
+                    "`quantization`."
                 )
             self.quantization = "online"
             self.quantization_config = online_args
@@ -2287,12 +2293,13 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
-    def is_multimodal_model(self) -> bool:
-        return self.multimodal_config is not None
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
+    def is_multimodal_model(self) -> bool:
+        return self.multimodal_config is not None
 
     @property
     def supports_multimodal_inputs(self) -> bool:
@@ -2915,9 +2922,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2925,6 +2932,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.
