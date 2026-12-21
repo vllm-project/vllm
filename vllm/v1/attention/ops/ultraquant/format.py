@@ -98,9 +98,6 @@ AMD scaled F8F6F4 MFMA instruction also consumes one E8M0 scale per 32
 elements along K. Other group sizes would force a fallback to plain MFMA
 + accumulator-side scale multiply (no hardware fast-path)."""
 
-FP4_MAX: float = 6.0
-"""Largest representable FP4 magnitude."""
-
 DEFAULT_CONSTANT_C: float = 0.156
 """MSE-optimal scale constant; `s_raw = c * absmax`, then UE8M0-snapped."""
 
@@ -127,18 +124,6 @@ def get_group_size() -> int:
 # sentinel for sink-zero groups.
 
 UE8M0_BIAS: int = 127
-
-# fp32 minimum positive normal = 2^-126 ≈ 1.175e-38. Anything smaller
-# clamps to the zero sentinel.
-_UE8M0_MIN_EXP: int = -126
-_UE8M0_MAX_EXP: int = 127
-
-
-def ue8m0_decode(byte: int) -> float:
-    """Decode a UE8M0 byte back to fp32. 0 → 0.0 (zero sentinel)."""
-    if byte == 0:
-        return 0.0
-    return 2.0 ** (byte - UE8M0_BIAS)
 
 
 # ── Per-slot AoS byte layout ──────────────────────────────────────────────

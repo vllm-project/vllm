@@ -55,6 +55,7 @@ educe = "0.6.0"
 enum-as-inner = "0.7.0"
 expect-test = "1.5.1"
 fastokens = { version = "0.3.6", default-features = false }
+fs-err = "3.3.1"
 futures = "0.3.31"
 half = { version = "2.7.1", features = ["bytemuck"] }
 hex = "0.4.3"

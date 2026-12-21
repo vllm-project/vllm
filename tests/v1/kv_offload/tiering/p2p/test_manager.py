@@ -851,19 +851,23 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
             if msg[TYPE_KEY] == FetchMsg.TYPE
         ]
 
-    expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
-    assert prefix_lookup() == expected
-    # Committing the chunks the primary can take issues the single PD fetch.
+    pending = [LookupResult.HIT_PENDING] * len(prompt)
+    assert prefix_lookup() == pending
+    # The primary takes two chunks: the whole prompt is refused, and its
+    # prefix commits and issues the single PD fetch.
+    assert tiering.commit_hits(prompt, ctx) is None
     assert tiering.commit_hits(prompt[:2], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
     assert sent_fetch_rounds() == [0]
 
-    # Free space before the deferred rescan: the tail must still MISS.
+    # Free space before the deferred rescan: the tail the fetch left out must
+    # still MISS, and the repeat commit fetches nothing more.
     primary.complete_write([filler], other, success=False)
     assert primary._get_num_free_chunks() == 1
-    assert prefix_lookup() == expected
+    assert prefix_lookup() == [*pending[:2], LookupResult.MISS]
+    assert tiering.commit_hits(prompt[:2], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -3620,9 +3624,6 @@ class TestReconnectBackoff:
 
 
 def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock):
-    """A P2P server looks a peer's keys up through its ParentManager, not the
-    scheduler, so the hold must stop the promotion such a lookup would start
-    and tell the peer the key is absent."""
     consumer, server = _build_paired_managers(manager_lock)
     region = _mock_mmap_region(4)
     example = ExampleSecondaryTierManager(
@@ -3673,8 +3674,14 @@ def test_held_promotions_answer_peer_lookups_with_miss(monkeypatch, manager_lock
         assert promotions == []
 
         tiering.on_reset_flushed()
-        peer_lookup("req-released")
+        assert peer_lookup("req-released") is LookupResult.HIT
+        assert promotions == []
+        params = _remote_kv_source_kv_params("B", 2, "req-released")
+        consumer.submit_load(_job_metadata(7, [key], [0], params))
+        tiering.on_schedule_end(step_end)
         assert [job.keys for job in promotions] == [[key]]
+        tiering.on_schedule_end(step_end)
+        assert list(consumer.get_finished_jobs()) == [JobResult(7, True)]
     finally:
         tiering.shutdown()
 
@@ -3723,7 +3730,6 @@ def _peer_hit(
     key: OffloadKey,
     step_producer: bool,
 ) -> ReqContext:
-    """Drive a consumer lookup until the producer pins key as a HIT."""
     step_end = ScheduleEndContext(
         new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
     )
@@ -3752,6 +3758,30 @@ def _peer_hit(
 
 
 @pytest.mark.cpu_test
+def test_peer_hit_can_be_evicted_before_fetch(manager_lock):
+    key = OffloadKey(b"resident")
+    consumer, tiering = _producer_with_cpu_hit(
+        key, tier_poll_interval_s=0, manager_lock=manager_lock
+    )
+    try:
+        ctx = _peer_hit(consumer, tiering, key, step_producer=True)
+        replacement = tiering.primary_tier.prepare_write(
+            [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
+        )
+        assert replacement is not None and replacement.evicted_keys == [key]
+        consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
+        producer = tiering.secondary_tiers[0]
+        assert not list(producer.get_finished_jobs())
+        assert producer.has_pending_work()
+        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
+        assert list(consumer.get_finished_jobs()) == [JobResult(7, False)]
+        assert not producer.has_pending_work()
+    finally:
+        tiering.shutdown()
+        consumer.shutdown()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("fetch", [False, True])
 def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
     key = OffloadKey(b"resident")
@@ -3763,14 +3793,15 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
         if fetch:
             consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
         else:
-            # The peer releases its lookup pin with an empty fetch.
             consumer.on_request_finished(ctx)
-        tiering.on_schedule_end(ScheduleEndContext([], (), ()))
+        step = ScheduleEndContext([], (), ())
+        tiering.on_schedule_end(step)
+        assert tiering.primary_tier.is_evictable(key) is (not fetch)
         assert list(consumer.get_finished_jobs()) == (
             [JobResult(7, True)] if fetch else []
         )
+        tiering.on_schedule_end(step)
 
-        # Fill the four-slot primary tier so the pinned residency is evicted.
         primary = tiering.primary_tier
         replacement = primary.prepare_write(
             [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
@@ -3837,7 +3868,7 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
 
 class TestIdleWhileServingPeers:
     @pytest.mark.cpu_test
-    def test_pinned_peer_hit_does_not_block_idleness(self, manager_lock):
+    def test_peer_hit_does_not_block_idleness(self, manager_lock):
         """A lone-P2P producer with a live tier-poll thread serves a whole peer
         request without an engine step, so its pin must not count as pending
         work, and the fetch must still complete and release the pin."""
@@ -3847,7 +3878,7 @@ class TestIdleWhileServingPeers:
             assert tiering._tier_poll_thread is not None
             ctx = _peer_hit(consumer, tiering, key, step_producer=False)
             with tiering.lock:
-                assert tiering._jobs
+                assert not tiering._jobs
                 assert tiering.has_pending_work() is False
 
             def alloc_fn(keys, _ctx):
@@ -3878,7 +3909,7 @@ class TestIdleWhileServingPeers:
             tiering.shutdown()
 
     @pytest.mark.cpu_test
-    def test_pinned_peer_hit_without_poll_thread_is_pending(self, manager_lock):
+    def test_peer_hit_without_poll_thread_is_pending(self, manager_lock):
         """With the tier-poll thread disabled only a step completes the
         fetch, so the engine must keep stepping."""
         key = OffloadKey(b"cpu-resident")
@@ -3888,7 +3919,7 @@ class TestIdleWhileServingPeers:
         try:
             assert tiering._tier_poll_thread is None
             _peer_hit(consumer, tiering, key, step_producer=True)
-            assert tiering._jobs
+            assert not tiering._jobs
             assert tiering.has_pending_work() is True
         finally:
             tiering.shutdown()
@@ -4068,6 +4099,7 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     tiering = TieringOffloadingManager(
         lock=manager_lock,
@@ -4153,6 +4185,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
         rank=0,
         kv_bytes_per_chunk=mmap.PAGESIZE,
         cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
     )
     tiering = TieringOffloadingManager(
         lock=manager_lock,
