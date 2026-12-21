@@ -192,11 +192,16 @@ def build_offloading_config(
                 f"'blocks_per_chunk' to express the chunk size in blocks."
             )
 
+    # The whole model's layers, so every pipeline stage names files alike; a
+    # config not split into stages already holds them.
+    global_groups = (
+        kv_cache_config.global_kv_cache_groups or kv_cache_config.kv_cache_groups
+    )
     groups = tuple(
         OffloadingGroupConfig(
             group_id=group_id,
             tokens_per_block=tokens_per_block,
-            layer_names=tuple(group.layer_names),
+            layer_names=tuple(global_groups[group_id].layer_names),
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
                 group, tokens_per_block * blocks_per_chunk
             ),
