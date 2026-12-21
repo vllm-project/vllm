@@ -4192,7 +4192,7 @@ class Scheduler(SchedulerInterface):
         while (chunk_tokens := round_down(chunk_tokens // 2, self.block_size)) > 0:
             num_tokens = num_new_tokens
             if not load_kv_async:
-                num_tokens = self._reserve_prefill_lookahead(
+                num_tokens = self._clip_prefill_chunk_end(
                     request, num_computed_tokens, min(num_new_tokens, chunk_tokens)
                 )
                 if num_tokens == 0:
