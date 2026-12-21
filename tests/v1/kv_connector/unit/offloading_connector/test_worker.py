@@ -390,8 +390,9 @@ def test_failed_load_fails_its_request():
     _, finished_recving = worker.get_finished(set())
 
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
     assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
+    assert worker.get_block_ids_with_load_errors() == set()
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {12: 1}
@@ -431,7 +432,8 @@ def test_async_load_submit_rejected_fails_its_request():
 
     _, finished_recving = worker.get_finished(set())
     assert finished_recving == {"req"}
-    assert worker.take_failed_recving() == {"req"}
+    assert worker.take_failed_recving() == set()
+    assert worker.get_block_ids_with_load_errors() == {0}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
     assert meta.completed_jobs == {15: 1}
@@ -472,6 +474,18 @@ def test_fatal_load_is_terminal():
 
     with pytest.raises(RuntimeError, match="load job 18 failed fatally"):
         worker.get_finished(set())
+
+
+def test_async_load_failure_with_multiple_groups_uses_failed_recving():
+    worker, _ = _make_worker(_kv_cache_config(2))
+    worker.start_kv_transfers(_load_metadata(20))
+    worker.worker.get_finished.return_value = _failed(20)
+
+    _, finished_recving = worker.get_finished(set())
+
+    assert finished_recving == {"req"}
+    assert worker.take_failed_recving() == {"req"}
+    assert worker.get_block_ids_with_load_errors() == set()
 
 
 def test_offloading_connector_worker_accepts_plugin_spec_default_layout():
@@ -1181,6 +1195,36 @@ def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
 
     finished = worker.get_finished()
     assert [(r.job_id, r.success) for r in finished] == [(1, True)]
+
+
+def test_block_error_recovery_requires_one_full_attention_group():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        _supports_block_error_recovery,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        MambaManager,
+        SingleTypeKVCacheManager,
+        SlidingWindowManager,
+    )
+
+    def config(params, count: int = 1):
+        group = SimpleNamespace(
+            manager_config=SimpleNamespace(params=params),
+        )
+        return SimpleNamespace(kv_cache_groups=[group] * count)
+
+    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
+    assert not _supports_block_error_recovery(
+        config(SlidingWindowManager.Params(sliding_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(SingleTypeKVCacheManager.Params(), count=2)
+    )
 
 
 def test_register_mamba_cache_block_stride_exceeds_page():
