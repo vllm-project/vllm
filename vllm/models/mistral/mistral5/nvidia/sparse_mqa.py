@@ -318,7 +318,7 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
     ) -> None:
         if isinstance(layer, HiSparseMQAAttention):
             cache = layer.hisparse_cache
-            if cache.dummy_batch:
+            if cache.forward.dummy_batch:
                 return
             device_cache, slot_mapping, num_rows = cache.write_target(
                 key.shape[0], slot_mapping.numel()
