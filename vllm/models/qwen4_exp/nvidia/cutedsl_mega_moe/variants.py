@@ -31,8 +31,9 @@ SWITCH_POINTS: dict[str, int | dict[int, int]] = {
     "LATE_TRIGGER_MIN": {2: 49, 4: 57, 8: OFF},
     "LATE_TRIGGER_MAX": {2: 64, 4: 64, 8: 0},
     # DispatchSort / Combine on `small_ctas` CTAs up to these, then one per
-    # SM: fewer CTA arrivals to count, more SMs left to the GEMMs.
-    "SMALL_DISPATCH": {2: 2048, 4: 1920, 8: 1664},
+    # SM: fewer CTA arrivals to count, more SMs left to the GEMMs. DEP2's
+    # DispatchSort, which routes the tokens, is faster on all SMs above TC_MAX.
+    "SMALL_DISPATCH": {2: 432, 4: 1920, 8: 1664},
     "SMALL_COMBINE": 112,
     # Combine claims rows from an atomic cursor instead of a fixed stride
     # (the chunked combine always does), so CTAs that push faster take more.
