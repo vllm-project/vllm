@@ -278,9 +278,15 @@ def _tp_slices(
         remote_tp_size,
         receiving=receiving,
     )
-    return coalesce_byte_ranges(
-        sorted(contiguous_byte_ranges(pairs.get(remote_tp_rank, [])))
-    )
+    if remote_tp_rank not in pairs:
+        return []
+    # Replicated MLA groups can overlay the same page. Bytes past the first
+    # layer's view may hold live state for another group.
+    if local.group_index == _SHARED_REGION_GROUP_ID:
+        if local.kv_block_len != remote.kv_block_len:
+            raise ValueError(f"Shared page length mismatch for {local.layer_name}")
+        return [(0, 0, local.kv_block_len)]
+    return coalesce_byte_ranges(sorted(contiguous_byte_ranges(pairs[remote_tp_rank])))
 
 
 def _validate_region_lengths(
@@ -3077,16 +3083,18 @@ class MooncakeConnectorWorker:
                 can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
             )
             if layer_spec.has_layer_views and not is_opaque_row:
-                block = kv_caches[layer_name][:1]
-                # LHBNC registers K and V separately. With one local KV head
-                # the two spans have identical geometry and replicate together.
+                block = byte_view(kv_caches[layer_name][:1])
                 if len(page_spans) == 1:
-                    views = layer_spec.slice_for_tp_transfer(byte_view(block))
+                    views = layer_spec.slice_for_tp_transfer(block)
                 elif (
                     isinstance(layer_spec, AttentionSpec)
-                    and layer_spec.num_kv_heads == 1
+                    and layer_spec.num_head_slots == len(page_spans) == 2
                 ):
-                    views = layer_spec.slice_for_tp_transfer(byte_view(block[:, :1]))
+                    # LHBNC stores K and V in separate planes, each head-major.
+                    plane = block[:, :1].view(
+                        1, layer_spec.num_kv_heads, block.size(2), -1
+                    )
+                    views = layer_spec.slice_for_tp_transfer(plane)
                 else:
                     views = {}
                 if views:
@@ -4030,7 +4038,10 @@ class MooncakeConnectorWorker:
         if error:
             raise ValueError(error)
         if self.tp_size != meta.remote_tp_size:
-            return self._slice_tp_regions(meta, local, remote, receiving=is_pull)
+            sliced = self._slice_tp_regions(meta, local, remote, receiving=is_pull)
+            # A partial or skipped shard leaves a gap that a row copy must not fill.
+            if sliced != (local, remote):
+                return sliced
         if groups_match and not self._layerwise:
             local, remote = _coalesce_contiguous_transfer_regions(
                 local,

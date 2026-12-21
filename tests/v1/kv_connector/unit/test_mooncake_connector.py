@@ -3673,6 +3673,33 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert calls == 6
 
 
+def _tp_worker(groups, layout, tp, rank=0):
+    config, caches = _allocate_kv_caches(groups, num_blocks=8, layout=layout)
+    spec = next(iter(groups[0].kv_cache_specs.values()))
+    overrides = (
+        {"model_type": "deepseek_v2", "kv_lora_rank": 16}
+        if isinstance(spec, MLAAttentionSpec)
+        else {"num_key_value_heads": 4}
+    )
+    cfg = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_consumer", hf_overrides=overrides
+    )
+    with mooncake_register_worker(
+        config, vllm_config=cfg, tp_size=tp, tp_rank=rank
+    ) as (worker, _):
+        worker.register_kv_caches(caches)
+    return worker
+
+
+def _tp_regions(producer, decoder):
+    dest = decoder._build_xfer_metadata({}, include_regions=True)
+    src, dst, error = producer._prepare_transfer_regions(dest)
+    assert error is None
+    source = producer._build_xfer_metadata({}, include_regions=True)
+    assert decoder._prepare_transfer_regions(source, is_pull=True) == (dst, src, None)
+    return src, dst
+
+
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "layout", [KVCacheLayout.LHBNC, KVCacheLayout.LBHNC], ids=["split-kv", "mla"]
@@ -3698,27 +3725,96 @@ def test_replicated_tp_regions(layout, p_tp, p_rank, d_tp, d_rank, copy):
             block_size=16, num_kv_heads=1, head_size=512, dtype=torch.float16
         )
 
-    def register(tp, rank):
-        config, caches = _allocate_kv_caches(
-            [make_kv_cache_group([name], spec)], layout=layout
+    groups = [make_kv_cache_group([name], spec)]
+    producer = _tp_worker(groups, layout, p_tp, p_rank)
+    decoder = _tp_worker(groups, layout, d_tp, d_rank)
+    src, dst = _tp_regions(producer, decoder)
+    for regions, worker in ((src, producer), (dst, decoder)):
+        assert [r.base_addr for r in regions] == (
+            worker.kv_caches_base_addr if copy else []
         )
-        with mooncake_register_worker(config, tp_size=tp, tp_rank=rank) as (worker, _):
-            worker.register_kv_caches(caches)
-        return worker
+        assert sum(r.kv_block_len for r in regions) == (
+            spec.page_size_bytes if copy else 0
+        )
 
-    producer = register(p_tp, p_rank)
-    decoder = register(d_tp, d_rank)
-    for local, peer, pulling in ((producer, decoder, False), (decoder, producer, True)):
-        meta = peer._build_xfer_metadata({}, include_regions=True)
-        ours, theirs, error = local._prepare_transfer_regions(meta, is_pull=pulling)
-        assert error is None
-        for regions, worker in ((ours, local), (theirs, peer)):
-            assert [r.base_addr for r in regions] == (
-                worker.kv_caches_base_addr if copy else []
-            )
-            assert sum(r.kv_block_len for r in regions) == (
-                spec.page_size_bytes if copy else 0
-            )
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
+def test_tp_shared_mla_copies_largest_payload(p_tp, d_tp):
+    """The first group's padding holds live bytes in the second group."""
+    groups = [
+        make_kv_cache_group(
+            [_layer_name(i)],
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=size,
+                dtype=torch.uint8,
+                alignment=1024,
+            ),
+        )
+        for i, size in enumerate((32, 64))
+    ]
+    producer = _tp_worker(groups, KVCacheLayout.LBNHC, p_tp)
+    decoder = _tp_worker(groups, KVCacheLayout.LBNHC, d_tp)
+    src, dst = _tp_regions(producer, decoder)
+    for regions in (src, dst):
+        assert [(r.shared_group_ids, r.kv_block_len) for r in regions] == [
+            ((0, 1), 1024)
+        ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (2, 4), (4, 2)])
+def test_tp_split_kv_planes(p_tp, d_tp):
+    """Each K/V plane transfers the last rank's heads independently."""
+
+    def register(tp):
+        spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=4 // tp,
+            head_size=64,
+            dtype=torch.float16,
+            num_head_slots=2,
+            state_content_bytes=128 * (4 // tp),
+        )
+        return _tp_worker(
+            [make_kv_cache_group([_layer_name(0)], spec)],
+            KVCacheLayout.LHBNC,
+            tp,
+            tp - 1,
+        )
+
+    producer, decoder = register(p_tp), register(d_tp)
+    src, dst = _tp_regions(producer, decoder)
+    size = 4 // max(p_tp, d_tp) * 16 * 128
+    for regions, worker in ((src, producer), (dst, decoder)):
+        assert len(regions) == 2
+        for region, base in zip(regions, worker.kv_caches_base_addr, strict=True):
+            assert region.kv_block_len == size
+            assert region.base_addr == base + region.block_len - size
+
+
+@pytest.mark.cpu_test
+@pytest.mark.asyncio
+async def test_tp_packed_mla_coalesces_blocks():
+    """A replicated packed row still moves as one contiguous block run."""
+    spec = MLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.uint8
+    )
+    groups = [make_kv_cache_group([_layer_name(i) for i in range(8)], spec)]
+    producer = _tp_worker(groups, KVCacheLayout.BLNHC, 1)
+    decoder = _tp_worker(groups, KVCacheLayout.BLNHC, 2)
+    src, dst = _tp_regions(producer, decoder)
+    send = SendBlockMeta("p", "x", [[1, 2, 3, 4]], asyncio.Event())
+    meta = decoder._build_xfer_metadata(
+        {"d": ("x", [[3, 4, 5, 6]])}, include_regions=True
+    )
+    _, _, sizes, errors, message = await producer._build_transfer_params(
+        [("d", send)], meta, src, dst
+    )
+    assert not errors and message is None
+    assert sizes.tolist() == [4 * 8 * 1024]
 
 
 def test_tp_slicing_validates_peer_views_before_copy():
