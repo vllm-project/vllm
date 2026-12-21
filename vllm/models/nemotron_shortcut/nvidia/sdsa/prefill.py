@@ -34,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import inplace_gatherv
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -109,6 +110,10 @@ class SdsaConfig:
     def decode(
         self, *, heads: int, drafts: int, kv_cache_dtype: str = "auto"
     ) -> DecodeCore:
+        if current_platform.is_device_capability(90):
+            if self.decode_core not in ("auto", "fa4"):
+                raise ValueError("Hopper SDSA requires FA4 for decode")
+            return "fa4"
         if kv_cache_dtype == "nvfp4":
             if self.decode_core not in ("auto", "token"):
                 raise ValueError("NVFP4 SDSA requires the token decode core")
@@ -136,6 +141,10 @@ class SdsaConfig:
         >>> config.prefill(heads=32, context=UNION_KEY_LIMIT + 1, rows=UNION_KEY_LIMIT)
         'token'
         """
+        if current_platform.is_device_capability(90):
+            if self.prefill_core not in ("auto", "fa4"):
+                raise ValueError("Hopper SDSA requires FA4 for prefill")
+            return "fa4"
         if kv_cache_dtype == "nvfp4":
             if self.prefill_core not in ("auto", "token"):
                 raise ValueError("NVFP4 SDSA requires the token prefill core")
@@ -150,7 +159,9 @@ class SdsaConfig:
 
     def fused(self, phase: Literal["decode", "prefill"]) -> bool | tuple[int, int]:
         rule = self.decode_fused if phase == "decode" else self.prefill_fused
-        return phase == "prefill" if rule == "auto" else rule
+        if rule == "auto":
+            return phase == "prefill" and not current_platform.is_device_capability(90)
+        return rule
 
 
 def get_indexer_cache_dtype(
@@ -487,18 +498,19 @@ def _arena_layout(
     SdsaTiles.gather_sample), then a panel's scratch, every buffer `panel_rows`
     rows, and, if `dense`, dense prefill's scores."""
     samples = num_requests * sample_capacity
+    fused_rows = panel_rows if sample_capacity else 0
     rank, capacity = RANK_AND_CAPACITY[config.top_k]
     _, key_bytes, scale_bytes = INDEXER_FORMATS[config.indexer_dtype]
     budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB << 18
     return [
         ((samples, key_bytes // 8), torch.int64),
         ((samples, scale_bytes // 8), torch.int64),
-        ((panel_rows, sample_capacity), torch.float32),  # sample scores
-        ((panel_rows, rank), torch.int32),  # their Top-RANK positions
-        ((panel_rows,), torch.float32),  # thresholds
-        ((panel_rows, 2), torch.int32),  # counters: candidates, ties
-        ((panel_rows, 2), torch.int32),  # Top-K slot ranges, read as [2, rows]
-        ((panel_rows, config.top_k + capacity, 2), torch.int32),  # candidates
+        ((fused_rows, sample_capacity), torch.float32),  # sample scores
+        ((fused_rows, rank), torch.int32),  # their Top-RANK positions
+        ((fused_rows,), torch.float32),  # thresholds
+        ((fused_rows, 2), torch.int32),  # counters: candidates, ties
+        ((fused_rows, 2), torch.int32),  # Top-K slot ranges, read as [2, rows]
+        ((fused_rows, config.top_k + capacity, 2), torch.int32),  # candidates
         ((panel_rows, config.top_k), torch.int32),  # Top-K positions
         ((budget if dense else 0,), torch.float32),  # dense scores
     ]
@@ -675,14 +687,17 @@ def reserve(
     panel_rows = min(PANEL_ROWS, 128 * (max_tokens // 128 + max_requests))
     # The sample arena holds one panel's requests at a time: a panel is at most
     # PANEL_ROWS // 128 tiles of one request each (gather_sample).
+    fused = config.fused("decode") is not False or config.fused("prefill") is not False
     layout = _arena_layout(
         min(max_requests, PANEL_ROWS // 128),
-        _sample_capacity(max_context),
+        _sample_capacity(max_context) if fused else 0,
         panel_rows,
         config,
         config.fused("prefill") is not True,
     )
     sample_scores, sample_top = manager.get_simultaneous(*layout)[2:4]
+    if not fused:
+        return
     _arrivals()
     for width in range(128, sample_scores.shape[1] + 1, 128):
         for rows in range(128, panel_rows + 1, 128):

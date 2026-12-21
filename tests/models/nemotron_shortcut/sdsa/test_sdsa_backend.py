@@ -32,7 +32,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import nvfp4_kv_cache_full_dim, nvfp4_split_data_scale
 from vllm.v1.attention.backend import CommonAttentionMetadata
-from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, KVQuantMode
 from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -150,7 +150,13 @@ class SdsaFixture:
     values at every position, and 7 spare pages per request, as next to Mamba."""
 
     def __init__(
-        self, config, sdsa_config=NVFP4_KEYS, slack=0, lock=True, prefix="test.sdsa"
+        self,
+        config,
+        sdsa_config=NVFP4_KEYS,
+        slack=0,
+        lock=True,
+        prefix="test.sdsa",
+        packed_bf16=False,
     ) -> None:
         self.config, self.sdsa, self.slack = config, sdsa_config, slack
         heads = config.model_config.get_num_attention_heads(config.parallel_config)
@@ -208,6 +214,42 @@ class SdsaFixture:
                 self.kv_cache = torch.zeros(pages, 1, PAGE, 2 * HEAD, dtype=kv_dtype)
                 kv_values = None
             self.kv_values = kv_values
+            if packed_bf16:
+                # The same-sized manager page includes adjacent cache regions.
+                cache = core.get_kv_cache_config(config)
+                assert cache is not None
+                spec = backend.SdsaAttentionBackend.customize_spec(cache.spec)
+                group = AttentionGroup(
+                    core.get_attn_backend(),
+                    [core.layer_name],
+                    spec,
+                    0,
+                )
+                group.create_metadata_builders(
+                    config,
+                    torch.device("cuda"),
+                    kernel_block_size=PAGE,
+                    kv_cache_group=KVCacheGroup.from_layers({core.layer_name: cache}),
+                )
+                page_bytes = PAGE * 2 * HEAD * torch.bfloat16.itemsize
+                storage = torch.zeros(pages, 2 * page_bytes, dtype=torch.uint8)
+                core_pages = storage[:, :page_bytes].view(torch.bfloat16)
+                self.kv_cache = group.map_kv_cache_to_kernel_blocks(
+                    core_pages.view(pages, 1, PAGE, 2 * HEAD)
+                )
+                self.core_table = group.map_to_kernel_block_table(
+                    self.core_table[:, : cdiv(length, PAGE)]
+                )
+                self.core_slot = (
+                    self.core_table[:, position // PAGE].long() * PAGE + position % PAGE
+                )
+                self.core_position_of_slot = torch.zeros(
+                    len(self.kv_cache) * PAGE, dtype=torch.long
+                )
+                self.core_position_of_slot[self.core_slot] = position
+                self.layer.indexer_cache.kv_cache = storage[
+                    :, page_bytes : page_bytes + PAGE * key_bytes
+                ].view(pages, PAGE, key_bytes)
             core.bind_kv_cache(self.kv_cache)
         self.names = (self.layer.indexer_cache.prefix, core.layer_name)
         self.builders = []
@@ -700,6 +742,10 @@ def test_decode_cudagraph_replays_changed_metadata(
     context = 131072 if heads == 112 else 8192
     fused = {"dense": False, "fused": True, "split": (context // 2, context)}[route]
     config = SdsaConfig(top_k=top_k, indexer_dtype=indexer_dtype, decode_fused=fused)
+    check_decode_cudagraph(config, heads, drafts, context, kv_cache_dtype)
+
+
+def check_decode_cudagraph(config, heads, drafts, context, kv_cache_dtype) -> None:
     rows = 3 * (1 + drafts)
     graphs = dict(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
     worker = worker_config(heads, context, rows, kv_cache_dtype, drafts, **graphs)
