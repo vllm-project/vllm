@@ -63,6 +63,8 @@ if TYPE_CHECKING:
 _SUPPORTED_ACTIVATIONS = (
     MoEActivation.SILU,
     MoEActivation.SITU,
+    MoEActivation.SWIGLUOAI,
+    MoEActivation.SWIGLUOAI_UNINTERLEAVE,
     MoEActivation.SWIGLUSTEP,
     MoEActivation.GELU,
     MoEActivation.GELU_TANH,
@@ -110,6 +112,16 @@ def flashinfer_bi_activation(
             gate_scale=float(activation_config.activation_situ_beta),
             linear_scale=linear_scale,
             clamp_limit=None if limit is None else float(limit),
+        )
+    if activation == MoEActivation.SWIGLUOAI:
+        return SwiGLU(alpha=1.702, beta=1.0, limit=7.0)
+    if activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE:
+        if limit is None:
+            raise ValueError("SWIGLUOAI_UNINTERLEAVE requires gemm1_clamp_limit")
+        return SwiGLU(
+            alpha=float(activation_config.alpha),
+            beta=float(activation_config.beta),
+            limit=float(limit),
         )
     if activation == MoEActivation.SWIGLUSTEP:
         return SwiGLUStep(limit=7.0 if limit is None else float(limit))
@@ -578,7 +590,9 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
         w2 = w2.data.contiguous()
         block_size = getattr(layer, "weight_block_size", None)
 
-        if block_size == [1, 32]:
+        if block_size == [1, 32] or (
+            w13_scale.ndim == 3 and w13_scale.dtype == torch.uint8
+        ):
             num_experts, n1, h = w13.shape
             inter = w2.shape[2]
             if gated:

@@ -504,6 +504,8 @@ def convert_to_unquantized_kernel_format(
         return w13_weight.contiguous(), w2_weight.contiguous()
 
     elif unquantized_backend == UnquantizedMoeBackend.FLASHINFER_BATCH_INVARIANT:
+        if moe_config.activation == MoEActivation.SWIGLUOAI:
+            w13_weight = torch.cat([w13_weight[:, 0::2], w13_weight[:, 1::2]], dim=1)
         _zero_intermediate_padding(moe_config, w13_weight, w2_weight)
         if moe_config.is_act_and_mul:
             from flashinfer.fused_moe import BatchInvariantBf16Config, SwiGLU
