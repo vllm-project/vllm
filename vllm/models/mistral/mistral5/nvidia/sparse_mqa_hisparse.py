@@ -82,7 +82,7 @@ class SparseMQAHiSparseMetadata(SparseMQAMetadata):
     block_size: int
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
-    prefill: SparseMQAHiSparsePrefill | None = None  # type: ignore[assignment]
+    hisparse_prefill: SparseMQAHiSparsePrefill | None = None
     topk_start: int = 0
 
 
@@ -111,11 +111,12 @@ class SparseMQAHiSparseMetadataBuilder(SparseMQAMetadataBuilder):
             common_attn_metadata, decode_threshold=self.reorder_batch_threshold or 1
         )
         block_size = self.kv_cache_spec.block_size
-        prefill = None
+        hisparse_prefill = None
+        workspace, metadata.prefill = metadata.prefill, None
         if num_prefills:
             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
             assert seq_lens_cpu is not None
-            prefill = SparseMQAHiSparsePrefill(
+            hisparse_prefill = SparseMQAHiSparsePrefill(
                 build_hisparse_prefill_staging_plan(
                     common_attn_metadata.block_table_tensor[num_decodes:],
                     common_attn_metadata.seq_lens[num_decodes:],
@@ -125,10 +126,11 @@ class SparseMQAHiSparseMetadataBuilder(SparseMQAMetadataBuilder):
                     ),
                     first_request=num_decodes,
                 ),
-                workspace=metadata.prefill,
+                workspace=workspace,
             )
         return SparseMQAHiSparseMetadata(
-            **(vars(metadata) | {"prefill": prefill}),
+            **vars(metadata),
+            hisparse_prefill=hisparse_prefill,
             num_reqs=common_attn_metadata.num_reqs,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
@@ -232,7 +234,7 @@ def run_hisparse_sparse_mqa(
             metadata.token_to_req[:num_tokens],
             output,
             prefill=_workspace_prefill(
-                impl, metadata.prefill, runtime.device_group_index, block_table
+                impl, metadata.hisparse_prefill, runtime.device_group_index, block_table
             ),
             num_fp8_tokens=metadata.num_fp8_tokens,
         )
@@ -258,7 +260,7 @@ def run_hisparse_sparse_mqa(
         )
     if num_decode_tokens == num_tokens:
         return
-    prefill = metadata.prefill
+    prefill = metadata.hisparse_prefill
     assert prefill is not None
     staged_cache, block_table, req_ids = group.stage_prefill_rows(
         index,

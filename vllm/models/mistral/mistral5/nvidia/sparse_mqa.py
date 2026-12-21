@@ -49,6 +49,7 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
 )
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa_hisparse import (
     HiSparseMQAAttention,
+    SparseMQAHiSparseMetadata,
     SparseMQAHiSparseMetadataBuilder,
     run_hisparse_sparse_mqa,
 )
@@ -366,7 +367,12 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         topk_indices = cast("Any", layer).topk_indices_buffer[:num_tokens]
         if isinstance(layer, HiSparseMQAAttention):
             run_hisparse_sparse_mqa(
-                self, layer, query, topk_indices, attn_metadata, output
+                self,
+                layer,
+                query,
+                topk_indices,
+                cast(SparseMQAHiSparseMetadata, attn_metadata),
+                output,
             )
             return output
         if self.dcp_world_size > 1:
