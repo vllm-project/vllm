@@ -24,6 +24,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     MLACommonPrefillMetadata,
+    MLADims,
     accumulate_mla_context_chunk,
     align_mla_chunked_context_workspace_size,
     build_mla_chunked_context_metadata,
@@ -387,7 +388,7 @@ class SparseMLACommonMetadataBuilder(AttentionMetadataBuilder[T]):
         attention_layer = vllm_config.compilation_config.static_forward_context[
             layer_names[0]
         ]
-        self.mla_dims = attention_layer.mla_dims
+        self.mla_dims = MLADims.from_layer(attention_layer)
         workspace_head_size = (
             self.mla_dims.kv_lora_rank + self.mla_dims.qk_rope_head_dim
         )

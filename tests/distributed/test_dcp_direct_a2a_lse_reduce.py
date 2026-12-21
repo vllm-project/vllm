@@ -541,8 +541,9 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     manager = object.__new__(dcp.MLADCPManager)
     init_kv_gather = MagicMock()
     monkeypatch.setattr(manager, "init_kv_gather", init_kv_gather)
-    layer = MagicMock(dcp_manager=manager, use_shardq=False)
-    layer.mla_dims = MagicMock(kv_lora_rank=8, qk_rope_head_dim=4)
+    layer = MagicMock(
+        dcp_manager=manager, use_shardq=False, kv_lora_rank=8, qk_rope_head_dim=4
+    )
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
     config.model_config.max_model_len = 64

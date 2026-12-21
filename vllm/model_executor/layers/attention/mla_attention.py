@@ -535,8 +535,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.sliding_window = sliding_window
         self.num_kv_heads = 1
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        # Dims to select backends and group metadata by. A model can pass one value
-        # for layers that differ but should share both.
+        # Selects the backends and the attention group. The group runs prefill with
+        # the backend of its first layer, so layers may only pass dims other than
+        # their own if they don't use it.
         self.mla_dims = mla_dims or MLADims.from_layer(self)
 
         if cache_config is not None:

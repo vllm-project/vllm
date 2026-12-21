@@ -17,6 +17,7 @@ from vllm.config import (
 )
 from vllm.config.attention import HiSparseConfig
 from vllm.config.cache import CacheDType
+from vllm.model_executor.layers.attention import mla_attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLADims
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.platforms import current_platform
@@ -326,28 +327,38 @@ def _mla_dims(qk_nope_head_dim: int, qk_rope_head_dim: int = 64) -> MLADims:
 def test_mla_layers_select_backends_by_their_own_dims(dist_init, default_vllm_config):
     """Equal KV rows don't make two layers share a backend selection, unless the
     model says that their dims don't matter."""
+    backend = AttentionBackendEnum.TRITON_MLA.get_path()
+    with (
+        patch.object(
+            current_platform, "get_attn_backend_cls", return_value=backend
+        ) as select,
+        patch.object(
+            mla_attention,
+            "get_mla_prefill_backend",
+            wraps=mla_attention.get_mla_prefill_backend,
+        ) as select_prefill,
+    ):
+        for i, (nope, mla_dims) in enumerate(
+            [(64, None), (192, None), (128, _mla_dims(64))]
+        ):
+            MLAAttention(
+                num_heads=4,
+                scale=1.0,
+                qk_nope_head_dim=nope,
+                qk_rope_head_dim=64,
+                v_head_dim=128,
+                q_lora_rank=None,
+                kv_lora_rank=512,
+                kv_b_proj=ReplicatedLinear(512, 4 * (nope + 128), bias=False),
+                prefix=f"layers.{i}",
+                mla_dims=mla_dims,
+            )
 
-    def build_layer(qk_nope_head_dim, mla_dims=None):
-        MLAAttention(
-            num_heads=4,
-            scale=1.0,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=64,
-            v_head_dim=128,
-            q_lora_rank=None,
-            kv_lora_rank=512,
-            kv_b_proj=ReplicatedLinear(512, 4 * (qk_nope_head_dim + 128), bias=False),
-            mla_dims=mla_dims,
-        )
-
-    with patch("vllm.platforms.current_platform") as platform:
-        select = platform.get_attn_backend_cls
-        select.return_value = AttentionBackendEnum.TRITON_MLA.get_path()
-        build_layer(64)
-        build_layer(192)
-        assert select.call_count == 2
-        build_layer(128, mla_dims=_mla_dims(64))
-        assert select.call_count == 2
+    configs = [call.kwargs["attn_selector_config"] for call in select.call_args_list]
+    dims = [_mla_dims(64), _mla_dims(192), _mla_dims(64)]
+    # The third selection is cached.
+    assert [config.mla_dims for config in configs] == dims[:2]
+    assert [call.args[1] for call in select_prefill.call_args_list] == dims
 
 
 @pytest.mark.parametrize(

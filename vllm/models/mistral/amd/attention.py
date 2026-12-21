@@ -170,7 +170,8 @@ class MistralMLAAttention(nn.Module):
             non_causal_multi_token_decode=non_causal,
             sliding_window=sliding_window,
             shardq_eligible=not non_causal,
-            # NoPE layers share the RoPE layers' backends and metadata.
+            # NoPE layers share the RoPE layers' backends and metadata. Prefill runs
+            # as sparse MQA, which doesn't depend on the head dims.
             mla_dims=get_mla_dims(vllm_config.model_config),
         )
 
