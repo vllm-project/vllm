@@ -193,13 +193,6 @@ class OpenAIServingResponses(GenerateBaseServing):
 
         self.tool_server = tool_server
 
-    def _effective_chat_template_kwargs(
-        self, request: ResponsesRequest
-    ) -> dict[str, Any]:
-        return self.renderer.resolve_chat_params(
-            request.build_chat_params()
-        ).chat_template_kwargs
-
     def _make_response_parser(
         self,
         request: ResponsesRequest,
@@ -425,7 +418,9 @@ class OpenAIServingResponses(GenerateBaseServing):
             session_id = self._get_session_id(request, raw_request)
             data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
-            chat_template_kwargs = self._effective_chat_template_kwargs(request)
+            chat_template_kwargs = self.online_renderer.effective_chat_template_kwargs(
+                request
+            )
             response_parser = self._make_response_parser(
                 request, tokenizer, chat_template_kwargs
             )
