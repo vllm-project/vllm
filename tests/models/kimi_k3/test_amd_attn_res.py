@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -399,3 +400,48 @@ def test_block_residual_without_workspace_manager(monkeypatch):
     monkeypatch.setattr(workspace, "_manager", None)
     rows = _model()._new_block_residual(torch.empty(5, HIDDEN), num_blocks=2)
     assert rows.shape == (5, 2, HIDDEN)
+
+
+class _KernelLaunchReached(RuntimeError):
+    pass
+
+
+class _RejectingKernel:
+    def __getitem__(self, grid):
+        raise _KernelLaunchReached(f"kernel launched on grid {grid}")
+
+
+@pytest.mark.parametrize(
+    "weight_name", ["norm_weight", "qk_weight", "output_norm_weight"]
+)
+@pytest.mark.parametrize(
+    "bad_shape", [pytest.param((7,), id="short"), pytest.param((2, 4), id="2d")]
+)
+def test_amd_attn_res_rejects_short_and_non_1d_weights(
+    monkeypatch, weight_name, bad_shape
+):
+    hidden_size, num_tokens, num_blocks = 8, 2, 2
+    torch.manual_seed(0)
+    prefix = torch.randn(num_tokens, hidden_size)
+    blocks = torch.randn(num_tokens, num_blocks, hidden_size)
+    weights = {
+        "norm_weight": torch.ones(hidden_size),
+        "qk_weight": torch.ones(hidden_size),
+        "output_norm_weight": torch.ones(hidden_size),
+    }
+    weights[weight_name] = torch.ones(bad_shape)
+    attn_res_module = importlib.import_module("vllm.models.kimi_k3.amd.ops.attn_res")
+    monkeypatch.setattr(attn_res_module, "_attn_res_kernel", _RejectingKernel())
+    with pytest.raises(AssertionError):
+        attn_res(
+            prefix,
+            None,
+            blocks,
+            weights["norm_weight"],
+            weights["qk_weight"],
+            weights["output_norm_weight"],
+            num_blocks,
+            -1,
+            1e-5,
+            1e-5,
+        )

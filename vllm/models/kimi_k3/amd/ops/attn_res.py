@@ -168,6 +168,9 @@ def attn_res(
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
+    assert norm_weight.shape == (hidden_size,)
+    assert qk_weight.shape == (hidden_size,)
+    assert output_norm_weight is None or output_norm_weight.shape == (hidden_size,)
     if quant_dtype is not None:
         assert quant_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     output = torch.empty_like(

@@ -186,6 +186,9 @@ def attn_res(
     assert norm_weight.stride(-1) == 1
     assert qk_weight.stride(-1) == 1
     assert output_norm_weight is None or output_norm_weight.stride(-1) == 1
+    assert norm_weight.shape == (hidden_size,)
+    assert qk_weight.shape == (hidden_size,)
+    assert output_norm_weight is None or output_norm_weight.shape == (hidden_size,)
     # The native kernel covers every Kimi-K3 AttnRes variant on dense SM100
     # inputs. The op is only compiled under CUDA >= 13, so a device check alone
     # is not enough to know it exists.
