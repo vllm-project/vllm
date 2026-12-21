@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
 WorkerKey = tuple[str, int, int, int]
+PeerKey = tuple[str, int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,8 @@ class SendBlockMeta:
     cancelled: bool = False
     # Armed before request_finished(): completion is reported on commit.
     awaiting_commit: bool = False
+    # Consumer workers currently sending or already served for this transfer.
+    claimed_peers: set[PeerKey] = field(default_factory=set)
 
 
 @dataclass(slots=True)

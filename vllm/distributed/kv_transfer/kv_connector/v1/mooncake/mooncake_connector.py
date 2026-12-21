@@ -2348,6 +2348,14 @@ class MooncakeConnectorWorker:
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
                     rejected_reqs: list[ReqId] = []
                     rejected_msg: str | None = None
+                    failed: set[ReqId] | None = None
+                    peer = (
+                        meta.remote_hostname,
+                        meta.remote_port,
+                        meta.remote_tp_rank,
+                        meta.remote_pp_rank,
+                        meta.remote_pcp_rank,
+                    )
                     try:
                         for d_req_id, send_meta in done_reqs:
                             # Recheck after admission (may have expired or cancelled).
@@ -2358,6 +2366,7 @@ class MooncakeConnectorWorker:
                             if (
                                 live
                                 and not send_meta.cancelled
+                                and peer not in send_meta.claimed_peers
                                 and not (
                                     send_meta.need_send
                                     and send_meta.sent + send_meta.sending
@@ -2365,6 +2374,7 @@ class MooncakeConnectorWorker:
                                 )
                             ):
                                 # Mark it sending to avoid expiration.
+                                send_meta.claimed_peers.add(peer)
                                 send_meta.sending += 1
                                 ready_reqs.append((d_req_id, send_meta))
                                 if not send_meta.need_send:
@@ -2376,20 +2386,25 @@ class MooncakeConnectorWorker:
                                     )
                             elif send_meta.cancelled:
                                 rejected_reqs.append(d_req_id)
-                                rejected_msg = "Request cancelled on P side."
+                                rejected_msg = (
+                                    rejected_msg or "Request cancelled on P side."
+                                )
                                 logger.warning(
                                     "Request %s cancelled before sending on P side.",
                                     d_req_id,
                                 )
                             elif live:
                                 rejected_reqs.append(d_req_id)
-                                rejected_msg = (
-                                    rejected_msg
-                                    or "Transfer already satisfied on P side."
+                                reason = (
+                                    "Duplicate pull from consumer worker on P side."
+                                    if peer in send_meta.claimed_peers
+                                    else "Transfer already satisfied on P side."
                                 )
+                                rejected_msg = rejected_msg or reason
                                 logger.warning(
-                                    "Request %s exceeded expected pulls on P side.",
+                                    "Request %s rejected on P side: %s",
                                     d_req_id,
+                                    reason,
                                 )
                             else:
                                 # Otherwise (expired, very unlikely), just forget it.
@@ -2447,13 +2462,17 @@ class MooncakeConnectorWorker:
                                     err_req_set.add(d_req_id)
                                 ok_ready_reqs = []
 
-                        for d_req_id, send_meta in ready_reqs:
-                            if send_meta.cancelled or d_req_id in err_req_set:
-                                continue
-
-                            send_meta.sent += 1
+                        failed = err_req_set
                     finally:
-                        for _, send_meta in ready_reqs:
+                        for d_req_id, send_meta in ready_reqs:
+                            if (
+                                failed is not None
+                                and d_req_id not in failed
+                                and not send_meta.cancelled
+                            ):
+                                send_meta.sent += 1
+                            else:
+                                send_meta.claimed_peers.discard(peer)
                             send_meta.sending -= 1
                             if send_meta.sending != 0:
                                 continue
@@ -2799,6 +2818,7 @@ class MooncakeConnectorWorker:
         send_meta = self.reqs_need_send.pop(transfer_id, None)
         if send_meta is None:
             return None
+        send_meta.claimed_peers.clear()
         if abort:
             send_meta.aborted.set()
             send_meta.ready.set()
@@ -3578,6 +3598,7 @@ class MooncakeConnectorWorker:
             for req_id, pull_meta in pull_metas.items()
         }
         meta = self._build_xfer_metadata(req_blocks, include_regions=include_layout)
+        meta.remote_pp_rank = self.pp_rank
         meta.remote_pcp_rank = self.pcp_rank
         meta.remote_pcp_size = (
             self.vllm_config.parallel_config.prefill_context_parallel_size
@@ -3589,7 +3610,6 @@ class MooncakeConnectorWorker:
                 for req_id, pull_meta in pull_metas.items()
             }
             meta.remote_engine_id = self.engine_id
-            meta.remote_pp_rank = self.pp_rank
             meta.logical_block_size = self.logical_block_size
             if include_layout:
                 meta.cache_specs = self._cache_specs

@@ -4395,23 +4395,15 @@ def test_far_scheduler_and_guards():
     assert far.arm(o_sync, kv) == [] and not far.finish(r_sync)
 
 
-@pytest.mark.asyncio
-async def test_far_worker_lifecycle():
+@contextlib.contextmanager
+def _far_mc_worker(remote_tp_size: int = 1):
     cfg = _make_worker_vllm_config("kv_producer")
     cuda = MagicMock(is_cuda_alike=MagicMock(return_value=True), set_device=MagicMock())
-    order: list[str] = []
     started, release = threading.Event(), threading.Event()
-    reqs = {"p-req-1": ("xfer-1", [[10, 11]])}
-    arm_m, commit, cancel = (MooncakeConnectorMetadata() for _ in range(3))
-    arm_m.reqs_to_arm, commit.reqs_to_commit, cancel.reqs_not_processed = (
-        reqs,
-        {"xfer-1"},
-        {"xfer-1"},
-    )
 
     def block(*_: object) -> None:
         started.set()
-        release.wait(5)
+        assert release.wait(5)
 
     with (
         set_current_vllm_config(cfg),
@@ -4428,97 +4420,170 @@ async def test_far_worker_lifecycle():
         orig_loop, w.sender_loop = w.sender_loop, asyncio.get_running_loop()
         reg = _region(
             0x2000,
-            block_len=4096,
+            block_len=4096 // remote_tp_size,
             row_offset=-1,
             layer_name="model.layers.0.self_attn",
             layer_index=0,
         )
-        pull_m = _xfer_meta([reg], {"d-req-1": ("xfer-1", [[20, 21]])})
         sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
-        last_resp = lambda: w._xfer_resp_decoder.decode(
-            sock.send_multipart.call_args.args[0][1]
-        )  # noqa: E731
-        try:
-            # 1) Send after forward, reject excess pull, release on commit.
-            ev = SimpleNamespace(
-                record=lambda: order.append("r"), synchronize=lambda: order.append("s")
+
+        def make_pull(rid: str = "d-req-1", rank: int = 0, port: int = 54321):
+            return _xfer_meta(
+                [reg],
+                {rid: ("xfer-1", [[20, 21]])},
+                remote_port=port,
+                remote_tp_size=remote_tp_size,
+                remote_tp_rank=rank,
             )
-            with (
-                patch("torch.cuda.Event", return_value=ev),
-                patch.object(
-                    w, "_send_blocks", side_effect=lambda *_: order.append("x")
-                ),
+
+        def last_resp() -> MooncakeXferResponse:
+            return w._xfer_resp_decoder.decode(sock.send_multipart.call_args.args[0][1])
+
+        async def wait_pull(meta: MooncakeXferMetadata) -> asyncio.Task[None]:
+            waiting, orig = asyncio.Event(), mooncake_connector.SendBlockMeta
+
+            class _WaitEvent(asyncio.Event):
+                async def wait(self):
+                    waiting.set()
+                    return await super().wait()
+
+            with patch.object(
+                mooncake_connector,
+                "SendBlockMeta",
+                lambda *a, **kw: orig(*a, **{**kw, "ready": _WaitEvent()}),
             ):
-                p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
-                await asyncio.sleep(0.01)
-                w.wait_for_save(arm_m)
-                await asyncio.wait_for(p, timeout=5)
-                assert order == ["r", "s", "x"] and w.get_finished()[0] is None
-                await w.send_kv_to_decode(b"d", sock, pull_m)
-                assert last_resp().err_reqs == ["d-req-1"] and not last_resp().ok_reqs
-            await w.record_send_reqs(commit)
-            assert w.get_finished()[0] == {"p-req-1"}
+                task = asyncio.create_task(w.send_kv_to_decode(b"d", sock, meta))
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+            return task
 
-            # 2) Commit before sync defers lease expiry until ready.
-            t = asyncio.create_task(
-                w._arm_send_reqs(reqs, SimpleNamespace(synchronize=block))
+        try:
+            yield SimpleNamespace(
+                w=w,
+                sock=sock,
+                pull=make_pull,
+                resp=last_resp,
+                wait_pull=wait_pull,
+                started=started,
+                release=release,
+                block=block,
             )
-            assert await asyncio.to_thread(started.wait, 5)
-            await w.record_send_reqs(commit)
-            assert w.reqs_need_send["xfer-1"].expire_time == float("inf")
-            release.set()
-            await asyncio.wait_for(t, timeout=5)
-            assert w.reqs_need_send["xfer-1"].expire_time < float("inf")
-            w._drop_transfer("xfer-1")
-
-            # 3) Cancel before event wakes D & guards ID reuse.
-            started.clear()
-            release.clear()
-            with patch.object(w, "_send_blocks") as mock_send:
-                p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
-                await asyncio.sleep(0.01)
-                t = asyncio.create_task(
-                    w._arm_send_reqs(reqs, SimpleNamespace(synchronize=block))
-                )
-                assert await asyncio.to_thread(started.wait, 5)
-                await w.record_send_reqs(cancel)
-                retry = SendBlockMeta("p-retry", "xfer-1", [[30, 31]], asyncio.Event())
-                w.reqs_need_send["xfer-1"] = retry
-                await asyncio.wait_for(p, timeout=5)
-                release.set()
-                await asyncio.wait_for(t, timeout=5)
-                mock_send.assert_not_called()
-                assert last_resp().err_reqs == ["d-req-1"] and not retry.ready.is_set()
-                assert w.get_finished()[0] == {"p-req-1"}
-                del w.reqs_need_send["xfer-1"]
-
-            # 4) Cancel in-flight records expiry & defers free; sync error wakes D.
-            started.clear()
-            release.clear()
-            with patch.object(w, "_send_blocks", side_effect=block):
-                await w._arm_send_reqs(reqs, MagicMock())
-                p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
-                assert await asyncio.to_thread(started.wait, 5)
-                await w.record_send_reqs(cancel)
-                assert (
-                    "xfer-1" in w._expired_transfer_ids and w.get_finished()[0] is None
-                )
-                release.set()
-                await asyncio.wait_for(p, timeout=5)
-                assert w.get_finished()[0] == {"p-req-1"}
-
-            p = asyncio.create_task(w.send_kv_to_decode(b"d", sock, pull_m))
-            await asyncio.sleep(0.01)
-            await w._arm_send_reqs(
-                reqs, SimpleNamespace(synchronize=MagicMock(side_effect=RuntimeError))
-            )
-            await asyncio.wait_for(p, timeout=5)
-            assert last_resp().err_reqs == ["d-req-1"]
-            await w.record_send_reqs(commit)
-            assert w.get_finished()[0] == {"p-req-1"}
         finally:
+            release.set()
             w.sender_loop = orig_loop
             w.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_far_worker_send_dedup_and_commit():
+    order: list[str] = []
+    reqs = {"p-req-1": ("xfer-1", [[10, 11]])}
+    arm_m, commit = MooncakeConnectorMetadata(), MooncakeConnectorMetadata()
+    arm_m.reqs_to_arm, commit.reqs_to_commit = reqs, {"xfer-1"}
+
+    with _far_mc_worker(remote_tp_size=2) as h:
+        pull_r0, pull_r1 = h.pull("d-r0", 0), h.pull("d-r1", 1)
+        ev = SimpleNamespace(
+            record=lambda: order.append("record"),
+            synchronize=lambda: order.append("sync"),
+        )
+
+        def send_and_block(*_: object) -> None:
+            order.append("send")
+            h.block()
+
+        with (
+            patch("torch.cuda.Event", return_value=ev),
+            patch.object(h.w, "_send_blocks", side_effect=send_and_block),
+        ):
+            pull = await h.wait_pull(pull_r0)
+            h.w.wait_for_save(arm_m)
+            assert await asyncio.to_thread(h.started.wait, 5)
+            await h.w.send_kv_to_decode(b"r0-dup-inflight", h.sock, pull_r0)
+            assert h.resp().err_reqs == ["d-r0"] and not h.resp().ok_reqs
+            assert h.resp().err_msg == "Duplicate pull from consumer worker on P side."
+            h.release.set()
+            await asyncio.wait_for(pull, timeout=5)
+            assert order == ["record", "sync", "send"] and h.w.get_finished()[0] is None
+
+        # Post-completion duplicate from rank 0 cannot starve rank 1.
+        with patch.object(h.w, "_send_blocks") as mock_send:
+            await h.w.send_kv_to_decode(b"r0-dup-after", h.sock, pull_r0)
+            assert h.resp().err_reqs == ["d-r0"] and not h.resp().ok_reqs
+            mock_send.assert_not_called()
+            assert "xfer-1" in h.w.reqs_need_send
+
+        # Failed rank 1 releases its claim so retry succeeds; excess peer rejected.
+        with patch.object(h.w, "_send_blocks", return_value="rdma error"):
+            await h.w.send_kv_to_decode(b"r1-fail", h.sock, pull_r1)
+            assert h.resp().err_reqs == ["d-r1"] and "xfer-1" in h.w.reqs_need_send
+        with patch.object(h.w, "_send_blocks", return_value=None):
+            await h.w.send_kv_to_decode(b"r1-retry", h.sock, pull_r1)
+            assert h.resp().ok_reqs == ["d-r1"] and h.w.get_finished()[0] is None
+            await h.w.send_kv_to_decode(b"extra", h.sock, h.pull("d-extra", 1, 54322))
+            assert h.resp().err_reqs == ["d-extra"]
+            assert h.resp().err_msg == "Transfer already satisfied on P side."
+        await h.w.record_send_reqs(commit)
+        assert h.w.get_finished()[0] == {"p-req-1"}
+
+
+@pytest.mark.asyncio
+async def test_far_worker_cancel_and_error_settlement():
+    reqs = {"p-req-1": ("xfer-1", [[10, 11]])}
+    commit, cancel = MooncakeConnectorMetadata(), MooncakeConnectorMetadata()
+    commit.reqs_to_commit, cancel.reqs_not_processed = {"xfer-1"}, {"xfer-1"}
+
+    # 1) Commit before forward sync defers lease expiry until ready.
+    with _far_mc_worker() as h:
+        arm = asyncio.create_task(
+            h.w._arm_send_reqs(reqs, SimpleNamespace(synchronize=h.block))
+        )
+        assert await asyncio.to_thread(h.started.wait, 5)
+        await h.w.record_send_reqs(commit)
+        assert h.w.reqs_need_send["xfer-1"].expire_time == float("inf")
+        h.release.set()
+        await asyncio.wait_for(arm, timeout=5)
+        assert h.w.reqs_need_send["xfer-1"].expire_time < float("inf")
+
+    # 2) Cancel before event wakes waiting D & guards transfer_id reuse.
+    with _far_mc_worker() as h, patch.object(h.w, "_send_blocks") as mock_send:
+        pull = await h.wait_pull(h.pull())
+        arm = asyncio.create_task(
+            h.w._arm_send_reqs(reqs, SimpleNamespace(synchronize=h.block))
+        )
+        assert await asyncio.to_thread(h.started.wait, 5)
+        await h.w.record_send_reqs(cancel)
+        retry = SendBlockMeta("p-retry", "xfer-1", [[30, 31]], asyncio.Event())
+        h.w.reqs_need_send["xfer-1"] = retry
+        await asyncio.wait_for(pull, timeout=5)
+        h.release.set()
+        await asyncio.wait_for(arm, timeout=5)
+        mock_send.assert_not_called()
+        assert h.resp().err_reqs == ["d-req-1"] and not retry.ready.is_set()
+        assert h.w.get_finished()[0] == {"p-req-1"}
+
+    # 3) Cancel while in-flight records expiry & defers free until send exits.
+    with _far_mc_worker() as h, patch.object(h.w, "_send_blocks", side_effect=h.block):
+        await h.w._arm_send_reqs(reqs, MagicMock())
+        pull = asyncio.create_task(h.w.send_kv_to_decode(b"d", h.sock, h.pull()))
+        assert await asyncio.to_thread(h.started.wait, 5)
+        assert "xfer-1" not in h.w._expired_transfer_ids
+        await h.w.record_send_reqs(cancel)
+        assert "xfer-1" in h.w._expired_transfer_ids and h.w.get_finished()[0] is None
+        h.release.set()
+        await asyncio.wait_for(pull, timeout=5)
+        assert h.w.get_finished()[0] == {"p-req-1"}
+
+    # 4) Forward sync error wakes waiting D & releases on commit.
+    with _far_mc_worker() as h:
+        pull = await h.wait_pull(h.pull())
+        await h.w._arm_send_reqs(
+            reqs, SimpleNamespace(synchronize=MagicMock(side_effect=RuntimeError))
+        )
+        await asyncio.wait_for(pull, timeout=5)
+        assert h.resp().err_reqs == ["d-req-1"]
+        assert h.resp().err_msg == "Request cancelled on P side."
+        await h.w.record_send_reqs(commit)
+        assert h.w.get_finished()[0] == {"p-req-1"}
 
 
 @pytest.mark.cpu_test
