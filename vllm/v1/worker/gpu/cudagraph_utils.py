@@ -1168,6 +1168,7 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             with set_current_vllm_config(runner.vllm_config):
                 _init_minimal_kv_cache_for_profiling(runner)
 
+            speculator = runner.speculator
             manager = runner.cudagraph_manager
             assert manager is not None
             if not runner.needs_cudagraph_capture():
@@ -1268,8 +1269,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.kv_caches.clear()
     if hasattr(runner, "attn_groups"):
         runner.attn_groups.clear()
-    if hasattr(runner, "_tree_attn_layers"):
-        runner._tree_attn_layers.clear()
+    runner._tree_attn_layers.clear()
     if hasattr(runner, "kv_cache_config"):
         del runner.kv_cache_config
     # Dropping the manager releases the profiling graphs and throwaway pool.
