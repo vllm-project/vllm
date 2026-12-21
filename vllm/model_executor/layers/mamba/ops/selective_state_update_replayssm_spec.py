@@ -153,6 +153,7 @@ def _replayssm_spec_kernel(
     DT_SOFTPLUS: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
     MMA_WIDTH: tl.constexpr,
+    NARROW_LOADS: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_DSTATE: tl.constexpr,
@@ -189,10 +190,13 @@ def _replayssm_spec_kernel(
     C_ptr += group * stride_C_group
     out_ptr += pid_h * stride_out_head
 
+    # Limit 16-bit checkpoint accesses to four elements per thread to
+    # reduce register pressure without changing the stored layout.
+    state_n = tl.max_contiguous(offs_n, 4) if NARROW_LOADS else offs_n
     state_ptrs = (
         state_ptr
         + offs_m[:, None] * stride_state_dim
-        + offs_n[None, :] * stride_state_dstate
+        + state_n[None, :] * stride_state_dstate
     )
     state_mask = mask_m[:, None] & mask_n[None, :]
     A = tl.load(A_ptr + pid_h * stride_A_head).to(tl.float32)
@@ -399,7 +403,7 @@ def selective_state_update_replayssm_spec(
     if batch == 0:
         return out
 
-    mma_width, tile_m, num_warps = get_replayssm_config(
+    mma_width, tile_m, num_warps, narrow_loads = get_replayssm_config(
         "mamba2_verify",
         num_state_heads=batch * nheads,
         query_len=max_seqlen,
@@ -460,6 +464,7 @@ def selective_state_update_replayssm_spec(
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
             MMA_WIDTH=mma_width,
+            NARROW_LOADS=narrow_loads,
             num_warps=num_warps,
         )
     return out

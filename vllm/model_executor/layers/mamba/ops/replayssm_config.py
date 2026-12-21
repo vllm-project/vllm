@@ -38,9 +38,10 @@ MAMBA2_VERIFY_MMA_MIN_TOKENS = 3
 # Windows of 9–16 tokens use two eight-wide MMA chunks.
 MAMBA2_VERIFY_MMA_MAX_TOKENS = 16
 
-# H200, 16-bit checkpoints: short windows favor vector reductions once
-# the grid fills. Limits are inclusive and count requests x local heads.
-_MAMBA2_MMA_MAX_HEADS = {3: 256, 4: 1536}
+# Short MMA chunks benefit from narrower 16-bit checkpoint loads on
+# larger grids. Count requests x local heads.
+_MAMBA2_SHORT_MMA_WIDTH = 4
+_MAMBA2_WIDE_LOAD_MAX_HEADS = 256
 
 # Keyed by use_mma: (max requests x local heads, (tile_m, num_warps)).
 MAMBA2_VERIFY_TIERS = {
@@ -54,12 +55,15 @@ def _mamba2_verify(num_state_heads, query_len, state_fp32, can_mma):
         can_mma
         and MAMBA2_VERIFY_MMA_MIN_TOKENS <= query_len <= MAMBA2_VERIFY_MMA_MAX_TOKENS
     )
-    if use_mma and not state_fp32 and query_len in _MAMBA2_MMA_MAX_HEADS:
-        use_mma = num_state_heads <= _MAMBA2_MMA_MAX_HEADS[query_len]
-
     tile_m, num_warps = _tier(MAMBA2_VERIFY_TIERS[use_mma], num_state_heads)
-    mma_width = (4 if query_len <= 4 else 8) if use_mma else 0
-    return mma_width, tile_m, num_warps
+    if not use_mma:
+        return 0, tile_m, num_warps, False
+    short = query_len <= _MAMBA2_SHORT_MMA_WIDTH
+    mma_width = _MAMBA2_SHORT_MMA_WIDTH if short else 8
+    narrow_loads = (
+        short and not state_fp32 and num_state_heads > _MAMBA2_WIDE_LOAD_MAX_HEADS
+    )
+    return mma_width, tile_m, num_warps, narrow_loads
 
 
 # Longer GDN rings spill registers and replay more than the skipped state
@@ -153,7 +157,8 @@ def get_replayssm_config(kernel: str, **shape) -> tuple:
     carries the keying dims (dstate; `L` for the buffer length, default 16; for
     "gdn_decode", `fp32_rings` and `num_state_heads` = decode rows x value
     heads; for "mamba2_verify", num_state_heads, query_len, state_fp32 and
-    can_mma, returning (MMA width or zero for vector, block_m, num_warps);
+    can_mma, returning (MMA width or zero for vector, block_m, num_warps,
+    narrow_loads);
     for "gdn_verify", `num_state_heads` = verify rows x value heads,
     `head_k_dim`, `head_v_dim`, `query_len` = tokens per row and `state_fp32`,
     returning `("fp32", block_v, block_k, block_k_fold, num_stages)` or
