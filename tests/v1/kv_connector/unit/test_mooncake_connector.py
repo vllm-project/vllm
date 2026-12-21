@@ -4298,6 +4298,10 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
             )
             assert resp.status == MooncakeXferResponseStatus.FINISH
             assert not resp.ok_reqs
+            assert resp.err_reqs == ["d-q"]
+            assert resp.err_msg == (
+                "The prefiller released this transfer before sending it."
+            )
         finally:
             producer.sender_loop = origin_loop
             producer.shutdown()
