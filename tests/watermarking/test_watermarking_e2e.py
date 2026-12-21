@@ -80,7 +80,6 @@ def test_llm_generated_sequence_is_watermarked(vllm_runner, enforce):
 def test_greedy_draft_generated_sequence_is_watermarked(
     vllm_runner, monkeypatch, algorithm, detector_cls
 ):
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     watermark_config = {"key": 42, "context_width": 4}
     detector = detector_cls(**watermark_config)
@@ -122,3 +121,66 @@ def test_greedy_draft_generated_sequence_is_watermarked(
     assert token_ids == list(reference[0].outputs[0].token_ids)
     result = detector.detect(token_ids)
     assert result.is_watermarked, result
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires a CUDA-like accelerator"
+)
+def test_dflash2_drafts_are_watermarked(vllm_runner):
+    watermark_config = {"algorithm": "dual_key_gumbel", "key": 42, "context_width": 4}
+    detector = DualKeyGumbelWatermarkDetector(key=42, context_width=4)
+    runner = vllm_runner(
+        "Qwen/Qwen3.5-4B",
+        speculative_config={
+            "method": "dflash",
+            "model": "vllm-project/Qwen3.5-4B-DFlash2",
+            "num_speculative_tokens": 7,
+            "draft_sample_method": "probabilistic",
+        },
+        watermark_config=watermark_config,
+        language_model_only=True,
+        seed=0,
+        max_model_len=1024,
+        max_num_seqs=8,
+        gpu_memory_utilization=0.6,
+        disable_log_stats=False,
+    )
+    prompts = [
+        "Tell me a story about an explorer who discovers a mysterious island.",
+        "Write a letter from a lighthouse keeper to their sister.",
+        "Describe a busy market in a city that floats on the sea.",
+        "Explain to a child why the sky changes colour at sunset.",
+        "Write a diary entry of a cat that learned to read.",
+        "Describe the first day at a school for young wizards.",
+        "Tell a story about a robot that wants to become a gardener.",
+        "Write a short speech for the opening of a mountain library.",
+    ]
+
+    def params(watermarking: bool) -> list[SamplingParams]:
+        return [
+            SamplingParams(
+                temperature=1.0, max_tokens=256, watermarking=watermarking, seed=i
+            )
+            for i in range(len(prompts))
+        ]
+
+    with runner:
+        outputs_wm = runner.llm.generate(prompts, params(True))
+        outputs_no_wm = runner.llm.generate(prompts, params(False))
+        metrics = runner.llm.get_metrics()
+
+    accepted = sum(
+        m.value
+        for m in metrics
+        if isinstance(m, Counter) and m.name == "vllm:spec_decode_num_accepted_tokens"
+    )
+    assert accepted > 0, "DFlash2 accepted no drafts"
+
+    def num_detected(outputs) -> int:
+        return sum(
+            detector.detect(list(o.outputs[0].token_ids)).is_watermarked
+            for o in outputs
+        )
+
+    assert num_detected(outputs_wm) >= 5
+    assert num_detected(outputs_no_wm) <= 1

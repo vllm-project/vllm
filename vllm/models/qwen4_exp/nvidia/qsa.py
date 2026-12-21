@@ -61,6 +61,7 @@ from vllm.v1.kv_cache_interface import (
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
+from .ops.qsa import max_qsa_splitk_partial_rows, reserve_qsa_splitk_partials
 from .ops.qsa_flashinfer import (
     _zero_partial_tail_kernel,
     get_workspace_size,
@@ -73,7 +74,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
-from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+from .ops.qsa_nvfp4_triton import max_nvfp4_splitk_partial_rows, qsa_nvfp4_triton
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -244,6 +245,34 @@ class Qwen4ExpQSAImpl(
         )
         self.index_group = index_group
 
+    @property
+    def use_nvfp4_triton(self) -> bool:
+        """NVFP4 attends with Triton on SM11x-12x."""
+        return self.is_nvfp4 and current_platform.has_device_capability(110)
+
+    def max_splitk_partial_rows(
+        self, max_rows: int, block_topk: int, compress_ratio: int
+    ) -> int:
+        """Largest num_splits * num_rows of FP32 split-K partials any kernel
+        this impl dispatches to can request for up to `max_rows` rows."""
+        if self.is_nvfp4:
+            # PrimTS and FlashInfer keep no split-K partials.
+            if not self.use_nvfp4_triton:
+                return 0
+            return max_nvfp4_splitk_partial_rows(
+                max_rows,
+                num_kv_heads=self.num_kv_heads,
+                block_topk=block_topk,
+                compress_ratio=compress_ratio,
+            )
+        return max_qsa_splitk_partial_rows(
+            max_rows,
+            num_kv_heads=self.num_kv_heads,
+            block_topk=block_topk,
+            compress_ratio=compress_ratio,
+            is_fp8=self.kv_cache_dtype in ("fp8", "fp8_e4m3"),
+        )
+
     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
         return rows.unflatten(
@@ -347,7 +376,7 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
-            if current_platform.has_device_capability(110):
+            if self.use_nvfp4_triton:
                 qsa_nvfp4_triton(
                     rows.query,
                     key_cache,
@@ -812,6 +841,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                # Claim the largest split-K partials before the workspace is
+                # locked, so the profiler counts them and runtime never grows it.
+                reserve_qsa_splitk_partials(
+                    self.impl.max_splitk_partial_rows(
+                        cfg.scheduler_config.max_num_batched_tokens,
+                        self.indexer.block_topk,
+                        self.indexer.compress_ratio,
+                    ),
+                    self.num_heads,
+                    self.head_dim,
+                )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,

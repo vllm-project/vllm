@@ -21,6 +21,7 @@ from vllm.v1.hisparse.runtime import (
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
 )
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 
 @dataclass
@@ -121,7 +122,9 @@ class SparseMLAIndexGroup:
         topk_start: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # A mixed ShardQ step converts its token shard after the decode tokens,
-        # into the rows after theirs, so the group keeps both conversions.
+        # into the rows after theirs, so the group keeps both conversions. A
+        # DBO microbatch likewise converts into its own rows of the step.
+        topk_start += dbo_current_ubatch_token_offset()
         rows = slice(topk_start, topk_start + logical_topk_indices.shape[0])
         if rows.stop > self.physical_topk_indices.shape[0]:
             return triton_convert_req_index_to_global_index(
@@ -240,7 +243,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
             cache.all_context_pages_on_device
-            and cache.num_decode_tokens < cache.num_actual_tokens
+            and cache.forward.num_decode_tokens < cache.forward.num_actual_tokens
         ):
             # Prefill-sized batches do not fit the decode residency workspace.
             # Prefills that read from host are staged before reaching this path.
@@ -332,9 +335,16 @@ class SparseMLAIndexGroupBuilder:
     """Assign sparse MLA layers to their index-producing layer."""
 
     def __init__(
-        self, logical_topk_indices: torch.Tensor, max_decode_rows: int | None = None
+        self,
+        logical_topk_indices: torch.Tensor,
+        max_decode_rows: int | None = None,
+        ubatch_rows: bool = False,
     ) -> None:
         self.logical_topk_indices = logical_topk_indices
+        # Whether each microbatch reads and writes its own rows of the logical
+        # buffer. Requires the model to write it through the impl's
+        # `topk_indices_buffer`.
+        self.ubatch_rows = ubatch_rows
         self.max_decode_rows = (
             logical_topk_indices.shape[0]
             if max_decode_rows is None

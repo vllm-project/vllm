@@ -3018,13 +3018,13 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
     )
     query_start_loc = torch.tensor([0, 7, 13], dtype=torch.int32, device="cuda")
     compressor_state_block_table = torch.tensor(
-        [[1], [0]], dtype=torch.int32, device="cuda"
+        [[1], [2]], dtype=torch.int32, device="cuda"
     )
     compressor_state_cache = torch.zeros(
-        2, 4, 1, head_dim, dtype=torch.bfloat16, device="cuda"
+        3, 4, 1, head_dim, dtype=torch.bfloat16, device="cuda"
     )
-    rope_cache = torch.zeros(2, 4, 1, 3, dtype=torch.int64, device="cuda")
-    for request, position, block in ((0, 0, 1), (0, 1, 1), (1, 4, 0)):
+    rope_cache = torch.zeros(3, 4, 1, 3, dtype=torch.int64, device="cuda")
+    for request, position, block in ((0, 0, 1), (0, 1, 1), (1, 4, 2)):
         compressor_state_cache[block, position % 4, 0] = key_row(request, position).to(
             device="cuda", dtype=torch.bfloat16
         )
@@ -3093,7 +3093,7 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
     )
 
     compressor_state_slots = torch.tensor(
-        [-1, -1, -1, 5, 6, 7, 4, -1, -1, 3, 0, 1, 2],
+        [-1, -1, -1, 5, 6, 7, 4, -1, -1, 11, 8, 9, 10],
         dtype=torch.int64,
         device="cuda",
     )
@@ -3101,7 +3101,7 @@ def test_qsa_streaming_compression_and_compressor_state_store_match_reference() 
         compressor_state_cache, compressor_state_slots, raw_keys
     )
     qsa_ops.qsa_store_cache_rows(rope_cache, compressor_state_slots, raw_positions)
-    for request, positions, block in ((0, range(5, 9), 1), (1, range(7, 11), 0)):
+    for request, positions, block in ((0, range(5, 9), 1), (1, range(7, 11), 2)):
         for position in positions:
             torch.testing.assert_close(
                 compressor_state_cache[block, position % 4, 0],

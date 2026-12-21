@@ -17,12 +17,22 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
+from vllm.v1.worker.workspace import (
+    current_workspace_manager,
+    is_workspace_manager_initialized,
+)
 
 
 @lru_cache(maxsize=1)
 def _is_sm120() -> bool:
     """True on sm_120 (RTX PRO 6000 Blackwell): selects the sm_120 tuning table."""
     return current_platform.get_device_capability() == (12, 0)
+
+
+@lru_cache(maxsize=1)
+def _is_sm121() -> bool:
+    """True on sm_121 (DGX Spark GB10): selects the 48-SM sm_121 tuning table."""
+    return current_platform.get_device_capability() == (12, 1)
 
 
 @triton.jit
@@ -449,7 +459,7 @@ def _compress_qsa_groups_kernel(
         mask=valid_request,
         other=-1,
     )
-    valid_compressor_state_block = (compressor_state_block >= 0) & (
+    valid_compressor_state_block = (compressor_state_block > 0) & (
         compressor_state_block < num_compressor_state_blocks
     )
     valid_row = (
@@ -582,6 +592,25 @@ def _select_sm120_config(
     return 32, 4, 1
 
 
+def _select_sm121_config(base_programs: int) -> tuple[int, int, int]:
+    """(block_n, target_splits, num_warps) tuned on sm_121 (DGX Spark GB10, 48 SMs).
+    Logical-index fp8 batches take qsa_fp8.
+    """
+    if base_programs <= 1:
+        return 64, 64, 8
+    if base_programs <= 2:
+        return 32, 48, 8
+    if base_programs <= 4:
+        return 64, 8, 8
+    if base_programs <= 8:
+        return 32, 8, 4
+    if base_programs <= 24:
+        return 64, 2, 8
+    if base_programs <= 48:
+        return 32, 2, 8
+    return 32, 1, 4
+
+
 def _select_sm90_config(
     base_programs: int, use_prefill_config: bool, is_fp8: bool
 ) -> tuple[int, int, int]:
@@ -656,6 +685,8 @@ def _select_config(
         BLOCK_N, target_splits, num_warps = _select_sm120_config(
             base_programs, use_prefill_config, is_fp8
         )
+    elif _is_sm121():
+        BLOCK_N, target_splits, num_warps = _select_sm121_config(base_programs)
     elif _is_sm90():
         BLOCK_N, target_splits, num_warps = _select_sm90_config(
             base_programs, use_prefill_config, is_fp8
@@ -690,6 +721,71 @@ def _select_config(
     # Never more splits than tiles, never empty.
     num_splits = min(target_splits, num_tiles)
     return BLOCK_N, num_warps, num_tiles, num_splits
+
+
+def alloc_qsa_splitk_partials(
+    num_splits: int, q: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate FP32 (partial_output, partial_lse) from shared workspace."""
+    po_shape = (num_splits, *q.shape)
+    lse_shape = (num_splits, q.shape[0], q.shape[1])
+    if is_workspace_manager_initialized():
+        po, lse = current_workspace_manager().get_simultaneous(
+            (po_shape, torch.float32), (lse_shape, torch.float32)
+        )
+        return po, lse
+    return (
+        torch.empty(po_shape, dtype=torch.float32, device=q.device),
+        torch.empty(lse_shape, dtype=torch.float32, device=q.device),
+    )
+
+
+def reserve_qsa_splitk_partials(
+    partial_rows: int, num_heads: int, head_dim: int
+) -> None:
+    """Grow the workspace so alloc_qsa_splitk_partials fits any call with
+    num_splits * num_rows <= partial_rows."""
+    # A zero-byte request on an unallocated workspace has nothing to slice.
+    if partial_rows == 0:
+        return
+    current_workspace_manager().get_simultaneous(
+        ((partial_rows, num_heads, head_dim), torch.float32),
+        ((partial_rows, num_heads), torch.float32),
+    )
+
+
+def max_qsa_splitk_partial_rows(
+    max_rows: int,
+    *,
+    num_kv_heads: int,
+    block_topk: int,
+    compress_ratio: int,
+    is_fp8: bool,
+) -> int:
+    """Largest num_splits * num_rows that qsa_sparse_paged_attention allocates
+    partials for, over batches of 1..max_rows rows. Follows the same dispatch
+    as warmup_qsa_sparse_paged_attention."""
+    selection_width = qsa_selection_width(block_topk, compress_ratio)
+    # FP8 takes the Blackwell FP8 kernel for every batch size.
+    use_fp8_decode = is_fp8 and qsa_fp8.use_fp8_decode_kernel(1, torch.float8_e4m3fn)
+    max_partial_rows = 0
+    for num_rows in range(1, max_rows + 1):
+        if use_fp8_decode:
+            base_programs = num_rows * num_kv_heads
+            config = qsa_fp8._select_decode_config(base_programs, selection_width)
+            num_splits = config[2]
+        else:
+            decode_splits = _select_config(
+                num_rows, num_kv_heads, False, selection_width, is_fp8
+            )[3]
+            prefill_splits = _select_config(
+                num_rows, num_kv_heads, True, selection_width, is_fp8
+            )[3]
+            num_splits = max(decode_splits, prefill_splits)
+        # A single split writes the output directly, without partials.
+        if num_splits > 1:
+            max_partial_rows = max(max_partial_rows, num_rows * num_splits)
+    return max_partial_rows
 
 
 def qsa_sparse_paged_attention(
@@ -848,16 +944,8 @@ def _qsa_sparse_paged_splitk(
         partial_output = out
         partial_lse = out
     else:
-        # FP32 partials preserve accuracy when merging independently normalized
-        # splits.
-        partial_output = torch.empty(
-            (num_splits, *q.shape), dtype=torch.float32, device=q.device
-        )
-        partial_lse = torch.empty(
-            (num_splits, q.shape[0], q.shape[1]),
-            dtype=torch.float32,
-            device=q.device,
-        )
+        # FP32 partials preserve accuracy across splits; reuse shared workspace.
+        partial_output, partial_lse = alloc_qsa_splitk_partials(num_splits, q)
 
     # Only overlap when a merge kernel follows; single-pass has no consumer to chain.
     use_pdl = num_splits > 1 and current_platform.is_arch_support_pdl()
@@ -1250,6 +1338,9 @@ def qsa_compress_groups_with_ratio(
 
 
 __all__ = [
+    "alloc_qsa_splitk_partials",
+    "max_qsa_splitk_partial_rows",
+    "reserve_qsa_splitk_partials",
     "qsa_compress_groups_with_ratio",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
