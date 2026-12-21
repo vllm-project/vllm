@@ -139,13 +139,14 @@ def test_fallback_without_table():
 
 
 @requires_tables
-def test_batch_invariant_mode_uses_machete(monkeypatch):
+def test_batch_invariant_mode_skips_quack(monkeypatch):
     k, n = SHAPES[0]
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     ok, reason = QuackW4A16LinearKernel.can_implement(_layer_config(k, n))
     assert not ok and reason is not None
     assert "batch invariant" in reason
-    assert choose_mp_linear_kernel(_layer_config(k, n)) is MacheteLinearKernel
+    # Batch-invariant mode puts its own kernels first; QuACK must not be picked.
+    assert choose_mp_linear_kernel(_layer_config(k, n)) is not QuackW4A16LinearKernel
 
 
 @requires_tables
