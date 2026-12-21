@@ -11,7 +11,7 @@ use vllm_chat::{ChatDocument, ChatOptions, ChatRequest, ResolvedToolContext, Sam
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{Prompt, TextRequest};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, bail_invalid_request};
 use crate::routes::openai::chat_completions::convert::{
     convert_message, convert_tools, normalize_generation_prompt_mode,
 };
@@ -105,6 +105,11 @@ pub struct TokenizeChatRequest {
     pub documents: Option<Vec<ChatDocument>>,
     /// Output format to include in model-specific chat rendering.
     pub response_format: Option<Box<ResponseFormat>>,
+    /// Additional kwargs for media IO connectors, keyed by modality. Not
+    /// supported.
+    pub media_io_kwargs: Option<de::IgnoredAny>,
+    /// Additional kwargs for the HF processor. Not supported.
+    pub mm_processor_kwargs: Option<de::IgnoredAny>,
     #[serde(default)]
     pub tools: Option<Vec<Tool>>,
 }
@@ -117,7 +122,23 @@ impl TokenizeChatRequest {
     /// rules match chat completions. Only fields that affect rendering are set;
     /// `sampling_params`, `decode_options`, etc. stay at default because
     /// tokenize never generates.
+    ///
+    /// `media_io_kwargs` and `mm_processor_kwargs` are rejected, as on chat
+    /// completions.
     pub fn into_chat_request(self, request_id: String) -> Result<ChatRequest, ApiError> {
+        if self.media_io_kwargs.is_some() {
+            bail_invalid_request!(
+                param = "media_io_kwargs",
+                "media_io_kwargs is not supported."
+            );
+        }
+        if self.mm_processor_kwargs.is_some() {
+            bail_invalid_request!(
+                param = "mm_processor_kwargs",
+                "mm_processor_kwargs is not supported."
+            );
+        }
+
         let messages: Vec<_> = self.messages.into_iter().map(convert_message).try_collect()?;
         let response_format =
             self.response_format.map(serde_json::to_value).transpose().map_err(|error| {
@@ -320,6 +341,8 @@ mod tests {
             reasoning_effort: None,
             documents: None,
             response_format: None,
+            media_io_kwargs: None,
+            mm_processor_kwargs: None,
             tools: None,
         };
 
@@ -330,6 +353,27 @@ mod tests {
             error.to_error_response().error.message,
             "Cannot set both `continue_final_message` and `add_generation_prompt` to True."
         );
+    }
+
+    /// Chat completions reject the per-request multimodal kwargs, and Python
+    /// rejects them unless `--trust-request-mm-kwargs` is set, so `/tokenize`
+    /// accepts only their defaults.
+    #[test]
+    fn into_chat_request_rejects_multimodal_kwargs() {
+        for (field, value) in [
+            ("media_io_kwargs", json!(null)),
+            ("media_io_kwargs", json!({"video": {"num_frames": 2}})),
+            ("mm_processor_kwargs", json!(null)),
+            ("mm_processor_kwargs", json!({"do_resize": true})),
+        ] {
+            let request: TokenizeChatRequest = serde_json::from_value(json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                field: value,
+            }))
+            .unwrap();
+            let result = request.into_chat_request("tokenize-test".to_string());
+            assert_eq!(result.is_ok(), value.is_null(), "{field} {value}");
+        }
     }
 
     /// Chat completions pass `reasoning_effort` and `documents` to the chat

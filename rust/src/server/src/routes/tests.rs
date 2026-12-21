@@ -17154,6 +17154,37 @@ async fn tokenize_chat_conflicting_generation_flags_returns_400() {
     assert_eq!(json["error"]["type"], "BadRequestError");
 }
 
+/// Chat completions reject these per-request kwargs, and Python rejects them
+/// unless `--trust-request-mm-kwargs` is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn tokenize_chat_rejects_multimodal_kwargs() {
+    let (mut app, _engine_task) = test_app().await;
+
+    let mut errors = Vec::new();
+    for (field, value) in [
+        ("media_io_kwargs", json!({"video": {"num_frames": 2}})),
+        ("mm_processor_kwargs", json!({"do_resize": true})),
+    ] {
+        let (status, json) = post_json(
+            &mut app,
+            "/tokenize",
+            json!({
+                "model": "Qwen/Qwen1.5-0.5B-Chat",
+                "messages": [{"role": "user", "content": "hi"}],
+                field: value,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {json}");
+        errors.push(json.to_string());
+    }
+    expect_test::expect![[r#"
+        {"error":{"message":"media_io_kwargs is not supported.","type":"BadRequestError","param":"media_io_kwargs","code":400}}
+        {"error":{"message":"mm_processor_kwargs is not supported.","type":"BadRequestError","param":"mm_processor_kwargs","code":400}}"#]]
+    .assert_eq(&errors.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn tokenize_chat_empty_messages_returns_400() {
