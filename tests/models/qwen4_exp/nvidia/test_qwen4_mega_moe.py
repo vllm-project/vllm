@@ -700,6 +700,13 @@ def test_auto_keeps_the_default_on_unsupported_deployments(qwen4_model_config):
         _resolved(qwen4_model_config, QWEN4_MEGA_MOE, data_parallel_size=3)
 
 
+@pytest.mark.parametrize("moe_backend", ["auto", "flashinfer_trtllm", QWEN4_MEGA_MOE])
+def test_only_the_megakernel_refuses_process_checkpoints(moe_backend):
+    """Its workspace keeps the memory of peer GPUs mapped."""
+    reason = KernelConfig(moe_backend=moe_backend).checkpoint_unsupported_reason()
+    assert (reason is not None) == (moe_backend == QWEN4_MEGA_MOE)
+
+
 @pytest.mark.parametrize("ep", [2, 4, 8])
 def test_select_variants_keeps_the_kernel_invariants(ep):
     """Every hint picks kernels that work together: TcGemm's own tables only

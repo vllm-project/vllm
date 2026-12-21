@@ -790,3 +790,13 @@ class KernelConfig:
             "Final IR op priority after setting platform defaults: %s",
             self.ir_op_priority,
         )
+
+    def checkpoint_unsupported_reason(self) -> str | None:
+        """Why a process checkpoint of the engine cannot be taken, or None."""
+        if self.moe_backend == QWEN4_MEGA_MOE:
+            return (
+                "Process checkpoints are not supported with --moe-backend "
+                f"{QWEN4_MEGA_MOE}: its EP workspace keeps the memory of peer GPUs "
+                "mapped. Use another --moe-backend."
+            )
+        return None
