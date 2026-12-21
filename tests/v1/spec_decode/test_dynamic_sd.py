@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Regression tests for the Dynamic SD batch-size schedule helpers."""
+"""Regression tests for Dynamic SD batch-size and KV-cache schedules."""
+
+import math
 
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
-from vllm.config.speculative import build_dynamic_sd_schedule_lookup
+from vllm.config.speculative import (
+    build_dynamic_kv_schedule_lookup,
+    build_dynamic_sd_schedule_lookup,
+    get_dynamic_sd_k_to_max_batch_size,
+    lookup_dynamic_kv_k,
+)
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -252,3 +259,188 @@ def test_scheduler_passes_max_num_seqs_as_dsd_runtime_batch_limit():
     assert len(scheduler.dynamic_sd_lookup) == 17
     assert len(output.num_scheduled_tokens) == 16
     assert output.num_spec_tokens_to_schedule == 3
+
+
+def test_dynamic_kv_schedule_lookup_boundaries_and_carry_forward():
+    kv_lookup = build_dynamic_kv_schedule_lookup(
+        [(0.0, 0.7, 15), (0.7, 0.85, 7), (0.85, 1.0, 0)],
+        vllm_num_speculative_tokens=15,
+    )
+
+    assert lookup_dynamic_kv_k(kv_lookup, 0.0) == 15
+    assert lookup_dynamic_kv_k(kv_lookup, 0.29) == 15
+    assert lookup_dynamic_kv_k(kv_lookup, 0.699) == 15
+    assert lookup_dynamic_kv_k(kv_lookup, 0.7) == 7
+    assert lookup_dynamic_kv_k(kv_lookup, 0.849) == 7
+    assert lookup_dynamic_kv_k(kv_lookup, 0.85) == 0
+    assert lookup_dynamic_kv_k(kv_lookup, 1.0) == 0
+    # Out-of-bounds float drift clamps cleanly.
+    assert lookup_dynamic_kv_k(kv_lookup, -0.05) == 15
+    assert lookup_dynamic_kv_k(kv_lookup, 1.05) == 0
+
+    # Gaps and tails carry forward the previous K, clamped to runtime max K.
+    gapped = build_dynamic_kv_schedule_lookup(
+        [(0.0, 0.5, 20), (0.8, 0.9, 4)],
+        vllm_num_speculative_tokens=15,
+    )
+    assert lookup_dynamic_kv_k(gapped, 0.0) == 15
+    assert lookup_dynamic_kv_k(gapped, 0.65) == 15
+    assert lookup_dynamic_kv_k(gapped, 0.8) == 4
+    assert lookup_dynamic_kv_k(gapped, 0.98) == 4
+
+
+@pytest.mark.parametrize(
+    "boundary,usage,expected_k",
+    [
+        (0.6875, math.nextafter(11 / 16, 0.0), 4),
+        (0.6875, 11 / 16, 0),
+        (0.3125, 0.312, 4),
+        (0.3125, math.nextafter(0.3125, 0.0), 4),
+        (0.3125, 0.3125, 0),
+    ],
+)
+def test_dynamic_kv_schedule_preserves_exact_off_grid_boundaries(
+    boundary, usage, expected_k
+):
+    kv_lookup = build_dynamic_kv_schedule_lookup(
+        [(0.0, boundary, 4), (boundary, 1.0, 0)],
+        vllm_num_speculative_tokens=4,
+    )
+    assert lookup_dynamic_kv_k(kv_lookup, usage) == expected_k
+
+
+def test_dynamic_kv_schedule_excludes_shadowed_caps():
+    kv_lookup = build_dynamic_kv_schedule_lookup(
+        [(0.0, 0.5, 4), (0.5, 0.5, 2), (0.5, 1.0, 0)],
+        vllm_num_speculative_tokens=4,
+    )
+    assert lookup_dynamic_kv_k(kv_lookup, 0.5) == 0
+    assert kv_lookup.caps == (4, 0)
+
+
+@pytest.mark.parametrize(
+    "schedule,error",
+    [
+        (None, "is required"),
+        ([], "must not be empty"),
+        ([(0.0, 1.0)], "3-item sequence"),
+        ([(0.1, 1.0, 4)], "must start at 0.0"),
+        ([(0.0, 1.2, 4)], r"within \[0.0, 1.0\]"),
+        ([(0.0, 0.7, 8), (0.65, 1.0, 0)], "non-overlapping and sorted"),
+        ([(0.0, 1.0, -1)], "values must be >= 0"),
+        ([(0.0, float("nan"), 4)], "must be finite"),
+    ],
+)
+def test_dynamic_kv_schedule_validation_errors(schedule, error):
+    with pytest.raises(ValueError, match=error):
+        build_dynamic_kv_schedule_lookup(schedule, vllm_num_speculative_tokens=8)
+
+
+def test_dynamic_sd_reachable_k_to_max_batch_size():
+    # KV-only schedule: every configured K is reachable up to max_batch_size.
+    kv_only = get_dynamic_sd_k_to_max_batch_size(
+        num_speculative_tokens_per_batch_size=None,
+        num_speculative_tokens_per_kv_usage=[
+            (0.0, 0.7, 7),
+            (0.7, 0.9, 3),
+            (0.9, 1.0, 0),
+        ],
+        vllm_max_batch_size=64,
+        vllm_num_speculative_tokens=7,
+    )
+    assert kv_only == {0: 64, 3: 64, 7: 64}
+
+    # Combined batch + KV schedules: min(k_batch, k_kv) preserves exact widest B.
+    combined = get_dynamic_sd_k_to_max_batch_size(
+        num_speculative_tokens_per_batch_size=[(1, 16, 7), (17, 64, 3)],
+        num_speculative_tokens_per_kv_usage=[
+            (0.0, 0.7, 7),
+            (0.7, 0.9, 2),
+            (0.9, 1.0, 0),
+        ],
+        vllm_max_batch_size=64,
+        vllm_num_speculative_tokens=7,
+    )
+    assert combined == {0: 64, 2: 64, 3: 64, 7: 16}
+
+
+def test_scheduler_scales_k_by_live_kv_cache_usage():
+    # Small block pool (20 blocks -> 19 usable, block_size=16) so 32-token
+    # requests (2 blocks each) drive live KV usage across 0.4 and 0.7:
+    # 1 req -> 2/19 (~10.5%), 4 reqs -> 8/19 (~42.1%), 7 reqs -> 14/19 (~73.7%).
+    kv_schedule = [(0.0, 0.4, 8), (0.4, 0.7, 4), (0.7, 1.0, 0)]
+    for num_requests, expected_k in [(1, 8), (4, 4), (7, 0)]:
+        scheduler = create_scheduler(
+            max_num_seqs=16,
+            max_num_batched_tokens=1024,
+            num_blocks=20,
+            block_size=16,
+            num_speculative_tokens=8,
+            num_speculative_tokens_per_kv_usage=kv_schedule,
+        )
+        assert scheduler.dynamic_sd_kv_lookup is not None
+        assert scheduler.dynamic_sd_lookup is None
+        output = _add_requests_and_schedule(scheduler, num_requests, num_tokens=32)
+        assert len(output.num_scheduled_tokens) == num_requests
+        assert output.num_spec_tokens_to_schedule == expected_k
+
+
+@pytest.mark.parametrize("num_requests,expected_k", [(10, 4), (11, 0)])
+def test_scheduler_switches_at_exact_eleven_sixteenths_kv_usage(
+    num_requests, expected_k
+):
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=1024,
+        num_blocks=17,
+        block_size=16,
+        num_speculative_tokens=4,
+        num_speculative_tokens_per_kv_usage=[(0.0, 0.6875, 4), (0.6875, 1.0, 0)],
+    )
+    output = _add_requests_and_schedule(scheduler, num_requests, num_tokens=16)
+    assert scheduler.kv_cache_manager.usage == num_requests / 16
+    assert output.num_spec_tokens_to_schedule == expected_k
+
+
+@pytest.mark.parametrize(
+    "num_requests,num_tokens,expected_k",
+    [
+        (3, 16, 4),  # 3/19 blocks in use, so the batch cap wins.
+        (6, 32, 2),  # 12/19 blocks in use, so the KV cap wins.
+    ],
+)
+def test_scheduler_composes_batch_size_and_kv_usage_with_min(
+    num_requests, num_tokens, expected_k
+):
+    scheduler = create_scheduler(
+        max_num_seqs=16,
+        max_num_batched_tokens=1024,
+        num_blocks=20,
+        block_size=16,
+        num_speculative_tokens=8,
+        num_speculative_tokens_per_batch_size=[(1, 2, 8), (3, 16, 4)],
+        num_speculative_tokens_per_kv_usage=[(0.0, 0.5, 8), (0.5, 1.0, 2)],
+    )
+    output = _add_requests_and_schedule(scheduler, num_requests, num_tokens=num_tokens)
+    assert len(output.num_scheduled_tokens) == num_requests
+    assert scheduler.kv_cache_manager.usage == pytest.approx(
+        num_requests * num_tokens / (16 * 19)
+    )
+    assert output.num_spec_tokens_to_schedule == expected_k
+
+
+def test_dynamic_kv_sd_disabled_for_moe_data_parallel():
+    scheduler = create_scheduler(
+        model="ibm-research/PowerMoE-3b",
+        max_num_seqs=16,
+        max_num_batched_tokens=256,
+        num_speculative_tokens=4,
+        num_speculative_tokens_per_kv_usage=[(0.0, 0.5, 4), (0.5, 1.0, 0)],
+        data_parallel_size=2,
+    )
+    assert scheduler.vllm_config.speculative_config is not None
+    assert (
+        scheduler.vllm_config.speculative_config.num_speculative_tokens_per_kv_usage
+        is None
+    )
+    assert scheduler.dynamic_sd_kv_lookup is None

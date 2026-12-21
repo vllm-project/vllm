@@ -3,10 +3,12 @@
 
 import copy
 import functools
+import math
 import os
+from bisect import bisect_right
 from collections.abc import Callable, Mapping
 from dataclasses import field
-from typing import TYPE_CHECKING, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
 
@@ -587,6 +589,14 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive batch-size range.
     """
+    num_speculative_tokens_per_kv_usage: list[tuple[float, float, int]] | None = None
+    """KV-cache usage schedule used to dynamically cap speculative-token count.
+
+    Each entry is `(usage_start, usage_end, num_speculative_tokens)` where
+    `usage_start` and `usage_end` are KV-cache usage fractions in `[0.0, 1.0]`.
+    When combined with `num_speculative_tokens_per_batch_size`, the scheduler
+    selects `min(k_batch, k_kv)` at each step.
+    """
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
@@ -794,6 +804,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "num_speculative_tokens_per_kv_usage",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1626,6 +1637,7 @@ class SpeculativeConfig:
             )
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
+            self.num_speculative_tokens_per_kv_usage = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1648,8 +1660,9 @@ class SpeculativeConfig:
                 raise ValueError("draft_early_exit needs num_speculative_tokens >= 2.")
             if self.uses_dynamic_speculative_decoding():
                 raise ValueError(
-                    "draft_early_exit is not supported with "
-                    "num_speculative_tokens_per_batch_size."
+                    "draft_early_exit is not supported with dynamic speculative "
+                    "decoding (num_speculative_tokens_per_batch_size or "
+                    "num_speculative_tokens_per_kv_usage)."
                 )
             parallel_config = self.target_parallel_config
             if parallel_config is not None and parallel_config.data_parallel_size > 1:
@@ -2214,7 +2227,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.num_speculative_tokens_per_kv_usage is not None
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""
@@ -2254,6 +2270,14 @@ class SpeculativeConfig:
 
 
 DynamicSDSchedule = list[tuple[int, int, int]]
+DynamicKVSchedule = list[tuple[float, float, int]]
+
+
+class DynamicKVScheduleLookup(NamedTuple):
+    """Exact KV-usage transition points and their active K caps."""
+
+    starts: tuple[float, ...]
+    caps: tuple[int, ...]
 
 
 def validate_and_normalize_dynamic_sd_schedule(
@@ -2393,3 +2417,160 @@ def build_dynamic_sd_schedule_lookup(
         )
 
     return dense_schedule
+
+
+def validate_and_normalize_dynamic_kv_schedule(
+    num_speculative_tokens_per_kv_usage: object,
+) -> DynamicKVSchedule:
+    """Validate and normalize a Dynamic SD KV-cache usage schedule.
+
+    The schedule is expressed as a list of KV-cache occupancy ranges in
+    `[0.0, 1.0]`:
+
+    `[(usage_start, usage_end, num_speculative_tokens), ...]`
+
+    At a shared boundary, the later range takes effect.
+    """
+    if num_speculative_tokens_per_kv_usage is None:
+        raise ValueError(
+            "num_speculative_tokens_per_kv_usage is required for "
+            "KV-aware dynamic speculative decoding."
+        )
+    if not isinstance(num_speculative_tokens_per_kv_usage, list):
+        raise ValueError(
+            "num_speculative_tokens_per_kv_usage must be a non-empty list of "
+            "(usage_start, usage_end, num_speculative_tokens) entries."
+        )
+    if not num_speculative_tokens_per_kv_usage:
+        raise ValueError("num_speculative_tokens_per_kv_usage must not be empty.")
+
+    parsed_schedule: DynamicKVSchedule = []
+    for entry in num_speculative_tokens_per_kv_usage:
+        if not isinstance(entry, list | tuple) or len(entry) != 3:
+            raise ValueError(
+                "Each num_speculative_tokens_per_kv_usage entry must be a "
+                "3-item sequence: (usage_start, usage_end, "
+                "num_speculative_tokens)."
+            )
+        raw_start, raw_end, raw_k = entry
+        if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+            raise ValueError(
+                "KV-usage range endpoints must be numeric values in [0.0, 1.0]."
+            )
+        usage_start = float(raw_start)
+        usage_end = float(raw_end)
+        num_speculative_tokens = int(raw_k)
+
+        if not (math.isfinite(usage_start) and math.isfinite(usage_end)):
+            raise ValueError(
+                f"KV-usage range ({usage_start}, {usage_end}) must be finite."
+            )
+        if usage_start < 0.0 or usage_end > 1.0:
+            raise ValueError(
+                f"KV-usage range ({usage_start}, {usage_end}) must be within "
+                "[0.0, 1.0]."
+            )
+        if usage_start > usage_end:
+            raise ValueError(
+                "KV-usage range start must be <= end for "
+                f"({usage_start}, {usage_end}, {num_speculative_tokens})."
+            )
+        if num_speculative_tokens < 0:
+            raise ValueError(
+                "num_speculative_tokens_per_kv_usage values must be >= 0."
+            )
+
+        parsed_schedule.append((usage_start, usage_end, num_speculative_tokens))
+
+    parsed_schedule.sort(key=lambda entry: (entry[0], entry[1]))
+
+    previous_end = 0.0
+    for idx, (usage_start, usage_end, _) in enumerate(parsed_schedule):
+        if idx > 0 and usage_start < previous_end:
+            raise ValueError("KV-usage ranges must be non-overlapping and sorted.")
+        previous_end = usage_end
+
+    if parsed_schedule[0][0] != 0.0:
+        raise ValueError(
+            "The first KV-usage range must start at 0.0 so every runtime "
+            "KV-cache usage level has a defined schedule."
+        )
+
+    return parsed_schedule
+
+
+def build_dynamic_kv_schedule_lookup(
+    num_speculative_tokens_per_kv_usage: object,
+    vllm_num_speculative_tokens: int,
+) -> DynamicKVScheduleLookup:
+    """Compile a KV-usage schedule into exact sorted boundaries for lookup.
+
+    Each configured cap remains active across gaps and past the final
+    `usage_end` until the next range starts. At a shared start boundary, the
+    later entry takes effect.
+    """
+    if vllm_num_speculative_tokens <= 0:
+        raise ValueError("vllm_num_speculative_tokens must be > 0.")
+
+    parsed_schedule = validate_and_normalize_dynamic_kv_schedule(
+        num_speculative_tokens_per_kv_usage
+    )
+
+    starts: list[float] = []
+    caps: list[int] = []
+    for usage_start, _, k in parsed_schedule:
+        cap = min(vllm_num_speculative_tokens, k)
+        if starts and usage_start == starts[-1]:
+            caps[-1] = cap
+        else:
+            starts.append(usage_start)
+            caps.append(cap)
+    return DynamicKVScheduleLookup(starts=tuple(starts), caps=tuple(caps))
+
+
+def lookup_dynamic_kv_k(kv_lookup: DynamicKVScheduleLookup, kv_usage: float) -> int:
+    """Look up the dynamic K cap for `kv_usage` using exact boundaries."""
+    idx = max(0, bisect_right(kv_lookup.starts, kv_usage) - 1)
+    return kv_lookup.caps[idx]
+
+
+def get_dynamic_sd_k_to_max_batch_size(
+    *,
+    num_speculative_tokens_per_batch_size: object | None,
+    num_speculative_tokens_per_kv_usage: object | None,
+    vllm_max_batch_size: int,
+    vllm_num_speculative_tokens: int,
+) -> dict[int, int]:
+    """Return `{k: widest_batch_size}` across active batch-size and KV schedules.
+
+    When both schedules are configured, the scheduler executes `min(k_batch, k_kv)`
+    at runtime, so any `k` reachable from the KV schedule at batch size `b`
+    (i.e. `min(k_batch[b], k_kv)`) keeps its widest reachable batch size for
+    CUDA-graph capture.
+    """
+    if num_speculative_tokens_per_batch_size is not None:
+        batch_lookup = build_dynamic_sd_schedule_lookup(
+            num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=vllm_max_batch_size,
+            vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+        )
+    else:
+        batch_lookup = [0] + [vllm_num_speculative_tokens] * vllm_max_batch_size
+
+    if num_speculative_tokens_per_kv_usage is not None:
+        kv_caps = set(
+            build_dynamic_kv_schedule_lookup(
+                num_speculative_tokens_per_kv_usage,
+                vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+            ).caps
+        )
+    else:
+        kv_caps = {vllm_num_speculative_tokens}
+
+    # Ascending batch sizes leave the widest reachable batch for each K.
+    return {
+        min(k_batch, k_kv): batch_size
+        for batch_size, k_batch in enumerate(batch_lookup)
+        if batch_size > 0
+        for k_kv in kv_caps
+    }

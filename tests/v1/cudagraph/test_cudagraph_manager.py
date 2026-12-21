@@ -690,6 +690,7 @@ def _create_decode_vllm_config(
     capture_sizes: list[int],
     num_speculative_tokens: int = 0,
     dynamic_spec_schedule: list[tuple[int, int, int]] | None = None,
+    dynamic_kv_schedule: list[tuple[float, float, int]] | None = None,
     max_num_seqs: int = 8,
     use_kda_recoverssm: bool = False,
     decode_sizes: list[int] | None = None,
@@ -721,12 +722,13 @@ def _create_decode_vllm_config(
     vllm_config.cache_config = SimpleNamespace(use_kda_recoverssm=use_kda_recoverssm)
     vllm_config.num_speculative_tokens = num_speculative_tokens
     vllm_config.num_spec_tokens_for_verification = num_speculative_tokens
-    if dynamic_spec_schedule is None:
+    if dynamic_spec_schedule is None and dynamic_kv_schedule is None:
         vllm_config.speculative_config = None
     else:
         speculative_config = MagicMock()
         speculative_config.uses_dynamic_speculative_decoding.return_value = True
         speculative_config.num_speculative_tokens_per_batch_size = dynamic_spec_schedule
+        speculative_config.num_speculative_tokens_per_kv_usage = dynamic_kv_schedule
         speculative_config.enable_adaptive_verification = False
         vllm_config.speculative_config = speculative_config
     _split_capture_sizes(vllm_config, legacy_sizes=decode_sizes is None)
@@ -1471,6 +1473,97 @@ def test_speculator_replays_graph_for_runtime_width(monkeypatch, specialize):
             assert replayed_widths[-1] == captured_k
         else:
             assert desc.cg_mode == CUDAGraphMode.NONE
+
+
+@pytest.mark.parametrize(
+    "batch_schedule,kv_schedule,expected,full,eager",
+    [
+        pytest.param(
+            [(1, 2, 4), (3, 4, 2), (5, 6, 1), (7, 8, 0)],
+            [(0.0, 0.5, 4), (0.5, 0.8, 3), (0.8, 1.0, 0)],
+            [(4, 4), (4, 3), (4, 2), (1, 4), (1, 3)],
+            [(1, 3), (2, 3), (2, 4), (4, 2)],
+            [(1, 2), (5, 4)],
+            id="batch-and-kv",
+        ),
+        pytest.param(
+            None,
+            [(0.0, 0.5, 4), (0.5, 0.8, 2), (0.8, 1.0, 0)],
+            [(8, 4), (8, 2), (4, 4), (4, 2), (1, 4), (1, 2)],
+            [(1, 2), (4, 4), (8, 2)],
+            [(4, 3)],
+            id="kv-only",
+        ),
+        pytest.param(
+            None,
+            [(0.0, 0.5, 1), (0.5, 1.0, 0)],
+            [],
+            [],
+            [(1, 1)],
+            id="no-multi-step-decode",
+        ),
+    ],
+)
+def test_speculator_replays_kv_capped_widths(
+    monkeypatch, batch_schedule, kv_schedule, expected, full, eager
+):
+    """Capture only the widths reachable at each padded decode size."""
+    monkeypatch.setattr(gpu_cudagraph_utils, "get_pp_group", MagicMock)
+    monkeypatch.setattr(
+        gpu_cudagraph_utils.current_platform, "get_global_graph_pool", object
+    )
+    monkeypatch.setattr(gpu_cudagraph_utils, "get_offloader", MagicMock)
+    monkeypatch.setattr(gpu_cudagraph_utils, "graph_capture", MagicMock())
+    monkeypatch.setattr(gpu_cudagraph_utils, "current_stream", MagicMock)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", MagicMock)
+    monkeypatch.setattr(torch.cuda, "graph", MagicMock())
+    monkeypatch.setattr(
+        spec_cudagraph_utils, "prepare_inputs_to_capture", lambda *a, **kw: ({}, {})
+    )
+    config = _create_decode_vllm_config(
+        capture_sizes=[8],
+        num_speculative_tokens=4,
+        dynamic_spec_schedule=batch_schedule,
+        dynamic_kv_schedule=kv_schedule,
+        decode_sizes=[1, 4, 8],
+    )
+    config.use_cumem_cudagraph_pool = False
+    manager = SpeculatorCudaGraphManager(
+        config,
+        device=torch.device("cpu"),
+        cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens={1: 8},
+    )
+    captured = []
+
+    def forward(n, tokens, metadata, slots, dp_tokens, mode, num_speculative_steps):
+        if mode == CUDAGraphMode.FULL:
+            captured.append((n, num_speculative_steps))
+
+    manager.capture(
+        forward,
+        MagicMock(),
+        MagicMock(),
+        MagicMock(),
+        [],
+        MagicMock(),
+        specialize_spec_tokens=True,
+    )
+    assert captured == expected
+
+    for n, k in full + eager:
+        desc = manager.dispatch(n, n, uniform_token_count=1, num_active_loras=0)
+        desc = manager.specialize_spec_tokens(desc, k)
+        if (n, k) in eager:
+            assert desc.cg_mode == CUDAGraphMode.NONE
+        else:
+            assert desc.cg_mode == CUDAGraphMode.FULL
+            assert isinstance(desc, spec_cudagraph_utils.SpeculatorBatchDescriptor)
+            assert desc.num_speculative_tokens == k
+            manager.run_fullgraph(desc)
+            graph = manager.graphs[desc]
+            assert isinstance(graph, MagicMock)
+            graph.replay.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
