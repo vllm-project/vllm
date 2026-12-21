@@ -18,6 +18,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
 from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManager
@@ -85,7 +86,8 @@ class FSOffloadingSpec(OffloadingSpec):
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
                 index_size=self.index_size,
-                enable_events=self.kv_events_config.resolve_enable_kv_events(
+                enable_events=resolve_enable_kv_events(
+                    self.kv_events_config,
                     bool(self.extra_config.get("enable_kv_events", False)),
                     "FSOffloadingSpec",
                 ),

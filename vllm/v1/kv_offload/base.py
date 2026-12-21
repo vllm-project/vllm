@@ -25,12 +25,9 @@ if TYPE_CHECKING:
         OffloadingConnectorStats,
     )
 
-from vllm.logger import init_logger
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-logger = init_logger(__name__)
 
 # `OffloadKey` identifies an offloaded block. It combines a block hash with
 # its KV cache group index, encoded as raw bytes to avoid tuple GC overhead.
@@ -372,17 +369,6 @@ class OffloadingKVEventsConfig:
     # Effective only when enable_kv_cache_events is true.
     self_describing_kv_events: bool
     primary_removal_expected: bool = True
-
-    def resolve_enable_kv_events(self, enable_kv_events: bool, owner: str) -> bool:
-        """Gate the enable_kv_events opt-in of owner on the global flag."""
-        if enable_kv_events and not self.enable_kv_cache_events:
-            logger.warning(
-                "enable_kv_events is set on %s but KV cache events are "
-                "disabled globally; it will not emit events.",
-                owner,
-            )
-            return False
-        return enable_kv_events
 
 
 # The labels of one info metric series: a label name mapped to its value.

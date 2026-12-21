@@ -153,6 +153,18 @@ def test_missing_tier_type_raises():
         )
 
 
+@pytest.mark.parametrize("locality", ["local", ""])
+def test_invalid_locality_raises(locality):
+    """A locality that is not LOCAL or REMOTE → ValueError."""
+    parent_ctx, offloading_spec = _make_mock_args()
+    tier_config = {"type": "example", "locality": locality}
+
+    with pytest.raises(ValueError, match="Locality"):
+        SecondaryTierFactory.create_secondary_tier(
+            tier_config, parent_ctx, offloading_spec
+        )
+
+
 def test_unknown_tier_type_raises():
     """Unrecognized tier_type without module_path → ValueError."""
     parent_ctx, offloading_spec = _make_mock_args()
