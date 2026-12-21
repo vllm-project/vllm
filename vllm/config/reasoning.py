@@ -3,11 +3,30 @@
 
 from dataclasses import field
 
+import regex as re
+
 from vllm.config.model import ModelConfig
 from vllm.config.utils import config
 from vllm.reasoning import ReasoningParserManager
-from vllm.tokenizers import cached_tokenizer_from_config
+from vllm.tokenizers import TokenizerLike, cached_tokenizer_from_config
 from vllm.utils.mistral import is_mistral_tokenizer
+
+
+def _marker_token_ids(tokenizer: TokenizerLike, marker: str) -> list[int]:
+    """Token IDs the model generates for a reasoning marker."""
+    if not is_mistral_tokenizer(tokenizer):
+        return tokenizer.encode(marker, add_special_tokens=False)
+    # MistralTokenizer.encode reads a special token as plain text, so special
+    # tokens in the marker are looked up and only the text around them encoded.
+    special_tokens = set(tokenizer.all_special_tokens)
+    pattern = "|".join(map(re.escape, sorted(special_tokens, key=len, reverse=True)))
+    token_ids: list[int] = []
+    for part in re.split(f"({pattern})", marker) if pattern else [marker]:
+        if part in special_tokens:
+            token_ids.append(tokenizer.convert_tokens_to_ids(part))
+        elif part:
+            token_ids.extend(tokenizer.encode(part, add_special_tokens=False))
+    return token_ids
 
 
 @config
@@ -102,17 +121,13 @@ class ReasoningConfig:
             # If we don't have valid strings to tokenize,
             # we can't initialize the token IDs.
             return
-
-        def token_ids(text: str) -> list[int]:
-            # MistralTokenizer.encode reads a special token's text as plain
-            # text, which is not the token the model generates.
-            if is_mistral_tokenizer(tokenizer) and text in tokenizer.all_special_tokens:
-                return [tokenizer.convert_tokens_to_ids(text)]
-            return tokenizer.encode(text, add_special_tokens=False)
-
-        self._reasoning_start_token_ids = token_ids(reasoning_start_str)
-        self._reasoning_end_token_ids = token_ids(reasoning_end_str)
-        self._natural_reasoning_end_token_ids = token_ids(natural_reasoning_end_str)
+        self._reasoning_start_token_ids = _marker_token_ids(
+            tokenizer, reasoning_start_str
+        )
+        self._reasoning_end_token_ids = _marker_token_ids(tokenizer, reasoning_end_str)
+        self._natural_reasoning_end_token_ids = _marker_token_ids(
+            tokenizer, natural_reasoning_end_str
+        )
 
         if (
             not self._reasoning_start_token_ids

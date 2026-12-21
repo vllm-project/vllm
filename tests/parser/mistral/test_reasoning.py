@@ -603,20 +603,59 @@ def test_parse_delta_multi_turn_reason_and_tool(
             conversation.append(UserMessage(content=f"And in {cities[i + 1]}?"))
 
 
+def _reasoning_config(
+    tokenizer: MistralTokenizer, monkeypatch: pytest.MonkeyPatch, **kwargs
+) -> ReasoningConfig:
+    monkeypatch.setattr(
+        "vllm.config.reasoning.cached_tokenizer_from_config", lambda **_: tokenizer
+    )
+    config = ReasoningConfig(reasoning_parser=_PARSER_NAME, **kwargs)
+    config.initialize_token_ids(SimpleNamespace())
+    return config
+
+
 def test_thinking_budget_markers_are_special_token_ids(
     mistral_tokenizer: MistralTokenizer, monkeypatch: pytest.MonkeyPatch
 ):
     """The thinking budget must look for the `[THINK]`/`[/THINK]` special
     tokens the model generates, not for their text encoded as plain text."""
-    monkeypatch.setattr(
-        "vllm.config.reasoning.cached_tokenizer_from_config",
-        lambda **_: mistral_tokenizer,
-    )
-    config = ReasoningConfig(reasoning_parser=_PARSER_NAME)
-    config.initialize_token_ids(SimpleNamespace())
+    config = _reasoning_config(mistral_tokenizer, monkeypatch)
 
     begin_think = mistral_tokenizer.instruct.BEGIN_THINK
     end_think = mistral_tokenizer.instruct.END_THINK
     assert config.reasoning_start_token_ids == [begin_think]
     assert config.reasoning_end_token_ids == [end_think]
     assert config.natural_reasoning_end_token_ids == [end_think]
+
+
+def test_thinking_budget_end_phrase_ends_with_the_special_token(
+    mistral_tokenizer: MistralTokenizer, monkeypatch: pytest.MonkeyPatch
+):
+    """A configured end string keeps its transition phrase as text and still
+    closes reasoning with the `[/THINK]` special token."""
+    phrase = "Stop thinking now."
+    config = _reasoning_config(
+        mistral_tokenizer, monkeypatch, reasoning_end_str=phrase + "[/THINK]"
+    )
+
+    end_think = mistral_tokenizer.instruct.END_THINK
+    assert config.reasoning_end_token_ids == [
+        *mistral_tokenizer.encode(phrase, add_special_tokens=False),
+        end_think,
+    ]
+    assert config.natural_reasoning_end_token_ids == [end_think]
+
+
+def test_thinking_budget_plain_text_markers_stay_text(
+    mistral_v11_tokenizer: MistralTokenizer, monkeypatch: pytest.MonkeyPatch
+):
+    """v11 models generate `<think>`/`</think>` as plain text."""
+    config = _reasoning_config(mistral_v11_tokenizer, monkeypatch)
+
+    encode = mistral_v11_tokenizer.encode
+    assert config.reasoning_start_token_ids == encode(
+        "<think>", add_special_tokens=False
+    )
+    assert config.reasoning_end_token_ids == encode(
+        "</think>", add_special_tokens=False
+    )
