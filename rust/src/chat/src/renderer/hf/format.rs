@@ -198,10 +198,12 @@ impl ContentCapabilities {
                 TemplateContent::OpenAi(vec![
                     TemplateContentPart::Text {
                         text: PROBE_USER.to_string(),
+                        extra_fields: Default::default(),
                     },
                     part,
                     TemplateContentPart::Text {
                         text: PROBE_USER_2.to_string(),
+                        extra_fields: Default::default(),
                     },
                 ]),
             )];
@@ -251,9 +253,15 @@ impl ContentCapabilities {
                 &[PROBE_USER, PROBE_ASSISTANT, PROBE_USER_2],
             ),
             typed_tool,
-            typed_image: renders_media(TemplateContentPart::Image),
-            typed_video: renders_media(TemplateContentPart::Video),
-            typed_audio: renders_media(TemplateContentPart::Audio),
+            typed_image: renders_media(TemplateContentPart::Image {
+                extra_fields: Default::default(),
+            }),
+            typed_video: renders_media(TemplateContentPart::Video {
+                extra_fields: Default::default(),
+            }),
+            typed_audio: renders_media(TemplateContentPart::Audio {
+                extra_fields: Default::default(),
+            }),
         }
     }
 
@@ -458,6 +466,7 @@ fn text_parts(texts: &[&str]) -> TemplateContent {
             .iter()
             .map(|text| TemplateContentPart::Text {
                 text: text.to_string(),
+                extra_fields: Default::default(),
             })
             .collect(),
     )

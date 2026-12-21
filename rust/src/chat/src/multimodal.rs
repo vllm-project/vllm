@@ -1130,20 +1130,25 @@ fn extract_media_parts(
                 image_url,
                 detail,
                 uuid,
+                ..
             } => Ok(MediaContentPart::ImageUrl {
                 url: Arc::new(image_url.clone()),
                 detail: *detail,
                 uuid: uuid.clone(),
                 max_long_side_pixel: None,
             }),
-            ChatContentPart::VideoUrl { video_url, uuid } => Ok(MediaContentPart::VideoUrl {
+            ChatContentPart::VideoUrl {
+                video_url, uuid, ..
+            } => Ok(MediaContentPart::VideoUrl {
                 url: Arc::new(video_url.clone()),
                 detail: None,
                 uuid: uuid.clone(),
                 fps: None,
                 max_long_side_pixel: None,
             }),
-            ChatContentPart::InputAudio { data, format, uuid } => {
+            ChatContentPart::InputAudio {
+                data, format, uuid, ..
+            } => {
                 let url = if data.is_empty() && uuid.is_some() {
                     String::new()
                 } else {
@@ -1154,7 +1159,9 @@ fn extract_media_parts(
                     uuid: uuid.clone(),
                 })
             }
-            ChatContentPart::AudioUrl { audio_url, uuid } => Ok(MediaContentPart::AudioUrl {
+            ChatContentPart::AudioUrl {
+                audio_url, uuid, ..
+            } => Ok(MediaContentPart::AudioUrl {
                 url: Arc::new(audio_url.clone()),
                 uuid: uuid.clone(),
             }),
@@ -1938,6 +1945,7 @@ mod tests {
                     image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
                     detail: None,
                     uuid: None,
+                    extra_fields: Default::default(),
                 },
             ])],
             ..ChatRequest::for_test()
@@ -1987,6 +1995,7 @@ mod tests {
                 image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
                 detail: None,
                 uuid: None,
+                extra_fields: Default::default(),
             }])],
             ..ChatRequest::for_test()
         };
@@ -3440,12 +3449,14 @@ mod tests {
                         image_url: "data:image/png;base64,image-b".to_string(),
                         detail: None,
                         uuid: Some("image-b".to_string()),
+                        extra_fields: Default::default(),
                     },
                 ]),
                 ChatMessage::user(vec![ChatContentPart::ImageUrl {
                     image_url: "data:image/png;base64,image-a".to_string(),
                     detail: None,
                     uuid: Some("image-a".to_string()),
+                    extra_fields: Default::default(),
                 }]),
                 ChatMessage::assistant_text("answer"),
                 ChatMessage::user("follow-up"),

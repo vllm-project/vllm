@@ -46,8 +46,8 @@ pub use renderer::{
 };
 pub use request::{
     AllowedToolsMode, ChatContent, ChatContentPart, ChatDocument, ChatMessage, ChatOptions,
-    ChatRequest, ChatRole, ChatTool, ChatToolChoice, GenerationPromptMode, OperatorRole,
-    OperatorText, ResolvedToolContext, SamplingParams,
+    ChatRequest, ChatRole, ChatTool, ChatToolChoice, ExtraContentFields, GenerationPromptMode,
+    OperatorRole, OperatorText, ResolvedToolContext, SamplingParams,
 };
 pub use stream::{ChatEventStream, ChatEventStreamTrait, CollectedAssistantMessage};
 pub use vllm_engine_core_client::protocol::multimodal::MmFeatures;

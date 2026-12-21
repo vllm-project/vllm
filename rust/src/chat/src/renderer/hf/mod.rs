@@ -24,7 +24,8 @@ use crate::request::{
     OperatorText, ResolvedToolContext,
 };
 use crate::{
-    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
+    AssistantContentBlock, AssistantMessageExt, ChatTool, Error, ExtraContentFields,
+    LoadModelBackendsOptions,
 };
 
 mod developer;
@@ -383,15 +384,24 @@ enum TemplateContent {
 enum TemplateContentPart {
     Text {
         text: String,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
-    Image,
-    Video,
-    Audio,
+    Image {
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
+    },
+    Video {
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
+    },
+    Audio {
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
+    },
     /// Kept structured, like Python, for templates that expand the referenced
     /// tool.
-    ToolReference {
-        name: String,
-    },
+    ToolReference { name: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -654,31 +664,42 @@ fn to_template_openai_content(
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateContentPart>> {
     match content {
-        ChatContent::Text(text) => Ok(vec![TemplateContentPart::Text { text: text.clone() }]),
+        ChatContent::Text(text) => Ok(vec![TemplateContentPart::Text {
+            text: text.clone(),
+            extra_fields: Default::default(),
+        }]),
         ChatContent::Parts(parts) => parts
             .iter()
             .map(|part| match part {
-                ChatContentPart::Text { text } => {
-                    Ok(TemplateContentPart::Text { text: text.clone() })
-                }
-                // All multimodal contents are normalized to `{ "type": <modality> }`.
-                ChatContentPart::ImageUrl { .. } => {
+                ChatContentPart::Text { text, extra_fields } => Ok(TemplateContentPart::Text {
+                    text: text.clone(),
+                    extra_fields: extra_fields.clone(),
+                }),
+                // Replace media payloads with typed placeholders, retaining template metadata.
+                ChatContentPart::ImageUrl { extra_fields, .. } => {
                     multimodal
                         .and_then(|multimodal| multimodal.image_token.as_ref())
                         .ok_or(Error::UnsupportedMultimodalContent("image_url"))?;
-                    Ok(TemplateContentPart::Image)
+                    Ok(TemplateContentPart::Image {
+                        extra_fields: extra_fields.clone(),
+                    })
                 }
-                ChatContentPart::VideoUrl { .. } => {
+                ChatContentPart::VideoUrl { extra_fields, .. } => {
                     multimodal
                         .and_then(|multimodal| multimodal.video_token.as_ref())
                         .ok_or(Error::UnsupportedMultimodalContent("video_url"))?;
-                    Ok(TemplateContentPart::Video)
+                    Ok(TemplateContentPart::Video {
+                        extra_fields: extra_fields.clone(),
+                    })
                 }
-                ChatContentPart::InputAudio { .. } | ChatContentPart::AudioUrl { .. } => {
+                ChatContentPart::InputAudio { extra_fields, .. }
+                | ChatContentPart::AudioUrl { extra_fields, .. } => {
                     multimodal
                         .and_then(|multimodal| multimodal.audio_token.as_ref())
                         .ok_or(Error::UnsupportedMultimodalContent("audio"))?;
-                    Ok(TemplateContentPart::Audio)
+                    Ok(TemplateContentPart::Audio {
+                        extra_fields: extra_fields.clone(),
+                    })
                 }
                 ChatContentPart::ToolReference { name } => {
                     Ok(TemplateContentPart::ToolReference { name: name.clone() })
@@ -703,7 +724,7 @@ fn to_template_string_content(
                 .iter()
                 .filter(|part| !part.is_empty_text())
                 .map(|part| match part {
-                    ChatContentPart::Text { text } => Ok(text.as_str()),
+                    ChatContentPart::Text { text, .. } => Ok(text.as_str()),
                     ChatContentPart::ImageUrl { .. } => multimodal
                         .and_then(|multimodal| multimodal.image_token.as_deref())
                         .ok_or(Error::UnsupportedMultimodalContent("image_url")),
@@ -744,10 +765,10 @@ fn append_continue_final_message_tag(message: &mut TemplateMessage<'_>) -> Resul
         TemplateContent::String(text) => Some(text),
         // Pick the last text part in the message.
         TemplateContent::OpenAi(parts) => parts.iter_mut().rev().find_map(|part| match part {
-            TemplateContentPart::Text { text } => Some(text),
-            TemplateContentPart::Image
-            | TemplateContentPart::Video
-            | TemplateContentPart::Audio
+            TemplateContentPart::Text { text, .. } => Some(text),
+            TemplateContentPart::Image { .. }
+            | TemplateContentPart::Video { .. }
+            | TemplateContentPart::Audio { .. }
             | TemplateContentPart::ToolReference { .. } => None,
         }),
     };
@@ -929,6 +950,66 @@ mod tests {
             audio_token: Some("<audio>".to_string()),
         }))
         .render(request)
+    }
+
+    #[test]
+    fn empty_text_with_metadata_only_survives_in_structured_content() {
+        let message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello"},
+                {"type": "text", "text": "", "metadata": {"ids": [1, 2]}},
+                {"type": "text", "text": "World"}
+            ]
+        }))
+        .unwrap();
+        let request = sample_request(vec![message]);
+        let prompt = |template: &str, format| {
+            render_mm(template, &request, format).unwrap().prompt.into_text().unwrap()
+        };
+        assert_eq!(
+            prompt(
+                "{{ messages[0].content }}",
+                ChatTemplateContentFormatOption::String
+            ),
+            "Hello\nWorld"
+        );
+        assert_eq!(
+            prompt(
+                "{{ messages[0].content[1].metadata.ids | join(',') }}",
+                ChatTemplateContentFormatOption::OpenAi,
+            ),
+            "1,2"
+        );
+    }
+
+    #[test]
+    fn openai_template_renders_extra_fields_on_image_placeholders() {
+        let message = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": "https://example.invalid/secret.png",
+                "detail": "high",
+                "source_lang_code": "en",
+                "target_lang_code": "es",
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+                "uuid": "secret"
+            }]
+        }))
+        .expect("message deserializes");
+        let request = sample_request(vec![message]);
+        let rendered = render_mm(
+            "{% set part = messages[0].content[0] %}{{ part.source_lang_code|default('missing') }}|{{ part.target_lang_code|default('missing') }}|{{ part.type }}|{{ part.image_url|default('missing') }}|{{ part.uuid|default('missing') }}|{{ part.prompt_cache_breakpoint|default('missing') }}",
+            &request,
+            ChatTemplateContentFormatOption::OpenAi,
+        )
+        .unwrap()
+        .prompt
+        .into_text()
+        .expect("HF renderer returns text");
+
+        assert_eq!(rendered, "en|es|image|missing|missing|missing");
     }
 
     fn image_request() -> ChatRequest {

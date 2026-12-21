@@ -66,7 +66,9 @@ pub(crate) fn strip_system_billing_headers(content: &mut ChatContent) {
             }
         }
         ChatContent::Parts(parts) => parts.retain_mut(|part| match part {
-            ChatContentPart::Text { text } => text.is_empty() || strip_billing_header_line(text),
+            ChatContentPart::Text { text, .. } => {
+                text.is_empty() || strip_billing_header_line(text)
+            }
             _ => true,
         }),
     }
@@ -350,6 +352,7 @@ mod tests {
         };
         let text = |text: &str| ChatContentPart::Text {
             text: text.to_owned(),
+            extra_fields: Default::default(),
         };
 
         assert_eq!(

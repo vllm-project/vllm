@@ -164,7 +164,7 @@ mod tests {
         let ChatContent::Parts(parts) = &content else {
             panic!("expected parts, got {content:?}");
         };
-        let [ChatContentPart::Text { text }] = parts.as_slice() else {
+        let [ChatContentPart::Text { text, .. }] = parts.as_slice() else {
             panic!("expected one text part, got {parts:?}");
         };
         assert_eq!(
@@ -192,12 +192,21 @@ mod tests {
                 [
                     Text {
                         text: "{\"name\": \"ping\", \"parameters\": {\"type\": \"object\", \"properties\": {}}, \"type\": \"function\"}\n{\"name\": \"noparams\", \"type\": \"function\"}",
+                        extra_fields: ExtraContentFields(
+                            {},
+                        ),
                     },
                     Text {
                         text: "found",
+                        extra_fields: ExtraContentFields(
+                            {},
+                        ),
                     },
                     Text {
                         text: "{\"name\": \"noparams\", \"type\": \"function\"}",
+                        extra_fields: ExtraContentFields(
+                            {},
+                        ),
                     },
                 ],
             )

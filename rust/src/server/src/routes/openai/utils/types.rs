@@ -11,7 +11,7 @@ use itertools::Either;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
-use vllm_chat::{AllowedToolsMode, ChatTool, InputAudioFormat};
+use vllm_chat::{AllowedToolsMode, ChatTool, ExtraContentFields, InputAudioFormat};
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_llm::{PromptCacheUsage, TokenUsage};
 
@@ -276,7 +276,11 @@ mod tests {
 #[serde(tag = "type")]
 pub enum ContentPart {
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
+    },
     /// A refusal the model gave earlier. Valid only in assistant messages,
     /// where it is replayed as text.
     #[serde(rename = "refusal")]
@@ -286,24 +290,32 @@ pub enum ContentPart {
         image_url: ImageUrl,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     #[serde(rename = "video_url")]
     VideoUrl {
         video_url: VideoUrl,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     #[serde(rename = "audio_url")]
     AudioUrl {
         audio_url: AudioUrl,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     #[serde(rename = "input_audio")]
     InputAudio {
         input_audio: InputAudio,
         #[serde(skip_serializing_if = "Option::is_none")]
         uuid: Option<String>,
+        #[serde(flatten)]
+        extra_fields: ExtraContentFields,
     },
     /// A vLLM extension naming a tool, as tool search returns it in a tool
     /// result (Anthropic's `tool_reference` block).

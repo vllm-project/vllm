@@ -500,6 +500,17 @@ fn fake_chat_tokenizer() -> TestTokenizer {
 }
 
 async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
+    hf_chat_backend_with_content_format(
+        chat_template,
+        vllm_chat::ChatTemplateContentFormatOption::Auto,
+    )
+    .await
+}
+
+async fn hf_chat_backend_with_content_format(
+    chat_template: &str,
+    content_format: vllm_chat::ChatTemplateContentFormatOption,
+) -> Arc<vllm_chat::HfChatBackend> {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
     fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
@@ -520,6 +531,7 @@ async fn hf_chat_backend(chat_template: &str) -> vllm_chat::DynChatBackend {
             "test-model".into(),
             vllm_chat::LoadModelBackendsOptions {
                 language_model_only: true,
+                chat_template_content_format: content_format,
                 ..Default::default()
             },
             Arc::new(fake_chat_tokenizer()),
@@ -708,7 +720,7 @@ fn render_fake_content(content: &ChatContent, placeholder: &str) -> vllm_chat::R
             let mut out = String::new();
             for part in parts {
                 match part {
-                    ChatContentPart::Text { text }
+                    ChatContentPart::Text { text, .. }
                     | ChatContentPart::ToolReference { name: text } => out.push_str(text),
                     ChatContentPart::ImageUrl { .. }
                     | ChatContentPart::VideoUrl { .. }
@@ -3222,6 +3234,56 @@ async fn render_chat_returns_generate_request_with_header_request_id() {
     assert!(!json["token_ids"].as_array().unwrap().is_empty());
     assert!(json.get("prompt_token_ids").is_none());
     assert!(json.get("mm_features").is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn render_chat_passes_extra_content_fields_to_hf_template() {
+    let template = concat!(
+        "{% if messages[0].content is string %}",
+        "{{ messages[0].content }}",
+        "{% else %}{% set part = messages[0].content[0] %}",
+        "{{ part.source_lang_code|default('missing') }}|",
+        "{{ part.target_lang_code|default('missing') }}|{{ part.text }}",
+        "{% endif %}"
+    );
+    let backend = hf_chat_backend_with_content_format(
+        template,
+        vllm_chat::ChatTemplateContentFormatOption::OpenAi,
+    )
+    .await;
+    let text_backend = Arc::new(FakeChatBackend::new());
+    let state = RenderState {
+        model: "test-model".to_string(),
+        served_model_names: ServedModelNames::new(vec!["render-model".to_string()]),
+        max_model_len: Some(128),
+        text: TextRequestProcessor::new(text_backend, 128),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: Vec::new(),
+    };
+    let mut app = build_render_router(Arc::new(state));
+
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        json!({
+            "model": "render-model",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "Hello",
+                    "source_lang_code": "en",
+                    "target_lang_code": "es"
+                }]
+            }],
+            "max_completion_tokens": 8
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_ids"], json!(token_ids("en|es|Hello")));
 }
 
 #[tokio::test]

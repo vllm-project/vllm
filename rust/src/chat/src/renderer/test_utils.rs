@@ -285,10 +285,12 @@ fn to_chat_content(content: FixtureContent) -> ChatContent {
                         data,
                         format: None,
                         uuid: None,
+                        extra_fields: Default::default(),
                     },
                     FixtureContentPart::AudioUrl { audio_url } => ChatContentPart::AudioUrl {
                         audio_url,
                         uuid: None,
+                        extra_fields: Default::default(),
                     },
                 })
                 .collect(),

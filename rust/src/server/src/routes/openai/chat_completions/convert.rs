@@ -401,27 +401,49 @@ fn convert_content(content: MessageContent) -> Result<ChatContent, ApiError> {
         MessageContent::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
-                ContentPart::Text { text } => Ok(ChatContentPart::text(text)),
+                ContentPart::Text { text, extra_fields } => {
+                    Ok(ChatContentPart::Text { text, extra_fields })
+                }
                 ContentPart::Refusal { .. } => bail_invalid_request!(
                     "Only assistant messages can have a 'refusal' content type."
                 ),
-                ContentPart::ImageUrl { image_url, uuid } => Ok(ChatContentPart::ImageUrl {
+                ContentPart::ImageUrl {
+                    image_url,
+                    uuid,
+                    extra_fields,
+                } => Ok(ChatContentPart::ImageUrl {
                     image_url: image_url.url,
                     detail: image_url.detail.map(Into::into),
                     uuid,
+                    extra_fields,
                 }),
-                ContentPart::VideoUrl { video_url, uuid } => Ok(ChatContentPart::VideoUrl {
+                ContentPart::VideoUrl {
+                    video_url,
+                    uuid,
+                    extra_fields,
+                } => Ok(ChatContentPart::VideoUrl {
                     video_url: video_url.url,
                     uuid,
+                    extra_fields,
                 }),
-                ContentPart::AudioUrl { audio_url, uuid } => Ok(ChatContentPart::AudioUrl {
+                ContentPart::AudioUrl {
+                    audio_url,
+                    uuid,
+                    extra_fields,
+                } => Ok(ChatContentPart::AudioUrl {
                     audio_url: audio_url.url,
                     uuid,
+                    extra_fields,
                 }),
-                ContentPart::InputAudio { input_audio, uuid } => Ok(ChatContentPart::InputAudio {
+                ContentPart::InputAudio {
+                    input_audio,
+                    uuid,
+                    extra_fields,
+                } => Ok(ChatContentPart::InputAudio {
                     data: input_audio.data,
                     format: Some(input_audio.format),
                     uuid,
+                    extra_fields,
                 }),
                 ContentPart::ToolReference { name } => Ok(ChatContentPart::ToolReference { name }),
             })
@@ -440,7 +462,7 @@ fn convert_assistant_text_blocks(
         MessageContent::Parts(parts) => parts
             .into_iter()
             .map(|part| match part {
-                ContentPart::Text { text } | ContentPart::Refusal { refusal: text } => {
+                ContentPart::Text { text, .. } | ContentPart::Refusal { refusal: text } => {
                     Ok(AssistantContentBlock::Text { text, phase: None })
                 }
                 _ => bail_invalid_request!(
@@ -1083,6 +1105,7 @@ mod tests {
         request.messages = vec![ChatMessage::Assistant {
             content: Some(MessageContent::Parts(vec![ContentPart::Text {
                 text: "hello".to_string(),
+                extra_fields: Default::default(),
             }])),
             refusal: None,
             name: None,
@@ -1130,6 +1153,30 @@ mod tests {
         );
         assert!(prepared.chat_request.initial_tools().is_empty());
         assert_eq!(prepared.chat_request.tool_choice(), &ChatToolChoice::None);
+    }
+
+    #[test]
+    fn chat_content_preserves_template_fields_and_filters_reserved_keys() {
+        let content = serde_json::from_value(json!([
+            {
+                "type": "text", "text": "Hello", "source_lang_code": "en",
+                "image_url": {"url": "hidden"}, "file": {"file_data": "hidden"},
+                "prompt_cache_breakpoint": {"mode": "explicit"}, "uuid": "hidden"
+            },
+            {
+                "type": "image_url", "image_url": {"url": "https://example.invalid/a.png"},
+                "target_lang_code": "es", "image_embeds": "hidden", "text": "hidden"
+            }
+        ]))
+        .unwrap();
+        let converted = super::convert_content(content).unwrap();
+        assert_eq!(
+            serde_json::to_value(converted).unwrap(),
+            json!([
+                {"type": "text", "text": "Hello", "source_lang_code": "en"},
+                {"type": "image_url", "image_url": "https://example.invalid/a.png", "target_lang_code": "es"}
+            ])
+        );
     }
 
     #[test]
@@ -1474,6 +1521,7 @@ mod tests {
                 content: MessageContent::Parts(vec![
                     ContentPart::Text {
                         text: "describe ".to_string(),
+                        extra_fields: Default::default(),
                     },
                     ContentPart::ImageUrl {
                         image_url: ImageUrl {
@@ -1481,9 +1529,11 @@ mod tests {
                             detail: Some(ImageDetail::Original),
                         },
                         uuid: Some("image-1".to_string()),
+                        extra_fields: Default::default(),
                     },
                     ContentPart::Text {
                         text: " briefly".to_string(),
+                        extra_fields: Default::default(),
                     },
                 ]),
                 name: None,
@@ -1506,6 +1556,7 @@ mod tests {
                     image_url: "https://example.com/image.png".to_string(),
                     detail: Some(llm_multimodal::ImageDetail::High),
                     uuid: Some("image-1".to_string()),
+                    extra_fields: Default::default(),
                 },
                 ChatContentPart::text(" briefly"),
             ])]
@@ -1522,6 +1573,7 @@ mod tests {
                         detail: None,
                     },
                     uuid: None,
+                    extra_fields: Default::default(),
                 }]),
                 tools: None,
                 name: None,
@@ -1553,6 +1605,7 @@ mod tests {
                         url: "https://example.com/video.mp4".to_string(),
                     },
                     uuid: Some("video-uuid".to_string()),
+                    extra_fields: Default::default(),
                 }]),
                 name: None,
             }],
@@ -1571,6 +1624,7 @@ mod tests {
             vec![VllmChatMessage::user(vec![ChatContentPart::VideoUrl {
                 video_url: "https://example.com/video.mp4".to_string(),
                 uuid: Some("video-uuid".to_string()),
+                extra_fields: Default::default(),
             }])]
         );
     }
@@ -1587,12 +1641,14 @@ mod tests {
                             format: InputAudioFormat::Wav,
                         },
                         uuid: Some("audio-1".to_string()),
+                        extra_fields: Default::default(),
                     },
                     ContentPart::AudioUrl {
                         audio_url: AudioUrl {
                             url: "https://example.com/audio.mp3".to_string(),
                         },
                         uuid: None,
+                        extra_fields: Default::default(),
                     },
                 ]),
                 name: None,
@@ -1614,6 +1670,7 @@ mod tests {
                     data: "dGVzdA==".to_string(),
                     format: Some(InputAudioFormat::Wav),
                     uuid: Some("audio-1".to_string()),
+                    extra_fields: Default::default(),
                 },
                 ChatContentPart::audio_url("https://example.com/audio.mp3"),
             ])]
@@ -1630,6 +1687,7 @@ mod tests {
                         detail: None,
                     },
                     uuid: None,
+                    extra_fields: Default::default(),
                 }])),
                 refusal: None,
                 name: None,

@@ -644,6 +644,7 @@ fn convert_content_parts(content: ResponseMessageContent) -> Result<ChatContent,
                             image_url,
                             detail: detail.map(Into::into),
                             uuid: None,
+                            extra_fields: Default::default(),
                         });
                     }
                     ResponseInputContentPart::InputAudio { input_audio } => {
@@ -651,6 +652,7 @@ fn convert_content_parts(content: ResponseMessageContent) -> Result<ChatContent,
                             data: input_audio.data,
                             format: Some(input_audio.format),
                             uuid: None,
+                            extra_fields: Default::default(),
                         });
                     }
                     ResponseInputContentPart::InputFile { .. } => {
@@ -1551,6 +1553,7 @@ mod tests {
                     image_url: "data:image/png;base64,AAAA".to_string(),
                     detail: None,
                     uuid: None,
+                    extra_fields: Default::default(),
                 },
                 ChatContentPart::text("and say"),
             ]))]
@@ -1888,6 +1891,7 @@ mod tests {
                 data: "dGVzdA==".to_string(),
                 format: Some(InputAudioFormat::Wav),
                 uuid: None,
+                extra_fields: Default::default(),
             }])
         );
     }
@@ -1906,6 +1910,7 @@ mod tests {
             image_url: "u".to_string(),
             detail,
             uuid: None,
+            extra_fields: Default::default(),
         };
         assert_eq!(
             converted,
