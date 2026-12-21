@@ -475,9 +475,9 @@ def test_max_video_tokens_fills_context(
 def test_max_video_tokens_honors_video_token_cap(
     mm_processor_kwargs: dict[str, object], expected: int
 ) -> None:
-    """With ``cap_pixels_per_frame`` the HF processor keeps every video within
-    90% of ``max_video_tokens``, so profiling must not size the dummy video from
-    ``max_model_len`` alone."""
+    """With `cap_pixels_per_frame` the HF processor keeps every video within
+    90% of `max_video_tokens`, so profiling must not size the dummy video from
+    `max_model_len` alone."""
     ctx = build_model_context(
         "Qwen/Qwen2.5-VL-3B-Instruct",
         mm_processor_kwargs=mm_processor_kwargs,
