@@ -464,6 +464,100 @@ fn empty_developer_messages_merge_like_existing_hf_renderer() {
     }
 }
 
+/// A message that only declares tools writes no turn when it opens the
+/// conversation either: its tools are listed up front, as request tools are.
+#[test]
+fn leading_tools_only_developer_message_writes_no_turn() {
+    let up_front = ChatRequest {
+        messages: vec![ChatMessage::user("Hi")],
+        ..tool_request(0)
+    };
+    let tools = up_front.tool_context.initial_tools().to_vec();
+    let messages = vec![
+        ChatMessage::developer("", Some(tools)),
+        ChatMessage::user("Hi"),
+    ];
+    let declaring = ChatRequest {
+        tool_context: ResolvedToolContext::new(&messages, Vec::new(), None, true).unwrap(),
+        messages,
+        ..ChatRequest::for_test()
+    };
+
+    let native = Glm5NextChatRenderer::default().render(&declaring).unwrap();
+    for (name, template) in CHECKPOINT_TEMPLATES {
+        assert_eq!(
+            native.prompt,
+            hf_renderer(template).render(&declaring).unwrap().prompt,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        native.prompt,
+        Glm5NextChatRenderer::default().render(&up_front).unwrap().prompt
+    );
+}
+
+/// A later developer message without content writes no turn. With tools it is
+/// a mid-conversation declaration: the tools are listed up front, and the
+/// tool results around it stay one run.
+#[test]
+fn later_empty_developer_messages_match_existing_hf_renderer() {
+    let mut declaring = tool_request(2);
+    let tools = vec![ChatTool {
+        name: "now".into(),
+        description: None,
+        parameters: json!({"type": "object"}),
+        strict: None,
+        defer_loading: None,
+    }];
+    declaring.messages.insert(4, ChatMessage::developer("", Some(tools)));
+    declaring.tool_context = ResolvedToolContext::new(
+        &declaring.messages,
+        declaring.tool_context.initial_tools().to_vec(),
+        None,
+        true,
+    )
+    .unwrap();
+    let empty = ChatRequest {
+        messages: vec![
+            ChatMessage::user("Hi"),
+            ChatMessage::assistant_text("Hello"),
+            ChatMessage::developer("", None),
+            ChatMessage::user("Thanks"),
+        ],
+        ..ChatRequest::for_test()
+    };
+
+    let mut prompts = Vec::new();
+    for request in [declaring, empty] {
+        let native = Glm5NextChatRenderer::default().render(&request).unwrap();
+        for (name, template) in CHECKPOINT_TEMPLATES {
+            assert_eq!(
+                native.prompt,
+                hf_renderer(template).render(&request).unwrap().prompt,
+                "{name}"
+            );
+        }
+        prompts.push(native.prompt.into_text().unwrap());
+    }
+    expect_test::expect![[r#"
+        [gMASK]<sop><|system|>Reasoning Effort: Max<|system|>
+        # Tools
+
+        You may call one or more functions to assist with the user query.
+
+        You are provided with function signatures within <tools></tools> XML tags:
+        <tools>
+        {"name": "lookup", "description": "查询天气", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}
+        {"name": "now", "description": null, "parameters": {"type": "object"}}
+        </tools>
+
+        For each function call, output the function name and arguments within the following XML format:
+        <tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|system|>助手<|user|>查询天气<|assistant|><think></think><tool_call>lookup<arg_key>q</arg_key><arg_value>城市 0</arg_value><arg_key>values</arg_key><arg_value>[true, null, 1.5]</arg_value></tool_call><tool_call>lookup<arg_key>q</arg_key><arg_value>城市 1</arg_value><arg_key>values</arg_key><arg_value>[true, null, 1.5]</arg_value></tool_call><|observation|><tool_response>结果 0</tool_response><tool_response>结果 1</tool_response><|assistant|><think>
+
+        [gMASK]<sop><|system|>Reasoning Effort: Max<|user|>Hi<|assistant|><think></think>Hello<|user|>Thanks<|assistant|><think>"#]].assert_eq(&prompts.join("\n\n"));
+}
+
 #[test]
 fn media_in_merged_leading_turn_keeps_source_indices() {
     use crate::renderer::MediaPartSource;
