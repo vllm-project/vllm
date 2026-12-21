@@ -758,6 +758,21 @@ K3_CASE = ModelCase(
     check_flashinfer_cache=True,
 )
 
+DSV41_CASE = ModelCase(
+    model="tiny-random/deepseek-v4.1-flash",
+    prompts=[
+        "Hello, my name is",
+        "The capital of France is",
+    ],
+    llm_kwargs=dict(
+        gpu_memory_utilization=0.3,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        max_model_len=1024,
+        block_size=None,
+    ),
+)
+
 # Qwen3.5-0.8B ships one MTP layer in the target checkpoint, so method="mtp"
 # loads the draft from the same model. The daemon must cache it in its draft
 # group for the warm runs (fallback=False) to succeed.
@@ -804,8 +819,8 @@ DSV2_EP_CASE = ModelCase(
 
 @pytest.mark.parametrize(
     "case",
-    [QWEN_CASE, K3_CASE, QWEN_MTP_CASE],
-    ids=["qwen3.5", "kimi-k3", "qwen3.5-mtp"],
+    [QWEN_CASE, K3_CASE, DSV41_CASE, QWEN_MTP_CASE],
+    ids=["qwen3.5", "kimi-k3", "deepseek-v4.1", "qwen3.5-mtp"],
 )
 def test_ipc_cache_cold_start_and_warm_restart(
     vllm_runner, case: ModelCase, tmp_path, monkeypatch, capfd
@@ -826,8 +841,11 @@ def test_ipc_cache_cold_start_and_warm_restart(
     so they never hit the daemon's file by design; reuse is proven against
     the file the earlier in-process engines wrote.
     """
-    if case is K3_CASE and not current_platform.is_device_capability_family(100):
-        pytest.skip("Kimi K3 IPC weight cache requires an SM100 MXFP4 backend")
+    if case in (
+        K3_CASE,
+        DSV41_CASE,
+    ) and not current_platform.is_device_capability_family(100):
+        pytest.skip(f"{case.model} IPC weight cache requires an SM100 MXFP4 backend")
     if case.check_flashinfer_cache:
         from vllm.utils.flashinfer import has_flashinfer
 
@@ -2475,11 +2493,22 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
     assert mirror_outputs == baseline_outputs
 
 
-@create_new_process_for_each_test()
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
-def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "case",
+    [QWEN_CASE, K3_CASE, DSV41_CASE],
+    ids=["qwen3.5", "kimi-k3", "deepseek-v4.1"],
+)
+@create_new_process_for_each_test()
+def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelCase):
     """Copy post-processed weights from a live serving engine over Mooncake."""
+    if case in (
+        K3_CASE,
+        DSV41_CASE,
+    ) and not current_platform.is_device_capability_family(100):
+        pytest.skip(f"{case.model} model share requires an SM100 MXFP4 backend")
+
     monkeypatch.setenv("MC_FORCE_TCP", "1")
     _wait_for_previous_engines()
     _set_visible_devices(monkeypatch, "1")
@@ -2487,12 +2516,18 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
     token_file = tmp_path / "seed.token"
     token_file.write_text("e2e-model-share-token\n", encoding="utf-8")
     port = get_open_port()
-    serve_args = (
-        "--max-model-len 1024 --gpu-memory-utilization 0.3 --enforce-eager "
-        "--enable-chunked-prefill --max-num-seqs 1 "
-        f"--model-share-config.port {port} "
-        f"--model-share-config.token_file {token_file}"
-    ).split()
+    max_model_len = case.llm_kwargs.get("max_model_len", 1024)
+    serve_args = [
+        "--max-model-len",
+        str(max_model_len),
+        "--gpu-memory-utilization",
+        "0.3",
+        "--model-share-config.port",
+        str(port),
+        "--model-share-config.token_file",
+        str(token_file),
+        *case.daemon_args,
+    ]
     sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
     def _run(peer_port: int, fallback: bool) -> list:
@@ -2503,17 +2538,15 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path):
             "fallback": fallback,
         }
         with vllm_runner(
-            QWEN_CASE.model,
-            **{**QWEN_CASE.llm_kwargs, "enforce_eager": False},
+            case.model,
+            **{**case.llm_kwargs, "enforce_eager": False},
             max_num_seqs=1,
             model_share_config=model_share_config,
         ) as llm:
-            return llm.generate(QWEN_CASE.prompts, sampling_params)
+            return llm.generate(case.prompts, sampling_params, images=case.images)
 
     env = {**_visibility_env("0"), "MC_FORCE_TCP": "1"}
-    with RemoteOpenAIServer(
-        QWEN_CASE.model, serve_args, env_dict=env, max_wait_seconds=240
-    ):
+    with RemoteOpenAIServer(case.model, serve_args, env_dict=env, max_wait_seconds=600):
         peer_outputs = _run(port, fallback=False)
     fallback_outputs = _run(get_open_port(), fallback=True)
     assert all(text for _, texts in fallback_outputs for text in texts)

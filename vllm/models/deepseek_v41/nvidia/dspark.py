@@ -11,7 +11,6 @@ include the future query tokens in the top-k indices for each query token.
 """
 
 from collections.abc import Iterable
-from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import regex as re
@@ -414,18 +413,12 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             and not vllm_config.parallel_config.enable_batch_sharded_sampling
         ):
             self.sample_sequential: FusedMarkovSampler | ShardedMarkovSampling
-            scratch_device = get_runtime_scratch_device()
-            with (
-                torch.device(scratch_device)
-                if scratch_device is not None
-                else nullcontext()
-            ):
-                self.sample_sequential = FusedMarkovSampler(
-                    vllm_config.scheduler_config.max_num_seqs,
-                    self.config.vocab_size,
-                    self.config.dspark_markov_rank,
-                    self.draft_model_config.dtype,
-                )
+            self.sample_sequential = FusedMarkovSampler(
+                vllm_config.scheduler_config.max_num_seqs,
+                self.config.vocab_size,
+                self.config.dspark_markov_rank,
+                self.draft_model_config.dtype,
+            )
             # The sharded chain's settings, for build_specialized_decode.
             self.markov_cache_dtype = vllm_config.model_config.head_dtype
             self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
