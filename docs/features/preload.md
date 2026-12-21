@@ -713,6 +713,36 @@ with a trusted deployment.
 See the [security documentation](../usage/security.md) for vLLM's general
 threat model.
 
+## Sharing from a serving engine
+
+For immutable GPU weights, start an engine with `--load-format ipc_cache`
+and `--model-loader-extra-config '{"primary_socket_dir":"/run/user/1000/primary"}'`.
+It loads from disk and serves its own GPU allocations via `torch_ipc`.
+Start consumers with the same load format and
+`--model-loader-extra-config '{"socket_dir":"/run/user/1000/primary","fallback":false}'`.
+
+Keep the primary alive until all consumers exit. Use this only within a
+single trust boundary. CUDA IPC can expose the allocator block containing
+a weight, including unrelated data. Do not mutate or reload the model.
+Pinned host weights require a separate preload daemon. Each engine keeps
+its own KV cache, activation buffers and CUDA graphs.
+
+## Attaching engines after daemon loss
+
+With `vmm_ipc`, an engine can retain the original file descriptors and
+serve them from its own private directory. For example, start the first
+engine with `--load-format ipc_cache` and
+`--model-loader-extra-config '{"relay_socket_dir":"/run/user/1000/relay","fallback":false}'`.
+Point subsequent engines at that directory with
+`--model-loader-extra-config '{"socket_dir":"/run/user/1000/relay","fallback":false}'`
+and the same load format. Use a short, owner-only directory distinct from
+the daemon's. Keep the relay running while new engines attach.
+
+The relay keeps the original allocation alive even after the daemon exits.
+It does not replace the daemon socket, elect a new owner or restart a daemon.
+Starting a fresh daemon still allocates another copy. Use only for immutable
+target weights among mutually trusted workers on the same GPU.
+
 ## Daemon lifecycle
 
 - Each GPU's socket path is guarded by an exclusive lock file, so a second

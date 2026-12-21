@@ -25,7 +25,7 @@ from vllm.model_executor.model_loader.utils import (
     get_draft_load_config,
 )
 from vllm.preload.ipc_backends import IPC_BACKENDS
-from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
+from vllm.preload.ipc_backends.base import StorageEntry, rebuild_entries, record_bytes
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.protocol import (
     CacheConfigMismatchError,
@@ -67,6 +67,8 @@ class IpcWeightCacheLoader(BaseModelLoader):
     - socket_path: explicit daemon socket path. Defaults to a per-GPU path
       derived from the physical GPU uuid and the cache role (target/draft).
     - socket_dir: directory containing the daemon sockets.
+    - primary_socket_dir: serve locally loaded GPU weights to other engines.
+    - relay_socket_dir: serve descriptors imported from a VMM daemon.
     - fallback: fall back to disk loading when fetching state fails because the
       daemon is unavailable or the fingerprints mismatch (default: True).
     - connect_timeout_s: socket connect timeout (default: 5.0).
@@ -95,6 +97,27 @@ class IpcWeightCacheLoader(BaseModelLoader):
                 "independently"
             )
         self.fallback: bool = extra_config.pop("fallback", True)
+        self.relay_socket_dir: str | None = extra_config.pop("relay_socket_dir", None)
+        self.primary_socket_dir: str | None = extra_config.pop(
+            "primary_socket_dir", None
+        )
+        if self.primary_socket_dir is not None and (
+            not self.primary_socket_dir
+            or self.is_draft
+            or self.socket_path is not None
+            or self.socket_dir is not None
+            or self.relay_socket_dir is not None
+        ):
+            raise ValueError(
+                "primary_socket_dir requires a target without a source or relay"
+            )
+        self._relay: tuple[WeightCacheKey, list[StorageEntry]] | None = None
+        if self.relay_socket_dir is not None and (
+            not self.relay_socket_dir or self.fallback or self.is_draft
+        ):
+            raise ValueError(
+                "relay_socket_dir requires a target model and fallback=false"
+            )
         self.connect_timeout_s: float = float(
             extra_config.pop("connect_timeout_s", _CONNECT_TIMEOUT_S)
         )
@@ -108,7 +131,7 @@ class IpcWeightCacheLoader(BaseModelLoader):
             )
 
     def get_external_weight_memory(self, vllm_config: VllmConfig) -> int:
-        total = self._daemon_memory()
+        total = 0 if self.primary_socket_dir else self._daemon_memory()
         # The engine runs the draft model only on the last pipeline stage.
         if (
             is_draft_model_cacheable(vllm_config.speculative_config)
@@ -172,6 +195,13 @@ class IpcWeightCacheLoader(BaseModelLoader):
         check_weight_cache_loader_support(
             vllm_config, model_config, is_draft=self.is_draft
         )
+        if self.primary_socket_dir is not None:
+            from vllm.preload.daemon import EngineWeightServer
+
+            key = build_weight_cache_key(vllm_config, model_config)
+            model = self._fallback_load(vllm_config, model_config, prefix)
+            EngineWeightServer.publish(self.primary_socket_dir, key, model)
+            return model
         try:
             state = self._fetch_state(vllm_config, model_config)
         except (WeightCacheUnavailableError, CacheConfigMismatchError) as e:
@@ -183,7 +213,14 @@ class IpcWeightCacheLoader(BaseModelLoader):
             model = self._fallback_load(vllm_config, model_config, prefix)
             record_external_weight_fallback(self._resolve_socket_path())
             return model
+        relay, self._relay = self._relay, None
         model = self._build_model(vllm_config, model_config, prefix, state)
+        if relay is not None:
+            from vllm.preload.daemon import EngineWeightServer
+
+            assert self.relay_socket_dir is not None
+            key, entries = relay
+            EngineWeightServer(self.relay_socket_dir, key, state, entries).start(model)
         self._watch_daemon()
         logger.info(
             "Mapped %d tensors from the weight cache daemon via zero-copy sharing",
@@ -278,11 +315,17 @@ class IpcWeightCacheLoader(BaseModelLoader):
             raise CacheConfigMismatchError(
                 f"weight_cache_backend mismatch: unsupported backend {backend!r}"
             )
+        if self.relay_socket_dir is not None and backend != "vmm_ipc":
+            raise CacheConfigMismatchError("Only vmm_ipc weights can be relayed")
         device_index = torch.accelerator.current_device_index()
         try:
             records = rebuild_entries(response["storages"], device_index)
         except (OSError, ValueError) as e:
             raise WeightCacheUnavailableError(str(e)) from e
+        if self.relay_socket_dir is not None:
+            # Retain the original descriptors. Imported PyTorch handles cannot
+            # be forwarded and VMM mappings alone do not own exportable FDs.
+            self._relay = (cache_key, response["storages"])
         return WeightCacheState(
             manifest=response["manifest"],
             storages=records,
