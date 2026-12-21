@@ -133,23 +133,26 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
 
 
 @pytest.mark.parametrize(
-    "weight_shape,expected",
+    "weight_quant_key,weight_shape,expected",
     [
-        ((512, 512), HummingFp8LinearKernel),
-        ((576, 512), MarlinFp8LinearKernel),
-        ((512, 576), MarlinFp8LinearKernel),
+        (kFp8Static128BlockSym, (512, 512), HummingFp8LinearKernel),
+        (kFp8Static128BlockSym, (576, 512), MarlinFp8LinearKernel),
+        (kFp8Static128BlockSym, (512, 576), MarlinFp8LinearKernel),
+        (kFp8StaticChannelSym, (520, 520), HummingFp8LinearKernel),
+        (kFp8StaticChannelSym, (500, 512), MarlinFp8LinearKernel),
+        (kFp8StaticChannelSym, (512, 500), MarlinFp8LinearKernel),
     ],
 )
 @patch.object(MarlinFp8LinearKernel, "is_supported", return_value=(True, None))
 @patch.object(HummingFp8LinearKernel, "is_supported", return_value=(True, None))
 @patch("vllm.model_executor.kernels.linear.current_platform")
-def test_partial_fp8_blocks_fall_back_to_marlin(
-    platform_mock, _humming, _marlin, weight_shape, expected
+def test_shapes_humming_rejects_fall_back_to_marlin(
+    platform_mock, _humming, _marlin, weight_quant_key, weight_shape, expected
 ):
     platform_mock._enum = PlatformEnum.CUDA
     with set_current_vllm_config(VllmConfig()):
         kernel = init_wfp8_a16_linear_kernel(
-            weight_quant_key=kFp8Static128BlockSym,
+            weight_quant_key=weight_quant_key,
             activation_quant_key=kFp8Dynamic128Sym,
             weight_shape=weight_shape,
             input_dtype=torch.bfloat16,

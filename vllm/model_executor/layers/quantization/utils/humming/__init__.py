@@ -7,6 +7,7 @@ from vllm.model_executor.layers.quantization.utils.humming.activation import (
 )
 from vllm.model_executor.layers.quantization.utils.humming.linear import (
     HummingLinearForward,
+    check_humming_linear_shape,
     convert_linear_layer_to_humming_standard,
     prepare_humming_linear,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "humming_update_schema_hadamard_block_size",
     "make_humming_moe_quant_config",
     "HummingLinearForward",
+    "check_humming_linear_shape",
     "convert_linear_layer_to_humming_standard",
     "prepare_humming_linear",
     "make_humming_moe_kernel",

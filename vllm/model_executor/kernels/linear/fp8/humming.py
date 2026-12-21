@@ -4,6 +4,7 @@
 import torch
 
 from vllm.model_executor.layers.quantization.utils.humming import (
+    check_humming_linear_shape,
     convert_linear_layer_to_humming_standard,
     prepare_humming_linear,
 )
@@ -54,7 +55,7 @@ class HummingFp8LinearKernel(Fp8LinearKernel):
                 f"Humming requires weight shape {(size_n, size_k)} to be a multiple "
                 f"of the scale group {(group_shape.row, group_shape.col)}"
             )
-        return True, None
+        return check_humming_linear_shape(size_n, size_k)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         from vllm.utils.humming import dtypes

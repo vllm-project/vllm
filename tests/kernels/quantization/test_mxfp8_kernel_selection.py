@@ -62,9 +62,9 @@ _SELECTION_CASES = [
     (103, (128, 128), FlashInferCutedslMxfp8LinearKernel),
     (103, (130, 256), FlashInferCutedslMxfp8LinearKernel),
     (120, (128, 128), FlashInferCutlassMxfp8LinearKernel),
-    (120, (130, 256), HummingMxfp8LinearKernel),
+    (120, (130, 256), MarlinMxfp8LinearKernel),
     (121, (128, 128), FlashInferCutlassMxfp8LinearKernel),
-    (121, (130, 256), HummingMxfp8LinearKernel),
+    (121, (130, 256), MarlinMxfp8LinearKernel),
     *[
         (capability, shape, HummingMxfp8LinearKernel)
         for capability in (100, 103, 120, 121)

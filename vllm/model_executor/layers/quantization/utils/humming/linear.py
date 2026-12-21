@@ -104,6 +104,19 @@ def replace_layer_parameters(
         set_kernel_parameter(layer, name, tensor)
 
 
+def check_humming_linear_shape(
+    size_n: int, size_k: int, activation_bits: int = 16
+) -> tuple[bool, str | None]:
+    """Whether Humming's input and output vector alignment admits the weight."""
+    align_k = 128 // activation_bits
+    if size_n % 8 or size_k % align_k:
+        return False, (
+            f"Humming requires output size {size_n} to be a multiple of 8 and "
+            f"input size {size_k} a multiple of {align_k}"
+        )
+    return True, None
+
+
 def convert_linear_layer_to_humming_standard(
     layer: LinearBase, name_map: dict[str, str]
 ):
