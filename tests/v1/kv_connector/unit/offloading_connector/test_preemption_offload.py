@@ -123,6 +123,7 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
         " ON_PREEMPTION ",
         "ON_PREEMPTION",
         "on_handoff",
+        "on_hit",
         "on_overwrite",
         "unknown",
         123,
@@ -204,6 +205,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         expected_loaded=(0, 1, 2, 3),
         expected_stored=(),
     )
+    assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
 
 def test_double_preemption_reuses_resident_chunks_and_spills_only_delta(

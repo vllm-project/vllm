@@ -9,12 +9,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_c
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_handoff import (  # noqa: E501
     OnHandoffStoreHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_hit import (  # noqa: E501
+    OnHitStoreHandler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_preemption import (  # noqa: E501
     OnPreemptionStoreHandler,
 )
 
 __all__ = [
     "OnHandoffStoreHandler",
+    "OnHitStoreHandler",
     "OnComputeStoreHandler",
     "OnPreemptionStoreHandler",
     "StoreTriggerHandler",

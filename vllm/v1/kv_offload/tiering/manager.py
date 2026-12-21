@@ -1823,6 +1823,13 @@ class TieringOffloadingManager(OffloadingManager):
             for tier_idx, tier in enumerate(self.secondary_tiers):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
+                # An earlier request computed a hit's chunks, so only a
+                # request-level tier takes them.
+                if trigger is StoreTrigger.ON_HIT and (
+                    state.request_level_tiers is None
+                    or tier_idx not in state.request_level_tiers
+                ):
+                    continue
                 if not self._should_store_to_tier(tier, len(stored)):
                     continue
                 if position_of is None:
