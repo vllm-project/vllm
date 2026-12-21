@@ -704,4 +704,68 @@ mod tests {
         assert_eq!(output.prompt_len, 100);
         assert_eq!(output.output_tokens, 3);
     }
+
+    /// The trailing usage chunk of a chat stream carries the prefix-cache
+    /// breakdown, which is what the multi-turn workload needs to see reused
+    /// history.
+    #[tokio::test]
+    async fn test_usage_chunk_reports_cached_tokens() {
+        use std::io::Write;
+
+        let input = RequestFuncInput {
+            api_url: spawn_sse_server_with_body(|stream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+                     data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
+                     data: {{\"choices\":[],\"usage\":{{\"completion_tokens\":1,\
+                     \"prompt_tokens\":4128,\
+                     \"prompt_tokens_details\":{{\"cached_tokens\":4096}}}}}}\n\n\
+                     data: [DONE]\n\n"
+                )
+                .unwrap();
+            }),
+            model: "test-model".to_string(),
+            prompt_len: 4096,
+            output_len: 1,
+            ..Default::default()
+        };
+
+        let output = OpenAIChatBackend.send_request(&input, &reqwest::Client::new()).await.unwrap();
+
+        assert!(output.success, "{}", output.error);
+        assert_eq!(output.server_prompt_tokens, Some(4128));
+        assert_eq!(output.cached_tokens, Some(4096));
+    }
+
+    /// Without `--enable-prompt-tokens-details` the usage chunk has no
+    /// breakdown, so the cache stays unknown instead of reading as a 0% hit.
+    #[tokio::test]
+    async fn test_usage_chunk_without_details_leaves_cached_tokens_unknown() {
+        use std::io::Write;
+
+        let input = RequestFuncInput {
+            api_url: spawn_sse_server_with_body(|stream| {
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+                     data: {{\"choices\":[{{\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
+                     data: {{\"choices\":[],\"usage\":{{\"completion_tokens\":1,\
+                     \"prompt_tokens\":4128}}}}\n\n\
+                     data: [DONE]\n\n"
+                )
+                .unwrap();
+            }),
+            model: "test-model".to_string(),
+            prompt_len: 4096,
+            output_len: 1,
+            ..Default::default()
+        };
+
+        let output = OpenAIChatBackend.send_request(&input, &reqwest::Client::new()).await.unwrap();
+
+        assert!(output.success, "{}", output.error);
+        assert_eq!(output.server_prompt_tokens, Some(4128));
+        assert_eq!(output.cached_tokens, None);
+    }
 }

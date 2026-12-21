@@ -201,6 +201,15 @@ P99 ITL (ms):                            8.39
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
 
+!!! tip
+    Start the server with `--enable-prompt-tokens-details` to have the summary
+    report the reuse itself: `Total cached tokens:`, `Prefix cache hit rate (%)`,
+    and the request and token coverage that the rate is computed over. The same
+    numbers go to the `--save-result` JSON as `total_cached_tokens` with the
+    `cache_*` fields, and `vllm bench sweep compare` shows the hit rate next to
+    the throughput metrics. Pass `--report-cached-tokens` to be warned when a
+    run reports no cached token counts at all.
+
 #### Failed Requests
 
 When a measured request fails, the Python `vllm bench serve` client reports

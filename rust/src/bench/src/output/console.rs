@@ -39,6 +39,7 @@ pub fn print_results(
         "Benchmark duration (s):", benchmark_duration
     );
     println!("{:<40} {:<10}", "Total input tokens:", metrics.total_input);
+    print_prefix_cache(metrics, config, 40);
 
     if has_tokenizer && !is_pooling {
         println!(
@@ -229,11 +230,60 @@ pub fn print_multi_turn_results(
     println!("{:=<60}", "");
 }
 
+/// Print the prefix-cache reuse the server reported for the measured requests.
+///
+/// The counts come from `usage.prompt_tokens_details`, which a vLLM server only
+/// sends with `--enable-prompt-tokens-details`. Servers that report no
+/// breakdown keep the summary they had, and `--report-cached-tokens` turns that
+/// silence into a hint.
+fn print_prefix_cache(metrics: &BenchmarkMetrics, config: &BenchConfig, width: usize) {
+    let cache = &metrics.prefix_cache;
+    let percent =
+        |value: Option<f64>| value.map_or_else(|| "N/A".to_string(), |value| format!("{value:.2}"));
+
+    if cache.valid_requests == 0 {
+        if config.report_cached_tokens && metrics.completed > 0 {
+            println!(
+                "WARNING: no successful request reported \
+                 usage.prompt_tokens_details.cached_tokens, so prefix cache reuse \
+                 is unknown. Start the server with --enable-prompt-tokens-details \
+                 to report it."
+            );
+        }
+        return;
+    }
+
+    println!(
+        "{:<width$} {:<10}",
+        "Total cached tokens:", cache.cached_tokens
+    );
+    println!(
+        "{:<width$} {:<10}",
+        "Prefix cache hit rate (%):",
+        percent(cache.hit_rate_percent())
+    );
+    println!(
+        "{:<45} {}/{}",
+        "Cache samples (cached/eligible):", cache.valid_requests, cache.eligible_requests
+    );
+    println!(
+        "{:<width$} {:<10}",
+        "Cache request coverage (%):",
+        percent(cache.request_coverage_percent())
+    );
+    println!(
+        "{:<width$} {:<10}",
+        "Cache token coverage (%):",
+        percent(cache.token_coverage_percent())
+    );
+}
+
 /// Print a metrics block (reused for overall and per-turn).
 fn print_metrics_block(metrics: &BenchmarkMetrics, config: &BenchConfig) {
     println!("{:<45} {:<10}", "Successful requests:", metrics.completed);
     println!("{:<45} {:<10}", "Failed requests:", metrics.failed);
     println!("{:<45} {:<10}", "Total input tokens:", metrics.total_input);
+    print_prefix_cache(metrics, config, 45);
     println!(
         "{:<45} {:<10}",
         "Total generated tokens:", metrics.total_output

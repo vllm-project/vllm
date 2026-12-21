@@ -441,6 +441,12 @@ pub struct BenchServeArgs {
     #[arg(long, default_value_t = false)]
     pub save_detailed: bool,
 
+    /// Warn when the server reports no cached prompt tokens. The prefix-cache
+    /// metrics themselves are reported whenever the server sends them; for a
+    /// vLLM server that requires `--enable-prompt-tokens-details`.
+    #[arg(long, default_value_t = false)]
+    pub report_cached_tokens: bool,
+
     /// Directory to save benchmark JSON results.
     #[arg(long)]
     pub result_dir: Option<String>,
