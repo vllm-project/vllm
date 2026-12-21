@@ -267,7 +267,13 @@ def aiter_triton_mxfp8_moe(
         gammas=gammas if apply_router_weight_on_input else None,
         out_dtype=hidden_states.dtype,
     )
-    act = gate_up.new_empty(gate_up.shape[0], gate_up.shape[1] // 2)
+    # For gated activations (SwiGLU/SiLU) gate_up is [M, 2*N] and the
+    # activation halves the hidden dim. For no-mul activations (e.g.
+    # RELU2_NO_MUL) it is [M, N] and the output keeps the same shape.
+    if activation in (MoEActivation.RELU2_NO_MUL, MoEActivation.RELU2):
+        act = gate_up.new_empty(gate_up.shape)
+    else:
+        act = gate_up.new_empty(gate_up.shape[0], gate_up.shape[1] // 2)
     apply_moe_activation(activation, act, gate_up, activation_config=activation_config)
     aq, a_s = _mxfp8_quant(act)
     return moe_gemm_a8w8(
@@ -285,6 +291,8 @@ def aiter_triton_mxfp8_moe(
 class AiterTritonMxfp8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     """Router logits -> AITER fused top-k and sort -> two `moe_gemm_a8w8`
     (gfx942)."""
+
+    consumes_expert_mask = True
 
     @staticmethod
     def prepare_fp8_weights(
@@ -318,7 +326,7 @@ class AiterTritonMxfp8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
-        return False
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -333,17 +341,16 @@ class AiterTritonMxfp8ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             MoEActivation.SILU,
             MoEActivation.SWIGLUOAI,
             MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
         )
 
     @staticmethod
     def _supports_parallel_config(
         moe_parallel_config: FusedMoEParallelConfig,
     ) -> bool:
-        return (
-            not moe_parallel_config.use_ep
-            and not moe_parallel_config.enable_eplb
-            and moe_parallel_config.dp_size <= 1
-        )
+        # EP is supported via the naive (all-gather + reduce-scatter) dispatch;
+        # enable_eplb / device-aware placement stay unsupported.
+        return not moe_parallel_config.enable_eplb and moe_parallel_config.dp_size <= 1
 
     @staticmethod
     def _supports_routing_method(

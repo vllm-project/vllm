@@ -216,6 +216,27 @@ def test_gfx942_picks_aiter_triton():
     assert experts_cls is AiterTritonMxfp8ExpertsMonolithic
 
 
+def test_gfx942_ep_picks_aiter_triton():
+    """EP inside the TP group must select the native Triton backend, not emulation:
+    replicated inputs with AllReduce combine, experts consume the expert mask."""
+    cfg = _triton_config(intermediate_size=4096)
+    cfg = dataclasses.replace(
+        cfg,
+        moe_parallel_config=dataclasses.replace(
+            cfg.moe_parallel_config, use_ep=True, tp_size=8, ep_size=8
+        ),
+    )
+    with (
+        patch(f"{_AITER_MOD}.current_platform.supports_mx", return_value=False),
+        _gfx942(True),
+        _aiter_moe_enabled(True),
+    ):
+        backend, experts_cls = select_mxfp8_moe_backend(cfg)
+    assert backend is Fp8MoeBackend.AITER_TRITON_MXFP8_MXFP8
+    assert experts_cls is AiterTritonMxfp8ExpertsMonolithic
+    assert experts_cls.consumes_expert_mask is True
+
+
 @pytest.mark.parametrize(
     "gfx942,aiter_moe,overrides,reason",
     [
@@ -225,14 +246,26 @@ def test_gfx942_picks_aiter_triton():
         (True, True, {"has_bias": True}, "bias"),
         (True, True, {"is_fused_shared_expert_requested": True}, "shared experts"),
         (True, True, {"routing_method": RoutingMethodType.Llama4}, "routing method"),
-        (True, True, {"use_ep": True}, "parallel config"),
+        (
+            True,
+            True,
+            {"parallel_overrides": {"use_ep": True}},
+            None,
+        ),  # EP-inside-TP (pass-through dispatch)
+        (
+            True,
+            True,
+            {"parallel_overrides": {"enable_eplb": True}},
+            "parallel config",
+        ),  # EPLB remains unsupported
     ],
 )
 def test_aiter_triton_is_supported_config(gfx942, aiter_moe, overrides, reason):
-    if overrides.pop("use_ep", False):
-        cfg = _triton_config()
+    par = overrides.pop("parallel_overrides", None)
+    if par:
+        base = _triton_config()
         overrides["moe_parallel_config"] = dataclasses.replace(
-            cfg.moe_parallel_config, ep_size=2, use_ep=True
+            base.moe_parallel_config, **par
         )
     with _gfx942(gfx942), _aiter_moe_enabled(aiter_moe):
         ok, why = AiterTritonMxfp8ExpertsMonolithic.is_supported_config(

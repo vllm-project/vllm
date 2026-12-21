@@ -31,6 +31,9 @@ from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
 from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
     AiterW4A16Experts,
 )
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (
+    AiterTritonMxfp8ExpertsMonolithic,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -289,6 +292,178 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         )
 
 
+class ErgoAiterTritonMxfp8Experts(AiterTritonMxfp8ExpertsMonolithic):
+    """AITER Triton MXFP8 experts for Ergo (gfx942, MI300X).
+
+    Extends the monolithic ``moe_gemm_a8w8`` path with RELU2_NO_MUL and a
+    per-route hook via ``rocm_triton_mxfp8_relu2_routes`` so Ergo's
+    per-expert RMSNorm can run on MI300X without emulation.
+    """
+
+    @staticmethod
+    def _supports_activation(activation: MoEActivation) -> bool:
+        return activation in (
+            MoEActivation.SILU,
+            MoEActivation.SWIGLUOAI,
+            MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+            MoEActivation.RELU2_NO_MUL,
+        )
+
+    def apply(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        router_logits: torch.Tensor,
+        activation: MoEActivation,
+        global_num_experts: int,
+        expert_map: torch.Tensor | None,
+        a1q_scale: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        num_expert_group: int | None = None,
+        e_score_correction_bias: torch.Tensor | None = None,
+        routed_scaling_factor: float | None = None,
+        topk_group: int | None = None,
+        routing_replay_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # If the per-expert RMSNorm hook is set, produce per-route rows.
+        if self._uses_post_gemm2_hook(hidden_states.shape[0]):
+            from aiter.ops.triton.moe.moe_routing.routing import routing
+
+            from vllm.models.ergo.amd.ops.moe import rocm_triton_mxfp8_relu2_routes
+
+            # Derive topk_ids for per-route construction from router_logits
+            # using the same routing as the native path (so expert selection
+            # is identical).
+            routing_data, gather_indx, scatter_indx = routing(
+                router_logits.float(),
+                self.topk,
+                score_mode="sigmoid",
+                bias=None
+                if e_score_correction_bias is None
+                else e_score_correction_bias.float(),
+                renorm=True,
+                routed_scaling_factor=routed_scaling_factor or 1.0,
+                use_grouped_topk=(num_expert_group or 1) > 1,
+                num_expert_group=num_expert_group,
+                topk_group=topk_group,
+            )
+            topk_ids = routing_data.topk_ids
+            # gate_scal from aiter routing is expert-sorted flat [M*topk]
+            # (GateScal+gates store, see gpt_oss_triton_kernels_moe.py:340).
+            # Restore route-major [M, topk] via scatter/gather before finalize.
+            raw_weights = routing_data.gate_scal
+            if routing_replay_out is not None:
+                routing_replay_out[: topk_ids.shape[0]].copy_(topk_ids)
+            num_tokens = hidden_states.shape[0]
+            top_k = topk_ids.shape[1] if topk_ids.ndim == 2 else self.topk
+            # Ensure 2D [M, topk] for finalize
+            if topk_ids.ndim == 1:
+                topk_ids = topk_ids.view(num_tokens, top_k)
+            if raw_weights.dim() == 1 and raw_weights.numel() == num_tokens * top_k:
+                # Expert-sorted flat -> route-major via scatter (route->sorted)
+                # aiter routing may return uint16 indices (P0); cast to long.
+                if (
+                    scatter_indx is not None
+                    and scatter_indx.numel() == raw_weights.numel()
+                ):
+                    # scatter_indx[route] = sorted_pos
+                    topk_weights = raw_weights[scatter_indx.long()].view(
+                        num_tokens, top_k
+                    )
+                elif (
+                    gather_indx is not None
+                    and gather_indx.numel() == raw_weights.numel()
+                ):
+                    # gather_indx[sorted] = route, invert
+                    tmp = torch.empty_like(raw_weights)
+                    tmp[gather_indx.long()] = raw_weights
+                    topk_weights = tmp.view(num_tokens, top_k)
+                else:
+                    topk_weights = raw_weights.view(num_tokens, top_k)
+            elif raw_weights.dim() == 1:
+                topk_weights = raw_weights.view(num_tokens, top_k)
+            else:
+                topk_weights = raw_weights
+            w1_scale, w2_scale = self.quant_config.w1_scale, self.quant_config.w2_scale
+            assert w1_scale is not None and w2_scale is not None
+            routes = rocm_triton_mxfp8_relu2_routes(
+                hidden_states, w1, w1_scale, w2, w2_scale, topk_ids, expert_map
+            )
+            # Ensure contiguous [M, topk] for fused_post_expert_finalize stride check
+            topk_weights = topk_weights.contiguous()
+            topk_ids = topk_ids.contiguous()
+            # route_major_moe_output with expert_map=None keeps route-major
+            # identity; remote masking is done explicitly below so the same
+            # code works for both 0/1 expert_mask (AITER monolithic) and
+            # -1/local-slot maps.
+            unfinalized = route_major_moe_output(
+                routes.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
+            )
+            if expert_map is not None:
+                # Monolithic AITER kernels set consumes_expert_mask=True so
+                # expert_map is 0/1 mask (0=remote). topk_ids is int16 from
+                # routing (P1); cast to long for indexing.
+                remote = expert_map[topk_ids.clamp(min=0).long()] == 0
+                # padding already -1 from _skipped_routes via topk_ids<0 in the
+                # caller, but keep explicit for safety.
+                remote = remote | (topk_ids < 0)
+                unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
+            # Monolithic experts with a post_gemm2_hook return a finalized
+            # [M, H] Tensor directly (cf. trtllm_bf16_moe hooked path). The
+            # surrounding FusedMoEKernelMonolithicImpl.finalize is identity
+            # for no_dp_ep, so no double-finalize occurs. Returning
+            # UnfinalizedMoEOutput here would require the outer ErgoMoE to
+            # handle it; Ergo's TP path relies on the hook doing the all-reduce
+            # and norm.
+            out = hidden_states.new_empty(num_tokens, hidden_states.shape[1])
+            self._run_post_gemm2_hook(unfinalized, out)
+            return out
+        # Non-hook path: delegate to native Triton monolithic kernel
+        return super().apply(
+            hidden_states,
+            w1,
+            w2,
+            router_logits,
+            activation,
+            global_num_experts,
+            expert_map,
+            a1q_scale,
+            apply_router_weight_on_input,
+            num_expert_group,
+            e_score_correction_bias,
+            routed_scaling_factor,
+            topk_group,
+            routing_replay_out,
+        )
+
+    def _splits_routes(
+        self,
+        hidden_states: torch.Tensor,
+        a1q_scale: torch.Tensor | None,
+        expert_tokens_meta: mk.ExpertTokensMetadata | None,
+    ) -> bool:
+        """Whether `rocm_aiter_relu2_mxfp4_routes` can produce the per-route
+        rows without expanding the input."""
+        moe = self.moe_config
+        quant_config = self.quant_config
+        intermediate_is_unpadded = (
+            moe.intermediate_size_per_partition
+            == moe.intermediate_size_per_partition_unpadded
+            if moe.intermediate_pad is None
+            else moe.intermediate_pad == 0
+        )
+        return (
+            quant_config.w1_bias is None
+            and quant_config.w2_bias is None
+            and a1q_scale is None
+            and expert_tokens_meta is None
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[1] == moe.hidden_dim_unpadded
+            and intermediate_is_unpadded
+        )
+
+
 class ErgoMoE(nn.Module, WeightReloadValidator):
     """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert.
     Each expert's output is RMS-normalized with its own scale before the
@@ -383,6 +558,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         quant_method = routed_experts.quant_method
         if getattr(quant_method, "experts_cls", None) is AiterMxfp4Experts:
             quant_method.experts_cls = ErgoAiterMxfp4Experts
+        if (
+            getattr(quant_method, "experts_cls", None)
+            is AiterTritonMxfp8ExpertsMonolithic
+        ):
+            quant_method.experts_cls = ErgoAiterTritonMxfp8Experts
         moe_parallel = routed_experts.moe_config.moe_parallel_config
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
@@ -494,6 +674,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             ErgoAiterMxfp4Experts,
             AiterTritonMxfp4Mxfp8Experts,
             AiterW4A16Experts,
+            ErgoAiterTritonMxfp8Experts,
             TritonExperts,
         )
         if not isinstance(experts, hookable):
@@ -511,6 +692,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 raise NotImplementedError(
                     "Ergo's AITER MXFP4 experts only run on BF16 activations."
                 )
+        if isinstance(experts, ErgoAiterTritonMxfp8Experts):
+            pass
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
 
