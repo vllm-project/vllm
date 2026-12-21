@@ -130,6 +130,9 @@ class _SwappableExecutor(Executor):
 
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
+    # long multi-turn prompts reuse the previous turn's ids (set by renderers
+    # that create one); a class default so stubs that skip __init__ have it too
+    _prefix_token_cache: PrefixTokenCache | None = None
 
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
@@ -150,8 +153,6 @@ class BaseRenderer(ABC, Generic[_T]):
         self.chat_template_config = ChatTemplateConfig()
         self.mm_request_policy = MultiModalRequestPolicy()
         self.fingerprint_settings: RenderFingerprintSettings | None = None
-        # long multi-turn prompts reuse the previous turn's ids (HfRenderer sets it)
-        self._prefix_token_cache: PrefixTokenCache | None = None
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
