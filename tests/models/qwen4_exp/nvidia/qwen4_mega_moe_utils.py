@@ -144,8 +144,8 @@ def load_experts(layer: MoERunner, experts: RandomExperts) -> None:
         load("w2_weight_scale_2", expert.w2_scale_2, "w2")
 
 
-def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoERunner:
-    """MoE layer `index` of a ModelOpt NVFP4 model, loaded from `experts`."""
+def new_layer(index: int, device: torch.device) -> MoERunner:
+    """MoE layer `index` of a ModelOpt NVFP4 model, before loading."""
     with torch.device(device):
         layer = FusedMoEFactory(
             num_experts=NUM_EXPERTS,
@@ -162,6 +162,12 @@ def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoER
             prefix=f"model.layers.{index}.mlp.experts",
         )
         record_metadata_for_reloading(layer)
+    return layer
+
+
+def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoERunner:
+    """MoE layer `index` of a ModelOpt NVFP4 model, loaded from `experts`."""
+    layer = new_layer(index, device)
     load_experts(layer, experts)
     layer.routed_experts.quant_method.process_weights_after_loading(
         layer.routed_experts

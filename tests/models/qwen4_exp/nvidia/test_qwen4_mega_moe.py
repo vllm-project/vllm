@@ -12,7 +12,8 @@ The 2-GPU tests serve a dummy-weight checkpoint of that geometry with
 check that re-created process groups get a fresh workspace.
 
 The 4-GPU tests build two ModelOpt NVFP4 MoE layers on DEP4, load random
-experts through the layer's weight loader and the NVFP4 oracle, and compare
+experts through the layer's weight loader and the NVFP4 oracle (or hand the
+processed tensors of one to the other, as the weight cache does), and compare
 their outputs, routed by the megakernel from the router logits and on vLLM's
 top-k routing, with the single-GPU FlashInfer CuTeDSL MoE (the
 `FLASHINFER_CUTEDSL` backend's kernel) over the same kernel-format weights of
@@ -42,6 +43,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     make_flashinfer_reference,
     make_layer,
     mega_moe_of,
+    new_layer,
     route,
 )
 from tests.utils import RemoteOpenAIServer
@@ -92,6 +94,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.model_loader.reload import finish_reload, start_reload
+from vllm.model_executor.utils import weights_already_processed
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import (
     qwen4_mega_moe_unsupported_reasons,
 )
@@ -892,6 +895,63 @@ def test_dep4_streaming_dispatch_matches_flashinfer_cutedsl_reference():
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
     distributed_run(_layers_match_reference, EP_SIZE, get_open_port(), True)
+
+
+def _layer_runs_on_pre_processed_weights(
+    env: dict[str, str], world_size: int, port: int
+):
+    with dep_rank(env, port, CAPACITY) as vllm_config:
+        rank = torch.distributed.get_rank()
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        source = make_layer(0, device, RandomExperts(0, device))
+        reference = make_flashinfer_reference(source)
+        params = dict(source.routed_experts.named_parameters())
+        stored = {name: p.view(torch.uint8).clone() for name, p in params.items()}
+        layer = new_layer(1, device)
+        for name, param in params.items():
+            layer.routed_experts.register_parameter(
+                name, torch.nn.Parameter(param.data, requires_grad=False)
+            )
+        with weights_already_processed():
+            layer.routed_experts.quant_method.process_weights_after_loading(
+                layer.routed_experts
+            )
+        for name, param in params.items():
+            assert torch.equal(param.view(torch.uint8), stored[name]), (
+                f"rank {rank}: {name} changed"
+            )
+
+        generator = torch.Generator(device=device).manual_seed(rank)
+        for step in STEPS:
+            step = list(step[:world_size])
+            m = step[rank]
+            hidden_states = (
+                0.5
+                * torch.randn(m, HIDDEN, generator=generator, device=device).bfloat16()
+            )
+            router_logits = torch.randn(
+                m, NUM_EXPERTS, generator=generator, device=device
+            ).bfloat16()
+            with set_forward_context(
+                None,
+                vllm_config,
+                num_tokens=m,
+                num_tokens_across_dp=torch.tensor(step, dtype=torch.int32),
+            ):
+                output = layer(hidden_states, router_logits)
+            expected = reference(hidden_states, *route(hidden_states, router_logits))
+            rel_l2 = _rel_l2(output, expected)
+            assert rel_l2 < MAX_REL_L2, f"rank {rank}, tokens {step}: rel-L2 {rel_l2}"
+
+
+@requires_sm100
+def test_dep4_layer_runs_on_pre_processed_weights():
+    """A layer post-processed from another layer's processed tensors, which
+    the weight cache and model share loaders hand over in their shared
+    storage, leaves them unchanged and matches the reference."""
+    if torch.accelerator.device_count() < EP_SIZE:
+        pytest.skip(f"Need at least {EP_SIZE} GPUs")
+    distributed_run(_layer_runs_on_pre_processed_weights, EP_SIZE, get_open_port())
 
 
 def _fresh_workspace_per_group(env: dict[str, str], world_size: int, ports: list[int]):

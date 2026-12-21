@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.self_dispatching import (
     SelfDispatchingExperts,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.utils import is_weights_pre_processed
 
 from .adapter import (
     Qwen4MegaMoELayer,
@@ -36,7 +37,8 @@ def _bind(
     The oracle has already put the weights in the FlashInfer CuTeDSL layout;
     w13 and w2 then go in place into the SW64 tiles the megakernel reads
     (`prepare_weights_`). As for `FLASHINFER_CUTEDSL`, the input scales are
-    folded into the alphas. The first layer of a workspace also compiles every
+    folded into the alphas. Pre-processed weights (weight cache, model share)
+    come with both done. The first layer of a workspace also compiles every
     kernel variant of its routing mode (`routes`: on router logits).
 
     A weight reload processes fresh tensors on a new experts object and then
@@ -47,9 +49,10 @@ def _bind(
     from .runtime import prepare_weights_
 
     validate_qwen4_mega_moe_layer(layer)  # type: ignore[arg-type]
-    layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
-    layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
-    prepare_weights_(layer.w13_weight.data, layer.w2_weight.data)
+    if not is_weights_pre_processed():
+        layer.w13_weight_scale_2.data.mul_(layer.w13_input_scale)
+        layer.w2_weight_scale_2.data.mul_(layer.w2_input_scale)
+        prepare_weights_(layer.w13_weight.data, layer.w2_weight.data)
     mega_moe = getattr(layer, "_qwen4_mega_moe", None)
     if mega_moe is None:
         mega_moe = Qwen4MegaMoELayer(
