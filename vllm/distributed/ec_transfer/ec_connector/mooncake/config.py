@@ -70,6 +70,7 @@ class MooncakeECConfig:
     push_wait_timeout_s: float
     pool_size: int
     cross_encoder_cache: bool = False
+    store_max_pending_items: int | None = None
     store_max_pending_bytes: int = 2 * 1024**3
     store_put_workers: int = 1
     store_max_put_pool_bytes: int | None = None
@@ -187,6 +188,13 @@ class MooncakeECConfig:
             ),
             pool_size=registered_buffer_size,
             cross_encoder_cache=shared_reuse,
+            store_max_pending_items=(
+                _positive_int(
+                    "store_max_pending_items", get("store_max_pending_items", None)
+                )
+                if get("store_max_pending_items", None) is not None
+                else None
+            ),
             store_max_pending_bytes=_positive_int(
                 "store_max_pending_bytes", get("store_max_pending_bytes", 2 * 1024**3)
             ),

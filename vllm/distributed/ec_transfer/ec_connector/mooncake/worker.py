@@ -100,6 +100,7 @@ class ECMooncakeWorker:
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         self._put_workers = config.store_put_workers
+        self._max_pending_items = config.store_max_pending_items
         self._max_put_pool_bytes = config.store_max_put_pool_bytes
         self._store_config = (
             (
@@ -228,6 +229,7 @@ class ECMooncakeWorker:
                 ),
                 namespace,
                 max_pending_bytes=max_bytes,
+                max_pending_items=self._max_pending_items,
                 defer_saves=self.is_producer,
                 put_workers=self._put_workers,
                 max_put_pool_bytes=self._max_put_pool_bytes,

@@ -44,10 +44,16 @@ class MooncakeEmbeddingStoreBackend:
         namespace: str,
         *,
         max_pending_bytes: int,
+        max_pending_items: int | None = None,
         defer_saves: bool = False,
         put_workers: int = 1,
         max_put_pool_bytes: int | None = None,
     ) -> None:
+        if max_pending_items is not None and (
+            type(max_pending_items) is not int or max_pending_items <= 0
+        ):
+            raise ValueError("store_max_pending_items must be a positive integer")
+        self.max_pending_items = max_pending_items
         if type(put_workers) is not int or put_workers <= 0:
             raise ValueError("store_put_workers must be a positive integer")
         if max_put_pool_bytes is not None and (
@@ -158,6 +164,11 @@ class MooncakeEmbeddingStoreBackend:
             if self._closed:
                 return False
             if identifier in self._pending:
+                return False
+            if (
+                self.max_pending_items is not None
+                and len(self._pending) >= self.max_pending_items
+            ):
                 return False
             _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
             budget_bytes = 0 if ref_count else storage.nbytes()

@@ -75,6 +75,7 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_put_workers` | `1` | Positive number of asynchronous PUT threads. Shared-pool publication uses independent per-thread headers; original-tensor fallback remains serialized. |
 | `store_max_put_pool_bytes` | unset | Optional positive byte limit per Encoder on aligned shared-send-pool regions retained by PUT. Excess objects use the original-tensor PUT fallback without waiting for quota. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
+| `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
 | `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
 | `store_prefetch` | `false` | Enable bounded payload read-ahead at Scheduler enqueue. |
 | `store_prefetch_workers` | `4` | Positive number of background prefetch read threads. |
