@@ -107,11 +107,6 @@ class KVStoreConnector(ABC):
     def on_new_request(self, request: RequestInfo) -> None:
         return
 
-    def on_request_restarted(self, request_id: str) -> None:
-        """Called when a request restarts from 0 computed tokens without
-        performing an external lookup (e.g. failed-load recomputation)."""
-        return
-
     @abstractmethod
     def lookup(
         self,

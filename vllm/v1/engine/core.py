@@ -125,7 +125,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
-from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -222,7 +222,6 @@ class EngineCore:
         )
         # KV connector API V2: transfer jobs and results use their own channel.
         self.kv_channel: EngineChannel | None = None
-        self._pending_kv_transfer_outputs: dict[int, EngineCoreOutputs] = {}
         if (kv_v2 := self.scheduler.kv_v2) is not None:
             self.kv_channel = EngineChannel.connect(self.model_executor)
             kv_v2.bind(self.kv_channel)
@@ -719,14 +718,9 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
-            return self._take_pending_kv_transfer_outputs() or {}, False
+            return {}, False
         if self.scheduler.waits_only_for_kv_transfers():
-            return (
-                self._merge_pending_kv_transfer_outputs(
-                    self.scheduler.apply_kv_transfer_reports()
-                ),
-                False,
-            )
+            return self.scheduler.apply_kv_transfer_reports(), False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
@@ -747,10 +741,7 @@ class EngineCore:
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
-        return (
-            self._merge_pending_kv_transfer_outputs(engine_core_outputs),
-            scheduler_output.total_num_scheduled_tokens > 0,
-        )
+        return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
     def _wait_for_new_request(self, batch_queue: deque) -> bool:
         """PP, with a free batch slot: wait on the oldest batch, but return True
@@ -851,27 +842,19 @@ class EngineCore:
                 ):
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
-                    return (
-                        self._take_pending_kv_transfer_outputs(),
-                        model_executed,
-                    )
+                    return None, model_executed
 
         elif not batch_queue:
             if self.scheduler.waits_only_for_kv_transfers():
-                return (
-                    self._merge_pending_kv_transfer_outputs(
-                        self.scheduler.apply_kv_transfer_reports()
-                    ),
-                    False,
-                )
+                return self.scheduler.apply_kv_transfer_reports(), False
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
-            return self._take_pending_kv_transfer_outputs(), False
+            return None, False
 
         if self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
-            return self._take_pending_kv_transfer_outputs(), model_executed
+            return None, model_executed
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -921,10 +904,7 @@ class EngineCore:
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
             batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
 
-        return (
-            self._merge_pending_kv_transfer_outputs(engine_core_outputs),
-            model_executed,
-        )
+        return engine_core_outputs, model_executed
 
     def _process_aborts_queue(self):
         if not self.aborts_queue.empty():
@@ -988,56 +968,13 @@ class EngineCore:
 
         self.model_executor.reset_mm_cache()
 
-    def _take_pending_kv_transfer_outputs(
-        self,
-    ) -> dict[int, EngineCoreOutputs] | None:
-        pending = getattr(self, "_pending_kv_transfer_outputs", None)
-        if not pending:
-            return None
-        self._pending_kv_transfer_outputs = {}
-        return pending
-
-    def _merge_pending_kv_transfer_outputs(
-        self, outputs: dict[int, EngineCoreOutputs]
-    ) -> dict[int, EngineCoreOutputs]:
-        pending = self._take_pending_kv_transfer_outputs()
-        if not pending:
-            return outputs
-        if not outputs:
-            return pending
-        merged = dict(outputs)
-        for client_idx, pending_out in pending.items():
-            if (existing := merged.get(client_idx)) is None:
-                merged[client_idx] = pending_out
-            else:
-                k = len(pending_out.outputs)
-                if k and existing.packed_logprobs is not None:
-                    lp = existing.packed_logprobs
-                    old_cu = (
-                        lp.cu_num_generated_tokens
-                        if lp.cu_num_generated_tokens is not None
-                        else list(range(len(existing.outputs)))
-                    )
-                    existing.packed_logprobs = LogprobsLists(
-                        lp.logprob_token_ids,
-                        lp.logprobs,
-                        lp.sampled_token_ranks,
-                        [0] * k + list(old_cu),
-                    )
-                existing.outputs = pending_out.outputs + existing.outputs
-        return merged
-
-    def _apply_kv_transfer_reports(self) -> None:
-        outputs = self.scheduler.apply_kv_transfer_reports()
-        if outputs:
-            self._pending_kv_transfer_outputs = self._merge_pending_kv_transfer_outputs(
-                outputs
-            )
-
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
-        self._apply_kv_transfer_reports()
+        if not self.scheduler.has_unfinished_requests():
+            # Safe to drain idle store completions: with no unfinished
+            # requests, apply_kv_transfer_reports() cannot emit request outputs.
+            self.scheduler.apply_kv_transfer_reports()
         return self.scheduler.reset_prefix_cache(
             reset_running_requests, reset_connector
         )

@@ -1504,6 +1504,12 @@ class VllmConfig:
                 "VLLM_RELOAD_MODE=auto or layerwise."
             )
 
+    def _v2_kv_connector_capabilities(self):
+        from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
+
+        assert self.kv_transfer_config is not None
+        return v2_factory.get_capabilities(self.kv_transfer_config, self)
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
         if (
@@ -1520,16 +1526,12 @@ class VllmConfig:
             v2_factory.validate_config(self)
 
         if self.model_config is not None and self.model_config.enable_sleep_mode:
-            # Lazy import to avoid circular dependencies
             if self.kv_transfer_config.uses_api_v2:
-                from vllm.distributed.kv_transfer.kv_connector.v2 import (
-                    factory as v2_factory,
+                supports_sleep = (
+                    self._v2_kv_connector_capabilities().supports_sleep_mode
                 )
-
-                supports_sleep = v2_factory.get_capabilities(
-                    self.kv_transfer_config, self
-                ).supports_sleep_mode
             else:
+                # Lazy import to avoid circular dependencies
                 from vllm.distributed.kv_transfer.kv_connector.factory import (
                     KVConnectorFactory,
                 )
@@ -2331,13 +2333,8 @@ class VllmConfig:
                 and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
             ):
                 if self.kv_transfer_config.uses_api_v2:
-                    from vllm.distributed.kv_transfer.kv_connector.v2 import (
-                        factory as v2_factory,
-                    )
-
-                    requires_piecewise = v2_factory.get_capabilities(
-                        self.kv_transfer_config, self
-                    ).requires_piecewise_for_cudagraph
+                    caps = self._v2_kv_connector_capabilities()
+                    requires_piecewise = caps.requires_piecewise_for_cudagraph
                     connector_label = self.kv_transfer_config.kv_connector
                 else:
                     # Lazy import to avoid circular dependencies
@@ -2681,13 +2678,7 @@ class VllmConfig:
             # Auto-disable HMA only when the connector config does not support it.
             if self.kv_transfer_config is not None:
                 if self.kv_transfer_config.uses_api_v2:
-                    from vllm.distributed.kv_transfer.kv_connector.v2 import (
-                        factory as v2_factory,
-                    )
-
-                    supports_hma = v2_factory.get_capabilities(
-                        self.kv_transfer_config, self
-                    ).supports_hma
+                    supports_hma = self._v2_kv_connector_capabilities().supports_hma
                 else:
                     from vllm.distributed.kv_transfer.kv_connector.factory import (
                         KVConnectorFactory,

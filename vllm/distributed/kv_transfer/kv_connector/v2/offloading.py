@@ -282,9 +282,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         with self._manager.lock:
             self._manager.on_new_request(ctx)
 
-    def on_request_restarted(self, request_id: str) -> None:
-        self._next_chunk_idx[request_id] = [0] * len(self._groups)
-
     def lookup(
         self,
         request: RequestInfo,
@@ -294,7 +291,7 @@ class OffloadingStoreConnector(KVStoreConnector):
     ) -> LookupOutcome | None:
         # Fresh admission or post-preemption restart: reset save cursors so
         # recomputed chunks whose CPU copies were evicted can be offered again.
-        self.on_request_restarted(request.request_id)
+        self._next_chunk_idx[request.request_id] = [0] * len(self._groups)
         if not self._access_mode.can_read:
             return None
         usable_tokens = min(max_hit_tokens, len(block_hashes) * self._tokens_per_hash)
@@ -645,13 +642,18 @@ class OffloadingStoreConnector(KVStoreConnector):
             op = self._in_flight.pop(end.op_id, None)
             if op is None:
                 continue
-            if op.trigger is None and self._chunks_being_loaded is not None:
-                for key in op.keys:
-                    count = self._chunks_being_loaded.get(key, 0)
-                    if count <= 1:
-                        self._chunks_being_loaded.pop(key, None)
-                    else:
-                        self._chunks_being_loaded[key] = count - 1
+            if op.trigger is None:
+                if not done.ok and done.job.request_id is not None:
+                    # Failed load may recompute without another lookup; reset
+                    # the cursor advanced optimistically in prepare_load().
+                    self._next_chunk_idx.pop(done.job.request_id, None)
+                if self._chunks_being_loaded is not None:
+                    for key in op.keys:
+                        count = self._chunks_being_loaded.get(key, 0)
+                        if count <= 1:
+                            self._chunks_being_loaded.pop(key, None)
+                        else:
+                            self._chunks_being_loaded[key] = count - 1
             transfers.append(
                 CompletedTransfer(
                     keys=op.keys,

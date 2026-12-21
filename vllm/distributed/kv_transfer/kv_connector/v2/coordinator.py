@@ -111,11 +111,6 @@ class KVConnectorV2:
         for store in self._stores.values():
             store.on_new_request(info)
 
-    def on_request_restarted(self, request_id: str) -> None:
-        self.cancel_load_plan(request_id)
-        for store in self._stores.values():
-            store.on_request_restarted(request_id)
-
     def lookup_external_hit(
         self,
         request: "Request",

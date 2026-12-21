@@ -24,7 +24,6 @@ from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
 from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.distributed.ec_transfer.ec_events import ECCacheEvent, ECEventBatch
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
-from vllm.distributed.kv_transfer.kv_checksum.checksum import kv_checksum_enabled
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import KVChecksumScheduler
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
@@ -207,12 +206,7 @@ class Scheduler(SchedulerInterface):
             kv_load_failure_policy = kv_transfer_config.kv_load_failure_policy
             self.recompute_kv_load_failures = kv_load_failure_policy == "recompute"
 
-            if kv_transfer_config.uses_api_v2:
-                if kv_checksum_enabled(self.vllm_config):
-                    raise ValueError(
-                        "KV connector API V2 does not support KV checksums yet"
-                    )
-            else:
+            if not kv_transfer_config.uses_api_v2:
                 self.connector = KVConnectorFactory.create_connector(
                     config=self.vllm_config,
                     role=KVConnectorRole.SCHEDULER,
@@ -1327,7 +1321,6 @@ class Scheduler(SchedulerInterface):
                         )
                         if self.kv_v2 is not None:
                             if request.skip_reading_external_kv:
-                                self.kv_v2.on_request_restarted(request_id)
                                 ext_tokens, load_kv_async = 0, False
                             else:
                                 max_hit = (
@@ -3883,7 +3876,7 @@ class Scheduler(SchedulerInterface):
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
             return True
-        if self.connector is None and self.kv_v2 is None:
+        if self.connector is None:
             return False
         # Finished requests waiting on delayed connector cleanup remain in
         # self.requests after they have been removed from scheduling queues.
@@ -3952,10 +3945,8 @@ class Scheduler(SchedulerInterface):
             )
         ):
             return False
-        # Finished requests here are held until the connector releases them.
         return all(
-            request.is_finished()
-            or request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
             for request in self.requests.values()
         )
 

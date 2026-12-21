@@ -1046,11 +1046,35 @@ def test_v2_offloading_prompt_only_and_restart(tmp_path):
         assert store.prepare_save(decode_info, hashes, resolve_blocks, 64) == []
         assert resolved_calls == 1
 
-        # Restart without lookup (e.g. skip_reading_external_kv after failed
-        # load recompute) resets save cursors so recomputed chunks offload.
-        assert store.reset_cache()
-        store.on_request_restarted("r1")
-        assert len(store.prepare_save(prefill_info, hashes, resolve_blocks, 32)) == 1
+        # A failed CPU load resets the save cursor advanced in prepare_load()
+        # so recomputed chunks offload even without another lookup().
+        load_info = RequestInfo(
+            request_id="r2", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=0
+        )
+        store.on_new_request(load_info)
+        hit = store.lookup(load_info, hashes, local_hit_tokens=0, max_hit_tokens=32)
+        assert hit is not None and hit.num_matched_tokens == 32
+        [load_spec] = store.prepare_load(
+            "r2", GPUBlocks([GroupBlocks(0, 0, [5, 6])]), 0, 32
+        )
+        load_job = TransferJob(
+            2,
+            load_spec.connector,
+            load_spec.request_id,
+            load_spec.src,
+            load_spec.dst,
+            0,
+        )
+        store.on_transfers_done([FinishedJob(load_job, False)])
+        assert "r2" not in store._next_chunk_idx
+        recompute_info = RequestInfo(
+            request_id="r2", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=32
+        )
+        # Recompute with a fresh hash (no reset_cache) still offers chunk 0.
+        new_hashes = [BlockHash(f"n{i}".encode()) for i in range(4)]
+        assert (
+            len(store.prepare_save(recompute_info, new_hashes, resolve_blocks, 32)) == 1
+        )
     finally:
         store.shutdown()
 
