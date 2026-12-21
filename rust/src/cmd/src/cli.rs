@@ -651,8 +651,9 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub return_tokens_as_token_ids: bool,
 
-    /// Log a summary line for each completed request, including prompt/output
-    /// token counts and finish reason.
+    /// Log each request's ID, sampling parameters and LoRA request when it
+    /// arrives, and a summary line with its prompt/output token counts and
+    /// finish reason when it completes.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub enable_log_requests: bool,

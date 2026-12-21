@@ -10,7 +10,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use tokio::sync::watch;
-use tracing::Span;
+use tracing::{Span, info};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::EngineCoreRequest;
@@ -169,6 +169,7 @@ pub struct EngineCoreLlm {
     /// Facts from the engine-core startup handshake.
     info: LlmInfo,
     randomize_request_id: bool,
+    log_requests: bool,
     stream_interval: NonZeroU32,
     stats_logger: Option<StatsLogger>,
     inflight: InflightRequests,
@@ -218,6 +219,7 @@ impl EngineCoreLlm {
             client,
             info,
             randomize_request_id: true,
+            log_requests: false,
             stream_interval: NonZeroU32::MIN,
             stats_logger: None,
             inflight: InflightRequests::new(),
@@ -244,6 +246,13 @@ impl EngineCoreLlm {
     /// engine-core.
     pub fn with_request_id_randomization(mut self, enabled: bool) -> Self {
         self.randomize_request_id = enabled;
+        self
+    }
+
+    /// Log each request as it is received and added to engine-core, like
+    /// Python's `--enable-log-requests`.
+    pub fn with_log_requests(mut self, enabled: bool) -> Self {
+        self.log_requests = enabled;
         self
     }
 
@@ -342,6 +351,12 @@ impl EngineCoreLlm {
         mut req: GenerateRequest,
         n: NonZeroU32,
     ) -> Result<Vec<GenerateOutputStream>> {
+        if self.log_requests {
+            info!(
+                "Received request {}: params: {:?}, lora_request: {:?}.",
+                req.request_id, req.sampling_params, req.lora_request
+            );
+        }
         self.check_prompt_logprobs_supported(&req.sampling_params)?;
         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
 
@@ -490,6 +505,9 @@ impl EngineCoreLlm {
             })?;
         }
         let stream = self.client.call_observed(engine_request, Box::new(admission)).await?;
+        if self.log_requests {
+            info!("Added request {internal_request_id}.");
+        }
         let guard = self.inflight.track(external_request_id, internal_request_id);
         Ok((stream, guard))
     }

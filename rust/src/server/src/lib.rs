@@ -339,6 +339,7 @@ async fn connect_engine_core(
     let llm = EngineCoreLlm::new(client)
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
+        .with_log_requests(config.api_server_options.enable_log_requests)
         .with_stream_interval(engine_core.stream_interval)
         .with_admission_limits(engine_core.admission_limits)
         .with_mm_handouts(mm_handouts);
