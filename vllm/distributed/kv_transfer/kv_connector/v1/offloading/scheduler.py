@@ -2358,6 +2358,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            # The reset evicts every stored chunk, including the ones this
+            # admission's lookup had confirmed.
+            status.num_offload_hit_tokens = 0
             # The ON_COMPUTE store handler restarts from chunk 0 below.
             # Sliding-window blocks before its progress may have been freed and
             # reused without being zeroed, so take the scheduler's ids.
