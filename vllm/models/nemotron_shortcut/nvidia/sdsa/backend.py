@@ -927,6 +927,10 @@ class SdsaAttentionImpl(AttentionImpl):
         self.nvfp4_kv = kv_cache_dtype == "nvfp4"
         self.sm90 = current_platform.is_device_capability(90)
         if self.sm90:
+            if self.dcp_world_size > 1:
+                raise NotImplementedError(
+                    "SDSA on SM90 does not support decode context parallelism"
+                )
             if not self.fp8_kv or num_heads > 32:
                 raise NotImplementedError(
                     "SDSA on SM90 needs FP8 or NVFP4 K/V and at most 32 query heads"

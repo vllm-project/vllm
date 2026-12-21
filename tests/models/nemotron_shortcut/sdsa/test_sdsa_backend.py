@@ -23,6 +23,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.distributed import parallel_state
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.models.nemotron_shortcut.nvidia import sdsa
 from vllm.models.nemotron_shortcut.nvidia.sdsa import attention, backend, prefill
@@ -37,6 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm.v1.worker.workspace import current_workspace_manager
 
 SM90 = current_platform.is_device_capability(90)
+requires_fa4 = pytest.mark.skipif(SM90, reason="requires the FA4 or union core")
 pytestmark = pytest.mark.skipif(
     not (SM90 or current_platform.is_device_capability_family(100))
     or bool(sdsa.flashinfer_ops.missing_requirements()),
@@ -458,14 +460,47 @@ class SdsaFixture:
 @pytest.mark.skipif(not SM90, reason="Hopper SDSA with a block-outer cache")
 @pytest.mark.parametrize("indexer_dtype", ["nvfp4", "bf16"])
 @pytest.mark.parametrize("kv_dtype", ["nvfp4", "fp8"])
+@pytest.mark.parametrize("drafts", [0, 3])
 @torch.inference_mode()
 def test_sm90_quantized_kv_matches_reference(
-    indexer_dtype, kv_dtype, workspace_init
+    indexer_dtype, kv_dtype, drafts, workspace_init
 ) -> None:
-    spec = BatchSpec([2048, 2049, 2179], [1, 1, 129])
+    spec = BatchSpec([2048, 2049, 2179], [1 + drafts, 1 + drafts, 129])
     config = SdsaConfig(indexer_dtype=indexer_dtype, decode_fused=True)
-    worker = worker_config(16, 4096, spec.compute_num_tokens(), kv_dtype)
-    SdsaFixture(worker, config, packed_core=True).run([spec])
+    worker = worker_config(16, 4096, spec.compute_num_tokens(), kv_dtype, drafts)
+    SdsaFixture(worker, config, slack=drafts, packed_core=True).run([spec])
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["fp8", "nvfp4"])
+def test_sm90_rejects_dcp(kv_cache_dtype, monkeypatch) -> None:
+    config = worker_config(16, 4096, 1, kv_cache_dtype)
+    config.parallel_config.decode_context_parallel_size = 2
+    # The constructor must reject the configuration before it needs an SM90 kernel.
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda capability: capability == 90
+    )
+    monkeypatch.setattr(
+        parallel_state,
+        "get_dcp_world_size_and_rank",
+        lambda enabled=True: (2, 0) if enabled else (1, 0),
+    )
+    with (
+        set_current_vllm_config(config),
+        pytest.raises(NotImplementedError, match="SM90.*decode context parallelism"),
+    ):
+        backend.SdsaAttentionImpl(
+            num_heads=16,
+            head_size=HEAD,
+            scale=HEAD**-0.5,
+            num_kv_heads=1,
+            alibi_slopes=None,
+            sliding_window=None,
+            kv_cache_dtype=kv_cache_dtype,
+            topk_indices_buffer=torch.empty(1, 2048, dtype=torch.int32),
+            valid_counts_buffer=torch.empty(1, dtype=torch.int32),
+            indexer_name="test.sdsa.indexer",
+            sdsa_config=NVFP4_KEYS,
+        )
 
 
 @pytest.mark.parametrize(
@@ -508,6 +543,7 @@ def test_sdsa_matches_reference(
     fixture.run([spec])
 
 
+@requires_fa4
 @torch.inference_mode()
 def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
     """An MTP head takes the main model's prefill plan. With the union core,
@@ -535,7 +571,17 @@ def test_mtp_head_attends_with_its_own_union_masks(workspace_init) -> None:
 @pytest.mark.parametrize("route", ["dense", "fused", "split"])
 @pytest.mark.parametrize(
     ("drafts", "decode_core", "prefill_core"),
-    [(0, "token", "union"), (1, "fa4", "token"), (7, "token", "fa4")],
+    [
+        pytest.param(0, "token", "union", marks=requires_fa4),
+        pytest.param(1, "fa4", "token", marks=requires_fa4),
+        pytest.param(7, "token", "fa4", marks=requires_fa4),
+        pytest.param(
+            3,
+            "token",
+            "token",
+            marks=pytest.mark.skipif(not SM90, reason="exercises Hopper token cores"),
+        ),
+    ],
 )
 @torch.inference_mode()
 def test_each_selector_and_core(
@@ -747,6 +793,21 @@ def test_dense_decode_chunks_of_at_most_chunk_requests(
         (512, 112, 3, "split", "bf16", "auto"),
         (2048, 112, 3, "split", "fp8", "fp8"),
         (512, 20, 0, "dense", "fp8", "fp8"),
+        *[
+            pytest.param(
+                top_k,
+                20,
+                3,
+                "split",
+                "nvfp4",
+                kv_dtype,
+                marks=pytest.mark.skipif(
+                    not SM90, reason="exercises Hopper MTP replay"
+                ),
+            )
+            for top_k in (2048, 512)
+            for kv_dtype in ("fp8", "nvfp4")
+        ],
     ],
 )
 @torch.inference_mode()
@@ -790,6 +851,7 @@ def test_decode_cudagraph_replays_changed_metadata(
     graph.clear_graphs()
 
 
+@requires_fa4
 @torch.inference_mode()
 def test_union_warm_up(monkeypatch, workspace_init) -> None:
     """The warm-up builds a union kernel per FlashInfer key bitmap size: powers
@@ -1053,7 +1115,9 @@ def test_sdsa_retains_logical_selections_before_prefill_union(top_k):
 
 
 @pytest.mark.parametrize("prefill_fused", [False, True])
-@pytest.mark.parametrize("prefill_core", ["union", "token"])
+@pytest.mark.parametrize(
+    "prefill_core", [pytest.param("union", marks=requires_fa4), "token"]
+)
 @pytest.mark.parametrize("query_lens", [(3, 3), (1, 5), (129, 5)])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @torch.inference_mode()
