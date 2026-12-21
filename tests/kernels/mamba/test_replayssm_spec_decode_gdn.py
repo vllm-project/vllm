@@ -241,8 +241,9 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
 @pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
-    ("activation", "norm_before_gate"),
-    [("silu", True), ("sigmoid", True), ("silu", False)],
+    ("activation", "norm_before_gate", "batch"),
+    # Exercise both the one-row and multi-row layer_norm_fwd reductions.
+    [("silu", True, 128), ("sigmoid", True, 5), ("silu", False, 5)],
 )
 @pytest.mark.parametrize(
     ("state_dtype", "variant"),
@@ -258,7 +259,7 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     ],
 )
 def test_gdn_replayssm_verify_fused_norm_matches_separate_norm(
-    monkeypatch, state_dtype, variant, activation, norm_before_gate, x_dtype
+    monkeypatch, state_dtype, variant, activation, norm_before_gate, batch, x_dtype
 ):
     """With the gate, a verify program that covers the whole value head applies
     the gated RMSNorm of `layer_norm_fwd` itself; narrower tiles leave `out`
@@ -273,7 +274,7 @@ def test_gdn_replayssm_verify_fused_norm_matches_separate_norm(
     )
     set_random_seed(0)
     device = current_platform.device_type
-    T, batch, num_slots = 4, 5, 8
+    T, num_slots = 4, batch + 3
     ring_len = WINDOW + T
     state = torch.randn(num_slots, HV, V, K, device=device).to(state_dtype)
     d_cache = torch.randn(num_slots, HV, ring_len, V, device=device).to(state_dtype)
@@ -283,7 +284,11 @@ def test_gdn_replayssm_verify_fused_norm_matches_separate_norm(
     trackers[:, 0] = torch.randint(0, ring_len, (num_slots,), device=device)
     # Committed rows up to the window: some rows flush the checkpoint.
     trackers[:, 1] = torch.randint(0, WINDOW + 1, (num_slots,), device=device)
-    slots = torch.tensor([3, 1, 6, 4, NULL_BLOCK_ID], device=device, dtype=torch.int32)
+    # The log decay is cumulative in logical ring order, including at wraparound.
+    cols = (torch.arange(ring_len, device=device) - trackers[:, :1]) % ring_len
+    g_cache = g_cache.gather(2, cols[:, None, :].expand_as(g_cache))
+    slots = torch.randperm(num_slots - 1, device=device, dtype=torch.int32)[:batch] + 1
+    slots[-1] = NULL_BLOCK_ID
     seqlens = torch.randint(1, T + 1, (batch,)).tolist()
     cu_seqlens = torch.tensor(
         [0, *torch.tensor(seqlens).cumsum(0).tolist()], device=device, dtype=torch.int32
@@ -348,5 +353,8 @@ def test_gdn_replayssm_verify_fused_norm_matches_separate_norm(
         is_rms_norm=True,
         activation=activation,
     )
-    # Both round the core output to x_dtype first; only the sum order differs.
-    torch.testing.assert_close(out, out_ref)
+    if norm_before_gate and current_platform.has_device_capability(100):
+        # The verify epilogue matches the separate norm's f32x2 reduction.
+        assert out.equal(out_ref)
+    else:
+        torch.testing.assert_close(out, out_ref)

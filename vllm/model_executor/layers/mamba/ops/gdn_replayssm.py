@@ -40,6 +40,9 @@ from vllm.model_executor.layers.mamba.ops.selective_state_update_replayssm_spec 
     _tl_dtype,
     replayssm_active_span,
 )
+from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+    calc_rows_per_block,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
@@ -69,6 +72,7 @@ def _gated_rms_norm(
     OUT_DTYPE: tl.constexpr,
     ACTIVATION: tl.constexpr,
     NORM_BEFORE_GATE: tl.constexpr,
+    norm_single_row=None,
 ):
     """The gated RMSNorm of `layer_norm_fwd` (one group per head) on a
     `[rows, V]` output tile that spans the whole head, with gate tile `z`.
@@ -78,7 +82,25 @@ def _gated_rms_norm(
     z = tl.sigmoid(z) if ACTIVATION == "sigmoid" else z * tl.sigmoid(z)
     if not NORM_BEFORE_GATE:
         x *= z
-    rstd = tl.rsqrt(tl.sum(x * x, axis=1) / x.shape[1] + eps)
+    if (
+        norm_single_row is not None
+        and tl.target_info.cuda_capability_geq(10)
+        and OUT_DTYPE.primitive_bitwidth == 16
+        and x.shape[1] == 128
+    ):
+        # Match layer_norm_fwd's f32x2 reduction in the MMA layout. It sums
+        # even/odd elements separately in loads of 4 (one row) or 8.
+        squares = tl.reshape(x * x, (x.shape[0], 16, 2, 2, 2))
+        pairs = tl.sum(squares, axis=3)
+        if norm_single_row:
+            quads = tl.sum(pairs, axis=3)
+            sum_sq = tl.sum(tl.sum(quads, axis=1), axis=1)
+        else:
+            octets = tl.sum(tl.sum(pairs, axis=2), axis=2)
+            sum_sq = tl.sum(octets, axis=1)
+    else:
+        sum_sq = tl.sum(x * x, axis=1)
+    rstd = tl.rsqrt(sum_sq / x.shape[1] + eps)
     y = x * rstd[:, None] * tl.load(norm_weight + o_v).to(tl.float32)[None, :]
     if NORM_BEFORE_GATE:
         y *= z
@@ -119,6 +141,7 @@ def _gdn_replayssm_verify_kernel(
     stride_gate_row,
     scale,
     norm_eps,
+    norm_single_row,
     T: tl.constexpr,
     LOGICAL_WINDOW: tl.constexpr,
     R: tl.constexpr,
@@ -332,6 +355,7 @@ def _gdn_replayssm_verify_kernel(
             out.dtype.element_ty,
             NORM_ACTIVATION,
             NORM_BEFORE_GATE,
+            norm_single_row,
         )
     tl.store(p_out, b_o.to(out.dtype.element_ty), mask=mask_t[:, None])
 
@@ -833,6 +857,7 @@ def gdn_replayssm_verify(
     block_v = variant[1]
     _gdn_replayssm_verify_kernel[(head_tiles * (V // block_v),)](
         *args,
+        fuse_norm and calc_rows_per_block(out.shape[0] * HV, out.device) == 1,
         **shape,
         BV=block_v,
         DOT_DTYPE=tl.float16 if ring_fp32 else _tl_dtype(d_cache.dtype),
