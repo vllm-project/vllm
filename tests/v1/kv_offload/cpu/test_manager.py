@@ -450,6 +450,29 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
 
 
+@pytest.mark.parametrize("eviction_policy", ["lru", "arc"])
+def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=eviction_policy)
+    prefix, suffix, other = to_keys([1, 2, 9])
+    writer = make_req_context("writer")
+    unrelated = make_req_context("other")
+    ctx = make_req_context("drain")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([prefix], writer, trigger=trigger)
+    manager.prepare_store([other], unrelated, trigger=trigger)
+
+    offer = manager.prepare_store([prefix, suffix], ctx, trigger=trigger)
+    assert offer is not None and offer.keys_to_retry == [suffix]
+    manager.complete_store([prefix], writer, trigger=trigger)
+    manager.complete_store([other], unrelated, trigger=trigger)
+
+    drain = manager.prepare_store(offer.keys_to_retry, ctx, trigger=trigger, drain=True)
+    assert drain is not None and drain.evicted_keys == [other]
+    manager.complete_store(drain.keys_to_store, ctx, trigger=trigger)
+    assert manager.lookup(prefix, ctx) is LookupResult.HIT
+    assert manager.lookup(suffix, ctx) is LookupResult.HIT
+
+
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
     """The CPU manager reserves nothing: it refuses a set with a missing key
     and reports every committed key as a host hit."""
