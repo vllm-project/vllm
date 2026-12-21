@@ -13,6 +13,9 @@ steps:
   - vllm/distributed
   - vllm/v1/attention/ops/cp_common.py
   - "!vllm/distributed/kv_transfer/"
+  - csrc/niql
+  - csrc/shm_wait.c
+  - csrc/shm_wait.map
   - tests/distributed
   commands:
   - pytest -v -s tests/distributed/test_localization.py
@@ -27,6 +30,7 @@ steps:
   - pytest -v -s tests/distributed/aux_output_connector/test_object_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_store.py
   - pytest -v -s tests/distributed/aux_output_connector/test_fields.py
+  - pytest -v -s tests/distributed/test_niql_vendored.py
   mirror:
     amd:
       automatic_shard: true
@@ -42,6 +46,9 @@ steps:
       - tests/distributed
       - vllm/platforms/rocm.py
       - vllm/model_executor/models/qwen3_dflash.py
+      - csrc/niql
+      - csrc/shm_wait.c
+      - csrc/shm_wait.map
       commands:
       - pytest -v -s tests/distributed/test_comm_ops.py
       - pytest -v -s tests/distributed/test_dspark_fc_columns.py
