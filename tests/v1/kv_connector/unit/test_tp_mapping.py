@@ -179,6 +179,7 @@ def _map(
     num_layers = len(worker.region_members)
     stage = remote_stage(worker, _ENGINE)
     stage.pairs = pairs = region_pairs_by_index(num_layers, range(num_layers))
+    worker.group_pairs = {_ENGINE: [(g, g) for g in range(num_layers)]}
     stage.byte_ranges = ranges = worker._tp_byte_ranges(
         _remote_meta(worker, remote_tp_size, 4 // block_size_ratio),
         list(zip(pair_locals(pairs), pair_groups(pairs))),

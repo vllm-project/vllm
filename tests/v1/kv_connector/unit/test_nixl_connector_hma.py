@@ -72,11 +72,11 @@ def _whole_block_descs(worker, ranks=(0,)) -> None:
         r: {
             group: (
                 np.array(
-                    [100 * local for _, local, g in pairs if g == group],
+                    [100 * local for _, local, g, _ in pairs if g == group],
                     dtype=np.int32,
                 ),
                 np.array(
-                    [100 * remote for remote, _, g in pairs if g == group],
+                    [100 * remote for remote, _, g, _ in pairs if g == group],
                     dtype=np.int32,
                 ),
             )
@@ -130,8 +130,8 @@ def region_pull_worker():
     worker.region_group_ids = [0, 1]
     stage = remote_stage(worker, "P")
     # The peer puts both regions in cache group 0; local groups are [0, 1].
-    worker.remote_group_ids = {"P": [0, 0]}
-    stage.pairs = region_pairs_by_index(2, groups=[0, 1])
+    worker.group_pairs = {"P": [(0, 0), (1, 0)]}
+    stage.pairs = region_pairs_by_index(2, groups=[0, 1], remote_groups=[0, 0])
     worker.num_regions = 2
     worker.block_len_per_layer = [1024, 1024]
     worker.transfer_topo = MagicMock()
@@ -258,8 +258,10 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
     worker.num_regions = len(region_groups)
     stage = remote_stage(worker, "P")
     # Every peer region is in cache group 0, so local groups do not match.
-    worker.remote_group_ids["P"] = [0] * (max(region_groups) + 1)
-    stage.pairs = region_pairs_by_index(worker.num_regions, groups=region_groups)
+    worker.group_pairs["P"] = [(g, 0) for g in range(max(region_groups) + 1)]
+    stage.pairs = region_pairs_by_index(
+        worker.num_regions, groups=region_groups, remote_groups=[0] * worker.num_regions
+    )
     stage.region_num_blocks = [100] * worker.num_regions
     worker.block_len_per_layer = [1024] * worker.num_regions
     worker.dcp_rank = 0
@@ -362,7 +364,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
     worker._group_spec_types = (MLAAttentionSpec, MLAAttentionSpec)
     worker._dcp_replicated_groups = {1}
     stage = remote_stage(worker, "P")
-    worker.remote_group_ids = {"P": [0, 1]}
+    worker.group_pairs = {"P": [(0, 0), (1, 1)]}
     stage.pairs = region_pairs_by_index(2, groups=[0, 1])
     remote = worker.transfer_topo.get_engine_info.return_value
     remote.remote_tp_size = remote.remote_dcp_size = 4
@@ -839,7 +841,7 @@ def test_read_blocks_for_req_expands_remote_ids(
         ]
     }
     worker.region_group_ids = list(range(len(resolved_types)))
-    worker.remote_group_ids = {remote_engine_id: list(worker.region_group_ids)}
+    worker.group_pairs = {remote_engine_id: [(g, g) for g in worker.region_group_ids]}
     stage = remote_stage(worker, remote_engine_id)
     stage.pairs = region_pairs_by_index(
         len(resolved_types), groups=worker.region_group_ids

@@ -237,12 +237,15 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             != self._physical_blocks_per_logical_kv_block
         )
         local_block_ids = meta.local_physical_block_ids
-        num_groups = len(meta.local_block_ids)
+        # Blocks move per pair of our cache group and the remote's holding the
+        # same layers (`_pair_regions`).
+        group_pairs = self.group_pairs[engine_id]
+        decode_group_ids = [group for group, _ in group_pairs]
 
         def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:
             return [
-                list(block_ids[g]) if rank in source_ranks[g] else []
-                for g in range(num_groups)
+                list(block_ids[i]) if rank in source_ranks[i] else []
+                for i in range(len(group_pairs))
             ]
 
         if (
@@ -272,10 +275,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
         )
         meta.remote.block_ids = remote_block_ids
-        # The remote cache group each of ours pairs with (`_pair_regions`).
-        remote_group_ids = self.remote_group_ids[engine_id]
-        # Our blocks of each cache group and the remote's they are read from,
-        # per remote rank.
+        # Our blocks of each cache group pair and the remote's they are read
+        # from, per remote rank.
         reads: dict[int, tuple[BlockIds, BlockIds]] = {}
         if not local_block_ids:
             # A full prefix cache hit reads none: _read_blocks just notifies P.
@@ -284,13 +285,13 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # Both sides hold the same blocks: read the remote's past our
             # prefix cache hit.
             local_block_ids, remote_block_ids = self._apply_prefix_caching(
-                decode_block_ids=local_block_ids,
-                prefill_block_ids=remote_block_ids,
+                decode_block_ids=[local_block_ids[g] for g, _ in group_pairs],
+                prefill_block_ids=[remote_block_ids[r] for _, r in group_pairs],
                 decode_physical_per_logical=self._physical_blocks_per_logical_kv_block,
                 prefill_physical_per_logical=(
                     remote_info.remote_physical_blocks_per_logical
                 ),
-                prefill_group_ids=remote_group_ids,
+                decode_group_ids=decode_group_ids,
             )
             reads = {
                 rank: (
@@ -303,18 +304,20 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             # DCP and different block sizes pair blocks by their position in
             # the request (`_pair_blocks`).
             transfer_group_ids = self.kv_cache_config.transfer_group_ids
-            covered = [range(0)] * num_groups
+            covered = [range(0)] * len(local_block_ids)
             # The blocks past the last token are only left out when the
             # receive post-process zeroes them.
             num_tokens = meta.remote.num_tokens if not dcp_active else None
 
-            def blocks_read_from(rank: int, group: int) -> tuple[list[int], list[int]]:
-                """Our blocks of a cache group and the remote rank's blocks
-                they are read from."""
-                remote_group = remote_group_ids[group]
+            def blocks_read_from(
+                rank: int, group_pair: int
+            ) -> tuple[list[int], list[int]]:
+                """Our blocks of a cache group pair and the remote rank's
+                blocks they are read from."""
+                group, remote_group = group_pairs[group_pair]
                 local = list(local_block_ids[group])
                 remote = list(remote_block_ids[remote_group])
-                ranks = source_ranks[group]
+                ranks = source_ranks[group_pair]
                 # Every remote rank holds a DCP-replicated group whole: read
                 # it from one.
                 replicated = dcp_active and group in self._dcp_replicated_groups
@@ -358,7 +361,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 return local, remote
 
             for rank in all_source_ranks:
-                blocks = [blocks_read_from(rank, group) for group in range(num_groups)]
+                blocks = [
+                    blocks_read_from(rank, group_pair)
+                    for group_pair in range(len(group_pairs))
+                ]
                 local_ids: BlockIds = [local for local, _ in blocks]
                 remote_ids: BlockIds = [remote for _, remote in blocks]
                 if not dcp_active:
@@ -373,6 +379,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                         prefill_physical_per_logical=(
                             remote_info.remote_physical_blocks_per_logical
                         ),
+                        decode_group_ids=decode_group_ids,
                     )
                 reads[rank] = (local_ids, remote_ids)
             if not dcp_active:

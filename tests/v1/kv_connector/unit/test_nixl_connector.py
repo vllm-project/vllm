@@ -2524,6 +2524,7 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     worker._group_spec_types = (AttentionSpec,)
     stage = remote_stage(worker, "P")
     stage.pairs = region_pairs_by_index(2)
+    worker.group_pairs = {"P": [(0, 0)]}
     stage.byte_ranges = [{0: [(0, 0, 10)]}] * 2
     stage.region_num_blocks = [2, 2]
     worker._remote_block_splits = {}
@@ -2730,6 +2731,7 @@ def _remote_mixed_memory_worker():
     worker._local_desc_lists = {}
     stage = remote_stage(worker, "D")
     stage.pairs = region_pairs_by_index(2)
+    worker.group_pairs = {"D": [(0, 0)]}
     stage.byte_ranges = [{1: [(0, 0, 10)]}] * 2
     stage.region_num_blocks = [2, 2]
     worker.nixl_wrapper = MagicMock()

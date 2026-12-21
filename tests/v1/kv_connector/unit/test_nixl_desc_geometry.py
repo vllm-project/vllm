@@ -832,7 +832,7 @@ def _own_region_pairs(worker) -> list[bw.RegionPair]:
     metadata = msgspec.msgpack.decode(
         worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
     )
-    pairs, _ = worker._pair_regions(metadata)
+    pairs = worker._pair_regions(metadata)
     return pairs
 
 
@@ -2135,7 +2135,7 @@ def test_csa_linear_ple_moves_whole_from_one_rank(ple_page_size):
     # The worker's own metadata stands in for a TP 2 remote's, whose views
     # `fake_remote_layer_meta_tensors` supplies.
     metadata.layer_meta_tensors = {}
-    pairs, _ = worker._pair_regions(metadata)
+    pairs = worker._pair_regions(metadata)
     regions = list(zip(pair_locals(pairs), pair_groups(pairs)))
     ranges = dict(
         zip(pair_groups(pairs), worker._tp_byte_ranges(metadata, regions, 2, 1, True))
@@ -3182,6 +3182,33 @@ def test_pull_from_hma_pp_stages_reads_each_group_from_its_stage(shared, pp_size
     assert pairs == _expected_page_pairs(
         decode, stages, local_block_ids, remote_block_ids
     )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("decode_hma", [False, True])
+def test_pull_reads_each_layer_at_its_own_cache_group_on_each_side(decode_hma):
+    """One side keeps every layer in one cache group and the other splits
+    them across two: each layer's pages are read at the blocks of its own
+    cache group on each side."""
+    layers = [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]
+    decode = _make_pp_attn_worker("decode", layers, hma=decode_hma)
+    prefill = _make_pp_attn_worker("prefill", layers, hma=not decode_hma)
+    split, whole = ([1, 2], [3, 4]), ([6, 5],)
+    local_block_ids, remote_block_ids = (split, whole) if decode_hma else (whole, split)
+
+    pairs = _pull_page_pairs(decode, [prefill], local_block_ids, remote_block_ids)
+
+    local_group = decode.kv_cache_config.transfer_group_index_by_layer
+    remote_group = prefill.kv_cache_config.transfer_group_index_by_layer
+    assert pairs == {
+        (0, _page_addr(decode, name, local), _page_addr(prefill, name, remote))
+        for name in layers
+        for local, remote in zip(
+            local_block_ids[local_group[name]],
+            remote_block_ids[remote_group[name]],
+            strict=True,
+        )
+    }
 
 
 @pytest.mark.cpu_test
