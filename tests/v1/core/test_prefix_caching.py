@@ -8743,7 +8743,7 @@ def test_mamba_checkpoint_sharing_preserves_free_blocks(already_retained):
     _assert_ref_cnts_balanced(manager)
 
 
-def test_mamba_decode_checkpoint_outlives_retained_prompt_checkpoint():
+def test_mamba_decode_checkpoint_evicted_before_retained_prompt_checkpoint():
     """After decode has retired (nulled) the leading table slots, the latest
     state is still evicted before the earlier retained prompt checkpoint, at
     its table position."""
