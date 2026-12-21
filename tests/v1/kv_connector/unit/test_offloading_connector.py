@@ -296,7 +296,12 @@ def test_gdn_canonical_fs_cross_tp_oracle(source_tp, target_tp, conv_dtype):
 
 def _gdn_fs_model_case(tmp_path, tp, source_tp):
     """Run in a fresh process so no producer GPU/primary cache can survive."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+    from vllm.v1.engine.core_client import InprocClient
     from vllm.v1.kv_offload.base import get_offload_group_idx
+    from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
     from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 
     directory = Path(tmp_path)
@@ -357,9 +362,15 @@ def _gdn_fs_model_case(tmp_path, tp, source_tp):
     patches = pytest.MonkeyPatch()
     try:
         engine = llm.llm_engine
-        core = engine.engine_core.engine_core
-        manager = core.scheduler.connector.scheduler.manager
+        client = engine.engine_core
+        assert isinstance(client, InprocClient)
+        core = client.engine_core
+        connector = core.scheduler.get_kv_connector()
+        assert isinstance(connector, OffloadingConnector)
+        manager = connector.scheduler.manager
+        assert isinstance(manager, TieringOffloadingManager)
         (tier,) = manager.secondary_tiers
+        assert isinstance(tier, FileSystemTierManager)
         fs_records = []
         original_finish = TieringMetricsTracker.on_job_finished
 

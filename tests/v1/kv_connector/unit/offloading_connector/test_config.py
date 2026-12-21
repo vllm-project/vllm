@@ -90,7 +90,9 @@ def _gdn_hybrid_profile(tp=1, num_blocks=4, *, conv_dtype=torch.bfloat16):
     config.parallel_config.distributed_executor_backend = "mp"
     config.model_config.hf_text_config.is_causal = True
     config.attention_config.hisparse_config = None
-    config.cache_config.get_resolved_kv_cache_layout.return_value = KVCacheLayout.LBNHC
+    get_layout = config.cache_config.get_resolved_kv_cache_layout
+    assert isinstance(get_layout, MagicMock)
+    get_layout.return_value = KVCacheLayout.LBNHC
     full = AttentionSpec(
         block_size=16,
         num_kv_heads=4 // tp,
