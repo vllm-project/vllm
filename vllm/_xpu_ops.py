@@ -126,6 +126,18 @@ if hasattr(torch.ops._xpu_C, "fp4_gemm"):
         return torch.empty((M, N), dtype=result_dtype, device=input.device)
 
 
+if hasattr(torch.ops._xpu_C, "mxfp4_gemm_w4a16"):
+
+    @register_fake("_xpu_C::mxfp4_gemm_w4a16")
+    def _mxfp4_gemm_w4a16_fake(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        scale_wei: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return input.new_empty((input.size(0), weight.size(-1)))
+
+
 if hasattr(torch.ops._xpu_C, "int4_gemm_w4a8"):
 
     @register_fake("_xpu_C::int4_gemm_w4a8")

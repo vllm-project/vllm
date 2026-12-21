@@ -189,6 +189,7 @@ from vllm.model_executor.kernels.linear.mxfp4.rdna4_flydsl import (
 )
 from vllm.model_executor.kernels.linear.mxfp4.xpu import (
     XPUMxFp4LinearKernel,
+    XPUMxFp4W4A16LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
     ZentorchMxFp4LinearKernel,
@@ -444,6 +445,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "xpu_woq": {
         XPUW8A16Fp8LinearKernel,
         XPUFp8W8A16BlockLinearKernel,
+        XPUMxFp4W4A16LinearKernel,
     },
 }
 
@@ -712,6 +714,7 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
+        XPUMxFp4W4A16LinearKernel,
         TorchMxFp4LinearKernel,
     ],
 }
