@@ -869,7 +869,10 @@ class ParallelConfig:
         )
         shards = {self.decode_context_parallel_size, *dcp_groups.values()} - {1}
         if len(shards) > 1:
-            raise ValueError(f"DCP sizes > 1 must be the same, got {sorted(shards)}.")
+            raise ValueError(
+                "DCP-sharded KV caches must use the same DCP size. "
+                f"Got {sorted(shards)}. Use DCP size 1 for replicated caches."
+            )
 
         tp = self.tensor_parallel_size
         pcp = self.prefill_context_parallel_size
