@@ -7254,6 +7254,43 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         scheduler.shutdown()
 
 
+def test_same_step_preemption_refunds_encoder_compute_budget():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        scheduling_policy="priority",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        num_blocks=9,
+        block_size=16,
+    )
+    scheduler.max_num_encoder_input_tokens = 2
+    anchor, victim, urgent, later = create_requests(
+        4,
+        num_tokens=36,
+        req_ids=["anchor", "victim", "urgent", "later"],
+        mm_positions=[
+            [],
+            [PlaceholderRange(offset=32, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+        ],
+    )
+    victim.priority = 10
+    scheduler.add_request(anchor)
+    scheduler.add_request(victim)
+    scheduler.schedule()
+    scheduler.add_request(urgent)
+    scheduler.add_request(later)
+    scheduler.schedule()
+
+    # All three images are due. Making KV space for urgent cancels victim's
+    # encode, leaving enough compute for both urgent and later this step.
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    assert out.scheduled_encoder_inputs == {"urgent": [0], "later": [0]}
+
+
 @pytest.mark.parametrize("case", ["restore", "reuse-capacity", "shared-load"])
 def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
     num_blocks = {"restore": 8, "reuse-capacity": 9, "shared-load": 10}[case]
@@ -7571,7 +7608,8 @@ def test_abort_request_finished_recving():
     assert not scheduler.finished_recving_kv_req_ids
 
 
-def test_delayed_kv_connector_free_keeps_scheduler_active():
+@pytest.mark.parametrize("reported_by", ["worker", "scheduler"])
+def test_delayed_kv_connector_free_keeps_scheduler_active(reported_by, monkeypatch):
     scheduler = create_scheduler(use_kv_connector=True)
     queued_request, request = create_requests(
         num_requests=2, req_ids=["queued", "finished"]
@@ -7597,10 +7635,19 @@ def test_delayed_kv_connector_free_keeps_scheduler_active():
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
-    model_runner_output = ModelRunnerOutput(
-        req_ids=[],
-        kv_connector_output=KVConnectorOutput(finished_sending={request.request_id}),
-    )
+    finished_sending = {request.request_id}
+    if reported_by == "worker":
+        model_runner_output = ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(finished_sending=finished_sending),
+        )
+    else:
+        model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
+        monkeypatch.setattr(
+            scheduler.connector,
+            "update_connector_output",
+            lambda output: setattr(output, "finished_sending", finished_sending),
+        )
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
@@ -8635,6 +8682,66 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
     scheduler.schedule()
 
     assert stalled in scheduler.kv_holding_waiting
+
+
+@pytest.mark.parametrize(
+    "kv_exhausted", [False, True], ids=["lookahead", "kv-exhausted"]
+)
+def test_running_skip_releases_only_new_encoder_cache_hits(kv_exhausted):
+    """Skipping a running request preserves the prior chunk's encoder reference."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        long_prefill_token_threshold=1,
+        max_model_len=2048,
+        encoder_cache_size=576,
+        block_size=1 if kv_exhausted else 16,
+        num_blocks=2 if kv_exhausted else 10000,
+    )
+    scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
+    if kv_exhausted:
+        scheduler.scheduler_reserve_full_isl = False
+        scheduler.defer_block_free = True
+    manager = scheduler.encoder_cache_manager
+    owner, successor = create_requests(
+        2,
+        num_tokens=578,
+        mm_hashes_list=[["owner_image", "next_image"], ["successor_image"]],
+        mm_positions=[
+            [PlaceholderRange(0, 574), PlaceholderRange(574, 1)],
+            [PlaceholderRange(0, 574)],
+        ],
+        req_ids=["owner", "successor"],
+    )
+    manager.allocate(owner, 0)
+
+    running = create_requests(
+        1,
+        num_tokens=4,
+        mm_hashes_list=[["prior_image", "next_image"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 1)]],
+        req_ids=["running"],
+    )[0]
+    scheduler.add_request(running)
+    scheduler.add_request(successor)
+    assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    # Make the second image a hit before the running request's next step.
+    manager.free(owner)
+    assert manager.can_allocate(owner, 1, 576, 0)
+    manager.allocate(owner, 1)
+    manager.free(owner)
+    output = scheduler.schedule()
+
+    assert running.status == RequestStatus.RUNNING
+    assert manager.get_cached_input_ids(running) == {0}
+    if kv_exhausted:
+        assert not output.num_scheduled_tokens
+        assert "next_image" in manager.freeable
+    else:
+        assert output.num_scheduled_tokens == {"successor": 1}
+        assert "next_image" in output.free_encoder_mm_hashes
 
 
 def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
