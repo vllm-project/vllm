@@ -237,11 +237,13 @@ struct RowSums {
   __device__ void init() {
     if constexpr (C > 1) {
       asm volatile(
-          "mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smemAddr(&bar)));
+          "mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smemAddr(&bar))
+          : "memory");
       asm volatile(
           "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(
               smemAddr(&bar)),
-          "r"(int(sizeof(parts))));
+          "r"(int(sizeof(parts)))
+          : "memory");
     }
   }
 

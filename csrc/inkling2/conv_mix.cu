@@ -283,7 +283,8 @@ __device__ __forceinline__ uint32_t smemAddr(void const* ptr) {
 
 __device__ __forceinline__ void barrierInit(uint64_t* bar, int count) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smemAddr(bar)),
-               "r"(count));
+               "r"(count)
+               : "memory");
 }
 
 __device__ __forceinline__ void barrierArrive(uint64_t* bar) {
