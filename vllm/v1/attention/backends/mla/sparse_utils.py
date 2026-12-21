@@ -131,7 +131,13 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_table_stride: int
 
     @staticmethod
-    @triton.jit(do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"])
+    @triton.jit(
+        do_not_specialize=[
+            "max_num_blocks_per_req",
+            "num_requests",
+            "workspace_rank_stride",
+        ]
+    )
     def sparse_mla_index_remap_kernel(
         req_id_ptr,  # int32 [num_tokens]
         block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
@@ -144,6 +150,7 @@ class ConvertReqIndexToGlobalIndexKernel(
         workspace_rank_stride,  # rows per DCP rank of a gathered prefill workspace
         # shapes (compile-time where possible)
         max_num_blocks_per_req,
+        num_requests,
         BLOCK_SIZE: tl.constexpr,
         BLOCK_STRIDE_ROWS: tl.constexpr,
         BLOCK_N: tl.constexpr,  # tile width along columns
@@ -182,8 +189,12 @@ class ConvertReqIndexToGlobalIndexKernel(
 
         # Load request id for this token (no mask: grid is exact)
         req = tl.load(req_id_ptr + token_id)
+        req_in_range = (req >= 0) & (req < num_requests)
         if HAS_IDX_MAPPING:
-            req = tl.maximum(tl.load(idx_mapping_ptr + req), 0)
+            req = tl.maximum(
+                tl.load(idx_mapping_ptr + req, mask=req_in_range, other=0), 0
+            )
+        req_valid = req_in_range & (req >= 0) & (req < num_requests)
 
         # Load token indices for this tile
         ti_ptr = token_indices_ptr + token_id * ti_stride0 + indice_id * ti_stride1
@@ -212,7 +223,9 @@ class ConvertReqIndexToGlobalIndexKernel(
         inblock_off = local_idx % BLOCK_SIZE
 
         # Guard block_table access
-        valid_block = (block_id < max_num_blocks_per_req) & (block_id >= 0)
+        valid_block = (
+            (block_id < max_num_blocks_per_req) & (block_id >= 0) & req_valid
+        )
         bt_ptr = block_table_ptr + req * bt_stride0 + block_id * bt_stride1
         is_invalid_tok |= ~valid_block | (is_remote & ~is_prefill)
         base = tl.load(bt_ptr, mask=valid_block & ~is_prefill & ~is_remote, other=0)
@@ -463,6 +476,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             ),
             idx_mapping=(int32_ptr if compile_key.has_idx_mapping else None),
             max_num_blocks_per_req=1,
+            num_requests=1,
             workspace_rank_stride=1,
             BLOCK_SIZE=compile_key.block_size,
             BLOCK_STRIDE_ROWS=compile_key.block_stride_rows,
@@ -491,6 +505,7 @@ class ConvertReqIndexToGlobalIndexKernel(
         *,
         workspace_rank_stride: int,
         max_num_blocks_per_req: int,
+        num_requests: int,
         BLOCK_SIZE: int,
         BLOCK_STRIDE_ROWS: int,
         BLOCK_N: int,
@@ -512,6 +527,7 @@ class ConvertReqIndexToGlobalIndexKernel(
             prefill_request_id_ptr=prefill_workspace_request_ids,
             workspace_starts_ptr=prefill_workspace_starts,
             idx_mapping_ptr=idx_mapping,
+            num_requests=num_requests,
             BLOCK_N=block_n,
             HAS_PREFILL=HAS_PREFILL_WORKSPACE,
             SINGLE_TILE=single_tile,
@@ -676,6 +692,7 @@ def triton_convert_req_index_to_global_index(
         # shapes / constexprs
         workspace_rank_stride=prefill_workspace_rank_stride or 0,
         max_num_blocks_per_req=max_num_blocks_per_req,
+        num_requests=block_table.shape[0],
         BLOCK_SIZE=BLOCK_SIZE,
         BLOCK_STRIDE_ROWS=(
             BLOCK_STRIDE_ROWS if BLOCK_STRIDE_ROWS is not None else BLOCK_SIZE
