@@ -67,6 +67,7 @@ def _fwht_quant_kernel(
     sout_ptr,
     n_rows,
     BLOCK_R: tl.constexpr,
+    POSITIVE_ZERO: tl.constexpr,
 ):
     """Fused Hadamard-128 rotation + per-row absmax FP8 (ue8m0) quant.
 
@@ -102,12 +103,17 @@ def _fwht_quant_kernel(
     absmax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-4)
     scale = tl.exp2(tl.ceil(tl.log2(absmax * (1.0 / 448.0))))
     y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0)
+    if POSITIVE_ZERO:
+        # A component that rounds to zero is stored as +0, never -0 (0x80).
+        y = tl.where(y.to(tl.float8e4nv).to(tl.float32) == 0.0, 0.0, y)
 
     tl.store(qout_ptr + rows[:, None] * 128 + offs[None, :], y, mask=rmask[:, None])
     tl.store(sout_ptr + rows, scale, mask=rmask)
 
 
-def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def fwht128_quant_fp8(
+    q: torch.Tensor, positive_zero: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate each 128-wide row by the Hadamard-128 transform, then FP8-quant.
 
     The fused kernel avoids materializing the rotated tensor and uses an exact
@@ -115,6 +121,9 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
     Args:
         q: `[rows, 128]` bf16 — one head vector per row.
+        positive_zero: store components that round to zero as +0 (0x00), never
+            -0 (0x80), for kernels that read the bytes as E4M3FNUZ, where 0x80
+            is NaN.
 
     Returns:
         (q_fp8 `[rows, 128]` float8_e4m3fn, scale `[rows, 1]` float32).
@@ -130,7 +139,15 @@ def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return q_fp8, q_scale
     BLOCK_R = 32
     grid = (triton.cdiv(n_rows, BLOCK_R),)
-    _fwht_quant_kernel[grid](q, q_fp8, q_scale, n_rows, BLOCK_R=BLOCK_R, num_warps=2)
+    _fwht_quant_kernel[grid](
+        q,
+        q_fp8,
+        q_scale,
+        n_rows,
+        BLOCK_R=BLOCK_R,
+        POSITIVE_ZERO=positive_zero,
+        num_warps=2,
+    )
     return q_fp8, q_scale
 
 

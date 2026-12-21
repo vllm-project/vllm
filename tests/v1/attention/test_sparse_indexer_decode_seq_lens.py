@@ -39,6 +39,7 @@ import vllm.models.glm5next  # noqa: F401
 from vllm.models.glm5next.nvidia.ops.kpool_compress import (  # noqa: E402
     append_tail_to_topk,
     expand_pools_to_tokens,
+    fwht128_quant_fp8,
 )
 # isort: on
 
@@ -282,3 +283,26 @@ def test_pooled_rows_keep_valid_prefix():
     width = TOPK_TOKENS + KPOOL - 1
     expected = [tokens + [-1] * (width - len(tokens)) for _, _, tokens in rows]
     assert out.tolist() == expected
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Triton kernel")
+def test_indexer_query_positive_zero_changes_only_negative_zero():
+    """FNUZ readers (gfx942) decode OCP -0 (0x80) as NaN. With `positive_zero`
+    a query component that rounds to -0 is stored as +0, and no other byte and
+    no scale changes."""
+    # The rotation turns a quarter of each row's components into -d / sqrt(128).
+    # d = 1e-6 is far below half of the row's smallest FP8 step and rounds to
+    # -0; d = 1e-5 is above it and stays the smallest negative value (0x81).
+    q = torch.zeros(2, 128, dtype=torch.bfloat16)
+    q[:, :2] = torch.tensor([1.0, -1.0])
+    q[:, 2] = torch.tensor([1e-6, 1e-5])
+    q = q.cuda()
+    ocp, ocp_scale = fwht128_quant_fp8(q)
+    stored, scale = fwht128_quant_fp8(q, positive_zero=True)
+    ocp, stored = ocp.view(torch.uint8), stored.view(torch.uint8)
+
+    assert (ocp[0] == 0x80).sum() == 32 and (ocp[1] == 0x81).sum() == 32
+    assert not (ocp[1] == 0x80).any() and not (stored == 0x80).any()
+    expected = torch.where(ocp == 0x80, ocp.new_zeros(()), ocp)
+    torch.testing.assert_close(stored, expected, rtol=0, atol=0)
+    torch.testing.assert_close(scale, ocp_scale, rtol=0, atol=0)
