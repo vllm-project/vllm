@@ -830,10 +830,17 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         # Marlin uses moe_align_block_size (same as TritonExperts) so
         # intermediate_cache1 is indexed by flat (token, expert) pair index,
         # which is compatible with add_lora_fused_moe's scatter mechanism.
-
-        M = hidden_states.size(0)
-        top_k_num = topk_ids.size(1)
-        lora_state: dict = {}
+        w13_num_shards = 2 if activation.is_gated else 1
+        lora = self.fork_w13_lora(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            expert_map,
+            w1,
+            w2,
+            w13_out_dim=w13_num_shards * marlin_moe_intermediate_size(w1, w2),
+            input_is_unquantized=True,
+        )
 
         def activation_with_lora(
             act_enum: MoEActivation,
@@ -843,34 +850,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             topk_ids: torch.Tensor | None = None,
             expert_map: torch.Tensor | None = None,
         ) -> None:
-            # act_input  = intermediate_cache1 (M*topk, 2N for gated)
-            # act_output = intermediate_cache2 (M*topk, N)
-
-            (
-                sorted_token_ids_lora,
-                expert_ids_lora,
-                num_tokens_post_padded_lora,
-                token_lora_mapping,
-            ) = self.apply_w13_lora(
-                ctx,
-                y=act_input,
-                x=hidden_states,
-                topk_ids=topk_ids,
-                topk_weights=topk_weights,
-                expert_map=expert_map,
-                w1=w1,
-                w2=w2,
-                num_tokens=M,
-                top_k_num=top_k_num,
-            )
-            lora_state.update(
-                {
-                    "sorted": sorted_token_ids_lora,
-                    "eids": expert_ids_lora,
-                    "npad": num_tokens_post_padded_lora,
-                    "tlm": token_lora_mapping,
-                }
-            )
+            self.join_w13_lora(lora, act_input)
             self.activation(
                 act_enum,
                 act_output,
@@ -878,7 +858,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 topk_ids=topk_ids,
                 expert_map=expert_map,
             )
-            lora_state["cache2"] = act_output
+            self.fork_w2_lora(lora, act_output)
 
         def moe_sum_with_lora(
             moe_out: torch.Tensor,
@@ -886,21 +866,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             topk_ids: torch.Tensor,
             expert_map: torch.Tensor | None,
         ) -> None:
-            # moe_out shape: (M, topk, K)
-            self.apply_w2_lora(
-                ctx,
-                y=moe_out,
-                x=lora_state["cache2"],
-                topk_weights=topk_weights,
-                sorted_token_ids_lora=lora_state["sorted"],
-                expert_ids_lora=lora_state["eids"],
-                num_tokens_post_padded_lora=lora_state["npad"],
-                token_lora_mapping=lora_state["tlm"],
-                num_tokens=M,
-                w1=w1,
-                w2=w2,
-                top_k_num=top_k_num,
-            )
+            self.join_w2_lora(lora, moe_out)
             self.moe_sum(moe_out, out, topk_ids, expert_map)
 
         return fused_marlin_moe(
