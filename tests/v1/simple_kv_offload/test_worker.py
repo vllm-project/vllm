@@ -33,6 +33,14 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group_from_specs,
 )
 from vllm.config import CacheConfig, KVTransferConfig, ModelConfig, VllmConfig
+from vllm.device_allocator.alloc_conf import (
+    EXPANDABLE_SEGMENTS,
+    conf_flag_enabled,
+    current_alloc_conf,
+    expandable_segments_enabled,
+    set_alloc_conf,
+    with_conf_flag,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (
     SimpleCPUOffloadConnector,
 )
@@ -855,18 +863,9 @@ def test_cpu_caches_round_trip_with_expandable_segments():
     num_layers, num_blocks = 2, 4
     torch.accelerator.synchronize()
     torch.accelerator.empty_cache()
-    from vllm.device_allocator.alloc_conf import (
-        EXPANDABLE_SEGMENTS,
-        conf_flag_enabled,
-        current_alloc_conf,
-        expandable_segments_enabled,
-        set_alloc_conf,
-        with_conf_flag,
-    )
-
     saved_conf = current_alloc_conf()
     set_alloc_conf(with_conf_flag(saved_conf, EXPANDABLE_SEGMENTS, True))
-    worker = None
+    worker = caches = raw = expected = None
     try:
         if expandable_segments_enabled() is False:
             pytest.skip("expandable_segments is not supported here")
@@ -874,9 +873,10 @@ def test_cpu_caches_round_trip_with_expandable_segments():
             [f"layer.{i}" for i in range(num_layers)], num_blocks, _LARGE_PAGE_SPEC
         )
         (raw,) = caches.memory.base_tensors
-        raw.random_(-128, 128)
+        gen = torch.Generator(device=raw.device).manual_seed(0)
+        raw.random_(-128, 128, generator=gen)
         seg = _expandable_segment(raw)
-        assert seg is not None
+        assert seg is not None, "KV cache is not in an expandable segment"
         worker = SimpleCPUOffloadWorker(None, as_single_stage(config), raw.nbytes)
         blocks = list(range(num_blocks))
         expected = raw.cpu()
@@ -888,23 +888,36 @@ def test_cpu_caches_round_trip_with_expandable_segments():
         # Grow the cache's segment past it, then unmap those pages again.
         filler = torch.empty(64 << 20, dtype=torch.int8, device="cuda")
         grown = _expandable_segment(filler)
-        assert grown is not None and grown["address"] == seg["address"]
-        assert grown["total_size"] > seg["total_size"]
+        assert grown is not None and grown["address"] == seg["address"], (
+            f"filler segment {grown and hex(grown['address'])} is not the "
+            f"cache's segment {hex(seg['address'])}"
+        )
+        assert grown["total_size"] > seg["total_size"], (
+            f"segment did not grow: {seg['total_size']} -> {grown['total_size']}"
+        )
         grown_size = grown["total_size"]
         del filler
         torch.accelerator.empty_cache()
         shrunk = _expandable_segment(raw)
-        assert shrunk is not None and shrunk["total_size"] < grown_size
+        assert shrunk is not None and shrunk["total_size"] < grown_size, (
+            f"empty_cache() did not shrink the segment: {grown_size} -> "
+            f"{shrunk and shrunk['total_size']}"
+        )
 
         raw.zero_()
         torch.accelerator.synchronize()
         _launch_and_wait(worker._backend, blocks, is_store=False)
-        assert torch.equal(raw.cpu(), expected)
+        assert torch.equal(raw.cpu(), expected), "loaded bytes differ from stored"
     finally:
         # shutdown() also unregisters the pinned host ranges, so a later
         # test's registration can reuse those addresses.
         if worker is not None:
             worker.shutdown()
+        # Free the cache's pages while expandable_segments is still on, so the
+        # next test starts with no expandable segment left in the allocator.
+        del worker, caches, raw, expected
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
         set_alloc_conf(
             with_conf_flag(
                 saved_conf,

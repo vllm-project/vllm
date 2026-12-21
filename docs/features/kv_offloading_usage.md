@@ -802,9 +802,13 @@ scheduler block size.
 vLLM rejects any KV connector when `PYTORCH_CUDA_ALLOC_CONF` contains
 `expandable_segments:True` and the cumem allocator is off, because the CUDA VMM
 allocator can remap the KV cache to other physical pages and invalidate memory
-that a connector registered. `SimpleCPUOffloadConnector` is exempt, with either
-`kv_offload_backend`: it copies blocks by the KV tensors' virtual addresses and
-pins only host memory. For example:
+that a connector registered. `SimpleCPUOffloadConnector` is exempt with both
+values of its `kv_offload_backend` extra config (`cpu` and `disk`): it copies
+blocks by the KV tensors' virtual addresses and pins only host memory.
+
+`--kv-offloading-backend native` selects `SimpleCPUOffloadConnector` only when
+`VLLM_USE_SIMPLE_KV_OFFLOAD=1` is set. Without it, `native` selects
+`OffloadingConnector`, which is still rejected. For example:
 
 ```bash
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VLLM_USE_SIMPLE_KV_OFFLOAD=1 vllm serve <model> --kv-offloading-backend native --kv-offloading-size 8

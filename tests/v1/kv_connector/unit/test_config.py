@@ -157,19 +157,38 @@ def test_kv_connector_rejects_expandable_segments(monkeypatch, kv_connector):
 @pytest.mark.parametrize(
     "extra_config", [{}, {"kv_offload_backend": "disk"}], ids=["cpu", "disk"]
 )
-def test_simple_cpu_offload_allows_expandable_segments(
-    monkeypatch, tmp_path, extra_config
-):
+def test_simple_cpu_offload_allows_expandable_segments(monkeypatch, extra_config):
     """Admission only: config validation accepts SimpleCPUOffloadConnector
     with expandable_segments. It copies by virtual address and pins only host
     memory, so a VMM remap of the device pages cannot leave it stale."""
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    if extra_config.get("kv_offload_backend") == "disk":
-        # The connector itself requires disk_path for the disk backend.
-        extra_config = {**extra_config, "disk_path": str(tmp_path)}
     _build_config(
         kv_connector="SimpleCPUOffloadConnector", kv_connector_extra_config=extra_config
     )
+
+
+@pytest.mark.parametrize("use_simple", [True, False], ids=["simple", "offloading"])
+def test_native_offloading_backend_with_expandable_segments(monkeypatch, use_simple):
+    """`--kv-offloading-backend native` maps to SimpleCPUOffloadConnector only
+    with VLLM_USE_SIMPLE_KV_OFFLOAD=1, and only that mapping passes the
+    expandable_segments check. OffloadingConnector is still rejected."""
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "1" if use_simple else "0")
+
+    def build():
+        return VllmConfig(
+            cache_config=CacheConfig(
+                kv_offloading_backend="native", kv_offloading_size=4.0
+            ),
+        )
+
+    if not use_simple:
+        with pytest.raises(ValueError, match="expandable_segments"):
+            build()
+        return
+    kv_transfer_config = build().kv_transfer_config
+    assert kv_transfer_config is not None
+    assert kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector"
 
 
 @pytest.mark.parametrize(
