@@ -144,7 +144,7 @@ For DSpark, configure the same draft model on both instances through `--speculat
 
 Hybrid READ transfers every attention group, so drafters that share the target's attention groups (such as MTP) also work. Plain-attention WRITE retains its existing notification format.
 
-For hybrid READ/WRITE with independent sliding-window draft groups, both peers select
+For Mamba/KDA hybrids with independent sliding-window draft groups, READ and WRITE peers both select
 the window ending at the producer-computed prompt prefix (`max(1, N-1)` tokens on decode).
 This includes the cache manager's extra retained tokens, but excludes allocated
 speculative lookahead pages. Each group uses its own block size and DCP sharding,
@@ -153,10 +153,6 @@ mixing it with older tail-relative window clipping is not supported. The extra r
 tokens depend on the speculative config, so run both instances with the same one: the
 handshake refuses a peer that advertises a different per-group window reach. Peers on
 builds that do not advertise it are not checked.
-
-Without Mamba state, WRITE supports sliding-window groups that hold MLA latents (for
-example DeepSeek-V4.1), including with speculative decoding. Other non-Mamba
-sliding-window groups need READ mode or `--disable-hybrid-kv-cache-manager`.
 
 ### Kimi-K3 specialized decode
 
