@@ -35,6 +35,7 @@ def _replayssm_output_only_precompute_kernel(
     bc_pre_ptr,
     state_batch_indices_ptr,
     null_block_id,
+    num_state_slots,
     # Matrix dimensions
     batch,
     ngroups,
@@ -77,7 +78,11 @@ def _replayssm_output_only_precompute_kernel(
             + pid_b * stride_state_indices_batch
             + 0 * stride_state_indices_T
         ).to(tl.int64)
-        if state_batch_idx == null_block_id:
+        if (
+            state_batch_idx == null_block_id
+            or state_batch_idx < 0
+            or state_batch_idx >= num_state_slots
+        ):
             return
     else:
         state_batch_idx = pid_b
@@ -85,7 +90,9 @@ def _replayssm_output_only_precompute_kernel(
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     offs_n = tl.arange(0, BLOCK_SIZE_DSTATE)
 
-    write_pos = tl.load(write_pos_ptr + pid_b).to(tl.int64)
+    write_pos = tl.maximum(
+        0, tl.minimum(tl.load(write_pos_ptr + pid_b).to(tl.int64), MAX_CACHE_LEN - 1)
+    )
 
     B_ptr += pid_b * stride_B_batch + pid_g * stride_B_group
     C_ptr += pid_b * stride_C_batch + pid_g * stride_C_group
@@ -109,7 +116,9 @@ def _replayssm_output_only_precompute_kernel(
     )
     B_cache = tl.load(
         B_cache_ptrs,
-        mask=(offs_k[:, None] < write_pos) & (offs_n[None, :] < dstate),
+        mask=(offs_k[:, None] < write_pos)
+        & (offs_k[:, None] < MAX_CACHE_LEN)
+        & (offs_n[None, :] < dstate),
         other=0.0,
     )
     B_all = tl.where(offs_k[:, None] == write_pos, B_cur[None, :], B_cache)
@@ -157,6 +166,7 @@ def _replayssm_output_only_kernel(
     is_flush_ptr,
     state_batch_indices_ptr,
     null_block_id,
+    num_state_slots,
     # Matrix dimensions
     batch,
     nheads,
@@ -238,7 +248,11 @@ def _replayssm_output_only_kernel(
             + pid_b * stride_state_indices_batch
             + 0 * stride_state_indices_T
         ).to(tl.int64)
-        if state_batch_idx == null_block_id:
+        if (
+            state_batch_idx == null_block_id
+            or state_batch_idx < 0
+            or state_batch_idx >= num_state_slots
+        ):
             return
     else:
         state_batch_idx = pid_b
@@ -247,7 +261,9 @@ def _replayssm_output_only_kernel(
     offs_n_full = tl.arange(0, BLOCK_SIZE_DSTATE)
 
     # Buffer cursor (number of cached tokens so far) and the flush flag.
-    write_pos = tl.load(write_pos_ptr + pid_b).to(tl.int64)
+    write_pos = tl.maximum(
+        0, tl.minimum(tl.load(write_pos_ptr + pid_b).to(tl.int64), MAX_CACHE_LEN - 1)
+    )
     is_flush = tl.load(is_flush_ptr + pid_b) != 0
 
     # Advance every pointer to this (row, head, group).
@@ -289,7 +305,7 @@ def _replayssm_output_only_kernel(
         # dt over the window (history + current token), then the decay weights.
         dt_all_cache = tl.load(
             dt_cache_ptr + offs_k_cache * stride_dt_cache_pos,
-            mask=offs_k_cache < write_pos,
+            mask=(offs_k_cache < write_pos) & (offs_k_cache < MAX_CACHE_LEN),
             other=0.0,
         ).to(tl.float32)
         dt_all_cache = tl.where(offs_k_cache == write_pos, dt_cur, dt_all_cache)
@@ -307,7 +323,9 @@ def _replayssm_output_only_kernel(
         )
         x_all_cache = tl.load(
             x_all_cache_ptrs,
-            mask=(offs_m[:, None] < dim) & (offs_k_cache[None, :] < write_pos),
+            mask=(offs_m[:, None] < dim)
+            & (offs_k_cache[None, :] < write_pos)
+            & (offs_k_cache[None, :] < MAX_CACHE_LEN),
             other=0.0,
         )
         x_all_cache = tl.where(
@@ -335,7 +353,7 @@ def _replayssm_output_only_kernel(
         checkpoint_out = ck_acc * total_decay_cache
         bc_cache = tl.load(
             bc_pre_ptr + offs_k_cache * stride_bc_pre_pos,
-            mask=offs_k_cache <= write_pos,
+            mask=(offs_k_cache <= write_pos) & (offs_k_cache < MAX_CACHE_LEN),
             other=0.0,
         )
         cache_out = tl.sum(
@@ -370,7 +388,7 @@ def _replayssm_output_only_kernel(
         offs_k_dot = tl.arange(0, BLOCK_SIZE_K_DOT)
         dt_all_dot = tl.load(
             dt_cache_ptr + offs_k_dot * stride_dt_cache_pos,
-            mask=offs_k_dot < write_pos,
+            mask=(offs_k_dot < write_pos) & (offs_k_dot < MAX_CACHE_LEN),
             other=0.0,
         ).to(tl.float32)
         dt_all_dot = tl.where(offs_k_dot == write_pos, dt_cur, dt_all_dot)
@@ -388,7 +406,9 @@ def _replayssm_output_only_kernel(
         )
         x_all_dot = tl.load(
             x_all_dot_ptrs,
-            mask=(offs_m[:, None] < dim) & (offs_k_dot[None, :] < write_pos),
+            mask=(offs_m[:, None] < dim)
+            & (offs_k_dot[None, :] < write_pos)
+            & (offs_k_dot[None, :] < MAX_CACHE_LEN),
             other=0.0,
         )
         x_all_dot = tl.where(
@@ -408,7 +428,9 @@ def _replayssm_output_only_kernel(
                 B_cache_ptr
                 + offs_k_dot[:, None] * stride_B_cache_pos
                 + offs_n_f[None, :] * stride_B_cache_dstate,
-                mask=(offs_k_dot[:, None] < write_pos) & nmask_f[None, :],
+                mask=(offs_k_dot[:, None] < write_pos)
+                & (offs_k_dot[:, None] < MAX_CACHE_LEN)
+                & nmask_f[None, :],
                 other=0.0,
             )
             B_cur_tile = tl.load(
@@ -615,6 +637,7 @@ def selective_state_update_replayssm_output_only(
             bc_pre,
             state_batch_indices,
             null_block_id,
+            state.shape[0],
             batch,
             ngroups,
             dstate,
@@ -657,6 +680,7 @@ def selective_state_update_replayssm_output_only(
             is_flush,
             state_batch_indices,
             null_block_id,
+            state.shape[0],
             batch,
             nheads,
             dim,
