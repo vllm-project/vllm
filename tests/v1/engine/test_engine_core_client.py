@@ -252,6 +252,26 @@ def test_dplb_weight_checksums_gather_every_engine():
     ]
 
 
+def test_dplb_collective_rpc_gathers_every_engine():
+    """collective_rpc_async on a DPLB client must return every DP engine's workers."""
+    client = _make_dplb_client(num_engines=2)
+    seen_calls: list[tuple[int, str, tuple]] = []
+
+    async def call_utility(method, *args, engine):
+        seen_calls.append((engine[0], method, args))
+        return [f"dp{engine[0]}:tp{tp}" for tp in (0, 1)]
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    results = asyncio.run(
+        client.collective_rpc_async("ping", timeout=3.5, args=("a",), kwargs={"k": "v"})
+    )
+    assert results == ["dp0:tp0", "dp0:tp1", "dp1:tp0", "dp1:tp1"]
+    assert seen_calls == [
+        (0, "collective_rpc", ("ping", 3.5, ("a",), {"k": "v"})),
+        (1, "collective_rpc", ("ping", 3.5, ("a",), {"k": "v"})),
+    ]
+
+
 def test_dplb_late_interaction_sticky_routing():
     client = _make_dplb_client()
 
