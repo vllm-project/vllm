@@ -88,6 +88,11 @@ jq '{baseline: .checksums}' baseline.json | \
     -H 'Content-Type: application/json' -d @- | jq -e '.match == true'
 ```
 
+Bind the target baseline the same way for `RayVLLMWeightSyncClient` and
+`LLMWeightSyncClient`. To build it, merge the rank-qualified checksums returned
+by `compute_weight_checksums()` on all rollout actors or the local `LLM` in a
+known-good state.
+
 ## Limitations
 
 - Stay paused from `checksum` to `compare`: weights are invalid after `reset`,

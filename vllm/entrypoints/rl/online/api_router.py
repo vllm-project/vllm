@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from vllm.distributed.weight_transfer import weight_checksums
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdatePayload,
@@ -286,23 +287,17 @@ async def weight_checker(
 async def _weight_checksums(
     client: EngineClient, model: WeightCheckerModel = "target"
 ) -> dict[str, str]:
-    checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums(model):
-        if duplicates := checksums.keys() & worker_checksums.keys():
-            raise HTTPException(
-                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
-                detail=f"Duplicate weight checksum keys: {sorted(duplicates)}",
-            )
-        checksums.update(worker_checksums)
-    return checksums
+    workers = await client.compute_weight_checksums(model)
+    try:
+        return weight_checksums.merge(workers)
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(exc)
+        ) from exc
 
 
 def _compare(checksums: dict[str, str], baseline: dict[str, str]) -> dict[str, Any]:
-    mismatches = sorted(
-        key
-        for key in checksums.keys() | baseline.keys()
-        if checksums.get(key) != baseline.get(key)
-    )
+    mismatches = weight_checksums.mismatches(checksums, baseline)
     return {"match": not mismatches, "mismatches": mismatches}
 
 

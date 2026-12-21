@@ -11,8 +11,11 @@ Imports of `ray` / `requests` are deferred to call time so this module is
 importable without those packages installed.
 """
 
+from collections.abc import Iterable
+from itertools import chain
 from typing import TYPE_CHECKING, Any
 
+from vllm.distributed.weight_transfer import weight_checksums
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
     WeightTransferUpdatePayload,
@@ -59,6 +62,16 @@ def _json_safe_update_payload(
     if isinstance(update_info, list):
         return [_json_safe_update_info(info) for info in update_info]
     return _json_safe_update_info(update_info)
+
+
+def _verify_weight_checksums(
+    workers: Iterable[dict[str, str]], baseline: dict[str, str]
+) -> None:
+    actual = weight_checksums.merge(workers)
+    if mismatches := weight_checksums.mismatches(actual, baseline):
+        raise RuntimeError(
+            f"{len(mismatches)} weights differ from the baseline: {mismatches[:5]}"
+        )
 
 
 class HTTPVLLMWeightSyncClient:
@@ -225,7 +238,12 @@ class RayVLLMWeightSyncClient:
         request = WeightTransferUpdateRequest(update_info=update_info)
         ray.get([h.update_weights.remote(request) for h in self.handles])
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        baseline: dict[str, str] | None = None,
+    ) -> None:
+        """Finish the update and raise if the weights differ from `baseline`."""
         import ray
 
         ray.get([h.finish_weight_update.remote() for h in self.handles])
@@ -233,6 +251,11 @@ class RayVLLMWeightSyncClient:
             ray.get(
                 [h.update_weight_version.remote(weight_version) for h in self.handles]
             )
+        if baseline is not None:
+            actor_checksums = ray.get(
+                [h.compute_weight_checksums.remote() for h in self.handles]
+            )
+            _verify_weight_checksums(chain.from_iterable(actor_checksums), baseline)
 
 
 class LLMWeightSyncClient:
@@ -256,8 +279,15 @@ class LLMWeightSyncClient:
     def stage_weights(self, update_info: WeightTransferUpdatePayload) -> None:
         self.llm.stage_weights({"update_info": update_info})
 
-    def finish_weight_update(self, weight_version: str | None = None) -> None:
+    def finish_weight_update(
+        self,
+        weight_version: str | None = None,
+        baseline: dict[str, str] | None = None,
+    ) -> None:
+        """Finish the update and raise if the weights differ from `baseline`."""
         self.llm.finish_weight_update(weight_version)
+        if baseline is not None:
+            _verify_weight_checksums(self.llm.compute_weight_checksums(), baseline)
 
     # The `LLM` runs in the caller's thread, so it never generates during a sync.
     def pause_generation(
