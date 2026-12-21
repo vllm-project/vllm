@@ -369,12 +369,51 @@ class ToolParserTests:
             assert tools_non[0].function.name == tools_stream[0].function.name
             assert tools_non[0].function.arguments == tools_stream[0].function.arguments
 
+    @pytest.mark.parametrize("tokens_per_delta", [2, 3, 8])
+    @pytest.mark.parametrize(
+        "output_field",
+        [
+            "single_tool_call_output",
+            "parallel_tool_calls_output",
+            "various_data_types_output",
+            "empty_arguments_output",
+        ],
+    )
+    def test_multi_token_deltas(
+        self,
+        request: pytest.FixtureRequest,
+        tool_parser: Any,
+        test_config: ToolParserTestConfig,
+        output_field: str,
+        tokens_per_delta: int,
+    ):
+        """Streamed results must not depend on how many tokens each delta carries,
+        as with MTP/speculative decoding or `--stream-interval` > 1."""
+        if "test_streaming_reconstruction" in test_config.xfail_streaming:
+            pytest.skip("one-token streaming is already a known failure here")
+        self.apply_xfail_mark(request, test_config, "test_multi_token_deltas", True)
+        parser_cls = ToolParserManager.get_tool_parser(test_config.parser_name)
+
+        def stream(n: int):
+            content, tools = run_tool_extraction(
+                parser_cls(tool_parser.model_tokenizer),
+                getattr(test_config, output_field),
+                streaming=True,
+                assert_one_tool_per_delta=False,
+                tokens_per_delta=n,
+            )
+            return content, [(t.function.name, t.function.arguments) for t in tools]
+
+        assert stream(tokens_per_delta) == stream(1)
+
     def apply_xfail_mark(self, request, test_config, test_name, streaming):
-        reason = None
-        if streaming and test_name in test_config.xfail_streaming:
-            reason = test_config.xfail_streaming[test_name]
-        elif not streaming and test_name in test_config.xfail_nonstreaming:
-            reason = test_config.xfail_nonstreaming[test_name]
+        xfails = (
+            test_config.xfail_streaming if streaming else test_config.xfail_nonstreaming
+        )
+        callspec = getattr(request.node, "callspec", None)
+        reason = xfails.get(test_name) or (
+            callspec and xfails.get(f"{test_name}[{callspec.id}]")
+        )
         if reason is not None:
             mark = pytest.mark.xfail(reason=reason, strict=True)
             request.node.add_marker(mark)
