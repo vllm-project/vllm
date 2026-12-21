@@ -695,6 +695,7 @@ class RequestRunner:
                 reqs=self.scheduler.running,
                 finished_sending=transfer_results.finished_sending,
                 finished_recving=transfer_results.finished_recving,
+                invalid_block_ids=self.worker_connector.get_block_ids_with_load_errors(),
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
                 failed_recving=transfer_results.failed_recving,
