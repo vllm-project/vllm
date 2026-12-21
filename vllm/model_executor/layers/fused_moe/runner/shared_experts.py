@@ -82,6 +82,16 @@ class SharedExperts(torch.nn.Module):
                 self._input_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
                 self._output_ready_event = [torch.cuda.Event(), torch.cuda.Event()]
 
+        # gfx950: issue the shared experts on the aux stream only after the
+        # routed chain is captured, so graph replay keeps the routed chain (the
+        # critical path) on the launch stream. Same kernels and dependencies.
+        self._routed_first = False
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx950
+
+            self._routed_first = on_gfx950()
+        self._deferred_input: list[torch.Tensor | None] = [None, None]
+
     # TODO(bnell): Hack for elastic_ep. Get rid of this
     def _set_moe_config(self, new_moe_config: FusedMoEConfig):
         self.moe_config = new_moe_config
@@ -154,16 +164,29 @@ class SharedExperts(torch.nn.Module):
         idx = self._output_idx
         assert self._output[idx] is None
         self._input_ready_event[idx].record(current_stream())
+        if self._routed_first:
+            # Launched by `wait`, after the routed chain.
+            self._deferred_input[idx] = shared_experts_input
+            return True
+        self._launch(shared_experts_input)
+        return True
+
+    def _launch(self, shared_experts_input: torch.Tensor) -> None:
+        assert self._stream is not None
+        idx = self._output_idx
         with torch.cuda.stream(self._stream):
             self._input_ready_event[idx].wait(self._stream)
             self._output[idx] = self._layer(shared_experts_input)
             self._output_ready_event[idx].record(self._stream)
-        return True
 
     def wait(self) -> None:
         """Block the main stream until `maybe_forward_async` output is ready."""
         assert self._stream is not None
-        self._output_ready_event[self._output_idx].wait(current_stream())
+        idx = self._output_idx
+        if (deferred := self._deferred_input[idx]) is not None:
+            self._deferred_input[idx] = None
+            self._launch(deferred)
+        self._output_ready_event[idx].wait(current_stream())
 
     @property
     def _output_idx(self) -> int:
