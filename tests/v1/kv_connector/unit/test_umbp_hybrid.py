@@ -59,7 +59,12 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import KVCacheTensor, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
+    KVCacheTensor,
+    MLAAttentionSpec,
+    SparseCacheRole,
+)
 
 mori_available = importlib.util.find_spec("mori") is not None
 
@@ -1257,5 +1262,26 @@ def test_divergent_hit_cannot_reuse_a_stale_window(range_aware, matched):
     req = make_request(num_tokens=64, block_hashes=[b"a", b"b", b"c"])
     try:
         assert scheduler.get_num_new_matched_tokens(req, 32)[0] == matched
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("block_size,allowed", [(16, True), (32, False)])
+def test_divergent_hit_needs_one_full_attention_lookup(block_size, allowed):
+    """A load range starts at the one local hit that core reports for every
+    full-attention group."""
+    config = _hybrid_kv_cache_config()
+    full = AttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=8, dtype=torch.float16
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["full2"], full))
+    scheduler = UMBPStoreConnectorScheduler(
+        _vllm_config({"range_aware_load": True}),
+        config,
+        _SchedulerHandle({}),
+        BlockIdentityCodec(UMBPNamespace("lookups")),
+    )
+    try:
+        assert scheduler.completes_divergent_hits is allowed
     finally:
         scheduler.close()

@@ -49,6 +49,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
     SparseCacheRole,
+    prefix_lookup_groups,
 )
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
@@ -355,6 +356,15 @@ class UMBPStoreConnectorScheduler:
         }
         # Set by a range-aware MultiConnector.
         self._range_aware_load = bool(extra.get("range_aware_load", False))
+        # A load range starts at the one local hit that core reports for every
+        # full-attention group, so those groups must share one prefix lookup.
+        self._one_full_attention_lookup = (
+            sum(
+                issubclass(lookup.manager_cls, FullAttentionManager)
+                for lookup in prefix_lookup_groups(kv_cache_config.kv_cache_groups)
+            )
+            == 1
+        )
         self._pending_lookups: dict[str, _PendingLookup] = {}
         self._lookup_executor = ThreadPoolExecutor(
             max_workers=int(extra.get("lookup_workers", 2)),
@@ -818,6 +828,7 @@ class UMBPStoreConnectorScheduler:
             self._range_aware_load
             and self.supports_load_range
             and self.kv_cache_config.has_mamba_layers
+            and self._one_full_attention_lookup
         )
 
     def update_state_after_alloc_for_range(

@@ -4,7 +4,6 @@ import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from functools import cached_property
 from math import lcm
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -41,7 +40,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
-from vllm.v1.kv_cache_interface import prefix_lookup_groups
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
@@ -277,20 +275,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
         return list(self._connectors)
 
-    @cached_property
+    @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
-        if self._range_load and (
-            sum(
-                issubclass(lookup.manager_cls, FullAttentionManager)
-                for lookup in prefix_lookup_groups(
-                    self._kv_cache_config.kv_cache_groups
-                )
-            )
-            > 1
-        ):
-            # Every load range starts at the one local hit that core reports
-            # for all full-attention groups.
-            return False
         return bool(self._connectors) and all(
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
@@ -755,16 +741,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             windows -= owned
             if not windows:
-                # A grouped WRITE cannot omit groups assigned to another child.
-                if any(
-                    self._connectors[a.connector_index].requires_all_window_groups
-                    and (
-                        a.load_range.end_token != end
-                        or len(a.load_range.window_group_ids) != len(groups) - len(full)
-                    )
-                    for a in assignments.values()
-                ):
-                    return None
                 return replace(
                     plan,
                     assignments=tuple(assignments.values()),
@@ -917,34 +893,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         matches: list[tuple[int, bool]],
         num_computed_tokens: int,
     ) -> tuple[int, bool]:
-        """Fall back to the connector with the longest complete prefix,
-        preferring loads that restore every prefix-cacheable group."""
-        hits = [i for i, (toks, _) in enumerate(matches) if toks > 0]
-        required = set(self._kv_cache_config.prefix_cacheable_group_ids)
-        complete = [
-            i
-            for i in hits
-            if required.issubset(
-                self._connectors[i].get_loaded_kv_cache_group_ids_for_prefix(
-                    request, num_computed_tokens + matches[i][0]
-                )
-            )
-        ]
-        # A remote store may have looked up only the full-attention groups.
-        if not hits or (
-            not complete and (request.kv_transfer_params or {}).get("do_remote_prefill")
-        ):
-            return 0, False
-        chosen = max(complete or hits, key=lambda i: matches[i][0])
+        """Fall back to the connector with the longest complete prefix."""
+        chosen = max(range(len(matches)), key=lambda i: matches[i][0])
         toks, load_async = matches[chosen]
-        self._load_plans[request.request_id] = self._single_load_plan(
-            request,
-            chosen,
-            num_computed_tokens,
-            num_computed_tokens + toks,
-            tuple(is_async for _, is_async in matches),
-        )
-        return toks, load_async
+        if toks > 0:
+            self._load_plans[request.request_id] = self._single_load_plan(
+                request,
+                chosen,
+                num_computed_tokens,
+                num_computed_tokens + toks,
+                tuple(is_async for _, is_async in matches),
+            )
+        return (toks, load_async) if toks > 0 else (0, False)
 
     def get_external_cache_hit_sources(
         self,

@@ -355,7 +355,6 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     def __init__(self, config, role, kv_cache_config):
         super().__init__(config, role, kv_cache_config)
         self.options = config.kv_transfer_config.kv_connector_extra_config
-        self.requires_all_window_groups = self.options.get("grouped", False)
         self.loads = []
         self.lookups = []
         self.completions = KVConnectorTransferResults()
@@ -367,10 +366,6 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     @property
     def load_range_alignment(self):
         return self.options.get("alignment")
-
-    @property
-    def supports_divergent_local_hybrid_hits(self):
-        return self.options.get("divergent", False)
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         self.lookups.append(num_computed_tokens)
@@ -844,50 +839,6 @@ def test_range_hybrid_block_alignment(kind):
         [KVLoadRange(0, 256)],
         [KVLoadRange(256, 512, window_group_ids=(1,), window_end_token=512)],
     ]
-
-
-@pytest.mark.parametrize("block_size,allowed", [(16, True), (32, False)])
-@pytest.mark.cpu_test
-def test_range_divergent_hit_needs_one_full_attention_lookup(block_size, allowed):
-    cache = _hybrid_kv_cache_config()
-    full = AttentionSpec(
-        block_size=block_size, num_kv_heads=2, head_size=8, dtype=torch.float16
-    )
-    cache.kv_cache_groups.append(make_kv_cache_group(["full2"], full))
-    connector = MultiConnector(
-        _range_config([{"divergent": True}]), KVConnectorRole.SCHEDULER, cache
-    )
-    assert connector.supports_divergent_local_hybrid_hits is allowed
-
-
-@pytest.mark.parametrize("endpoint", [32, 0])
-@pytest.mark.cpu_test
-def test_single_source_fallback_restores_every_group(endpoint):
-    """A full-attention-only hit cannot restore a Mamba checkpoint by itself."""
-    store = {"endpoint": 32}
-    read = {"endpoint": endpoint, "groups": [0, 1], "range": False, "async": False}
-    connector = MultiConnector(
-        _range_config([store, read]),
-        KVConnectorRole.SCHEDULER,
-        _hybrid_kv_cache_config(),
-    )
-    req = create_request(num_tokens=48, do_remote_prefill=True)
-    assert connector.get_num_new_matched_tokens(req, 0) == (endpoint, False)
-    connector.update_state_after_alloc(req, KVCacheBlocks(([], [])), endpoint)
-    assert _range_loads(connector) == [[0], [endpoint]]
-
-
-@pytest.mark.cpu_test
-def test_grouped_write_cannot_share_the_terminal_window():
-    store = {"endpoint": 32, "windows": {"64": [1]}}
-    write = {"endpoint": 64, "groups": [0, 1], "grouped": True}
-    connector = MultiConnector(
-        _range_config([store, write]), KVConnectorRole.SCHEDULER, _range_cache("swa")
-    )
-    req = create_request(num_tokens=65, do_remote_prefill=True)
-    assert connector.get_num_new_matched_tokens(req, 0) == (64, True)
-    connector.update_state_after_alloc(req, KVCacheBlocks(([], [])), 64)
-    assert _range_loads(connector) == [[0], [64]]
 
 
 @pytest.mark.parametrize("groups", [[0], [0, 1]])
@@ -2227,7 +2178,6 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
-        "requires_all_window_groups",
     }
 
     assert not mc.supports_load_range

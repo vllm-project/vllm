@@ -78,18 +78,15 @@ prefix. A suffix loader must implement `supports_load_range` and
 Load ranges follow the scheduler's and each child's alignment requirements.
 Multi-source loading is used when compatible ranges cover the longest hit and
 the selected sources use compatible load modes. Otherwise, the child with the
-longest hit handles the load, preferring children whose load restores every
-prefix-cacheable group. For remote prefill, a single source must restore
-all prefix-cacheable groups or the decoder recomputes the missing prefix.
-Async loading waits for every selected source to finish before execution resumes.
+longest hit handles the load. Async loading waits for every selected source to
+finish before execution resumes.
 
 ### Hybrid cache support
 
 Full-attention KV is split by token range. Each sliding-window attention (SWA)
 cache group independently selects a source that provides its complete window.
 The scheduler finalizes the load plan and window sources using the adopted
-prefix length. MoRIIO WRITE must own every window and state at that endpoint
-because its grouped notification writes them together.
+prefix length.
 
 A Mamba cache group, or a ring-buffer group such as the DeepSeek-V4.1 KV
 compressor state, selects a source the same way: that source restores the
