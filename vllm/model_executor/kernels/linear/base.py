@@ -141,6 +141,16 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         """Whether the kernel handles `config`, and if not, why."""
         raise NotImplementedError
 
+    def with_prefill_activation(
+        self,
+        prefill: QuantKey | None,
+        default: QuantKey | None,
+        dtype: torch.dtype,
+        group_size: int | None,
+    ) -> "LinearKernel | None":
+        """Return a same-backend kernel that shares weights and loads both scales."""
+        return None
+
     @classmethod
     def supports_batch_invariance(cls) -> bool:
         """Whether a row's output is independent of the other rows in the batch."""

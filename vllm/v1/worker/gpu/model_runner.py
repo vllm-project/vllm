@@ -2006,7 +2006,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_req_state, uniform_tok_count = self.gather_batch_req_state(
             scheduler_output, dummy_run
         )
+        disagg = self.model_config.allow_disaggregated_quantization
+        prefill_only = False
         if batch_req_state is not None:
+            if disagg:
+                # Resumed requests can include generated tokens in their prefill.
+                idx = batch_req_state.idx_mapping_np
+                prefill_only = bool(
+                    np.all(
+                        self.req_states.num_computed_tokens_np[idx]
+                        + batch_req_state.num_scheduled_tokens
+                        <= self.req_states.prompt_len.np[idx]
+                    )
+                )
+                if prefill_only:
+                    # A one-token cached prompt can otherwise use a decode graph.
+                    uniform_tok_count = max_query_len = None
             num_toks = batch_req_state.num_tokens
             if not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
@@ -2047,7 +2062,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            prefill_only=prefill_only if disagg else None,
         )
+        if dp_sync_state is not None:
+            prefill_only = dp_sync_state.prefill_only
+        if prefill_only:
+            batch_desc = replace(batch_desc, prefill_only=True)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2309,6 +2329,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 num_active_loras=batch_desc.num_active_loras,
+                prefill_only=batch_desc.prefill_only,
             )
 
             with set_forward_context(
