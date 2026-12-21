@@ -2998,14 +2998,26 @@ class DPEngineCoreProc(EngineCoreProc):
 
                 # Execute a dummy pass when no ready requests ran, unless the
                 # engine is sleeping.
-                elif not self.model_executor.is_sleeping:
-                    self.execute_dummy_batch()
-                    iteration_details = self._untimed_iteration_details(None)
-                    if iteration_details is not None and not self.has_coordinator:
-                        stats = self._make_iteration_details_stats(iteration_details)
-                        self.output_queue.put_nowait(
-                            (0, EngineCoreOutputs(scheduler_stats=stats))
-                        )
+                if not self.model_executor.is_sleeping:
+                    # A remote KV load that finished in the step above only
+                    # becomes schedulable on the next schedule() call. Take that
+                    # step before a dummy pass, which costs a full step of the
+                    # slowest DP rank.
+                    if self.scheduler.has_ready_remote_kv_requests():
+                        executed = self._process_engine_step()
+                    if not executed:
+                        self.execute_dummy_batch()
+                        iteration_details = self._untimed_iteration_details(None)
+                        if (
+                            iteration_details is not None
+                            and not self.has_coordinator
+                        ):
+                            stats = self._make_iteration_details_stats(
+                                iteration_details
+                            )
+                            self.output_queue.put_nowait(
+                                (0, EngineCoreOutputs(scheduler_stats=stats))
+                            )
 
             # 3) All-reduce operation to determine global unfinished reqs.
             self.engines_running = self._has_global_unfinished_reqs(

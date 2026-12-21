@@ -3804,6 +3804,14 @@ class Scheduler(SchedulerInterface):
             )
         )
 
+    def has_ready_remote_kv_requests(self) -> bool:
+        """Whether a request waiting on a remote KV load can be scheduled now."""
+        return any(
+            self._can_start_waiting(request)
+            for request in self.kv_holding_waiting
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        )
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
