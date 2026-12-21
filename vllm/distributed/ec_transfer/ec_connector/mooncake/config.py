@@ -72,7 +72,6 @@ class MooncakeECConfig:
     cross_encoder_cache: bool = False
     store_max_pending_items: int | None = None
     store_max_pending_bytes: int = 2 * 1024**3
-    store_put_workers: int = 1
     store_max_put_pool_bytes: int | None = None
     store_read_buffer_bytes: int = 128 * 1024**2
     store_prefetch: bool = False
@@ -204,9 +203,6 @@ class MooncakeECConfig:
                 )
                 if get("store_max_put_pool_bytes", None) is not None
                 else None
-            ),
-            store_put_workers=_positive_int(
-                "store_put_workers", get("store_put_workers", 1)
             ),
             store_prefetch_workers=_positive_int(
                 "store_prefetch_workers", get("store_prefetch_workers", 4)

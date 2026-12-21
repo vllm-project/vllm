@@ -46,7 +46,6 @@ class MooncakeEmbeddingStoreBackend:
         max_pending_bytes: int,
         max_pending_items: int | None = None,
         defer_saves: bool = False,
-        put_workers: int = 1,
         max_put_pool_bytes: int | None = None,
     ) -> None:
         if max_pending_items is not None and (
@@ -54,8 +53,6 @@ class MooncakeEmbeddingStoreBackend:
         ):
             raise ValueError("store_max_pending_items must be a positive integer")
         self.max_pending_items = max_pending_items
-        if type(put_workers) is not int or put_workers <= 0:
-            raise ValueError("store_put_workers must be a positive integer")
         if max_put_pool_bytes is not None and (
             type(max_put_pool_bytes) is not int or max_put_pool_bytes <= 0
         ):
@@ -68,7 +65,7 @@ class MooncakeEmbeddingStoreBackend:
         self._defer_saves = defer_saves
         self._deferred: set[str] = set()
         self._executor = ThreadPoolExecutor(
-            max_workers=put_workers,
+            max_workers=1,
             thread_name_prefix="ec-mooncake-store",
         )
         self._pending: dict[str, tuple[Future[None], _StoreSave]] = {}
