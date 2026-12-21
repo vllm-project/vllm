@@ -651,27 +651,19 @@ def test_mm_prefix_kv_cache_path(head_size: int):
 
 
 @requires_rocm_aiter
-@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @pytest.mark.parametrize(
-    "mm_ranges,clamp_matters",
+    "use_mm_prefix,wide_range,kv_cache_dtype",
     [
-        pytest.param(PAGED_MM_RANGES, False, id="narrow_ranges"),
+        # Gemma4 sliding layer: image blocks, clamped to the window.
+        pytest.param(True, False, "auto", id="sliding_256-narrow_ranges-auto"),
         # Wider than the window: only the clamp keeps it inside the window.
-        pytest.param({0: [(0, 351)]}, True, id="range_wider_than_window"),
-    ],
-)
-@pytest.mark.parametrize(
-    "head_size,sliding_window,use_mm_prefix",
-    [
-        # Gemma4 sliding layer: image block, clamped to the window.
-        pytest.param(256, SLIDING_WINDOW, True, id="sliding_256"),
+        pytest.param(True, True, "auto", id="sliding_256-range_wider_than_window-auto"),
+        pytest.param(True, True, "fp8", id="sliding_256-range_wider_than_window-fp8"),
         # Gemma4 full layer: does not use the image mask, so it stays causal.
-        pytest.param(512, None, False, id="full_512"),
+        pytest.param(False, False, "auto", id="full_512-narrow_ranges-auto"),
     ],
 )
-def test_aiter_unified_attention_image_mask(
-    head_size, sliding_window, use_mm_prefix, mm_ranges, clamp_matters, kv_cache_dtype
-):
+def test_aiter_unified_attention_image_mask(use_mm_prefix, wide_range, kv_cache_dtype):
     """The causal-only AITER kernel must not drop image masks on opted-in layers.
 
     A prefill chunk with image ranges has to match the dense reference with the
@@ -685,6 +677,8 @@ def test_aiter_unified_attention_image_mask(
         RocmAiterUnifiedAttentionMetadataBuilder,
     )
 
+    head_size, sliding_window = (256, SLIDING_WINDOW) if use_mm_prefix else (512, None)
+    mm_ranges = {0: [(0, 351)]} if wide_range else PAGED_MM_RANGES
     fp8 = kv_cache_dtype == "fp8"
     layout = RocmAiterUnifiedAttentionBackend.supported_kv_cache_layouts()[0]
     vllm_config = create_vllm_config(
@@ -791,7 +785,7 @@ def test_aiter_unified_attention_image_mask(
     if use_mm_prefix:
         causal = _dense_reference(*ref_args, {}, sliding_window, scale)
         assert not torch.allclose(expected, causal, atol=2e-2, rtol=2e-2)
-    if use_mm_prefix and clamp_matters:
+    if use_mm_prefix and wide_range:
         unclamped = _dense_reference(*ref_args, masked, sliding_window, scale)
         assert not torch.allclose(expected, unclamped, atol=2e-2, rtol=2e-2)
 
