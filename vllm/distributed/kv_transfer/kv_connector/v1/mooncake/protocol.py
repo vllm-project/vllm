@@ -4,6 +4,7 @@ from enum import IntEnum
 
 import msgspec
 
+from vllm.distributed.kv_transfer.kv_connector.utils import SerializedLayerMetaTensors
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     ReqId,
     TransferId,
@@ -32,6 +33,10 @@ class MooncakeXferMetadata(
     # Byte offset of each registered view from its block row. -1 means the
     # peer did not send the field, so the run must not be promoted.
     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
+    # Byte views of one kernel block per layer, sent with the full layout.
+    layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = msgspec.field(
+        default_factory=dict
+    )
     remote_pp_size: int = 1
     # Whether the sending worker's KV cache is replicated across its TP ranks.
     # Only a reader that plans the copy itself needs this.

@@ -28,7 +28,6 @@ from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
-    MooncakeXferMetadata,
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
     PullReqMeta,
@@ -350,26 +349,6 @@ def pull_meta(
     )
 
 
-def producer_layout(block_len: int = 4096, base_addr: int = 0x1000):
-    return MooncakeXferMetadata(
-        remote_hostname="producer-host",
-        remote_port=12345,
-        remote_tp_size=1,
-        remote_tp_rank=0,
-        remote_pp_size=1,
-        physical_blocks_per_group=[1],
-        producer_cache_replicated=False,
-        layout_id=1,
-        req_blocks={},
-        kv_caches_base_addr=[base_addr],
-        block_lens=[block_len],
-        kv_block_lens=[block_len],
-        registered_layer_names=[LAYER],
-        registered_layer_indices=[0],
-        registered_group_indices=[0],
-    )
-
-
 def region(
     layer_name: str,
     group_index: int,
@@ -569,7 +548,6 @@ def test_plan_reads_addresses_producer_and_local_blocks(
 
     with decoder_worker() as worker:
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
-            producer_layout(block_len),
             pull_metas,
             {"d-req": ("xfer", resolved_ids)},
             consumer,

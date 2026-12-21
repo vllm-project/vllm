@@ -38,11 +38,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferId,
     TransferRegion,
     TransferRequest,
-    _compute_sender_transfer_plan,
     _lost_peer_monitor,
     _pp_mismatch_hides_packed_layers,
     _recv_unless_lost,
-    _validate_asymmetric_region_lengths,
     plan_transfer_descriptors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
@@ -867,7 +865,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                                     err_reqs,
                                     err_msg,
                                 ) = self._plan_reads(
-                                    meta,
                                     pull_metas,
                                     resolved,
                                     layout.consumer_regions,
@@ -1128,27 +1125,16 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         )
         if prepare_err is not None:
             return prepare_err, [], []
-        validation_err = _validate_asymmetric_region_lengths(
-            local_regions=producer_regions,
-            remote_regions=consumer_regions,
-            local_tp_size=meta.remote_tp_size,
-            remote_tp_size=self.tp_size,
-            producer_cache_replicated=meta.producer_cache_replicated,
-            total_num_kv_heads=self._total_num_kv_heads(),
-        )
-        return validation_err, consumer_regions, producer_regions
+        return None, consumer_regions, producer_regions
 
     def _plan_reads(
         self,
-        meta: MooncakeXferMetadata,
         pull_metas: dict[ReqId, PullReqMeta],
         resolved: dict[ReqId, tuple[TransferId, list[list[int]]]],
         consumer_regions: list[TransferRegion],
         producer_regions: list[TransferRegion],
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[ReqId], str | None]:
         """Plan one response batch into local and remote descriptors."""
-        total_num_kv_heads = self._total_num_kv_heads()
-
         requests = [
             TransferRequest(
                 key=d_req_id,
@@ -1161,21 +1147,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             if d_req_id in pull_metas
         ]
 
-        def plan(
-            producer_region: TransferRegion, consumer_region: TransferRegion
-        ) -> tuple[bool, int, int, int]:
-            # Plan the copy from the prefiller's side: it owns the bytes.
-            return _compute_sender_transfer_plan(
-                local_tp_rank=meta.remote_tp_rank,
-                local_tp_size=meta.remote_tp_size,
-                remote_tp_rank=self.tp_rank,
-                remote_tp_size=self.tp_size,
-                local_kv_block_len=producer_region.kv_block_len,
-                remote_kv_block_len=consumer_region.kv_block_len,
-                producer_cache_replicated=meta.producer_cache_replicated,
-                total_num_kv_heads=total_num_kv_heads,
-            )
-
         # The prefiller holds the bytes, so its blocks are the source side.
         remote_ptrs, local_ptrs, lengths, err_reqs, err_msg = plan_transfer_descriptors(
             requests,
@@ -1183,7 +1154,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             dst_regions=consumer_regions,
             group_specs=self.kv_cache_config.transfer_groups,
             blocks_per_logical=self._physical_blocks_per_logical_kv_block,
-            plan=plan,
         )
         return local_ptrs, remote_ptrs, lengths, err_reqs, err_msg
 

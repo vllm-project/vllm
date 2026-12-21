@@ -13,6 +13,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -53,12 +54,14 @@ from vllm.v1.request import Request
 from .test_mooncake_connector import (
     _allocate_kv_caches,
     _stub_worker_shutdown,
+    mooncake_register_worker,
     patch_worker_dependencies,
 )
 from .utils import (
     create_request,
     create_scheduler,
     create_vllm_config,
+    gdn_spec,
     maybe_update_block_size,
     set_mtp_config,
 )
@@ -880,3 +883,67 @@ def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
 
     count, _ = d_sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
     assert count == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("conv_dim", [0, 1], ids=["DS", "SD"])
+def test_gdn_tp_slicing(p_tp, d_tp, conv_dim):
+    """Each decoder gets its own Q, K, V and temporal shards in both directions."""
+    name = "model.layers.0.linear_attn"
+    parts = [
+        torch.arange(size * 3, dtype=torch.int16).view(size, 3) + 100 * i
+        for i, size in enumerate((8, 8, 16))
+    ]
+    temporal = torch.arange(64, dtype=torch.float32).view(8, 2, 4)
+
+    def register(tp, rank):
+        conv = torch.cat([part.chunk(tp)[rank] for part in parts]).movedim(0, conv_dim)
+        state = temporal.chunk(tp)[rank]
+        spec = gdn_spec(
+            block_size=16,
+            shapes=(tuple(conv.shape), tuple(state.shape)),
+            dtypes=(torch.float16, torch.float32),
+            conv_dim=conv_dim,
+        )
+        group = make_kv_cache_group([name], spec, manager_config=MambaManager.config())
+        config, caches = _allocate_kv_caches([group])
+        with mooncake_register_worker(config, tp_size=tp, tp_rank=rank) as (worker, _):
+            worker.register_kv_caches(caches)
+        page = caches[name][1].view(-1)
+        expected = torch.cat(
+            [x.contiguous().view(torch.int8).flatten() for x in (conv, state)]
+        )
+        return worker, page, expected
+
+    for d_rank in range(d_tp):
+        decoder, dst, expected = register(d_tp, d_rank)
+        dst.zero_()
+        meta = decoder._build_xfer_metadata({"d": ("x", [[1]])}, include_regions=True)
+        meta = msgspec.msgpack.decode(
+            msgspec.msgpack.encode(meta), type=MooncakeXferMetadata
+        )
+        for p_rank in range(p_tp):
+            producer, src, data = register(p_tp, p_rank)
+            src.copy_(data)
+            local, remote, error = producer._prepare_transfer_regions(meta)
+            assert error is None
+            layout = producer._build_xfer_metadata({}, include_regions=True)
+            reads, writes, error = decoder._prepare_transfer_regions(
+                layout, is_pull=True
+            )
+            assert error is None
+            assert (reads, writes) == (remote, local)
+            send = SendBlockMeta("p", "x", [[1]], asyncio.Event())
+            sources, targets, lengths, errors, message = asyncio.run(
+                producer._build_transfer_params([("d", send)], meta, local, remote)
+            )
+            assert not errors and message is None
+            for source, target, length in zip(sources, targets, lengths):
+                src_offset = int(source) - src.data_ptr()
+                dst_offset = int(target) - dst.data_ptr()
+                assert src_offset >= 0 and dst_offset >= 0
+                dst.narrow(0, dst_offset, int(length)).copy_(
+                    src.narrow(0, src_offset, int(length))
+                )
+        assert torch.equal(dst, expected)

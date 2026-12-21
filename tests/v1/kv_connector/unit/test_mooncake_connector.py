@@ -56,12 +56,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     _block_ids_for_region,
     _build_pending_block_slice,
     _coalesce_contiguous_transfer_regions,
-    _compute_sender_transfer_plan,
     _contiguous_runs,
     _has_opaque_packed_row,
     _normalize_paired_block_order,
     _pp_mismatch_hides_packed_layers,
-    _validate_asymmetric_region_lengths,
+    _tp_slices,
+    _validate_region_lengths,
     get_mooncake_bootstrap_addr,
     should_launch_bootstrap_server,
 )
@@ -105,6 +105,26 @@ def _stub_worker_shutdown(
     worker.shutdown = shutdown  # type: ignore[method-assign]
 
 
+def _gqa_views(tp, length):
+    heads = max(1, 4 // tp)
+    size = length // heads
+    return {"": (0, (1, heads, 1, size), (length, size, size, 1))}
+
+
+def _gqa_slices(p_tp, p_rank, p_len, d_tp, d_rank, d_len):
+    return _tp_slices(
+        TransferRegion("layer", 0, 0, p_len, p_len),
+        TransferRegion("layer", 0, 0, d_len, d_len),
+        _gqa_views(p_tp, p_len),
+        _gqa_views(d_tp, d_len),
+        tp_size=p_tp,
+        tp_rank=p_rank,
+        remote_tp_size=d_tp,
+        remote_tp_rank=d_rank,
+        receiving=False,
+    )
+
+
 @pytest.mark.parametrize(
     ("remote_tp_size", "expected_dst_offsets"),
     [
@@ -119,20 +139,18 @@ def test_sender_plan_replicated_gqa_tp8_to_smaller_tp(
     local_tp_rank,
 ):
     expected_dst_offset = expected_dst_offsets[local_tp_rank]
-    plan = _compute_sender_transfer_plan(
-        local_tp_rank=local_tp_rank,
-        local_tp_size=8,
-        remote_tp_rank=local_tp_rank // (8 // remote_tp_size),
-        remote_tp_size=remote_tp_size,
-        local_kv_block_len=65536,
-        remote_kv_block_len=262144 // remote_tp_size,
-        producer_cache_replicated=True,
-        total_num_kv_heads=4,
+    ranges = _gqa_slices(
+        8,
+        local_tp_rank,
+        65536,
+        remote_tp_size,
+        local_tp_rank // (8 // remote_tp_size),
+        262144 // remote_tp_size,
     )
     if expected_dst_offset is None:
-        assert not plan[0]
+        assert not ranges
     else:
-        assert plan == (True, 0, expected_dst_offset, 65536)
+        assert ranges == [(0, expected_dst_offset, 65536)]
 
 
 @pytest.mark.parametrize(
@@ -150,17 +168,15 @@ def test_sender_plan_gqa_to_replicated_tp8(
     remote_tp_rank,
 ):
     local_head_count = 4 // local_tp_size
-    plan = _compute_sender_transfer_plan(
-        local_tp_rank=remote_tp_rank // (8 // local_tp_size),
-        local_tp_size=local_tp_size,
-        remote_tp_rank=remote_tp_rank,
-        remote_tp_size=8,
-        local_kv_block_len=local_head_count * 65536,
-        remote_kv_block_len=65536,
-        producer_cache_replicated=False,
-        total_num_kv_heads=4,
+    ranges = _gqa_slices(
+        local_tp_size,
+        remote_tp_rank // (8 // local_tp_size),
+        local_head_count * 65536,
+        8,
+        remote_tp_rank,
+        65536,
     )
-    assert plan == (True, expected_src_offsets[remote_tp_rank], 0, 65536)
+    assert ranges == [(expected_src_offsets[remote_tp_rank], 0, 65536)]
 
 
 @pytest.mark.parametrize(
@@ -176,20 +192,12 @@ def test_region_length_validation_checks_replicated_gqa_heads(
     local_tp, remote_tp, local_len, remote_len, valid
 ):
     """Replicated heads must have matching, whole per-head payloads."""
-    local_region = TransferRegion("layer", 0, 0, local_len, local_len)
-    remote_region = TransferRegion("layer", 0, 0, remote_len, remote_len)
-
-    assert (
-        _validate_asymmetric_region_lengths(
-            local_regions=[local_region],
-            remote_regions=[remote_region],
-            local_tp_size=local_tp,
-            remote_tp_size=remote_tp,
-            producer_cache_replicated=local_tp > 4,
-            total_num_kv_heads=4,
-        )
-        is None
-    ) == valid
+    args = (local_tp, 0, local_len, remote_tp, 0, remote_len)
+    if valid:
+        assert _gqa_slices(*args) == [(0, 0, 65536)]
+    else:
+        with pytest.raises(NotImplementedError, match="do not shard"):
+            _gqa_slices(*args)
 
 
 def _make_test_kv_cache_config() -> KVCacheConfig:
@@ -3101,23 +3109,11 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
         kv_block_len=64,
         group_index=0,
     )
-    err = _validate_asymmetric_region_lengths(
-        local_regions=[packed],
-        remote_regions=[unpacked],
-        local_tp_size=1,
-        remote_tp_size=1,
-        producer_cache_replicated=False,
-    )
+    err = _validate_region_lengths([packed], [unpacked])
     assert err is not None
     assert "length mismatch" in err
 
-    count_err = _validate_asymmetric_region_lengths(
-        local_regions=[packed],
-        remote_regions=[unpacked, unpacked],
-        local_tp_size=1,
-        remote_tp_size=1,
-        producer_cache_replicated=False,
-    )
+    count_err = _validate_region_lengths([packed], [unpacked, unpacked])
     assert count_err is not None
     assert "region counts" in count_err
 
@@ -3634,6 +3630,26 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert worker._prepared_transfer_regions == {}
     worker._prepare_transfer_regions(meta)
     assert calls == 6
+
+
+def test_tp_slicing_validates_peer_views_before_copy():
+    name = "model.layers.0.self_attn"
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
+    )
+    config, caches = _allocate_kv_caches([make_kv_cache_group([name], spec)])
+    with mooncake_register_worker(config) as (worker, _):
+        worker.register_kv_caches(caches)
+    meta = worker._build_xfer_metadata({}, include_regions=True)
+    meta.remote_tp_size = 2
+    assert worker._prepare_transfer_regions(meta)[2] is None
+
+    meta.layer_meta_tensors = {}
+    _, _, error = worker._prepare_transfer_regions(meta)
+    assert error and "Missing or incompatible TP views" in error
+    meta.layer_meta_tensors = {name: {"": (spec.page_size_bytes, (1, 1), (1, 1))}}
+    _, _, error = worker._prepare_transfer_regions(meta)
+    assert error and "Invalid TP view" in error
 
 
 def test_prepare_transfer_regions_validates_kernel_splits():
@@ -4242,7 +4258,7 @@ async def test_packed_matching_layers_coalesce_to_one_copy():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("d_tp_size", [1, 4], ids=["p_tp2_d_tp1", "p_tp2_d_tp4"])
-async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
+async def test_kv_producer_heterogeneous_tp(d_tp_size):
     """Tests heterogeneous TP support in the producer transfer path.
 
     Verifies correct pointer and offset calculation when producer TP=2
@@ -4254,36 +4270,25 @@ async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
     """
     P_TP_SIZE = 2
     P_TP_RANK = 0
-    LOCAL_BLOCK_LEN = 4096
-
-    local_block_len = LOCAL_BLOCK_LEN
-    remote_block_len = LOCAL_BLOCK_LEN * P_TP_SIZE // d_tp_size
-
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = _make_worker_vllm_config("kv_producer")
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        prefill_connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            _make_test_kv_cache_config(),
-        )
-        prefill_worker = prefill_connector.connector_worker
-        assert prefill_worker is not None
-
-        # Override TP rank/size to simulate P TP=2
-        prefill_worker.tp_rank = P_TP_RANK
-        prefill_worker.tp_size = P_TP_SIZE
-        prefill_worker._tp_size[prefill_worker.engine_id] = P_TP_SIZE
-        prefill_worker.transfer_topo.tp_rank = P_TP_RANK
-        prefill_worker.transfer_topo.tp_size = P_TP_SIZE
-
-        prefill_worker.kv_caches_base_addr = [0x1000]
-        prefill_worker.block_len_per_layer = [local_block_len]
-        prefill_worker.kv_block_len_per_layer = [local_block_len]
-        prefill_worker.registered_layer_names = ["model.layers.0.self_attn"]
-        prefill_worker.registered_layer_indices = [0]
-
+    name = "model.layers.0.self_attn"
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float16
+    )
+    config, caches = _allocate_kv_caches(
+        [make_kv_cache_group([name], spec)], num_blocks=32
+    )
+    local_block_len = spec.page_size_bytes
+    remote_block_len = local_block_len * P_TP_SIZE // d_tp_size
+    with (
+        mooncake_register_worker(config, kv_role="kv_producer", tp_size=P_TP_SIZE) as (
+            prefill_worker,
+            _,
+        ),
+        # Skip starting the network listener during registration.
+        patch.object(prefill_worker, "is_kv_consumer", True),
+    ):
+        prefill_worker.register_kv_caches(caches)
+    with patch_worker_dependencies():
         origin_sender_loop = prefill_worker.sender_loop
         prefill_worker.sender_loop = asyncio.get_event_loop()
 
@@ -4331,6 +4336,15 @@ async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
                             remote_block_ids,
                         )
                     },
+                    layer_meta_tensors={
+                        name: {
+                            "": (
+                                0,
+                                (1, 4 // d_tp_size, 16, 128),
+                                (remote_block_len, 2048, 128, 1),
+                            )
+                        }
+                    },
                     remote_tp_size=d_tp_size,
                     remote_tp_rank=d_rank,
                 )
@@ -4367,7 +4381,7 @@ async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
                     expected_dst_off = 0
                     expected_xfer_len = remote_block_len
 
-                local_region_base = 0x1000
+                local_region_base = caches[name].data_ptr()
                 remote_region_base = 0x2000
                 for blk_idx, (lblk, rblk) in enumerate(zip(flat_local, flat_remote)):
                     assert src_ptrs[blk_idx] == (
@@ -4431,7 +4445,6 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker.finished_sending_reqs = set()
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.handshake_target_ranks.return_value = [0]
-    worker._producer_cache_is_replicated = lambda: False
     worker._prepare_transfer_regions = lambda _meta: ([], [], None)
     worker._build_transfer_params = AsyncMock(
         return_value=(

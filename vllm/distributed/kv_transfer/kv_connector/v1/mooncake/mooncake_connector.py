@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import itertools
+import math
 import os
 import queue
 import resource
@@ -10,7 +11,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Empty, SimpleQueue
@@ -29,8 +30,15 @@ from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
+    SerializedLayerMetaTensors,
     TransferTopology,
+    byte_view,
+    coalesce_byte_ranges,
+    contiguous_byte_ranges,
+    deserialize_layer_meta_tensors,
     get_current_attn_backends,
+    pair_shards,
+    serialize_layer_meta_tensors,
     sliding_window_transfer_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -237,27 +245,6 @@ def _contiguous_runs(
     return starts, np.diff(np.append(starts, len(src_ids)))
 
 
-def _get_tp_ratio(local_tp_size: int, remote_tp_size: int) -> int:
-    """Return the TP ratio used by heterogeneous TP transfer planning.
-
-    Positive values mean one local rank maps into a larger remote KV region.
-    Negative values mean one local rank must gather from multiple remote KV
-    regions.
-    """
-    if local_tp_size >= remote_tp_size:
-        assert local_tp_size % remote_tp_size == 0, (
-            f"Local tensor parallel size {local_tp_size} is not divisible "
-            f"by remote tensor parallel size {remote_tp_size}."
-        )
-        return local_tp_size // remote_tp_size
-
-    assert remote_tp_size % local_tp_size == 0, (
-        f"Remote tensor parallel size {remote_tp_size} is not divisible "
-        f"by local tensor parallel size {local_tp_size}."
-    )
-    return -(remote_tp_size // local_tp_size)
-
-
 def _expand_transfer_regions(
     base_addrs: list[int],
     block_lens: list[int],
@@ -331,133 +318,60 @@ def _expand_transfer_regions(
     return regions
 
 
-def _compute_sender_transfer_plan(
-    local_tp_rank: int,
-    local_tp_size: int,
+def _tp_slices(
+    local: TransferRegion,
+    remote: TransferRegion,
+    local_views: SerializedLayerMetaTensors,
+    remote_views: SerializedLayerMetaTensors,
+    *,
+    tp_size: int,
+    tp_rank: int,
+    remote_tp_size: int,
     remote_tp_rank: int,
-    remote_tp_size: int,
-    local_kv_block_len: int,
-    remote_kv_block_len: int,
-    producer_cache_replicated: bool,
-    total_num_kv_heads: int | None = None,
-) -> tuple[bool, int, int, int]:
-    """Plan one producer-rank to one consumer-rank copy for heterogeneous TP."""
-    tp_ratio = _get_tp_ratio(local_tp_size, remote_tp_size)
-
-    if tp_ratio == 1:
-        return True, 0, 0, local_kv_block_len
-
-    if total_num_kv_heads is not None:
-        consumer_cache_replicated = remote_tp_size > total_num_kv_heads
-        if producer_cache_replicated != consumer_cache_replicated:
-            local_head_count = max(total_num_kv_heads // local_tp_size, 1)
-            local_replica_count = max(local_tp_size // total_num_kv_heads, 1)
-
-            local_head = local_tp_rank * total_num_kv_heads // local_tp_size
-            remote_head = remote_tp_rank * total_num_kv_heads // remote_tp_size
-            bytes_per_head = local_kv_block_len // local_head_count
-
-            return (
-                local_tp_rank % local_replica_count == 0,
-                max(remote_head - local_head, 0) * bytes_per_head,
-                max(local_head - remote_head, 0) * bytes_per_head,
-                bytes_per_head,
-            )
-
-    if tp_ratio > 0:
-        if producer_cache_replicated:
-            return local_tp_rank % tp_ratio == 0, 0, 0, local_kv_block_len
-        return (
-            True,
-            0,
-            (local_tp_rank % tp_ratio) * local_kv_block_len,
-            local_kv_block_len,
-        )
-
-    if producer_cache_replicated:
-        return True, 0, 0, local_kv_block_len
-
-    ratio_abs = -tp_ratio
-    return (
-        True,
-        (remote_tp_rank % ratio_abs) * remote_kv_block_len,
-        0,
-        remote_kv_block_len,
+    receiving: bool,
+) -> list[tuple[int, int, int]]:
+    """Byte ranges relative to the local and remote kernel blocks."""
+    if not local_views or local_views.keys() != remote_views.keys():
+        raise ValueError(f"Missing or incompatible TP views for {local.layer_name}")
+    for region, views in ((local, local_views), (remote, remote_views)):
+        for offset, shape, strides in views.values():
+            if (
+                len(shape) < 2
+                or len(shape) != len(strides)
+                or shape[0] != 1
+                or min(shape) <= 0
+                or min(strides) < 0
+                or math.prod(shape) > region.kv_block_len
+                or region.kv_block_len > region.block_len
+                or offset < 0
+                or offset + sum((d - 1) * s for d, s in zip(shape, strides))
+                >= region.kv_block_len
+            ):
+                raise ValueError(f"Invalid TP view for {region.layer_name}")
+    pairs = pair_shards(
+        deserialize_layer_meta_tensors(local_views),
+        tp_size,
+        tp_rank,
+        deserialize_layer_meta_tensors(remote_views),
+        remote_tp_size,
+        receiving=receiving,
+    )
+    return coalesce_byte_ranges(
+        sorted(contiguous_byte_ranges(pairs.get(remote_tp_rank, [])))
     )
 
 
-def _can_coalesce_block_transfers(
-    local_region_block_len: int,
-    remote_region_block_len: int,
-    src_region_offset: int,
-    dst_region_offset: int,
-    transfer_len: int,
-) -> bool:
-    """Whether a contiguous block group can be emitted as one larger copy."""
-    return (
-        src_region_offset == 0
-        and dst_region_offset == 0
-        and transfer_len == local_region_block_len
-        and transfer_len == remote_region_block_len
-    )
-
-
-def _validate_asymmetric_region_lengths(
-    local_regions: list[TransferRegion],
-    remote_regions: list[TransferRegion],
-    local_tp_size: int,
-    remote_tp_size: int,
-    producer_cache_replicated: bool,
-    total_num_kv_heads: int | None = None,
+def _validate_region_lengths(
+    local: list[TransferRegion], remote: list[TransferRegion]
 ) -> str | None:
-    """Validate transfer-region metadata for a fixed producer/consumer pair.
-
-    This checks registered KV regions, not per-request block counts. A region
-    corresponds to one registered KV tensor, or one K/V half after expansion
-    for layouts that store K and V together.
-    """
-    if len(local_regions) != len(remote_regions):
-        return (
-            "Mooncake asymmetric TP requires matching KV region counts between "
-            "producer and consumer."
-        )
-
-    if total_num_kv_heads is not None:
-        # TP ranks beyond the KV-head count replicate existing shards.
-        local_tp_size = min(local_tp_size, total_num_kv_heads)
-        remote_tp_size = min(remote_tp_size, total_num_kv_heads)
-    elif producer_cache_replicated:
-        return None
-
-    tp_ratio = _get_tp_ratio(local_tp_size, remote_tp_size)
-    for idx, (local_region, remote_region) in enumerate(
-        zip(local_regions, remote_regions)
-    ):
-        if tp_ratio == 1:
-            if local_region.kv_block_len != remote_region.kv_block_len:
-                return (
-                    "Mooncake KV region length mismatch for homogeneous TP at "
-                    f"region {idx}: local={local_region.kv_block_len}, "
-                    f"remote={remote_region.kv_block_len}."
-                )
-        elif tp_ratio > 0:
-            if remote_region.kv_block_len != local_region.kv_block_len * tp_ratio:
-                return (
-                    "Mooncake destination KV region length does not match the "
-                    "producer TP ratio at region "
-                    f"{idx}: local={local_region.kv_block_len}, "
-                    f"remote={remote_region.kv_block_len}, tp_ratio={tp_ratio}."
-                )
-        else:
-            ratio_abs = -tp_ratio
-            if local_region.kv_block_len != remote_region.kv_block_len * ratio_abs:
-                return (
-                    "Mooncake source KV region length does not match the "
-                    "consumer TP ratio at region "
-                    f"{idx}: local={local_region.kv_block_len}, "
-                    f"remote={remote_region.kv_block_len}, tp_ratio={tp_ratio}."
-                )
-
+    if len(local) != len(remote):
+        return "Mooncake requires matching KV region counts."
+    for src, dst in zip(local, remote):
+        if src.kv_block_len != dst.kv_block_len:
+            return (
+                f"Mooncake KV region length mismatch for {src.layer_name}: "
+                f"local={src.kv_block_len}, remote={dst.kv_block_len}."
+            )
     return None
 
 
@@ -835,7 +749,6 @@ def plan_transfer_descriptors(
     dst_regions: Sequence[TransferRegion],
     group_specs: Sequence["KVCacheGroup"],
     blocks_per_logical: Sequence[int],
-    plan: Callable[[TransferRegion, TransferRegion], tuple[bool, int, int, int]],
 ) -> tuple[
     NDArray[np.uint64],
     NDArray[np.uint64],
@@ -857,8 +770,6 @@ def plan_transfer_descriptors(
         group_specs: KV cache groups of the local worker.
         blocks_per_logical: Kernel blocks that serve one logical block, per
             KV cache group.
-        plan: Callback returning whether to transfer at all, the source byte
-            offset, the destination byte offset and the copy length.
 
     Returns:
         Source pointers, destination pointers, copy lengths, the request ids
@@ -873,7 +784,7 @@ def plan_transfer_descriptors(
     groups_match = _groups_match(src_regions, dst_regions)
 
     for request in requests:
-        if not any(request.dst_block_ids):
+        if not src_regions or not any(request.dst_block_ids):
             # No blocks to copy: the transfer only releases the source's blocks.
             continue
 
@@ -955,28 +866,8 @@ def plan_transfer_descriptors(
             if len(dst_ids) == 0:
                 continue
 
-            should_transfer, src_offset, dst_offset, transfer_len = plan(
-                src_region, dst_region
-            )
-            if not should_transfer:
-                # A replicated source cache: another rank holds these bytes.
-                continue
-
-            assert src_offset + transfer_len <= src_region.kv_block_len, (
-                "Computed transfer offset exceeds the source KV block size."
-            )
-            assert dst_offset + transfer_len <= dst_region.kv_block_len, (
-                "Computed transfer offset exceeds the destination KV block size."
-            )
-            # Collapse a contiguous block run into one larger descriptor when
-            # every block in it copies the same byte range.
-            if _can_coalesce_block_transfers(
-                local_region_block_len=src_region.block_len,
-                remote_region_block_len=dst_region.block_len,
-                src_region_offset=src_offset,
-                dst_region_offset=dst_offset,
-                transfer_len=transfer_len,
-            ):
+            transfer_len = src_region.kv_block_len
+            if transfer_len == src_region.block_len == dst_region.block_len:
                 src_ids = src_ids[run_starts]
                 dst_ids = dst_ids[run_starts]
                 request_len.append(run_lens.astype(np.uint64) * np.uint64(transfer_len))
@@ -984,11 +875,11 @@ def plan_transfer_descriptors(
                 request_len.append(np.full(len(src_ids), transfer_len, dtype=np.uint64))
             request_src.append(
                 src_ids.astype(np.uint64) * np.uint64(src_region.block_len)
-                + np.uint64(src_region.base_addr + src_offset)
+                + np.uint64(src_region.base_addr)
             )
             request_dst.append(
                 dst_ids.astype(np.uint64) * np.uint64(dst_region.block_len)
-                + np.uint64(dst_region.base_addr + dst_offset)
+                + np.uint64(dst_region.base_addr)
             )
 
         if error is not None:
@@ -2332,10 +2223,10 @@ class MooncakeConnectorWorker:
         self._kv_unregistered = False
         # Aligned regions depend only on the peer's registered layout.
         # The third item is an error string when alignment cannot proceed.
-        self._prepared_transfer_regions: dict[
+        self._prepared_transfer_regions: OrderedDict[
             tuple,
             tuple[list[TransferRegion], list[TransferRegion], str | None],
-        ] = {}
+        ] = OrderedDict()
         # (host, port, tp_rank, pp_size, tp_size, layout_id) -> regions, in LRU
         # order. Filled only after a pull that actually carried the layout.
         self._layout_by_peer: OrderedDict[
@@ -2354,6 +2245,7 @@ class MooncakeConnectorWorker:
 
         self.kv_caches_base_addr: list[int] = []
         self.device_kv_caches: dict[str, torch.Tensor] = {}
+        self._layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
         # P holds a finished request's blocks for kv_lease_duration seconds,
         # and each renewal from D moves the deadline to at least 2/3 of that
@@ -2838,25 +2730,6 @@ class MooncakeConnectorWorker:
                 )
                 await sock.send_multipart((identity, self._encoder.encode(response)))
                 return
-        validation_err = _validate_asymmetric_region_lengths(
-            local_regions=local_regions,
-            remote_regions=remote_regions,
-            local_tp_size=self.tp_size,
-            remote_tp_size=meta.remote_tp_size,
-            producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=(
-                None
-                if self.use_mla or self.kv_cache_config.has_mamba_layers
-                else self.transfer_topo.total_num_kv_heads
-            ),
-        )
-        if validation_err is not None:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=validation_err,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
         expired_reqs: list[ReqId] = []
         for d_req_id, (transfer_id, _) in meta.req_blocks.items():
             if transfer_id not in self.reqs_need_send:
@@ -3109,12 +2982,6 @@ class MooncakeConnectorWorker:
             dst_regions=remote_regions,
             group_specs=self.kv_cache_config.transfer_groups,
             blocks_per_logical=self._physical_blocks_per_logical_kv_block,
-            plan=lambda src, dst: self._get_sender_transfer_plan(
-                local_kv_block_len=src.kv_block_len,
-                remote_kv_block_len=dst.kv_block_len,
-                remote_tp_rank=agent_meta.remote_tp_rank,
-                remote_tp_size=agent_meta.remote_tp_size,
-            ),
         )
         err_reqs.extend(plan_err_reqs)
         return src_ptrs, dst_ptrs, lengths, err_reqs, err_msg or plan_err_msg
@@ -3218,7 +3085,6 @@ class MooncakeConnectorWorker:
         self,
         local_blocks: list[list[int]],
         remote_blocks: list[list[int]],
-        agent_meta: MooncakeXferMetadata,
         local_regions: list[TransferRegion],
         remote_regions: list[TransferRegion],
         block_runs: BlockRuns | None = None,
@@ -3247,42 +3113,8 @@ class MooncakeConnectorWorker:
             if len(local_ids) == 0:
                 continue
 
-            (
-                should_transfer,
-                src_region_offset,
-                dst_region_offset,
-                transfer_len,
-            ) = self._get_sender_transfer_plan(
-                local_kv_block_len=local_region.kv_block_len,
-                remote_kv_block_len=remote_region.kv_block_len,
-                remote_tp_rank=agent_meta.remote_tp_rank,
-                remote_tp_size=agent_meta.remote_tp_size,
-            )
-            if not should_transfer:
-                # Replicated KV cache: only one producer rank in the TP group
-                # needs to send the actual bytes for this paired decoder rank.
-                # TODO: Account for replicated producer KV in
-                # get_target_remote_ranks() so we can avoid sending
-                # unnecessary ZMQ requests and remove this branch.
-                continue
-
-            assert src_region_offset + transfer_len <= local_region.kv_block_len, (
-                "Computed source transfer region exceeds local KV block size."
-            )
-            assert dst_region_offset + transfer_len <= remote_region.kv_block_len, (
-                "Destination transfer region exceeds remote KV block size."
-            )
-            # Collapse one contiguous block group into a single larger
-            # transfer descriptor when the per-block copy is identical.
-            can_coalesce = _can_coalesce_block_transfers(
-                local_region_block_len=local_region.block_len,
-                remote_region_block_len=remote_region.block_len,
-                src_region_offset=src_region_offset,
-                dst_region_offset=dst_region_offset,
-                transfer_len=transfer_len,
-            )
-
-            if can_coalesce:
+            transfer_len = local_region.kv_block_len
+            if transfer_len == local_region.block_len == remote_region.block_len:
                 local_ids = local_ids[run_starts]
                 remote_ids = remote_ids[run_starts]
                 length_chunks.append(
@@ -3294,11 +3126,11 @@ class MooncakeConnectorWorker:
                 )
             src_chunks.append(
                 local_ids.astype(np.uint64) * np.uint64(local_region.block_len)
-                + np.uint64(local_region.base_addr + src_region_offset)
+                + np.uint64(local_region.base_addr)
             )
             dst_chunks.append(
                 remote_ids.astype(np.uint64) * np.uint64(remote_region.block_len)
-                + np.uint64(remote_region.base_addr + dst_region_offset)
+                + np.uint64(remote_region.base_addr)
             )
 
         return (
@@ -3422,6 +3254,7 @@ class MooncakeConnectorWorker:
         self.registered_group_indices = []
         self.region_shared_groups = []
         self.region_row_offsets = []
+        self._layer_meta_tensors = {}
         self.opaque_packed_storages = set()
         self._prepared_transfer_regions.clear()
         self._layout_by_peer.clear()
@@ -3463,6 +3296,11 @@ class MooncakeConnectorWorker:
             group_index = config.transfer_group_index_by_layer[layer_name]
             group = config.transfer_groups[group_index]
             page_spans = memory.layer_spans[layer_name]
+            if len(page_spans) == 1 and layer_spec.has_layer_views:
+                block = byte_view(kv_caches[layer_name][:1])
+                self._layer_meta_tensors[layer_name] = serialize_layer_meta_tensors(
+                    layer_spec.slice_for_tp_transfer(block)
+                )
             pool = page_spans[0].pool
             if not (skip_host and group.host_resident) and pool not in registered_pools:
                 registered_pools.append(pool)
@@ -4242,8 +4080,40 @@ class MooncakeConnectorWorker:
                 self.record_send_reqs(metadata), self.sender_loop
             )
 
-    def _producer_cache_is_replicated(self) -> bool:
-        return self.transfer_topo.local_replicates_kv_cache
+    def _slice_tp_regions(
+        self,
+        meta: MooncakeXferMetadata,
+        local: list[TransferRegion],
+        remote: list[TransferRegion],
+        *,
+        receiving: bool,
+    ) -> tuple[list[TransferRegion], list[TransferRegion]]:
+        """Fold TP offsets into region addresses once, before pairing block ids."""
+        ours: list[TransferRegion] = []
+        theirs: list[TransferRegion] = []
+        for src, dst in zip(local, remote, strict=True):
+            name = src.layer_name
+            ranges = _tp_slices(
+                src,
+                dst,
+                self._layer_meta_tensors.get(name, {}),
+                meta.layer_meta_tensors.get(name, {}),
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                remote_tp_size=meta.remote_tp_size,
+                remote_tp_rank=meta.remote_tp_rank,
+                receiving=receiving,
+            )
+            for offset, other_offset, size in ranges:
+                ours.append(
+                    replace(src, base_addr=src.base_addr + offset, kv_block_len=size)
+                )
+                theirs.append(
+                    replace(
+                        dst, base_addr=dst.base_addr + other_offset, kv_block_len=size
+                    )
+                )
+        return ours, theirs
 
     def _build_local_transfer_regions(self) -> tuple[list[TransferRegion], str | None]:
         """Expand this worker's registered cache views into transfer regions."""
@@ -4290,11 +4160,6 @@ class MooncakeConnectorWorker:
         if consumer_needs_draft and not producer_has_draft:
             msg = "Missing draft context KV. Configure the same drafter on prefill."
             return [], [], msg
-        producer_replicated = (
-            meta.producer_cache_replicated
-            if is_pull
-            else self._producer_cache_is_replicated()
-        )
         cache_key = (
             meta.remote_hostname,
             meta.remote_port,
@@ -4311,10 +4176,16 @@ class MooncakeConnectorWorker:
             tuple(meta.registered_row_offsets),
             tuple(meta.physical_blocks_per_group),
             is_pull,
-            producer_replicated,
+            tuple(
+                (name, tuple(views.items()))
+                for name, views in meta.layer_meta_tensors.items()
+            )
+            if self.tp_size != meta.remote_tp_size
+            else (),
         )
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
+            self._prepared_transfer_regions.move_to_end(cache_key)
             # A new layout_id can carry a layout this cache already holds.
             if not is_pull:
                 self._remember_peer_layout(meta, cached)
@@ -4327,6 +4198,8 @@ class MooncakeConnectorWorker:
         ) -> tuple[list[TransferRegion], list[TransferRegion], str | None]:
             prepared = (local, remote, err)
             self._prepared_transfer_regions[cache_key] = prepared
+            if len(self._prepared_transfer_regions) > _MAX_PEER_LAYOUTS:
+                self._prepared_transfer_regions.popitem(last=False)
             return prepared
 
         local_regions, local_err = self._build_local_transfer_regions()
@@ -4385,13 +4258,14 @@ class MooncakeConnectorWorker:
         )
         if head_err is not None:
             return finish([], [], head_err)
-        # Hetero TP indexes kv_block_len as one head-sharded payload. A merged
-        # multi-layer span would land that offset on the wrong layer.
-        # Replicated KV keeps that offset at 0. MLA is replicated in practice;
-        # gating on use_mla alone would promote and then fail the length check
-        # for a non-replicated MLA rank with tp_ratio != 1.
-        tp_ratio = _get_tp_ratio(self.tp_size, meta.remote_tp_size)
-        if groups_match and (tp_ratio == 1 or producer_replicated):
+        if self.tp_size != meta.remote_tp_size:
+            try:
+                local_regions, remote_regions = self._slice_tp_regions(
+                    meta, local_regions, remote_regions, receiving=is_pull
+                )
+            except (ValueError, RuntimeError, OverflowError) as exc:
+                return finish([], [], str(exc))
+        elif groups_match:
             covered_both_sides = len(local_regions) == len(pre_align_local) and len(
                 remote_regions
             ) == len(pre_align_remote)
@@ -4406,8 +4280,9 @@ class MooncakeConnectorWorker:
                 n_aligned,
                 len(local_regions),
             )
-        prepared = (local_regions, remote_regions, None)
-        self._prepared_transfer_regions[cache_key] = prepared
+        if err := _validate_region_lengths(local_regions, remote_regions):
+            return finish([], [], err)
+        prepared = finish(local_regions, remote_regions, None)
         if not is_pull:
             self._remember_peer_layout(meta, prepared)
         return prepared
@@ -4503,7 +4378,7 @@ class MooncakeConnectorWorker:
             remote_tp_rank=self.tp_rank,
             remote_pp_size=self.pp_size,
             physical_blocks_per_group=list(self._physical_blocks_per_logical_kv_block),
-            producer_cache_replicated=self._producer_cache_is_replicated(),
+            producer_cache_replicated=self.transfer_topo.local_replicates_kv_cache,
             layout_id=self._kv_layout_id,
             req_blocks=req_blocks,
             kv_caches_base_addr=[],
@@ -4517,6 +4392,7 @@ class MooncakeConnectorWorker:
             read_lease_timeout_s=read_lease_timeout_s,
         )
         if include_regions:
+            meta.layer_meta_tensors = self._layer_meta_tensors
             meta.kv_caches_base_addr = self.kv_caches_base_addr
             meta.block_lens = self.block_len_per_layer
             meta.kv_block_lens = self.kv_block_len_per_layer
@@ -4579,29 +4455,6 @@ class MooncakeConnectorWorker:
             group_indices=group_indices,
             shared_group_ids=shared_group_ids,
             row_offsets=row_offsets,
-        )
-
-    def _total_num_kv_heads(self) -> int | None:
-        if self.use_mla or self.kv_cache_config.has_mamba_layers:
-            return None
-        return self.transfer_topo.total_num_kv_heads
-
-    def _get_sender_transfer_plan(
-        self,
-        local_kv_block_len: int,
-        remote_kv_block_len: int,
-        remote_tp_rank: int,
-        remote_tp_size: int,
-    ) -> tuple[bool, int, int, int]:
-        return _compute_sender_transfer_plan(
-            local_tp_rank=self.tp_rank,
-            local_tp_size=self.tp_size,
-            remote_tp_rank=remote_tp_rank,
-            remote_tp_size=remote_tp_size,
-            local_kv_block_len=local_kv_block_len,
-            remote_kv_block_len=remote_kv_block_len,
-            producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=self._total_num_kv_heads(),
         )
 
     def _init_layerwise_state(self) -> None:
@@ -4812,23 +4665,12 @@ class MooncakeConnectorWorker:
             )
             for local_region, region in zip(local, remote, strict=True)
         ]
-        if (self.tp_size == meta.remote_tp_size or self.use_mla) and any(
-            p.kv_block_len != d.kv_block_len for p, d in zip(local, remote)
-        ):
-            raise ValueError("Peer cache component payload lengths differ")
-        error = self._validate_head_resharding_layout(
-            meta.remote_tp_size, local
-        ) or _validate_asymmetric_region_lengths(
-            local_regions=local,
-            remote_regions=remote,
-            local_tp_size=self.tp_size,
-            remote_tp_size=meta.remote_tp_size,
-            producer_cache_replicated=self._producer_cache_is_replicated(),
-            total_num_kv_heads=(
-                None if self.use_mla else self.transfer_topo.total_num_kv_heads
-            ),
-        )
+        error = self._validate_head_resharding_layout(meta.remote_tp_size, local)
         if error:
+            raise ValueError(error)
+        if self.tp_size != meta.remote_tp_size:
+            return self._slice_tp_regions(meta, local, remote, receiving=False)
+        if error := _validate_region_lengths(local, remote):
             raise ValueError(error)
         return local, remote
 
@@ -4999,7 +4841,6 @@ class MooncakeConnectorWorker:
         return self._build_block_descriptors(
             [list(group) for group in task.block_ids],
             [list(group) for group in task.remote_block_ids],
-            task.destination.meta,
             local,
             remote,
             block_runs,
