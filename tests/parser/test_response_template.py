@@ -1601,3 +1601,48 @@ def test_fast_tokenizer_parses_token_ids(gemma4_fast_tokenizer):
         text, request(stop=["never"]), model_output_token_ids=generation
     )
     assert reasoning == "I may write "
+
+
+def test_fast_tokenizer_drops_trimmed_stop_token(gemma4_fast_tokenizer):
+    """A stop token excluded from the detokenized text stays out of the parsed
+    answer, even when the output spells that token out just before stopping."""
+    tokenizer = gemma4_fast_tokenizer
+    template = {
+        "start_anchor": "<|turn>model\n",
+        "fields": {
+            "reasoning_content": {"open": "<|channel>thought\n", "close": "<channel|>"},
+            "content": {},
+        },
+    }
+    eos = tokenizer.convert_tokens_to_ids("<turn|>")
+    answer = tokenizer.encode("Say <turn|>", split_special_tokens=True)
+    generation = answer + [eos]
+
+    def parser():
+        return ResponseTemplateParser(tokenizer, response_template=template)
+
+    # Non-streaming: detokenizer excluded `<turn|>` from text, kept it in ids.
+    _, content, _ = parser().parse(
+        "Say <turn|>", request(), model_output_token_ids=generation
+    )
+    assert content == "Say <turn|>"
+
+    # Streaming: excluded stop token arrives alone or coalesced with text.
+    for chunks in (
+        [("Say <turn|>", answer, False), ("", [eos], True)],
+        [("Say <turn|>", generation, True)],
+    ):
+        streaming = parser()
+        deltas = [
+            streaming.parse_delta(text, ids, request(), finished=done)
+            for text, ids, done in chunks
+        ]
+        assert "".join(d.content or "" for d in deltas if d) == "Say <turn|>"
+
+    # When `include_stop_str_in_output` keeps the stop token in text, keep it.
+    _, content, _ = parser().parse(
+        "Say <turn|><turn|>",
+        request(include_stop_str_in_output=True),
+        model_output_token_ids=generation,
+    )
+    assert content == "Say <turn|><turn|>"

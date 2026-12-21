@@ -1094,3 +1094,31 @@ fn spelled_out_control_tokens_in_the_prompt_stay_text() {
     let events = parse_ids(&template, &tokenizer, &prompt, &ids);
     assert_eq!(message(&events), json!({"content": ", then answer."}));
 }
+
+#[test]
+fn reset_strips_markers_and_keeps_tail_attributions() {
+    let (template, tokenizer) = with_control_tokens(
+        gemma4_template(),
+        &["<|tool_call>", "<tool_call|>", "<|\"|>"],
+    );
+    let mut parser = HfUnifiedParser::new(template, &[], tokenizer.clone());
+    parser.initialize(&[]).unwrap();
+    // An unclosed tool call whose body spells `<tool_call|>` and ends with a
+    // partial control-token prefix `<tool` held in `tail`.
+    let ids = [
+        tokenizer.encode("<|tool_call>", false).unwrap(),
+        tokenizer.encode_ordinary("call:f{a:<tool_call|>x<tool").unwrap(),
+    ]
+    .concat();
+    let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+    let mut output = UnifiedParserOutput::default();
+    for &id in &ids {
+        decoder.push_token(id).unwrap();
+        while let Some(chunk) = decoder.next_chunk() {
+            parser.parse_into(chunk, &mut output).unwrap();
+        }
+    }
+    let raw = parser.reset();
+    assert_eq!(raw.text, "<|tool_call>call:f{a:<tool_call|>x<tool");
+    assert_eq!(raw.attributions.len(), ids.len());
+}

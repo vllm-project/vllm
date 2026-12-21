@@ -12,6 +12,7 @@ from math import inf
 from typing import TYPE_CHECKING, Any, cast
 
 from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
+from tokenizers.decoders import DecodeStream
 
 from vllm.entrypoints.generate.base.protocol import (
     DeltaFunctionCall,
@@ -30,7 +31,11 @@ from vllm.parser.chat_parsing.response_templates import (
     ResponseTemplate,
     load_response_template,
 )
-from vllm.parser.chat_parsing.token_ids import TokenIdDecoder, strip_markers
+from vllm.parser.chat_parsing.token_ids import (
+    _CONTEXT_IDS,
+    TokenIdDecoder,
+    strip_markers,
+)
 from vllm.parser.response_template_grammar import message_start_anchors
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
 from vllm.renderers.chat_utils import make_tool_call_id
@@ -496,11 +501,13 @@ class _ResponseStream:
         parse_reasoning: bool,
         include_reasoning: bool,
         parse_tools: bool,
+        include_stop_str_in_output: bool = False,
         new_tool_call_id: Callable[[str], str],
     ) -> None:
         self.parse_reasoning = parse_reasoning
         self.include_reasoning = include_reasoning
         self.parse_tools = parse_tools
+        self.include_stop_str_in_output = include_stop_str_in_output
         self.new_tool_call_id = new_tool_call_id
         self.template = template
         self.tokenizer = tokenizer
@@ -528,6 +535,13 @@ class _ResponseStream:
         the text they decode to as `decoded` when known."""
         if self._finalized:
             return None
+        if (
+            finished
+            and not self.include_stop_str_in_output
+            and not isinstance(output, str)
+            and decoded is not None
+        ):
+            output = self._without_trimmed_stop(list(output), decoded)
         delta = _DeltaBuilder()
         self._route(self._track(self.parser.feed(output, decoded)), delta)
         if finished:
@@ -539,6 +553,62 @@ class _ResponseStream:
                 events = self.parser.feed(rest)
                 self._route(self._track(events + self.parser.finalize()[1]), delta)
         return delta.build()
+
+    def _without_trimmed_stop(self, token_ids: list[int], decoded: str) -> list[int]:
+        """Drop a terminal stop token that the detokenizer excluded from
+        `decoded` while keeping in `token_ids`."""
+        decoder = self.parser._decoder
+        if decoder is None or not token_ids or self.tokenizer is None:
+            return token_ids
+        tokenizer = cast(Any, self.tokenizer)
+        added_tokens = tokenizer.added_tokens_decoder
+        last_id = token_ids[-1]
+        added = added_tokens.get(last_id)
+        if added is None or not added.content:
+            return token_ids
+        spelling = added.content
+        if not decoded.endswith(spelling):
+            return token_ids[:-1]
+        if len(token_ids) == 1:
+            return token_ids
+        prev = token_ids[:-1]
+        backend = tokenizer.backend_tokenizer
+        ctx = (decoder._context + prev)[-_CONTEXT_IDS:]
+        step = (
+            spelling
+            if prev[-1] in added_tokens
+            else DecodeStream(ids=ctx, skip_special_tokens=False).step(backend, last_id)
+            or ""
+        )
+        if not step or not decoded.endswith(step):
+            step = spelling
+        tail_start = len(decoded)
+        while tail_start >= len(step) and decoded.endswith(step, 0, tail_start):
+            tail_start -= len(step)
+        need = len(decoded) - tail_start + 1
+        window = 16
+        while True:
+            start = max(0, len(prev) - window)
+            prefix = (decoder._context + prev[:start])[-_CONTEXT_IDS:]
+            stream = DecodeStream(ids=prefix, skip_special_tokens=False)
+            pieces: list[str] = []
+            last_added = bool(prefix) and prefix[-1] in added_tokens
+            for tid in prev[start:]:
+                piece = stream.step(backend, tid) or ""
+                is_added = tid in added_tokens
+                if is_added and last_added:
+                    piece = added_tokens[tid].content
+                pieces.append(piece)
+                last_added = is_added
+            prev_text = "".join(pieces)
+            if len(prev_text) >= need or start == 0:
+                break
+            window *= 4
+        if decoded.endswith(prev_text + step):
+            return token_ids
+        if decoded.endswith(prev_text):
+            return prev
+        return token_ids
 
     def _track(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Follow the open region, and add a text field's `join` separator as a
@@ -863,7 +933,7 @@ class ResponseTemplateParser(Parser):
                 request,
                 enable_auto_tools=self._enable_auto_tools,
                 include_reasoning=request.include_reasoning,
-                token_ids=True,
+                token_ids=bool(delta_token_ids) or not delta_text,
             )
         if self._stream.tokenizer is None:
             return self._stream.feed(delta_text, finished=finished)
@@ -887,6 +957,9 @@ class ResponseTemplateParser(Parser):
             include_reasoning=include_reasoning,
             parse_tools=self._tool_parser is not None
             and _tool_parsing_enabled(request, enable_auto_tools=enable_auto_tools),
+            include_stop_str_in_output=bool(
+                getattr(request, "include_stop_str_in_output", False)
+            ),
             new_tool_call_id=self._new_tool_call_id,
         )
 
