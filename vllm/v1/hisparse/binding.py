@@ -3,7 +3,7 @@
 """Worker-side wiring of HiSparse caches to attention layers."""
 
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from copy import copy
 from dataclasses import replace
 from math import gcd, lcm
@@ -263,6 +263,7 @@ def init_hisparse_kv_cache(
     attaching = host_pool.backing is not None and (
         host_pool_session is not None or host_pool.dp_mapping is not None
     )
+    kv_caches = None
     try:
         kv_caches = allocate_hisparse_kv_caches(
             kv_cache_config,
@@ -273,7 +274,6 @@ def init_hisparse_kv_cache(
             allocate=allocate,
             host_pool_session=host_pool_session,
         )
-        attaching = False
         backend.prepare_kv_cache_views(kv_cache_config, kv_caches, forward_context)
         cache_handles = bind_hisparse_kv_caches(
             forward_context=forward_context,
@@ -288,13 +288,14 @@ def init_hisparse_kv_cache(
         )
         return kv_caches
     except Exception:
-        if attaching:
+        if attaching and kv_caches is None:
             raise
         release_pinned_state(
             host_pool.pinned, host_pool.shared_region, abort_startup=True
         )
-        unbind_hisparse_caches(forward_context)
-        drop_hisparse_host_pool(vllm_config)
+        if kv_caches is not None and host_pool.dp_mapping is not None:
+            kv_caches.clear()
+        drop_hisparse_host_pool(vllm_config, _cache_handles(forward_context))
         raise
 
 
@@ -321,11 +322,16 @@ def get_kv_sharing_readers(
     return readers
 
 
-def unbind_hisparse_caches(forward_context: dict[str, Any]) -> None:
-    """Detach HiSparse cache bindings without unregistering the host pool."""
+def _cache_handles(forward_context: dict[str, Any]) -> Iterator[HiSparseCacheHandle]:
     for layer in forward_context.values():
         if (cache := getattr(layer, "hisparse_cache", None)) is not None:
-            cache.unbind_cache()
+            yield cache
+
+
+def unbind_hisparse_caches(forward_context: dict[str, Any]) -> None:
+    """Detach HiSparse cache bindings without unregistering the host pool."""
+    for cache in _cache_handles(forward_context):
+        cache.unbind_cache()
 
 
 def _tensor_placements(

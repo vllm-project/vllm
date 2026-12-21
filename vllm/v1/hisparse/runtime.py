@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -300,6 +300,7 @@ class HiSparseHostPool:
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
         self.dp_mapping: HiSparseHostMapping | None = None
+        self._pending_unbind: tuple[HiSparseCacheHandle, ...] = ()
         self._dp_key: tuple[HiSparseHostPoolSession, HiSparseHostLayout, str] | None = (
             None
         )
@@ -346,11 +347,25 @@ class HiSparseHostPool:
         self.backing = backing
         return backing
 
-    def close_dp_mapping(self) -> None:
+    def close_dp_mapping(self, handles: Iterable[HiSparseCacheHandle] = ()) -> None:
+        """Keep the mapping live but unusable until all its users detach."""
         if self.dp_mapping is None:
             return
-        # Keep ownership on a drain/unregister failure and forbid further reuse.
+        if self._dp_key is None:
+            handles = self._pending_unbind
         self._dp_key = None
+        failed = []
+        first_error = None
+        for handle in handles:
+            try:
+                handle.unbind_cache()
+            except Exception as error:
+                failed.append(handle)
+                if first_error is None:
+                    first_error = error
+        self._pending_unbind = tuple(failed)
+        if first_error is not None:
+            raise first_error
         self.backing = self.registered = None
         torch.accelerator.synchronize()
         self.dp_mapping.close()
@@ -413,9 +428,23 @@ def get_hisparse_host_pool(
     return pool
 
 
-def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
-    if (pool := _host_pools.get(vllm_config.instance_id)) is not None:
-        pool.close_dp_mapping()
+def drop_hisparse_host_pool(
+    vllm_config: VllmConfig,
+    handles: Iterable[HiSparseCacheHandle] = (),
+    *,
+    retry_only: bool = False,
+) -> None:
+    """Detach users before unregistering. Failed DP teardown remains retryable."""
+    pool = _host_pools.get(vllm_config.instance_id)
+    if retry_only and (
+        pool is None or pool.dp_mapping is None or pool._dp_key is not None
+    ):
+        return
+    if pool is not None and pool.dp_mapping is not None:
+        pool.close_dp_mapping(handles)
+    else:
+        for handle in handles:
+            handle.unbind_cache()
     _host_pools.pop(vllm_config.instance_id, None)
 
 

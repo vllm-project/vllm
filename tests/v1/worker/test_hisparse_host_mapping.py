@@ -196,6 +196,34 @@ def test_dp_host_mapping_rejects_same_size_mismatch(tmp_path, change):
     assert not backend.pins
 
 
+def test_dp_creation_retries_after_partial_manifest_write(tmp_path, monkeypatch):
+    session = HiSparseHostPoolSession(str(tmp_path), 0, 2)
+    layout = _layout(_config())
+    backend = _CPUBackend()
+    path = tmp_path / "main_kv.layout"
+    original_open = type(path).open
+
+    def fail_write(file, *args, **kwargs):
+        stream = original_open(file, *args, **kwargs)
+        if file == path:
+            write = stream.write
+
+            def partial_write(data):
+                write(data[:1])
+                raise OSError("manifest full")
+
+            stream.write = partial_write
+        return stream
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(path), "open", fail_write)
+        with pytest.raises(OSError, match="manifest full"):
+            open_mmap_host_pool(session, layout, backend=backend)
+    assert not (tmp_path / "main_kv.mmap").exists()
+    with closing(open_mmap_host_pool(session, layout, backend=backend)) as mapping:
+        assert mapping.registered.numel() == layout.storage_bytes
+
+
 def test_dp_cuda_registration_is_opt_in_and_launch_scoped(tmp_path, monkeypatch):
     from vllm.utils import host_memory
 
@@ -420,6 +448,51 @@ def test_dp_binding_reuses_only_the_same_launch_and_layout(tmp_path, monkeypatch
         assert (second["a"][3] == 12).all()
         del first, second
         worker.shutdown()
+
+
+@pytest.mark.parametrize("stage", ["bind", "register", "shutdown"])
+def test_dp_failed_unbind_blocks_reuse_until_shutdown(tmp_path, monkeypatch, stage):
+    from vllm.v1.hisparse import runtime
+
+    class FailOnce(runtime.HiSparseCacheHandle):
+        attempts = 0
+
+        def unbind_cache(self):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("unbind failed")
+            super().unbind_cache()
+
+    session = HiSparseHostPoolSession(str(tmp_path), 0, 2)
+    with _cpu_worker(monkeypatch) as (worker, init):
+        cfg = worker.vllm_config
+        context = cfg.compilation_config.static_forward_context
+        owner = FailOnce(context["a"].hisparse_cache.runtime)
+        context["a"].hisparse_cache = owner
+        reader = context["reader"].hisparse_cache.runtime
+        with pytest.raises(RuntimeError, match="unbind failed") as error:
+            if stage == "bind":
+                reader.kv_dtype = torch.int8
+                init(host_pool_session=session)
+            else:
+                views = init(host_pool_session=session)
+                if stage == "register":
+                    cfg.scheduler_config.max_num_seqs += 1
+                try:
+                    worker.register_kv_caches(views)
+                finally:
+                    views.clear()
+                worker.shutdown()
+        if stage != "shutdown":
+            assert error.value.__context__ is not None
+        assert reader.host_pool is None and worker.backend.pins
+        del error
+        with pytest.raises(RuntimeError, match="teardown"):
+            init(host_pool_session=session)
+        worker.shutdown()
+        worker.shutdown()
+        assert owner.attempts == 2 and owner.runtime.host_pool is None
+        assert not worker.backend.pins
 
 
 @pytest.mark.parametrize("failure", [None, "init", "drain"])

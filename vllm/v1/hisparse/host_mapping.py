@@ -30,7 +30,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True)
 class HiSparseHostPoolSession:
-    """All local replicas receive the same private launch directory."""
+    """Private launch directory and original DP coordinates.
+
+    The launcher supplies unique ranks before per-engine DP normalization.
+    Only the directory and size are shared across ranks.
+    """
 
     directory: str
     dp_rank: int
@@ -70,7 +74,7 @@ class HiSparseHostLayout:
         pool = config.block_pool_ids[group_id]
         blocks = config.hisparse_host_num_blocks
         stride = config.hisparse_host_block_stride
-        if blocks is None or blocks < 2 or stride is None or stride <= 0:
+        if blocks is None or stride is None or stride <= 0:
             raise ValueError("Invalid HiSparse host pool capacity")
         # The existing TP=1 planner need not page-align its final byte.
         # Only round the mapping, never the actual slots or the KV view.
@@ -124,10 +128,14 @@ class HiSparseHostMapping(Protocol):
     """Process-local owner of a device-readable mapping. Drain users before close."""
 
     @property
-    def registered(self) -> torch.Tensor: ...
+    def registered(self) -> torch.Tensor:
+        """Contiguous 1-D CPU int8 tensor covering at least storage_bytes."""
+        ...
 
     @property
-    def registration_tensors(self) -> tuple[torch.Tensor, ...]: ...
+    def registration_tensors(self) -> tuple[torch.Tensor, ...]:
+        """Actual registered ranges covering the live KV view, in byte order."""
+        ...
 
     def close(self) -> None: ...
 
@@ -149,6 +157,8 @@ def _open_region(
 
     # Keep the key out of the filename: incompatible peers must meet and fail.
     def describe(stat: os.stat_result) -> bytes:
+        if stat.st_size != layout.storage_bytes:
+            raise ValueError("HiSparse host backing size mismatch")
         return json.dumps(
             (
                 "hisparse-main-kv-v1",
@@ -162,22 +172,17 @@ def _open_region(
                 layout.layout_key.hex(),
                 stat.st_dev,
                 stat.st_ino,
-                stat.st_size,
             )
         ).encode()
 
-    with (directory / "main_kv.layout").open("a+b") as manifest:
+    with (directory / "main_kv.layout").open("a+b", buffering=0) as manifest:
         fcntl.flock(manifest, fcntl.LOCK_EX)
         manifest.seek(0)
         published = manifest.read()
         if bool(published) != path.exists():
             raise RuntimeError("Incomplete HiSparse shared host pool")
-        if published:
-            stat = path.stat()
-            if stat.st_size != layout.storage_bytes:
-                raise ValueError("HiSparse host backing size mismatch")
-            if published != describe(stat):
-                raise ValueError("HiSparse host layout or backing mismatch")
+        if published and published != describe(path.stat()):
+            raise ValueError("HiSparse host layout or backing mismatch")
         region = SharedOffloadRegion(
             engine_id="",
             mmap_path=str(path),
@@ -196,12 +201,20 @@ def _open_region(
             assert region.fd is not None
             actual = describe(os.fstat(region.fd))
             if not published:
-                manifest.write(actual)
-                manifest.flush()
+                if manifest.write(actual) != len(actual):
+                    raise OSError("Incomplete HiSparse host layout write")
             elif published != actual:
                 raise RuntimeError("HiSparse host backing changed while attaching")
         except BaseException:
-            region.cleanup()
+            if published:
+                region.cleanup()
+            else:
+                # Keep the lock inode stable for waiters. Only the creator
+                # can remove the unpublished backing while holding this lock.
+                try:
+                    manifest.truncate(0)
+                finally:
+                    region.abort_startup_cleanup()
             raise
     return region
 
