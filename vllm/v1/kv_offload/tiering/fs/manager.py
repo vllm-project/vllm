@@ -187,7 +187,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[JobId] = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
