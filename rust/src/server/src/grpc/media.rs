@@ -3,13 +3,14 @@
 
 //! Protobuf media adaptation into the shared multimodal preparation boundary.
 
-use llm_multimodal::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
-use vllm_chat::multimodal::{MultimodalInput, PreExpandedRawMedia};
+use vllm_chat::multimodal::{
+    MAX_SAMPLE_FPS, MIN_SAMPLE_FPS, MultimodalInput, RawMediaAtPlaceholder,
+};
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -19,11 +20,12 @@ use super::pb;
 /// Maximum total serialized kwargs size accepted in one gRPC request.
 const MAX_INLINE_MM_BYTES: usize = 16 * 1024 * 1024;
 
-/// Adapt a request containing raw media, pre-expanded raw media, preprocessed
-/// features, or a mix of preprocessed features and pre-expanded raw media.
+/// Adapt a request containing raw media, raw media with placeholders,
+/// preprocessed features, or a mix of preprocessed features and raw media with
+/// placeholders.
 ///
-/// Unexpanded raw media cannot be mixed with preprocessed features or
-/// pre-expanded raw media because their prompt token coordinates would conflict.
+/// Raw media without a placeholder cannot be mixed with either of the others,
+/// because expanding its markers would shift the prompt positions they declare.
 /// Shared media preparation validates features, spans, model support, item
 /// limits, and prompt bounds.
 pub(super) fn from_proto(
@@ -32,7 +34,7 @@ pub(super) fn from_proto(
 ) -> Result<MultimodalInput, Status> {
     let video_fps = video_fps(media_io_kwargs)?;
     let mut has_features = false;
-    let mut has_pre_expanded_raw = false;
+    let mut has_raw_at_placeholder = false;
     let mut has_unexpanded_raw = false;
     let mut encoded_bytes = 0usize;
 
@@ -55,7 +57,7 @@ pub(super) fn from_proto(
             }
             Some(_) => {
                 if item.placeholder.is_some() {
-                    has_pre_expanded_raw = true;
+                    has_raw_at_placeholder = true;
                 } else {
                     if item.mm_hash.is_some() {
                         return Err(Status::invalid_argument(format!(
@@ -73,17 +75,17 @@ pub(super) fn from_proto(
         }
     }
 
-    if !has_features && !has_pre_expanded_raw {
+    if !has_features && !has_raw_at_placeholder {
         return raw_parts_from_proto(media, video_fps).map(MultimodalInput::from);
     }
     if has_unexpanded_raw {
         return Err(mixed_media_error());
     }
     if video_fps.is_some() {
-        let message = if has_features && !has_pre_expanded_raw {
+        let message = if has_features && !has_raw_at_placeholder {
             "media_io_kwargs cannot change preprocessed media features"
         } else {
-            "media_io_kwargs is not supported with pre-expanded media"
+            "media_io_kwargs is not supported with media placeholders"
         };
         return Err(Status::invalid_argument(message));
     }
@@ -91,41 +93,38 @@ pub(super) fn from_proto(
         check_inline_kwargs_size(encoded_bytes)?;
     }
 
+    // Past the checks above, an item carries a placeholder exactly when it
+    // is raw media; every other item is a preprocessed feature.
     let mut preprocessed = Vec::new();
-    let mut pre_expanded_raw = Vec::new();
-    for (index, item) in media.into_iter().enumerate() {
-        if matches!(item.source, Some(pb::media_item::Source::Features(_))) {
-            let feature = feature_from_proto(item).map_err(|error| {
-                Status::new(error.code(), format!("media[{index}]: {}", error.message()))
-            })?;
-            preprocessed.push(feature);
-        } else {
-            pre_expanded_raw.push(pre_expanded_raw_from_proto(index, item)?);
+    let mut raw_at_placeholders = Vec::new();
+    for (index, mut item) in media.into_iter().enumerate() {
+        match item.placeholder.take() {
+            Some(placeholder) => {
+                raw_at_placeholders.push(raw_at_placeholder_from_proto(index, item, placeholder)?);
+            }
+            None => {
+                let feature = feature_from_proto(item).map_err(|error| {
+                    Status::new(error.code(), format!("media[{index}]: {}", error.message()))
+                })?;
+                preprocessed.push(feature);
+            }
         }
     }
     Ok(MultimodalInput {
         preprocessed,
-        pre_expanded_raw,
+        raw_at_placeholders,
         raw: Vec::new(),
     })
 }
 
-fn pre_expanded_raw_from_proto(
+/// Convert one raw item and its placeholder, taken off the item, to the chat
+/// layer's type. The span, its modality, and `mm_hash` are checked there,
+/// against the worker's own preprocessing.
+fn raw_at_placeholder_from_proto(
     index: usize,
-    item: pb::MediaItem,
-) -> Result<PreExpandedRawMedia, Status> {
-    let modality = item.modality();
-    if modality == pb::Modality::Unspecified {
-        return Err(Status::invalid_argument(format!(
-            "media[{index}].modality is required"
-        )));
-    }
-    if modality != pb::Modality::Image {
-        return Err(Status::invalid_argument(format!(
-            "media[{index}]: pre-expanded placeholder is only supported for image media"
-        )));
-    }
-    let placeholder = item.placeholder.as_ref().ok_or_else(mixed_media_error)?;
+    mut item: pb::MediaItem,
+    placeholder: pb::MediaPlaceholder,
+) -> Result<RawMediaAtPlaceholder, Status> {
     let offset = usize::try_from(placeholder.offset).map_err(|_| {
         Status::invalid_argument(format!(
             "media[{index}]: placeholder.offset exceeds platform limits"
@@ -136,30 +135,24 @@ fn pre_expanded_raw_from_proto(
             "media[{index}]: placeholder.length exceeds platform limits"
         ))
     })?;
-    if length == 0 || offset.checked_add(length).is_none() {
-        return Err(Status::invalid_argument(format!(
-            "media[{index}]: placeholder range must have a positive length and fit in usize"
-        )));
-    }
     let is_embed = if placeholder.is_embed.is_empty() {
         None
     } else {
         Some(
-            WireTensor::from_bool(vec![length], placeholder.is_embed.clone())
+            WireTensor::from_bool(vec![length], placeholder.is_embed)
                 .map_err(|error| Status::invalid_argument(format!("media[{index}]: {error}")))?,
         )
     };
-    let expected_mm_hash = match &item.mm_hash {
+    let expected_mm_hash = match item.mm_hash.take() {
         Some(hash) if hash.is_empty() => {
             return Err(Status::invalid_argument(format!(
                 "media[{index}]: mm_hash must be nonempty"
             )));
         }
-        Some(hash) => Some(hash.clone()),
-        None => None,
+        hash => hash,
     };
     let part = raw_part_from_proto(index, item, None)?;
-    Ok(PreExpandedRawMedia {
+    Ok(RawMediaAtPlaceholder {
         part,
         placeholder: PlaceholderRange {
             offset,
@@ -301,7 +294,7 @@ pub(super) fn check_inline_kwargs_size(encoded_bytes: usize) -> Result<(), Statu
 
 fn mixed_media_error() -> Status {
     Status::invalid_argument(
-        "raw media without placeholder cannot be mixed with preprocessed features or pre-expanded media",
+        "raw media without placeholder cannot be mixed with preprocessed features or raw media with a placeholder",
     )
 }
 
@@ -365,6 +358,7 @@ fn raw_part_from_proto(
             pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
         ) => Ok(MediaContentPart::VideoUrl {
             url: url.into(),
+            detail: None,
             uuid,
             fps: video_fps,
             max_long_side_pixel: None,
@@ -484,6 +478,7 @@ mod tests {
             [
                 VideoUrl {
                     url: "https://example.com/clip.mp4",
+                    detail: None,
                     uuid: None,
                     fps: Some(
                         1.0,
@@ -590,6 +585,34 @@ mod tests {
     }
 
     #[test]
+    fn protobuf_features_reject_reserved_model_argument() {
+        let kwargs = BTreeMap::from([(
+            "self",
+            MmFieldElem {
+                data: Some(MmKwargValue::Int(1)),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        )]);
+        let encoded = rmp_serde::to_vec_named(&kwargs).unwrap();
+        for modality in [
+            pb::Modality::Image,
+            pb::Modality::Video,
+            pb::Modality::Audio,
+        ] {
+            let mut item = preprocessed();
+            item.modality = modality as i32;
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(encoded.clone());
+
+            let error = from_proto(vec![item], None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains("reserved key 'self'"));
+        }
+    }
+
+    #[test]
     fn aggregate_payload_limit_is_checked_before_decoding_items() {
         let mut item = preprocessed();
         let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
@@ -655,7 +678,7 @@ mod tests {
         assert_eq!(kwargs["pixel_values"], expected);
     }
 
-    fn pre_expanded_image(offset: u64, length: u64) -> pb::MediaItem {
+    fn image_at_placeholder(offset: u64, length: u64) -> pb::MediaItem {
         pb::MediaItem {
             modality: pb::Modality::Image as i32,
             source: Some(pb::media_item::Source::RawBytes(vec![1, 2, 3])),
@@ -670,21 +693,39 @@ mod tests {
     }
 
     #[test]
-    fn pre_expanded_raw_can_mix_with_preprocessed_features() {
-        let input = from_proto(vec![preprocessed(), pre_expanded_image(5, 4)], None).unwrap();
+    fn raw_at_placeholder_can_mix_with_preprocessed_features() {
+        let input = from_proto(vec![preprocessed(), image_at_placeholder(5, 4)], None).unwrap();
         assert_eq!(input.preprocessed.len(), 1);
-        assert_eq!(input.pre_expanded_raw.len(), 1);
+        assert_eq!(input.raw_at_placeholders.len(), 1);
         assert!(input.raw.is_empty());
-        assert_eq!(input.pre_expanded_raw[0].placeholder.offset, 5);
-        assert_eq!(input.pre_expanded_raw[0].placeholder.length, 4);
+        assert_eq!(input.raw_at_placeholders[0].placeholder.offset, 5);
+        assert_eq!(input.raw_at_placeholders[0].placeholder.length, 4);
         assert_eq!(
-            input.pre_expanded_raw[0].expected_mm_hash.as_deref(),
+            input.raw_at_placeholders[0].expected_mm_hash.as_deref(),
             Some("content:deadbeef")
         );
     }
 
+    /// `MediaItem.mm_hash` in `inference.proto` spells out the worker's image
+    /// key. These digests were computed from that recipe alone, so a change to
+    /// the worker's hasher fails here until the documented recipe follows it.
     #[test]
-    fn pre_expanded_media_wire_invariants_are_enforced() {
+    fn image_key_follows_the_documented_mm_hash_recipe() {
+        use llm_multimodal::TransparencyPolicy;
+        let key =
+            |policy| llm_multimodal::hasher::hash_image_with_transparency(b"vllm", None, policy);
+        assert_eq!(
+            key(TransparencyPolicy::KeepAlpha),
+            "0cd2f1f13b564715b45c24415da313e551f747055003a4208dddad7d3b2169b1"
+        );
+        assert_eq!(
+            key(TransparencyPolicy::CompositeOverWhite),
+            "51a3440ce02116d7465d00955f5da5f5bf89385d8bbb7eb2c7890521d7ff701b"
+        );
+    }
+
+    #[test]
+    fn media_placeholder_wire_invariants_are_enforced() {
         let mut feature_with_placeholder = preprocessed();
         feature_with_placeholder.placeholder = Some(pb::MediaPlaceholder {
             offset: 0,
@@ -702,24 +743,18 @@ mod tests {
         let mut unexpanded_with_hash = unexpanded_raw.clone();
         unexpanded_with_hash.mm_hash = Some("content:abc".to_owned());
 
-        let mut video_pre_expanded = pre_expanded_image(0, 2);
-        video_pre_expanded.modality = pb::Modality::Video as i32;
-
-        let zero_len = pre_expanded_image(0, 0);
-        let mut bad_mask = pre_expanded_image(0, 2);
+        let mut bad_mask = image_at_placeholder(0, 2);
         bad_mask.placeholder.as_mut().unwrap().is_embed = vec![true];
 
-        let mut empty_hash = pre_expanded_image(0, 2);
+        let mut empty_hash = image_at_placeholder(0, 2);
         empty_hash.mm_hash = Some(String::new());
 
         for media in [
             vec![feature_with_placeholder],
             vec![feature_with_mm_hash],
             vec![unexpanded_with_hash],
-            vec![unexpanded_raw.clone(), pre_expanded_image(2, 2)],
-            vec![pre_expanded_image(2, 2), unexpanded_raw],
-            vec![video_pre_expanded],
-            vec![zero_len],
+            vec![unexpanded_raw.clone(), image_at_placeholder(2, 2)],
+            vec![image_at_placeholder(2, 2), unexpanded_raw],
             vec![bad_mask],
             vec![empty_hash],
         ] {
@@ -728,7 +763,7 @@ mod tests {
         }
 
         let kwargs = json_to_proto_struct(&serde_json::json!({"video": {"fps": 1}}));
-        let error = from_proto(vec![pre_expanded_image(0, 2)], kwargs.as_ref()).unwrap_err();
+        let error = from_proto(vec![image_at_placeholder(0, 2)], kwargs.as_ref()).unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
     }
 }

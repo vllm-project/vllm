@@ -16,7 +16,7 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput,
+    MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
 use crate::error::{Error, Result, multimodal};
@@ -38,7 +38,7 @@ impl MultimodalModelInfo {
         sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
         let support = self
             .image

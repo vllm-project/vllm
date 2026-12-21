@@ -26,7 +26,7 @@ impl ChatLlm {
         self.check_remote_multimodal_support(&request)?;
         let grammar_param = match request.tool_context.tool_choice {
             ChatToolChoice::Required | ChatToolChoice::Function { .. } => Some("tool_choice"),
-            _ if !request.tool_context.effective_tools.is_empty() => Some("tools"),
+            _ if !request.callable_tools().is_empty() => Some("tools"),
             _ => None,
         };
         // Like `chat_n`, record successful renders.
@@ -39,7 +39,7 @@ impl ChatLlm {
             output_processors,
             prompt_text,
         } = (self.processor)
-            .prepare_with_mm_cache(
+            .prepare(
                 request,
                 params.beam_width,
                 self.text.request_processor(),
@@ -47,11 +47,6 @@ impl ChatLlm {
                 self.processor.prefers_pre_expanded_raw_media,
             )
             .await?;
-        METRICS.renderer.observe_request_render_duration(
-            self.served_model_name(),
-            RenderRequestType::Chat,
-            render_start.elapsed(),
-        );
         // The engine cannot resume a tool output grammar from a beam's
         // tokens. TODO: enforce it per beam with a frontend grammar matcher, as
         // Python's offline `LLM.beam_search` does.
@@ -62,6 +57,11 @@ impl ChatLlm {
         }
         let request_id = text_request.request_id.clone();
         let prepared = self.text.prepare_beam_search(text_request, params)?;
+        METRICS.renderer.observe_request_render_duration(
+            self.served_model_name(),
+            RenderRequestType::Chat,
+            render_start.elapsed(),
+        );
         let sampling = prepared.effective_sampling();
         let beams = self.text.beam_search_prepared(prepared).await?;
 

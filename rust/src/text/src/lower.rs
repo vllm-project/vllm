@@ -464,7 +464,6 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::num::NonZeroU32;
 
-    use serial_test::file_serial;
     use thiserror_ext::AsReport as _;
     use vllm_engine_core_client::protocol::kv_hints::{KvHintAction, KvHintsEnvelope};
     use vllm_engine_core_client::protocol::multimodal::{
@@ -1050,7 +1049,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[file_serial(hf_qwen3)]
     async fn lower_text_request_uses_real_qwen_generation_defaults() {
         let model_id = "Qwen/Qwen3-0.6B";
         let files =

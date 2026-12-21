@@ -12,11 +12,6 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use llm_multimodal::media::MAX_LONG_SIDE_PIXEL_FACTOR;
-use llm_multimodal::tracker::{
-    MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS, MIN_VIDEO_LONG_SIDE,
-    VIDEO_LONG_SIDE_FACTOR,
-};
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
     MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
@@ -24,6 +19,17 @@ use llm_multimodal::{
 };
 
 use crate::error::{Result, bail_mm_uuid_reference};
+
+// The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
+/// Multiple of a requested image `max_long_side_pixel`.
+const MAX_LONG_SIDE_PIXEL_FACTOR: u32 = 28;
+/// Range of a requested video sampling rate.
+pub const MIN_SAMPLE_FPS: f64 = 0.2;
+pub const MAX_SAMPLE_FPS: f64 = 5.0;
+/// Range and multiple of a requested video `max_long_side_pixel`.
+const MIN_VIDEO_LONG_SIDE: u32 = 150;
+const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
@@ -60,30 +66,6 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
                 "Cache miss for {modality} at index {modality_index} but data is not provided."
             ),
         }
-    }
-}
-
-impl RawMediaInput<ImageSource, ImageFetchConfig> {
-    /// Compute the tagged content hash (`content:<blake3>`) when raw bytes are
-    /// available in memory (either freshly fetched or carried inline).
-    pub(super) fn content_hash(&self) -> Option<String> {
-        let (bytes, cfg) = match self {
-            Self::Fetched(raw, cfg) => (raw.bytes.as_ref(), cfg),
-            Self::Deferred {
-                source: Some(MediaSource::InlineBytes(bytes)),
-                cfg,
-                ..
-            } => (bytes.as_slice(), cfg),
-            Self::Deferred { .. } => return None,
-        };
-        Some(format!(
-            "content:{}",
-            llm_multimodal::hasher::hash_image_with_transparency(
-                bytes,
-                cfg.max_long_side_pixel,
-                cfg.transparency,
-            )
-        ))
     }
 }
 
@@ -240,6 +222,7 @@ impl AsyncMultiModalTracker {
                     uuid,
                     fps,
                     max_long_side_pixel,
+                    detail: _,
                 } => (
                     url_source(url)?,
                     uuid,

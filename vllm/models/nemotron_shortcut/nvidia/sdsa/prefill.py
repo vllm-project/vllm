@@ -31,8 +31,9 @@ from vllm import envs
 from vllm.config.utils import config
 from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+from vllm.models.nemotron_shortcut.nvidia.mixed_fast import inplace_gatherv
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -50,6 +51,11 @@ SAMPLES, PAGES = 3, 2
 INDEXER_FORMATS = {
     "nvfp4": (torch.uint8, 64, 8),
     "bf16": (torch.bfloat16, 256, 0),
+}
+KV_CACHE_TO_INDEXER_DTYPE: dict[str, Literal["nvfp4", "bf16"]] = {
+    "auto": "bf16",
+    "bfloat16": "bf16",
+    "nvfp4": "nvfp4",
 }
 # Rows per stock top_k_per_row_prefill call. The stock kernel sorts its first
 # 12288 rows with insertion sort and the rest with radix sort (sampler.cu,
@@ -140,33 +146,53 @@ class SdsaConfig:
         return phase == "prefill" if rule == "auto" else rule
 
 
-def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
+def get_indexer_cache_dtype(
+    dtype: Literal["auto", "nvfp4", "bf16"], kv_cache_dtype: str
+) -> Literal["nvfp4", "bf16"]:
+    if dtype != "auto":
+        return dtype
+    # Remove once the indexer has FP8 keys (vllm-project/vllm#74891).
+    if kv_cache_dtype.startswith("fp8"):
+        raise ValueError(
+            "SDSA's indexer has no FP8 keys yet: set sdsa_indexer_dtype "
+            '(or sdsa_mtp_indexer_dtype) to "nvfp4" or "bf16"'
+        )
+    if kv_cache_dtype not in KV_CACHE_TO_INDEXER_DTYPE:
+        raise ValueError(f"SDSA does not support KV cache dtype {kv_cache_dtype!r}")
+    return KV_CACHE_TO_INDEXER_DTYPE[kv_cache_dtype]
+
+
+def get_mtp_indexer_cache_dtype(text_config: Any) -> Literal["auto", "nvfp4", "bf16"]:
+    return getattr(
+        text_config,
+        "sdsa_mtp_indexer_dtype",
+        getattr(text_config, "sdsa_indexer_dtype", "auto"),
+    )
+
+
+def get_sdsa_config(
+    text_config: Any, kv_cache_dtype: str, k_proj: LinearBase
+) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
     "auto" when the checkpoint's config does not have it.
     `--hf-overrides` sets any of them, for example
     `--hf-overrides '{"text_config": {"sdsa_prefill_core": "token"}}'`.
-    `sdsa_indexer_dtype` "auto" gives NVFP4 if the checkpoint quantizes the
-    indexer's key projection `k_proj`, and BF16 if not. The config is frozen."""
+    `sdsa_indexer_dtype` "auto" follows the layer's KV cache dtype, and
+    `sdsa_mtp_indexer_dtype` sets the MTP head's alone.
+    The config is frozen."""
     if text_config.index_topk not in RANK_AND_CAPACITY:
         raise ValueError(
             f"SDSA serves index_topk {list(RANK_AND_CAPACITY)}, "
             f"got {text_config.index_topk}"
         )
-    indexer_dtype: Literal["auto", "nvfp4", "bf16"] = getattr(
-        text_config, "sdsa_indexer_dtype", "auto"
+    indexer_dtype = get_indexer_cache_dtype(
+        getattr(text_config, "sdsa_indexer_dtype", "auto"), kv_cache_dtype
     )
-    source = "config"
-    if indexer_dtype == "auto" and isinstance(
-        k_proj.quant_method, UnquantizedLinearMethod
-    ):
-        if k_proj.params_dtype != torch.bfloat16:
-            raise ValueError(
-                f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
-            )
-        indexer_dtype, source = "bf16", "model dtype"
-    elif indexer_dtype == "auto":
-        indexer_dtype, source = "nvfp4", "quantized k_proj"
+    if indexer_dtype == "bf16" and k_proj.params_dtype != torch.bfloat16:
+        raise ValueError(
+            f"SDSA's BF16 indexer needs a BF16 model, got {k_proj.params_dtype}"
+        )
     sdsa_config = SdsaConfig(
         top_k=text_config.index_topk,
         indexer_dtype=indexer_dtype,
@@ -180,12 +206,7 @@ def get_sdsa_config(text_config: Any, k_proj: LinearBase) -> SdsaConfig:
             SdsaConfig.mtp_include_draft_tokens,
         ),
     )
-    logger.info_once(
-        "SDSA: %s; k cache + indexer dot product dtype from %s",
-        sdsa_config,
-        source,
-        scope="global",
-    )
+    logger.info_once("SDSA: %s", sdsa_config, scope="global")
     return sdsa_config
 
 
@@ -727,11 +748,12 @@ def _store_logical_topk(
 
 class SdsaPrefillPlan:
     """Tile layout for one scheduler step; `run` is called once per layer.
-    `block_table` holds the planned requests' pages of PAGE tokens in order,
-    which locate both the indexer's keys and the core's K/V. `core` is the
-    step's core attention for layers of `heads` heads. The step's query rows
-    are its `first_row` decode rows, then the tiles' rows; `query_slots` maps
-    the step's query tokens to them."""
+    `block_table` holds the planned requests' indexer pages of PAGE tokens in
+    order; they are rows `table_rows` of the step's block tables, whose rows
+    of the core's own table locate its K/V (`core_pages`).
+    `core` is the step's core attention for layers of `heads` heads. The
+    step's query rows are its `first_row` decode rows, then the tiles' rows;
+    `query_slots` maps the step's query tokens to them."""
 
     def __init__(
         self,
@@ -746,9 +768,11 @@ class SdsaPrefillPlan:
         heads: int,
         config: SdsaConfig,
         kv_cache_dtype: str = "auto",
+        table_rows: slice | None = None,
     ) -> None:
         num_requests = len(query_lens)
         self.block_table = block_table
+        self.table_rows = table_rows
         self.mask = mask
         self.config = config
         self.query_lens, self.context_lens = query_lens, context_lens
@@ -847,12 +871,15 @@ class SdsaPrefillPlan:
         )
         self.group = union_group(heads) if self.core == "union" else 1
         self.union_requests = tile_requests.repeat_interleave(128 // self.group)
-        # NVFP4 cores convert by key position: each token's row of `unions`
-        # then holds its Top-K key positions, not slots.
-        self.keep_positions = kv_cache_dtype == "nvfp4"
         # The core's NVFP4 conversion launches for this step, set by its first
         # layer (SdsaAttentionImpl).
         self.nvfp4_launches: list | None = None
+
+    def core_pages(self, core_table: torch.Tensor) -> torch.Tensor:
+        """The planned requests' core K/V pages: their rows of `core_table`."""
+        if self.table_rows is None:
+            return self.block_table
+        return core_table[self.table_rows]
 
     def run(
         self,
@@ -864,6 +891,8 @@ class SdsaPrefillPlan:
         out: torch.Tensor,
         valid_counts: torch.Tensor,
         topk_workspace: torch.Tensor,
+        core_table: torch.Tensor,
+        keep_positions: bool,
         logical_topk: torch.Tensor | None = None,
     ) -> None:
         """Select each row's Top-K keys, given the query in tiled rows (row r
@@ -878,6 +907,10 @@ class SdsaPrefillPlan:
         per-token cores take no masks: a token's union is its Top-K keys'
         slots (key positions if keep_positions), in Top-K order, -1 last.
         `topk_workspace` is gvr_2's zeroed scratch, shared with the decode rows.
+        `core_table` is the core's own block table (`core_pages`).
+        `keep_positions` is the layer's: an NVFP4 core converts by key position,
+        so its tokens' rows of `unions` hold their Top-K key positions, not
+        slots. The plan's core is then the token core (`kv_cache_dtype`).
 
         Initial and cached prefill are one pipeline: cached context is just
         more keys before the row's causal end. Panels of whole 128-row query
@@ -888,6 +921,7 @@ class SdsaPrefillPlan:
         from flashinfer.token_sparse import group_union_masks
 
         tiles = self.tiles
+        core_pages = self.core_pages(core_table)
         mask = self.mask
         num_tiles = len(tiles.tile_requests)
         if self.arena is None:  # every layer of the step reuses the views
@@ -976,10 +1010,10 @@ class SdsaPrefillPlan:
                     positions,
                     self.query_rows[rows],
                     self.union_requests[rows],
-                    self.block_table,
+                    core_pages,
                     self.unions,
                     valid_counts,
-                    keep_positions=self.keep_positions,
+                    keep_positions=keep_positions,
                 )
                 continue
             # Each group's union of its rows' Top-K keys, and their bitmasks.
@@ -989,7 +1023,7 @@ class SdsaPrefillPlan:
                 self.query_rows[rows],
                 self.group_batches[groups],
                 self.union_requests[groups],
-                self.block_table,
+                core_pages,
                 union=self.unions,
                 union_sizes=valid_counts,
                 mask=mask,
@@ -1004,11 +1038,16 @@ class SdsaPrefillPlan:
                 slice(sum(sizes[:rank]), sum(sizes[: rank + 1]))
                 for sizes in (self.rank_unions, self.rank_queries)
             )
-            mine = [self.unions[unions, :width].contiguous(), valid_counts[unions]]
-            gathered = tp.all_gatherv(mine, sizes=self.rank_unions)
-            self.unions[: len(gathered[1]), :width] = gathered[0]
-            valid_counts[: len(gathered[1])] = gathered[1]
-            if self.core == "union":
+            # In place where the rows allow it (inplace_gatherv: the same bytes).
+            selections = (self.unions[:, :width], valid_counts)
+            if not inplace_gatherv(tp, selections, self.rank_unions):
+                mine = [self.unions[unions, :width].contiguous(), valid_counts[unions]]
+                gathered = tp.all_gatherv(mine, sizes=self.rank_unions)
+                self.unions[: len(gathered[1]), :width] = gathered[0]
+                valid_counts[: len(gathered[1])] = gathered[1]
+            if self.core == "union" and not inplace_gatherv(
+                tp, (mask[:, :words],), self.rank_queries
+            ):
                 mine = mask[queries, :words].contiguous()
                 gathered = tp.all_gatherv(mine, sizes=self.rank_queries)
                 mask[: len(gathered), :words] = gathered

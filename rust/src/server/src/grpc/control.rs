@@ -183,6 +183,7 @@ fn load_lora_status(error: LoadLoraError) -> Status {
 fn unload_lora_status(error: UnloadLoraError) -> Status {
     let code = match &error {
         UnloadLoraError::Disabled(_) => Code::FailedPrecondition,
+        UnloadLoraError::StaticDataParallel => Code::InvalidArgument,
         UnloadLoraError::NotFound { .. } => Code::NotFound,
         UnloadLoraError::IntIdMismatch { .. } | UnloadLoraError::Engine { .. } => Code::Internal,
     };
@@ -245,7 +246,7 @@ impl pb::control_server::Control for ControlServiceImpl {
             supports_token_ids_input: true,
             supports_lora: self.ready().supports_lora,
             supports_multimodal: self.state.chat.supports_multimodal(),
-            supports_pre_expanded_media: self.state.chat.supports_multimodal(),
+            supports_media_placeholder: self.state.chat.supports_multimodal(),
             reasoning_parser: self
                 .state
                 .chat
