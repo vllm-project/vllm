@@ -23,6 +23,8 @@ from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
 class HummingMxFp6LinearKernel(MxFp6LinearKernel):
     """Humming GEMM for packed MXFP6 E2M3 and E3M2 weights."""
 
+    backend = "humming"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

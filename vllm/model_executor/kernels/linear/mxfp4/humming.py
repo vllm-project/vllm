@@ -23,6 +23,8 @@ from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
 class HummingMxFp4LinearKernel(MxFp4LinearKernel):
     """Humming GEMM Kernel for MXFP4."""
 
+    backend = "humming"
+
     weight_quant_config = {
         "quant_method": "humming",
         "dtype": "float4e2m1",

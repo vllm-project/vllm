@@ -1286,6 +1286,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     # Exercise the real bind methods on CPU without starting GPU streams.
     runtime = object.__new__(HiSparseRuntime)
     runtime.row_width = 8
+    runtime.rows_per_unit = 1
     runtime.kv_dtype = torch.bfloat16
     runtime.backend = CUDAHiSparseBackend()
     runtime.is_group_leader = True

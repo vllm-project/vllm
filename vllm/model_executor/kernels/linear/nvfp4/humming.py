@@ -27,6 +27,8 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class HummingNvFp4LinearKernel(NvFp4LinearKernel):
     """Humming GEMM Kernel for NVFP4."""
 
+    backend = "humming"
+
     allow_input_schema_fallback = True
     hadamard_block_size: int | None = None
     # Reuse the CT loader for packed FP4 weights and tensor scales.
@@ -77,7 +79,10 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
         # marlin/cutlass; humming wants the original.
         replace_parameter(layer, "weight_global_scale", 1.0 / layer.weight_global_scale)
         input_quant_key = None
-        if hasattr(layer, "input_global_scale"):
+        if (
+            hasattr(layer, "input_global_scale")
+            and self.config.activation_quant_key is not None
+        ):
             # Quark keeps its loaded (retired) `input_scale_2`: revive that one.
             if "input_scale_2" not in layer._parameters:
                 move_parameter(layer, "input_global_scale", "input_scale_2")
