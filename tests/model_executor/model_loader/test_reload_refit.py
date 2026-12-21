@@ -61,10 +61,6 @@ MAX_DEPTH = 8  # attribute hops from a registered module
 # compile state and paths, a memo filled by cold-start backend selection)
 NOT_COMPARED = (
     ".kv_cache",
-    ".supported_lora_modules",  # set order, varies with the hash seed
-    ".punica_wrapper",  # LoRA indices of the last batch
-    ".lora_manager._registered_adapters._hits",  # cumulative cache traffic
-    ".lora_manager._registered_adapters._total",
     ".expert_load_view",
     ".num_unpadded_tokens_tensors",
     "._ckpt_",
@@ -73,6 +69,12 @@ NOT_COMPARED = (
     ".compiled",
     ".was_aot_compile_fn_loaded_from_disk",
     "._ocp_mx_scheme",
+)
+LORA_NOT_COMPARED = (
+    ".supported_lora_modules",  # set order, varies with the hash seed
+    ".punica_wrapper",  # LoRA indices of the last batch
+    ".lora_manager._registered_adapters._hits",  # cumulative cache traffic
+    ".lora_manager._registered_adapters._total",
 )
 SCALARS = (bool, int, float, str, type(None), enum.Enum)
 # engine and model configs (below, also any PreTrainedConfig): same in both
@@ -149,7 +151,11 @@ def _digest(v) -> str:
 def _inspect(worker, keep_storages: bool = False) -> tuple[dict, dict, bool]:
     """Digests of the compared model state, the address of every device
     tensor, and whether the walk found a compared tensor off-registry."""
-    state, registered = _model_state(worker.model_runner.get_model())
+    model = worker.model_runner.get_model()
+    state, registered = _model_state(model)
+    excluded = NOT_COMPARED
+    if hasattr(model, "lora_manager"):
+        excluded += LORA_NOT_COMPARED
     tensors = {n: t for n, t in state.items() if isinstance(t, torch.Tensor)}
     if keep_storages:
         # a tensor freed and reallocated would otherwise get its block back
@@ -157,7 +163,7 @@ def _inspect(worker, keep_storages: bool = False) -> tuple[dict, dict, bool]:
             t.untyped_storage() for t in tensors.values() if t.is_cuda
         ]
     digests = {
-        n: _digest(v) for n, v in state.items() if not any(s in n for s in NOT_COMPARED)
+        n: _digest(v) for n, v in state.items() if not any(s in n for s in excluded)
     }
     ptrs = {
         n: (t.data_ptr(), t.stride(), t.storage_offset())
@@ -168,9 +174,11 @@ def _inspect(worker, keep_storages: bool = False) -> tuple[dict, dict, bool]:
     return digests, ptrs, any(n in tensors and n in digests for n in off_registry)
 
 
-def _lora_cache_info(worker) -> CacheInfo:
-    model = worker.model_runner.get_model()
-    return model.lora_manager._registered_adapters.stat()
+def _lora_cache_info(worker, adapter_id: int) -> tuple[int, CacheInfo]:
+    """Observe the resident adapter without another counted cache lookup."""
+    manager = worker.model_runner.get_model().lora_manager
+    cache = manager._registered_adapters
+    return id(cache.cache[adapter_id]), cache.stat()
 
 
 def _safetensors(folder: str) -> list[str]:
@@ -568,9 +576,11 @@ async def test_refit_equals_fresh(
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
         result["walk_found_off_registry"] = list(walked)
         if lora_request is not None:
-            cache_info = await _rpc(engine, _lora_cache_info)
+            cache_info = await _rpc(
+                engine, _lora_cache_info, lora_request.lora_int_id
+            )
             assert len(cache_info) == case.num_gpus
-            assert all(info.hits == info.total > 0 for info in cache_info), cache_info
+            assert all(info.total > 0 for _, info in cache_info), cache_info
         # each reload changes every tensor that differs between A and B, and
         # the second runs on what the first left behind
         tokens: dict[str, list] = {}
@@ -589,17 +599,20 @@ async def test_refit_equals_fresh(
             if lora_request is not None:
                 # Reloading base weights must leave every rank's adapter
                 # cached, and the next request must hit it locally.
-                after_reload = await _rpc(engine, _lora_cache_info)
+                after_reload = await _rpc(
+                    engine, _lora_cache_info, lora_request.lora_int_id
+                )
                 assert after_reload == cache_info, (name, cache_info, after_reload)
             tokens[name] = await _generate(engine, case, lora_request)
             if lora_request is not None:
-                after_generate = await _rpc(engine, _lora_cache_info)
-                deltas = [new - old for old, new in zip(cache_info, after_generate)]
-                assert len(after_generate) == case.num_gpus
-                assert all(delta.hits == delta.total > 0 for delta in deltas), (
-                    name,
-                    deltas,
+                after_generate = await _rpc(
+                    engine, _lora_cache_info, lora_request.lora_int_id
                 )
+                assert len(after_generate) == case.num_gpus
+                for (old_id, old), (new_id, new) in zip(cache_info, after_generate):
+                    assert new_id == old_id, (name, old_id, new_id)
+                    delta = new - old
+                    assert delta.hits == delta.total > 0, (name, delta)
                 cache_info = after_generate
             digests, moved, _ = zip(*await _rpc(engine, _inspect))
             differs[name] = list(map(_diff, expected, digests))
