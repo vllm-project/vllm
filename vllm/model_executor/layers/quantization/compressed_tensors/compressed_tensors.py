@@ -32,6 +32,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_embedding import (  # noqa: E501
+    CompressedTensorsEmbeddingMxfp4,
     CompressedTensorsEmbeddingWNA16Int,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
@@ -341,6 +342,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             weight_quant = scheme_dict.get("weights") if scheme_dict else None
             if weight_quant is None:
                 return None  # unquantized embedding
+            if isinstance(weight_quant, QuantizationArgs) and self._is_mxfp4(
+                weight_quant
+            ):
+                return CompressedTensorsEmbeddingMxfp4(weight_quant)
             if not (
                 isinstance(weight_quant, QuantizationArgs)
                 and self._is_wNa16_group_channel(weight_quant, None)
@@ -348,7 +353,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             ):
                 raise ValueError(
                     "compressed-tensors embeddings only support weight-only INT "
-                    f"group/channel (WNA16) quantization, got: {weight_quant}"
+                    f"group/channel (WNA16) or MXFP4 quantization, got: {weight_quant}"
                 )
             return CompressedTensorsEmbeddingWNA16Int(weight_quant)
 
