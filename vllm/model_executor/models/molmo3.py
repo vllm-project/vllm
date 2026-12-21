@@ -346,6 +346,17 @@ def _build_image_tokens(grid: Sequence[int], hf_config: Molmo3Config) -> list[in
     )
 
 
+def _build_video_tokens(
+    frame_prefixes: Sequence[list[int]], tokens_per_frame: int, hf_config: Molmo3Config
+) -> list[int]:
+    frame = [hf_config.image_patch_id] * tokens_per_frame
+    tokens = [hf_config.frame_start_token_id]
+    for prefix in frame_prefixes:
+        tokens += prefix + frame
+    tokens.append(hf_config.frame_end_token_id)
+    return tokens
+
+
 class Molmo3ProcessingInfo(BaseProcessingInfo):
     def get_hf_config(self) -> Molmo3Config:
         return self.ctx.get_hf_config(Molmo3Config)
@@ -669,14 +680,11 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
             ts = item["video_timestamps"].data
             n_pooled = item["video_num_pooled_patches"].data
             assert isinstance(ts, torch.Tensor) and isinstance(n_pooled, torch.Tensor)
-            frame_ids = [cfg.image_patch_id] * (int(n_pooled) // len(ts))
-            token_ids = [cfg.frame_start_token_id]
-            for i, t in enumerate(ts.tolist()):
-                token_ids += (
-                    tok.encode(f"{' ' * bool(i)}{t:.1f} ", add_special_tokens=False)
-                    + frame_ids
-                )
-            token_ids.append(cfg.frame_end_token_id)
+            prefixes = [
+                tok.encode(f"{' ' * bool(i)}{t:.1f} ", add_special_tokens=False)
+                for i, t in enumerate(ts.tolist())
+            ]
+            token_ids = _build_video_tokens(prefixes, int(n_pooled) // len(ts), cfg)
             return PromptUpdateDetails.select_token_ids(token_ids, emb_ids)
 
         return [
@@ -853,10 +861,8 @@ class Molmo3ForConditionalGeneration(
                 n_pooled, pv_t = inp["num_pooled_patches"], inp["pixel_values_videos"]
                 # Timestamps between frames are text, not vision tokens.
                 item_tokens = [
-                    [self.config.frame_start_token_id]
-                    + [self.config.image_patch_id] * n
-                    + [self.config.frame_end_token_id]
-                    for n in n_pooled.tolist()
+                    _build_video_tokens([[]] * f, n // f, self.config)
+                    for n, f in zip(n_pooled.tolist(), inp["num_crops"].tolist())
                 ]
             else:
                 continue
