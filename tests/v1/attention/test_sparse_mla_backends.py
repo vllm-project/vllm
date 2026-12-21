@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 from collections import deque
-from dataclasses import asdict
 from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -1318,7 +1317,7 @@ def test_sparse_backend_decode_correctness(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            **asdict(get_mla_dims(vllm_config.model_config)),
+            mla_dims=get_mla_dims(vllm_config.model_config),
             kv_cache_dtype=kv_cache_dtype,
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
@@ -2556,7 +2555,7 @@ def test_sparse_backend_prefill_correctness(
     # The sparse builder clones the layer's prefill backend.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            **asdict(get_mla_dims(vllm_config.model_config)),
+            mla_dims=get_mla_dims(vllm_config.model_config),
             kv_cache_dtype=kv_cache_dtype,
             prefill_backend=make_prefill_backend(),
             impl=SimpleNamespace(
@@ -4721,7 +4720,7 @@ def test_hisparse_mixed_batch_bf16_row_split(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            **asdict(get_mla_dims(vllm_config.model_config)),
+            mla_dims=get_mla_dims(vllm_config.model_config),
             kv_cache_dtype="auto",
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
@@ -6234,7 +6233,7 @@ def _build_sparse_dcp_vllm_config(
     # static_forward_context; the guard tests never run prefill.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            **asdict(get_mla_dims(vllm_config.model_config)),
+            mla_dims=get_mla_dims(vllm_config.model_config),
             kv_cache_dtype=cache_dtype,
             prefill_backend=None,
             impl=SimpleNamespace(
@@ -6667,7 +6666,7 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     # The layer dropped its dense-MHA prefill path (as fp8_ds_mla NoPE does).
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            **asdict(get_mla_dims(vllm_config.model_config)),
+            mla_dims=get_mla_dims(vllm_config.model_config),
             kv_cache_dtype="fp8_ds_mla",
             prefill_backend=None,
             impl=SimpleNamespace(masked_mha_available=False, fp8_use_mixed_batch=False),

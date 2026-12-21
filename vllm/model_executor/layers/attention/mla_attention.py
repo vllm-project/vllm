@@ -297,7 +297,6 @@ from vllm.v1.attention.backends.mla.prefill import (
     MLAPrefillBackend,
     get_mla_prefill_backend,
 )
-from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -510,6 +509,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         shardq_eligible: bool = False,
         sliding_window: int | None = None,
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
+        mla_dims: "MLADims | None" = None,
         kv_sharing_target_layer_name: str | None = None,
         writes_shared_kv_cache: bool = False,
         **extra_impl_args,
@@ -535,7 +535,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.sliding_window = sliding_window
         self.num_kv_heads = 1
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        self.mla_dims = MLADims.from_layer(self)
+        # Dims to select backends and group metadata by. A model can pass one value
+        # for layers that differ but should share both.
+        self.mla_dims = mla_dims or MLADims.from_layer(self)
 
         if cache_config is not None:
             kv_cache_dtype: CacheDType | str = cache_config.cache_dtype
@@ -735,12 +737,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             try:
                 prefill_backend_cls = prefill_backend_cls or get_mla_prefill_backend(
-                    vllm_config,
-                    MLADimensions(
-                        qk_nope_head_dim=self.qk_nope_head_dim,
-                        qk_rope_head_dim=self.qk_rope_head_dim,
-                        v_head_dim=self.v_head_dim,
-                    ),
+                    vllm_config, self.mla_dims
                 )
             except ValueError:
                 if (
@@ -2307,7 +2304,7 @@ class MLADims:
     v_head_dim: int
 
     @classmethod
-    def from_layer(cls, layer: "MLAAttention") -> "MLADims":
+    def from_layer(cls, layer: Any) -> "MLADims":
         """Dims of one layer, which can differ from the whole-model config."""
         return cls(
             q_lora_rank=layer.q_lora_rank,

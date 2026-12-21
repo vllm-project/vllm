@@ -21,6 +21,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonImpl,
     MLACommonMetadata,
     MLACommonMetadataBuilder,
+    MLADims,
     QueryLenSupport,
 )
 from vllm.platforms.interface import DeviceCapability
@@ -95,32 +96,12 @@ class KimiK3KvBalancedMLABackend(MLACommonBackend):
         return True
 
     @classmethod
-    def supports_combination(
-        cls,
-        head_size: int,
-        dtype: torch.dtype,
-        kv_cache_dtype: CacheDType | None,
-        block_size: int | None,
-        use_mla: bool,
-        has_sink: bool,
-        use_sparse: bool,
-        use_mm_prefix: bool,
-        device_capability: DeviceCapability,
-    ) -> str | None:
-        from vllm.config import get_current_vllm_config
-
-        model_config = get_current_vllm_config().model_config
-        if model_config is None:
-            return None
-        text_config = model_config.hf_text_config
-        dims = tuple(
-            getattr(text_config, name, 0)
-            for name in (
-                "qk_nope_head_dim",
-                "qk_rope_head_dim",
-                "v_head_dim",
-                "kv_lora_rank",
-            )
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        dims = (
+            mla_dims.qk_nope_head_dim,
+            mla_dims.qk_rope_head_dim,
+            mla_dims.v_head_dim,
+            mla_dims.kv_lora_rank,
         )
         if dims != (NOPE, ROPE, V, LATENT):
             return (

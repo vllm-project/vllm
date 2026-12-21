@@ -3,7 +3,6 @@
 
 import contextlib
 import sys
-from dataclasses import asdict
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -321,7 +320,7 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
         compilation_config=SimpleNamespace(
             static_forward_context={
                 "layers.0": SimpleNamespace(
-                    **asdict(get_mla_dims(model_config)),
+                    mla_dims=get_mla_dims(model_config),
                     impl=impl,
                     kv_cache_dtype=cache_dtype,
                     prefill_backend=None,

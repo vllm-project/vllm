@@ -17,7 +17,8 @@ from vllm.config import (
 )
 from vllm.config.attention import HiSparseConfig
 from vllm.config.cache import CacheDType
-from vllm.model_executor.layers.attention.mla_attention import MLADims
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLADims
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.platforms import current_platform
 from vllm.platforms.cpu import CpuPlatform
 from vllm.platforms.interface import DeviceCapability
@@ -322,19 +323,31 @@ def _mla_dims(qk_nope_head_dim: int, qk_rope_head_dim: int = 64) -> MLADims:
     )
 
 
-def test_mla_selection_is_per_layer_dims(default_vllm_config):
-    """Layers of one KV row size but different dims must not share a selection."""
-    dims = [_mla_dims(64), _mla_dims(192)]
-    backend = AttentionBackendEnum.TRITON_MLA.get_path()
-    with patch("vllm.platforms.current_platform") as platform:
-        platform.get_attn_backend_cls.return_value = backend
-        for layer_dims in dims:
-            get_attn_backend(
-                576, torch.bfloat16, None, use_mla=True, mla_dims=layer_dims
-            )
+def test_mla_layers_select_backends_by_their_own_dims(dist_init, default_vllm_config):
+    """Equal KV rows don't make two layers share a backend selection, unless the
+    model says that their dims don't matter."""
 
-    calls = platform.get_attn_backend_cls.call_args_list
-    assert [c.kwargs["attn_selector_config"].mla_dims for c in calls] == dims
+    def build_layer(qk_nope_head_dim, mla_dims=None):
+        MLAAttention(
+            num_heads=4,
+            scale=1.0,
+            qk_nope_head_dim=qk_nope_head_dim,
+            qk_rope_head_dim=64,
+            v_head_dim=128,
+            q_lora_rank=None,
+            kv_lora_rank=512,
+            kv_b_proj=ReplicatedLinear(512, 4 * (qk_nope_head_dim + 128), bias=False),
+            mla_dims=mla_dims,
+        )
+
+    with patch("vllm.platforms.current_platform") as platform:
+        select = platform.get_attn_backend_cls
+        select.return_value = AttentionBackendEnum.TRITON_MLA.get_path()
+        build_layer(64)
+        build_layer(192)
+        assert select.call_count == 2
+        build_layer(128, mla_dims=_mla_dims(64))
+        assert select.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -344,6 +357,7 @@ def test_mla_selection_is_per_layer_dims(default_vllm_config):
         ("TOKENSPEED_MLA", _mla_dims(128), _mla_dims(192)),
         ("FLASHINFER_MLA_SPARSE", _mla_dims(192), _mla_dims(64)),
         ("FLASHINFER_MLA_SPARSE", _mla_dims(256, 0), _mla_dims(192, 0)),
+        ("FLASHINFER_MLA_SPARSE_SM90", _mla_dims(128), _mla_dims(128, 32)),
     ],
 )
 def test_backend_rejects_unsupported_mla_dims(backend_name, supported, unsupported):

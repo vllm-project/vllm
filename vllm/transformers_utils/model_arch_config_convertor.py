@@ -394,7 +394,7 @@ class ModelArchConfigConvertorBase:
         # whole-model config has to be built up from the layers.
         return ModelArchitectureConfig.from_layers(
             [
-                type(self)(*configs).convert_layer(supports_multimodal)
+                type(self)(*configs, self.revision).convert_layer(supports_multimodal)
                 for configs in per_layer
             ]
         )

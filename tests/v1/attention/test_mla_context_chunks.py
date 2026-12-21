@@ -23,6 +23,7 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.model_executor.layers.attention.mla_attention import (
+    MLADims,
     accumulate_mla_context_chunk,
     build_mla_chunked_context_metadata,
     init_mla_context_partial,
@@ -134,11 +135,7 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
     )
     vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
         # Not the dims of the model config, which the layer may differ from.
-        q_lora_rank=None,
-        kv_lora_rank=32,
-        qk_nope_head_dim=16,
-        qk_rope_head_dim=8,
-        v_head_dim=16,
+        mla_dims=MLADims(None, 32, 16, 8, 16),
         prefill_backend=None,
         kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),

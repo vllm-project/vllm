@@ -16,6 +16,7 @@ from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.model_executor.layers.attention.mla_attention import MLADims
     from vllm.v1.attention.backends.mla.prefill.base import MLAPrefillBackend
 
 logger = init_logger(__name__)
@@ -45,7 +46,7 @@ class MLAPrefillSelectorConfig(NamedTuple):
 
 def get_mla_prefill_backend(
     vllm_config: "VllmConfig | None",
-    mla_dimensions: MLADimensions | None = None,
+    mla_dims: "MLADims | None" = None,
 ) -> "type[MLAPrefillBackend]":
     """Select the MLA prefill backend based on configuration and device.
 
@@ -56,8 +57,8 @@ def get_mla_prefill_backend(
     Args:
         vllm_config: The vLLM configuration. May be None before model
             resolution, in which case defaults are used.
-        mla_dimensions: Dimensions of the layer the backend is for. Defaults to
-            those of the model config.
+        mla_dims: Dims of the layer the backend is for. Defaults to those of the
+            model config.
 
     Returns:
         The selected prefill backend class.
@@ -69,15 +70,14 @@ def get_mla_prefill_backend(
     if model_config is None:
         selector_config = MLAPrefillSelectorConfig(dtype=torch.get_default_dtype())
     else:
-        if mla_dimensions is None:
-            hf_text_config = model_config.hf_text_config
-            mla_dimensions = MLADimensions(
-                qk_nope_head_dim=getattr(hf_text_config, "qk_nope_head_dim", 0),
-                qk_rope_head_dim=getattr(hf_text_config, "qk_rope_head_dim", 0),
-                v_head_dim=getattr(hf_text_config, "v_head_dim", 0),
-            )
+        dims = mla_dims or model_config.hf_text_config
         selector_config = MLAPrefillSelectorConfig(
-            dtype=model_config.dtype, mla_dimensions=mla_dimensions
+            dtype=model_config.dtype,
+            mla_dimensions=MLADimensions(
+                qk_nope_head_dim=getattr(dims, "qk_nope_head_dim", 0),
+                qk_rope_head_dim=getattr(dims, "qk_rope_head_dim", 0),
+                v_head_dim=getattr(dims, "v_head_dim", 0),
+            ),
         )
 
     if current_platform.is_cpu():

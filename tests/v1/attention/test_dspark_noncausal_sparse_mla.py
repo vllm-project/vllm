@@ -26,7 +26,6 @@ the index construction differs.
 """
 
 import math
-from dataclasses import asdict
 from types import MethodType, SimpleNamespace
 
 import pytest
@@ -345,7 +344,7 @@ def _run_sparse_backend_vs_sdpa(
     )
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            **asdict(get_mla_dims(vllm_config.model_config)),
+            mla_dims=get_mla_dims(vllm_config.model_config),
             kv_cache_dtype=kv_cache_dtype,
             prefill_backend=prefill_backend,
             impl=SimpleNamespace(
