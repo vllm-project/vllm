@@ -8114,3 +8114,135 @@ def test_kv_cache_manager_encapsulation_helpers():
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free
+
+
+def test_full_sequence_lower_bound_excludes_hisparse_host():
+    """HiSparseHostManager uses a private host pool and must be excluded from
+    the GPU full-attention lower bound, and reclaim_blocks disables rejection."""
+    # 7 usable GPU blocks, 2 usable host blocks.
+    manager = make_hisparse_kv_cache_manager(num_blocks=8, host_num_blocks=3)
+    req_fits_gpu = make_request(
+        "r_gpu", list(range(4 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    req_too_big = make_request(
+        "r_big", list(range(8 * HISPARSE_BLOCK_SIZE)), HISPARSE_BLOCK_SIZE, sha256
+    )
+    # Host pool cannot hold 4 blocks, but only the GPU indexer group is counted.
+    assert (
+        manager.coordinator.get_min_full_attention_blocks_to_allocate(
+            req_fits_gpu.request_id,
+            req_fits_gpu.num_tokens,
+            manager.empty_kv_cache_blocks.blocks,
+            0,
+        )
+        == 4
+    )
+    assert (
+        manager.coordinator.get_min_full_attention_blocks_to_allocate(
+            req_too_big.request_id,
+            req_too_big.num_tokens,
+            manager.empty_kv_cache_blocks.blocks,
+            0,
+        )
+        == 8
+    )
+    # HiSparse installs a reclaim_blocks hook, so the pre-check never rejects.
+    assert manager.reclaim_blocks is not None
+    assert manager.has_min_blocks_for_full_sequence(
+        req_too_big, manager.empty_kv_cache_blocks, 0, has_scheduled_reqs=True
+    )
+
+    # Without reclaim_blocks, the GPU full-attention lower bound governs.
+    manager.reclaim_blocks = None
+    assert manager.has_min_blocks_for_full_sequence(
+        req_fits_gpu, manager.empty_kv_cache_blocks, 0, has_scheduled_reqs=True
+    )
+    assert not manager.has_min_blocks_for_full_sequence(
+        req_too_big, manager.empty_kv_cache_blocks, 0, has_scheduled_reqs=True
+    )
+
+
+def test_full_sequence_lower_bound_uses_block_aligned_local_hit():
+    """Partial-tail hits must be truncated to full blocks in the lower bound so
+    the partial-tail CoW + evictable block cannot falsely reject a request that
+    a remote hit would supersede."""
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=6,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size * 2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                _mamba_layer(
+                    block_size=block_size * 2,
+                    shapes=((2, 2),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    # Cache a 49-token prompt with a chunk boundary at 48 so both full-attn and
+    # mamba cache the 48-token prefix (1 full 32-tok block + 1 partial 16-tok
+    # tail block in full-attn).
+    tokens_48 = list(range(48))
+    seed_req = make_request("seed", tokens_48 + [99], block_size, sha256)
+    assert manager.allocate_slots(seed_req, 48) is not None
+    seed_req.num_computed_tokens = 48
+    manager.new_step_starts()
+    assert manager.allocate_slots(seed_req, 1) is not None
+    seed_req.num_computed_tokens = 49
+    full_ids, _ = manager.get_block_ids("seed")
+    manager.new_step_starts()
+    manager.free(seed_req)
+    # Pin every non-null block except the partial tail block so free_blocks == 1
+    # while the partial tail block remains cached and evictable (ref_cnt == 0).
+    partial_tail_id = full_ids[1]
+    pinned = [
+        blk.block_id
+        for blk in manager.block_pool.blocks[1:]
+        if blk.block_id != partial_tail_id
+    ]
+    manager.touch_block_ids(pinned)
+    assert manager.get_num_free_blocks() == 1
+
+    probe = make_request("probe", tokens_48 + list(range(200, 216)), block_size, sha256)
+    computed_blocks, num_local, _ = manager.get_computed_blocks(probe)
+    assert num_local == 48
+
+    # Keeping the partial tail would need 2 blocks (evictable tail + CoW), but
+    # dropping it to the block-aligned 32-token hit needs only 1 block.
+    full_mgr = manager.coordinator.single_type_managers[0]
+    assert (
+        full_mgr.get_num_blocks_to_allocate(
+            probe.request_id, 64, computed_blocks.blocks[0], 48, 48, 64
+        )
+        == 2
+    )
+    assert (
+        manager.coordinator.get_min_full_attention_blocks_to_allocate(
+            probe.request_id, 64, computed_blocks.blocks, 48
+        )
+        == 1
+    )
+    assert manager.has_min_blocks_for_full_sequence(
+        probe, computed_blocks, 48, has_scheduled_reqs=False
+    )
+
+    manager.free_block_ids(pinned)

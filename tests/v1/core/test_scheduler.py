@@ -11446,11 +11446,12 @@ def test_kv_allocation_failure_does_not_inflate_encoder_decoder_free_slots(
     assert manager.num_free_slots == cache_size
 
 
-def test_hol_block_gate_skips_redundant_lookups_while_no_blocks(monkeypatch):
-    """When the waiting head fails KV allocation, skip redundant connector
-    lookups until free blocks increase, then re-admit immediately."""
+def test_connector_lookup_skipped_while_full_sequence_cannot_fit(monkeypatch):
+    """Under scheduler_reserve_full_isl, skip connector lookups whenever free
+    blocks fall short of the full-attention lower bound, including after partial
+    block releases that still leave the head short."""
     block_size = 4
-    # 1 null block + 6 usable blocks: req0 (16 tok = 4 blocks) leaves 2 free.
+    # 1 null block + 6 usable blocks: req0 (3 blks) + req_s (1 blk) leave 2 free.
     scheduler = create_scheduler(
         enable_prefix_caching=True,
         use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
@@ -11469,37 +11470,49 @@ def test_hol_block_gate_skips_redundant_lookups_while_no_blocks(monkeypatch):
         scheduler.connector, "get_num_new_matched_tokens", counting_lookup
     )
 
-    req0, req1 = create_requests(2, num_tokens=16, max_tokens=4, block_size=block_size)
+    req0 = create_requests(
+        1, num_tokens=12, max_tokens=4, block_size=block_size, req_ids=["r0"]
+    )[0]
+    req_s = create_requests(
+        1, num_tokens=4, max_tokens=1, block_size=block_size, req_ids=["rs"]
+    )[0]
+    # Distinct prompt needing 4 blocks (16 tokens).
+    req1 = create_requests(
+        3, num_tokens=16, max_tokens=2, block_size=block_size, req_ids=["a", "b", "r1"]
+    )[2]
     scheduler.add_request(req0)
+    scheduler.add_request(req_s)
     scheduler.add_request(req1)
 
-    # Step 1: req0 scheduled, req1 probed once and blocked on KV blocks.
+    # Step 1: req0 (3 blks) and req_s (1 blk) admit; req1 (needs 4, free=2) is
+    # skipped before querying the connector.
     out = scheduler.schedule()
-    assert [r.req_id for r in out.scheduled_new_reqs] == [req0.request_id]
-    assert calls.count(req1.request_id) == 1
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["r0", "rs"]
+    assert calls.count("r1") == 0
 
-    # Decode steps while free_blocks does not grow: req1 is fast-skipped.
-    for _ in range(2):
-        scheduler.update_from_output(
-            out,
-            ModelRunnerOutput(
-                req_ids=[req0.request_id],
-                sampled_token_ids=[[1000]],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-            ),
-        )
-        out = scheduler.schedule()
-        assert not out.scheduled_new_reqs
-        assert calls.count(req1.request_id) == 1
+    # Step 2: req_s finishes, increasing free blocks by +1 (still < 4).
+    # Stateless check must keep skipping req1 with zero connector lookups.
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["r0", "rs"],
+            sampled_token_ids=[[1000], [1000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == 3
+    out = scheduler.schedule()
+    assert not out.scheduled_new_reqs
+    assert calls.count("r1") == 0
 
-    # Finish req0 so blocks free up: req1 must be re-probed and admitted now.
+    # Finish req0 so free blocks >= 4: req1 is probed once and admitted.
     _step_until_done(
         scheduler,
         out,
         ModelRunnerOutput(
-            req_ids=[req0.request_id],
+            req_ids=["r0"],
             sampled_token_ids=[[1000]],
             logprobs=None,
             prompt_logprobs_dict={},
@@ -11507,68 +11520,93 @@ def test_hol_block_gate_skips_redundant_lookups_while_no_blocks(monkeypatch):
         ),
     )
     out = scheduler.schedule()
-    assert [r.req_id for r in out.scheduled_new_reqs] == [req1.request_id]
-    assert calls.count(req1.request_id) == 2
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["r1"]
+    assert calls.count("r1") == 1
 
 
-def test_hol_block_gate_reprobes_when_chunked_token_budget_shrinks():
-    """A smaller chunked-prefill token budget needs fewer KV blocks and must
-    invalidate a no_blocks gate even when free_blocks has not increased."""
+@pytest.mark.parametrize(
+    ("x_match", "expected_x_tokens"),
+    [(12, 4), (16, 1)],
+    ids=["x-allocates-suffix", "free-literally-flat"],
+)
+def test_connector_lookup_admits_when_head_need_drops_with_flat_free_blocks(
+    monkeypatch, x_match: int, expected_x_tokens: int
+):
+    """When X finishes an async load of prefix P and caches P locally, waiting
+    head A = P + suffix now hits P and fits without free blocks increasing."""
     block_size = 4
-    # 6 usable blocks: req0 (16 tok = 4 blocks) leaves 2 free blocks (8 tok).
+    # 1 null + 5 usable blocks.
     scheduler = create_scheduler(
         enable_prefix_caching=True,
-        enable_chunked_prefill=True,
-        max_num_batched_tokens=32,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
         block_size=block_size,
-        num_blocks=7,
+        num_blocks=6,
     )
-    scheduler.scheduler_reserve_full_isl = False
-    req0, req1 = create_requests(2, num_tokens=16, max_tokens=4, block_size=block_size)
-    scheduler.add_request(req0)
-    scheduler.add_request(req1)
-
-    # Step 1: req0 takes 16 tokens (4 blocks); remaining budget 16 needs 4
-    # blocks for req1, which fails with only 2 free blocks.
-    out = scheduler.schedule()
-    assert [r.req_id for r in out.scheduled_new_reqs] == [req0.request_id]
-    assert req1 in scheduler.waiting
-
-    # Advance req0 by 1 decode token and shrink step token budget so req1's
-    # chunk fits in the remaining free blocks.
-    scheduler.update_from_output(
-        out,
-        ModelRunnerOutput(
-            req_ids=[req0.request_id],
-            sampled_token_ids=[[1000]],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[],
-        ),
-    )
-    # req0 (16 tok = 4 full blocks) will allocate 1 new block for its decode
-    # token, leaving (free_now - 1) blocks for req1's chunked prefill.
-    free_now = scheduler.kv_cache_manager.get_num_free_blocks()
-    assert free_now >= 2
-    scheduler.max_num_scheduled_tokens = 1 + (free_now - 1) * block_size
-
-    out = scheduler.schedule()
-    assert [r.req_id for r in out.scheduled_new_reqs] == [req1.request_id]
-
-
-def test_hol_block_gate_load_cap_skips_until_inflight_slot_opens(monkeypatch):
-    """When blocked on max_num_inflight_kv_loads, skip redundant lookups while
-    saturated and immediately re-admit once an in-flight load completes."""
-    block_size = 4
-    scheduler = create_scheduler(
-        enable_prefix_caching=True,
-        use_kv_connector=mock_kv(matched_tokens=8, is_async=True),
-        block_size=block_size,
-        num_blocks=20,
-    )
-    scheduler.scheduler_config.max_num_inflight_kv_loads = 1
     assert scheduler.connector is not None
+    calls: list[str] = []
 
+    def lookup(request, num_computed_tokens):
+        calls.append(request.request_id)
+        if request.request_id == "X":
+            return (x_match, True)
+        return (0, False)
+
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", lookup)
+
+    prefix = [1] * 12
+    req_x = create_requests(1, num_tokens=16, block_size=block_size, req_ids=["X"])[0]
+    req_a = create_requests(1, num_tokens=16, block_size=block_size, req_ids=["A"])[0]
+    req_x.prompt_token_ids = prefix + [2] * 4
+    req_x._all_token_ids = list(req_x.prompt_token_ids)
+    req_x.block_hashes.clear()
+    req_x.update_block_hashes()
+
+    req_a.prompt_token_ids = prefix + [3] * 4
+    req_a._all_token_ids = list(req_a.prompt_token_ids)
+    req_a.block_hashes.clear()
+    req_a.update_block_hashes()
+
+    scheduler.add_request(req_x)
+    scheduler.add_request(req_a)
+
+    # Step 1: X enters async load (prefix P not cached yet); A needs 4 blocks
+    # while <= 2 are free, so A is skipped with 0 connector calls.
+    out1 = scheduler.schedule()
+    assert req_x.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req_a.status == RequestStatus.WAITING
+    assert calls.count("A") == 0
+
+    # X completes its async load and caches prefix P locally while free stays
+    # flat (or drops by 1 when X allocates its 4th block on resume).
+    scheduler.update_from_output(
+        out1,
+        ModelRunnerOutput(
+            req_ids=[],
+            sampled_token_ids=[],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+            kv_connector_output=KVConnectorOutput(finished_recving={"X"}),
+        ),
+    )
+    out2 = scheduler.schedule()
+    assert out2.num_scheduled_tokens == {"X": expected_x_tokens, "A": 4}
+    assert calls.count("A") == 1
+
+
+def test_connector_lookup_head_change_on_abort_and_priority(monkeypatch):
+    """Aborting a blocked head or inserting a higher-priority request probes
+    and admits the new head immediately on the next step."""
+    block_size = 4
+    # 1 null + 5 usable blocks: r0 takes 3 blocks, leaving 2 free.
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        scheduling_policy="priority",
+        block_size=block_size,
+        num_blocks=6,
+    )
+    assert scheduler.connector is not None
     calls: list[str] = []
     orig_lookup = scheduler.connector.get_num_new_matched_tokens
 
@@ -11580,9 +11618,164 @@ def test_hol_block_gate_load_cap_skips_until_inflight_slot_opens(monkeypatch):
         scheduler.connector, "get_num_new_matched_tokens", counting_lookup
     )
 
-    req0, req1 = create_requests(2, num_tokens=16, max_tokens=2, block_size=block_size)
+    # r0 (9 tok -> 3 blks with room for decode tokens) + r_urgent (3 tok -> 1 blk
+    # with room for decode) leave 1 free block for r_small after r_big is aborted.
+    r0 = create_requests(
+        1, num_tokens=9, max_tokens=10, block_size=block_size, req_ids=["r0"]
+    )[0]
+    r_big = create_requests(
+        2, num_tokens=16, max_tokens=2, block_size=block_size, req_ids=["x", "big"]
+    )[1]
+    r_small = create_requests(
+        3,
+        num_tokens=4,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["x", "y", "small"],
+    )[2]
+    r0.priority = 0
+    r_big.priority = 1
+    r_small.priority = 2
+    scheduler.add_request(r0)
+    scheduler.add_request(r_big)
+    scheduler.add_request(r_small)
+
+    # r0 runs (3 blks, 2 free); r_big (needs 4) blocks head with 0 calls.
+    out = scheduler.schedule()
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["r0"]
+    assert calls.count("big") == 0
+    assert calls.count("small") == 0
+
+    # Higher-priority small request preempts r_big at the queue head.
+    r_urgent = create_requests(
+        4,
+        num_tokens=3,
+        max_tokens=2,
+        block_size=block_size,
+        req_ids=["a", "b", "c", "urgent"],
+    )[3]
+    r_urgent.priority = 0
+    scheduler.add_request(r_urgent)
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["r0"],
+            sampled_token_ids=[[1000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    out = scheduler.schedule()
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["urgent"]
+    assert calls.count("urgent") == 1
+    assert calls.count("big") == 0
+
+    # Aborting r_big promotes r_small to the head, which fits in the last block.
+    scheduler.finish_requests("big", RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["r0", "urgent"],
+            sampled_token_ids=[[1000], [1000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    out = scheduler.schedule()
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["small"]
+    assert calls.count("small") == 1
+
+
+def test_connector_lookup_precheck_preserves_defers_hit_skip(monkeypatch):
+    """When defers_hit is true for a waiting head that also lacks full-sequence
+    blocks, the scheduler must skip_request rather than break so requests behind
+    it can still be scheduled."""
+    block_size = 4
+    # 1 null + 5 usable blocks: r0 takes 3 blocks (leaving 2 free).
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        block_size=block_size,
+        num_blocks=6,
+    )
+    r0 = create_requests(
+        1, num_tokens=12, max_tokens=6, block_size=block_size, req_ids=["r0"]
+    )[0]
+    r_defer = create_requests(
+        1, num_tokens=20, max_tokens=2, block_size=block_size, req_ids=["defer"]
+    )[0]
+    # Share r0's 12-token prefix so r_defer has a non-empty local hit (>0)
+    # while still needing 2+ blocks after hit? Wait: r_defer has 20 tokens
+    # (5 blocks), hitting 12 tokens (3 held blocks) still needs 2 blocks; make
+    # it 24 tokens (6 blocks -> needs 3 > 2 free).
+    r_defer.prompt_token_ids = list(r0.prompt_token_ids) + [99] * 12
+    r_defer._all_token_ids = list(r_defer.prompt_token_ids)
+    r_defer.block_hashes.clear()
+    r_defer.update_block_hashes()
+
+    r_behind = create_requests(
+        2, num_tokens=4, max_tokens=2, block_size=block_size, req_ids=["x", "behind"]
+    )[1]
+
+    scheduler.add_request(r0)
+    out = scheduler.schedule()
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["r0"]
+    scheduler.update_from_output(
+        out,
+        ModelRunnerOutput(
+            req_ids=["r0"],
+            sampled_token_ids=[[1000]],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "defers_hit", lambda blocks: True)
+    scheduler.add_request(r_defer)
+    scheduler.add_request(r_behind)
+
+    # r_defer lacks free blocks (needs 3, free=2) AND defers_hit=True -> must
+    # skip_request so r_behind is still admitted in the same step.
+    out = scheduler.schedule()
+    assert [r.req_id for r in out.scheduled_new_reqs] == ["behind"]
+    assert r_defer in scheduler.waiting
+
+
+def test_load_cap_gate_skips_until_slot_local_hit_head_change_or_reset(monkeypatch):
+    """When blocked on max_num_inflight_kv_loads, skip redundant lookups while
+    saturated and immediately re-probe on cache reset, local prefix growth,
+    head abort, or an in-flight load slot opening."""
+    block_size = 4
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=8, is_async=True),
+        block_size=block_size,
+        num_blocks=20,
+    )
+    scheduler.scheduler_config.max_num_inflight_kv_loads = 1
+    assert scheduler.connector is not None
+
+    calls: list[str] = []
+
+    def counting_lookup(request, num_computed_tokens):
+        calls.append(request.request_id)
+        if num_computed_tokens >= 8:
+            return (0, False)
+        return (8 - num_computed_tokens, True)
+
+    monkeypatch.setattr(
+        scheduler.connector, "get_num_new_matched_tokens", counting_lookup
+    )
+
+    req0, req1, req2 = create_requests(
+        3, num_tokens=16, max_tokens=2, block_size=block_size
+    )
     scheduler.add_request(req0)
     scheduler.add_request(req1)
+    scheduler.add_request(req2)
 
     # Step 1: req0 starts async load; req1 hits inflight cap and is gated.
     out = scheduler.schedule()
@@ -11593,6 +11786,20 @@ def test_hol_block_gate_load_cap_skips_until_inflight_slot_opens(monkeypatch):
     for _ in range(3):
         out = scheduler.schedule()
         assert calls.count(req1.request_id) == 1
+
+    # reset_connector_cache clears the cap immediately.
+    assert scheduler.reset_connector_cache()
+    out = scheduler.schedule()
+    assert calls.count(req1.request_id) == 2
+    out = scheduler.schedule()
+    assert calls.count(req1.request_id) == 2
+
+    # Aborting capped head req1 immediately unblocks req2 to be probed.
+    scheduler.finish_requests(req1.request_id, RequestStatus.FINISHED_ABORTED)
+    out = scheduler.schedule()
+    assert calls.count(req2.request_id) == 1
+    out = scheduler.schedule()
+    assert calls.count(req2.request_id) == 1
 
     # Complete req0's load so req0 promotes and frees the in-flight load slot.
     scheduler.update_from_output(
@@ -11610,11 +11817,65 @@ def test_hol_block_gate_load_cap_skips_until_inflight_slot_opens(monkeypatch):
     )
     out = scheduler.schedule()
     assert [r.req_id for r in out.scheduled_new_reqs] == [req0.request_id]
-    assert req1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert calls.count(req1.request_id) == 2
+    assert req2.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert calls.count(req2.request_id) == 2
 
 
-def test_hol_block_gate_does_not_gate_per_step_async_load_limit():
+def test_load_cap_gate_reprobes_when_local_prefix_hit_grows(monkeypatch):
+    """If another running request caches the capped head's prefix locally while
+    an unrelated async load still saturates max_num_inflight_kv_loads, the head
+    must re-probe and run locally without waiting for the async load slot."""
+    block_size = 4
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+        block_size=block_size,
+        num_blocks=20,
+    )
+    scheduler.scheduler_config.max_num_inflight_kv_loads = 1
+    assert scheduler.connector is not None
+
+    def lookup(request, num_computed_tokens):
+        if request.request_id == "Y":
+            return (8, True)
+        if request.request_id == "A" and num_computed_tokens < 8:
+            return (8 - num_computed_tokens, True)
+        return (0, False)
+
+    monkeypatch.setattr(scheduler.connector, "get_num_new_matched_tokens", lookup)
+
+    prefix = [7] * 8
+    req_y = create_requests(1, num_tokens=16, block_size=block_size, req_ids=["Y"])[0]
+    req_a = create_requests(1, num_tokens=12, block_size=block_size, req_ids=["A"])[0]
+    req_a.prompt_token_ids = prefix + [8] * 4
+    req_a._all_token_ids = list(req_a.prompt_token_ids)
+    req_a.block_hashes.clear()
+    req_a.update_block_hashes()
+
+    # Step 1: Y starts async load (saturates cap=1); A hits load_cap.
+    scheduler.add_request(req_y)
+    scheduler.add_request(req_a)
+    scheduler.schedule()
+    assert req_y.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert req_a.status == RequestStatus.WAITING
+
+    # Populate prefix locally (simulating another running request caching P).
+    req_z = create_requests(1, num_tokens=12, block_size=block_size, req_ids=["Z"])[0]
+    req_z.prompt_token_ids = prefix + [9] * 4
+    req_z._all_token_ids = list(req_z.prompt_token_ids)
+    req_z.block_hashes.clear()
+    req_z.update_block_hashes()
+    allocated = scheduler.kv_cache_manager.allocate_slots(req_z, 12)
+    assert allocated is not None
+
+    # Y is STILL in WAITING_FOR_REMOTE_KVS, yet A now hits prefix locally and
+    # needs no remote load -> A is admitted immediately.
+    out = scheduler.schedule()
+    assert "A" in out.num_scheduled_tokens
+    assert req_y.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_load_cap_gate_does_not_gate_per_step_async_load_limit():
     """The per-step max_async_kv_loads_per_step cap resets every step and must
     not be gated across steps."""
     block_size = 4
@@ -11637,66 +11898,3 @@ def test_hol_block_gate_does_not_gate_per_step_async_load_limit():
     # Next step has a fresh per-step quota and must start req1 immediately.
     scheduler.schedule()
     assert req1.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-
-
-def test_hol_block_gate_bounded_fallback_and_reset(monkeypatch):
-    """Blocked heads re-probe after max_skips steps and after cache reset."""
-    block_size = 4
-    scheduler = create_scheduler(
-        enable_prefix_caching=True,
-        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
-        block_size=block_size,
-        num_blocks=12,
-    )
-    assert scheduler.connector is not None
-    calls: list[str] = []
-    orig_lookup = scheduler.connector.get_num_new_matched_tokens
-
-    def counting_lookup(request, num_computed_tokens):
-        calls.append(request.request_id)
-        return orig_lookup(request, num_computed_tokens)
-
-    monkeypatch.setattr(
-        scheduler.connector, "get_num_new_matched_tokens", counting_lookup
-    )
-
-    # req0 takes 2 blocks (8 tok); req1 (distinct prompt) needs 10 blocks
-    # (40 tok) so it stays blocked while req0 decodes across max_skips steps.
-    req0 = create_requests(1, num_tokens=8, max_tokens=30, block_size=block_size)[0]
-    req1 = create_requests(2, num_tokens=40, max_tokens=2, block_size=block_size)[1]
-    scheduler.add_request(req0)
-    scheduler.add_request(req1)
-
-    out = scheduler.schedule()
-    assert calls.count(req1.request_id) == 1
-
-    max_skips = scheduler._hol_block_gate.max_skips
-    for step in range(max_skips + 1):
-        scheduler.update_from_output(
-            out,
-            ModelRunnerOutput(
-                req_ids=[req0.request_id],
-                sampled_token_ids=[[1000]],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-            ),
-        )
-        out = scheduler.schedule()
-        expected = 1 if step < max_skips else 2
-        assert calls.count(req1.request_id) == expected
-
-    # Resetting connector cache clears the gate immediately.
-    assert scheduler.reset_connector_cache()
-    scheduler.update_from_output(
-        out,
-        ModelRunnerOutput(
-            req_ids=[req0.request_id],
-            sampled_token_ids=[[1000]],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[],
-        ),
-    )
-    scheduler.schedule()
-    assert calls.count(req1.request_id) == 3

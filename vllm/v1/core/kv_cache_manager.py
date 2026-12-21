@@ -501,6 +501,42 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def _get_watermark_blocks(self, request: Request, has_scheduled_reqs: bool) -> int:
+        # The watermark is applied to waiting/preempted requests only, and only
+        # when there's at least one request already scheduled.
+        if has_scheduled_reqs and request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            return self.watermark_blocks
+        return 0
+
+    def has_min_blocks_for_full_sequence(
+        self,
+        request: Request,
+        new_computed_blocks: KVCacheBlocks,
+        num_new_computed_tokens: int,
+        has_scheduled_reqs: bool,
+    ) -> bool:
+        """Return whether free GPU blocks meet the full-attention lower bound.
+
+        Used before external KV-connector lookups when
+        `scheduler_reserve_full_isl` is enabled. Returning False guarantees
+        that `allocate_slots(..., full_sequence_must_fit=True)` would return
+        None regardless of how many external tokens the connector matches.
+        """
+        if self.reclaim_blocks is not None:
+            return True
+        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        min_blocks = self.coordinator.get_min_full_attention_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=full_num_tokens,
+            new_computed_blocks=new_computed_blocks.blocks,
+            num_local_computed_tokens=num_new_computed_tokens,
+        )
+        watermark_blocks = self._get_watermark_blocks(request, has_scheduled_reqs)
+        return min_blocks + watermark_blocks <= self.block_pool.get_num_free_blocks()
+
     def allocate_slots(
         self,
         request: Request,
@@ -643,14 +679,7 @@ class KVCacheManager:
             self.max_model_len,
         )
 
-        watermark_blocks = 0
-        # The watermark is applied to waiting/preempted requests only, and only
-        # when there's at least one request already scheduled.
-        if has_scheduled_reqs and request.status in (
-            RequestStatus.WAITING,
-            RequestStatus.PREEMPTED,
-        ):
-            watermark_blocks = self.watermark_blocks
+        watermark_blocks = self._get_watermark_blocks(request, has_scheduled_reqs)
 
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
