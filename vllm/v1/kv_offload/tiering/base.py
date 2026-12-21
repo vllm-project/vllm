@@ -87,11 +87,21 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+    def __init__(
+        self,
+        job_id: JobId,
+        req_context: ReqContext,
+        is_promotion: bool,
+        source_tps: np.ndarray | None = None,
+    ):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
         self.submit_time = time.monotonic()
+        # Per-key source TP for the primary chunks (aligned with `keys`); 0
+        # means the local canonical layout. Only cross-TP canonical tiers
+        # populate it.
+        self.source_tps = source_tps
 
     @abstractmethod
     def materialize(self) -> bool:
@@ -171,6 +181,8 @@ class JobResult:
     # I/O can no longer touch those chunks; the manager applies the release on
     # its own polling path.
     deferred_release: threading.Event | None = None
+    # Source TP of each promoted primary chunk, for keys that succeeded.
+    source_tps: dict[OffloadKey, int] | None = None
 
 
 @dataclass(frozen=True)
