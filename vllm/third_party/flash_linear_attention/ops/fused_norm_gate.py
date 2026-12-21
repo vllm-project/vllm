@@ -13,6 +13,8 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
 
+from .utils import make_contiguous
+
 from .kda import FusedRMSNormGated as FusedRMSNormGated
 
 
@@ -209,6 +211,7 @@ def layer_norm_gated_fwd(
     H: int = 1,
     g_stride_n: int | None = None,
 ):
+    x, weight, bias, residual = make_contiguous(x, weight, bias, residual)
     if residual is not None:
         residual_dtype = residual.dtype
     T, D = x.shape

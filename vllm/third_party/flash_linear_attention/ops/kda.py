@@ -23,7 +23,7 @@ from .index import prepare_chunk_indices
 from .l2norm import l2norm_fwd
 from .op import exp2, log
 from .solve_tril import solve_tril
-from .utils import FLA_CHUNK_SIZE, is_amd
+from .utils import FLA_CHUNK_SIZE, is_amd, make_contiguous
 
 BT_LIST_AUTOTUNE = [32, 64, 128]
 NUM_WARPS_AUTOTUNE = [2, 4, 8, 16] if is_amd else [4, 8, 16, 32]
@@ -328,6 +328,7 @@ def layer_norm_gated_fwd(
     H: int = 1,
     g_stride_n: int | None = None,
 ):
+    x, weight, bias, residual = make_contiguous(x, weight, bias, residual)
     if residual is not None:
         residual_dtype = residual.dtype
     T, D = x.shape

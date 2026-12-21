@@ -21,6 +21,7 @@ from .utils import (
     FLA_CHUNK_SIZE,
     check_shared_mem,
     is_nvidia_hopper,
+    make_contiguous,
     use_cdna3_launchers,
 )
 
@@ -171,6 +172,9 @@ def chunk_fwd_o(
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
     BT = chunk_size
+    q, k, v, h, g, cu_seqlens, chunk_indices = make_contiguous(
+        q, k, v, h, g, cu_seqlens, chunk_indices
+    )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
@@ -178,6 +182,8 @@ def chunk_fwd_o(
         scale = k.shape[-1] ** -0.5
 
     if core_attn_out is not None:
+        if not core_attn_out.is_contiguous():
+            raise ValueError("core_attn_out must be contiguous")
         assert core_attn_out.numel() >= v.numel(), (
             f"core_attn_out too small: {core_attn_out.numel()} < {v.numel()}"
         )

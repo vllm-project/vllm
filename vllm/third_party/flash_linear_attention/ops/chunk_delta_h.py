@@ -16,7 +16,12 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
-from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers, use_cuda_graph
+from .utils import (
+    FLA_CHUNK_SIZE,
+    make_contiguous,
+    use_cdna3_launchers,
+    use_cuda_graph,
+)
 
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
@@ -364,6 +369,31 @@ def chunk_gated_delta_rule_fwd_h(
     B, T, Hg, K, V = *k.shape, u.shape[-1]
     H = u.shape[-2]
     BT = chunk_size
+    (
+        k,
+        w,
+        u,
+        g,
+        gk,
+        initial_state,
+        cu_seqlens,
+        chunk_indices,
+        chunk_offsets,
+        checkpoint_state,
+        checkpoint_offsets,
+    ) = make_contiguous(
+        k,
+        w,
+        u,
+        g,
+        gk,
+        initial_state,
+        cu_seqlens,
+        chunk_indices,
+        chunk_offsets,
+        checkpoint_state,
+        checkpoint_offsets,
+    )
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)

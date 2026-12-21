@@ -14,6 +14,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .op import exp, log
+from .utils import make_contiguous
 
 
 @triton.heuristics(
@@ -192,6 +193,9 @@ def fused_recurrent_gated_delta_rule_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
+    q, k, v, g, beta, cu_seqlens, num_accepted_tokens = make_contiguous(
+        q, k, v, g, beta, cu_seqlens, num_accepted_tokens
+    )
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
     BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 32)
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)

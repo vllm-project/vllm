@@ -119,6 +119,18 @@ def input_guard(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
     return wrapper
 
 
+def make_contiguous(*tensors: torch.Tensor | None) -> tuple:
+    """Materialize non-contiguous operands before a flat-offset kernel launch.
+
+    The vendored FLA kernels address every operand with flat offsets
+    (``row * D``, ``bos * H + i_h`` ...), so a strided view would otherwise be
+    silently read or written at the wrong addresses.
+    """
+    return tuple(
+        t.contiguous() if isinstance(t, torch.Tensor) else t for t in tensors
+    )
+
+
 @functools.cache
 def get_available_device() -> str:
     try:

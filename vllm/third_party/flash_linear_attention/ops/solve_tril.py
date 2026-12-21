@@ -16,7 +16,13 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import make_tensor_descriptor
-from .utils import input_guard, is_amd, is_cdna3, is_tma_supported
+from .utils import (
+    input_guard,
+    is_amd,
+    is_cdna3,
+    is_tma_supported,
+    make_contiguous,
+)
 
 FLA_TRIL_PRECISION = os.environ.get("FLA_TRIL_PRECISION", "ieee")
 ALLOWED_TRIL_PRECISIONS = ["ieee", "tf32"] if is_amd else ["ieee", "tf32", "tf32x3"]
@@ -490,6 +496,7 @@ def solve_tril(
     Returns:
         (I + A)^-1 with the same shape as A
     """
+    A, cu_seqlens, chunk_indices = make_contiguous(A, cu_seqlens, chunk_indices)
     assert A.shape[-1] in [16, 32, 64]
     output_dtype = A.dtype if output_dtype is None else output_dtype
 

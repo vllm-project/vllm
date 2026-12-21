@@ -14,7 +14,11 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE, is_cdna3
+from .utils import (
+    FLA_CHUNK_SIZE,
+    is_cdna3,
+    make_contiguous,
+)
 
 _KKT_STOCK = [
     triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
@@ -146,6 +150,9 @@ def chunk_scaled_dot_kkt_fwd(
     B, T, Hg, K = k.shape
     H = beta.shape[-1]
     BT = chunk_size
+    k, g, beta, cu_seqlens, chunk_indices = make_contiguous(
+        k, g, beta, cu_seqlens, chunk_indices
+    )
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)

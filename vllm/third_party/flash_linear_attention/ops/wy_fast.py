@@ -14,7 +14,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
-from .utils import use_cdna3_launchers
+from .utils import make_contiguous, use_cdna3_launchers
 
 
 @triton.heuristics({"IS_VARLEN": lambda args: args["cu_seqlens"] is not None})
@@ -110,6 +110,9 @@ def recompute_w_u_fwd(
     B, T, Hg, K, V = *k.shape, v.shape[-1]
     H = v.shape[-2]
     BT = A.shape[-1]
+    k, v, beta, g_cumsum, A, cu_seqlens, chunk_indices = make_contiguous(
+        k, v, beta, g_cumsum, A, cu_seqlens, chunk_indices
+    )
 
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
